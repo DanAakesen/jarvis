@@ -1,3 +1,4 @@
+import { PI_MCP_SERVER_LABEL } from './definition.js';
 import type { PiEvent, PiGateway, PiUsage } from './gateway.js';
 
 interface Measured {
@@ -8,20 +9,34 @@ interface Measured {
   readonly toolCalls: number;
   /** What the tools run in this turn returned, from the MCP server's own record. */
   readonly toolResults: readonly { readonly tool: string; readonly outcome: 'ok' | 'refused' | 'error' }[];
+  /** Calls to the read-only reach servers (GitHub, Azure) with the harness's own verdict; Jarvis calls are in `toolResults`. */
+  readonly reachCalls: readonly { readonly server: string; readonly name: string; readonly failed: boolean }[];
   readonly characters: number;
   readonly text: string;
+  /** True when the reply read as speech: no markdown or list marks and a short word count. Judged on the whole reply. */
+  readonly spokenShape: boolean;
+  /** True when PI wrote a sentence before its first tool call (what Voice Live speaks while the tool runs). */
+  readonly textBeforeTool: boolean;
   readonly usage: PiUsage;
   readonly costDkk: number;
   readonly aborted: boolean;
 }
 
 export interface PiSmokeReport {
+  /** The fixed prompt: first call of a new conversation with a trivial reply. Not a check; it explains the growth of longer turns. */
+  readonly baseline: Measured;
   readonly cold: Measured;
   readonly warm: readonly Measured[];
   readonly tools: Measured;
+  /** Servers the harness listed tools for in this run, with the tool count: proof that each is attached and reachable. */
+  readonly listed: readonly { readonly server: string; readonly tools: number; readonly failed: boolean }[];
+  /** One turn per attached reach server; absent servers get no turn and no check. */
+  readonly reach: readonly { readonly server: 'github' | 'azure'; readonly turn: Measured }[];
   readonly cancel: { readonly abortToCloseMs: number; readonly partialCharacters: number; readonly followUpOk: boolean };
+  /** The PI leg of a voice turn: the same agent and conversation with the voice channel note. Voice Live's own audio time is not in it. */
+  readonly voice: { readonly plain: Measured; readonly tools: Measured };
   readonly totalCostDkk: number;
-  readonly checks: Record<'streaming' | 'tools_over_mcp' | 'cancellation' | 'warm_faster_than_cold', boolean>;
+  readonly checks: Record<string, boolean>;
 }
 
 /** True only when list_jobs ran through call_tool and its own result was `ok`. */
@@ -31,6 +46,12 @@ export function toolRanOk(results: Measured['toolResults']): boolean {
 
 const noUsage: PiUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
 
+/** A reply that can be read aloud as it stands: plain words, no markup or list marks, a few sentences at most. */
+export function isSpokenShape(text: string): boolean {
+  const body = text.trim();
+  return body.length > 0 && !/[*#|`[\]<>]|^\s*(?:[-•]|\d+[.)])\s/mu.test(body) && !body.includes('\n') && body.split(/\s+/u).length <= 70;
+}
+
 /**
  * Live proof for the Deploy workflow: one scratch conversation (never the owner's), a cold turn, warm turns, a tool turn
  * through the Jarvis MCP server under the read-only smoke role, and a cancelled turn followed by a normal one. It reports
@@ -39,8 +60,9 @@ const noUsage: PiUsage = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
 export async function runPiSmoke(gateway: PiGateway, signal: AbortSignal, options: { warmTurns?: number } = {}): Promise<PiSmokeReport> {
   const kit = gateway.smokeKit;
   const conversationId = await kit.createConversation(signal);
+  const listed = new Map<string, { tools: number; failed: boolean }>();
 
-  async function measure(text: string, config: { abortAfterFirstText?: boolean } = {}): Promise<Measured & { abortToCloseMs: number }> {
+  async function measure(text: string, config: { abortAfterFirstText?: boolean; voice?: boolean; conversation?: string } = {}): Promise<Measured & { abortToCloseMs: number }> {
     const controller = new AbortController();
     const turnSignal = AbortSignal.any([signal, controller.signal]);
     const grant = kit.openGrant(turnSignal);
@@ -49,12 +71,14 @@ export async function runPiSmoke(gateway: PiGateway, signal: AbortSignal, option
     let lastTextMs: number | null = null;
     let deltas = 0;
     let toolCalls = 0;
+    let textBeforeTool = false;
     const toolResults: Measured['toolResults'][number][] = [];
     let output = '';
+    const reachCalls: Measured['reachCalls'][number][] = [];
     let usage = noUsage;
     let abortedAt: number | null = null;
     try {
-      for await (const event of kit.respond(conversationId, kit.format(grant.turn, text), turnSignal) as AsyncIterable<PiEvent>) {
+      for await (const event of kit.respond(config.conversation ?? conversationId, kit.format(grant.turn, text, config.voice ? 'voice' : undefined), turnSignal) as AsyncIterable<PiEvent>) {
         const at = performance.now() - started;
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(at);
@@ -62,7 +86,10 @@ export async function runPiSmoke(gateway: PiGateway, signal: AbortSignal, option
           deltas += 1;
           output += event.text;
           if (config.abortAfterFirstText && abortedAt === null) { abortedAt = performance.now(); controller.abort(); }
-        } else if (event.kind === 'tool') toolCalls += 1;
+        } else if (event.kind === 'tool') { toolCalls += 1; if (toolCalls === 1) textBeforeTool = output.trim().length > 0; }
+        else if (event.kind === 'tool_done') {
+          if (event.server !== PI_MCP_SERVER_LABEL) reachCalls.push({ server: event.server, name: event.name, failed: event.failed });
+        } else if (event.kind === 'tools_listed') listed.set(event.server, { tools: event.tools, failed: event.failed });
         else usage = event.usage;
       }
     } catch (error) {
@@ -78,11 +105,15 @@ export async function runPiSmoke(gateway: PiGateway, signal: AbortSignal, option
       kind: 'smoke', messageId: null, model: 'gpt-6.1-terra', inputTokens: usage.inputTokens, cachedTokens: usage.cachedTokens,
       outputTokens: usage.outputTokens, costDkk, firstTextMs, totalMs, outcome: abortedAt === null ? 'ok' : 'cancelled',
     }, AbortSignal.timeout(10_000)).catch(() => undefined);
-    return { firstTextMs, lastTextMs, totalMs, deltas, toolCalls, toolResults, characters: output.length, text: output.slice(0, 200), usage, costDkk,
-      aborted: abortedAt !== null, abortToCloseMs: closedMs };
+    return { firstTextMs, lastTextMs, totalMs, deltas, toolCalls, toolResults, reachCalls, characters: output.length, text: output.slice(0, 200), usage, costDkk,
+      spokenShape: isSpokenShape(output), textBeforeTool, aborted: abortedAt !== null, abortToCloseMs: closedMs };
   }
 
-  const cold = await measure('Reply with one short sentence saying you are PI, Jarvis on the Copilot harness.');
+  // The fixed prompt on its own: a new conversation and a reply that needs no skill or tool. Its input tokens are what every
+  // conversation starts with; anything a longer turn adds beyond it (skills loaded, tool results) is the conversation's own growth.
+  const baseline = await measure('Reply with exactly: ready', { conversation: await kit.createConversation(signal) });
+  // A reply of a few dozen words, so streaming can be told from one buffered chunk; one short sentence cannot.
+  const cold = await measure('In about 60 words, introduce yourself as PI, Jarvis on the Copilot harness, and say what you can do for Dan.');
   const warm: Measured[] = [];
   for (let index = 0; index < (options.warmTurns ?? 3); index += 1) {
     warm.push(await measure(`Reply with one short sentence about the number ${index + 2}.`));
@@ -90,18 +121,35 @@ export async function runPiSmoke(gateway: PiGateway, signal: AbortSignal, option
   const tools = await measure(
     'Use find_tools to look up "jobs", then run list_jobs with call_tool and empty arguments, then say in one sentence how many jobs are running.',
   );
-  const cancelled = await measure('Write a very long, detailed story of at least 400 words about a butler.', { abortAfterFirstText: true });
-  const followUp = await measure('Reply with exactly: still here').then(turn => turn.characters > 0, () => false);
-
-  const all = [cold, ...warm, tools, cancelled];
-  const warmMedian = [...warm].map(turn => turn.firstTextMs ?? Infinity).sort((a, b) => a - b)[Math.floor(warm.length / 2)] ?? Infinity;
-  const strip = (turn: Measured & { abortToCloseMs: number }): Measured => {
+  // The PI leg of voice turns, in the same warm conversation: what Dan says is short, and what PI says must be speakable.
+  const voicePlain = await measure('Dan asks by voice: what is a good name for a goldfish?', { voice: true });
+  const voiceTools = await measure(
+    'Dan asks by voice: use find_tools to look up "jobs", then run list_jobs with call_tool and empty arguments, and tell me how many jobs are running.',
+    { voice: true },
+  );
+  const strip = (turn: Measured & { abortToCloseMs?: number }): Measured => {
     const { abortToCloseMs, ...rest } = turn;
     void abortToCloseMs;
     return rest;
   };
+  // A reach server gets a turn only when the harness listed its tools; a server that is not attached is reported as such.
+  const reach: { server: 'github' | 'azure'; turn: Measured }[] = [];
+  const reachPrompts = {
+    github: 'Use the github tools (read only) to read the title of issue 700 in the repository DanAakesen/jarvis, then say it in one sentence.',
+    azure: 'Use the azure tools (read only) to list the resource groups of the subscription, then say how many there are in one sentence.',
+  } as const;
+  for (const server of ['github', 'azure'] as const) {
+    if (listed.get(server) && !listed.get(server)!.failed) reach.push({ server, turn: strip(await measure(reachPrompts[server])) });
+  }
+  const cancelled = await measure('Write a very long, detailed story of at least 400 words about a butler.', { abortAfterFirstText: true });
+  const followUp = await measure('Reply with exactly: still here').then(turn => turn.characters > 0, () => false);
+
+  const all = [baseline, cold, ...warm, tools, voicePlain, voiceTools, ...reach.map(({ turn }) => turn), cancelled];
+  const warmMedian = [...warm].map(turn => turn.firstTextMs ?? Infinity).sort((a, b) => a - b)[Math.floor(warm.length / 2)] ?? Infinity;
   return {
-    cold: strip(cold), warm: warm, tools: strip(tools),
+    cold: strip(cold), warm: warm, tools: strip(tools), baseline: strip(baseline),
+    voice: { plain: strip(voicePlain), tools: strip(voiceTools) },
+    listed: [...listed].map(([server, entry]) => ({ server, ...entry })), reach,
     cancel: { abortToCloseMs: cancelled.abortToCloseMs, partialCharacters: cancelled.characters, followUpOk: followUp },
     totalCostDkk: Number(all.reduce((sum, turn) => sum + turn.costDkk, 0).toFixed(4)),
     checks: {
@@ -111,6 +159,18 @@ export async function runPiSmoke(gateway: PiGateway, signal: AbortSignal, option
       tools_over_mcp: toolRanOk(tools.toolResults),
       cancellation: cancelled.aborted && cancelled.abortToCloseMs < 5_000 && followUp,
       warm_faster_than_cold: warmMedian < (cold.firstTextMs ?? 0),
+      // Voice: the reply reads as speech, and a voice turn can use a tool as the server recorded it.
+      voice_spoken_shape: voicePlain.spokenShape && voiceTools.spokenShape,
+      voice_tools_over_mcp: toolRanOk(voiceTools.toolResults),
+      // A reach check exists only for a server the harness reported on: a server that listed its tools must also answer a read
+      // without an error, and one whose listing failed fails its check. A server that is not attached has no check at all.
+      ...Object.fromEntries(['github', 'azure'].flatMap((server) => {
+        const entry = listed.get(server);
+        if (!entry) return [];
+        const turn = reach.find((candidate) => candidate.server === server)?.turn;
+        return [[`reach_${server}`, !entry.failed && turn !== undefined && turn.reachCalls.some(call => call.server === server && !call.failed)]];
+      })),
+      ...(listed.size > 0 ? { mcp_listing: [...listed.values()].every(entry => !entry.failed) } : {}),
     },
   };
 }

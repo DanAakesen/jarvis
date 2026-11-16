@@ -1,3 +1,109 @@
+## 16 November 2026 — PI phase 7: the cutover is prepared as a separate flip, and the deletion waits for his written word (#1887, P15-176)
+
+Owner, 16 November 2026: "Just dont delete the old harness." Earlier rules still hold: no fallbacks, no shims, no dual or shadow paths, "build this, test it, and then when we're happy with it, then we delete everything that we don't need anymore."
+
+| Choice | Why |
+| --- | --- |
+| The flip is its own draft pull request, stacked on the cutover documents: the server treats a missing `engine` as PI (`current` selects the old path explicitly, used only by isolated runtime-test sessions) and the iOS default becomes PI | One small diff the owner can merge or leave, and one revert to undo. The old path stays in the code until phase 8, selected only by an explicit value, so there is still one switch and no second mechanism |
+| The Watch and the web follow the server default after the flip | They send no engine today. The Watch is parked; its behaviour changes only through the server default the owner chose, not through Watch code |
+| `docs/pi/cutover.md` is the single list of what phase 8 deletes, from a reference scan, with "move first", "split" and "keep" instead of a flat delete list | The plan's candidate list was wrong in places: `core/approval*.ts` is used across Google, Factory, inbox, vault, health and proactive; `agents/jarvis/identity-contract.json` is read by the PI provisioner and the backend; `voice-tools.ts`, `chat-agent.ts` and `proactive/events/rules.ts` hold symbols PI imports |
+| **Open, the owner decides (decision A):** what replaces the 07:00 and 18:00 proactive slots | They trigger the inbox nudge pass, todo writes, reminder planning and alerts. PI's brain wakes on events and watches. Deleting the slot engine without a replacement removes those features, so the engine stays off the delete list until he chooses |
+| Deleting needs the owner's approval in writing on #1887 and the seven gate checks | Owner instruction, and the plan's deletion gate. The approval record is a table in `cutover.md` filled in only from his comments |
+
+## 16 November 2026 — PI phase 6: voice runs through the PI agent, the relay drives it (#1887, P15-176)
+
+Owner words, quoted: "Start PI phase 6 now. I need to go to bed so get everything done in the next 8 hours. Just dont delete the old harness. Just implement the full issue 3 and make a testflight build ready so i can test everything." Earlier (15 November): "I know when I start voice I need to wait a few seconds, I do that for ChatGPT as well." Rules unchanged: no fallbacks, no compatibility shims, no transition code, no dual or shadow paths, LLM-only decisions.
+
+| Choice | Why |
+| --- | --- |
+| **The relay starts the PI turn from the final transcript; Voice Live gets no tools and only reads PI's words.** This replaces the plan's `ask_pi` function tool | A function call would add a Voice Live model round trip before PI even starts, would rely on the realtime model choosing to call it every turn (or on a `tool_choice` value not verified against Voice Live), and could paraphrase Dan's words. The relay already stores Dan's utterance as the owner message the tools prove writes against, so starting the turn there is exact and faster. "Speak this text, tools off" is the pattern the relay already uses for status updates, so it is proven against Voice Live |
+| The voice tools are PI's tools: the same Jarvis MCP catalogue (`find_tools`, `call_tool`), the same guards, approvals and receipts | One toolbox, one authority path. Voice Live's own tool lookup (`find_tools`, `call_tool` over the relay, the discovery rung ladder) is not used on the PI engine; it is deleted with the old path in phase 8 |
+| PI's own sentence before a tool call is spoken at once; PI's answer after it | The acknowledgement is natural because the model writes it, from the same rule as in chat. The relay adds no canned "one moment" text, because what to say is the model's decision. Only one such note is spoken per turn; later progress notes stay out of the voice |
+| Dan starting to speak cancels the turn in flight (at `speech_started`, not only when the new transcript arrives), and the transcript of an earlier utterance that arrives while he is speaking again starts no turn at all | Dan interrupts and corrects; an answer or a tool run for a sentence he is replacing must not land on top of him (both found in review of #1908). The cost: a cough while PI is thinking drops that answer silently and he asks again; an earlier sentence whose transcript is late is dropped in favour of the newer one. The next turn waits until the cancelled one has released the single-flight conversation. A chat turn and a voice turn cannot overlap on the one conversation (the gateway refuses with a plain sentence) |
+| The voice channel is a trusted per-turn note (`[Channel: voice ...]`) plus a Voice section in the agent instructions: one to three short spoken sentences, plain words, no markdown | The speech layer reads the reply word for word, so the shape has to come from the model, not from a text filter in the relay |
+| A PI failure, the monthly cap, an unset PI or a 90 second voice deadline are spoken or end the session with PI's own honest sentence | No fallback to the old voice path; the old path is reached only by leaving the test switch on Current |
+| On the PI engine the relay drops partial-speech reflexes, calendar and food-estimate side paths, typed requests and camera or screen frames | Each would act or answer around PI. Camera and screen sharing with PI are a later feature; the relay answers `not_supported` instead of ignoring them |
+| The PI conversation is warmed when the voice socket opens (the gateway skips the warm-up when fresh, over the cap or after failures) | The few seconds the owner accepts overlap the connection and the greeting |
+| The first Deploy measurement covers the PI leg of a voice turn; real audio latency is the owner's phone test, logged by `voice.pi_turn` and `voice.turn_timing` | A CI run cannot speak into Voice Live. The numbers are labelled as the PI leg so they are not mistaken for end-to-end |
+| The old harness is **not** deleted. The hard stop of #1887 between stage 1 and stage 2 is kept in the form the owner set: nothing old is removed until he approves the deletion in writing (`docs/pi/cutover.md` lists exactly what goes) | Owner instruction, 16 November 2026 |
+
+## 15 November 2026 — Notes, Tasks and Graph redesign: Vault Folders implemented (#1894, P15-180)
+
+Dan selected **Vault Folders** (pinned notes, vault folders, source-linked tasks, folder-cluster graph) and approved
+the subpages with one correction: action buttons use neutral Apple glass, with yellow/amber text for primary
+actions and never a yellow or orange filled background. Native selection indicators and task rings keep their
+semantic colors. The design pack and its HANDOFF are in `docs/ui/notes-subpages-2026-11-15/`.
+
+Shipped behaviour (the earlier concept text claimed more than the vault supports; this is what is true):
+- **Supported and built:** pin/unpin (local, per account), pin reorder (local display order, in a sheet), Updated/Title sort,
+  folder scope, task sort (due date or priority) and Work/Personal filter, delete note (existing route, version-checked),
+  delete task (new `DELETE /vault/tasks`, removes exactly the identified line and returns a conflict if the line or note
+  changed), edit and complete tasks, new note/task, staged new folder, search with scopes, linked notes from real graph edges.
+- **Not built, and why:** Rename and Move to folder (no route; a path change would break links and task identity), bulk Select items,
+  Manual note sort, Undo after delete (no restore route), standalone folders (a folder exists only once its first note is saved),
+  moving a task between scopes (scope comes from the source note), and any new reminder. The Date & time sheet only states the
+  reminder the backend already sends (about one hour before a high-priority task with a time).
+- **Task pins** are keyed by the source note and the exact line text, so they follow the task when other lines move; editing the task's words lapses its pin. This is display metadata only.
+- **No durable offline drafts.** Drafts live in memory for the editor's session; interactive dismissal is blocked while there are unsaved
+  edits or a save is running. A device restart or a killed app loses an unsaved draft.
+- **One sheet at a time** (apple-hig) is relaxed where the design returns to the same draft.
+- **Languages.** The app catalog is English only (no Danish catalog or language setting exists); new strings use `JarvisNotesLocalization`
+  so a catalog can be added without code changes.
+- Vault layout: no inbox or gym paths are hardcoded by this work; the task inbox location stays the backend's (PR #1896).
+- Native verification was by CI compile and fixture screenshots only; no physical-device or VoiceOver pass is recorded here.
+
+## 16 November 2026 — PI phase 5: standing watches inside the loop (#1886, P15-175, part 3)
+
+Owner brief, quoted: "Standing watches must work inside the loop (free-text notes in the vault, woken by our own small ticker; record test results of Foundry routines and the reminder tool)". Rules as before: no fallbacks, LLM-only decisions, free-form with minimal fixed fields.
+
+| Choice | Why |
+| --- | --- |
+| A watch is a note in `PI/Watches` with one exact field, the next look, as a hidden last line | The waker needs an exact instant; everything else is prose the model and Dan own. The vault is the truth and the index is rebuilt from it |
+| Only Dan's message opens or changes a watch; a wake can look and stop | Text read by a watch (web pages, feeds) is untrusted. A wake cannot create or widen a watch, start a Worker, send mail or write outside `PI/` |
+| Exact limits: 10 open, 8 looks a day each, 5 minutes apart; a limit moves the next look instead of leaving the watch due | The plan's proposal, kept. Without the move, a limit would make the same watch wake the brain every 10 minutes at a cost |
+| Cost per watch is an estimate: a wake's cost is split evenly over what woke it | Wakes are batched on purpose (the fixed prompt is paid once), so exact attribution does not exist. It is labelled as an estimate everywhere it is shown |
+| Watches spend on the shared proactive ledger and its 100 DKK stop | One budget, one stop; no second meter |
+| Foundry routines and the reminder tool are tested by a manual probe on a throwaway agent, not adopted. **Result 16 November 2026: the reminder tool is rejected on a harness prompt agent (`bad_request`, tool type not supported for kind `prompt` with harness `github_copilot_preview`); routines are still untested. The ticker and the vault stay the waker, and the reminder step was removed from the probe** | The platform's wake-ups are preview, cover GitHub issues only (routines) or hosted agents (reminder tool) as documented, and would put the schedule where Dan cannot list or stop it from chat. The probe records what really happens; our ticker stays the waker either way |
+| No watch UI in the app; list, change and stop are chat and voice | The owner asked for them "from chat"; the Watch is parked |
+
+## 16 November 2026 — PI phase 4: the brain loop (#1886, P15-175, part 2)
+
+Owner rules, quoted from the brief: no fallbacks, no dual or shadow paths, no transition code; "the old one-shot proactive pipeline already ships switched off; do not run it in parallel or in shadow" and do not extend it; "LLM-only decisions; let the model's judgement decide, free-form with minimal fixed fields"; tiers: "no urgent/watch tiers; a chat message always pushes to phone (and Watch); no call yet".
+
+| Choice | Why |
+| --- | --- |
+| The brain reads the existing event queue instead of the old pipeline; both on is a startup error | One reader per queue. This is the only change to the old wiring (the consumer is injected); no rule, prompt or tier of the old pipeline is reused or extended |
+| Proof is replay plus the owner's test switch, not a shadow run | The replay test feeds 38 real Actions results of this repository (15 to 16 November, 3 failed Deploys of main) through the real producers, queue, loop, tools and decision log with a scripted model: 21 wakes, each event in exactly one wake, 3 messages. It proves the mechanics and what the model is given, not the model's judgement; that is judged by the owner behind the switch |
+| The model judges events; no "routine build" or per-source hourly rules | The exact limits are on wakes (10 minutes apart, 12 a day) and money, so noise costs at most a few DKK a day and the model is not pre-filtered |
+| A wake has no owner message, so it can only read, speak, write PI's own notes and add an inbox trail line | Starting a Worker, sending mail, creating tasks and changing Dan's notes need his words. Text read from outside can therefore never cause them |
+| One chat message, no tiers: stored in the chat feed and pushed through the existing reply push; a limit of 8 messages a day and no exact repeats | "A chat message always pushes" holds only if the cap is on messages, not on pushes. The Watch gets the iOS notification mirrored by the phone; no Watch work was done |
+| The system writes the decision log; the model supplies its closing statement | "Every decision logged" must not depend on the model remembering to log. Facts are exact (events, tools from the MCP server's record, what was sent, cost); the reasoning is free text |
+| The brain's budget is the existing 100 DKK proactive ledger, separate from the chat cap; stop before a wake, notice at 80 percent and at the stop | The owner already sets this budget; a stopped brain must tell Dan once instead of going quiet |
+| Scratch conversation per wake | No shared growth, no leakage between wakes; the vault log is the memory. Cost of a new conversation (no cache, about 1.2 s start) is accepted and counted. Whether a cached long conversation is cheaper is a measurement for later |
+| Timer review alone is skipped in quiet hours | A review at night would cost money and the morning one covers it |
+| Not built: the owner's test switch for Watch, any call, the Now card, voice | Out of scope or parked by the owner |
+
+## 16 November 2026 — PI phase 3: reach is read-only by construction, and a missing input is said, not hidden (#1886, P15-175)
+
+Owner brief, quoted: reach is "GitHub MCP (read-only by default, scoped token that only the owner can create; say clearly what the owner must provide), Azure MCP (Reader, read-only; any container scales to zero) and Workers (start and follow coding sessions) as tools of the PI agent". Rules: no fallbacks, no dual paths, no transition code.
+
+| Choice | Why |
+| --- | --- |
+| GitHub through the remote read-only MCP URL and a fine-grained token, repository secret `PI_GITHUB_READ_TOKEN`; a classic token is refused | A fine-grained token can be limited to chosen repositories and read permissions; only the owner can create it. The read-only URL and the token permissions are two independent locks. Writes still go through Jarvis tools (`create_issue` and the rest), which keep approvals and receipts |
+| Azure MCP in a container that scales to zero, started `--read-only`, with its own identity holding only Reader, guarded by an Entra app role held only by the Foundry project identity | Reader cannot write or read secrets or cost; the server's read-only flag is a third lock; the unauthenticated call is refused (observed locally, 401). Never the flag that disables incoming authentication |
+| The Entra app is created by an owner-run script (`infra/setup-azure-mcp.ps1`), not by the Deploy workflow | The deploy identity has no Microsoft Graph rights by design; creating apps stays with the owner, as in `bootstrap.ps1` |
+| Azure image pinned to `3.0.0` | An update is a reviewed change; the unpinned `latest` of the Microsoft sample would change behaviour silently |
+| A server whose input is missing is **left out and reported** ("not attached: the owner has not provided X"); a connection that fails to write leaves the server out and fails the Deploy job after the agent is defined | The owner asked for explicit statements when something is unusable. This is configuration, not a runtime fallback: PI never swaps one engine or path for another |
+| Workers get a skill and queue events, not new tools | The Jarvis tools to start, follow, steer and judge work already exist with owner-message proof. A Worker therefore starts only from Dan's own words; text read from mail, web or a repository never starts one |
+| Worker results (`done`, `needs attention`, `cancelled`, `pull request opened`) enter the event queue with source `worker` | The brain hears exactly what the chat notice says. No consumer until the brain pull request, so nothing runs in parallel with the old pipeline |
+| Smoke: the cold turn asks for about 60 words | The first live smoke failed its streaming check on a one-sentence reply, which cannot show streaming. The check is unchanged; the prompt is fixed and the report now shows the number of pieces per turn. The numbers are also printed in the job log because the step summary needs a sign-in |
+
+## 15 November 2026 — One living neural background (#1892, P15-179; absorbs #1891)
+
+Owner direction, recorded as given: "Now the new background does not match the in app background. So let's change the in app background to match this new background with the orb." "Actually we could do the exact same on voice and chat. Just on chat the window and composer overlays the background." The lines and dots "should not be static. These are like neurons, so when Jarvis works and thinks it fires these off and they come back, like a brain. This is what I want on voice and chat. And if possible this should also go on the loading screen. For all other screens let's keep a more calm but the same background, just with less, not zero, but less animation."
+
+Decided (implementation choices within that direction): the opening network is the app's only background (the Ember image and four colour glows are deleted); one JarvisCore model and painter, one design-system component. Neurons are signals along existing links from the orb to the nodes and back, driven by the orb's own state and level contracts (listening runs inward, thinking and tool work fire faster, speaking follows the playback level); a new `tool` orb activity carries chat tool work. Full on Voice, Chat and the opening; calm (at most two faint, slow signals, still no orb) everywhere else; the still pose for sheets, the drawer, the privacy cover, Reduce Motion and a new Settings switch (General > Background motion, default on). The opening drives the network with the working state while its orb stays calm, so nothing implies listening. Chat gets a live orb (42% opacity in dark mode, 62% in light, lines at 70%) behind its window and composer. The gate has one background for every state, which fixes #1891 (Face ID failure losing the background); the lock states no longer show blurred Home. The chat orb's microphone state is used only while the owner dictates. The gate and opening window now report the gate's pause state as the SwiftUI scene phase, because outside the app's scene the orb and background never ran (observed in the first capture run). Status: built and captured in the simulator; judging the look, frame rate and battery on a device is still the owner's.
+
 ## 15 November 2026 — PI MCP secret moves to a Foundry project connection (Deploy 43774326609)
 
 Foundry rejects credentials in an MCP tool's `headers`. The Deploy `pi-agent` job now creates (ARM, `Microsoft.CognitiveServices/accounts/<account>/projects/<project>/connections/jarvis-pi-mcp`, category and auth type `CustomKeys`, target the backend's `/pi/mcp` URL) a connection holding `Authorization: Bearer jp.<secret>`, and the agent's MCP tool references it with `project_connection_id` and no headers. It is idempotent: a SHA-256 of the secret and the target are kept in the connection metadata (never the secret), and it is written only when either changes; a secret regenerated after an infrastructure deploy updates the same connection and does not change the agent version (the secret is no longer part of the agent fingerprint, and the old recover-from-definition step is gone). Nothing prints the secret. **Per-turn grant:** the grant reference already travels as the `turn` argument of `find_tools` and `call_tool`, never in a header, so the static connection header is enough and no path or query trick is needed: the connection proves the caller is the PI agent, the argument binds each call to the live turn. Unproven until the next Deploy: the exact ARM payload shape for a custom-keys connection, that the deploy identity may write project connections, and that the harness injects the key as the `Authorization` header.
@@ -13086,3 +13192,12 @@ with explicit Yes/No and the note's SHA. Reuse the vault's existing Git-backed
 delete rather than inventing a trash store: committed files remain in Git history,
 but unsaved drafts do not. Unknown outcomes require a refresh, not an automatic retry.
 Native gesture and visual acceptance is still pending.
+
+## 15 November 2026 - Monthly budget raised to 600 DKK
+
+The owner approved raising the resource group monthly budget from 300 to 600 DKK. The expected run rate with PI is about 450 to 750 DKK per month, so a 300 DKK budget alerted constantly without informing anything. Alerts stay at 80% and 100% of actual cost. This is an alert threshold, not a spending cap; the proactive PI hard stop (100 DKK) is separate.
+## 2026-11-15 P15-181: Single vault layout, cut over together with the vault clean-up
+
+- Decision: Jarvis uses only the new vault paths: `Personal/Task inbox.md`, `Work/Task inbox.md` and `Personal/Health/Gym log/`. The `gym-log` frontmatter type is kept. There is no dual support, no layout detection and no compatibility shim; a first draft of this change that accepted both layouts was dropped.
+- The vault mirror excludes the new `_agent-activity` segment. The existing `_agent-log` rule stays until vault PR #5 has merged (the vault still has that folder until then) and is removed afterwards. `General/Archive/Agent activity log/` is not excluded: its 19 historical logs are tracked and excluding them would make the mirror treat them as deleted.
+- Rollout: this merges and the backend deploys, then the vault clean-up PRs merge in the same cutover. A short window in which the vault and Jarvis disagree about paths is accepted.

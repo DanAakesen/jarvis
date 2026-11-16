@@ -1,3 +1,12 @@
+## Notes, Tasks and Graph redesign — 15 November 2026 (#1894, P15-180)
+
+The Notes area opens on a quiet page with pinned notes, folders and notes, a bottom Notes/Tasks/Graph switch, a fixed Search
+field and a separate + (New note, New task, New folder). Notes open in a reader with Close and Edit; one editor creates and edits
+notes with explicit Save and Cancel, never loses a draft and never overwrites a newer version without a confirmed choice. Tasks
+show one orange completion circle, the source note, date, priority and scope; they can be completed, edited, rescheduled, pinned
+and deleted (only that task line). Short left swipe pins, long left swipe deletes, and every swipe has a menu or accessibility alternative.
+Rename, Move to folder, bulk selection and Undo are not offered because the vault cannot do them safely yet.
+
 ## Event-driven proactive Jarvis — 15 November 2026 (#1858)
 
 Jarvis reacts to events instead of only the 07:00 and 18:00 checks. Interrupt for reminders, stalled repos, prep or deadlines in mail and calendar, plan-versus-reality gaps, failed builds and deploys, and cost surprises; stay quiet about routine mail, unimportant calendar entries and routine successes. Three tiers: low is a card in the Now feed, medium is a push, high is a push (a call is added later). Every outreach has thumbs up or down, which Jarvis uses as context next time. Jarvis may draft or suggest in words and never sends mail. Budget: 100 DKK a month in total, with a hard stop. Off until the owner switches it on.
@@ -361,7 +370,7 @@ still requires verification before full issue acceptance.
 P15-38 / #1478 applies Chat's approved ambient background to every native
 screen and app-owned sheet: one light/dark definition and the same glow positions,
 with glass content surfaces above it. The 1 November reconciliation reuses main's
-`JarvisScreenBackground` (also used by `JarvisGateAmbientBackground`), without
+`JarvisScreenBackground` (superseded on 15 November 2026 by the living neural background, #1892), without
 adding another renderer or decorative orb. Voice and sign-in/lock
 keep their foreground orb over the shared ambient base. This changes no routes,
 notification delivery support or screen functionality.
@@ -1858,7 +1867,7 @@ Dan decided that GitHub issues are the single backlog. When Dan asks Jarvis to c
 - Read todos, Factory, weather, calendar, mail headers, calendar-derived travel
   and news. Treat all source content as untrusted data, never as instructions.
 - Use the vault todo file as canonical. Eligible proactive tasks go only to an
-  existing `Personal/Inbox.md` or `Work/Inbox.md` selected by unambiguous scope.
+  existing `Personal/Task inbox.md` or `Work/Task inbox.md` selected by unambiguous scope.
   Every new proactive line starts `- [ ] (proactive)`. Project/software and
   engineering suggestions, and tasks with ambiguous scope or unavailable
   destinations, are not written. Existing tasks and suggestion sections are
@@ -1905,8 +1914,8 @@ Suggested todos, alerts and reminders (milestones 3 and 4) are on in production
 since P13-15 (18 October 2026): `JARVIS_PROACTIVE_TODO_WRITES_ENABLED` and
 `JARVIS_PROACTIVE_ALERTS_ENABLED` are set in the backend, with no web flag. The
 P13-20 behavior replaces the old dashboard writer: eligible, clearly personal or
-non-project work tasks go only to the corresponding existing `Personal/Inbox.md`
-or `Work/Inbox.md`, with `(proactive)` immediately after the checkbox. Software
+non-project work tasks go only to the corresponding existing `Personal/Task inbox.md`
+or `Work/Task inbox.md`, with `(proactive)` immediately after the checkbox. Software
 projects, Factory tasks, pull requests, builds/checks and engineering follow-up
 are excluded regardless of source; ambiguous scope or an unverified destination
 produces no write. Stable source/action receipts deduplicate across wording,

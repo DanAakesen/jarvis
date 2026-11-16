@@ -34,6 +34,33 @@ final class JarvisClientTransportTests: XCTestCase {
                        ["path": "Personal/example.md", "sha": sha])
     }
 
+    func testSaveConflictCarriesTheLatestVersionAndTaskDeleteSendsExactIdentity() async throws {
+        let latest = String(repeating: "c", count: 40)
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 409, body: ["error": "changed", "currentSha": latest, "content": "# Newer"])),
+            .response(HTTPResponse(statusCode: 204)),
+        ])
+        let client = JarvisNotesClient(client: try makeClient(transport: transport))
+        do {
+            _ = try await client.saveNote(path: "Personal/example.md", content: "# Mine", sha: String(repeating: "a", count: 40))
+            XCTFail("Expected conflict")
+        } catch {
+            XCTAssertEqual(error as? JarvisNotesClientError, .noteConflict(currentSha: latest, content: "# Newer"))
+        }
+        let task = VaultTask(
+            id: String(repeating: "1", count: 64), text: "Pay rent", done: false, dueDate: nil, dueTime: nil, dueAt: nil,
+            priority: .normal, path: "Personal/Inbox.md", line: 3, heading: nil, version: String(repeating: "2", count: 64)
+        )
+        try await client.deleteTask(task)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests[1].method, .delete)
+        XCTAssertEqual(requests[1].url.path, "/api/vault/tasks")
+        let body = try XCTUnwrap(requests[1].body)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["line"] as? Int, 3)
+        XCTAssertEqual(object["text"] as? String, "Pay rent")
+    }
+
     func testNoteDeletionRejectsUnsafePathAndReportsConflict() async throws {
         let transport = FakeHTTPTransport([.response(jsonResponse(status: 409, body: ["error": "changed"]))])
         let client = JarvisNotesClient(client: try makeClient(transport: transport))
@@ -255,6 +282,22 @@ final class JarvisClientTransportTests: XCTestCase {
             "idleExpiresAt": "2030-01-01T00:00:00.000Z",
             "absoluteExpiresAt": "2030-01-20T00:00:00.000Z",
         ]
+    }
+
+    func testGymLogNotesLiveOnlyUnderPersonalHealth() async throws {
+        let utc = TimeZone(identifier: "UTC")!
+        XCTAssertEqual(JarvisGymLogNote.parse(path: "Personal/Health/Gym log/2026-11-16-1000-legs.md", timeZone: utc)?.session, .legs)
+        XCTAssertNil(JarvisGymLogNote.parse(path: "Personal/Gym log/2026-11-16-1000-legs.md", timeZone: utc))
+
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 201, body: [
+            "path": "Personal/Health/Gym log/2026-11-16-1000-legs.md", "commit": String(repeating: "c", count: 40),
+            "url": "https://github.com/example/vault/blob/master/note.md",
+        ]))])
+        let store = JarvisVaultGymLogStore(client: JarvisNotesClient(client: try makeClient(transport: transport)), timeZone: utc)
+        try await store.save(JarvisGymLogEntry(performedAt: Date(timeIntervalSince1970: 1_794_823_200), session: .legs))
+        let requests = await transport.recordedRequests()
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests.first?.body)) as? [String: String])
+        XCTAssertEqual(body["path"], "Personal/Health/Gym log/2026-11-16-1000-legs.md")
     }
 
     private func makeClient(
