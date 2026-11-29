@@ -265,7 +265,7 @@ struct JarvisHealthCards<Lifts: View>: View {
     @ViewBuilder private func trainingMetrics(_ counts: String, _ rows: [[String: JSONValue]], _ readable: Bool) -> some View {
         JarvisHealthHeroStat(value: counts, title: counts.replacingOccurrences(of: " / ", with: " of ") + " workouts completed", tint: accent)
         JarvisHealthHeroStat(value: recordedTotal(rows, energy: false, readable: readable), title: "Workout minutes")
-        JarvisHealthHeroStat(value: recordedTotal(rows, energy: true, readable: readable), title: "Active kcal burned", tint: secondary)
+        JarvisHealthHeroStat(value: recordedTotal(rows, energy: true, readable: readable), title: "Workout kcal", tint: secondary)
     }
 
     private func recordedTotal(_ rows: [[String: JSONValue]], energy: Bool, readable: Bool) -> String {

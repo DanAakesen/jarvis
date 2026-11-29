@@ -166,6 +166,11 @@ struct ContentView: View {
                   atStart == (palette.primaryHex, palette.secondaryHex) else { return }
             result.value?.applyNativePalette()
         }
+        .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
+            guard scenePhase == .active, !fixtureMode, let healthClient,
+                  [.chat, .voice, .health].contains(navigation.currentDestination) else { return }
+            await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
+        }
         .onDisappear { workspaceRuntime.resetSession() }
         .task(id: scenePhase != .background && (navigation.currentDestination == .chat || navigation.currentDestination == .voice)) {
             guard scenePhase != .background, navigation.currentDestination == .chat || navigation.currentDestination == .voice,
