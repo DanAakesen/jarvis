@@ -14,14 +14,14 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 | Delivery | State |
 | --- | --- |
-| TestFlight | Apple confirmed **147** internally on 27 November, including the initial CarPlay dashboard and embedded Watch app. **148** is the #2124 upload; use it once its Apple receipt confirms internal availability. Neither establishes device acceptance. |
-| Merged · [#2124](https://github.com/DanAakesen/jarvis/pull/2124) | CarPlay tabs and iPhone visuals, Training, foreground sync, Watch dictation, Upcoming and Gym widgets, and Proactive feedback are on `main`, not in 147. **Not accepted on device.** |
+| TestFlight **148** | Apple [confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46318133629) on 29 November at 23:30 Copenhagen time. The [signed archive](https://github.com/DanAakesen/jarvis/actions/runs/46316499256) verified the CarPlay entitlement and embedded Watch companion. |
+| [Release bundle #2124](https://github.com/DanAakesen/jarvis/pull/2124) | Build 148 includes the CarPlay tabs and iPhone visuals, Voice and Maps polish, Training and nutrition sync, Watch dictation, Upcoming and Gym widgets, compact period selectors and Proactive feedback. Device acceptance is pending. |
 | Mobile | Recorded device checks cover the drawer swipe, Obsidian table formatting, themes, Watch complications, iPhone Voice Thinking and windows, and Directions from a nearby result. Watch Voice testing is parked. |
-| Production | The #2124 Deploy applied the backend, infrastructure, web and legacy agent. PI provisioning and deterministic readiness passed; live conversation acceptance was skipped. |
+| Production | The [deployment for #2124](https://github.com/DanAakesen/jarvis/actions/runs/46314318224) passed PI provisioning and deterministic readiness. The billing reader and both report scopes are configured. The first scheduled cost notification still needs delivery confirmation. Live conversation acceptance was skipped. |
 
 ### Next steps and blockers
 
-Use TestFlight 147 for the device checks it contains. Wait for an Apple-confirmed build containing #2124 to check its native changes. Production checks depend on Deploy, not TestFlight.
+Use TestFlight 148 for the outstanding device checks below.
 
 1. **Daily core, Chat and Voice:** Check project status and the approved issue-to-worker flow; save a note, find it without refreshing and edit its title without changing its path; create a task, verify its reminder, then complete it; read workouts and lifts in Danish and English. On the bundle, check Training's session heart rate, daily calorie drill-down and All totals against workout energy. When logging food, save one meal and count it once. Check that foreground sync supplies active energy, then compare Nutrition Today with both channels: logged and remaining kcal, resting target, active kcal, deficit and protein still needed. Track parity in [#2012](https://github.com/DanAakesen/jarvis/issues/2012).
 2. **Voice and Watch:** Check iPhone call-state placement, caption scrolling and speakerphone, receiver and headset levels. On Watch, dictate short and long drafts, scroll Chat and tap the new Stop control; each transcript should appear once and stay unsent. Watch Voice remains parked; the scrolling Watch Home heading is unconfirmed.
