@@ -79,6 +79,7 @@ public struct JarvisWidgetEntry: Equatable, Sendable {
     public var language: JarvisAppLanguage
     public var composition: JarvisWidgetViewState<JarvisWidgetComposition> = .loading
     public var dayActivity: JarvisGymWidgetData.DayActivity?
+    public var staleDayActivityAt: Date?
     public var gym: JarvisWidgetViewState<JarvisGymWidgetData>
     public var factory: JarvisWidgetViewState<JarvisFactoryWidgetData>
     public var notes: JarvisWidgetViewState<JarvisNotesWidgetData>
@@ -157,8 +158,11 @@ public enum JarvisWidgetTimeline {
             )
             result.composition = JarvisWidgetPolicy.resolve(snapshot.composition, topic: .gym, generatedAt: \.generatedAt,
                                                            isEmpty: { _ in false }, now: date)
-            if let gym = snapshot.gym.value, calendar.isDate(gym.lastDay, inSameDayAs: date) {
+            let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,
+                                                  isEmpty: { $0.dayActivity == nil }, now: date)
+            if case let .content(gym, stale) = daily, calendar.isDate(gym.lastDay, inSameDayAs: date) {
                 result.dayActivity = gym.dayActivity
+                result.staleDayActivityAt = stale ? gym.generatedAt : nil
             }
             return result
         }

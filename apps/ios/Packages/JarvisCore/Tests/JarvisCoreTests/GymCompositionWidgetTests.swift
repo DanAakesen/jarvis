@@ -62,5 +62,11 @@ final class GymCompositionWidgetTests: XCTestCase {
         let midnight = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: today))
         let next = try XCTUnwrap(plan.entries.first { $0.date == midnight })
         XCTAssertNil(next.dayActivity)
+        XCTAssertNil(next.staleDayActivityAt)
+        var offline = snapshot
+        offline.gym.status = .offline
+        let cached = JarvisWidgetTimeline.plan(for: .snapshot(offline), topic: .gym, now: now, calendar: calendar)
+        XCTAssertEqual(cached.entries.first?.staleDayActivityAt, data.generatedAt)
+        XCTAssertEqual(cached.entries.first?.dayActivity, data.dayActivity)
     }
 }

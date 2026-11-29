@@ -112,6 +112,9 @@ struct JarvisGymMediumWidgetView: View {
                 footer("flame.fill", entry.dayActivity?.workoutKcal, "workout kcal", color: .orange)
             }
             .privacySensitive()
+            if let updated = entry.staleDayActivityAt {
+                JarvisWidgetFreshnessLine(text: "Activity \u{00B7} " + JarvisWidgetFormat.updated(updated, language: entry.language))
+            }
         }
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
