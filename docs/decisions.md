@@ -157,9 +157,9 @@ Dan reported Apple's **Voice Based Conversation** grant. Hands-free conversation
 
 Use PI for Chat and Voice and keep isolated tests separate. One engine prevents drift. Model-maintained, revisioned situation can go stale; its canonical sources still own the facts. Use the [cutover checklist](pi/cutover.md) before deleting legacy paths.
 
-### 15–17 November 2026 — Use the Vault for Loose Ends and keep the harness built-ins
+### 16 November 2026 — Keep one Vault layout and the harness built-ins
 
-- **Decision:** Keep durable Loose Ends notes in one Vault layout; capture, nudge and the rebuildable index are not new sources ([#1848](https://github.com/DanAakesen/jarvis/pull/1848), [#1896](https://github.com/DanAakesen/jarvis/pull/1896)). Keep harness built-ins; route GitHub and Azure through Jarvis MCP ([#1917](https://github.com/DanAakesen/jarvis/pull/1917), [#1915](https://github.com/DanAakesen/jarvis/pull/1915), [#1918](https://github.com/DanAakesen/jarvis/pull/1918)). A tool change needs its own evidence.
+Keep durable Loose Ends notes in the current Vault layout ([#1896](https://github.com/DanAakesen/jarvis/pull/1896)). Keep harness built-ins and route GitHub and Azure through Jarvis MCP ([#1917](https://github.com/DanAakesen/jarvis/pull/1917), [#1915](https://github.com/DanAakesen/jarvis/pull/1915), [#1918](https://github.com/DanAakesen/jarvis/pull/1918)). A tool change needs its own evidence.
 
 ## Open questions and proposals
 
@@ -179,5 +179,6 @@ The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance.
 The [October index](archive/decisions-index-2026-10.md) links to P7-23, the historical tool and Daily decisions, and the numbered decisions and learnings.
 
 <a name="daily-renamed-to-health"></a>
+<a name="1517-november-2026--use-the-vault-for-loose-ends-and-keep-the-harness-built-ins"></a>
 
-The [November index](archive/decisions-index-2026-11.md) links to the Daily rename and other November decisions.
+The [November index](archive/decisions-index-2026-11.md) links to the Daily rename, the original Inbox design and other November decisions.
