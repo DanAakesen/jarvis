@@ -14,28 +14,22 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 | Delivery | State |
 | --- | --- |
-| TestFlight **147** | [Apple confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46055170719). The [signed archive](https://github.com/DanAakesen/jarvis/actions/runs/46055170719) verified the CarPlay entitlement and embedded Watch companion. |
-| P15-213 · [Combined mobile release](https://github.com/DanAakesen/jarvis/pull/2094) | Dan confirmed the Health, Home, Calendar, Notes editing, Factory, Usage, Status, inline Proactive and red-theme checks on build 143. Build 145 includes shorter Home card footers, pinned notes below Schedule, Obsidian table spacing, Watch voice recovery and simpler Proactive preferences. Device confirmation remains open for the table and Watch fixes. |
-| Production | The [production deployment](https://github.com/DanAakesen/jarvis/actions/runs/46040812077) applied backend and PI changes from [#2118](https://github.com/DanAakesen/jarvis/pull/2118). Backend health and the scheduled Vault Mirror check passed. Live conversation acceptance was skipped. |
+| TestFlight **147** | Apple confirmed internal availability on 27 November. The signed archive verified the CarPlay entitlement and embedded Watch companion. Availability is not device acceptance. |
+| Mobile | Dan confirmed Health, Home, Calendar, Notes editing, Factory, Usage, Status, inline Proactive and red-theme checks on build 143. The restored drawer swipe passed on the iPhone simulator. The swipe, new Notes formatting and Obsidian table round-trip, and Watch call recovery are **not accepted on device**. |
+| Production | The latest Deploy passed PI provisioning and deterministic readiness, including backend health and the scheduled Vault Mirror check. It ran after the iPhone-only merge without rebuilding the backend image. Live conversation acceptance was skipped. |
 | Background PI | GitHub and weather provide context, not wake triggers. Vault notes and tasks supply review context. Live X search needs a provider credential and an explicit public search. Proactive push delivery still needs device confirmation. |
 | P15-214 · [Background instructions editor](https://github.com/DanAakesen/jarvis/pull/2099) | Backend deployed; the iPhone editor is **not accepted on device**. |
 | P15-215 · [Native CarPlay dashboard and Voice](https://github.com/DanAakesen/jarvis/pull/2104) | Signed and internally available, **not accepted on device**. |
 
 ### Next steps and blockers
 
-Verify in production: no weather-only wakes, at most one automatic forecast reservation per owner per Copenhagen day, and reuse only for the same unchanged calendar trip.
-
-Build 147 includes live Notes formatting and the neutral link and overflow icons. Open a note with a heading, highlight, checklist and table, edit a line, then tap Done and reopen it in Obsidian.
-
-The [iPhone simulator swipe test](https://github.com/DanAakesen/jarvis/actions/runs/46049780169) opened the drawer from Home and Notes and selected both destinations. Confirm the right-edge swipe on a physical iPhone running build 147. In Voice, swipe across a result to page it, then open the sidebar from above the result.
-
-Use the Apple-confirmed TestFlight build above for these device checks.
+Use the Apple-confirmed TestFlight build above for the device checks. Production weather gating still needs verification: no weather-only wakes, at most one automatic forecast reservation per owner per Copenhagen day, and reuse only for the same unchanged trip.
 
 1. **Daily core, Chat and Voice:** Check project status and the approved issue-to-worker flow; save, find and rename a note, then check its iPhone folder without refreshing; create a task, verify its reminder, then complete it; read workouts and lifts in Danish and English. When logging food, save one meal and count it once. Compare Nutrition Today with Chat and Voice: logged and remaining kcal, resting target, active kcal, deficit and protein still needed. Track parity in [#2012](https://github.com/DanAakesen/jarvis/issues/2012).
 2. **Voice and Watch:** Dan confirmed iPhone Thinking during a lookup. Compare speakerphone, receiver and headset volume. Check caption scroll, centre swipes, expansion, scroll edges and a full-day chart in a window. On Watch, dictate short and long drafts; each Stop inserts text once. On Watch, repeat a weather lookup with the phone locked and nearby, then check a second audible reply, interruption and saved history.
 3. **Maps:** Ask for a named store nearby; expect a matching local business or an explicit no-match result. For a business with no nearby match, ask for the nearest and check a match and Directions beyond 10 km. A completed lookup should still report its result if reply writing fails. Compare the spoken departure estimate with the map card for an addressed event and a ten-minute buffer.
 4. **Proactive:** Verify an ordinary Inbox follow-up against its linked card and check device delivery separately. See [Inbox acceptance](docs/inbox-loop/acceptance.md) for event-covered slots. **Show me fewer like this** is an approved follow-up, not in the current build.
-5. **Notes:** Save an existing Jarvis table between two paragraphs. Open the same note in Obsidian and verify it shows a grid with the following paragraph outside it.
+5. **Notes and navigation:** Edit a note with a heading, highlight, checklist and a table between paragraphs. Tap Done and reopen it in Obsidian; the table should render as a grid with the following paragraph outside it. Check right-edge drawer swipes from Home and Notes and left-edge Back on a pushed page. In Voice, page across a result, then open the drawer from above it.
 6. **Appearance and Watch Home:** Check the remaining orb themes, finish and glow save/reset, per-card colours, tinted complications and the heading when scrolling Watch Home. Dan confirmed true red in light and dark, the Watch colour after reconnecting and the composer plus-menu icons.
 
 On a head unit, filter the schedule, expand a pinned note and complete a task. Start Voice, check that replies use car audio, mute and unmute, reconnect, then end the call and verify that the dashboard returns. On iPhone, edit proactive preferences, reopen the page and verify the saved text.
@@ -64,7 +58,7 @@ Issues stay open until the owner accepts the result, even when the implementatio
 | [#2011](https://github.com/DanAakesen/jarvis/issues/2011) — proactive companion | Verify a suggestion from an eligible review, its linked evidence and delivery to the device. |
 | [#2005](https://github.com/DanAakesen/jarvis/issues/2005) — Notes titles | Rename an existing note, then verify the saved title in Notes, Pinned, the reader and links. Editing an existing title is **not accepted on device**. |
 | [#2010](https://github.com/DanAakesen/jarvis/issues/2010) — truthful Chat status | In ordinary PI Chat, a working reply must not show Failed; check failure, cancellation and supersession separately. Verify **Test a reply** reports its selected runtime's outcome. Both are **not accepted on device**. |
-| [#2111](https://github.com/DanAakesen/jarvis/issues/2111) — iPhone sidebar swipe | Reported broken. Verify right-edge swipes open the sidebar and left-edge Back still works on a pushed page. **Not accepted on device.** |
+| [#2111](https://github.com/DanAakesen/jarvis/issues/2111) — iPhone sidebar swipe | Fix shipped in 147; the simulator opened the drawer from Home and Notes and selected both destinations. Verify both edge gestures on iPhone. **Not accepted on device.** |
 | [#2026](https://github.com/DanAakesen/jarvis/issues/2026) — iPhone Chat typing | Check rapid typing in a conversation with 100+ messages, focus, keyboard dismissal and draft retention. |
 | [#2007](https://github.com/DanAakesen/jarvis/issues/2007), [#2008](https://github.com/DanAakesen/jarvis/issues/2008) — Proactive and Voice controls | Verify the new inline Proactive flow and iPhone Voice activity, controls and scrolling. Both remain open for device acceptance. |
 | [#2006](https://github.com/DanAakesen/jarvis/issues/2006) — Watch reliability | Dictation after Stop, call startup, audible replies and saved-turn recovery are **not accepted on device**. |
