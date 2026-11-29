@@ -68,7 +68,7 @@ Circular complications draw their symbols and task count on a clear background. 
 
 ## CarPlay
 
-Use Apple's native list and voice templates. Image cards switch filters and notes expand in place. Talk shows the actual call state and animates unless Reduce Motion is on. End returns to the dashboard. CarPlay sets layout and text limits.
+Use native Schedule, Notes and Tasks tabs. Each list starts with the shared Voice orb and two filter buttons. The selected filter has a filled accent symbol. Schedule gives time and place, Notes opens on Pinned and expands individual excerpts, and Tasks opens on Work with overdue items first. Voice uses the shared animated lattice for each actual call state and a still pose with Reduce Motion. End uses a red handset and returns to the selected tab. Apple controls the tab highlight, button surfaces and text colors. Builds using the iOS 27 SDK can also show the quiet neural backdrop on iOS 27.
 
 ## Acceptance
 

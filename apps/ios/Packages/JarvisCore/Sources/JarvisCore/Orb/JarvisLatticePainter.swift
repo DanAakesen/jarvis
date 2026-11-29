@@ -10,6 +10,7 @@ public struct JarvisLatticeOrbView: View {
     let isStatic: Bool
     let isPaused: Bool
     let adaptsToLowPower: Bool
+    let snapshot: JarvisOrbFrame?
     let palette: JarvisPaletteSelection?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -22,8 +23,9 @@ public struct JarvisLatticeOrbView: View {
     /// (Low Power Mode, the Simulator), for the orb that sits behind every page.
     public init(
         activity: JarvisOrbActivity, isStatic: Bool = false, isPaused: Bool = false, adaptsToLowPower: Bool = false,
-        palette: JarvisPaletteSelection? = nil
+        palette: JarvisPaletteSelection? = nil, snapshot: JarvisOrbFrame? = nil
     ) {
+        self.snapshot = snapshot
         self.activity = activity
         self.isStatic = isStatic
         self.isPaused = isPaused
@@ -38,7 +40,9 @@ public struct JarvisLatticeOrbView: View {
         return GeometryReader { proxy in
             let side = min(proxy.size.width, proxy.size.height)
             Group {
-                if isStatic || reduceMotion {
+                if let snapshot {
+                    orb(frame: snapshot, side: side, colors: colors)
+                } else if isStatic || reduceMotion {
                     orb(frame: clock.frame(at: nil, activity: activity), side: side, colors: colors)
                 } else {
                     TimelineView(.animation(minimumInterval: frameInterval, paused: isPaused || scenePhase != .active)) { timeline in

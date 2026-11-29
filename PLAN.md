@@ -19,7 +19,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | Production | The latest Deploy passed PI provisioning and deterministic readiness, including backend health and the scheduled Vault Mirror check. It ran after the iPhone-only merge without rebuilding the backend image. Live conversation acceptance was skipped. |
 | Background PI | GitHub and weather provide context, not wake triggers. Vault notes and tasks supply review context. Live X search needs a provider credential and an explicit public search. Proactive push delivery still needs device confirmation. |
 | P15-214 · [Background instructions editor](https://github.com/DanAakesen/jarvis/pull/2099) | Backend deployed; the iPhone editor is **not accepted on device**. |
-| P15-215 · [Native CarPlay dashboard and Voice](https://github.com/DanAakesen/jarvis/pull/2104) | Signed and internally available, **not accepted on device**. |
+| P15-215 · [Native CarPlay dashboard and Voice](https://github.com/DanAakesen/jarvis/pull/2104) | Build 147 shipped the initial dashboard. Native tabs, contextual rows and the shared orb redesign are local. Head-unit acceptance is pending. |
 
 ### Next steps and blockers
 

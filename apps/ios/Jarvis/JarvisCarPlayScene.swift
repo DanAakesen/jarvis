@@ -7,10 +7,23 @@ import SwiftUI
 /// CarPlay owns the template layout. The phone and car use the same authenticated clients and call.
 @available(iOS 26.4, *)
 @MainActor
-final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate, CPInterfaceControllerDelegate {
+final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate, CPInterfaceControllerDelegate, CPTabBarTemplateDelegate {
     private weak var carScene: CPTemplateApplicationScene?
     private weak var controller: CPInterfaceController?
-    private var dashboard: CPListTemplate?
+    private var dashboard: CPTabBarTemplate?
+    private enum Tab: String, CaseIterable {
+        case schedule = "Schedule", notes = "Notes", tasks = "Tasks"
+        var symbol: String {
+            switch self {
+            case .schedule: "calendar"
+            case .notes: "note.text"
+            case .tasks: "checklist"
+            }
+        }
+    }
+    private var lists: [Tab: CPListTemplate] = [:]
+    private var previews: [String: [String]] = [:]
+    private var previewLoad: Task<Void, Never>?
     private var voiceTemplate: CPVoiceControlTemplate?
     private let voice = VoiceScreenModel.shared
     private var client: JarvisNotesClient?
@@ -19,14 +32,14 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     private var notes: [VaultNoteSummary] = []
     private var tasks: VaultTaskList?
     private var events: [JarvisTodayCalendarEntry] = []
-    private var artwork: [String: UIImage] = [:]
+    private var shortcutOrb: UIImage?
     private var calendarStatus: String?
     private var noteStatus: String?
     private var taskStatus: String?
     private var expanded: [String: [String]] = [:]
     private var later = false
     private var recent = false
-    private var scope: VaultTaskScope?
+    private var scope: VaultTaskScope = .work
     private var taskLimit = 3
     private var noteLimit = 3
     private var scheduleLimit = 3
@@ -35,10 +48,17 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         carScene = scene
         controller = interfaceController
         interfaceController.delegate = self
-        let root = CPListTemplate(title: "Jarvis", sections: [])
+        let templates = Tab.allCases.map { tab in
+            let list = CPListTemplate(title: tab.rawValue, sections: [])
+            list.tabTitle = tab.rawValue
+            list.tabImage = UIImage(systemName: tab.symbol)
+            lists[tab] = list
+            return list
+        }
+        let root = CPTabBarTemplate(templates: templates)
+        root.delegate = self
         dashboard = root
-        root.leadingNavigationBarButtons = [CPBarButton(title: "Talk to Jarvis") { [weak self] _ in self?.startVoice() }]
-        root.trailingNavigationBarButtons = [CPBarButton(title: "Quick actions") { [weak self] _ in self?.quickActions() }]
+        updateShortcuts()
         NotificationCenter.default.addObserver(self, selector: #selector(accountAccessChanged), name: .jarvisAccountAccessChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(revoked), name: .jarvisSessionRevoked, object: nil)
         interfaceController.setRootTemplate(root, animated: false) { [weak self] success, _ in
@@ -53,7 +73,8 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         NotificationCenter.default.removeObserver(self)
         carScene = nil
         controller = nil
-        artwork = [:]
+        shortcutOrb = nil
+        lists.removeAll()
         dashboard = nil
         clearData()
         endVoice()
@@ -82,6 +103,11 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         } else { startVoice(startIfIdle: false) }
     }
 
+    func tabBarTemplate(_ tabBarTemplate: CPTabBarTemplate, didSelect selectedTemplate: CPTemplate) {
+        if selectedTemplate === lists[.notes] { loadVisiblePreviews() }
+        else { previewLoad?.cancel() }
+    }
+
     func templateDidDisappear(_ aTemplate: CPTemplate, animated: Bool) {
         guard aTemplate === voiceTemplate, controller?.presentedTemplate !== aTemplate else { return }
         endVoice()
@@ -102,6 +128,8 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         load?.cancel()
         load = nil
         client = nil
+        previewLoad?.cancel()
+        previews.removeAll()
         notes = []
         events = []
         tasks = nil
@@ -123,6 +151,8 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         noteStatus = "Loading notes…"
         events = []
         tasks = nil
+        previewLoad?.cancel()
+        previews.removeAll()
         notes = []
         expanded = [:]
         render()
@@ -157,6 +187,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 try Task.checkCancellation()
                 notes = value
                 noteStatus = nil
+                loadVisiblePreviews()
             } catch { if Task.isCancelled { return }; noteStatus = Self.errorText(error, for: "notes") }
             render()
         }
@@ -188,8 +219,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     }
 
     private func render() {
-        guard let dashboard else { return }
-        let filters = [later ? "Later" : "Today", recent ? "Recent" : "Pinned", scope?.rawValue.capitalized ?? "All"]
+        guard dashboard != nil else { return }
         let groups = tasks.map { JarvisNotesLogic.taskGroups($0.items, today: $0.today) }
         var schedule: [(key: String, item: CPListItem)] = []
         let dateKey = DateFormatter()
@@ -199,7 +229,8 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         for event in events {
             let time = event.allDay == true ? "All day" : event.start.formatted(date: .omitted, time: .shortened)
             let label = later ? event.start.formatted(date: .abbreviated, time: .omitted) + " · " + time : time
-            schedule.append((dateKey.string(from: event.start), row(event.title, label) { [weak self] in
+            let detail = [label, event.location].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            schedule.append((dateKey.string(from: event.start), row(event.title, detail) { [weak self] in
                 self?.eventDetails(event, label: label)
             }))
         }
@@ -210,14 +241,14 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         if schedule.count > scheduleLimit {
             scheduleRows.append(row("Show more schedule items") { [weak self] in self?.scheduleLimit += 3; self?.render() })
         }
-        if let calendarStatus { scheduleRows.append(row(calendarStatus)) }
-        if let taskStatus { scheduleRows.append(row(taskStatus)) }
+        if let calendarStatus { scheduleRows.append(statusRow(calendarStatus)) }
+        if let taskStatus { scheduleRows.append(statusRow(taskStatus)) }
         if scheduleRows.isEmpty { scheduleRows = [row("Nothing scheduled")] }
 
         var noteRows: [CPListItem] = []
         for note in notes.prefix(noteLimit) {
             let excerpt = expanded[note.path]
-            let item = row(note.title, note.directory) { [weak self] in
+            let item = row(note.title, previews[note.path]?.first ?? note.directory) { [weak self] in
                 self?.toggleNote(note)
             }
             item.setAccessoryImage(UIImage(systemName: excerpt == nil ? "chevron.down" : "chevron.up"))
@@ -226,81 +257,94 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 for line in excerpt { noteRows.append(row(line)) }
             }
         }
-        if let noteStatus { noteRows.append(row(noteStatus)) }
+        if let noteStatus { noteRows.append(statusRow(noteStatus)) }
         if notes.count > noteLimit {
-            noteRows.append(row("Show more notes") { [weak self] in self?.noteLimit += 3; self?.render() })
+            noteRows.append(row("Show more notes") { [weak self] in self?.noteLimit += 3; self?.render(); self?.loadVisiblePreviews() })
         }
         if noteRows.isEmpty { noteRows = [row(recent ? "No recent notes" : "No pinned notes")] }
 
         let open = groups.map { $0.overdue + $0.today + $0.upcoming + $0.noDate } ?? []
-        let filtered = open.filter { scope == nil || scope == $0.scope }
+        let filtered = open.filter { scope == $0.scope }
         var taskRows = filtered.prefix(taskLimit).map(taskRow)
         if filtered.count > taskLimit {
             taskRows.append(row("Show more tasks", "\(filtered.count - taskLimit) more") { [weak self] in
                 self?.taskLimit += 3; self?.render()
             })
         }
-        if let taskStatus { taskRows.append(row(taskStatus)) }
+        if let taskStatus { taskRows.append(statusRow(taskStatus)) }
         if taskRows.isEmpty { taskRows = [row("No open tasks")] }
-        let names = ["Schedule", "Notes", "Tasks"]
-        let firstItems = [scheduleRows.first?.text, noteRows.first?.text, taskRows.first?.text]
-        let cards = names.indices.map { index in
-            CPListImageRowItemCardElement(image: cardArtwork(names[index]), showsImageFullHeight: true,
-                title: names[index] + " · " + filters[index], subtitle: firstItems[index],
-                tintColor: UIColor(JarvisDesignTokens.primaryAccent))
-        }
-        let tiles = CPListImageRowItem(text: nil, cardElements: cards, allowsMultipleLines: true)
-        tiles.listImageRowHandler = { [weak self] _, index, done in
-            self?.filterCard(index)
-            done()
-        }
-        dashboard.updateSections([
-            CPListSection(items: [tiles]),
-            CPListSection(items: scheduleRows, header: "Schedule · " + filters[0], sectionIndexTitle: nil),
-            CPListSection(items: noteRows, header: "Notes · " + filters[1], sectionIndexTitle: nil),
-            CPListSection(items: taskRows, header: "Tasks · " + filters[2], sectionIndexTitle: nil)
-        ])
+        if let choice = trackingChoice(for: nil) { scheduleRows.append(row(choice.0, action: choice.1)) }
+        lists[.schedule]?.updateSections([CPListSection(items: scheduleRows)])
+        lists[.notes]?.updateSections([CPListSection(items: noteRows)])
+        lists[.tasks]?.updateSections([CPListSection(items: taskRows)])
     }
 
-    private func cardArtwork(_ name: String) -> UIImage {
-        if let cached = artwork[name] { return cached }
-        guard let image = UIImage(named: "Car" + name) else { return UIImage() }
-        let maxSize = CPListImageRowItemCardElement.maximumFullHeightImageSize
-        let ratio = min(maxSize.width / image.size.width, maxSize.height / image.size.height)
-        let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
-        guard size.width > 0, size.height > 0 else { return image }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = max(1, controller?.carTraitCollection.displayScale ?? 1)
-        let result = UIGraphicsImageRenderer(size: size, format: format).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
-        }
-        artwork[name] = result
-        return result
+    private func statusRow(_ status: String) -> CPListItem {
+        if status.contains("retry") { return row(status) { [weak self] in self?.refresh() } }
+        return row(status)
     }
 
-    private func filterCard(_ index: Int) {
-        switch index {
-        case 0: later.toggle(); scheduleLimit = 3; refresh()
-        case 1: recent.toggle(); noteLimit = 3; refresh()
-        case 2:
-            let options: [(String, VaultTaskScope?)] = [("All", nil), ("Work", .work), ("Personal", .personal)]
-            actions("Tasks", nil, options.map { title, choice in
-                (title, { [weak self] in self?.scope = choice; self?.taskLimit = 3; self?.render() })
-            })
-        default: break
+    private func updateShortcuts() {
+        if shortcutOrb == nil {
+            let renderer = ImageRenderer(content: JarvisOrb(activity: .listening, size: 60, isStatic: true))
+            renderer.scale = max(1, controller?.carTraitCollection.displayScale ?? 2)
+            shortcutOrb = renderer.uiImage?.withRenderingMode(.alwaysOriginal)
+        }
+        for (tab, list) in lists {
+            let voiceButton = CPGridButton(titleVariants: ["Voice"], image: shortcutOrb ?? UIImage(systemName: "mic.fill")!) { [weak self] _ in
+                self?.startVoice()
+            }
+            let options: [(String, String, Bool)]
+            switch tab {
+            case .schedule: options = [("Today", "calendar.circle", !later), ("Later", "clock", later)]
+            case .notes: options = [("Pinned", "pin", !recent), ("Recent", "clock", recent)]
+            case .tasks: options = [("Work", "briefcase", scope == .work), ("Personal", "person", scope == .personal)]
+            }
+            let filters = options.enumerated().map { index, option in
+                let (name, symbol, selected) = option
+                let source = UIImage(systemName: selected ? symbol + ".fill" : symbol)!
+                let image = selected ? source.withTintColor(UIColor(JarvisDesignTokens.primaryAccent), renderingMode: .alwaysOriginal) : source
+                return CPGridButton(titleVariants: [name], image: image) { [weak self] _ in
+                    guard let self, !selected else { return }
+                    switch tab {
+                    case .schedule: later = index == 1; scheduleLimit = 3; refresh()
+                    case .notes: recent = index == 1; noteLimit = 3; refresh()
+                    case .tasks: scope = index == 1 ? .personal : .work; taskLimit = 3; render()
+                    }
+                    updateShortcuts()
+                }
+            }
+            list.headerGridButtons = [voiceButton] + filters
+        }
+    }
+
+    private func loadVisiblePreviews() {
+        guard let client, dashboard?.selectedTemplate === lists[.notes] else { return }
+        previewLoad?.cancel()
+        let visible = notes.prefix(noteLimit).filter { previews[$0.path] == nil }
+        previewLoad = Task {
+            for note in visible {
+                guard !Task.isCancelled else { return }
+                guard let content = try? await client.readNote(path: note.path).content else { continue }
+                guard !Task.isCancelled else { return }
+                previews[note.path] = JarvisCarPlayPresentation.noteExcerpt(content)
+            }
+            if !Task.isCancelled { render() }
         }
     }
 
     private var accountGeneration = UUID()
     private func toggleNote(_ note: VaultNoteSummary) {
         if expanded.removeValue(forKey: note.path) != nil { render(); return }
+        if let lines = previews[note.path] { expanded[note.path] = lines; render(); return }
         guard let client else { return }
         let generation = accountGeneration
         Task {
             do {
                 let data = try await client.readNote(path: note.path)
                 guard generation == accountGeneration, notes.contains(where: { $0.id == note.id }) else { return }
-                expanded[note.path] = JarvisCarPlayPresentation.noteExcerpt(data.content)
+                previews[note.path] = JarvisCarPlayPresentation.noteExcerpt(data.content)
+                expanded[note.path] = previews[note.path]
                 render()
             } catch {
                 if generation == accountGeneration { message(note.title, Self.errorText(error, for: "note")) }
@@ -357,17 +401,6 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         })
     }
 
-    private func quickActions() {
-        guard !JarvisComposition.accountAccessSuspended else {
-            message("Sign-in required", "Sign in on iPhone to use CarPlay.")
-            return
-        }
-        let next = events.filter { $0.end > Date() && $0.allDay != true }.min { $0.start < $1.start }
-        var choices = [callChoice(for: next), trackingChoice(for: next)].compactMap { $0 }
-        choices.append(("Refresh dashboard", { [weak self] in self?.refresh() }))
-        actions("Quick actions", nil, choices)
-    }
-
     private func eventDetails(_ event: JarvisTodayCalendarEntry, label: String) {
         let track = trackedEvent.map { $0.attributes.eventID != event.id } == true ? nil : trackingChoice(for: event)
         let choices = [callChoice(for: event), track].compactMap { $0 }
@@ -376,13 +409,16 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     }
 
     private func taskRow(_ task: VaultTask) -> CPListItem {
-        let detail = [task.scope.rawValue.capitalized, task.dueDate, task.dueTime].compactMap { $0 }.joined(separator: " · ")
-        return row(task.text, detail) { [weak self] in
+        let detail = JarvisCarPlayPresentation.taskDeadline(date: task.dueDate, time: task.dueTime, today: tasks?.today) ?? task.scope.rawValue.capitalized
+        let item = row(task.text, detail) { [weak self] in
             self?.actions(task.text, detail, [
                 ("Complete", { [weak self] in self?.write(task, complete: true) }),
                 ("Move to tomorrow", { [weak self] in self?.write(task, complete: false) })
             ])
         }
+        item.setImage(UIImage(systemName: "circle"))
+        item.accessoryType = .disclosureIndicator
+        return item
     }
 
     private func write(_ task: VaultTask, complete: Bool) {
@@ -425,7 +461,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         guard let controller, voiceTemplate == nil, controller.presentedTemplate == nil, !JarvisComposition.accountAccessSuspended else { return }
         let generation = UUID()
         voiceGeneration = generation
-        let end = CPButton(image: UIImage(systemName: "phone.down.fill")!) { [weak self] _ in self?.endVoice() }
+        let end = CPButton(image: UIImage(systemName: "phone.down.fill")!.withTintColor(.systemRed, renderingMode: .alwaysOriginal)) { [weak self] _ in self?.endVoice() }
         end.title = "End"
         let mute = CPButton(image: UIImage(systemName: "mic.slash.fill")!) { [weak self] _ in
             guard let self, voice.canUseControls else { return }
@@ -450,11 +486,27 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             ("Muted", .muted), ("Reconnecting", .reconnecting), ("Voice unavailable", .offline),
             ("Sign-in required", .offline), ("Microphone unavailable", .offline)
         ]
+        #if compiler(>=6.4)
+        let background: UIImage?
+        if #available(iOS 27.0, *) {
+            let renderer = ImageRenderer(content: JarvisNeuralBackground(effects: .still, intensity: 0.35)
+                .frame(width: 800, height: 400).environment(\.colorScheme, .dark))
+            background = renderer.uiImage
+        } else { background = nil }
+        #endif
         let states = phases.map { label, activity in
-            let renderer = ImageRenderer(content: JarvisOrb(activity: activity, size: 112, isStatic: true))
-            renderer.scale = 2
-            let state = CPVoiceControlState(identifier: label, titleVariants: [label],
-                image: Self.voiceImage(renderer.uiImage, activity: activity), repeats: true)
+            let image = voiceImage(activity)
+            let state: CPVoiceControlState
+            #if compiler(>=6.4)
+            if #available(iOS 27.0, *) {
+                state = CPVoiceControlState(identifier: label, titleVariants: [label], image: image,
+                    backgroundImage: background, repeats: true)
+            } else {
+                state = CPVoiceControlState(identifier: label, titleVariants: [label], image: image, repeats: true)
+            }
+            #else
+            state = CPVoiceControlState(identifier: label, titleVariants: [label], image: image, repeats: true)
+            #endif
             let controls: [CPButton]
             switch activity {
             case .muted: controls = [unmute, end]
@@ -486,17 +538,24 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         }
     }
 
-    private static func voiceImage(_ image: UIImage?, activity: JarvisOrbActivity) -> UIImage? {
-        guard let image, !UIAccessibility.isReduceMotionEnabled,
-              [.listening, .speaking, .thinking].contains(activity) else { return image }
-        let renderer = UIGraphicsImageRenderer(size: image.size)
-        let frames = (0..<12).map { index in
-            renderer.image { _ in
-                let inset = (1 - cos(Double(index) * .pi / 6)) * 1.6
-                image.draw(in: CGRect(origin: .zero, size: image.size).insetBy(dx: inset, dy: inset))
-            }
+    private func voiceImage(_ activity: JarvisOrbActivity) -> UIImage? {
+        let size: CGFloat = 112
+        let scale = max(1, controller?.carTraitCollection.displayScale ?? 2)
+        func image(_ frame: JarvisOrbFrame? = nil) -> UIImage? {
+            let renderer = ImageRenderer(content: JarvisOrb(activity: activity, size: size, isStatic: true, snapshot: frame))
+            renderer.scale = scale
+            return renderer.uiImage
         }
-        return UIImage.animatedImage(with: frames, duration: activity == .speaking ? 1.0 : 2.4)
+        guard !UIAccessibility.isReduceMotionEnabled, [.listening, .thinking, .speaking].contains(activity) else { return image() }
+        var animator = JarvisOrbAnimator()
+        let interval = 1.0 / 10
+        // Settle the wake transition before capturing the loop.
+        for index in 0..<20 { _ = animator.advance(to: Double(index) * interval, activity: activity, reducedMotion: false) }
+        let frames = (20..<36).compactMap { index in
+            image(animator.advance(to: Double(index) * interval, activity: activity, reducedMotion: false))
+        }
+        guard frames.count > 1 else { return frames.first ?? image() }
+        return UIImage.animatedImage(with: frames, duration: Double(frames.count) * interval)
     }
 
     private func trackVoice(_ generation: UUID, starting: Bool = false) {

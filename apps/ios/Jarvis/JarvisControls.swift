@@ -1135,11 +1135,12 @@ struct JarvisOrb: View {
     var isPaused = false
     var adaptsToLowPower = false
     var palette: JarvisPaletteSelection? = nil
+    var snapshot: JarvisOrbFrame? = nil
 
     var body: some View {
         JarvisLatticeOrbView(
             activity: activity, isStatic: isStatic, isPaused: isPaused,
-            adaptsToLowPower: adaptsToLowPower, palette: palette
+            adaptsToLowPower: adaptsToLowPower, palette: palette, snapshot: snapshot
         )
             .aspectRatio(1, contentMode: .fit)
             .frame(width: size, height: size)

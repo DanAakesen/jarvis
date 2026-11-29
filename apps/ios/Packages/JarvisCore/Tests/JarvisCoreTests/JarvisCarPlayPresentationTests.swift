@@ -23,6 +23,14 @@ final class JarvisCarPlayPresentationTests: XCTestCase {
         XCTAssertEqual(indicator(.listening, muted: true), "Muted")
     }
 
+    func testDeadlineUsesVaultDateIncludingAcrossYearBoundary() {
+        let today = "2027-01-01"
+        XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: "2026-12-31", time: "15:00", today: today), "Overdue · 2026-12-31 · 15:00")
+        XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: today, time: nil, today: today), "Due today")
+        XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: "2027-01-02", time: "", today: today), "Due 2027-01-02")
+        XCTAssertNil(JarvisCarPlayPresentation.taskDeadline(date: nil, time: nil, today: today))
+    }
+
     func testNoteExpansionSkipsVaultMetadataAndWrapsItsBody() {
         let text = "---\nprivate: metadata\n---\n# Workshop\nBring the board and the drawings to the workshop. Check the measurements."
         let lines = JarvisCarPlayPresentation.noteExcerpt(text)
