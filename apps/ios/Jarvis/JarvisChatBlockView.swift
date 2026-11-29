@@ -33,6 +33,9 @@ struct JarvisChatBlockView: View {
                 .font(.headline)
                 .foregroundStyle(.primary)
                 .accessibilityAddTraits(.isHeader)
+                .padding(.trailing, JarvisDesignTokens.controlMinimumHeight + JarvisDesignTokens.compactSpacing)
+                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+                .overlay(alignment: .topTrailing) { actionMenu }
             content
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
@@ -42,7 +45,12 @@ struct JarvisChatBlockView: View {
             if showsData, let table = dataTable {
                 ChatBlockDataTable(table: table, language: language)
             }
-            footer
+            if let notice {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
         }
         .padding(JarvisDesignTokens.rowSpacing + JarvisDesignTokens.compactSpacing)
         .frame(maxWidth: 560, alignment: .leading)
@@ -103,45 +111,24 @@ struct JarvisChatBlockView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var footer: some View {
-        HStack(alignment: .center, spacing: JarvisDesignTokens.rowSpacing) {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+    private var actionMenu: some View {
+        JarvisMenuButton(title: text(.blockActions), systemImage: "ellipsis",
+                         identifier: "chat.block.menu.\(block.id)") {
+            Section {
+                if dataTable != nil {
+                    Button {
+                        showsData.toggle()
+                    } label: {
+                        Label(text(showsData ? .blockHideData : .blockViewData), systemImage: "tablecells")
+                    }
+                }
+                Button(action: copyData) {
+                    Label(text(.blockCopyData), systemImage: "doc.on.doc")
+                }
+            } header: {
                 Text(sourceLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let notice {
-                    Text(notice)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityAddTraits(.updatesFrequently)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if !isUnsupported {
-                JarvisMenuButton(
-                    title: text(.blockActions),
-                    systemImage: "ellipsis",
-                    identifier: "chat.block.menu.\(block.id)"
-                ) {
-                    if dataTable != nil {
-                        Button {
-                            showsData.toggle()
-                        } label: {
-                            Label(text(showsData ? .blockHideData : .blockViewData), systemImage: "tablecells")
-                        }
-                    }
-                    Button(action: copyData) {
-                        Label(text(.blockCopyData), systemImage: "doc.on.doc")
-                    }
-                }
             }
         }
-    }
-
-    private var isUnsupported: Bool {
-        if case .unsupported = block.content { return true }
-        return false
     }
 
     /// The values behind a chart or a forecast as rows. A list or table block already shows its rows.

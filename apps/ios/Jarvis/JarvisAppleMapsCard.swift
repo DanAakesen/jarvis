@@ -17,45 +17,10 @@ struct JarvisAppleMapsCard: View {
             if let result = store.result(for: refreshedLookupId ?? card.lookupId) {
                 if !result.places.isEmpty {
                     map(for: result)
-                    if result.places.count > 1 {
+                    JarvisRowGroup {
                         ForEach(result.places.indices, id: \.self) { index in
-                            let place = result.places[index]
-                            JarvisLabelledButton(
-                                title: place.name, subtitle: place.address, systemImage: "mappin",
-                                trailingSystemImage: selection == index ? "checkmark" : nil,
-                                isFullWidth: true, isLeading: true, isSelected: selection == index
-                            ) {
-                                selection = index
-                                handoffFailed = false
-                            }
-                        }
-                    }
-                    if let place = selectedPlace(in: result) {
-                        if result.places.count == 1 {
-                            Text(place.name).font(.headline)
-                            Text(place.address).font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        if result.nearest == true, let distance = place.straightLineDistanceText {
-                            Text(distance).font(.subheadline)
-                        }
-                        if let seconds = place.travelSeconds, let minutes = place.travelMinutes {
-                            Label("About \(minutes) min \(result.mode == "walking" ? "walking" : "driving")",
-                                  systemImage: result.mode == "walking" ? "figure.walk" : "car")
-                            if let arrival = result.arriveBy.flatMap(AppleMapsResult.date) {
-                                let leave = arrival.addingTimeInterval(-seconds - Double(result.bufferMinutes ?? 0) * 60)
-                                Text("Leave by \(leave.formatted(date: .abbreviated, time: .shortened))")
-                                if let buffer = result.bufferMinutes, buffer > 0 {
-                                    Text("Includes a \(buffer) min buffer").font(.footnote).foregroundStyle(.secondary)
-                                }
-                            }
-                            if let observed = AppleMapsResult.date(result.observedAt) {
-                                Text("Estimated at \(observed.formatted(date: .omitted, time: .shortened))")
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
-                        }
-                        JarvisLabelledButton(title: "Directions", systemImage: "arrow.triangle.turn.up.right.diamond",
-                                             identifier: "maps.directions", isEmphasised: true) {
-                            Task { await directions(to: place, result: result) }
+                            placeRow(at: index, in: result)
+                                .jarvisListRow(separator: index < result.places.count - 1)
                         }
                     }
                 }
@@ -79,6 +44,72 @@ struct JarvisAppleMapsCard: View {
             selection = nil
             handoffFailed = false
         }
+    }
+
+    private func placeRow(at index: Int, in result: AppleMapsResult) -> some View {
+        let place = result.places[index]
+        let single = result.places.count == 1
+        let expanded = single || selection == index
+        return VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+            if single {
+                placeSummary(place, disclosure: nil)
+            } else {
+                JarvisRowButton(identifier: "maps.place.\(index)") {
+                    selection = expanded ? nil : index
+                    handoffFailed = false
+                } content: {
+                    placeSummary(place, disclosure: expanded)
+                }
+                .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            }
+            if expanded {
+                if let seconds = place.travelSeconds, let minutes = place.travelMinutes {
+                    Label("About \(minutes) min \(result.mode == "walking" ? "walking" : "driving")",
+                          systemImage: result.mode == "walking" ? "figure.walk" : "car")
+                    if let arrival = result.arriveBy.flatMap(AppleMapsResult.date) {
+                        let leave = arrival.addingTimeInterval(-seconds - Double(result.bufferMinutes ?? 0) * 60)
+                        Text("Leave by \(leave.formatted(date: .abbreviated, time: .shortened))")
+                        if let buffer = result.bufferMinutes, buffer > 0 {
+                            Text("Includes a \(buffer) min buffer").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let observed = AppleMapsResult.date(result.observedAt) {
+                        Text("Estimated at \(observed.formatted(date: .omitted, time: .shortened))")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                JarvisLabelledButton(title: "Directions", systemImage: "arrow.triangle.turn.up.right.diamond",
+                                     identifier: "maps.directions", isEmphasised: true) {
+                    Task { await directions(to: place, result: result) }
+                }
+            }
+        }
+    }
+
+    private func placeSummary(_ place: AppleMapsPlace, disclosure: Bool?) -> some View {
+        VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(place.name).font(.headline)
+                Spacer(minLength: JarvisDesignTokens.compactSpacing)
+                if let meters = place.distanceMeters, meters.isFinite, meters >= 0 {
+                    let distance = meters < 1000 ? "\(meters.formatted(.number.precision(.fractionLength(0)))) m"
+                        : "\((meters / 1000).formatted(.number.precision(.fractionLength(0...1)))) km"
+                    Text(distance).font(.subheadline.weight(.semibold))
+                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        .accessibilityLabel("Route distance \(distance)")
+                }
+                if let disclosure {
+                    Image(systemName: disclosure ? "chevron.up" : "chevron.down")
+                        .font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+            }
+            if !place.address.isEmpty { Text(place.address).font(.subheadline).foregroundStyle(.secondary) }
+            if place.distanceMeters.map({ $0.isFinite && $0 >= 0 }) != true,
+               let direct = place.straightLineDistanceText {
+                Text(direct).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func selectedPlace(in result: AppleMapsResult) -> AppleMapsPlace? {
