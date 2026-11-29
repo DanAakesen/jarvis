@@ -166,9 +166,14 @@ struct ContentView: View {
                   atStart == (palette.primaryHex, palette.secondaryHex) else { return }
             result.value?.applyNativePalette()
         }
+        .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
+            guard scenePhase == .active, !fixtureMode, let healthClient,
+                  [.chat, .voice, .health].contains(navigation.currentDestination) else { return }
+            await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
+        }
         .onDisappear { workspaceRuntime.resetSession() }
-        .task(id: scenePhase != .background && (navigation.currentDestination == .chat || navigation.currentDestination == .voice)) {
-            guard scenePhase != .background, navigation.currentDestination == .chat || navigation.currentDestination == .voice,
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active,
                   !fixtureMode, let settingsClient else { return }
             let location = JarvisDeviceLocation()
             while !Task.isCancelled {
@@ -196,7 +201,7 @@ struct ContentView: View {
         }
         .onOpenURL { url in
             if let destination = JarvisWidgetLink.destination(for: url) {
-                // Existing installed Notes widgets now present Tasks; keep their URL compatible.
+                // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
                 if destination == .notes { notesSelectedTab = .tasks }
                 navigate(to: destination)
             }
@@ -403,7 +408,6 @@ struct ContentView: View {
                 observeRefreshEvents: !fixtureMode,
                 onRetryConfiguration: { healthClient = Self.makeHealthClient(fixtureMode: fixtureMode) },
                 now: fixtureMode ? JarvisHealthPreview.now : Date(),
-                workoutInitiallySelected: healthScreenshotState != nil,
                 presentNewLiftAfterLoading: healthScreenshotState == "newlift",
                 gymModel: todayModel,
                 onSyncAppleHealth: refreshAppleHealth,

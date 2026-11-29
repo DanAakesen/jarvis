@@ -83,55 +83,119 @@ struct JarvisGymWorkoutsWidgetView: View {
     }
 }
 
-/// Medium: a full-width heading above the steps ring, balanced metric columns and week dots.
+/// Medium: last 30 calendar days of body readings plus today's activity.
 struct JarvisGymMediumWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
-        let language = entry.language
-        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
-            VStack(alignment: .leading, spacing: 6) {
-                JarvisWidgetHeader(
-                    symbol: "figure.strengthtraining.traditional",
-                    title: JarvisWidgetCopy.workouts.text(language: language),
-                    staleText: staleText(data, stale: stale, language: language)
-                )
-                HStack(spacing: 16) {
-                    JarvisWidgetStepsRing(steps: data.stepsToday, goal: data.stepGoal, language: language)
-                        .frame(width: 88, height: 88)
-                        .padding(4) // Keep the stroked ring inside the content inset.
-                    VStack(alignment: .leading, spacing: 6) {
-                        VStack(spacing: 6) {
-                            HStack(spacing: 12) {
-                                cell(.lift, lifts(data))
-                                cell(.run, runs(data))
-                            }
-                            HStack(spacing: 12) {
-                                cell(.kilometers, JarvisWidgetFormat.kilometers(data.kilometers, language: language))
-                                cell(.calories, JarvisWidgetFormat.count(data.calories, language: language))
-                            }
-                        }
-                        JarvisWidgetWeekDots(
-                            trained: data.trainedDays,
-                            labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
-                            accessibilityText: "\(JarvisWidgetCopy.workouts.text(language: language)) \(data.workoutsDone)/\(data.workoutsTarget)"
-                        )
+        VStack(spacing: 4) {
+            JarvisWidgetStateView(state: entry.composition, language: entry.language, emptyCopy: .emptyGym, skeletonRows: 3) { data, stale in
+                HStack(spacing: 4) {
+                    Rectangle().fill(.white.opacity(0.22)).frame(height: 0.5)
+                    Text("30 days").font(.caption2.weight(.medium)).fixedSize()
+                    Rectangle().fill(.white.opacity(0.22)).frame(height: 0.5)
+                    if stale {
+                        Text(JarvisWidgetFormat.updated(data.generatedAt, language: entry.language)).font(.caption2).fixedSize()
                     }
                 }
+                .foregroundStyle(.secondary)
+                metric("Weight", symbol: "scalemass", unit: "kg", color: .blue, points: data.weight)
+                metric("Lean mass", symbol: "figure.strengthtraining.traditional", unit: "kg", color: Color(red: 0.04, green: 0.85, blue: 0.82), points: data.leanMass)
+                metric("Body fat", symbol: "drop", unit: "%", color: .orange, points: data.bodyFat)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Divider()
+            HStack(spacing: 4) {
+                footer("figure.walk", entry.dayActivity?.steps, "steps")
+                Spacer(minLength: 1)
+                footer("dumbbell", entry.dayActivity?.workouts, entry.dayActivity?.workouts == 1 ? "workout" : "workouts")
+                Spacer(minLength: 1)
+                footer("flame.fill", entry.dayActivity?.workoutKcal, "workout kcal", color: .orange)
+            }
+            .privacySensitive()
+            if let updated = entry.staleDayActivityAt {
+                JarvisWidgetFreshnessLine(text: "Activity \u{00B7} " + JarvisWidgetFormat.updated(updated, language: entry.language))
+            }
         }
-        .jarvisWidgetSurface()
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .containerBackground(for: .widget) { Color.black }
     }
 
-    private func cell(_ copy: JarvisWidgetCopy, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(value).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-            Text(copy.text(language: entry.language)).font(.caption2).foregroundStyle(JarvisWidgetPalette.secondaryText).lineLimit(1)
+    private func metric(_ name: String, symbol: String, unit: String, color: Color,
+                        points: [JarvisWidgetComposition.Point]) -> some View {
+        let latest = points.last?.value.formatted(.number.precision(.fractionLength(1))) ?? "—"
+        return HStack(spacing: 4) {
+            Image(systemName: symbol).font(.caption).foregroundStyle(color).frame(width: 15)
+            Text(name).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: 53, alignment: .leading)
+            GymWidgetTrend(points: points, color: color)
+            (Text(latest).fontWeight(.bold) + Text(" " + unit).font(.caption2))
+                .font(.subheadline).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: 61, alignment: .trailing)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxHeight: .infinity)
+        .privacySensitive()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(points.isEmpty ? "No measurements in 30 days" : "\(latest) \(unit)")
+    }
+
+    private func footer(_ symbol: String, _ value: Int?, _ label: String, color: Color = .white) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).foregroundStyle(color).accessibilityHidden(true)
+            (Text(value?.formatted() ?? "—").bold() + Text(" " + label))
+        }
+        .font(.caption2).lineLimit(1).minimumScaleFactor(0.75)
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("widget.workouts.\(copy.rawValue)")
+    }
+}
+
+private struct GymWidgetTrend: View {
+    let points: [JarvisWidgetComposition.Point]
+    let color: Color
+
+    var body: some View {
+        Canvas { context, size in
+            guard let low = points.map(\.value).min(), let high = points.map(\.value).max(),
+                  size.width > 4, size.height > 6 else { return }
+            let padding = max((high - low) * 0.15, 0.1)
+            let floor = low - padding
+            let baseline = size.height - 1
+            let coords = points.map { point in
+                CGPoint(x: 2 + (size.width - 4) * CGFloat(point.day) / 29,
+                        y: baseline - 2 - (size.height - 6) * CGFloat((point.value - floor) / (high + padding - floor)))
+            }
+            guard let first = coords.first, let last = coords.last else { return }
+            var axis = Path()
+            axis.move(to: CGPoint(x: 0, y: baseline))
+            axis.addLine(to: CGPoint(x: size.width, y: baseline))
+            context.stroke(axis, with: .color(.white.opacity(0.22)), lineWidth: 0.5)
+
+            var trace = Path()
+            trace.move(to: first)
+            var x = first.x
+            for (a, b) in zip(coords, coords.dropFirst()) where b.x > a.x {
+                trace.addLine(to: b)
+                // Screen-space spacing adds texture between measurements without adding data points.
+                while x <= b.x {
+                    let y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)
+                    let top = CGPoint(x: x, y: y)
+                    let foot = CGPoint(x: x, y: baseline)
+                    var stem = Path()
+                    stem.move(to: top)
+                    stem.addLine(to: foot)
+                    context.stroke(stem, with: .linearGradient(
+                        Gradient(colors: [color.opacity(0.96), color.opacity(0.04)]),
+                        startPoint: top, endPoint: foot), lineWidth: 0.7)
+                    x += 2.2
+                }
+            }
+            context.stroke(trace, with: .color(color), style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+            let dot = Path(ellipseIn: CGRect(x: last.x - 1.8, y: last.y - 1.8, width: 3.6, height: 3.6))
+            context.fill(dot, with: .color(.white))
+            context.stroke(dot, with: .color(color), lineWidth: 0.8)
+        }
+        .accessibilityHidden(true)
     }
 }
 

@@ -23,6 +23,16 @@ public enum JarvisCarPlayPresentation {
         }
     }
 
+    /// Vault due dates and the list's "today" use the same ISO calendar day.
+    public static func taskDeadline(date: String?, time: String?, today: String?) -> String? {
+        guard let date, !date.isEmpty else { return nil }
+        let label: String
+        if date == today { label = "Due today" }
+        else if let today, date < today { label = "Overdue · " + date }
+        else { label = "Due " + date }
+        return [label, time].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     /// Show the body under its own note row, keeping the excerpt readable on narrow screens.
     public static func noteExcerpt(_ markdown: String) -> [String] {
         let body = JarvisNoteParts(markdown).body.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -35,7 +35,7 @@ struct JarvisWidgetLayoutGallery: View {
                         widget("homeLarge", size: CGSize(width: 329, height: 345)) { JarvisHomeLargeWidgetView(entry: sample) }
                         widget("workouts") { JarvisGymMediumWidgetView(entry: sample) }
                         widget("factory") { JarvisFactoryMediumWidgetView(entry: sample) }
-                        widget("notes") { JarvisNotesMediumWidgetView(entry: sample) }
+                        widget("notes") { JarvisUpcomingWidgetView(entry: sample, family: .systemMedium) }
                     }
                     .padding(.bottom, 16)
                 }

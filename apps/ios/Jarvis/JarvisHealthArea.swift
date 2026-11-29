@@ -231,7 +231,6 @@ struct JarvisHealthArea: View {
     @State private var dashboardPeriod: JarvisHealthPeriod?
     @State private var dashboardLoadID: UUID?
     @State private var isLoading = false
-    @State private var trackWorkout = false
     @State private var editedLift: JarvisEditableLift?
     @State private var deletingLiftID: String?
     @State private var liftWriteFailed = false
@@ -252,16 +251,10 @@ struct JarvisHealthArea: View {
     @State private var deviceActivity: JarvisDailyActivitySnapshot?
     @State private var deviceActivityFailed = false
     @State private var deviceSteps: JarvisStepsSnapshot?
-    @State private var pastExercises: [[String: JSONValue]] = []
-    @State private var exercisesLoading = true
-    @State private var exercisesLoaded = false
-    @State private var exerciseFailure: JarvisHealthFailure?
-    @State private var exercisesPartial = false
     @State private var liftCursor: JSONValue?
     @State private var liftsLoading = true
     @State private var liftsLoaded = false
     @State private var liftLoadID: UUID?
-    @State private var exerciseLoadID: UUID?
     @State private var liftFailure: JarvisHealthFailure?
     @State private var previewSheetPresented = false
 
@@ -271,7 +264,6 @@ struct JarvisHealthArea: View {
         observeRefreshEvents: Bool,
         onRetryConfiguration: @escaping () -> Void = {},
         now: Date = Date(),
-        workoutInitiallySelected: Bool = false,
         presentNewLiftAfterLoading: Bool = false,
         gymModel: JarvisTodayModel? = nil,
         onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil,
@@ -288,7 +280,6 @@ struct JarvisHealthArea: View {
         self.onSyncScale = onSyncScale
         self.presentNewLiftAfterLoading = presentNewLiftAfterLoading
         self.gymModel = gymModel
-        _trackWorkout = State(initialValue: workoutInitiallySelected)
     }
 
     private var copy: JarvisHealthCopy { JarvisHealthCopy(language: language) }
@@ -320,61 +311,38 @@ struct JarvisHealthArea: View {
                                 .foregroundStyle(.red)
                                 .accessibilityIdentifier("health.lift.writeError")
                         }
-                        if trackWorkout {
-                            if let failure = liftFailure ?? exerciseFailure { failureRow(failure) }
-                            else if vaultLiftsFailed { failureRow(.failed) }
-                            JarvisHealthLiftLog(
-                                lifts: combinedLiftRows,
-                                exercises: combinedExerciseRows,
-                                searchText: searchText,
-                                loading: liftsLoading || vaultLiftsLoading,
-                                exercisesLoading: exercisesLoading || vaultLiftsLoading,
-                                historyLoaded: liftsLoaded && (vaultLiftsLoaded || gymModel?.notesClient == nil),
-                                exercisesLoaded: exercisesLoaded && (vaultLiftsLoaded || gymModel?.notesClient == nil),
-                                failed: liftFailure != nil || vaultLiftsFailed,
-                                exercisesFailed: exerciseFailure != nil || vaultLiftsFailed,
-                                hasMore: liftCursor != nil,
-                                exercisesPartial: exercisesPartial || vaultLiftsPartial || vaultNextOffset != nil || vaultLiftsFailed,
-                                language: language,
-                                loadMore: { Task { await loadLifts(more: true) } },
-                                deletingID: deletingLiftID,
-                                onEdit: { editedLift = $0 },
-                                onDelete: { lift in Task { await deleteLift(lift) } }
+                        if let liftFailure, liftFailure != .unavailable { failureRow(liftFailure) }
+                        else if vaultLiftsFailed { failureRow(.failed) }
+                        let dashboard = withDeviceWorkouts(currentDashboard)
+                        if let failure = dashboard.failure {
+                            failureRow(failure)
+                        }
+                        if dashboard.failure == nil && dashboard.hasFailure {
+                            failureRow(firstFailure(in: dashboard))
+                        }
+                        if let capabilities = dashboard.capabilities, capabilities.availableSources.isEmpty {
+                            ContentUnavailableView(
+                                copy.text(.notAuthorised),
+                                systemImage: "heart.text.square"
                             )
-                        } else {
-                            if let liftFailure, liftFailure != .unavailable { failureRow(liftFailure) }
-                            else if vaultLiftsFailed { failureRow(.failed) }
-                            let dashboard = withDeviceWorkouts(currentDashboard)
-                            if let failure = dashboard.failure {
-                                failureRow(failure)
-                            }
-                            if dashboard.failure == nil && dashboard.hasFailure {
-                                failureRow(firstFailure(in: dashboard))
-                            }
-                            if let capabilities = dashboard.capabilities, capabilities.availableSources.isEmpty {
-                                ContentUnavailableView(
-                                    copy.text(.notAuthorised),
-                                    systemImage: "heart.text.square"
-                                )
-                                .accessibilityIdentifier("health.empty")
-                            }
-                            JarvisHealthCards(data: dashboard, goals: goals, language: language, client: client,
-                                              dashboardLoadID: dashboardLoadID, steps: deviceSteps, night: sleepTimeline, onPhoto: onMealPhoto,
-                                              onMealSaved: {
-                                await JarvisAppCache.invalidateAll(.health)
-                                await loadDashboard(force: true)
-                            }) { lastLiftsSection }
-                            JarvisHealthBodySection(
-                                searchText: searchText,
-                                dashboardLoadID: dashboardLoadID,
-                                dashboard: dashboard,
-                                period: bodyPeriod,
-                                client: client,
-                                language: language
-                            )
-                            if dashboard.isStale || dashboard.isPartial {
-                                freshnessLine(dashboard)
-                            }
+                            .accessibilityIdentifier("health.empty")
+                        }
+                        JarvisHealthCards(data: dashboard, goals: goals, language: language, client: client,
+                                          dashboardLoadID: dashboardLoadID, steps: deviceSteps, night: sleepTimeline, onPhoto: onMealPhoto,
+                                          onMealSaved: {
+                            await JarvisAppCache.invalidateAll(.health)
+                            await loadDashboard(force: true)
+                        }) { lastLiftsSection }
+                        JarvisHealthBodySection(
+                            searchText: searchText,
+                            dashboardLoadID: dashboardLoadID,
+                            dashboard: dashboard,
+                            period: bodyPeriod,
+                            client: client,
+                            language: language
+                        )
+                        if dashboard.isStale || dashboard.isPartial {
+                            freshnessLine(dashboard)
                         }
                     }
                     .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
@@ -399,15 +367,11 @@ struct JarvisHealthArea: View {
 #endif
             }
             .jarvisPageFooter {
-                VStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
-                    segmentSwitcher
-                        .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
-                    HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-                        searchBar
-                        plusMenu
-                    }
-                    .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
+                HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+                    searchBar
+                    plusMenu
                 }
+                .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
                 .padding(.vertical, JarvisDesignTokens.healthSectionSpacing)
             }
         }
@@ -545,23 +509,8 @@ struct JarvisHealthArea: View {
         }
     }
 
-    private var segmentSwitcher: some View {
-        JarvisSegmentedBar(
-            title: copy.text(.title),
-            identifierPrefix: "health.mode",
-            items: [
-                JarvisTabItem(tag: false, title: copy.text(.dashboard)),
-                JarvisTabItem(tag: true, title: copy.text(.trackWorkout)),
-            ],
-            selection: $trackWorkout
-        )
-        .onChange(of: trackWorkout) { _, _ in searchText = "" }
-    }
-
     private var lastLiftsSection: some View {
         DisclosureGroup(isExpanded: $expandedLifts) {
-            JarvisTextButton(title: copy.text(.logLift), identifier: "health.lifts.log") { newLiftPresented = true }
-                .disabled(gymModel == nil)
             if vaultLiftsFailed {
                 JarvisTextButton(title: copy.text(.retry), identifier: "health.lifts.retryVault") {
                     Task { await loadVaultLifts(offset: vaultNextOffset ?? 0) }
@@ -601,6 +550,24 @@ struct JarvisHealthArea: View {
                     }
                 }
             }
+            if !combinedLiftRows.isEmpty || liftCursor != nil {
+                DisclosureGroup("Lift history") {
+                    JarvisHealthLiftLog(
+                        lifts: combinedLiftRows,
+                        searchText: searchText,
+                        loading: liftsLoading || vaultLiftsLoading,
+                        historyLoaded: liftsLoaded && (vaultLiftsLoaded || gymModel?.notesClient == nil),
+                        failed: liftFailure != nil || vaultLiftsFailed,
+                        hasMore: liftCursor != nil,
+                        language: language,
+                        loadMore: { Task { await loadLifts(more: true) } },
+                        deletingID: deletingLiftID,
+                        onEdit: { editedLift = $0 },
+                        onDelete: { lift in Task { await deleteLift(lift) } }
+                    )
+                }
+                .accessibilityIdentifier("health.lifts.history")
+            }
         } label: {
             HStack {
                 Text("Saved max lifts").font(.headline)
@@ -627,7 +594,12 @@ struct JarvisHealthArea: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
                     Text(lift["exerciseName"]?.stringValue ?? copy.text(.workout)).font(.body)
-                    Text("\(lift["weightKg"]?.numberValue.map { $0.formatted(.number.locale(language.locale).grouping(.never)) } ?? "—") kg × \(lift["reps"]?.numberValue.map { formatNumber($0, language: language) } ?? "—")")
+                    let metrics = [
+                        lift["weightKg"]?.numberValue.map { "\($0.formatted(.number.locale(language.locale))) kg" },
+                        lift["reps"]?.numberValue.map { "\(formatNumber($0, language: language)) reps" },
+                        lift["sets"]?.numberValue.map { "\(formatNumber($0, language: language)) \(copy.text(.sets))" }
+                    ].compactMap { $0 }
+                    Text(metrics.joined(separator: " · "))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
@@ -677,7 +649,6 @@ struct JarvisHealthArea: View {
             }
             lifts.removeAll { JarvisEditableLift(row: $0)?.id == lift.id }
             vaultLifts.removeAll { JarvisEditableLift(row: $0)?.id == lift.id }
-            pastExercises.removeAll { JarvisEditableLift(row: $0)?.id == lift.id }
             liftWriteFailed = false
             await JarvisAppCache.invalidateAll(.notes)
             await JarvisAppCache.invalidateAll(.health)
@@ -778,6 +749,7 @@ struct JarvisHealthArea: View {
             let identity = JarvisHealthWorkoutIdentity(id: entry.healthKitID ?? entry.manualWorkoutID, start: entry.performedAt,
                 kind: JarvisHealthLogic.workoutKind(raw), source: entry.manualWorkoutID == nil ? .healthKit : .manual)
             if let index = identities.firstIndex(where: { $0?.matches(identity) == true }) {
+                if let id = entry.healthKitID { data.workouts.items[index]["healthkit_id"] = .string(id) }
                 if data.workouts.items[index]["duration_seconds"]?.numberValue == nil, entry.durationMinutes > 0 {
                     data.workouts.items[index]["duration_seconds"] = .number(entry.durationMinutes * 60)
                 }
@@ -796,6 +768,7 @@ struct JarvisHealthArea: View {
                 "workout_date": .string(JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate), "device_only": .bool(true)]
             if let id = entry.healthKitID ?? entry.manualWorkoutID { row["id"] = .string(id) }
             row["session"] = .string(entry.session.rawValue.capitalized)
+            if let id = entry.healthKitID { row["healthkit_id"] = .string(id) }
             if entry.activeKilocalories > 0 {
                 row["active_energy_value"] = .number(entry.activeKilocalories)
                 row["active_energy_unit"] = .string("kcal")
@@ -829,13 +802,6 @@ struct JarvisHealthArea: View {
                 .map { String(describing: row[$0]) }.joined(separator: "|")
             return seen.insert(key).inserted
         }
-    }
-
-    private var combinedExerciseRows: [[String: JSONValue]] {
-        var seen: Set<String> = []
-        return (pastExercises + vaultLifts).sorted {
-            ($0["performedAt"]?.stringValue ?? "") > ($1["performedAt"]?.stringValue ?? "")
-        }.filter { seen.insert(($0["exerciseName"]?.stringValue ?? "").lowercased()).inserted }
     }
 
     @MainActor
@@ -884,25 +850,15 @@ struct JarvisHealthArea: View {
         liftLoadID = loadID
         guard let client, liftsAvailable else {
             liftsLoading = false
-            exercisesLoading = false
-            exerciseLoadID = nil
             liftFailure = .unavailable
             return
         }
         liftsLoading = true
-        if more {
-            await loadLiftHistory(client, more: true, loadID: loadID)
-        } else {
-            exerciseLoadID = loadID
-            exercisesLoading = true
-            async let history: Void = loadLiftHistory(client, more: false, loadID: loadID)
-            async let exercises: Void = loadPastExercises(client, loadID: loadID)
-            _ = await (history, exercises)
-            if liftLoadID == loadID, !Task.isCancelled, exerciseFailure == nil,
-               presentNewLiftAfterLoading, !previewSheetPresented {
-                previewSheetPresented = true
-                newLiftPresented = true
-            }
+        await loadLiftHistory(client, more: more, loadID: loadID)
+        if !more, liftLoadID == loadID, !Task.isCancelled, liftFailure == nil,
+           presentNewLiftAfterLoading, !previewSheetPresented {
+            previewSheetPresented = true
+            newLiftPresented = true
         }
     }
 
@@ -922,23 +878,6 @@ struct JarvisHealthArea: View {
         } catch is CancellationError {
         } catch {
             if liftLoadID == loadID { liftFailure = JarvisHealthFailure(error) }
-        }
-    }
-
-    @MainActor
-    private func loadPastExercises(_ client: JarvisHealthClient, loadID: UUID) async {
-        defer { if exerciseLoadID == loadID { exercisesLoading = false } }
-        do {
-            let latest = try await client.queryAll(JarvisHealthQuery(source: .lifts, limit: 100, lastPerExercise: true))
-            try Task.checkCancellation()
-            guard exerciseLoadID == loadID else { return }
-            pastExercises = latest.items
-            exercisesLoaded = true
-            exercisesPartial = latest.coverage.hasMore
-            exerciseFailure = nil
-        } catch is CancellationError {
-        } catch {
-            if exerciseLoadID == loadID { exerciseFailure = JarvisHealthFailure(error) }
         }
     }
 

@@ -139,7 +139,7 @@ const events = new Set([
   'factory.issue_create_outcome_uncertain',
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
   'system.smoke_check',
-  'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert',
+  'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
   'proactive.event_source',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
@@ -588,6 +588,9 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) &&
         input.durationMs >= 0 && input.durationMs <= 180_000) fields.durationMs = input.durationMs;
     return fields;
+  }
+  if (input.msg === 'proactive.billing') {
+    return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
   }
   if (input.msg === 'proactive.reminder_tick' || input.msg === 'proactive.alert' || input.msg === 'proactive.events' ||
       input.msg === 'proactive.events_disabled' || input.msg === 'proactive.event_model_failed' ||

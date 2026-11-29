@@ -14,11 +14,26 @@ final class JarvisWidgetSnapshotPublisher {
     private var approvalsClient: JarvisApprovalsClient?
     private var healthClient: JarvisHealthClient?
     private var notesClient: JarvisNotesClient?
-    private var isRefreshing = false
+    private var generation = UUID()
+    private var refreshingGeneration: UUID?
 
     private init() {}
 
+    func invalidate() {
+        generation = UUID()
+        factoryClient = nil
+        approvalsClient = nil
+        healthClient = nil
+        notesClient = nil
+        JarvisFactoryWidgetActions.handler = nil
+        _ = JarvisFactoryWidgetActions.queue?.drain()
+        JarvisFactoryWidgetActions.queue = nil
+        store?.clear()
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
     func configure(client: JarvisClient) {
+        guard !JarvisComposition.accountAccessSuspended, factoryClient == nil else { return }
         factoryClient = JarvisFactoryClient(client: client)
         approvalsClient = JarvisApprovalsClient(client: client)
         healthClient = JarvisHealthClient(client: client)
@@ -34,24 +49,32 @@ final class JarvisWidgetSnapshotPublisher {
 
     /// Runs taps the widget could not run itself, then rewrites every section and reloads the timelines.
     func refresh() async {
-        guard let store, !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
+        let current = generation
+        guard let store, factoryClient != nil, !JarvisComposition.accountAccessSuspended,
+              refreshingGeneration != current else { return }
+        refreshingGeneration = current
+        defer { if refreshingGeneration == current { refreshingGeneration = nil } }
         if let queue = JarvisFactoryWidgetActions.queue {
-            for pending in queue.drain() { try? await run(pending.action, id: pending.id) }
+            for pending in queue.drain() {
+                guard generation == current else { return }
+                try? await run(pending.action, id: pending.id)
+            }
         }
         var snapshot: JarvisWidgetSnapshot
         if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
         snapshot.version = JarvisWidgetSnapshot.currentVersion
         let now = Date()
+        async let composition = loadComposition(now: now)
         async let gym = loadGym(now: now)
         async let factory = loadFactory(now: now, language: .default)
         async let notes = loadNotes(now: now)
         let (gymResult, factoryResult, notesResult) = await (gym, factory, notes)
+        apply(await composition, to: &snapshot.composition)
         apply(gymResult, to: &snapshot.gym)
         apply(factoryResult, to: &snapshot.factory)
         apply(notesResult, to: &snapshot.notes)
         apply(factoryResult.map { JarvisWidgetBuilder.home(now: now, factory: $0) }, to: &snapshot.home)
+        guard generation == current else { return }
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
         await JarvisWatchBridge.shared.publishSnapshotIfReachable()
@@ -109,6 +132,41 @@ final class JarvisWidgetSnapshotPublisher {
         }
     }
 
+    /// Use the same metric catalogue and scale history as Health, including imported weight aliases.
+    private func loadComposition(now: Date) async -> Result<JarvisWidgetComposition, Error> {
+        guard let healthClient else { return .failure(JarvisTodayDataError.unavailable) }
+        let period = JarvisHealthPeriod.make(.thirtyDays, now: now)
+
+        func rows(_ source: JarvisHealthSource, metric: String? = nil) async throws -> [[String: JSONValue]] {
+            let query = try JarvisHealthQuery(source: source, period: period, metric: metric, limit: 500)
+            let scope = ["read", source.rawValue, period.startDate, period.endDate, metric ?? "-"].joined(separator: ":")
+            let repository: JarvisRepository<JarvisHealthStoredRead> = await JarvisAppCache.repository(.health, scope: scope) { _ in
+                let result = try await healthClient.queryAll(query)
+                guard result.status == "available" || result.status == "empty" else { throw JarvisTodayDataError.unavailable }
+                return .modified(JarvisHealthStoredRead(result), validator: nil)
+            }
+            let result = await repository.resolve()
+            if let error = result.error { throw error }
+            guard let stored = result.value, !stored.hasMore else { throw JarvisTodayDataError.unavailable }
+            return stored.items
+        }
+
+        do {
+            let catalog = try await rows(.metricCatalog)
+            func points(_ kind: JarvisHealthLogic.BodyMetric) async throws -> [JarvisWidgetComposition.Point] {
+                guard let name = JarvisHealthLogic.latestBodyMetric(in: catalog, matching: kind) else { return [] }
+                let items = try await rows(.metrics, metric: name)
+                return JarvisWidgetBuilder.bodyPoints(items, period: period, metric: kind)
+            }
+            let weight = try await points(.weight)
+            let lean = try await points(.leanMass)
+            let fat = try await points(.fatPercent)
+            return .success(.init(generatedAt: now, weight: weight, leanMass: lean, bodyFat: fat))
+        } catch {
+            return .failure(error)
+        }
+    }
+
     private func loadFactory(now: Date, language: JarvisAppLanguage) async -> Result<JarvisFactoryWidgetData, Error> {
         guard let factoryClient, let approvalsClient else { return .failure(JarvisTodayDataError.unavailable) }
         do {
@@ -125,7 +183,7 @@ final class JarvisWidgetSnapshotPublisher {
         }
     }
 
-    /// Today's tasks from the Home/Tasks cache. Task widgets do not need a Notes request.
+    /// Dated open tasks from the Home/Tasks cache. Task widgets do not need a Notes request.
     private func loadNotes(now: Date) async -> Result<JarvisNotesWidgetData, Error> {
         guard let notesClient else { return .failure(JarvisTodayDataError.unavailable) }
         let tasks: JarvisResolved<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
@@ -135,7 +193,7 @@ final class JarvisWidgetSnapshotPublisher {
         return .success(JarvisWidgetBuilder.notes(now: now, calendar: .current, tasks: list, notes: []))
     }
 
-    /// Lifts (strength training) and runs from Apple Health, with distance and active energy.
+    /// The daily footer counts all workouts. Weekly lift and run goals use their respective kinds.
     private static func workouts(since: Date) async throws -> [JarvisWidgetWorkout] {
         let store = HKHealthStore()
         return try await withCheckedThrowingContinuation { continuation in
@@ -149,19 +207,19 @@ final class JarvisWidgetSnapshotPublisher {
                     continuation.resume(throwing: JarvisTodayDataError.failed)
                     return
                 }
-                let workouts = (samples as? [HKWorkout] ?? []).compactMap { workout -> JarvisWidgetWorkout? in
+                let workouts = (samples as? [HKWorkout] ?? []).map { workout -> JarvisWidgetWorkout in
                     let kind: JarvisWidgetWorkout.Kind
                     switch workout.workoutActivityType {
                     case .running: kind = .run
                     case .traditionalStrengthTraining, .functionalStrengthTraining: kind = .lift
-                    default: return nil
+                    default: kind = .other
                     }
                     let kilometers = HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning)
                         .flatMap { workout.statistics(for: $0)?.sumQuantity() }
                         .map { $0.doubleValue(for: .meterUnit(with: .kilo)) } ?? 0
                     let calories = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)
                         .flatMap { workout.statistics(for: $0)?.sumQuantity() }
-                        .map { $0.doubleValue(for: .kilocalorie()) } ?? 0
+                        .map { $0.doubleValue(for: .kilocalorie()) }
                     return JarvisWidgetWorkout(date: workout.startDate, kind: kind, kilometers: kilometers, calories: calories)
                 }
                 continuation.resume(returning: workouts)

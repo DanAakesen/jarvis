@@ -37,7 +37,7 @@ public enum VoiceActivityState: String, Decodable, Equatable, Sendable {
 }
 
 public enum VoiceClientMessage: Equatable, Sendable {
-    case appendAudio(String)
+    case appendAudio(String, carPlay: Bool = false)
     case microphoneActive
     case microphoneMuted
     case sessionEnd
@@ -61,6 +61,7 @@ extension VoiceClientMessage: Encodable {
     private enum CodingKeys: String, CodingKey {
         case type
         case audio
+        case surface
         case on
         case responseId
         case audible
@@ -77,7 +78,8 @@ extension VoiceClientMessage: Encodable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .appendAudio(let audio):
+        case .appendAudio(let audio, let carPlay):
+            if carPlay { try container.encode("carplay", forKey: .surface) }
             try container.encode("jarvis.voice.input_audio.append", forKey: .type)
             try container.encode(audio, forKey: .audio)
         case .microphoneActive:

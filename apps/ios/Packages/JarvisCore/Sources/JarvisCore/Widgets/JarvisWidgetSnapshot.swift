@@ -9,6 +9,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
     public static let days = 7
 
     public var version: Int
+    public var composition: Section<JarvisWidgetComposition>
     public var gym: Section<JarvisGymWidgetData>
     public var factory: Section<JarvisFactoryWidgetData>
     public var notes: Section<JarvisNotesWidgetData>
@@ -20,6 +21,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         notes: Section<JarvisNotesWidgetData> = .init(),
         home: Section<JarvisHomeWidgetData> = .init()
     ) {
+        composition = .init()
         version = Self.currentVersion
         self.gym = gym
         self.factory = factory
@@ -27,10 +29,11 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         self.home = home
     }
 
-    /// Snapshots written before the Notes and Home sections existed still decode: the missing sections read as loading.
+    /// Older snapshots still decode. Sections added since they were written start in the loading state.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(Int.self, forKey: .version)
+        composition = try container.decodeIfPresent(Section<JarvisWidgetComposition>.self, forKey: .composition) ?? .init()
         gym = try container.decode(Section<JarvisGymWidgetData>.self, forKey: .gym)
         factory = try container.decode(Section<JarvisFactoryWidgetData>.self, forKey: .factory)
         notes = try container.decodeIfPresent(Section<JarvisNotesWidgetData>.self, forKey: .notes) ?? .init()
@@ -54,6 +57,29 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+/// A point's offset is a calendar day in the 30-day window, including unmeasured days.
+public struct JarvisWidgetComposition: Codable, Equatable, Sendable {
+    public struct Point: Codable, Equatable, Sendable {
+        public let day: Int
+        public let value: Double
+        public init(day: Int, value: Double) {
+            self.day = day
+            self.value = value
+        }
+    }
+    public let generatedAt: Date
+    public let weight: [Point]
+    public let leanMass: [Point]
+    public let bodyFat: [Point]
+
+    public init(generatedAt: Date, weight: [Point], leanMass: [Point], bodyFat: [Point]) {
+        self.generatedAt = generatedAt
+        self.weight = weight
+        self.leanMass = leanMass
+        self.bodyFat = bodyFat
+    }
+}
+
 public struct JarvisGymWidgetData: Codable, Equatable, Sendable {
     public struct Week: Codable, Equatable, Sendable {
         public var weekNumber: Int
@@ -70,6 +96,17 @@ public struct JarvisGymWidgetData: Codable, Equatable, Sendable {
     public var generatedAt: Date
     /// Start of the day of the last (today's) bar and dot.
     public var lastDay: Date
+    public struct DayActivity: Codable, Equatable, Sendable {
+        public let steps: Int?
+        public let workouts: Int
+        public let workoutKcal: Int?
+        public init(steps: Int?, workouts: Int, workoutKcal: Int?) {
+            self.steps = steps
+            self.workouts = workouts
+            self.workoutKcal = workoutKcal
+        }
+    }
+    public var dayActivity: DayActivity?
     public var stepGoal: Int
     /// Steps for the last seven days, oldest first; the last value is today.
     public var dailySteps: [Int]
@@ -235,16 +272,28 @@ public struct JarvisNotesWidgetData: Codable, Equatable, Sendable {
     /// How many tasks are due today; `tasks` holds the first few.
     public var tasksToday: Int
     public var tasks: [Task]
+    /// Sorted, open tasks due after the snapshot day. Older snapshots contain only the current day.
+    public var futureTasks: [Task]?
     public var notes: [Note]
 
-    public init(generatedAt: Date, tasksToday: Int, tasks: [Task], notes: [Note]) {
+    public init(generatedAt: Date, tasksToday: Int, tasks: [Task], notes: [Note], futureTasks: [Task]? = nil) {
         self.generatedAt = generatedAt
         self.tasksToday = max(tasksToday, tasks.count, 0)
         self.tasks = Array(tasks.prefix(Self.maxTasks))
         self.notes = Array(notes.prefix(Self.maxNotes))
+        self.futureTasks = futureTasks
     }
 
-    public var isEmpty: Bool { tasksToday == 0 && notes.isEmpty }
+    func relative(to date: Date, calendar: Calendar) -> Self {
+        let day = calendar.startOfDay(for: date)
+        guard day > calendar.startOfDay(for: generatedAt) else { return self }
+        let future = futureTasks ?? []
+        let today = future.filter { $0.dueDate.map { calendar.isDate($0, inSameDayAs: day) } == true }
+        return Self(generatedAt: generatedAt, tasksToday: today.count, tasks: today, notes: notes,
+                    futureTasks: future.filter { $0.dueDate.map { $0 > day } == true })
+    }
+
+    public var isEmpty: Bool { tasksToday == 0 && notes.isEmpty && (futureTasks ?? []).isEmpty }
 }
 
 /// What the Home widgets add to the Gym, Factory and Notes data they also show: what needs Dan, and what is running.
@@ -297,6 +346,10 @@ public struct JarvisWidgetSnapshotStore: Sendable {
             return .unreadable
         }
         return .snapshot(snapshot)
+    }
+
+    public func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
     }
 
     public func save(_ snapshot: JarvisWidgetSnapshot) throws {

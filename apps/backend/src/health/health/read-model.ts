@@ -71,7 +71,7 @@ function withoutReadColumns(row: Record<string, unknown>) {
 }
 
 interface HistoricalWorkout {
-  manual: boolean; day: string; started: Date | null; kind: string | null;
+  manual: boolean; day: string; started: Date | null; kind: string | null; activeKcal: number | null;
 }
 
 const workoutMatchWindow = 2 * 60 * 60 * 1000;
@@ -80,23 +80,28 @@ const strengthKinds = new Set(['20', '50', '11', '59', '63', 'gym', 'strengthtra
 
 /** Count each synced workout once, matching the nearest compatible unused manual log within two hours. */
 export function monthlyTraining(rows: HistoricalWorkout[]) {
-  const months = new Map<string, { days: Set<string>; total: number }>();
+  const months = new Map<string, { days: Set<string>; total: number; kcal: number; measured: number }>();
   const manual = new Map<number, HistoricalWorkout[]>();
   const used = new Set<HistoricalWorkout>();
-  function count(day: string) {
+  function count(day: string, activeKcal: number | null) {
     const key = day.slice(0, 7);
-    const month = months.get(key) ?? { days: new Set<string>(), total: 0 };
-    month.days.add(day); month.total++; months.set(key, month);
+    const month = months.get(key) ?? { days: new Set<string>(), total: 0, kcal: 0, measured: 0 };
+    month.days.add(day);
+    month.total++;
+    if (activeKcal !== null) {
+      month.kcal += activeKcal;
+      month.measured++;
+    }
+    months.set(key, month);
   }
   for (const row of rows.filter(row => row.manual)) {
-    count(row.day);
     if (!row.started) continue;
     const bucket = Math.floor(row.started.getTime() / workoutMatchWindow);
     const group = manual.get(bucket) ?? [];
     group.push(row); manual.set(bucket, group);
   }
   for (const row of rows.filter(row => !row.manual)) {
-    if (!row.started) { count(row.day); continue; }
+    if (!row.started) { count(row.day, row.activeKcal); continue; }
     const kind = (row.kind ?? '').toLowerCase().replace(/^hkworkoutactivitytype/, '').replace(/[^a-z0-9]/g, '')
       .replace(/^(?:rawvalue|healthkit)(\d+)$/, '$1').replace('strenght', 'strength');
     const group = strengthKinds.has(kind) ? 'strength' : ['run', 'running', '37'].includes(kind) ? 'cardio' : 'other';
@@ -111,9 +116,14 @@ export function monthlyTraining(rows: HistoricalWorkout[]) {
       }
     }
     if (nearest) used.add(nearest);
-    else count(row.day);
+    count(nearest?.day ?? row.day, row.activeKcal);
   }
-  return Array.from(months, ([month, data]) => ({ month, days: data.days.size, total: data.total }))
+  for (const row of rows) {
+    if (row.manual && !used.has(row)) count(row.day, row.activeKcal);
+  }
+  return Array.from(months, ([month, data]) => ({
+    month, days: data.days.size, total: data.total, activeKcal: data.measured ? data.kcal : null, measuredWorkouts: data.measured,
+  }))
     .sort((a, b) => a.month.localeCompare(b.month));
 }
 
@@ -149,13 +159,17 @@ export class HealthReadModel {
         return { ranges: result.recordset };
       }
       if (kind === 'training') {
-        const result = await healthSqlQuery<HistoricalWorkout>(request, `SELECT manual, CONVERT(char(10),day,126) AS day, started, kind
+        const result = await healthSqlQuery<HistoricalWorkout>(request, `SELECT manual, CONVERT(char(10),day,126) AS day, started, kind, activeKcal
           FROM (
             SELECT CAST(0 AS bit) AS manual, workout_date AS day,
-                   CONVERT(datetime2, SWITCHOFFSET(TRY_CONVERT(datetimeoffset,start_at), '+00:00')) AS started, workout_type AS kind, id AS row_id
+                   CONVERT(datetime2, SWITCHOFFSET(TRY_CONVERT(datetimeoffset,start_at), '+00:00')) AS started, workout_type AS kind, id AS row_id,
+                   CASE LOWER(active_energy_unit)
+                     WHEN 'kcal' THEN active_energy_value WHEN 'kilocalories' THEN active_energy_value
+                     WHEN 'kj' THEN active_energy_value / 4.184 WHEN 'j' THEN active_energy_value / 4184.0
+                   END AS activeKcal
               FROM daily.health_workouts WHERE owner_object_id=@owner
             UNION ALL
-            SELECT CAST(1 AS bit), CONVERT(date,gym_day), started_at, session_type, CONVERT(nvarchar(36),id)
+            SELECT CAST(1 AS bit), CONVERT(date,gym_day), started_at, session_type, CONVERT(nvarchar(36),id), NULL
               FROM daily.workout_entries WHERE owner_object_id=@owner AND deleted_at IS NULL
           ) workouts WHERE day<=CONVERT(date,SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Romance Standard Time')
           ORDER BY day,row_id;`, bounded);

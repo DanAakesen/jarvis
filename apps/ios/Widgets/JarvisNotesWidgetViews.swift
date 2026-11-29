@@ -62,158 +62,79 @@ struct JarvisWidgetOutlinedList<Content: View>: View {
     }
 }
 
-private extension JarvisNotesWidgetData {
-    func taskRow(_ task: Task, language: JarvisAppLanguage) -> some View {
-        JarvisWidgetListRow(
-            dot: JarvisPalette.shared.primaryColor, title: task.title, detail: JarvisWidgetPhrase.when(task, language: language)
-        )
-    }
-
-}
-
-/// A compact task and its due time share one readable row in the medium widget.
-private struct JarvisWidgetCompactTaskRow: View {
-    let task: JarvisNotesWidgetData.Task
-    let language: JarvisAppLanguage
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Circle().fill(JarvisPalette.shared.primaryColor).frame(width: 7, height: 7)
-                .accessibilityHidden(true)
-            Text(task.title)
-                .font(.footnote.weight(.semibold))
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            if let when = JarvisWidgetPhrase.when(task, language: language) {
-                Text(when)
-                    .font(.caption)
-                    .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-        }
-        .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("widget.tasks.row.\(task.id)")
-    }
-}
-
-/// "No tasks today", with the accent on "No tasks".
-struct JarvisWidgetNoTasksPhrase: View {
-    let language: JarvisAppLanguage
-
-    var body: some View {
-        (Text(JarvisWidgetCopy.noTasksTodayAccent.text(language: language)).foregroundStyle(JarvisPalette.shared.primaryColor)
-            + Text(" ")
-            + Text(JarvisWidgetCopy.noTasksTodayRest.text(language: language)))
-            .font(.title3.weight(.semibold))
-            .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-/// Small: the bare task glyph, the number of tasks today and the next task with its time or date.
-struct JarvisNotesSmallWidgetView: View {
+struct JarvisUpcomingWidgetView: View {
     let entry: JarvisWidgetEntry
+    let family: WidgetFamily
+
+    private var rowLimit: Int {
+        switch family {
+        case .systemSmall: 1
+        case .systemLarge: 4
+        default: 2
+        }
+    }
 
     var body: some View {
-        let language = entry.language
         Group {
             if case .empty = entry.notes {
-                layout(language: language) { JarvisWidgetNoTasksPhrase(language: language) }
+                layout(nil, stale: false)
             } else {
-                JarvisWidgetStateView(state: entry.notes, language: language, emptyCopy: .emptyTasks, skeletonRows: 3) { data, stale in
-                    layout(language: language, freshness: freshness(data.generatedAt, stale: stale, language: language)) {
-                        if let next = data.tasks.first, data.tasksToday > 0 {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                    Text("\(data.tasksToday)").font(.largeTitle.weight(.bold))
-                                    Text(JarvisWidgetPhrase.label(
-                                        data.tasksToday, one: .taskTodayOne, many: .taskTodayMany, language: language
-                                    ))
-                                    .font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText).lineLimit(1).minimumScaleFactor(0.7)
-                                }
-                                Text(next.title).font(.footnote.weight(.semibold)).lineLimit(1)
-                                if let when = JarvisWidgetPhrase.when(next, language: language) {
-                                    Text(when).font(.caption2).foregroundStyle(JarvisWidgetPalette.secondaryText).lineLimit(1)
-                                }
-                            }
-                            .accessibilityElement(children: .combine)
-                        } else {
-                            JarvisWidgetNoTasksPhrase(language: language)
-                        }
-                    }
-                    .jarvisWidgetStaleAppearance(stale)
+                JarvisWidgetStateView(state: entry.notes, language: entry.language, emptyCopy: .upToDate, skeletonRows: rowLimit) { data, stale in
+                    layout(data, stale: stale)
+                        .jarvisWidgetStaleAppearance(stale)
                 }
             }
         }
         .jarvisWidgetSurface()
     }
 
-    private func layout<Content: View>(
-        language: JarvisAppLanguage, freshness: String? = nil, @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            JarvisWidgetHeader(symbol: tasksSymbol, title: JarvisWidgetCopy.tasks.text(language: language))
+    private func layout(_ data: JarvisNotesWidgetData?, stale: Bool) -> some View {
+        VStack(alignment: .leading, spacing: family == .systemLarge ? 14 : 6) {
+            JarvisWidgetHeader(symbol: tasksSymbol, title: JarvisWidgetCopy.upcoming.text(language: entry.language))
+            if let data, !data.tasks.isEmpty {
+                ForEach(data.tasks.prefix(rowLimit)) { task in row(task, future: false) }
+            } else {
+                Label {
+                    Text(JarvisWidgetCopy.upToDate.text(language: entry.language)).font(.subheadline.weight(.semibold))
+                } icon: {
+                    Image(systemName: "checkmark").foregroundStyle(JarvisPalette.shared.primaryColor)
+                }
+            }
             Spacer(minLength: 0)
-            content()
-            JarvisWidgetFreshnessLine(text: freshness)
+            if let next = data?.futureTasks?.first {
+                Divider()
+                row(next, future: true)
+            }
+            if let data, stale {
+                JarvisWidgetFreshnessLine(text: freshness(data.generatedAt, stale: true, language: entry.language))
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
-}
 
-/// Medium: a Tasks heading and up to three due-today tasks. No latest-note summary.
-struct JarvisNotesMediumWidgetView: View {
-    let entry: JarvisWidgetEntry
-
-    var body: some View {
-        let language = entry.language
-        JarvisWidgetStateView(state: entry.notes, language: language, emptyCopy: .emptyTasks, skeletonRows: 3) { data, stale in
-            VStack(alignment: .leading, spacing: 6) {
-                JarvisWidgetHeader(
-                    symbol: tasksSymbol, title: JarvisWidgetCopy.tasks.text(language: language),
-                    staleText: freshness(data.generatedAt, stale: stale, language: language)
-                )
-                if data.tasks.isEmpty {
-                    JarvisWidgetNoTasksPhrase(language: language)
+    private func row(_ task: JarvisNotesWidgetData.Task, future: Bool) -> some View {
+        let title = Text(task.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+        let due = Text(JarvisWidgetPhrase.due(task, future: future, language: entry.language))
+            .font(.caption).monospacedDigit().lineLimit(1).foregroundStyle(JarvisWidgetPalette.secondaryText)
+        return Group {
+            if family == .systemSmall {
+                VStack(alignment: .leading, spacing: 1) {
+                    title
+                    due
                 }
-                ForEach(data.tasks.prefix(3)) { task in
-                    JarvisWidgetCompactTaskRow(task: task, language: language)
-                }
-                Spacer(minLength: 0)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .jarvisWidgetStaleAppearance(stale)
-        }
-        .jarvisWidgetSurface()
-    }
-}
-
-/// Large: the same Tasks heading and up to five due-today tasks.
-struct JarvisNotesLargeWidgetView: View {
-    let entry: JarvisWidgetEntry
-
-    private static let rowLimit = 5
-
-    var body: some View {
-        let language = entry.language
-        JarvisWidgetStateView(state: entry.notes, language: language, emptyCopy: .emptyTasks, skeletonRows: 5) { data, stale in
-            let tasks = Array(data.tasks.prefix(Self.rowLimit))
-            VStack(alignment: .leading, spacing: 10) {
-                JarvisWidgetHeader(symbol: tasksSymbol, title: JarvisWidgetCopy.tasks.text(language: language))
-                JarvisWidgetOutlinedList {
-                    if tasks.isEmpty {
-                        Text(JarvisWidgetPhrase.noTasksToday(language: language))
-                            .font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
+            } else {
+                HStack(spacing: 7) {
+                    if !future {
+                        Circle().fill(JarvisPalette.shared.primaryColor).frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
                     }
-                    ForEach(tasks) { data.taskRow($0, language: language) }
+                    title
+                    Spacer(minLength: 4)
+                    due.layoutPriority(1)
                 }
-                Spacer(minLength: 0)
-                JarvisWidgetFreshnessLine(text: freshness(data.generatedAt, stale: stale, language: language))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .jarvisWidgetStaleAppearance(stale)
         }
-        .jarvisWidgetSurface()
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("widget.tasks.row.\(task.id)")
     }
 }

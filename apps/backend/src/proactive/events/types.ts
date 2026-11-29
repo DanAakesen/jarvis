@@ -15,7 +15,9 @@ export function isGitHubActivity(event: Pick<ProactiveEventInput, 'source' | 'ki
     (event.source === 'worker' && event.kind === 'task.pull_request_opened');
 }
 
-export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'kind'>): string | undefined {
+export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): string | undefined {
+  if (event.source === 'location' && event.kind === 'observation.unavailable' &&
+      event.detail?.reason === 'location_observation_stale') return 'location_expired_context_only';
   if (isGitHubActivity(event)) return 'github_context_only';
   if (event.source === 'notes' || event.source === 'todos' || event.source === 'x') return event.source + '_context_only';
   return event.source === 'weather' ? 'weather_context_only' : undefined;

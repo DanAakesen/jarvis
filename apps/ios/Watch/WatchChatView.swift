@@ -25,7 +25,6 @@ struct WatchChatView: View {
         !model.draft.isEmpty || model.startingVoice || model.dictationState != .idle
     }
     private var expanded: Bool { !reading || reopened || composerBusy }
-    private var hasStatusRow: Bool { model.startingVoice || model.dictationState != .idle }
     private var composerDisabled: Bool {
         model.busy || model.startingVoice || model.voiceID != nil || model.dictationState != .idle
     }
@@ -171,7 +170,13 @@ struct WatchChatView: View {
     private var composerLayer: some View {
         VStack(spacing: 0) {
             if expanded {
-                composer
+                Group {
+                    if model.dictationState == .idle {
+                        composer
+                    } else {
+                        dictationControls
+                    }
+                }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
                     .background(alignment: .bottom) { WatchEdgeFade(edge: .bottom).frame(height: composerHeight + 24).offset(y: 8) }
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
@@ -188,8 +193,8 @@ struct WatchChatView: View {
     private var composer: some View {
         let hasDraft = !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(spacing: 4) {
-            if hasStatusRow {
-                VStack(spacing: 2) { statusRows }
+            if model.startingVoice {
+                voiceStartStatus
                     .padding(.horizontal, 10).padding(.vertical, 4)
                     .watchGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .padding(.horizontal, 4)
@@ -246,36 +251,37 @@ struct WatchChatView: View {
         }
     }
 
-    @ViewBuilder private var statusRows: some View {
-        if model.startingVoice {
-            HStack {
-                Text(model.waitingForVoiceConnection ? "Connecting to iPhone…" : "Starting voice…")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel") { Task { await model.cancelVoiceStart() } }
-                    .frame(minHeight: 32)
-                    .accessibilityLabel("Cancel voice start")
-            }.font(.caption2).buttonStyle(.plain)
-        }
-        if model.dictationState != .idle {
-            HStack {
-                if model.dictationState == .connecting {
-                    Text("Preparing microphone…")
-                } else if model.dictationState == .listening {
-                    Text(model.repairingAudio ? "Audio changed. Reconnecting…" : "Listening…")
-                } else {
-                    Text("Transcribing…")
+    private var voiceStartStatus: some View {
+        HStack {
+            Text(model.waitingForVoiceConnection ? "Connecting to iPhone…" : "Starting voice…")
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Cancel") { Task { await model.cancelVoiceStart() } }
+                .frame(minHeight: 32)
+                .accessibilityLabel("Cancel voice start")
+        }.font(.caption2).buttonStyle(.plain)
+    }
+
+    private var dictationControls: some View {
+        VStack(spacing: 4) {
+            switch model.dictationState {
+            case .listening:
+                Text(model.repairingAudio ? "Audio changed. Reconnecting…" : "Listening…")
+                    .font(.caption2)
+                WatchLabelledButton(title: "Stop", systemName: "stop.fill") {
+                    Task { await model.stopDictation() }
                 }
-                Spacer()
-                if model.dictationState == .listening {
-                    Button("Stop") { Task { await model.stopDictation() } }
-                        .frame(minHeight: 32)
-                } else {
-                    Button("Cancel") { model.cancelDictation() }
-                        .frame(minHeight: 32)
-                        .accessibilityLabel("Cancel dictation")
-                }
-            }.font(.caption2).buttonStyle(.plain)
+                .accessibilityHint("Finish dictation and add the words to your draft")
+                .accessibilityIdentifier("watch.dictation.stop")
+            case .connecting, .finishing:
+                Text(model.dictationState == .connecting ? "Preparing microphone…" : "Transcribing…")
+                    .font(.caption2)
+                WatchLabelledButton(title: "Cancel", systemName: "xmark") { model.cancelDictation() }
+                    .accessibilityLabel("Cancel dictation")
+            case .idle:
+                EmptyView()
+            }
         }
+        .padding(.horizontal, 4)
     }
 }

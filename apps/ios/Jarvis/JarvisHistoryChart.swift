@@ -12,7 +12,7 @@ struct JarvisHistoryChart: View {
 
     private var caption: String {
         switch metric {
-        case .training: "Recorded workouts"
+        case .training: "Monthly workout calories"
         case .steps: "Steps per recorded day"
         case .sleep: "Average sleep per recorded night"
         case .nutrition: "Average kcal per logged day"
@@ -22,15 +22,17 @@ struct JarvisHistoryChart: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let months = history?.months {
-                if let first = months.first, let last = months.last {
+                if metric == .training {
+                    training(months)
+                } else if let first = months.first, let last = months.last {
                     let total = months.reduce(0) { $0 + $1.total }
                     let days = months.reduce(0) { $0 + $1.days }
-                    let value = metric == .training ? total : total / Double(days)
+                    let value = total / Double(days)
                     Text(formatted(value)).font(.title2.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent)
                     Text(caption).font(.subheadline)
                     Chart(months) { item in
                         BarMark(x: .value("Month", item.month),
-                                y: .value(caption, metric == .training ? item.total : item.average))
+                                y: .value(caption, item.average))
                             .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     }
                     .chartXAxis(.hidden)
@@ -54,6 +56,34 @@ struct JarvisHistoryChart: View {
                 try Task.checkCancellation()
                 history = result
             } catch { if !Task.isCancelled { failed = true } }
+        }
+    }
+
+    @ViewBuilder private func training(_ months: [JarvisMonthlyHistory.Month]) -> some View {
+        let count = months.reduce(0.0) { $0 + $1.total }
+        let measured = months.reduce(0) { $0 + ($1.measuredWorkouts ?? 0) }
+        let calories = months.compactMap(\.activeKcal)
+        JarvisTrainingTotals(count: formatted(count), calories: calories.isEmpty && count > 0 ? "—" :
+            (Double(measured) < count ? "≥ " : "") + formatted(calories.reduce(0, +)))
+        if months.isEmpty {
+            Text("No recorded workouts").font(.footnote).foregroundStyle(.secondary)
+        } else if calories.isEmpty {
+            Text("Workout calories unavailable").font(.footnote).foregroundStyle(.secondary)
+        } else {
+            Text(caption).font(.subheadline.weight(.semibold))
+            Chart(months) { item in
+                if let kcal = item.activeKcal {
+                    BarMark(x: .value("Month", item.month), y: .value("Active kcal", kcal))
+                        .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
+                }
+            }
+            .chartXScale(domain: months.map(\.month))
+            .chartXAxis {
+                AxisMarks(values: stride(from: 0, to: months.count, by: max(1, (months.count + 3) / 4)).map { months[$0].month }) {
+                    AxisValueLabel()
+                }
+            }
+            .frame(height: 124)
         }
     }
 

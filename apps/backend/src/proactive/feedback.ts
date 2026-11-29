@@ -7,7 +7,7 @@ export function itemFeedback(value: unknown, now: Date): { action: FeedbackActio
   const body = value as Record<string, unknown>;
   if (Object.keys(body).some((key) => !['action', 'snoozeUntil'].includes(key)) ||
       typeof body.action !== 'string' ||
-      !['seen', 'dismiss', 'snooze', 'useful', 'wrong'].includes(body.action)) return undefined;
+      !['seen', 'dismiss', 'snooze', 'useful', 'wrong', 'fewer', 'undo_fewer'].includes(body.action)) return undefined;
   if (body.action !== 'snooze') {
     if (Object.hasOwn(body, 'snoozeUntil')) return undefined;
     return { action: body.action as Exclude<FeedbackAction, 'snooze'> };

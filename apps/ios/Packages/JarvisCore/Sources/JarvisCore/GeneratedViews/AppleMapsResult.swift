@@ -67,6 +67,7 @@ public struct AppleMapsOrigin: Codable, Equatable, Sendable {
 public struct AppleMapsPlace: Codable, Equatable, Sendable {
     public let name: String
     public let address: String
+    public let city: String?
     public let latitude: Double
     public let longitude: Double
     public let travelSeconds: Double?
@@ -77,6 +78,7 @@ public struct AppleMapsPlace: Codable, Equatable, Sendable {
     public init(
         name: String,
         address: String,
+        city: String? = nil,
         latitude: Double,
         longitude: Double,
         travelSeconds: Double? = nil,
@@ -86,6 +88,7 @@ public struct AppleMapsPlace: Codable, Equatable, Sendable {
     ) {
         self.name = name
         self.address = address
+        self.city = city
         self.latitude = latitude
         self.longitude = longitude
         self.travelSeconds = travelSeconds

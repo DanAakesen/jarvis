@@ -20,6 +20,8 @@ public struct JarvisMonthlyHistory: Decodable, Sendable {
         public let month: String
         public let days: Int
         public let total: Double
+        public let activeKcal: Double?
+        public let measuredWorkouts: Int?
         public var id: String { month }
         public var average: Double { total / Double(days) }
     }

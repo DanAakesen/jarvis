@@ -4,16 +4,11 @@ import SwiftUI
 
 struct JarvisHealthLiftLog: View {
     let lifts: [[String: JSONValue]]
-    let exercises: [[String: JSONValue]]
     let searchText: String
     let loading: Bool
-    let exercisesLoading: Bool
     let historyLoaded: Bool
-    let exercisesLoaded: Bool
     let failed: Bool
-    let exercisesFailed: Bool
     let hasMore: Bool
-    let exercisesPartial: Bool
     let language: JarvisAppLanguage
     let loadMore: () -> Void
     let deletingID: String?
@@ -27,26 +22,14 @@ struct JarvisHealthLiftLog: View {
     }
 
     var body: some View {
-        let visibleExercises = exercises.filter(matches)
         let visibleLifts = lifts.filter(matches)
-        JarvisHealthPanel(title: copy.text(.exercises)) {
-            if visibleExercises.isEmpty {
-                emptyRows(loading: exercisesLoading && !exercisesLoaded, failed: exercisesFailed)
-            } else {
-                ForEach(visibleExercises.indices, id: \.self) { index in
-                    liftRow(visibleExercises[index], date: false)
-                }
-                if exercisesPartial {
-                    Text(copy.text(.partial)).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-        JarvisHealthPanel(title: copy.text(.history)) {
+        JarvisRowGroup {
             if visibleLifts.isEmpty {
                 emptyRows(loading: loading && !historyLoaded, failed: failed)
             } else {
                 ForEach(visibleLifts.indices, id: \.self) { index in
-                    liftRow(visibleLifts[index], date: true)
+                    liftRow(visibleLifts[index])
+                        .jarvisListRow(separator: index < visibleLifts.count - 1)
                 }
             }
         }
@@ -66,34 +49,31 @@ struct JarvisHealthLiftLog: View {
         }
     }
 
-    @ViewBuilder private func liftRow(_ lift: [String: JSONValue], date: Bool) -> some View {
+    @ViewBuilder private func liftRow(_ lift: [String: JSONValue]) -> some View {
         if let editable = JarvisEditableLift(row: lift) {
             JarvisEditableSwipeRow(
-                identifier: "health.lift." + (date ? "history." : "exercise.") + editable.id,
+                identifier: "health.lift.history." + editable.id,
                 editTitle: "Edit",
                 deleteTitle: "Delete",
                 isBusy: deletingID == editable.id,
                 onEdit: { onEdit(editable) }, onDelete: { onDelete(editable) }
-            ) { liftContent(lift, date: date) }
+            ) { liftContent(lift) }
             .id(editable.id)
-        } else { liftContent(lift, date: date) }
+        } else { liftContent(lift) }
     }
 
-    private func liftContent(_ lift: [String: JSONValue], date: Bool) -> some View {
+    private func liftContent(_ lift: [String: JSONValue]) -> some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
             Text(lift["exerciseName"]?.stringValue ?? "").font(.body.weight(.medium))
-            HStack {
-                Text(lift["weightKg"]?.numberValue ?? 0, format: .number)
-                Text("kg")
-                Text("×")
-                Text(lift["reps"]?.numberValue ?? 0, format: .number)
-                Text("×")
-                Text(lift["sets"]?.numberValue ?? 0, format: .number)
-                Text(copy.text(.sets))
-            }
+            let metrics = [
+                lift["weightKg"]?.numberValue.map { "\($0.formatted()) kg" },
+                lift["reps"]?.numberValue.map { "\($0.formatted()) reps" },
+                lift["sets"]?.numberValue.map { "\($0.formatted()) \(copy.text(.sets))" }
+            ].compactMap { $0 }
+            Text(metrics.joined(separator: " · "))
             .font(.subheadline)
             .foregroundStyle(.secondary)
-            if date, let performedAt = lift["performedAt"]?.stringValue {
+            if let performedAt = lift["performedAt"]?.stringValue {
                 Text(JarvisHealthLocalization.formattedDateTime(performedAt, language: language))
                     .font(.caption)
                     .foregroundStyle(.secondary)

@@ -26,22 +26,25 @@ struct VoiceScreenView: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // The stage draws edge to edge. The foreground starts inside the safe area.
+            let insets = geometry.safeAreaInsets
+            let stage = CGSize(width: geometry.size.width + insets.leading + insets.trailing,
+                               height: geometry.size.height + insets.top + insets.bottom)
+            let belowOrb = max(0, JarvisNeuralStage.orbFrame(in: stage).maxY - insets.top)
             ZStack {
                 JarvisNeuralStage(activity: orbActivity)
 
                 VStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
-                    Text(connectionTitle ?? model.statusText)
-                        .font(.system(size: JarvisDesignTokens.voiceStatusFontSize, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.opacity)
-                        .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
-                        .contentShape(Rectangle())
-                        .gesture(minimizeGesture)
-                        .modifier(VoiceMinimizeAction(
-                            isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
-                            action: minimizeVoice
-                        ))
-                    Spacer(minLength: 0)
+                    Spacer(minLength: JarvisDesignTokens.controlMinimumHeight)
+                        .frame(maxWidth: .infinity)
+                        .overlay {
+                            GeometryReader { room in
+                                let fitsBelowOrb = belowOrb + JarvisDesignTokens.controlMinimumHeight <= room.size.height
+                                statusLabel
+                                    .offset(y: fitsBelowOrb ? belowOrb : 0)
+                                    .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
+                            }
+                        }
                     if model.showsConnectionRecovery {
                         connectionRecoveryActions
                     } else {
@@ -139,6 +142,23 @@ struct VoiceScreenView: View {
         } message: {
             Text(screenShareProblem ?? "")
         }
+    }
+
+    private var statusLabel: some View {
+        let speaking = model.voiceState == .speaking
+        let animate = !fixtureMode && connectionTitle == nil && (model.voiceState == .thinking || speaking)
+        return Text(connectionTitle ?? model.statusText)
+            .font(.system(size: JarvisDesignTokens.voiceStatusFontSize, weight: .semibold))
+            .jarvisShimmer(isActive: animate, duration: speaking ? 2.1 : 3.2)
+            .foregroundStyle(.primary.opacity(0.82))
+            .contentTransition(.opacity)
+            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
+            .contentShape(Rectangle())
+            .gesture(minimizeGesture)
+            .modifier(VoiceMinimizeAction(
+                isEnabled: model.isSessionActive && !model.showsConnectionRecovery,
+                action: minimizeVoice
+            ))
     }
 
     private var hasCaptions: Bool {

@@ -159,7 +159,8 @@ export function createSourceChangePoller(options: {
       }
     }
     if (source.id !== 'mail' && source.id !== 'calendar') {
-      if (contextOnlyReason({ source: source.id, kind: 'observation.changed' })) return;
+      const kind = result.state === 'ok' ? 'observation.changed' : 'observation.unavailable';
+      if (contextOnlyReason({ source: source.id, kind, detail: { reason: result.reason } })) return;
       if (observation?.changed && !observation.baseline &&
           (result.state !== 'ok' || observationEventSources.has(source.id))) {
         const material = {
@@ -178,7 +179,7 @@ export function createSourceChangePoller(options: {
         const fingerprint = createHash('sha256').update(JSON.stringify(material)).digest('hex').slice(0, 40);
         await options.sink.enqueue({
           source: source.id,
-          kind: result.state === 'ok' ? 'observation.changed' : 'observation.unavailable',
+          kind,
           identity: `source-observation:${source.id}`,
           material,
           dedupeKey: `${source.id}:observation:${fingerprint}`,

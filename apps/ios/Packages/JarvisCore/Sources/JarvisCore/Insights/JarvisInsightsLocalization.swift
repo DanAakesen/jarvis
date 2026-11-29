@@ -255,6 +255,8 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case proactiveTodoAdded = "insights.proactiveTodoAdded"
     case proactiveAddToTasks = "insights.proactiveAddToTasks"
     case proactiveSnooze = "insights.proactiveSnooze"
+    case proactiveFewer = "insights.proactiveFewer"
+    case proactiveUndoFewer = "insights.proactiveUndoFewer"
     case proactiveDismiss = "insights.proactiveDismiss"
     case proactiveMarkSeen = "insights.proactiveMarkSeen"
     case proactiveSnoozedUntil = "insights.proactiveSnoozedUntil"

@@ -145,7 +145,7 @@ See [Settings routes](../../apps/backend/src/core/settings.ts) and the [Proactiv
 
 The dashboard calls `GET /health/capabilities` with `Accept: application/json;version=6`, then queries only advertised sources. The `daily.*` source names are unchanged. Native HealthKit sync posts to `/health/sync`; it is separate from the [Health upload credential and ingestion contract](../reference/daily/health-ingestion.md).
 
-Opening Health or returning to it in the foreground syncs the current Copenhagen day's permitted weight, body-fat and lean-mass readings. The iPhone skips unchanged readings within the app session and reloads the dashboard after upload. Pulling down runs the full Health sync, including the 30-day body trend.
+Opening Chat, Voice or Health in the foreground syncs the permitted Copenhagen-day active energy total for Nutrition. Workout kcal count only energy recorded during workouts. Opening Health or returning to it in the foreground also syncs the current Copenhagen day's permitted weight, body-fat and lean-mass readings. The iPhone skips unchanged readings within the app session and reloads the dashboard after upload. Pulling down runs the full Health sync, including the 30-day body trend.
 
 | Dashboard block or action | Existing endpoint and source |
 |---|---|
@@ -153,7 +153,7 @@ Opening Health or returning to it in the foreground syncs the current Copenhagen
 | Steps ring | `POST /health/query` with `source: "daily.health.metrics"`, `metric: "step_count"` and the selected date range. Targets come from `GET /health/training-targets`. |
 | Nutrition | Today reads calories eaten, allowance and calories left from `GET /health/nutrition-budget`. Period averages and macros use `daily.nutrition.days` from `POST /health/query`. The protein target comes from `GET /health/nutrition-targets`. |
 | Sleep value and sleep-night detail | `POST /health/query` with `source: "daily.health.sleep"`; the selected night is queried again for its detail screen. |
-| All history | Owner `GET /health/dashboard-history/:kind` returns monthly history for `training`, `steps`, `sleep` or `nutrition`. For `body` it returns occupied date ranges per metric and year for the paged measurements query. |
+| All history | Owner `GET /health/dashboard-history/:kind` returns monthly history for `training`, `steps`, `sleep` or `nutrition`. Training months retain workout count in **total** and add **activeKcal** and **measuredWorkouts** for energy coverage. For `body` it returns occupied date ranges per metric and year for the paged measurements query. |
 | Open a workout | `POST /health/query` with `source: "daily.health.workout"` and the exact `workoutId`. Optional heart-rate samples use `source: "daily.health.heart-rate"` with that same ID. |
 | Open meals | `POST /health/query` with `source: "daily.nutrition.meals"` and the selected date range. |
 | Body trend catalogue and detail | `POST /health/query` with `source: "daily.health.metric-catalog"`, then `source: "daily.health.metrics"` with the selected metric name and date range. |
@@ -186,8 +186,7 @@ view.
 Contract verification (31 October 2026): `apps/backend/src/factory/index.ts`, `board.ts`, `projects.ts`, `task-store.ts`, and `release-view.ts`; `apps/backend/src/core/now.ts` and `apps/backend/src/auth/hook.ts`; `apps/web/src/factory/TasksPage.tsx`, `TaskControls.tsx`, `release-data.ts`, and `ReleasePage.tsx`; and `apps/web/src/task-events.ts`. The owner-session stream, task-list agent/state filters, and returned commit record shape are verified in those sources. Production authorization, project selection, and all writes remain on the existing authenticated API.
 ## 13. Workout lift logs
 
-The web Health area and native Track workout screen use the same owner routes;
-there are no iOS-specific endpoints. The source of truth is the backend and
+Web Health and the Training card on the iPhone Health dashboard use the same owner routes. The source of truth is the backend and
 shared contract code cited below.
 
 - Capability version 6 advertises `daily.health.lifts`. Query it with

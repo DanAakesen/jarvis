@@ -218,22 +218,24 @@ final class RimClock {
     }
 }
 
-/// Sweeps a soft highlight across placeholder text while an answer is on the way. Steady under Reduce Motion.
+/// Confine the moving accent to the glyphs, so their layout and hit target stay stable.
 struct JarvisShimmer: ViewModifier {
     let isActive: Bool
-    @State private var phase: CGFloat = -0.5
+    let duration: TimeInterval
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        if isActive {
-            content
-                .foregroundStyle(LinearGradient(
-                    colors: [.secondary, JarvisDesignTokens.primaryAccent, .secondary],
-                    startPoint: UnitPoint(x: phase - 0.4, y: 0.5),
-                    endPoint: UnitPoint(x: phase + 0.4, y: 0.5)
+        if isActive && !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { frame in
+                let fraction = frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: duration) / duration
+                let x = CGFloat(fraction) * 2 - 0.5
+                content.foregroundStyle(LinearGradient(
+                    colors: [.primary.opacity(0.78), JarvisDesignTokens.primaryAccent, .primary,
+                             JarvisDesignTokens.primaryAccent, .primary.opacity(0.78)],
+                    startPoint: UnitPoint(x: x - 0.38, y: 0.35),
+                    endPoint: UnitPoint(x: x + 0.38, y: 0.65)
                 ))
-                .onAppear {
-                    withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) { phase = 1.5 }
-                }
+            }
         } else {
             content
         }
@@ -241,7 +243,9 @@ struct JarvisShimmer: ViewModifier {
 }
 
 extension View {
-    func jarvisShimmer(isActive: Bool) -> some View { modifier(JarvisShimmer(isActive: isActive)) }
+    func jarvisShimmer(isActive: Bool, duration: TimeInterval = 3.2) -> some View {
+        modifier(JarvisShimmer(isActive: isActive, duration: duration))
+    }
 }
 
 extension View {
@@ -720,6 +724,12 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
         Group {
             if layout == .scrolling {
                 choices
+            } else if layout == .period {
+                choices.background {
+                    Color.clear.jarvisGlassCapsule()
+                        .padding(.vertical, JarvisDesignTokens.segmentedSelectionInset)
+                        .allowsHitTesting(false)
+                }
             } else {
                 choices.jarvisGlassCapsule()
             }
@@ -744,23 +754,25 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                         .padding(.horizontal, layout == .period
                                    ? JarvisDesignTokens.periodSelectorHorizontalInset
                                    : JarvisDesignTokens.labelledHorizontalPadding)
-                        .padding(.vertical, JarvisDesignTokens.labelledVerticalPadding)
+                        .padding(.vertical, layout == .period ? JarvisDesignTokens.segmentedSelectionInset : JarvisDesignTokens.labelledVerticalPadding)
                         .frame(
                             minWidth: JarvisDesignTokens.controlMinimumHeight,
                             maxWidth: layout == .segments ? .infinity : nil,
-                            minHeight: JarvisDesignTokens.controlMinimumHeight
+                            minHeight: layout == .period ? JarvisDesignTokens.periodLensMinimumHeight : JarvisDesignTokens.controlMinimumHeight
                         )
-                        .contentShape(Rectangle())
                         .modifier(JarvisSelectionLens(namespace: namespace,
                                                       isSelected: selection == item.tag,
                                                       isSeparate: layout == .scrolling))
+                        .padding(.vertical, layout == .period ? JarvisDesignTokens.periodLensVerticalMargin : 0)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(JarvisSelectionPressStyle())
                 .accessibilityAddTraits(selection == item.tag ? .isSelected : [])
                 .accessibilityIdentifier(item.identifier ?? "\(identifierPrefix).\(index)")
             }
         }
-        .padding(layout == .scrolling ? 0 : JarvisDesignTokens.segmentedSelectionInset)
+        .padding(.horizontal, layout == .scrolling ? 0 : JarvisDesignTokens.segmentedSelectionInset)
+        .padding(.vertical, layout == .segments ? JarvisDesignTokens.segmentedSelectionInset : 0)
     }
 }
 
@@ -862,7 +874,6 @@ struct JarvisPeriodSelector<Tag: Hashable>: View {
                 segments.fixedSize(horizontal: true, vertical: false)
             }.scrollIndicators(.hidden)
         }
-        .padding(.vertical, 2)
         .accessibilityIdentifier("\(identifierPrefix).scroll")
     }
 
@@ -1135,11 +1146,12 @@ struct JarvisOrb: View {
     var isPaused = false
     var adaptsToLowPower = false
     var palette: JarvisPaletteSelection? = nil
+    var snapshot: JarvisOrbFrame? = nil
 
     var body: some View {
         JarvisLatticeOrbView(
             activity: activity, isStatic: isStatic, isPaused: isPaused,
-            adaptsToLowPower: adaptsToLowPower, palette: palette
+            adaptsToLowPower: adaptsToLowPower, palette: palette, snapshot: snapshot
         )
             .aspectRatio(1, contentMode: .fit)
             .frame(width: size, height: size)

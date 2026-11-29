@@ -926,6 +926,14 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
               value: 'true'
             }
             {
+              name: 'JARVIS_BILLING_SUBSCRIPTION'
+              value: subscription().subscriptionId
+            }
+            {
+              name: 'JARVIS_BILLING_RESOURCE_GROUP'
+              value: resourceGroup().name
+            }
+            {
               name: 'JARVIS_PROACTIVE_ENABLED'
               value: 'true'
             }

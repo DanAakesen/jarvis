@@ -32,6 +32,7 @@ interface ItemRow {
   state: Item['state'];
   snoozed_until: Date | string | null;
   feedback: Item['feedback'];
+  fewer_at: Date | string | null;
   run_id: string | null;
   todo_added: boolean;
   created_at: Date | string;
@@ -91,6 +92,7 @@ function mapItem(row: ItemRow): Item {
     state: row.state,
     snoozedUntil: iso(row.snoozed_until),
     feedback: row.feedback,
+    fewerLikeThis: row.fewer_at != null,
     runId: row.run_id?.toLowerCase() ?? null,
     todoAdded: row.todo_added,
     createdAt: iso(row.created_at)!,
@@ -156,7 +158,7 @@ export function proactiveSettingsFromRow(
 
 const itemColumns = [
   'id', 'kind', 'title', 'body', 'category', 'owner_requested', 'suggestion_scope', 'urgency', 'due_at', 'evidence_json', 'state',
-  'snoozed_until', 'feedback', 'run_id', 'todo_added', 'created_at',
+  'snoozed_until', 'feedback', 'fewer_at', 'run_id', 'todo_added', 'created_at',
 ];
 function itemSelect(prefix = ''): string {
   return itemColumns.map((column) => prefix ? `${prefix}.${column}` : column).join(', ');
@@ -317,13 +319,13 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           .input('limit', sql.Int, limit)
           .input('now', sql.DateTime2, now);
         const policy = applyItemPolicy(request, settings);
-        const where = state === 'all' ? '' : state === 'open'
+        const where = state === 'all' ? '' : state === 'fewer' ? 'AND fewer_at IS NOT NULL' : state === 'open'
           ? `AND (state IN (N'new', N'seen') OR (state = N'snoozed' AND snoozed_until <= @now))`
           : 'AND state = @state';
         if (state === 'new' || state === 'seen') request.input('state', sql.NVarChar(16), state);
         const { recordset } = await request.query<ItemRow>(`SELECT TOP (@limit) ${itemSelect()}
           FROM dbo.proactive_items WHERE owner_object_id = @owner ${where} ${policy}
-          ORDER BY created_at DESC, id DESC;`);
+          ORDER BY ${state === 'fewer' ? 'fewer_at' : 'created_at'} DESC, id DESC;`);
         return recordset.map(mapItem).filter((item) => itemAllowed(settings, item));
       },
       async get(id, markLoaded = false) {
@@ -381,6 +383,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                   WHEN @action = N'snooze' THEN N'snoozed'
                   ELSE state END,
                 snoozed_until = CASE WHEN @action = N'snooze' THEN @snoozeUntil ELSE snoozed_until END,
+                fewer_at = CASE WHEN @action = N'fewer' THEN COALESCE(fewer_at, SYSUTCDATETIME())
+                                WHEN @action = N'undo_fewer' THEN NULL ELSE fewer_at END,
                 feedback = CASE WHEN @action IN (N'useful', N'wrong') THEN @action ELSE feedback END
             OUTPUT ${itemSelect('inserted')}
             WHERE id = @id AND owner_object_id = @owner ${policy}

@@ -33,6 +33,16 @@ async function build(caller: string | null = OWNER) {
 }
 
 describe('outreach thumbs', () => {
+  it('persists and undoes fewer-like-this feedback independently of dismissing or rating the finding', async () => {
+    const { app, store, item } = await build();
+    for (const action of ['fewer', 'fewer', 'undo_fewer']) {
+      const reply = await app.inject({ method: 'POST', url: '/proactive/items/' + item.id + '/feedback', payload: { action } });
+      expect(reply.statusCode).toBe(200);
+      expect(await store.items.get(item.id)).toMatchObject({ fewerLikeThis: action === 'fewer', state: 'new', feedback: null });
+    }
+    await app.close();
+  });
+
   it('stores a thumbs rating with a note and mirrors it onto the finding', async () => {
     const { app, store, outreach, item, record } = await build();
     const response = await app.inject({ method: 'POST', url: `/proactive/outreach/${record.id}/feedback`, payload: { rating: 'down', note: 'too noisy' } });

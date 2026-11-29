@@ -178,7 +178,7 @@ enum JarvisDesignTokens {
     static let voiceCaptionFadeDepth: CGFloat = 16
     static let voiceCaptionSpeakerSpacing: CGFloat = 6
     static let voiceCaptionLineSpacing: CGFloat = 4
-    static let voiceStatusFontSize: CGFloat = 17
+    static let voiceStatusFontSize: CGFloat = 24
     static let voiceContentSpacing: CGFloat = 14
     static let voiceVerticalSwipeDistance: CGFloat = 32
     static let voiceMinimizeSpringResponse: CGFloat = 0.38
@@ -212,6 +212,8 @@ enum JarvisDesignTokens {
     static let labelledHorizontalPadding: CGFloat = 16
     static let labelledVerticalPadding: CGFloat = 10
     static let periodSelectorHorizontalInset: CGFloat = 10
+    static let periodLensVerticalMargin: CGFloat = 6
+    static let periodLensMinimumHeight = controlMinimumHeight - 2 * periodLensVerticalMargin
     static let notesInlineSpacing: CGFloat = 4
     static let segmentedBarSpacing: CGFloat = 12
     static let segmentedSelectionInset: CGFloat = 3
@@ -411,10 +413,17 @@ struct JarvisNeuralStage: View {
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var motionEnabled = true
 
+    static func orbFrame(in size: CGSize) -> CGRect {
+        let diameter = min(size.width * 0.54, 240)
+        return CGRect(x: (size.width - diameter) / 2, y: size.height * 0.3 - diameter / 2,
+                      width: diameter, height: diameter)
+    }
+
     var body: some View {
         GeometryReader { proxy in
-            let diameter = min(proxy.size.width * 0.54, 240)
-            let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height * 0.3)
+            let frame = Self.orbFrame(in: proxy.size)
+            let diameter = frame.width
+            let center = CGPoint(x: frame.midX, y: frame.midY)
             ZStack {
                 JarvisNeuralBackground(
                     activity: activity, effects: effects, orb: .local(center: center, radius: diameter / 2),

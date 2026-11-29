@@ -513,6 +513,11 @@ export function createPiMcpRoutes(options: {
       };
       const run = async (): Promise<PiToolAnswer> => {
         try {
+          // A CarPlay visual belongs to the paired phone, even when a desktop workspace was active last.
+          const carVisual = grant.activation?.type === 'voice' && grant.activation.source === 'carplay' &&
+            tool.name === 'workspace_command' && (input.arguments.operation === 'create' || input.arguments.operation === 'update' ||
+              (input.arguments.operation === 'context-panel' && input.arguments.action === 'open' && input.arguments.view !== undefined)) &&
+            (input.arguments.target === undefined || input.arguments.target === 'active' || input.arguments.target === 'phone');
           const response = await app.inject({
             method: 'POST',
             url: `/tools/${tool.name}`,
@@ -525,7 +530,7 @@ export function createPiMcpRoutes(options: {
                   : { 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': grant.messageId, ...(grant.activation?.type === 'voice' ? { 'x-jarvis-pi-channel': 'voice' } : {}) }),
               ...(grant.activation ? { 'x-jarvis-activation': grant.activation.id } : {}),
             },
-            payload: JSON.stringify(input.arguments),
+            payload: JSON.stringify(carVisual ? { ...input.arguments, target: 'phone' } : input.arguments),
             signal: abort,
           });
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
