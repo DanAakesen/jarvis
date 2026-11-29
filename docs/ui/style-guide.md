@@ -11,6 +11,7 @@ Evidence labels: **Token** = a value read from code, with its file. **Decision**
 - **Dark, calm and quiet.** A near-black navy page, a sparse cyan network, and one bright thing: the orb.
 - **CarPlay.** Use the shared lattice in the Voice shortcut and call state. Selected filters pair a filled symbol with the theme accent. CarPlay draws the system chrome.
 - **The orb is the identity.** Dark glass sphere, cyan edge, amber heart. Nothing else competes with it.
+- **Card period selectors** use a 38 pt visible capsule centered in a 44 pt row at standard text sizes. The entire row height is tappable, and the control can grow with Dynamic Type.
 - **Glass defaults to a neutral tint.** On iPhone, Appearance sets the page, cards, controls, selection and input colors. Individual cards inherit the shared card color until overridden. Keep the orb visible through the material and use the solid fallback with Reduce Transparency.
 - **Show real state.** Every state is honest: working, empty, failed, offline. No invented numbers.
 - **Motion has a job.** It shows what Jarvis is doing, and it stops when nobody is watching.

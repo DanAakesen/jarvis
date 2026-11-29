@@ -1,17 +1,17 @@
 import Foundation
 
-/// A logged workout the Gym widgets count: a lift session or a run.
+/// A logged workout with optional measured active energy.
 public struct JarvisWidgetWorkout: Equatable, Sendable {
     public enum Kind: Sendable {
-        case lift, run
+        case lift, run, other
     }
 
     public let date: Date
     public let kind: Kind
     public let kilometers: Double
-    public let calories: Double
+    public let calories: Double?
 
-    public init(date: Date, kind: Kind, kilometers: Double = 0, calories: Double = 0) {
+    public init(date: Date, kind: Kind, kilometers: Double = 0, calories: Double? = nil) {
         self.date = date
         self.kind = kind
         self.kilometers = kilometers
@@ -33,18 +33,19 @@ public enum JarvisWidgetBuilder {
         let today = calendar.startOfDay(for: now)
         let days = (0..<JarvisWidgetSnapshot.days).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: today) }
         let weekStart = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? today
-        let thisWeek = workouts.filter { $0.date >= weekStart && $0.date <= now }
+        let training = workouts.filter { $0.kind != .other }
+        let thisWeek = training.filter { $0.date >= weekStart && $0.date <= now }
         let weeks: [JarvisGymWidgetData.Week] = (0..<JarvisWidgetSnapshot.days).reversed().compactMap { back in
             guard let start = calendar.date(byAdding: .weekOfYear, value: -back, to: weekStart),
                   let end = calendar.date(byAdding: .weekOfYear, value: 1, to: start) else { return nil }
-            let inWeek = workouts.filter { $0.date >= start && $0.date < end }
+            let inWeek = training.filter { $0.date >= start && $0.date < end }
             return .init(
                 weekNumber: calendar.component(.weekOfYear, from: start),
                 lifts: inWeek.filter { $0.kind == .lift }.count,
                 runs: inWeek.filter { $0.kind == .run }.count
             )
         }
-        return JarvisGymWidgetData(
+        var data = JarvisGymWidgetData(
             generatedAt: now,
             lastDay: today,
             stepGoal: stepGoal,
@@ -53,11 +54,45 @@ public enum JarvisWidgetBuilder {
             liftsTarget: liftTarget,
             runsDone: thisWeek.filter { $0.kind == .run }.count,
             runsTarget: runTarget,
-            trainedDays: days.map { day in workouts.contains { calendar.isDate($0.date, inSameDayAs: day) } },
+            trainedDays: days.map { day in training.contains { calendar.isDate($0.date, inSameDayAs: day) } },
             kilometers: thisWeek.reduce(0) { $0 + $1.kilometers },
-            calories: Int(thisWeek.reduce(0) { $0 + $1.calories }.rounded()),
+            calories: Int(thisWeek.reduce(0) { $0 + ($1.calories ?? 0) }.rounded()),
             weeks: weeks
         )
+        let sessions = workouts.filter { $0.date >= today && $0.date <= now }
+        let energy = sessions.compactMap(\.calories)
+        data.dayActivity = .init(steps: dailySteps[today], workouts: sessions.count,
+                                 workoutKcal: energy.count == sessions.count ? Int(energy.reduce(0, +).rounded()) : nil)
+        return data
+    }
+
+    public static func bodyPoints(_ rows: [[String: JSONValue]], period: JarvisHealthPeriod,
+                                  metric: JarvisHealthLogic.BodyMetric) -> [JarvisWidgetComposition.Point] {
+        let normalized: [[String: JSONValue]] = rows.compactMap { row in
+            guard case .string(let unit) = row["unit"],
+                  case .number(let raw) = row["value"] ?? row["avg_value"] else { return nil }
+            let value: Double
+            switch (metric, unit.lowercased()) {
+            case (.fatPercent, "fraction"), (.fatPercent, "1"): value = raw * 100
+            case (.fatPercent, "%"), (.fatPercent, "percent"), (.weight, "kg"), (.leanMass, "kg"): value = raw
+            case (.weight, "lb"), (.leanMass, "lb"), (.weight, "lbs"), (.leanMass, "lbs"): value = raw * 0.45359237
+            default: return nil
+            }
+            guard value.isFinite, value > 0, metric != .fatPercent || value <= 100 else { return nil }
+            var record = row
+            record["value"] = .number(value)
+            record["unit"] = .string(metric == .fatPercent ? "%" : "kg")
+            return record
+        }
+        let trend = JarvisBodyTrend(rows: normalized, period: period)
+        let formatter = ISO8601DateFormatter()
+        guard let start = formatter.date(from: period.startDate + "T00:00:00Z") else { return [] }
+        var days: [Int: Double] = [:]
+        for reading in trend.readings {
+            let day = Int(reading.date.timeIntervalSince(start) / 86400)
+            days[day] = reading.value
+        }
+        return days.keys.sorted().compactMap { day in days[day].map { .init(day: day, value: $0) } }
     }
 
     public static func factory(
@@ -151,7 +186,15 @@ public enum JarvisWidgetBuilder {
         dayFormatter.calendar = calendar
         dayFormatter.timeZone = calendar.timeZone
         dayFormatter.dateFormat = "yyyy-MM-dd"
-        let due = JarvisNotesLogic.taskGroups(tasks.items, today: tasks.today).today
+        let groups = JarvisNotesLogic.taskGroups(tasks.items, today: dayFormatter.string(from: now))
+        // Within each date, show timed tasks first, then the flexible ones.
+        func scheduledOrder(_ lhs: VaultTask, _ rhs: VaultTask) -> Bool {
+            if lhs.dueDate != rhs.dueDate { return (lhs.dueDate ?? "") < (rhs.dueDate ?? "") }
+            return (lhs.dueTime ?? "24:00") < (rhs.dueTime ?? "24:00")
+        }
+        func row(_ task: VaultTask) -> JarvisNotesWidgetData.Task {
+            .init(id: task.id, title: task.text, time: task.dueTime, dueDate: task.dueDate.flatMap(dayFormatter.date(from:)))
+        }
         let latest: [JarvisNotesWidgetData.Note] = notes
             .compactMap { note in
                 parseDate(note.updatedAt).map { JarvisNotesWidgetData.Note(id: note.path, title: note.title, editedAt: $0) }
@@ -159,13 +202,10 @@ public enum JarvisWidgetBuilder {
             .sorted { $0.editedAt > $1.editedAt }
         return JarvisNotesWidgetData(
             generatedAt: now,
-            tasksToday: due.count,
-            tasks: due.map {
-                JarvisNotesWidgetData.Task(
-                    id: $0.id, title: $0.text, time: $0.dueTime, dueDate: $0.dueDate.flatMap(dayFormatter.date(from:))
-                )
-            },
-            notes: latest
+            tasksToday: groups.today.count,
+            tasks: groups.today.sorted(by: scheduledOrder).prefix(JarvisNotesWidgetData.maxTasks).map(row),
+            notes: latest,
+            futureTasks: groups.upcoming.sorted(by: scheduledOrder).map(row)
         )
     }
 

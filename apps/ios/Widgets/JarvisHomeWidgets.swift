@@ -70,19 +70,19 @@ struct JarvisFactoryLargeWidget: Widget {
 
 struct JarvisNotesSmallWidget: Widget {
     var body: some WidgetConfiguration {
-        homeWidget(.notesSmall, name: .tasks, family: .systemSmall) { JarvisNotesSmallWidgetView(entry: $0).padding(14) }
+        homeWidget(.notesSmall, name: .upcoming, family: .systemSmall) { JarvisUpcomingWidgetView(entry: $0, family: .systemSmall).padding(14) }
     }
 }
 
 struct JarvisNotesMediumWidget: Widget {
     var body: some WidgetConfiguration {
-        homeWidget(.notesMedium, name: .tasks, family: .systemMedium) { JarvisNotesMediumWidgetView(entry: $0).padding(16) }
+        homeWidget(.notesMedium, name: .upcoming, family: .systemMedium) { JarvisUpcomingWidgetView(entry: $0, family: .systemMedium).padding(16) }
     }
 }
 
 struct JarvisNotesLargeWidget: Widget {
     var body: some WidgetConfiguration {
-        homeWidget(.notesLarge, name: .tasks, family: .systemLarge) { JarvisNotesLargeWidgetView(entry: $0).padding(16) }
+        homeWidget(.notesLarge, name: .upcoming, family: .systemLarge) { JarvisUpcomingWidgetView(entry: $0, family: .systemLarge).padding(16) }
     }
 }
 

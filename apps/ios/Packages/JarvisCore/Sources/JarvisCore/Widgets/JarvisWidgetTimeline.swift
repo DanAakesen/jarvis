@@ -77,6 +77,8 @@ public enum JarvisWidgetPolicy {
 public struct JarvisWidgetEntry: Equatable, Sendable {
     public var date: Date
     public var language: JarvisAppLanguage
+    public var composition: JarvisWidgetViewState<JarvisWidgetComposition> = .loading
+    public var dayActivity: JarvisGymWidgetData.DayActivity?
     public var gym: JarvisWidgetViewState<JarvisGymWidgetData>
     public var factory: JarvisWidgetViewState<JarvisFactoryWidgetData>
     public var notes: JarvisWidgetViewState<JarvisNotesWidgetData>
@@ -115,7 +117,8 @@ public enum JarvisWidgetTimeline {
     public static func plan(
         for load: JarvisWidgetSnapshotStore.LoadResult,
         topic: JarvisWidgetTopic,
-        now: Date
+        now: Date,
+        calendar: Calendar = .current
     ) -> JarvisWidgetTimelinePlan {
         let snapshot: JarvisWidgetSnapshot?
         switch load {
@@ -126,13 +129,17 @@ public enum JarvisWidgetTimeline {
         func entry(at date: Date) -> JarvisWidgetEntry {
             guard let snapshot else {
                 let missing = load == .missing
-                return JarvisWidgetEntry(
+                var result = JarvisWidgetEntry(
                     date: date, language: .default,
                     gym: missing ? .loading : .error, factory: missing ? .loading : .error,
                     notes: missing ? .loading : .error, home: missing ? .loading : .error
                 )
+                result.composition = missing ? .loading : .error
+                return result
             }
-            return JarvisWidgetEntry(
+            var notes = snapshot.notes
+            notes.value = notes.value?.relative(to: date, calendar: calendar)
+            var result = JarvisWidgetEntry(
                 date: date,
                 language: .default,
                 gym: JarvisWidgetPolicy.resolve(
@@ -142,17 +149,24 @@ public enum JarvisWidgetTimeline {
                     snapshot.factory, topic: .factory, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
                 ),
                 notes: JarvisWidgetPolicy.resolve(
-                    snapshot.notes, topic: .notes, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
+                    notes, topic: .notes, generatedAt: \.generatedAt, isEmpty: \.isEmpty, now: date
                 ),
                 home: JarvisWidgetPolicy.resolve(
                     snapshot.home, topic: .home, generatedAt: \.generatedAt, isEmpty: { _ in false }, now: date
                 )
             )
+            result.composition = JarvisWidgetPolicy.resolve(snapshot.composition, topic: .gym, generatedAt: \.generatedAt,
+                                                           isEmpty: { _ in false }, now: date)
+            if let gym = snapshot.gym.value, calendar.isDate(gym.lastDay, inSameDayAs: date) {
+                result.dayActivity = gym.dayActivity
+            }
+            return result
         }
 
         // Each section the topic draws turns stale on its own schedule; the Home widgets draw all four.
         var generated: [(date: Date, topic: JarvisWidgetTopic)] = []
         if let snapshot {
+            if topic == .gym, let date = snapshot.composition.value?.generatedAt { generated.append((date, .gym)) }
             if [.gym, .home].contains(topic), let date = snapshot.gym.value?.generatedAt { generated.append((date, .gym)) }
             if [.factory, .home].contains(topic), let date = snapshot.factory.value?.generatedAt { generated.append((date, .factory)) }
             if [.notes, .home].contains(topic), let date = snapshot.notes.value?.generatedAt { generated.append((date, .notes)) }
@@ -161,7 +175,12 @@ public enum JarvisWidgetTimeline {
         let staleDates = generated
             .map { $0.date.addingTimeInterval(JarvisWidgetPolicy.staleAfter($0.topic)) }
             .filter { $0 > now }
-        let dates = [now] + Set(staleDates).sorted()
+        var transitions = Set(staleDates)
+        if (([.notes, .home].contains(topic) && snapshot?.notes.value != nil) || (topic == .gym && snapshot?.gym.value != nil)),
+           let midnight = calendar.dateInterval(of: .day, for: now)?.end {
+            transitions.insert(midnight)
+        }
+        let dates = [now] + transitions.sorted()
         return JarvisWidgetTimelinePlan(
             entries: dates.map(entry(at:)),
             reloadAfter: now.addingTimeInterval(JarvisWidgetPolicy.refreshInterval(topic))

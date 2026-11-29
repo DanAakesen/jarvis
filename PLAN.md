@@ -14,6 +14,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 | Delivery | State |
 | --- | --- |
+| Local iPhone widgets | Upcoming replaces Tasks in all three sizes. Medium Gym shows 30-day body composition trends and daily activity. Xcode build and device acceptance pending. |
 | TestFlight **147** | Apple confirmed internal availability on 27 November. The signed archive verified the CarPlay entitlement and embedded Watch companion. Availability is not device acceptance. |
 | Mobile | Dan confirmed Health, Home, Calendar, Notes editing, Factory, Usage, Status, inline Proactive and red-theme checks on build 143. Dan subsequently confirmed the drawer swipe, table formatting in Obsidian, toolbar icons, themes and Watch complications on device. Watch Voice testing is parked. |
 | Production | The latest Deploy passed PI provisioning and deterministic readiness, including backend health and the scheduled Vault Mirror check. It ran after the iPhone-only merge without rebuilding the backend image. Live conversation acceptance was skipped. |

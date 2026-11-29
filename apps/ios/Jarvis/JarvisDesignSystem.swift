@@ -212,6 +212,8 @@ enum JarvisDesignTokens {
     static let labelledHorizontalPadding: CGFloat = 16
     static let labelledVerticalPadding: CGFloat = 10
     static let periodSelectorHorizontalInset: CGFloat = 10
+    static let periodLensVerticalMargin: CGFloat = 6
+    static let periodLensMinimumHeight = controlMinimumHeight - 2 * periodLensVerticalMargin
     static let notesInlineSpacing: CGFloat = 4
     static let segmentedBarSpacing: CGFloat = 12
     static let segmentedSelectionInset: CGFloat = 3

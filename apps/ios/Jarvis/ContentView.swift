@@ -201,7 +201,7 @@ struct ContentView: View {
         }
         .onOpenURL { url in
             if let destination = JarvisWidgetLink.destination(for: url) {
-                // Existing installed Notes widgets now present Tasks; keep their URL compatible.
+                // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
                 if destination == .notes { notesSelectedTab = .tasks }
                 navigate(to: destination)
             }

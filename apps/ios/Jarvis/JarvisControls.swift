@@ -724,6 +724,12 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
         Group {
             if layout == .scrolling {
                 choices
+            } else if layout == .period {
+                choices.background {
+                    Color.clear.jarvisGlassCapsule()
+                        .padding(.vertical, JarvisDesignTokens.segmentedSelectionInset)
+                        .allowsHitTesting(false)
+                }
             } else {
                 choices.jarvisGlassCapsule()
             }
@@ -748,23 +754,25 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                         .padding(.horizontal, layout == .period
                                    ? JarvisDesignTokens.periodSelectorHorizontalInset
                                    : JarvisDesignTokens.labelledHorizontalPadding)
-                        .padding(.vertical, JarvisDesignTokens.labelledVerticalPadding)
+                        .padding(.vertical, layout == .period ? JarvisDesignTokens.segmentedSelectionInset : JarvisDesignTokens.labelledVerticalPadding)
                         .frame(
                             minWidth: JarvisDesignTokens.controlMinimumHeight,
                             maxWidth: layout == .segments ? .infinity : nil,
-                            minHeight: JarvisDesignTokens.controlMinimumHeight
+                            minHeight: layout == .period ? JarvisDesignTokens.periodLensMinimumHeight : JarvisDesignTokens.controlMinimumHeight
                         )
-                        .contentShape(Rectangle())
                         .modifier(JarvisSelectionLens(namespace: namespace,
                                                       isSelected: selection == item.tag,
                                                       isSeparate: layout == .scrolling))
+                        .padding(.vertical, layout == .period ? JarvisDesignTokens.periodLensVerticalMargin : 0)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(JarvisSelectionPressStyle())
                 .accessibilityAddTraits(selection == item.tag ? .isSelected : [])
                 .accessibilityIdentifier(item.identifier ?? "\(identifierPrefix).\(index)")
             }
         }
-        .padding(layout == .scrolling ? 0 : JarvisDesignTokens.segmentedSelectionInset)
+        .padding(.horizontal, layout == .scrolling ? 0 : JarvisDesignTokens.segmentedSelectionInset)
+        .padding(.vertical, layout == .segments ? JarvisDesignTokens.segmentedSelectionInset : 0)
     }
 }
 
@@ -866,7 +874,6 @@ struct JarvisPeriodSelector<Tag: Hashable>: View {
                 segments.fixedSize(horizontal: true, vertical: false)
             }.scrollIndicators(.hidden)
         }
-        .padding(.vertical, 2)
         .accessibilityIdentifier("\(identifierPrefix).scroll")
     }
 
