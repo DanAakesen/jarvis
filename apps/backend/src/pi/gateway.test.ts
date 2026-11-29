@@ -151,6 +151,15 @@ describe('PI gateway', () => {
     expect(input()).not.toContain('Channel: voice');
   });
 
+  it('directs a parked driver to the iPhone only after a visual succeeds', async () => {
+    const { gateway, calls } = setup([() => sse(delta('ok'), completed(1, 0, 1))]);
+    for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'forecast', channel: 'voice', voiceSurface: 'carplay' }, '', new AbortController().signal)) void chunk;
+    const prompt = (calls.at(-1)!.body!.input as Array<{ content: string }>)[0]!.content;
+    expect(prompt).toContain('Wait for the phone workspace to acknowledge success');
+    expect(prompt).toContain('Check your iPhone for the visualization when you’re parked');
+    expect(prompt).not.toContain('his screen in front of him');
+  });
+
   it('records only bounded runtime evidence for chat and voice turns', async () => {
     const evidence: Array<Record<string, unknown>> = [];
     const { gateway } = setup([

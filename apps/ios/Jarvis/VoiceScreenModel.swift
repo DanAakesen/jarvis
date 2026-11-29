@@ -52,6 +52,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var captureTask: Task<Void, Never>?
     private var captureReadinessTask: Task<Void, Never>?
     private var screenShareMonitorTask: Task<Void, Never>?
+    var carPlayConnected = false
     private var sessionClient: VoiceSessionClient?
     private var httpClient: JarvisClient?
     private var voiceSessionID: String?
@@ -785,7 +786,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     guard !self.isMuted, !self.mapSpeech.suppressMicrophone, self.canSendAudio else { continue }
                     guard let client = self.sessionClient else { continue }
                     do {
-                        try await client.sendAudio(pcm16)
+                        try await client.sendAudio(pcm16, carPlay: self.carPlayConnected)
                     } catch {
                         guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                         // A reconnect can overlap this send; its existing recovery owns that case.

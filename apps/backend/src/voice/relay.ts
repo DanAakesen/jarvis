@@ -206,6 +206,7 @@ function registerVoiceRoute(
     let upstream: WebSocket | undefined;
     let providerReady = false;
     let sessionId: string | undefined;
+    let carPlay = false;
     let microphoneActive = false;
     let microphoneMuted = true;
     let piBusy = false;
@@ -700,6 +701,7 @@ function registerVoiceRoute(
         messageId: message.id,
         sessionId: message.sessionId,
         delegationId,
+        ...(carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         startedAt: performance.now(),
       });
@@ -1173,6 +1175,7 @@ function registerVoiceRoute(
           closeSession(1008, 'Invalid voice audio');
           return;
         }
+        carPlay = event.surface === 'carplay';
         const providerEvent = { type: 'session.input_audio.append', audio: event.audio };
         if (providerReady) sendUpstream(providerEvent);
         else queueProviderEvent(providerEvent, Buffer.byteLength(event.audio, 'base64'));
