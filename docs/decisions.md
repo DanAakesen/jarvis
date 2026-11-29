@@ -6,10 +6,6 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
-| 2026-11-29 — Medium Gym widget | Use three aligned 30-day trendlines on black. Closely spaced thin strokes fade down to the axis. The footer shows today’s steps, workout count and workout active kcal. |
-| 2026-11-29 — Upcoming widget | Use times and dates without section headings. Separate the first future task with a divider. Keep installed Tasks widgets working. |
-| 2026-11-29 — Dan’s Training card | Keep the existing period selector. Lead with workout count and workout active energy. Show session heart rate on Today and energy trends across longer periods. |
-| 2026-11-29 — Dan’s approved CarPlay design | Schedule, Notes and Tasks each have a native list tab with a Voice orb and two filters. The call uses the same orb as the phone. |
 | 2026-11-25 — Dan’s Voice layout | Keep the iPhone orb fixed behind captions and generated windows. Window selection belongs to one call; its results remain in Chat. |
 | 2026-11-25 — Dan’s orb themes | Orange, Red, Teal and Violet pair an iPhone icon with its primary accent. Display mode (System, Light or Dark) is independent on iPhone and web. Card glow follows Primary, Secondary or a custom colour across all dashboard cards. |
 | 2026-11-24 — Dan’s Appearance decision | Every app-owned native card and control inherits one configurable glass finish. Per-card overrides change colour only. See the [material ownership rule](ui/style-guide.md#3-glass-and-surfaces). |
@@ -27,6 +23,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 ## Decisions of the last 14 days
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
+
+### 2026-11-29 · CarPlay, Training and widgets
+
+Use native car tabs and the shared Voice orb; reserve generated visuals for the phone. Pair workout count with measured workout energy, not total daily active energy. Keep installed Tasks widgets working as Upcoming and give the 30-day Gym trends one scale per metric. [#2124](https://github.com/DanAakesen/jarvis/pull/2124).
 
 ### 2026-11-27 · Background context is not a wake trigger
 

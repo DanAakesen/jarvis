@@ -5,13 +5,13 @@ Use this when starting work. The [plan](../PLAN.md) owns release status, [archit
 ## Agent context
 
 - **Repository work:** [Factory issue starts](../apps/backend/src/factory/issues.ts) read root `AGENTS.md` from the target repo's default branch. A missing file is allowed; other read failures stop the start. The issue title, body and owner comments are request data, not repository instructions. In Jarvis, the worker follows [the working agreement](../.github/copilot-instructions.md), [P0](../p0.md) and affected docs in its checkout, not PI's conversation.
-- **PI Chat and delegated Voice:** Foundry owns the serving instructions and provider conversation, including compaction. Seed edits do not change the live version. Each [turn](../apps/backend/src/pi/prompt.ts) sends its reference, local time, app notes and owner message. The [gateway](../apps/backend/src/pi/gateway.ts) sends the [persona, environment defaults](../apps/backend/src/pi/context.ts) and situation only when their combined hash differs from the stored hash. It does not resend the app transcript. Voice warm-up and successful turns can persist the hash. **Test a reply** uses the selected non-PI runtime in its own Chat session.
+- **PI Chat and delegated Voice:** Foundry owns the serving instructions and conversation, including compaction. Seed edits do not change it. Each [turn](../apps/backend/src/pi/prompt.ts) sends its reference, local time, app notes and owner message; CarPlay gets a turn-only note for spoken answers and iPhone visuals. The [gateway](../apps/backend/src/pi/gateway.ts) sends [persona, environment defaults](../apps/backend/src/pi/context.ts) and situation when their combined hash changes, not the app transcript. Warm-up and successful turns can persist the hash. **Test a reply** uses a separate session.
 - **PI retrieval:** A new conversation or capability signature gets a fresh tool overview. A restart can resend it without resetting the conversation. PI reads Memory, Vault, repo docs and logs on demand. `repo_read` reads the GitHub default branch without waiting for GitHub MCP discovery; use `pr_diff` for unmerged changes. `find_tools` and `call_tool` need the current turn grant.
-- **Proactive wakes:** Fresh scratch conversations carry activation evidence and the saved review routine or its default, separate from standing preferences. After admission, enabled Vault and X sources add bounded [wake context](architecture.md#proactive-wake-and-inbox-review), not instructions or triggers. The deployed brain skill owns tool and evidence procedures. Settings edits neither change Foundry instructions nor reset foreground context.
+- **Proactive wakes:** Scratch conversations carry activation evidence and the saved or default review routine, separate from standing preferences. Admitted wakes get bounded [source context and feedback examples](architecture.md#proactive-wake-and-inbox-review), not new triggers. The brain skill owns tool and evidence procedures. Settings edits do not change Foundry instructions or reset foreground context.
 
 ## Agent logs
 
-PI can use `read_backend_logs` for retained backend events and `checks_list` with `ci_log` for failed Actions jobs. The [log source map](reference/logs.md) covers UTC windows, freshness, correlation and job selection after reruns. These tools do not read operator-only Foundry telemetry or [native device logs](reference/logs.md#native-device-diagnostics). Factory output is separate; a saved reply is not a trace. Keep raw logs and prompts out of PRs.
+PI can use `read_backend_logs` for retained, filtered backend events and `checks_list` with `ci_log` for failed Actions jobs. Tool discovery does not prove access. Follow the [log map](reference/logs.md) for UTC windows, freshness, correlation and reruns. Foundry operator telemetry, native device logs and Factory output are separate. A saved reply is not a trace. Keep raw logs and prompts out of PRs.
 
 ## Setup and commands
 
@@ -44,7 +44,7 @@ Run from the repository root unless noted. These checks are declared in scripts 
 
 ### What CI runs
 
-[Aggregate CI](../.github/workflows/ci.yml) qualifies ready PRs. [Impact rules](../.github/scripts/pipeline_impact.py) select jobs; shared or unknown inputs get wider coverage. **CI result** and its receipt are the merge evidence. iOS changes also run the separate macOS Apple Watch build. General CI does not establish Simulator UI or device acceptance.
+[Aggregate CI](../.github/workflows/ci.yml) qualifies ready PRs; [impact rules](../.github/scripts/pipeline_impact.py) select jobs. **CI result** and its receipt are the merge evidence. Aggregate iOS CI checks JarvisCore on Linux. PRs touching `apps/ios/` also run the separate macOS Apple Watch build. Neither establishes device acceptance.
 
 Do not edit [`docs/features.md`](features.md) in a docs-only change. It is built into the backend image, selects backend checks and triggers [Deploy](../.github/workflows/deploy.yml) when it lands on `main`.
 
