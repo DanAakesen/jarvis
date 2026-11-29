@@ -15,8 +15,8 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | Delivery | State |
 | --- | --- |
 | TestFlight **148** | Apple [confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46318133629) on 29 November at 23:30 Copenhagen time. The [signed archive](https://github.com/DanAakesen/jarvis/actions/runs/46316499256) verified the CarPlay entitlement and embedded Watch companion. |
-| [Release bundle #2124](https://github.com/DanAakesen/jarvis/pull/2124) | Build 148 includes the CarPlay tabs and iPhone visuals, Voice and Maps polish, Training and nutrition sync, Watch dictation, Upcoming and Gym widgets, compact period selectors and Proactive feedback. Device acceptance is pending. |
-| Mobile | Recorded device checks cover the drawer swipe, Obsidian table formatting, themes, Watch complications, iPhone Voice Thinking and windows, and Directions from a nearby result. Watch Voice testing is parked. |
+| [Release bundle #2124](https://github.com/DanAakesen/jarvis/pull/2124) | Build 148 includes the CarPlay tabs and iPhone visuals, Voice and Maps polish, Training and nutrition sync, Watch dictation, Upcoming and Gym widgets, compact period selectors and Proactive feedback. The bundle is **not accepted on device**. |
+| Mobile | The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian table formatting, themes, Watch complications, iPhone Voice Thinking and windows, and Directions from a nearby result. Watch Voice testing is parked. |
 | Production | The [deployment for #2124](https://github.com/DanAakesen/jarvis/actions/runs/46314318224) passed PI provisioning and deterministic readiness. The billing reader and both report scopes are configured. The first scheduled cost notification still needs delivery confirmation. Live conversation acceptance was skipped. |
 
 ### Next steps and blockers
@@ -53,7 +53,7 @@ Issues stay open until the owner accepts the result, even when the implementatio
 | [#2011](https://github.com/DanAakesen/jarvis/issues/2011) — proactive companion | Verify a suggestion from an eligible review, its linked evidence and delivery to the device. |
 | [#2005](https://github.com/DanAakesen/jarvis/issues/2005) — Notes titles | Verify an edited title in Notes, Pinned and the reader; the path and existing links stay unchanged. **Not accepted on device.** |
 | [#2010](https://github.com/DanAakesen/jarvis/issues/2010) — truthful Chat status | In ordinary PI Chat, a working reply must not show Failed; check failure, cancellation and supersession separately. Verify **Test a reply** reports its selected runtime's outcome. Both are **not accepted on device**. |
-| [#2111](https://github.com/DanAakesen/jarvis/issues/2111) — iPhone sidebar swipe | Drawer swipe is confirmed; check left-edge Back. In Voice, swipe within results to page and from above to open the drawer. |
+| [#2111](https://github.com/DanAakesen/jarvis/issues/2111) — iPhone sidebar swipe | Check the right-edge drawer swipe and left-edge Back on iPhone. In Voice, swipe within results to page and from above to open the drawer. **Not accepted on device.** |
 | [#2026](https://github.com/DanAakesen/jarvis/issues/2026) — iPhone Chat typing | Check rapid typing in a conversation with 100+ messages, focus, keyboard dismissal and draft retention. |
 | [#2007](https://github.com/DanAakesen/jarvis/issues/2007) — Proactive switch | One setting is shown in Settings and Proactive; the issue calls for one control in one place. Verify persistence and wake behaviour. |
 | [#2008](https://github.com/DanAakesen/jarvis/issues/2008) — iPhone Voice controls | Thinking and windows are confirmed; adaptive state placement and caption scrolling are **not accepted on device**. |
