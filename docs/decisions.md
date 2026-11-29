@@ -6,6 +6,7 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
+| 2026-11-29 — Dan’s Training card | Keep the existing period selector. Lead with workout count and workout active energy. Show session heart rate on Today and energy trends across longer periods. |
 | 2026-11-29 — Dan’s approved CarPlay design | Schedule, Notes and Tasks each have a native list tab with a Voice orb and two filters. The call uses the same orb as the phone. |
 | 2026-11-25 — Dan’s Voice layout | Keep the iPhone orb fixed behind captions and generated windows. Window selection belongs to one call; its results remain in Chat. |
 | 2026-11-25 — Dan’s orb themes | Orange, Red, Teal and Violet pair an iPhone icon with its primary accent. Display mode (System, Light or Dark) is independent on iPhone and web. Card glow follows Primary, Secondary or a custom colour across all dashboard cards. |

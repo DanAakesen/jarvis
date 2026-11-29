@@ -96,6 +96,7 @@ struct JarvisHealthCards<Lifts: View>: View {
             }.environment(\.jarvisCardRole, "nutrition").accessibilityIdentifier("health.hero.nutrition").id("nutrition")
         }
         .onChange(of: training) { _, _ in selectedDay = nil }
+        .onChange(of: fullHistory.contains(.training)) { _, _ in selectedDay = nil }
         .sheet(isPresented: $showingMeal) {
             if let client {
                 JarvisManualMealSheet(client: client, pending: $pendingMeal) { meal in
@@ -167,8 +168,7 @@ struct JarvisHealthCards<Lifts: View>: View {
             .accessibilityIdentifier("health.training.workoutTypes")
         }
     }
-    private func metric(_ row: [String: JSONValue], energy: Bool) -> Double? {
-        if !energy { return row["duration_seconds"]?.numberValue.map { $0 / 60 } }
+    private func workoutKcal(_ row: [String: JSONValue]) -> Double? {
         guard let value = row["active_energy_value"]?.numberValue else { return nil }
         switch row["active_energy_unit"]?.stringValue?.lowercased() {
         case "kcal", "kilocalories": return value
@@ -177,83 +177,27 @@ struct JarvisHealthCards<Lifts: View>: View {
         default: return nil
         }
     }
-    private func sum(_ rows: [[String: JSONValue]], energy: Bool) -> Double? {
-        let values = rows.compactMap { metric($0, energy: energy) }
-        return values.isEmpty && !rows.isEmpty ? nil : values.reduce(0, +)
-    }
 
     private var trainingSummary: some View {
         let window = period(training)
         let rows = workoutRows(in: window)
-        let workouts = rows.filter { JarvisHealthLogic.workoutKind($0["workout_type"]?.stringValue) != .other }
         let readable = data.workouts.state == .available || data.workouts.state == .empty
-        let targets = data.trainingTargets?.targets
-        let weekly = targets.flatMap { t in
-            t.gymSessionsPerWeek.flatMap { gym in t.runSessionsPerWeek.map { gym + $0 } }
-        }
-        let goal = JarvisHealthLogic.sessionTarget(weekly, days: window.dayCount)
-        let counts = "\(readable ? String(workouts.count) : "—") / \(number(goal))"
-        let grouped = Dictionary(grouping: workouts) { day($0) ?? "" }
-        let kinds = ["Gym", "Run"].filter { kind in
-            workouts.contains { (JarvisHealthLogic.workoutKind($0["workout_type"]?.stringValue) == .gym) == (kind == "Gym") }
-        }
-        let days = JarvisHealthChartValues(values: [:], endingOn: window.endDate, count: window.dayCount, target: nil).days
+        let measured = rows.compactMap(workoutKcal)
+        let partial = data.workouts.hasMore
         return VStack(alignment: .leading, spacing: 12) {
-            let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
-            layout { trainingMetrics(counts, workouts, readable) }
-            Divider()
+            JarvisTrainingTotals(
+                count: readable ? (partial ? "≥ " : "") + String(rows.count) : "—",
+                calories: readable && (!measured.isEmpty || rows.isEmpty && !partial)
+                    ? (partial || measured.count < rows.count ? "≥ " : "") + number(measured.reduce(0, +)) : "—"
+            )
             if readable {
-                let walks = rows.filter {
-                    ["walk", "walking", "52", "healthkit52"].contains(JarvisHealthLogic.normalizedWorkoutType($0["workout_type"]?.stringValue))
-                }.count
-                HStack {
-                    Text(rows.count == 1 ? "1 workout total" : "\(rows.count) workouts total")
-                    Spacer()
-                    if walks > 0 { Text(walks == 1 ? "Includes 1 walk" : "Includes \(walks) walks") }
-                }.font(.footnote).foregroundStyle(.secondary)
-                HStack {
-                    Text("Training minutes").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    ForEach(kinds, id: \.self) { kind in
-                        HStack(spacing: 4) {
-                            RoundedRectangle(cornerRadius: 2).fill(kind == "Gym" ? accent : secondary).frame(width: 7, height: 7)
-                            Text(kind).font(.caption2).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                Chart {
-                    ForEach(days) { item in
-                        ForEach(kinds, id: \.self) { kind in
-                            let matching = (grouped[item.date] ?? []).filter { (JarvisHealthLogic.workoutKind($0["workout_type"]?.stringValue) == .gym) == (kind == "Gym") }
-                            if let minutes = sum(matching, energy: false) {
-                                BarMark(x: .value("Day", item.date), y: .value("Minutes", minutes))
-                                    .foregroundStyle(by: .value("Type", kind))
-                                    .opacity(selectedDay == nil || selectedDay == item.date ? 1 : 0.45)
-                            }
-                        }
-                        if days.count <= 7, let minutes = sum(grouped[item.date] ?? [], energy: false), minutes > 0 {
-                            PointMark(x: .value("Day", item.date), y: .value("Minutes", minutes))
-                                .symbolSize(0).annotation(position: .top, spacing: 2) {
-                                    Text(number(minutes)).font(.caption2.weight(.medium))
-                                }
-                        }
-                    }
-                }
-                .chartLegend(.hidden)
-                .chartXScale(domain: days.map(\.date))
-                .chartForegroundStyleScale(["Gym": accent, "Run": secondary])
-                .chartXAxis { AxisMarks(values: stride(from: 0, to: days.count, by: max(1, (days.count + 6) / 7)).map { days[$0].date }) { value in
-                    if let key = value.as(String.self) { AxisValueLabel(JarvisHealthBarChart.dayLabel(key, language: language, dense: days.count > 7)) }
-                } }
-                .chartXSelection(value: $selectedDay)
-                .frame(height: 128)
-                if let selectedDay {
-                    Text(selectedDay).font(.caption).foregroundStyle(.secondary)
-                    let chosen = rows.filter { day($0) == selectedDay }
-                    if chosen.isEmpty { Text("No workouts recorded").font(.footnote) }
-                    ForEach(Array(chosen.enumerated()), id: \.offset) { _, row in
-                        LabeledContent(name(row), value: "\(number(metric(row, energy: false))) min")
-                    }
+                if rows.isEmpty {
+                    Text(partial ? "Workout history is incomplete" : "No workouts recorded")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if training == .today {
+                    workoutInspector(rows)
+                } else {
+                    workoutEnergyChart(window, rows: rows)
                 }
                 workoutTypes(in: rows)
             } else {
@@ -262,16 +206,42 @@ struct JarvisHealthCards<Lifts: View>: View {
         }
     }
 
-    @ViewBuilder private func trainingMetrics(_ counts: String, _ rows: [[String: JSONValue]], _ readable: Bool) -> some View {
-        JarvisHealthHeroStat(value: counts, title: counts.replacingOccurrences(of: " / ", with: " of ") + " workouts completed", tint: accent)
-        JarvisHealthHeroStat(value: recordedTotal(rows, energy: false, readable: readable), title: "Workout minutes")
-        JarvisHealthHeroStat(value: recordedTotal(rows, energy: true, readable: readable), title: "Workout kcal", tint: secondary)
+    private func workoutEnergyChart(_ window: JarvisHealthPeriod, rows: [[String: JSONValue]]) -> some View {
+        let days = JarvisHealthChartValues(values: [:], endingOn: window.endDate, count: window.dayCount, target: nil).days
+        let grouped = Dictionary(grouping: rows) { day($0) ?? "" }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Workout calories").font(.subheadline.weight(.semibold))
+            if rows.contains(where: { workoutKcal($0) != nil }) {
+                Chart(days) { item in
+                    let values = (grouped[item.date] ?? []).compactMap(workoutKcal)
+                    if !values.isEmpty {
+                        BarMark(x: .value("Day", item.date), y: .value("Active kcal", values.reduce(0, +)))
+                            .foregroundStyle(secondary)
+                            .opacity(selectedDay == nil || selectedDay == item.date ? 1 : 0.45)
+                    }
+                }
+                .chartXScale(domain: days.map(\.date))
+                .chartXAxis { AxisMarks(values: stride(from: 0, to: days.count, by: max(1, (days.count + 6) / 7)).map { days[$0].date }) { value in
+                    if let key = value.as(String.self) { AxisValueLabel(JarvisHealthBarChart.dayLabel(key, language: language, dense: days.count > 7)) }
+                } }
+                .chartXSelection(value: $selectedDay)
+                .chartGesture { proxy in
+                    SpatialTapGesture().onEnded { event in proxy.selectXValue(at: event.location.x) }
+                }
+                .frame(height: 124)
+            } else { Text("Workout calories unavailable").font(.footnote).foregroundStyle(.secondary) }
+            if let selectedDay {
+                Text(JarvisHealthLocalization.formattedDate(selectedDay, language: language)).font(.caption).foregroundStyle(.secondary)
+                if let sessions = grouped[selectedDay] { workoutInspector(sessions).id(selectedDay) }
+                else { Text("No workouts recorded").font(.footnote) }
+            }
+        }
     }
 
-    private func recordedTotal(_ rows: [[String: JSONValue]], energy: Bool, readable: Bool) -> String {
-        guard readable, let total = sum(rows, energy: energy) else { return "—" }
-        let partial = rows.contains { metric($0, energy: energy) == nil }
-        return (partial ? "≥ " : "") + number(total)
+    private func workoutInspector(_ rows: [[String: JSONValue]]) -> some View {
+        JarvisTrainingSession(rows: rows, name: name, language: language, client: client,
+                              supportsSamples: data.capabilities?.availableSources.contains(JarvisHealthSource.heartRate.rawValue) == true)
+            .id(dashboardLoadID)
     }
 
     private var stepSummary: some View {

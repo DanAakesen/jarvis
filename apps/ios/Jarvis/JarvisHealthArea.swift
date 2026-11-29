@@ -749,6 +749,7 @@ struct JarvisHealthArea: View {
             let identity = JarvisHealthWorkoutIdentity(id: entry.healthKitID ?? entry.manualWorkoutID, start: entry.performedAt,
                 kind: JarvisHealthLogic.workoutKind(raw), source: entry.manualWorkoutID == nil ? .healthKit : .manual)
             if let index = identities.firstIndex(where: { $0?.matches(identity) == true }) {
+                if let id = entry.healthKitID { data.workouts.items[index]["healthkit_id"] = .string(id) }
                 if data.workouts.items[index]["duration_seconds"]?.numberValue == nil, entry.durationMinutes > 0 {
                     data.workouts.items[index]["duration_seconds"] = .number(entry.durationMinutes * 60)
                 }
@@ -767,6 +768,7 @@ struct JarvisHealthArea: View {
                 "workout_date": .string(JarvisHealthPeriod.make(.today, now: entry.performedAt).endDate), "device_only": .bool(true)]
             if let id = entry.healthKitID ?? entry.manualWorkoutID { row["id"] = .string(id) }
             row["session"] = .string(entry.session.rawValue.capitalized)
+            if let id = entry.healthKitID { row["healthkit_id"] = .string(id) }
             if entry.activeKilocalories > 0 {
                 row["active_energy_value"] = .number(entry.activeKilocalories)
                 row["active_energy_unit"] = .string("kcal")
