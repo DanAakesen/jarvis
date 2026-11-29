@@ -178,7 +178,7 @@ enum JarvisDesignTokens {
     static let voiceCaptionFadeDepth: CGFloat = 16
     static let voiceCaptionSpeakerSpacing: CGFloat = 6
     static let voiceCaptionLineSpacing: CGFloat = 4
-    static let voiceStatusFontSize: CGFloat = 17
+    static let voiceStatusFontSize: CGFloat = 24
     static let voiceContentSpacing: CGFloat = 14
     static let voiceVerticalSwipeDistance: CGFloat = 32
     static let voiceMinimizeSpringResponse: CGFloat = 0.38
