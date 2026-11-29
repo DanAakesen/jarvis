@@ -67,11 +67,11 @@ Show workouts and lifts without double-counting or treating missing values as ze
 
 ### Nutrition
 
-Answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Show missing targets or incomplete data. Chat and Voice can log or correct food; kcal and optional protein add one meal on iPhone. In all three, remaining kcal = resting target + total daily active energy − deficit − logged intake. With unknown meal protein, protein still needed is an upper bound.
+Answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Show missing targets or incomplete data. Chat and Voice can log or correct food; kcal and optional protein grams add one meal on iPhone. In all three, remaining kcal = resting target + total daily active energy − deficit − logged intake. With unknown meal protein, protein still needed is an upper bound.
 
 ### Proactive
 
-Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. **Proactive suggestions** is one default-off setting. My preferences holds interests, Vault `p0.md` holds focus, and Advanced holds the routine. Use notes, tasks, configured X and **Show me fewer like this** feedback to inform, not trigger, admitted reviews. Let Dan undo that feedback. Report ran, skipped or failed.
+Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. **Proactive suggestions** is one default-off setting. Preserve edits to My preferences (interests) and Advanced (routine); Vault `p0.md` holds focus. Notes, tasks, configured X and reversible **Show me fewer like this** feedback inform admitted reviews, not wakes. Report ran, skipped or failed.
 
 ### Memory vs Vault Knowledge
 
