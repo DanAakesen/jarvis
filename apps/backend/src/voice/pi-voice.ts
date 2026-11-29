@@ -21,6 +21,7 @@ export interface PiVoiceTurn {
   /** Native GPT-Live client-delegation identifier returned with any commentary for this turn. */
   readonly delegationId?: string;
   readonly proactiveContext?: string | undefined;
+  readonly voiceSurface?: 'carplay';
   /** `performance.now()` when the final transcript arrived, so the log can say how long Dan waited. */
   readonly startedAt: number;
 }
@@ -81,6 +82,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       let partial = '';
       for await (const chunk of options.agent.stream({
         messageId: turn.messageId, requestId, sessionId: turn.sessionId, text: turn.text, channel: 'voice', deadlineAt,
+        ...(turn.voiceSurface ? { voiceSurface: turn.voiceSurface } : {}),
         ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
         onTurnDeadline(text) {
           if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;

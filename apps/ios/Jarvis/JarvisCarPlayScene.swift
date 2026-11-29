@@ -45,6 +45,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     private var scheduleLimit = 3
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
+        voice.carPlayConnected = true
         carScene = scene
         controller = interfaceController
         interfaceController.delegate = self
@@ -71,6 +72,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didDisconnectInterfaceController interfaceController: CPInterfaceController) {
         NotificationCenter.default.removeObserver(self)
+        voice.carPlayConnected = false
         carScene = nil
         controller = nil
         shortcutOrb = nil

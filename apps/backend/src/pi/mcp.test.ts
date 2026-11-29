@@ -162,6 +162,38 @@ describe('PI MCP server', () => {
     ]);
   });
 
+  it('sends a CarPlay visual to the phone and succeeds only on its acknowledgement', async () => {
+    const { app, registry, tool } = setup();
+    const owner = config.auth.ownerObjectId;
+    const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: live(),
+      activation: { id: '00000000-0000-4000-8000-000000000001', type: 'voice', source: 'carplay', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
+    const saveVoiceWindow = vi.fn(async () => true);
+    Object.defineProperty(app, 'conversationStore', { configurable: true, value: { saveVoiceWindow } });
+    const broker = app.workspaceCommands;
+    let accept = false;
+    const phone = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') queueMicrotask(() => broker.acknowledge(owner, phone.sessionId, data.command.commandId, accept));
+      return true;
+    });
+    const desktopSend = vi.fn(() => true);
+    const desktop = broker.connect(owner, desktopSend);
+    const snapshot = { windows: [], contextPanelOpen: false };
+    broker.updateSnapshot(owner, phone.sessionId, { ...snapshot, device: { kind: 'phone' } });
+    broker.updateSnapshot(owner, desktop.sessionId, { ...snapshot, device: { kind: 'desktop' } });
+    await tool('find_tools', { turn: grant.turn, query: 'workspace_command' });
+    const create = (commandId: string) => tool('call_tool', { turn: grant.turn, name: 'workspace_command', arguments: {
+      commandId, operation: 'create', target: 'active', viewId: 'weather', view: {
+        version: 1, title: 'Forecast', renderer: 'text', source: { id: 'now', status: 'complete' }, data: { format: 'plain', content: 'Rain at noon.' },
+      },
+    } });
+    expect((await create('weather-1')).body?.outcome).toBe('refused');
+    accept = true;
+    expect((await create('weather-2')).body).toMatchObject({ outcome: 'ok', result: { type: 'generated-view' } });
+    expect(saveVoiceWindow).toHaveBeenCalledTimes(1);
+    expect(desktopSend.mock.calls).toHaveLength(0);
+  });
+
   it('refuses a live forecast to a background turn even if weather is enabled', async () => {
     const { registry, tool, recorded } = setup([], { tools: [{ ...probe, name: 'weather' }] });
     const grant = registry.open({

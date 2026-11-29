@@ -315,10 +315,10 @@ public actor VoiceSessionClient {
         }
     }
 
-    public func sendAudio(_ pcm16: Data) async throws {
+    public func sendAudio(_ pcm16: Data, carPlay: Bool = false) async throws {
         // Watch capture starts while Foundry connects. The relay starts muted.
         guard microphoneReady, !isMuted else { return }
-        try await send(.appendAudio(VoiceAudioCodec.encodePCM16(pcm16)))
+        try await send(.appendAudio(VoiceAudioCodec.encodePCM16(pcm16), carPlay: carPlay))
     }
 
     public func setMuted(_ muted: Bool) async throws {
