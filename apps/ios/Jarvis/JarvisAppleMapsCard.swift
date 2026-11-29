@@ -8,7 +8,7 @@ struct JarvisAppleMapsCard: View {
     let card: AppleMapsViewData
     @ObservedObject private var store = JarvisAppleMapsStore.shared
     @State private var refreshedLookupId: String?
-    @State private var selection: Int?
+    @State private var selection: Int? = 0
     @State private var refreshing = false
     @State private var handoffFailed = false
 
@@ -17,10 +17,9 @@ struct JarvisAppleMapsCard: View {
             if let result = store.result(for: refreshedLookupId ?? card.lookupId) {
                 if !result.places.isEmpty {
                     map(for: result)
-                    JarvisRowGroup {
+                    VStack(spacing: JarvisDesignTokens.iconLabelSpacing) {
                         ForEach(result.places.indices, id: \.self) { index in
                             placeRow(at: index, in: result)
-                                .jarvisListRow(separator: index < result.places.count - 1)
                         }
                     }
                 }
@@ -35,13 +34,13 @@ struct JarvisAppleMapsCard: View {
                 Text("This place selection expired. Ask for a fresh search.")
             }
             if handoffFailed {
-                Text("Apple Maps couldn’t open directions.").font(.footnote).foregroundStyle(.secondary)
+                Text("Apple Maps couldnÃ¢â‚¬â„¢t open directions.").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .privacySensitive()
         .onChange(of: card.lookupId) { _, _ in
             refreshedLookupId = nil
-            selection = nil
+            selection = 0
             handoffFailed = false
         }
     }
@@ -73,23 +72,52 @@ struct JarvisAppleMapsCard: View {
                             Text("Includes a \(buffer) min buffer").font(.footnote).foregroundStyle(.secondary)
                         }
                     }
-                    if let observed = AppleMapsResult.date(result.observedAt) {
-                        Text("Estimated at \(observed.formatted(date: .omitted, time: .shortened))")
-                            .font(.footnote).foregroundStyle(.secondary)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        estimateTime(place, result)
+                        Spacer(minLength: JarvisDesignTokens.iconLabelSpacing)
+                        directionsButton(place, result)
+                    }
+                    VStack(alignment: .leading) {
+                        estimateTime(place, result)
+                        directionsButton(place, result)
                     }
                 }
-                JarvisLabelledButton(title: "Directions", systemImage: "arrow.triangle.turn.up.right.diamond",
-                                     identifier: "maps.directions", isEmphasised: true) {
-                    Task { await directions(to: place, result: result) }
-                }
             }
+        }
+        .padding(.horizontal, JarvisDesignTokens.rowSpacing)
+        .padding(.vertical, JarvisDesignTokens.iconLabelSpacing)
+        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceCornerRadius,
+                            tint: expanded ? JarvisDesignTokens.primaryAccent.opacity(0.12) : nil)
+    }
+
+    @ViewBuilder private func estimateTime(_ place: AppleMapsPlace, _ result: AppleMapsResult) -> some View {
+        if place.travelMinutes != nil, let observed = AppleMapsResult.date(result.observedAt) {
+            Text("Estimated at \(observed.formatted(date: .omitted, time: .shortened))")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func directionsButton(_ place: AppleMapsPlace, _ result: AppleMapsResult) -> some View {
+        JarvisLabelledButton(title: "Directions", systemImage: "arrow.triangle.turn.up.right.diamond",
+                            identifier: "maps.directions", isEmphasised: true) {
+            Task { await directions(to: place, result: result) }
         }
     }
 
     private func placeSummary(_ place: AppleMapsPlace, disclosure: Bool?) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+        let parts = place.address.split(whereSeparator: { $0 == "," || $0.isNewline })
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let title = parts.first ?? place.name
+        let locality = place.city ?? parts.dropFirst().first
+        let subtitle = [place.name, locality].compactMap { $0 }
+            .filter { !$0.isEmpty && $0 != title }.joined(separator: " Â· ")
+        let active = disclosure != false
+        return VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
             HStack(alignment: .firstTextBaseline) {
-                Text(place.name).font(.headline)
+                Text(title).font(.headline)
+                    .foregroundStyle(active ? JarvisDesignTokens.primaryAccent : Color.primary)
                 Spacer(minLength: JarvisDesignTokens.compactSpacing)
                 if let meters = place.distanceMeters, meters.isFinite, meters >= 0 {
                     let distance = meters < 1000 ? "\(meters.formatted(.number.precision(.fractionLength(0)))) m"
@@ -100,10 +128,10 @@ struct JarvisAppleMapsCard: View {
                 }
                 if let disclosure {
                     Image(systemName: disclosure ? "chevron.up" : "chevron.down")
-                        .font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                        .font(.caption).foregroundStyle(active ? JarvisDesignTokens.primaryAccent : Color.secondary).accessibilityHidden(true)
                 }
             }
-            if !place.address.isEmpty { Text(place.address).font(.subheadline).foregroundStyle(.secondary) }
+            if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
             if place.distanceMeters.map({ $0.isFinite && $0 >= 0 }) != true,
                let direct = place.straightLineDistanceText {
                 Text(direct).font(.footnote).foregroundStyle(.secondary)
@@ -126,7 +154,7 @@ struct JarvisAppleMapsCard: View {
             }
             if let selected = selectedPlace(in: result), let path = selected.path, path.count > 1 {
                 MapPolyline(coordinates: path.map { .init(latitude: $0.latitude, longitude: $0.longitude) })
-                    .stroke(.blue, lineWidth: 4)
+                    .stroke(JarvisDesignTokens.primaryAccent, lineWidth: 4)
             }
         }
         .mapStyle(.standard)
@@ -142,7 +170,7 @@ struct JarvisAppleMapsCard: View {
                 let id = UUID().uuidString.lowercased()
                 await store.refresh(lookupId: id, request: request)
                 refreshedLookupId = id
-                selection = nil
+                selection = 0
                 refreshing = false
             }
         }

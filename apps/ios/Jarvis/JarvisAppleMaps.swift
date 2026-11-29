@@ -70,7 +70,7 @@ final class JarvisAppleMaps: NSObject, CLLocationManagerDelegate {
                 try Task.checkCancellation()
                 let coordinate = item.location.coordinate
                 places.append(AppleMapsPlace(name: item.name ?? request.query, address: item.address?.fullAddress ?? "",
-                    latitude: coordinate.latitude, longitude: coordinate.longitude,
+                    city: item.addressRepresentations?.cityName, latitude: coordinate.latitude, longitude: coordinate.longitude,
                     travelSeconds: route?.expectedTravelTime, distanceMeters: route?.distance,
                     straightLineMeters: start.map { item.location.distance(from: $0.location) },
                     path: route.map { sampledPath($0.polyline, fromDevice: request.origin == nil) }))
