@@ -63,7 +63,7 @@ Dan can change or reset the accent colours and the shared Gradient, Frost and Gl
 
 ### Workouts
 
-Show recorded workouts and lift history without double-counting or treating missing values as zero. For the training target, count gym sessions and runs. Walks belong in the overall workout count and step history. Saved max lifts record the best weight and reps for each exercise. Logging in iPhone Gym must be visible to the tool as well as to the screen. Chat and Voice must find the same lift, report the recorded result and let Dan correct a wrong entry.
+Show workouts and lift history without double-counting or treating missing values as zero. Gym sessions and runs count toward the training target; walks count toward workouts and steps. Saved max lifts show the best weight and reps for each exercise. A lift logged from iPhone Home must be visible in the app, Chat and Voice. Chat and Voice must report the same entry and let Dan correct it.
 
 ### Nutrition
 

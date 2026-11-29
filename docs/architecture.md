@@ -162,7 +162,7 @@ An iPhone edit and folder move use the original blob SHA and one Vault commit. T
 
 ### Daily integration boundary (P12-01)
 
-Health and workout tools use SQL `daily`. iPhone Today, Chat and Voice use one Copenhagen-day meal ledger and one eligible active-energy reading, not both iPhone and exporter totals. All-history totals aggregate by month; Body All reads occupied metric/year ranges from `/health/dashboard-history/body` and pages the individual measurements. iPhone Health sync and Shortcut ingestion are separate from Watch display. iPhone Gym can record lifts in the Vault; `gym_lifts` reads SQL and the Vault. See the [data model](reference/data-model.md) and [Health module](../apps/backend/src/health/README.md).
+Health and workout tools use SQL `daily`. iPhone Today, Chat and Voice use one Copenhagen-day meal ledger and one eligible active-energy reading, not both iPhone and exporter totals. All-history totals aggregate by month; Body All reads occupied metric/year ranges from `/health/dashboard-history/body` and pages the individual measurements. iPhone Health sync and Shortcut ingestion are separate from Watch display. Home's **Log lift** writes to the Vault; `gym_lifts` reads SQL and the Vault. See the [data model](reference/data-model.md) and [Health module](../apps/backend/src/health/README.md).
 
 Home and Calendar read the primary Google Calendar through the owner-authenticated backend. Edits use Google event versions and publish a Home refresh after Google confirms the write. The Home brief expands short model citations back to original source references.
 
