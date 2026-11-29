@@ -172,8 +172,8 @@ struct ContentView: View {
             await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
         }
         .onDisappear { workspaceRuntime.resetSession() }
-        .task(id: scenePhase != .background && (navigation.currentDestination == .chat || navigation.currentDestination == .voice)) {
-            guard scenePhase != .background, navigation.currentDestination == .chat || navigation.currentDestination == .voice,
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active,
                   !fixtureMode, let settingsClient else { return }
             let location = JarvisDeviceLocation()
             while !Task.isCancelled {

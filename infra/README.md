@@ -244,3 +244,9 @@ queues, inspect properties, create queues, send messages, peek, and explicitly
 receive messages. Peek never leases or changes visibility; receive temporarily
 hides messages and returns a pop receipt. Deleting a queue and its messages or
 deleting an individual message requires Dan's existing browser confirmation.
+
+### Daily Azure cost report
+
+The backend queries actual pretax costs for the previous UTC billing day at subscription and resource-group scope. From 09:00 Copenhagen time it posts one report to Chat through the existing notification outbox. Resource-group charges are part of the subscription total. Posting requires no model turn.
+
+The resource-group deployment grants Cost Management Reader for the group. Before enabling the subscription total, an authorized subscription administrator can deploy `billing-reader.bicep` at subscription scope with the backend identity's `principalId` as `backendPrincipalId`. The report labels inaccessible scopes explicitly.

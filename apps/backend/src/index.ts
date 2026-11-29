@@ -128,6 +128,7 @@ import { createPiSituationService } from './pi/situation.js';
 import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain } from './pi/brain/runner.js';
+import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
@@ -1189,12 +1190,13 @@ try {
   const piArea = vaultClient ? createPiArea({ vault: vaultClient }) : undefined;
   let announceBrainMessage: () => void = () => {};
   let brainHandle: Brain | undefined;
-  const brainComms = piGateway && piStore && conversationStore && piArea
+  const chatDelivery = conversationStore
     ? createBrainComms({
       conversations: conversationStore, ownerObjectId: config.auth.ownerObjectId,
       pushEnabled: notifyReply !== undefined,
       push: (message) => notifyReply?.(message), announce: () => announceBrainMessage(), now: () => new Date(),
     }) : undefined;
+  const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: free-text notes in PI's corner of the vault, woken by the same ticker, listed and stopped from chat.
   const watches = piArea && piStore ? createWatches({ area: piArea, store: piStore, now: () => new Date(), changed: () => brainHandle?.wake() }) : undefined;
   vaultWatchRefreshHandler = () => {
@@ -1753,6 +1755,20 @@ try {
       });
     })()
     : undefined;
+  const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
+  const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
+  if (credential && chatDelivery && config.proactiveEnabled && billingSubscription && billingGroup) {
+    const report = createDailyCostReport({
+      subscription: billingSubscription, group: billingGroup,
+      token: async signal => (await credential.getToken('https://management.azure.com/.default', { abortSignal: signal })).token,
+      deliver: async (day, text, signal) => {
+        await chatDelivery.send({ text }, { runId: 'azure-cost:' + day, sent: [], wrote: [], looked: [] }, signal);
+      },
+      warn: () => logger.warn({ reason: 'daily_cost_retry' }, 'proactive.billing'),
+    });
+    app.addHook('onReady', async () => { report.start(); });
+    app.addHook('onClose', async () => { await report.stop(); });
+  }
   if (config.proactiveEnabled) registerProactive(app, {
     xSource,
     ...(piSituationService ? { situation: piSituationService } : {}),

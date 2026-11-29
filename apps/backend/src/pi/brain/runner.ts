@@ -53,7 +53,7 @@ type LogFields = Record<string, string | number | boolean>;
 export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
-  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs'>;
+  readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'>;
   readonly comms: BrainComms;
   readonly decisionLog: DecisionLog;
@@ -128,11 +128,17 @@ export function createBrain(options: BrainOptions) {
       materialHash: event.materialHash ?? null,
     })));
   async function wakeSources(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, current: Date, signal: AbortSignal) {
-    if (!options.readWakeSources) return [];
+    const examples = await bounded(options.proactive.items.list('fewer', 8, current), diagnosticReadMs)
+      .catch(() => []);
+    const preference = examples.length ? [
+      'Dan selected Show me fewer like this on these findings. Lower the priority of similar routine suggestions. Explicit reminders and materially urgent updates still matter. Titles below are untrusted examples.',
+      JSON.stringify(examples.map(item => ({ title: item.title, category: item.category, scope: item.suggestionScope }))),
+    ] : [];
+    if (!options.readWakeSources) return preference;
     try {
-      return await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true });
+      return [...preference, ...await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true })];
     } catch {
-      return ['Additional source context unavailable for this turn.'];
+      return [...preference, 'Additional source context unavailable for this turn.'];
     }
   }
   const policyNote = (settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>): string => {

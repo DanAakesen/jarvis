@@ -525,7 +525,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner
             AND receipt.run_id = @run AND receipt.text_hash = @hash;
 
-          SELECT COUNT(*) AS sent_today,
+          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' THEN 1 END) AS sent_today,
             MAX(CASE WHEN text_hash = @hash THEN 1 ELSE 0 END) AS duplicate_today
           FROM dbo.pi_message
           WHERE owner_object_id = @owner AND at >= @dayStart;

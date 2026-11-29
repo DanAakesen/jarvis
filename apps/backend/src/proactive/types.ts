@@ -44,6 +44,7 @@ export type Item = {
   state: 'new' | 'seen' | 'dismissed' | 'snoozed';
   snoozedUntil: string | null;
   feedback: 'useful' | 'wrong' | null;
+  fewerLikeThis?: boolean;
   runId: string | null;
   todoAdded: boolean;
   createdAt: string;

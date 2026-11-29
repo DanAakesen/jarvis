@@ -555,6 +555,11 @@ struct JarvisProactiveArea: View {
             if actionable {
                 let added = item.todoAdded || addedTaskIDs.contains(item.id)
                 let busy = busyIDs.contains(item.id)
+                JarvisLabelledButton(title: item.fewerLikeThis == true ? text(.proactiveUndoFewer) : text(.proactiveFewer),
+                                     systemImage: item.fewerLikeThis == true ? "arrow.uturn.backward" : "hand.thumbsdown",
+                                     identifier: "proactive.fewer.\(item.id)", isDisabled: busy) {
+                    Task { await perform(.fewer(item.fewerLikeThis != true), on: item) }
+                }
                 HStack(spacing: 8) {
                     JarvisIconButton(
                         title: added ? text(.proactiveTodoAdded) : text(.proactiveAddToTasks),
@@ -623,10 +628,11 @@ struct JarvisProactiveArea: View {
         do {
             let updated = try await client.apply(action, to: item.id)
             await JarvisAppCache.invalidate(.proactive, scope: "items")
-            if case .seen = action {
+            switch action {
+            case .seen, .fewer:
                 if let index = openItems.firstIndex(where: { $0.id == item.id }) { openItems[index] = updated }
                 if notificationItem?.id == item.id { notificationItem = updated }
-            } else {
+            case .dismiss, .snooze:
                 openItems.removeAll { $0.id == item.id }
                 if notificationItem?.id == item.id { notificationItem = nil }
                 if expandedID == item.id { expandedID = nil }

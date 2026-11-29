@@ -80,6 +80,19 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.hasWork(t.now())).toBe(true);
   });
 
+  it('uses fewer-like-this examples at the next admitted wake and removes the preference on undo', async () => {
+    const t = setup();
+    const item = await t.proactive.items.upsertFinding({ dedupeKey: 'routine', title: 'Routine project digest',
+      body: 'Routine update', category: 'status', suggestionScope: 'unknown', urgency: 'normal', dueAt: null, evidence: [], runId: null });
+    await t.proactive.items.applyFeedback(item.id, 'fewer');
+    expect(t.gateway.wakes).toHaveLength(0);
+    await t.enqueue(failedReminder);
+    await t.tick();
+    expect(t.gateway.wakes[0]?.body).toContain('Routine project digest');
+    await t.proactive.items.applyFeedback(item.id, 'undo_fewer');
+    expect(await t.proactive.items.list('fewer', 8, t.now())).toEqual([]);
+  });
+
   it('gives one wake every event that arrived, then settles them and writes the decision with its facts', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.wrote.push('PI/Notes/Reminders.md');
@@ -589,6 +602,15 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     await t.enqueue({ source, kind, dedupeKey: `${source}:1`, summary: `A ${kind} signal`, detail, occurredAt: t.now() });
     expect((await t.tick()).outcome).toBe('done');
     expect(t.gateway.wakes[0]!.body).toContain(`Activation: type=event source=${source}.`);
+  });
+
+  it('settles an expired coarse location without a paid turn or push', async () => {
+    const t = setup();
+    await t.enqueue({ source: 'location', kind: 'observation.unavailable', dedupeKey: 'location:expired',
+      summary: 'Location expired', detail: { reason: 'location_observation_stale' }, occurredAt: t.now() });
+    expect((await t.tick()).outcome).toBe('filtered');
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(t.pushes).toHaveLength(0);
   });
 
   it('settles eleven overnight weather changes without a model turn or notification', async () => {

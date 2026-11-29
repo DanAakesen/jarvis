@@ -60,7 +60,7 @@ export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;
 };
-export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong';
+export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong' | 'fewer' | 'undo_fewer';
 export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | 'title' | 'body' | 'dueAt' | 'urgency'>;
 export interface FindingInput {
   dedupeKey: string;
@@ -92,7 +92,7 @@ export interface ProactiveSettingsStore {
   subscribePreferencesChanged(listener: () => void): () => void;
 }
 export interface ProactiveItemsStore {
-  list(state: 'new' | 'seen' | 'open' | 'all', limit: number, now: Date): Promise<Item[]>;
+  list(state: 'new' | 'seen' | 'open' | 'all' | 'fewer', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
@@ -229,6 +229,7 @@ export function createMemoryProactiveStore(
       async list(state, limit, now) {
         const visible = [...items.values()].filter((item) => itemAllowed(settings, item)).filter((item) => {
           if (state === 'all') return true;
+          if (state === 'fewer') return item.fewerLikeThis === true;
           if (state === 'new' || state === 'seen') return item.state === state;
           return item.state === 'new' || item.state === 'seen' ||
             (item.state === 'snoozed' && item.snoozedUntil !== null && Date.parse(item.snoozedUntil) <= now.getTime());
@@ -260,6 +261,7 @@ export function createMemoryProactiveStore(
           state,
           snoozedUntil: action === 'snooze' ? snoozeUntil! : item.snoozedUntil,
           feedback,
+          fewerLikeThis: action === 'fewer' || (action !== 'undo_fewer' && item.fewerLikeThis === true),
         };
         items.set(key, updated);
         return copyItem(updated);
@@ -290,6 +292,7 @@ export function createMemoryProactiveStore(
           state: existing ? (existing.state === 'dismissed' && changed ? 'new' : existing.state) : 'new',
           snoozedUntil: existing?.snoozedUntil ?? null,
           feedback: existing?.feedback ?? null,
+          fewerLikeThis: existing?.fewerLikeThis ?? false,
           runId: input.runId,
           todoAdded: existing?.todoAdded ?? false,
           createdAt: existing?.createdAt ?? new Date().toISOString(),

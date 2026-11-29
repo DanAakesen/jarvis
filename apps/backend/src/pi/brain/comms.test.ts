@@ -98,6 +98,15 @@ describe('the brain\'s chat message', () => {
     expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY);
   });
 
+  it('delivers the requested cost report once per day even if billing revises it, independently of the push cap', async () => {
+    const { comms, pushes } = setup();
+    const dailyRun = () => run('azure-cost:2026-11-16');
+    await comms.send({ text: 'Cost DKK 10.' }, dailyRun(), signal);
+    for (let n = 0; n < MAX_BRAIN_MESSAGES_PER_DAY; n++) await comms.send({ text: 'News ' + n }, run(), signal);
+    await comms.send({ text: 'Cost DKK 11.' }, dailyRun(), signal);
+    expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 1);
+  });
+
   it('admits parallel sends one at a time, so neither the daily limit nor the repeat check can be passed by racing', async () => {
     const { comms, pushes } = setup();
     const same = await Promise.allSettled(Array.from({ length: 10 }, () => comms.send({ text: 'Same news.' }, run(), signal)));
