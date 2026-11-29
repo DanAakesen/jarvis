@@ -186,8 +186,7 @@ view.
 Contract verification (31 October 2026): `apps/backend/src/factory/index.ts`, `board.ts`, `projects.ts`, `task-store.ts`, and `release-view.ts`; `apps/backend/src/core/now.ts` and `apps/backend/src/auth/hook.ts`; `apps/web/src/factory/TasksPage.tsx`, `TaskControls.tsx`, `release-data.ts`, and `ReleasePage.tsx`; and `apps/web/src/task-events.ts`. The owner-session stream, task-list agent/state filters, and returned commit record shape are verified in those sources. Production authorization, project selection, and all writes remain on the existing authenticated API.
 ## 13. Workout lift logs
 
-The web Health area and native Track workout screen use the same owner routes;
-there are no iOS-specific endpoints. The source of truth is the backend and
+Web Health and the Training card on the iPhone Health dashboard use the same owner routes. The source of truth is the backend and
 shared contract code cited below.
 
 - Capability version 6 advertises `daily.health.lifts`. Query it with

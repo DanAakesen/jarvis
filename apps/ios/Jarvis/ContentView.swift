@@ -403,7 +403,6 @@ struct ContentView: View {
                 observeRefreshEvents: !fixtureMode,
                 onRetryConfiguration: { healthClient = Self.makeHealthClient(fixtureMode: fixtureMode) },
                 now: fixtureMode ? JarvisHealthPreview.now : Date(),
-                workoutInitiallySelected: healthScreenshotState != nil,
                 presentNewLiftAfterLoading: healthScreenshotState == "newlift",
                 gymModel: todayModel,
                 onSyncAppleHealth: refreshAppleHealth,

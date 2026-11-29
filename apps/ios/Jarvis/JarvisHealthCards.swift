@@ -64,6 +64,7 @@ struct JarvisHealthCards<Lifts: View>: View {
             JarvisPageHeroCard(title: "Training", accessory: { range($training, .training) }) {
                 if fullHistory.contains(.training) {
                     historyChart(.training)
+                    workoutTypes(in: workoutRows(in: period(.thirtyDays)), recentOnly: true)
                 } else { trainingSummary }
                 Divider()
                 lifts()
@@ -119,8 +120,52 @@ struct JarvisHealthCards<Lifts: View>: View {
     private func day(_ row: [String: JSONValue]) -> String? {
         JarvisHealthLogic.day(row["workout_date"]?.stringValue ?? row["start_at"]?.stringValue)
     }
+    private func workoutRows(in window: JarvisHealthPeriod) -> [[String: JSONValue]] {
+        data.workouts.items.filter { row in
+            day(row).map { (window.startDate...window.endDate).contains($0) } ?? false
+        }
+    }
+
     private func name(_ row: [String: JSONValue]) -> String {
-        row["session"]?.stringValue ?? row["workout_type"]?.stringValue ?? "Workout"
+        let raw = row["workout_type"]?.stringValue
+        let session = row["session"]?.stringValue
+        if let type = JarvisGymSessionType(rawValue: session?.lowercased() ?? ""), type != .other {
+            if type != .cardio || JarvisHealthLogic.workoutKind(raw) != .run {
+                return type.title(language: language)
+            }
+        }
+        let localized = JarvisHealthLocalization.workoutName(raw, language: language)
+        if localized != JarvisHealthLocalization.string(.workout, language: language) { return localized }
+        if let session, !session.isEmpty, session.lowercased() != "other" { return session }
+        if let raw, raw.rangeOfCharacter(from: .letters) != nil, !raw.lowercased().hasPrefix("healthkit"),
+           raw.lowercased() != "other" { return raw.capitalized }
+        return JarvisGymSessionType.other.title(language: language)
+    }
+
+    @ViewBuilder private func workoutTypes(in rows: [[String: JSONValue]], recentOnly: Bool = false) -> some View {
+        if !rows.isEmpty {
+            let groups = Dictionary(grouping: rows, by: name)
+            let names = groups.keys.sorted { lhs, rhs in
+                let left = groups[lhs]?.count ?? 0
+                let right = groups[rhs]?.count ?? 0
+                return left == right ? lhs.localizedStandardCompare(rhs) == .orderedAscending : left > right
+            }
+            DisclosureGroup {
+                ForEach(names, id: \.self) { title in
+                    LabeledContent(title, value: (groups[title]?.count ?? 0).formatted())
+                        .font(.subheadline).padding(.vertical, 3)
+                }
+            } label: {
+                HStack {
+                    Text("Workout types").font(.headline)
+                    Spacer()
+                    if recentOnly { Text("Last 30 days").font(.footnote).foregroundStyle(.secondary) }
+                }
+                .foregroundStyle(.primary)
+            }
+            .tint(.secondary)
+            .accessibilityIdentifier("health.training.workoutTypes")
+        }
     }
     private func metric(_ row: [String: JSONValue], energy: Bool) -> Double? {
         if !energy { return row["duration_seconds"]?.numberValue.map { $0 / 60 } }
@@ -139,7 +184,7 @@ struct JarvisHealthCards<Lifts: View>: View {
 
     private var trainingSummary: some View {
         let window = period(training)
-        let rows = data.workouts.items.filter { row in day(row).map { (window.startDate...window.endDate).contains($0) } ?? false }
+        let rows = workoutRows(in: window)
         let workouts = rows.filter { JarvisHealthLogic.workoutKind($0["workout_type"]?.stringValue) != .other }
         let readable = data.workouts.state == .available || data.workouts.state == .empty
         let targets = data.trainingTargets?.targets
@@ -149,6 +194,9 @@ struct JarvisHealthCards<Lifts: View>: View {
         let goal = JarvisHealthLogic.sessionTarget(weekly, days: window.dayCount)
         let counts = "\(readable ? String(workouts.count) : "—") / \(number(goal))"
         let grouped = Dictionary(grouping: workouts) { day($0) ?? "" }
+        let kinds = ["Gym", "Run"].filter { kind in
+            workouts.contains { (JarvisHealthLogic.workoutKind($0["workout_type"]?.stringValue) == .gym) == (kind == "Gym") }
+        }
         let days = JarvisHealthChartValues(values: [:], endingOn: window.endDate, count: window.dayCount, target: nil).days
         return VStack(alignment: .leading, spacing: 12) {
             let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
@@ -166,7 +214,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                 HStack {
                     Text("Training minutes").font(.subheadline.weight(.semibold))
                     Spacer()
-                    ForEach(["Gym", "Run"], id: \.self) { kind in
+                    ForEach(kinds, id: \.self) { kind in
                         HStack(spacing: 4) {
                             RoundedRectangle(cornerRadius: 2).fill(kind == "Gym" ? accent : secondary).frame(width: 7, height: 7)
                             Text(kind).font(.caption2).foregroundStyle(.secondary)
@@ -175,7 +223,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                 }
                 Chart {
                     ForEach(days) { item in
-                        ForEach(["Gym", "Run"], id: \.self) { kind in
+                        ForEach(kinds, id: \.self) { kind in
                             let matching = (grouped[item.date] ?? []).filter { (JarvisHealthLogic.workoutKind($0["workout_type"]?.stringValue) == .gym) == (kind == "Gym") }
                             if let minutes = sum(matching, energy: false) {
                                 BarMark(x: .value("Day", item.date), y: .value("Minutes", minutes))
@@ -207,6 +255,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                         LabeledContent(name(row), value: "\(number(metric(row, energy: false))) min")
                     }
                 }
+                workoutTypes(in: rows)
             } else {
                 JarvisHealthStateLine(state: data.workouts.state, language: language)
             }
