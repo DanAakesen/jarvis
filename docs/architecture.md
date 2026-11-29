@@ -7,7 +7,7 @@ System map from source. See the [plan](../PLAN.md) for release status and the [o
 | Component | Where it lives | Responsibility |
 | --- | --- | --- |
 | iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and notifications. Watch dictation reaches Azure Speech over the backend WebSocket with a bearer header. Upload/recognition budgets are 30/20 seconds; Watch allows 55 seconds direct, with fresh budgets on a phone retry. |
-| CarPlay | iPhone template scene and shared VoiceScreenModel | Uses the phone's authenticated calendar and Vault clients. Its voice template controls the same call as iPhone. |
+| CarPlay | Native iPhone tabs and shared VoiceScreenModel | Uses the phone's authenticated data clients and Voice session. |
 | Web | [apps/web](../apps/web), React, TypeScript, Vite | Browser UI, Entra sign-in, Chat and Voice. |
 | Backend | [apps/backend](../apps/backend), Node 22, TypeScript, Fastify | Auth, Chat, `/voice`, tools and their receipts, PI gateway, scheduled jobs and push. Shared schemas and failure copy live in [packages/contracts](../packages/contracts). |
 | Database | [Azure SQL schema and migrations](../db/README.md) | Chat history, owner settings, Personal Memory, Vault index, PI runs and situation, proactive queue, APNs registrations and delivery outboxes. The backend runs forward migrations before listening; preserve existing checksums and matching down batches. |
@@ -80,8 +80,9 @@ Without a pin, the [provisioner](../.github/scripts/provision_pi_agent.py) reads
 ## Chat and Voice
 
 - **One owner conversation for foreground PI.** Chat and delegated Voice share the persisted PI conversation (`dbo.pi_conversation`) and the gateway's FIFO claim; each turn gets its own tool grant. Waiting counts against the turn deadline (180 seconds by default; 90 for the Voice leg). Warm-up skips a busy turn. On a Foundry 404 before any reply text, the gateway tries to drop the provider binding so the next turn can create a conversation. It does not replay the failed turn or delete saved Chat history. Proactive wakes use separate conversations.
-- **Chat.** The server stores the owner message, adds [agent context](agent-context.md#agent-context) and streams text, tool activity and the terminal result. An iPhone reconnect can discover and follow an active turn or reconcile its committed reply without resending. App history, Foundry history and [diagnostic logs](reference/logs.md) are separate records.
+- **Chat.** Store the owner message, add [agent context](agent-context.md#agent-context) and stream text, tools and the terminal result. iPhone can follow an active turn or reconcile its committed reply without resending. App history, Foundry history and [logs](reference/logs.md) are separate.
 - **Voice.** GPT-Live answers directly or delegates. After 1.5 seconds of quiet (at most 3 seconds), the audio-only relay stores the whole request and starts PI once, ignoring the delegation offset. It relays PI commentary. Near-silent PCM cannot start a response group or clear a pending lookup. New delegation, session end or timeout can stop PI; backchannels cannot. Chat history upserts delivered windows by ID without live actions.
+- **CarPlay Voice.** The relay marks the turn's surface, so PI uses the CarPlay prompt and the MCP door routes implicit visual targets to iPhone. Only the phone's confirmed workspace receipt supports announcing the visual.
 - **Watch Voice.** The phone relays audio independently of captions and starts its peer timeout after opening the relay. Watch probes the link once per audio stall until an audio acknowledgement resets it. iPhone requests background time while Thinking or Speaking. Watch tries echo cancellation first, can retry unprocessed, requires fresh PCM after a route restart and reports playback completion. A stored turn does not prove playback.
 - **Parity is a contract, not identical presentation.** The [replay tests](../apps/backend/src/voice/chat-voice-parity.test.ts) compare effects and failures through the routes, gateway and door with stubs. The [report helper](../apps/backend/src/voice/parity-report.testkit.ts) records presentation differences.
 
@@ -139,7 +140,7 @@ flowchart TB
 
 Foundry, not the backend, runs the harness's native shell and sub-agent work.
 
-**Limits.** Retained conversations can hit the shared model quota across tool rounds. Foundry controls compaction. Policy can deny an MCP name before `/pi/mcp`; compare `pi.stream_failed` and `pi.mcp_tool`. Live provider replay IDs are unverified. `get_settings` (`location`) returns the coarse iPhone observation and timestamp when available. Every active iPhone page uses the same coarse-location refresh. Successful updates are throttled to once an hour unless permission changes. Permission is unknown until iOS reports it.
+**Limits.** Foundry controls compaction and shares model quota across tool rounds. An MCP denial may precede the door; compare `pi.stream_failed` and `pi.mcp_tool`. Live replay IDs are unverified. `get_settings` (`location`) returns a timestamped coarse iPhone observation when available. All active pages share a refresh, at most hourly after success unless permission changes. Permission is unknown until reported.
 
 Apple Maps requests use the signed-in iPhone workspace connection. MapKit searches and routes on the phone. The native card and local spoken estimate use a temporary result. For nearby searches the iPhone checks matching businesses and distance, then returns the count and checked radius to PI. An explicit nearest search ranks MapKit matches by straight-line distance, not global proximity. Only a bounded receipt returns to PI, not the resolved addresses, route distances or coordinates. Conversation history keeps the lookup request and handle so the owner can request a fresh estimate. [Apple Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
 
@@ -162,7 +163,7 @@ An iPhone edit and folder move use the original blob SHA and one Vault commit. T
 
 ### Daily integration boundary (P12-01)
 
-Health and workout tools use SQL `daily`. iPhone Today, Chat and Voice use one Copenhagen-day meal ledger and one eligible active-energy reading, not both iPhone and exporter totals. All-history totals aggregate by month; Body All reads occupied metric/year ranges from `/health/dashboard-history/body` and pages the individual measurements. iPhone Health sync and Shortcut ingestion are separate from Watch display. iPhone Gym can record lifts in the Vault; `gym_lifts` reads SQL and the Vault. See the [data model](reference/data-model.md) and [Health module](../apps/backend/src/health/README.md).
+Health uses SQL `daily`. Foreground Chat, Voice and Health on iPhone sync permitted daily active energy. Nutrition uses one Copenhagen-day meal ledger and one eligible energy total, not both phone and exporter readings. Training counts workout energy separately and retains energy coverage in monthly totals. Body All pages measurements by occupied metric/year ranges. Home logs lifts to the Vault; Training can edit SQL and Vault lifts, and `gym_lifts` reads both. See the [data model](reference/data-model.md) and [Health module](../apps/backend/src/health/README.md).
 
 Home and Calendar read the primary Google Calendar through the owner-authenticated backend. Edits use Google event versions and publish a Home refresh after Google confirms the write. The Home brief expands short model citations back to original source references.
 
@@ -170,9 +171,9 @@ Home and Calendar read the primary Google Calendar through the owner-authenticat
 
 ## Proactive wake and Inbox review
 
-After reserving a turn, scheduled and event reviews read up to six items per enabled source: Vault notes, open tasks and X results. If Notes is on, add up to 2,000 characters from the Vault's root `p0.md`. The task reader scans active Markdown across folders within its bound. These sources provide context, not wake triggers. Exact reminders and due follow-ups have separate paths.
+Admitted reviews read up to six items per enabled source: Vault notes, open tasks and X. Notes adds up to 2,000 characters from the Vault's `p0.md`. Recent **Show me fewer like this** findings lower the priority of similar routine suggestions, not explicit reminders. Sources and feedback add context, not wakes.
 
-Weather cannot wake PI. Only the calendar poll can fetch an automatic forecast. With Calendar and Weather enabled, it picks the earliest eligible trip in the next 24 hours with a physical destination: a drive of at least an hour, an explicitly long drive or a recognised outdoor activity. It claims the owner and Copenhagen date in SQL before fetching, even on failure. Reuse requires the same event, start time and destination on that Copenhagen date. Outreach requires verified calendar and adverse-weather evidence for that trip. Manual requests use the normal tool.
+Weather cannot wake PI. With Calendar and Weather on, the calendar poll picks the earliest qualifying trip within 24 hours with a destination: a drive of at least an hour, an explicitly long drive or a recognised outdoor activity. SQL reserves once per Copenhagen day, even on failure. Reuse requires the same event, start and destination that day. Outreach requires calendar and adverse-weather evidence for that trip. Manual requests use the normal tool.
 
 ```mermaid
 flowchart LR
@@ -191,10 +192,12 @@ flowchart LR
 ```
 
 - GitHub stays available for project lookups. Its webhooks, deployment-failure alerts and worker PR-open notices are not enqueued; claimed older entries settle as `github_context_only`. Worker `Done`, `NeedsAttention` and `Cancelled` events remain eligible under the Factory source switch.
-- The brain combines events, watches and scheduled sweeps. It uses source switches, dedupe, spacing, quiet hours, a daily allowance and a separate background spend ledger. The model chooses what matters. Durable state and evidence prevent stale references, duplicate follow-ups and messages based on data the owner has disabled. Exact timed reminders have their own delivery path and do not depend on the background switch.
+- The brain combines events, watches and sweeps with source switches, dedupe, spacing, quiet hours and its own allowance. The model chooses what matters; durable evidence prevents duplicate follow-ups and stale or disabled sources. Exact reminders have a separate delivery path regardless of the brain switch.
 - Missing switch state means **Off**. iPhone Settings and Proactive share enablement. `PATCH /proactive/settings` checks the revision for background procedure edits and stores the override in [SQL](../db/migrations/0105_proactive_brain_instructions.sql). The [wake formatter](../apps/backend/src/pi/brain/wake.ts) injects the saved procedure or bundled default before event evidence, separately from delivery policy. `/pi/brain`, `/pi/status` and `/proactive/status` read state without starting a model.
 - PI owns the 07:00 and 18:00 Copenhagen slots and Check now. At the daily turn cap, pending events wait until Copenhagen midnight. An event-covered slot can run its Inbox review once even at the cap, without a second PI wake. No brain configured means no slots claimed.
 - Background Calendar reads the next 48 hours; Travel queries its own days 3–7 window. Continuations keep the original Google query. Each background window reads at most two pages and 50 returned events.
+
+The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) reads the previous UTC billing day and uses the reply outbox, not a PI wake. Chat delivery deduplicates by Copenhagen report day; group costs are included in subscription costs, not added to them.
 
 ## Reply push and reminders
 

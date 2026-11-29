@@ -63,15 +63,15 @@ Dan can change or reset the accent colours and the shared Gradient, Frost and Gl
 
 ### Workouts
 
-Show recorded workouts and lift history without double-counting or treating missing values as zero. For the training target, count gym sessions and runs. Walks belong in the overall workout count and step history. Saved max lifts record the best weight and reps for each exercise. Logging in iPhone Gym must be visible to the tool as well as to the screen. Chat and Voice must find the same lift, report the recorded result and let Dan correct a wrong entry.
+Show workouts and lifts without double-counting or treating missing values as zero. Gym sessions and runs count toward the training target; walks count toward workouts and steps. Show workout-only kcal and measured session heart rate in Training. Keep editable lift history and best weight and reps per exercise. A lift logged from Home must be visible in the app, Chat and Voice; both channels report the same entry and can correct it.
 
 ### Nutrition
 
-When Dan logs food, answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Explain missing targets or incomplete data instead of inventing totals. Chat and Voice can log or correct food. On iPhone, kcal and optional protein grams add one meal. Today’s remaining kcal are resting target + active energy − deficit − logged intake across Nutrition, Chat and Voice. If a logged meal lacks protein grams, the amount still needed based on known entries is an upper bound.
+Answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Show missing targets or incomplete data. Chat and Voice can log or correct food; kcal and optional protein grams add one meal on iPhone. In all three, remaining kcal = resting target + total daily active energy − deficit − logged intake. With unknown meal protein, protein still needed is an upper bound.
 
 ### Proactive
 
-The brain decides what needs attention, says why now, and opens the exact message with evidence and follow-up context. Reserve at most one automatic forecast per Copenhagen day for a weather-sensitive calendar trip; reuse it only while that trip still matches. Weather and GitHub provide context but never trigger a review. Failed reminders and calendar overlaps follow their source switches. **Proactive suggestions** shares one default-off switch across Settings and Proactive. Keep standing interests in My preferences, current focus in the vault’s p0.md, and the short review routine under Advanced. Preserve existing edits. Vault notes, tasks and configured X search inform admitted reviews. Show whether a review ran, skipped or failed. Exact-time reminders have a separate delivery path.
+Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. **Proactive suggestions** is one default-off setting. Preserve edits to My preferences (interests) and Advanced (routine); Vault `p0.md` holds focus. Notes, tasks, configured X and reversible **Show me fewer like this** feedback inform admitted reviews, not wakes. Report ran, skipped or failed.
 
 ### Memory vs Vault Knowledge
 
@@ -83,7 +83,7 @@ The brain decides what needs attention, says why now, and opens the exact messag
 
 ### CarPlay
 
-Start hands-free conversation from the CarPlay dashboard. Voice uses the phone’s authenticated session and speaks responses. The dashboard also gives manual access to the primary calendar, pinned and recent vault notes, and open work and personal tasks. Physical audio and head-unit acceptance require a car test.
+Start hands-free Voice from any native Schedule, Notes or Tasks tab. Use the phone's authenticated session for audio, the primary calendar, Vault notes and open tasks. The car shows call controls; send visuals to iPhone and mention them only after the phone confirms delivery. Verify audio and reconnection on a head unit.
 
 ### Watch
 

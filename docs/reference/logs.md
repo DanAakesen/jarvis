@@ -30,6 +30,8 @@ For a wake, correlate `pi.brain_run` with the ledger by activation ID, not the f
 
 For an exception during the calendar forecast poll, look for `proactive.event_producer` with source `weather` and reason `source_poll_failed` (`component: proactive`). No warning does not prove a fetch. The [SQL ledger](data-model.md) separates the daily reservation from the saved source result. A reservation alone is not a forecast; neither record proves a PI wake or outreach. The log reader does not query that ledger.
 
+For the [daily Azure cost report](../../infra/README.md#daily-azure-cost-report), `proactive.billing` with reason `daily_cost_retry` marks a failed attempt, not a scope diagnosis or a delivery outcome. It logs no amounts. Confirm the stored reply and APNs outcome separately; no warning does not prove the report ran.
+
 The reader queries retained Container Apps console rows in the configured Log Analytics workspace, not Application Insights, live console streams or other apps. It serves one query at a time per backend process; a throttled or denied read is unavailable, not an empty observation. The [metadata preflight](../../.github/scripts/backend_log_sources.py) inventories named resources and candidate tables without reading rows or granting access.
 
 ## Native device diagnostics

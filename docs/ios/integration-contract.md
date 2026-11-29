@@ -163,12 +163,7 @@ See the [Health client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/He
 
 ## 12. Software Factory area
 
-The Factory area reuses the authenticated web/backend routes. It adds no iOS-specific route or backend behavior. Project administration (other than the existing completion-policy control in task creation), Git graph visualization, backfill, and sandbox routes remain out of scope.
-
-The iPhone selects one project at a time. Board, Needs Dan, and Releases are
-scoped to that selected project; Needs Dan does not aggregate across projects,
-and the app does not issue a fan-out of board requests to simulate an all-project
-view.
+The iPhone reuses authenticated [Factory routes](../../apps/backend/src/factory/index.ts). Board, Needs Dan and Releases use one selected project and do not fan out across projects. Only the existing completion-policy control changes project settings.
 
 | Screen action | Existing route and contract |
 |---|---|
@@ -183,11 +178,10 @@ view.
 | Load releases and release detail | `GET /factory/projects/:id/releases` returns the project, `releases`, linked `pullRequests`, `workflowRuns`, `deployments`, and nullable `graph`. `GET /factory/releases/:id` resolves a release to its project ID. Release detail is derived from these existing records; task IDs come from linked PR/run records. |
 | Show recent commits | When `graph` is present, its flat `commits` array contains `{sha, message, author, committedAt, parents}` and `truncated` indicates incomplete history. There is no separate compact-commit endpoint or DTO. Show a compact list from these commit records; do not render the web-only branch graph. |
 
-Contract verification (31 October 2026): `apps/backend/src/factory/index.ts`, `board.ts`, `projects.ts`, `task-store.ts`, and `release-view.ts`; `apps/backend/src/core/now.ts` and `apps/backend/src/auth/hook.ts`; `apps/web/src/factory/TasksPage.tsx`, `TaskControls.tsx`, `release-data.ts`, and `ReleasePage.tsx`; and `apps/web/src/task-events.ts`. The owner-session stream, task-list agent/state filters, and returned commit record shape are verified in those sources. Production authorization, project selection, and all writes remain on the existing authenticated API.
+
 ## 13. Workout lift logs
 
-Web Health and the Training card on the iPhone Health dashboard use the same owner routes. The source of truth is the backend and
-shared contract code cited below.
+Web Health and iPhone Training use the same owner routes.
 
 - Capability version 6 advertises `daily.health.lifts`. Query it with
   `POST /health/query` and `{source: "daily.health.lifts", limit?, cursor?,
@@ -209,13 +203,13 @@ shared contract code cited below.
   return 404. Bodies are strict and bounded; invalid requests return 400,
   store failures 503. These routes and lift reads are owner-only; the Jarvis
   agent token does not have access.
-- Watch free-form lift capture uses `POST /health/lifts/capture` via the phone bridge. iPhone Gym saves a Vault note through `POST /notes`. The [Gym tool](../../apps/backend/src/health/tools/gym.ts) reads the Vault Gym notes as well as SQL lift history. See the [lift routes](../../apps/backend/src/health/routes/lifts.ts).
+- Watch free-form capture uses `POST /health/lifts/capture` through the phone. iPhone Home saves a Vault note through `POST /notes`. Training edits lifts at their source: the [SQL lift routes](../../apps/backend/src/health/routes/lifts.ts) or the SHA-checked Notes API. The [Gym tool](../../apps/backend/src/health/tools/gym.ts) reads both.
 
 ## 14. Usage, Status and Proactive
 
 Usage charts read dated costs from `healthCostTotals` (UTC days) or `monthlyCostTotals` (all history). The headline covers the selected period, including partial days. Detail rows supply the task breakdown and activity counts and can be truncated. Model costs use list-price estimates.
 
-No new backend route. The pages call `GET /usage?period=`, `GET /status`, `GET /proactive/status`, `GET /proactive/items?state=open|all`, `GET /proactive/runs`, `POST /proactive/runs` (answers 202), `GET`/`PATCH /proactive/settings` (with `expectedRevision`; 409 `settings_changed` re-fetches and rebases the draft), and `POST /proactive/items/:id/feedback` (`seen`, `dismiss`, `snooze` until tomorrow 07:00). 401 and 403 mean sign-in needed, 404 on proactive status means unavailable. "Add to tasks" creates a personal task through the existing Notes task route because proactive has no such route. The settings PATCH does not accept preferences, so the editor shows them read-only.
+The pages call `GET /usage?period=`, `GET /status`, `GET /proactive/status`, `GET /proactive/items?state=open|all` and `GET`/`POST /proactive/runs` (POST returns 202). Inline edits write `guidance` and `brainInstructions` through `PATCH /proactive/settings` with `expectedRevision`; on 409 `settings_changed`, re-fetch and rebase the draft. `POST /proactive/items/:id/feedback` accepts `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`; the last two change `fewerLikeThis` without dismissing the item. 401/403 require sign-in; a 404 on status means unavailable. **Add to tasks** uses the Notes task route.
 
 ## Calendar
 
