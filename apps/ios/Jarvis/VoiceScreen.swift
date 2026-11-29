@@ -145,9 +145,12 @@ struct VoiceScreenView: View {
     }
 
     private var statusLabel: some View {
-        Text(connectionTitle ?? model.statusText)
+        let speaking = model.voiceState == .speaking
+        let animate = !fixtureMode && connectionTitle == nil && (model.voiceState == .thinking || speaking)
+        return Text(connectionTitle ?? model.statusText)
             .font(.system(size: JarvisDesignTokens.voiceStatusFontSize, weight: .semibold))
-            .foregroundStyle(.secondary)
+            .jarvisShimmer(isActive: animate, duration: speaking ? 2.1 : 3.2)
+            .foregroundStyle(.primary.opacity(0.82))
             .contentTransition(.opacity)
             .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
             .contentShape(Rectangle())

@@ -218,22 +218,24 @@ final class RimClock {
     }
 }
 
-/// Sweeps a soft highlight across placeholder text while an answer is on the way. Steady under Reduce Motion.
+/// Confine the moving accent to the glyphs, so their layout and hit target stay stable.
 struct JarvisShimmer: ViewModifier {
     let isActive: Bool
-    @State private var phase: CGFloat = -0.5
+    let duration: TimeInterval
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        if isActive {
-            content
-                .foregroundStyle(LinearGradient(
-                    colors: [.secondary, JarvisDesignTokens.primaryAccent, .secondary],
-                    startPoint: UnitPoint(x: phase - 0.4, y: 0.5),
-                    endPoint: UnitPoint(x: phase + 0.4, y: 0.5)
+        if isActive && !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { frame in
+                let fraction = frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: duration) / duration
+                let x = CGFloat(fraction) * 2 - 0.5
+                content.foregroundStyle(LinearGradient(
+                    colors: [.primary.opacity(0.78), JarvisDesignTokens.primaryAccent, .primary,
+                             JarvisDesignTokens.primaryAccent, .primary.opacity(0.78)],
+                    startPoint: UnitPoint(x: x - 0.38, y: 0.35),
+                    endPoint: UnitPoint(x: x + 0.38, y: 0.65)
                 ))
-                .onAppear {
-                    withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) { phase = 1.5 }
-                }
+            }
         } else {
             content
         }
@@ -241,7 +243,9 @@ struct JarvisShimmer: ViewModifier {
 }
 
 extension View {
-    func jarvisShimmer(isActive: Bool) -> some View { modifier(JarvisShimmer(isActive: isActive)) }
+    func jarvisShimmer(isActive: Bool, duration: TimeInterval = 3.2) -> some View {
+        modifier(JarvisShimmer(isActive: isActive, duration: duration))
+    }
 }
 
 extension View {
