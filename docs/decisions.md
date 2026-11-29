@@ -1,8 +1,5 @@
 # Decisions
 
-- 2026-11-27. Use vault notes, open tasks and opted-in X topic/account searches as context after a paid review is admitted. The vault root p0.md carries current focus. Keep personal interests and the optional advanced review routine separate; tool and evidence procedures belong to the deployed brain skill.
-
-
 Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for what to do next. Merged code and offline fixtures are not live provider or physical-device acceptance.
 
 ## Standing rules
@@ -26,6 +23,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 ## Decisions of the last 14 days
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
+
+### 2026-11-27 · Background context is not a wake trigger
+
+Use enabled Vault notes, open tasks and X searches only as context for admitted reviews. Keep current focus in the Vault's `p0.md`, standing interests in My preferences and the editable routine under Advanced. The brain skill owns tool and evidence procedures. [#2118](https://github.com/DanAakesen/jarvis/pull/2118).
 
 ### 2026-11-27 · Calendar-gated background weather
 
@@ -100,8 +101,7 @@ Keep draft edits off the transcript update path and preserve the reader's scroll
 
 ### 22 November 2026 — Recover Watch capture and show an honest reconnect ([#2029](https://github.com/DanAakesen/jarvis/pull/2029), [#2013](https://github.com/DanAakesen/jarvis/pull/2013))
 
-- **Decision/why:** Recover broken dictation/Voice routes instead of presenting a stale connected state. For stopped playback, report every response it silenced; a missing completion receipt can leave Voice stuck on Speaking.
-- **Implementation:** [Watch recovery](../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/WatchVoiceRecovery.swift) and the [playback ledger](../apps/ios/Packages/JarvisCore/Tests/JarvisCoreTests/VoicePlaybackLedgerTests.swift). See the [plan](../PLAN.md) for device acceptance.
+Recover broken routes instead of showing a stale connection. A stop reports every response it silenced so Voice can exit Speaking. See [Watch recovery](../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/WatchVoiceRecovery.swift) and the [playback ledger](../apps/ios/Packages/JarvisCore/Tests/JarvisCoreTests/VoicePlaybackLedgerTests.swift).
 
 ### 22 November 2026 — Keep write effects and receipts explicit ([#2023](https://github.com/DanAakesen/jarvis/pull/2023), [#2016](https://github.com/DanAakesen/jarvis/pull/2016))
 
@@ -110,8 +110,7 @@ Keep draft edits off the transcript update path and preserve the reader's scroll
 
 ### 22 November 2026 — Share turn ordering, cancellation and failure wording ([#2024](https://github.com/DanAakesen/jarvis/pull/2024), [#2017](https://github.com/DanAakesen/jarvis/pull/2017))
 
-- **Decision:** Claim the shared conversation FIFO across Chat and Voice. A waiting turn can expire before admission; Voice supersedes only its own earlier delegation. Release the grant and lock before the next turn, and bound provider cancellation. It is not a rollback of tool effects.
-- **Why/evidence:** Parity fixtures cover both arrival orders, one stored typed turn/answer and a stuck cancel. `failureCopy` gives both channels one plain sentence per class. Only an actual turn failure looks Failed; say when something may have happened rather than asking for a blind Retry.
+Claim the shared conversation FIFO. A waiting turn can expire before admission; Voice supersedes only its own earlier delegation. Release its grant and lock and bound provider cancellation without implying a rollback. Use shared failure copy; only a failed turn looks Failed.
 
 ### 22 November 2026 — Prove tool reach and stream contracts offline ([#2022](https://github.com/DanAakesen/jarvis/pull/2022), [#2021](https://github.com/DanAakesen/jarvis/pull/2021), [#2020](https://github.com/DanAakesen/jarvis/pull/2020), [#2004](https://github.com/DanAakesen/jarvis/pull/2004))
 

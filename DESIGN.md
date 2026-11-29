@@ -4,13 +4,13 @@ Composition and behaviour. See the [style guide](docs/ui/style-guide.md) for app
 
 ## Shared control geometry
 
-The Watch Up Next card sets the reference for depth. iPhone dashboard cards share a 16 pt content inset and 24 pt continuous corners. Use the [shared finish](docs/ui/style-guide.md#3-glass-and-surfaces) instead of a fixed gradient or rim. Card glow applies the same upper-left highlight across pages. Watch uses compact geometry. Keep icons and labels aligned inside the hit target.
+Watch Up Next sets the depth reference. iPhone dashboard cards use 16 pt insets and 24 pt continuous corners; Watch stays compact. Use the [shared finish](docs/ui/style-guide.md#3-glass-and-surfaces), not a fixed gradient or rim. Card glow supplies the upper-left highlight. Align icons and labels within their hit targets.
 
-Use shared controls for equivalent actions and space them in the parent layout. Rows use the row surface, not a hero card. Keep pending buttons in place. Never introduce per-screen glass or draw a second orb.
+Space shared controls in the parent layout and use row surfaces for rows. Keep pending buttons in place. No per-screen glass or extra orbs.
 
 ## One living neural background
 
-Use the shared orb and network, not a screen-specific effect. Chat, Voice and the opening may show a more active state. Other pages keep a calm backdrop; forms and sheets do not need another orb. The opening means startup, never listening. On iPhone, pushed pages keep the back gesture **and** an accessible Back control; the opposite edge opens the sidebar where supported. Shared page chrome must not clip focus, the last scroll row or the bottom safe area.
+Use the shared orb and network. Chat, Voice and startup can be more active; other pages stay calm. Forms and sheets do not need an orb. Startup never means listening. On iPhone, pushed pages keep left-edge Back and an accessible Back control. The right edge opens the drawer outside the Voice results band. Page chrome must not clip focus, the last row or the bottom safe area.
 
 ## Chat
 
@@ -27,7 +27,7 @@ The Apple Maps card shows the native map with each place or route, a labelled es
 
 Use the established Voice screen and controls; no provider selector, engine badge or split speech settings. Connecting, Listening, Thinking, Speaking, Reconnecting and Ended reflect evidence from the session. Speaking tracks playback, not whether the mic is off. An old reply must not keep Speaking on during a later turn. Keep caption order stable on reconnect. The GPT-Live backend is audio-only: after an unsupported camera or screen response, stop capture and explain why.
 
-**iPhone Voice.** Keep the orb fixed behind captions and windows. Swipe between full result cards; neighbouring cards sharpen on entry. The headline scrolls with the content. Swipe across the card to page, swipe up on it to expand, or swipe down from the top of its content to collapse. Tapping the grip also changes size. Charts show their full range within the card. The floating × dismisses the selected window. **+ → Windows** reopens it in the same call; a new call starts empty. Results stay in Chat. Spoken previous, next and close follow the same selection. Show Thinking while a settled request awaits an answer and Listening when the owner continues. Live Activity actions use the primary accent; the state label uses the secondary. Keep Mute, Speaker and End reachable. Speaker shows the active output and switches between speakerphone and the system call route. A downward status gesture minimises Voice; captions scroll independently. Reduce Motion removes the transition, not the affordance.
+**iPhone Voice.** Keep the orb fixed behind captions and windows. Swipe across results to page; neighbouring cards sharpen on entry. The headline scrolls with the content. Swipe up to expand, down from the top to collapse, or tap the grip to resize. Charts show their full range. The floating × dismisses the selected window; **+ → Windows** reopens it within the call. A new call starts empty. Results stay in Chat. Spoken previous, next and close use the same selection. Show Thinking while a settled request awaits an answer and Listening when the owner continues. Live Activity actions use the primary accent; the state label uses the secondary. Keep Mute, Speaker and End reachable. Speaker shows and switches between speakerphone and the system call route. Swipe down on status to minimise; captions scroll independently. Reduce Motion removes the transition, not the affordance.
 
 ## Notes, Tasks and Graph
 

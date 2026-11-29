@@ -7,7 +7,7 @@ Use this when starting work. The [plan](../PLAN.md) owns release status, [archit
 - **Repository work:** [Factory issue starts](../apps/backend/src/factory/issues.ts) read root `AGENTS.md` from the target repo's default branch. A missing file is allowed; other read failures stop the start. The issue title, body and owner comments are request data, not repository instructions. In Jarvis, the worker follows [the working agreement](../.github/copilot-instructions.md), [P0](../p0.md) and affected docs in its checkout, not PI's conversation.
 - **PI Chat and delegated Voice:** Foundry owns the serving instructions and provider conversation, including compaction. Seed edits do not change the live version. Each [turn](../apps/backend/src/pi/prompt.ts) sends its reference, local time, app notes and owner message. The [gateway](../apps/backend/src/pi/gateway.ts) sends the [persona, environment defaults](../apps/backend/src/pi/context.ts) and situation only when their combined hash differs from the stored hash. It does not resend the app transcript. Voice warm-up and successful turns can persist the hash. **Test a reply** uses the selected non-PI runtime in its own Chat session.
 - **PI retrieval:** A new conversation or capability signature gets a fresh tool overview. A restart can resend it without resetting the conversation. PI reads Memory, Vault, repo docs and logs on demand. `repo_read` reads the GitHub default branch without waiting for GitHub MCP discovery; use `pr_diff` for unmerged changes. `find_tools` and `call_tool` need the current turn grant.
-- **Proactive wakes:** Scheduled and event wakes use fresh scratch conversations with activation evidence. The prompt includes the saved routine (a short default until edited), separately from standing preferences. The deployed brain skill owns tool and evidence procedures. A stored forecast is situation evidence for its trip, not an instruction or a wake trigger. Neither setting edits Foundry instructions or resets foreground context.
+- **Proactive wakes:** Fresh scratch conversations carry activation evidence and the saved review routine or its default, separate from standing preferences. After admission, enabled Vault and X sources add bounded [wake context](architecture.md#proactive-wake-and-inbox-review), not instructions or triggers. The deployed brain skill owns tool and evidence procedures. Settings edits neither change Foundry instructions nor reset foreground context.
 
 ## Agent logs
 
@@ -17,10 +17,10 @@ PI can use `read_backend_logs` for retained backend events and `checks_list` wit
 
 ### Work from another machine
 
-1. Install Git and the GitHub CLI. Clone `https://github.com/DanAakesen/jarvis.git`, enter `jarvis`, and fetch `origin/main`. Sign in with your own GitHub account. Ask the owner for collaborator access to push to the repository; otherwise push to your fork and open the PR against `DanAakesen/jarvis:main`. Work on an isolated local branch or worktree. The public checkout and offline checks do not require Azure or Apple credentials.
+1. Install Git and the GitHub CLI. Clone `https://github.com/DanAakesen/jarvis.git`, fetch `origin/main` and work in a local worktree. Sign in with your own GitHub account. Use collaborator access or push to your fork and target `DanAakesen/jarvis:main`. Offline checks need no Azure or Apple credentials.
 2. Install Node **22** (exact version in [`.nvmrc`](../.nvmrc)), npm **10** (exact version in [`package.json`](../package.json)), and Python **3.12** ([`.python-version`](../.python-version)). Check `node --version`, `npm --version`, and `python --version`; on Windows `py -3.12 --version` selects the right interpreter even if `python` points elsewhere.
-3. From the repository root, run `npm ci` once to restore the locked workspace dependencies. This bootstrap may fetch packages. For cache-only checks that do not need install hooks, use `npm ci --offline --ignore-scripts --no-audit --no-fund`. If the cache is incomplete or a check needs a prebuilt dependency, report what is missing. Do not change the lockfile to get a local run working.
-4. Use the checks below. Do not copy `.env` files, shell history, signing files, or credentials between machines. Tests use local fixtures. Production access is separate: normal Deploy uses the repository's `main` OIDC identity in Azure; Apple signing lives in the TestFlight workflow environment. Ask the owner for the appropriate access rather than using another machine's login.
+3. Run `npm ci` in the root to restore locked dependencies; this may fetch packages. For cache-only checks without install hooks, use `npm ci --offline --ignore-scripts --no-audit --no-fund`. Report missing dependencies rather than changing the lockfile.
+4. Do not copy `.env` files, shell history, signing files or credentials. Deploy uses the repository's `main` OIDC identity; Apple signing lives in the TestFlight workflow environment. Ask the owner for the appropriate production access.
 
 ### Offline checks
 
@@ -44,7 +44,7 @@ Run from the repository root unless noted. These checks are declared in scripts 
 
 ### What CI runs
 
-[Aggregate CI](../.github/workflows/ci.yml) qualifies ready PRs. [Its impact rules](../.github/scripts/pipeline_impact.py) select checks; shared or unknown inputs get wider coverage. Python tests come from the aggregate job. Depending on the change, the workflow calls web/contracts, backend (including a local container smoke and PC bridge), Vault mirror, SQL integration, offline Foundry contracts, runner, legacy agent, and JarvisCore jobs, or runs Bicep checks. **CI result** and its receipt are the merge evidence. The separate macOS Apple Watch build runs on iOS changes; general CI does not claim Simulator UI or physical-device acceptance.
+[Aggregate CI](../.github/workflows/ci.yml) qualifies ready PRs. [Impact rules](../.github/scripts/pipeline_impact.py) select jobs; shared or unknown inputs get wider coverage. **CI result** and its receipt are the merge evidence. iOS changes also run the separate macOS Apple Watch build. General CI does not establish Simulator UI or device acceptance.
 
 Do not edit [`docs/features.md`](features.md) in a docs-only change. It is built into the backend image, selects backend checks and triggers [Deploy](../.github/workflows/deploy.yml) when it lands on `main`.
 
@@ -182,4 +182,4 @@ Normal Chat and Voice use PI. The [legacy hosted agent](../agents/jarvis/README.
 
 For production symptoms, use the [runbook](runbook.md#triage).
 
-For proactive X search, configure the backend secret \`JARVIS_X_BEARER_TOKEN\`, enable X under Proactive sources, and add a root vault note named \`X watchlist.md\`. Put the public search on a line such as \`query: (from:Example OR "topic") -is:retweet\`. Only the query is sent to X. An admitted review requests up to ten recent posts; the backend reuses results and provider failures for one hour per process and query. Ordinary polling cannot fetch from X. X API reads may incur provider charges.
+Proactive X search requires a server-side `JARVIS_X_BEARER_TOKEN`, the X source switch and a root Vault note `X watchlist.md` with a public `query:` line. Only that query goes to X. Admitted reviews request up to ten posts; the process can reuse results or failures for the same query for an hour. Polling does not fetch from X. Reads may incur provider charges.

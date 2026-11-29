@@ -6,8 +6,8 @@ System map from source. See the [plan](../PLAN.md) for release status and the [o
 
 | Component | Where it lives | Responsibility |
 | --- | --- | --- |
-| iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and notifications. Watch dictation uses Azure Speech through the backend's Node WebSocket with a bearer header. Upload/recognition budgets are 30/20 seconds; Watch allows 55 seconds direct, with fresh budgets on a phone retry. |
-| CarPlay | iPhone template scene and shared VoiceScreenModel | Reads the primary calendar and vault through the phone’s authenticated clients. The active voice template observes and controls the same call as iPhone. |
+| iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and notifications. Watch dictation reaches Azure Speech over the backend WebSocket with a bearer header. Upload/recognition budgets are 30/20 seconds; Watch allows 55 seconds direct, with fresh budgets on a phone retry. |
+| CarPlay | iPhone template scene and shared VoiceScreenModel | Uses the phone's authenticated calendar and Vault clients. Its voice template controls the same call as iPhone. |
 | Web | [apps/web](../apps/web), React, TypeScript, Vite | Browser UI, Entra sign-in, Chat and Voice. |
 | Backend | [apps/backend](../apps/backend), Node 22, TypeScript, Fastify | Auth, Chat, `/voice`, tools and their receipts, PI gateway, scheduled jobs and push. Shared schemas and failure copy live in [packages/contracts](../packages/contracts). |
 | Database | [Azure SQL schema and migrations](../db/README.md) | Chat history, owner settings, Personal Memory, Vault index, PI runs and situation, proactive queue, APNs registrations and delivery outboxes. The backend runs forward migrations before listening; preserve existing checksums and matching down batches. |
@@ -58,9 +58,9 @@ flowchart TB
 | The repository owns | `gpt-6.1-terra`, harness, tools, MCP connection and skills in [definition.json](../agents/pi/definition.json) | `gpt-live-1`, the `live` sub-protocol, client delegation and 24 kHz PCM contract |
 | Deploy after bootstrap | Reads the serving version. For code-owned drift, carries forward its live instruction text, verifies the new version and pins it. No write when the code-owned definition matches. | Verifies the serving technical contract and model deployment; drift fails Deploy. Does not rewrite an existing voice agent. |
 
-Chat and Voice use `manage_foundry_agent`. Edits copy the serving definition to a new version. Activation pins a version and reads the selector back. If verification fails, PI reports the last known write and reads back before retrying. Model roles and ARM deployments use settings and deployment tools. A PI deployment deletion requires owner confirmation. [Foundry agent API](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/aiproject)
+Chat and Voice use `manage_foundry_agent` to copy the serving definition when editing, and pin and read back a version when activating. If verification fails, PI reports the last known write and checks before retrying. Settings and deployment tools handle model roles and ARM deployments. PI deployment deletion requires owner confirmation. [Foundry agent API](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/aiproject)
 
-The seed files apply when the agents are created, not as later portal text updates. Preserve the entire **KEEP THIS BLOCK** in the main agent's live instructions; it contains the turn-reference contract. Do not paste the voice text into `jarvis-pi`. Avoid changing Active while Deploy provisions: it rechecks the serving version before writing and pinning.
+Seed text applies only at creation. Preserve **KEEP THIS BLOCK** in the live main agent: it defines the turn-reference contract. Do not paste voice text into `jarvis-pi` or change Active during Deploy, which rechecks the serving version before writing and pinning.
 
 ```mermaid
 flowchart LR
@@ -82,8 +82,8 @@ Without a pin, the [provisioner](../.github/scripts/provision_pi_agent.py) reads
 - **One owner conversation for foreground PI.** Chat and delegated Voice share the persisted PI conversation (`dbo.pi_conversation`) and the gateway's FIFO claim; each turn gets its own tool grant. Waiting counts against the turn deadline (180 seconds by default; 90 for the Voice leg). Warm-up skips a busy turn. On a Foundry 404 before any reply text, the gateway tries to drop the provider binding so the next turn can create a conversation. It does not replay the failed turn or delete saved Chat history. Proactive wakes use separate conversations.
 - **Chat.** The server stores the owner message, adds [agent context](agent-context.md#agent-context) and streams text, tool activity and the terminal result. An iPhone reconnect can discover and follow an active turn or reconcile its committed reply without resending. App history, Foundry history and [diagnostic logs](reference/logs.md) are separate records.
 - **Voice.** GPT-Live answers directly or delegates. After 1.5 seconds of quiet (at most 3 seconds), the audio-only relay stores the whole request and starts PI once, ignoring the delegation offset. It relays PI commentary. Near-silent PCM cannot start a response group or clear a pending lookup. New delegation, session end or timeout can stop PI; backchannels cannot. Chat history upserts delivered windows by ID without live actions.
-- **Watch Voice.** The paired iPhone relays audio without waiting for caption acknowledgements; exhausted caption retries do not end the call. The phone starts its peer timeout after opening the relay. Watch tries echo cancellation first, can retry unprocessed, and checks for fresh PCM before accepting a Voice route restart. It reports playback completion to the phone. A stored turn proves neither speaker delivery nor continuity.
-- **Parity is a contract, not identical presentation.** The [replay tests](../apps/backend/src/voice/chat-voice-parity.test.ts) compare tool effects and failures across the real routes, gateway and door using stubs. The [report helper](../apps/backend/src/voice/parity-report.testkit.ts) records presentation differences.
+- **Watch Voice.** The phone relays audio independently of captions and starts its peer timeout after opening the relay. Watch probes the link once per audio stall until an audio acknowledgement resets it. iPhone requests background time while Thinking or Speaking. Watch tries echo cancellation first, can retry unprocessed, requires fresh PCM after a route restart and reports playback completion. A stored turn does not prove playback.
+- **Parity is a contract, not identical presentation.** The [replay tests](../apps/backend/src/voice/chat-voice-parity.test.ts) compare effects and failures through the routes, gateway and door with stubs. The [report helper](../apps/backend/src/voice/parity-report.testkit.ts) records presentation differences.
 
 ```mermaid
 sequenceDiagram
@@ -139,7 +139,7 @@ flowchart TB
 
 Foundry, not the backend, runs the harness's native shell and sub-agent work.
 
-**Limits.** Large retained conversations can hit the shared model quota across tool rounds. Foundry controls context compaction. Session policy can deny an MCP name *before* `/pi/mcp` sees it; compare `pi.stream_failed` and `pi.mcp_tool`. Live provider replay IDs remain unverified. `get_settings` with the `location` area returns the coarse iPhone observation and timestamp when available. An unsynced permission is unknown until iOS reports it.
+**Limits.** Retained conversations can hit the shared model quota across tool rounds. Foundry controls compaction. Policy can deny an MCP name before `/pi/mcp`; compare `pi.stream_failed` and `pi.mcp_tool`. Live provider replay IDs are unverified. `get_settings` (`location`) returns the coarse iPhone observation and timestamp when available. Permission is unknown until iOS reports it.
 
 Apple Maps requests use the signed-in iPhone workspace connection. MapKit searches and routes on the phone. The native card and local spoken estimate use a temporary result. For nearby searches the iPhone checks matching businesses and distance, then returns the count and checked radius to PI. An explicit nearest search ranks MapKit matches by straight-line distance, not global proximity. Only a bounded receipt returns to PI, not the resolved addresses, route distances or coordinates. Conversation history keeps the lookup request and handle so the owner can request a fresh estimate. [Apple Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
 
@@ -170,7 +170,7 @@ Home and Calendar read the primary Google Calendar through the owner-authenticat
 
 ## Proactive wake and Inbox review
 
-After the shared turn reservation, both scheduled and event reviews read enabled vault and X context. The prompt includes the root \`p0.md\` (up to 2,000 characters) and up to six recent note excerpts, open tasks and matching X posts per source. The full synced notes remain searchable. The proactive task reader covers active Markdown across folders within the existing bounded scan. Editing a note or checkbox, or receiving a new X search result, cannot itself start a paid turn. Exact reminders and explicitly due follow-ups retain their own paths.
+After reserving a turn, scheduled and event reviews read up to six items per enabled source: Vault notes, open tasks and X results. If Notes is on, add up to 2,000 characters from the Vault's root `p0.md`. The task reader scans active Markdown across folders within its bound. These sources provide context, not wake triggers. Exact reminders and due follow-ups have separate paths.
 
 Weather cannot wake PI. Only the calendar poll can fetch an automatic forecast. With Calendar and Weather enabled, it picks the earliest eligible trip in the next 24 hours with a physical destination: a drive of at least an hour, an explicitly long drive or a recognised outdoor activity. It claims the owner and Copenhagen date in SQL before fetching, even on failure. Reuse requires the same event, start time and destination on that Copenhagen date. Outreach requires verified calendar and adverse-weather evidence for that trip. Manual requests use the normal tool.
 
@@ -231,9 +231,9 @@ flowchart LR
     LEG["Legend: cylinder = immutable artifact; arrows = build order or input"]
 ```
 
-- [Bicep](../infra/README.md) owns Azure SQL, Key Vault, Storage, ACR, Container Apps, Foundry and Static Web Apps. The backend uses managed identity and clients sign in with Entra; server credentials stay server-side.
-- [CI](../.github/workflows/ci.yml) qualifies the ready PR's exact head. [Deploy](../.github/workflows/deploy.yml) verifies the merged tree matches, reuses only compatible inputs and retains [deployment evidence](../.github/scripts/release_state.py).
-- Readiness verifies PI provisioning and the applied revision, not live conversations. [TestFlight](../.github/workflows/ios-testflight.yml) signs the dispatch SHA and checks Apple availability, not device acceptance. Follow the [release procedure](agent-context.md#testflight-build) for Deploy ordering.
+- [Bicep](../infra/README.md) owns Azure resources. The backend uses managed identity and clients use Entra; credentials stay server-side.
+- [CI](../.github/workflows/ci.yml) qualifies the exact PR head. [Deploy](../.github/workflows/deploy.yml) verifies the merged tree, reuses compatible inputs and records [release evidence](../.github/scripts/release_state.py).
+- Readiness verifies PI provisioning and the applied revision, not live conversations. [TestFlight](../.github/workflows/ios-testflight.yml) signs the dispatch SHA and checks Apple availability, not device acceptance. See the [release procedure](agent-context.md#testflight-build).
 
 <a name="sandbox-credentials"></a>
 
