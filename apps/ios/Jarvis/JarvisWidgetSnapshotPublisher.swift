@@ -14,11 +14,26 @@ final class JarvisWidgetSnapshotPublisher {
     private var approvalsClient: JarvisApprovalsClient?
     private var healthClient: JarvisHealthClient?
     private var notesClient: JarvisNotesClient?
-    private var isRefreshing = false
+    private var generation = UUID()
+    private var refreshingGeneration: UUID?
 
     private init() {}
 
+    func invalidate() {
+        generation = UUID()
+        factoryClient = nil
+        approvalsClient = nil
+        healthClient = nil
+        notesClient = nil
+        JarvisFactoryWidgetActions.handler = nil
+        _ = JarvisFactoryWidgetActions.queue?.drain()
+        JarvisFactoryWidgetActions.queue = nil
+        store?.clear()
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
     func configure(client: JarvisClient) {
+        guard !JarvisComposition.accountAccessSuspended, factoryClient == nil else { return }
         factoryClient = JarvisFactoryClient(client: client)
         approvalsClient = JarvisApprovalsClient(client: client)
         healthClient = JarvisHealthClient(client: client)
@@ -34,11 +49,16 @@ final class JarvisWidgetSnapshotPublisher {
 
     /// Runs taps the widget could not run itself, then rewrites every section and reloads the timelines.
     func refresh() async {
-        guard let store, !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
+        let current = generation
+        guard let store, factoryClient != nil, !JarvisComposition.accountAccessSuspended,
+              refreshingGeneration != current else { return }
+        refreshingGeneration = current
+        defer { if refreshingGeneration == current { refreshingGeneration = nil } }
         if let queue = JarvisFactoryWidgetActions.queue {
-            for pending in queue.drain() { try? await run(pending.action, id: pending.id) }
+            for pending in queue.drain() {
+                guard generation == current else { return }
+                try? await run(pending.action, id: pending.id)
+            }
         }
         var snapshot: JarvisWidgetSnapshot
         if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
@@ -54,6 +74,7 @@ final class JarvisWidgetSnapshotPublisher {
         apply(factoryResult, to: &snapshot.factory)
         apply(notesResult, to: &snapshot.notes)
         apply(factoryResult.map { JarvisWidgetBuilder.home(now: now, factory: $0) }, to: &snapshot.home)
+        guard generation == current else { return }
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
         await JarvisWatchBridge.shared.publishSnapshotIfReachable()

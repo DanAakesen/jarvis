@@ -348,6 +348,10 @@ public struct JarvisWidgetSnapshotStore: Sendable {
         return .snapshot(snapshot)
     }
 
+    public func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
     public func save(_ snapshot: JarvisWidgetSnapshot) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

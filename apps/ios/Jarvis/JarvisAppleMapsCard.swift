@@ -34,7 +34,7 @@ struct JarvisAppleMapsCard: View {
                 Text("This place selection expired. Ask for a fresh search.")
             }
             if handoffFailed {
-                Text("Apple Maps couldnÃ¢â‚¬â„¢t open directions.").font(.footnote).foregroundStyle(.secondary)
+                Text("Apple Maps couldn't open directions.").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .privacySensitive()
@@ -112,7 +112,7 @@ struct JarvisAppleMapsCard: View {
         let title = parts.first ?? place.name
         let locality = place.city ?? parts.dropFirst().first
         let subtitle = [place.name, locality].compactMap { $0 }
-            .filter { !$0.isEmpty && $0 != title }.joined(separator: " Â· ")
+            .filter { !$0.isEmpty && $0 != title }.joined(separator: " \u{00B7} ")
         let active = disclosure != false
         return VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
             HStack(alignment: .firstTextBaseline) {

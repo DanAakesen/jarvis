@@ -30,7 +30,10 @@ enum JarvisComposition {
     @MainActor static func setAccountAccessSuspended(_ suspended: Bool) {
         if suspended && accountAccessSuspended { return }
         accountAccessSuspended = suspended
-        if suspended { CarScheduleActivityAttributes.clearActivities() }
+        if suspended {
+            JarvisWidgetSnapshotPublisher.shared.invalidate()
+            CarScheduleActivityAttributes.clearActivities()
+        }
         NotificationCenter.default.post(name: .jarvisAccountAccessChanged, object: nil)
     }
 

@@ -3,6 +3,19 @@ import XCTest
 @testable import JarvisCore
 
 final class GymCompositionWidgetTests: XCTestCase {
+    func testClearingAWidgetSnapshotRemovesItsSavedData() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisWidgetSnapshotStore(directory: directory)
+        let snapshot = JarvisWidgetSnapshot()
+        try store.save(snapshot)
+        XCTAssertEqual(store.load(), .snapshot(snapshot))
+        store.clear()
+        store.clear()
+        XCTAssertEqual(store.load(), .missing)
+    }
+
     func testTrendPreservesDaySpacingAndNormalizesUnits() throws {
         let period = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-10-31", endDate: "2026-11-29"))
         func row(_ day: String, _ value: Double, _ unit: String) -> [String: JSONValue] {
