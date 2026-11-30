@@ -88,7 +88,7 @@ struct JarvisGymMediumWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: entry.staleDayActivityAt == nil ? 7 : 5) {
             JarvisWidgetStateView(state: entry.composition, language: entry.language, emptyCopy: .emptyGym, skeletonRows: 3) { data, stale in
                 JarvisWidgetHeader(
                     symbol: "chart.xyaxis.line",
@@ -96,7 +96,7 @@ struct JarvisGymMediumWidgetView: View {
                         + " · " + JarvisHealthLocalization.string(.thirtyDays, language: entry.language),
                     staleText: stale ? JarvisWidgetFormat.updated(data.generatedAt, language: entry.language) : nil
                 )
-                Grid(alignment: .leading, horizontalSpacing: 5, verticalSpacing: 3) {
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     metric(.weight, symbol: "scalemass", unit: "kg", color: .blue, points: data.weight)
                     metric(.leanMass, symbol: "figure.strengthtraining.traditional", unit: "kg", color: .teal, points: data.leanMass)
                     metric(.bodyFat, symbol: "drop", unit: "%", color: .orange, points: data.bodyFat)

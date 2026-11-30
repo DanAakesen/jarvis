@@ -99,7 +99,7 @@ struct JarvisUpcomingWidgetView: View {
     }
 
     private func list(_ data: JarvisNotesWidgetData?, stale: Bool, titleLines: Int) -> some View {
-        VStack(alignment: .leading, spacing: family == .systemLarge ? 8 : 5) {
+        VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
             JarvisWidgetHeader(symbol: tasksSymbol, title: JarvisWidgetCopy.upcoming.text(language: entry.language))
             if let data, !data.tasks.isEmpty {
                 ForEach(data.tasks.prefix(rowLimit)) { task in row(task, future: false, titleLines: titleLines) }
