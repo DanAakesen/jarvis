@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { UsageStore } from '../../core/usage.js';
-import { dayKey } from '../time.js';
+import { copenhagenDateStart, dayKey, shiftDate } from '../time.js';
 import type { ProactiveSource, SourceId, SourceResult } from '../types.js';
 import type { ProactiveSettings } from '../types.js';
 import type { EventQueueStore } from './event-queue.js';
@@ -23,20 +23,10 @@ export interface ProducerLogger {
 
 /** Today's spend against the average of the previous seven days; a spike needs both a floor and a multiple. */
 export function detectCostSpike(
-  entries: readonly { costDkk: number | null; at: string }[],
-  now: Date,
+  todayDkk: number,
+  previousWeekDkk: number,
 ): { todayDkk: number; usualDkk: number } | undefined {
-  const today = dayKey(now);
-  const perDay = new Map<string, number>();
-  for (const { costDkk, at } of entries) {
-    if (costDkk === null || !Number.isFinite(costDkk) || costDkk < 0) continue;
-    const day = dayKey(new Date(at));
-    perDay.set(day, (perDay.get(day) ?? 0) + costDkk);
-  }
-  const todayDkk = perDay.get(today) ?? 0;
-  let previous = 0;
-  for (let ago = 1; ago <= 7; ago += 1) previous += perDay.get(dayKey(new Date(now.getTime() - ago * 86_400_000))) ?? 0;
-  const usualDkk = previous / 7;
+  const usualDkk = previousWeekDkk / 7;
   return todayDkk >= SPIKE_MIN_DKK && todayDkk >= SPIKE_FACTOR * Math.max(usualDkk, 1)
     ? { todayDkk, usualDkk } : undefined;
 }
@@ -44,7 +34,7 @@ export function detectCostSpike(
 /** A review every six hours, aligned to the clock so restarts and replicas share one dedupe key per slot. */
 export function createTimerProducer(options: {
   sink: ProactiveEventSink;
-  usageStore?: Pick<UsageStore, 'list'>;
+  usageStore?: Pick<UsageStore, 'totalCostDkk'>;
   now: () => Date;
   intervalMs?: number;
   logger?: ProducerLogger;
@@ -63,11 +53,17 @@ export function createTimerProducer(options: {
         summary: 'Periodic review: notice anything that has stalled, slipped or needs preparation.',
         occurredAt: slot,
       });
-      const report = await options.usageStore?.list(new Date(now.getTime() - 8 * 86_400_000), now);
-      const spike = report ? detectCostSpike(report.entries, now) : undefined;
+      if (!options.usageStore?.totalCostDkk) return;
+      const today = dayKey(now);
+      const midnight = copenhagenDateStart(today);
+      const [todayDkk, previousWeekDkk] = await Promise.all([
+        options.usageStore.totalCostDkk(midnight, now),
+        options.usageStore.totalCostDkk(copenhagenDateStart(shiftDate(today, -7)), midnight),
+      ]);
+      const spike = detectCostSpike(todayDkk, previousWeekDkk);
       if (spike) {
         await options.sink.enqueue({
-          source: 'cost', kind: 'spike.daily', dedupeKey: `cost:spike:${dayKey(now)}`,
+          source: 'cost', kind: 'spike.daily', dedupeKey: `cost:spike:${today}`,
           summary: `Spend today is ${spike.todayDkk.toFixed(0)} DKK against about ${spike.usualDkk.toFixed(0)} DKK a day over the last week.`,
           detail: { todayDkk: Math.round(spike.todayDkk), usualDkk: Math.round(spike.usualDkk) },
           occurredAt: now,

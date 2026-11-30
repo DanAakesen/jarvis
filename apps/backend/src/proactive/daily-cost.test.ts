@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createDailyCostReport } from './daily-cost.js';
+import { replyNotificationPayload } from '../push/reply-notifications.js';
 
 function response(value: number) {
   return Response.json({ properties: { columns: [{ name: 'Currency' }, { name: 'PreTaxCost' }], rows: [['DKK', value]] } });
@@ -7,7 +8,7 @@ function response(value: number) {
 function setup() {
   const time = { value: '2026-11-29T08:00:00Z' };
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => response(1));
-  const deliver = vi.fn<(day: string, text: string, signal: AbortSignal) => Promise<void>>().mockResolvedValue(undefined);
+  const deliver = vi.fn<Parameters<typeof createDailyCostReport>[0]['deliver']>().mockResolvedValue(undefined);
   const warn = vi.fn();
   const report = createDailyCostReport({ subscription: 'sub', group: 'rg-jarvis', fetcher, deliver, warn,
     token: async () => 'fixture', now: () => new Date(time.value) });
@@ -30,15 +31,20 @@ describe('daily Azure cost report', () => {
       from: '2026-05-31T00:00:00Z', to: '2026-05-31T23:59:59Z',
     });
     expect(t.deliver).toHaveBeenCalledTimes(1);
-    expect(t.deliver.mock.calls[0]?.[1]).toMatch(/Subscription: DKK\s24\.00\nrg-jarvis \(included in subscription\): DKK\s0\.00/u);
+    const report = t.deliver.mock.calls[0]![1];
+    expect(report.text).toMatch(/Subscription: DKK\s24\.00\nrg-jarvis: DKK\s0\.00/u);
+    const payload = replyNotificationPayload({
+      sessionId: '1', messageId: '2', proactiveText: report.text, subscriptionSummary: report.subscriptionSummary,
+    });
+    expect(JSON.parse(payload.toString()).aps.alert).toEqual({ title: 'Azure subscription', body: 'DKK 24.00 · 31 May' });
   });
 
   it('distinguishes missing permission and unposted data from zero spend', async () => {
     const t = setup();
     t.fetcher.mockResolvedValueOnce(new Response(null, { status: 403 })).mockResolvedValueOnce(new Response(null, { status: 204 }));
     await t.report.tick();
-    expect(t.deliver.mock.calls[0]?.[1]).toContain('Subscription: Billing access unavailable');
-    expect(t.deliver.mock.calls[0]?.[1]).toContain('No billing data posted yet');
+    expect(t.deliver.mock.calls[0]?.[1].subscriptionSummary).toBe('Billing access unavailable · 28 Nov');
+    expect(t.deliver.mock.calls[0]?.[1].text).toContain('No billing data posted yet');
   });
 
   it('retries transient read and delivery errors and sends partial data if one scope is still down at noon', async () => {
@@ -50,7 +56,7 @@ describe('daily Azure cost report', () => {
     t.fetcher.mockRejectedValueOnce(new Error('temporary'));
     t.deliver.mockRejectedValueOnce(new Error('unavailable'));
     await t.report.tick();
-    expect(t.deliver.mock.calls[0]?.[1]).toContain('Billing temporarily unavailable');
+    expect(t.deliver.mock.calls[0]?.[1].subscriptionSummary).toBe('Billing temporarily unavailable · 28 Nov');
     await t.report.tick();
     expect(t.deliver).toHaveBeenCalledTimes(2);
   });
