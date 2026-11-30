@@ -37,6 +37,7 @@ export interface ClaimedReplyNotificationDelivery {
   readonly notificationId: string;
   readonly preview: string;
   readonly proactiveText: string | null;
+  readonly subscriptionSummary: string | null;
   readonly expiresAt: Date;
   readonly attemptCount: number;
 }
@@ -99,6 +100,7 @@ interface ClaimedDeliveryRow {
   notification_id: string;
   preview: string;
   proactive_text: string | null;
+  subscription_summary: string | null;
   expires_at: Date;
   attempt_count: number;
 }
@@ -450,13 +452,16 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           SELECT d.id, CONVERT(nvarchar(36), r.registration_id) AS registration_id,
             r.device_token, CONVERT(varchar(20), d.jarvis_session_id) AS session_id,
             CONVERT(varchar(20), d.message_id) AS message_id,
-            d.notification_id, d.preview, proactive.message_text AS proactive_text, d.expires_at, d.attempt_count
+            d.notification_id, d.preview, proactive.message_text AS proactive_text, d.expires_at, d.attempt_count,
+            CASE WHEN proactive.run_id LIKE N'azure-cost:%' THEN
+              JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END, '$.subscriptionSummary')
+            END AS subscription_summary
           FROM dbo.reply_notification_deliveries d
           INNER JOIN @claimed c ON c.id = d.id
           INNER JOIN dbo.approval_notification_registrations r
             ON r.registration_id = d.registration_id
           OUTER APPLY (
-            SELECT TOP (1) receipt.message_text
+            SELECT TOP (1) receipt.message_text, receipt.run_id
             FROM dbo.pi_message AS receipt
             WHERE receipt.owner_object_id = @owner AND receipt.message_id = d.message_id
               AND receipt.session_id = d.jarvis_session_id
@@ -475,6 +480,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
         notificationId: row.notification_id,
         preview: row.preview,
         proactiveText: row.proactive_text,
+        subscriptionSummary: row.subscription_summary,
         expiresAt: row.expires_at,
         attemptCount: row.attempt_count,
       }));

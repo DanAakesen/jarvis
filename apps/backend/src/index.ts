@@ -1761,8 +1761,10 @@ try {
     const report = createDailyCostReport({
       subscription: billingSubscription, group: billingGroup,
       token: async signal => (await credential.getToken('https://management.azure.com/.default', { abortSignal: signal })).token,
-      deliver: async (day, text, signal) => {
-        await chatDelivery.send({ text }, { runId: 'azure-cost:' + day, sent: [], wrote: [], looked: [] }, signal);
+      deliver: async (day, report, signal) => {
+        await chatDelivery.send({
+          text: report.text, notificationEvidence: { subscriptionSummary: report.subscriptionSummary },
+        }, { runId: 'azure-cost:' + day, sent: [], wrote: [], looked: [] }, signal);
       },
       warn: () => logger.warn({ reason: 'daily_cost_retry' }, 'proactive.billing'),
     });

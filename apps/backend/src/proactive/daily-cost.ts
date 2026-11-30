@@ -4,7 +4,7 @@ interface ReportOptions {
   subscription: string;
   group: string;
   token(signal: AbortSignal): Promise<string>;
-  deliver(day: string, text: string, signal: AbortSignal): Promise<void>;
+  deliver(day: string, report: { text: string; subscriptionSummary: string }, signal: AbortSignal): Promise<void>;
   warn(): void;
   now?: () => Date;
   fetcher?: typeof fetch;
@@ -62,11 +62,13 @@ export function createDailyCostReport(options: ReportOptions) {
     // Retry transient billing failures through the morning. After noon, send the available scopes.
     if (local < '12:00' && results.some(result => result.status === 'rejected')) throw new Error('Retry billing query');
     const [subscription, group] = results.map(result => result.status === 'fulfilled' ? result.value : 'Billing temporarily unavailable');
-    await options.deliver(today, [
-      'Azure costs for ' + date + ' (UTC, before tax)',
-      'Subscription: ' + subscription,
-      options.group + ' (included in subscription): ' + group,
-    ].join('\n'), controller.signal);
+    const shortDate = new Intl.DateTimeFormat('en-GB', {
+      day: 'numeric', month: 'short', timeZone: 'UTC',
+    }).format(new Date(date + 'T00:00:00Z'));
+    await options.deliver(today, {
+      text: ['Azure costs · ' + date, 'Subscription: ' + subscription, options.group + ': ' + group].join('\n'),
+      subscriptionSummary: subscription + ' · ' + shortDate,
+    }, controller.signal);
     delivered = today;
   }
   function tick(): Promise<void> {
