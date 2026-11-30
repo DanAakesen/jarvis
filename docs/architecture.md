@@ -140,7 +140,9 @@ flowchart TB
 
 Foundry, not the backend, runs the harness's native shell and sub-agent work.
 
-**Limits.** Foundry controls compaction and shares model quota across tool rounds. An MCP denial may precede the door; compare `pi.stream_failed` and `pi.mcp_tool`. Live replay IDs are unverified. `get_settings` (`location`) returns a timestamped coarse iPhone observation when available. All active pages share a refresh, at most hourly after success unless permission changes. Permission is unknown until reported.
+**Limits.** Foundry owns compaction and shares quota across rounds. A denial can precede the MCP door; compare `pi.stream_failed` and `pi.mcp_tool`. Live replay IDs are unverified.
+
+`get_settings` (`location`) reads the iPhone's timestamped coarse fix and reported permission. iPhone checks on foreground entry and every five minutes while active on any page. Successful writes are hourly at most unless permission changes.
 
 Apple Maps requests use the signed-in iPhone workspace connection. MapKit searches and routes on the phone. The native card and local spoken estimate use a temporary result. For nearby searches the iPhone checks matching businesses and distance, then returns the count and checked radius to PI. An explicit nearest search ranks MapKit matches by straight-line distance, not global proximity. Only a bounded receipt returns to PI, not the resolved addresses, route distances or coordinates. Conversation history keeps the lookup request and handle so the owner can request a fresh estimate. [Apple Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
 
