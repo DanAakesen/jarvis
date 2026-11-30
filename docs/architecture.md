@@ -6,7 +6,7 @@ System map from source. See the [plan](../PLAN.md) for release status and the [o
 
 | Component | Where it lives | Responsibility |
 | --- | --- | --- |
-| iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and notifications. Watch dictation reaches Azure Speech over the backend WebSocket with a bearer header. Upload/recognition budgets are 30/20 seconds; Watch allows 55 seconds direct, with fresh budgets on a phone retry. |
+| iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and push. Watch dictation POSTs over HTTPS with a scoped token or relays audio via the signed-in iPhone. The backend uses Azure Speech: 30 s to upload, 20 s to recognise. Watch allows 55 s direct; a phone retry starts fresh. |
 | CarPlay | Native iPhone tabs and shared VoiceScreenModel | Uses the phone's authenticated data clients and Voice session. |
 | Web | [apps/web](../apps/web), React, TypeScript, Vite | Browser UI, Entra sign-in, Chat and Voice. |
 | Backend | [apps/backend](../apps/backend), Node 22, TypeScript, Fastify | Auth, Chat, `/voice`, tools and their receipts, PI gateway, scheduled jobs and push. Shared schemas and failure copy live in [packages/contracts](../packages/contracts). |
