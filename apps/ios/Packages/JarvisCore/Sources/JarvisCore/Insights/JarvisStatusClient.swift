@@ -24,6 +24,8 @@ public enum JarvisStatusValue: String, Codable, CaseIterable, Sendable {
         case .unknown: .statusUnknown
         }
     }
+
+    public var isIssue: Bool { self == .down || self == .degraded }
 }
 
 public enum JarvisStatusCheckID: String, CaseIterable, Sendable {
@@ -308,7 +310,7 @@ public enum JarvisStatusLogic {
         _ entries: [JarvisStatusEntry], filter: JarvisStatusFilter, now: Date? = nil
     ) -> [JarvisStatusEntry] {
         let ordered = ordered(entries, now: now)
-        return filter == .issues ? ordered.filter { displayStatus(for: $0, now: now) != .ok } : ordered
+        return filter == .issues ? ordered.filter { reportedIssue(for: $0, now: now) != nil } : ordered
     }
 
     public static func isStale(checkedAt: String, now: Date) -> Bool {
@@ -317,7 +319,22 @@ public enum JarvisStatusLogic {
     }
 
     public static func issueCount(_ entries: [JarvisStatusEntry], now: Date? = nil) -> Int {
-        entries.filter { displayStatus(for: $0, now: now) != .ok }.count
+        entries.filter { reportedIssue(for: $0, now: now) != nil }.count
+    }
+
+    /// Keep a dated failure visible even after its evidence stops describing current health.
+    public static func reportedIssue(for entry: JarvisStatusEntry, now: Date? = nil) -> JarvisStatusValue? {
+        let current = displayStatus(for: entry, now: now)
+        if current.isIssue { return current }
+        guard current == .unknown, let checked = JarvisInsightsDates.parse(entry.checkedAt),
+              now.map({ checked <= $0 }) ?? true else { return nil }
+        switch text(entry.details?["runtimeProbe"]) {
+        case "runtime": return entry.status.isIssue ? entry.status : nil
+        case "stale":
+            let last = text(entry.details?["lastRuntimeStatus"]).flatMap(JarvisStatusValue.init(rawValue:))
+            return last?.isIssue == true ? last : nil
+        default: return nil
+        }
     }
 
     public static func smokeStatus(_ smoke: JarvisStatusSmoke?, now: Date) -> JarvisStatusValue {

@@ -101,30 +101,30 @@ struct JarvisStatusArea: View {
     private var overview: some View {
         JarvisInsightsCard(title: text(.serviceChecks)) {
             if let snapshot = state.snapshot {
-                let healthy = snapshot.entries.filter { JarvisStatusLogic.displayStatus(for: $0, now: now) == .ok }.count
-                checkedLine(snapshot)
-                Text("\(healthy) / \(snapshot.entries.count) " + text(.healthyChecks))
+                let count = JarvisStatusLogic.issueCount(snapshot.entries, now: now)
+                Text(summaryTitle(snapshot, issueCount: count))
                     .font(.title.bold())
-                if !snapshot.entries.isEmpty {
-                    HStack(spacing: 3) {
-                        ForEach(snapshot.entries) { entry in
-                            let tone = JarvisStatusLogic.displayStatus(for: entry, now: now)
-                            Capsule().fill(tone == .ok ? JarvisDesignTokens.secondaryAccent : tone == .unknown ? Color.secondary : Color.red)
-                        }
-                    }
-                    .frame(height: 10).accessibilityHidden(true)
-                }
+                checkedLine(snapshot)
             } else { Text("—").font(.title.bold()) }
         }
         .accessibilityIdentifier("status.hero")
     }
 
+    private func summaryTitle(_ snapshot: JarvisStatusSnapshot, issueCount: Int) -> String {
+        if issueCount == 1 { return text(.statusOneIssue) }
+        if issueCount > 1 { return JarvisInsightsLocalization.format(.statusIssueCount, language: language, issueCount) }
+        if state.isPartial || JarvisStatusLogic.isStale(checkedAt: snapshot.checkedAt, now: now) {
+            return text(.statusPartial)
+        }
+        return text(snapshot.entries.contains { JarvisStatusLogic.displayStatus(for: $0, now: now) == .ok }
+            ? .statusNoIssues : .statusAwaitingResults)
+    }
+
     private func loaded(_ snapshot: JarvisStatusSnapshot) -> some View {
         let entries = JarvisStatusLogic.visible(snapshot.entries, filter: .all, now: now)
         let mirror = snapshot.vaultMirror ?? JarvisVaultMirror(state: .notSetUp, readReason: "status-missing")
-        let healthy = entries.filter { JarvisStatusLogic.displayStatus(for: $0, now: now) == .ok }
-        let unknown = entries.filter { JarvisStatusLogic.displayStatus(for: $0, now: now) == .unknown }
-        let issues = entries.filter { [.down, .degraded].contains(JarvisStatusLogic.displayStatus(for: $0, now: now)) }
+        let issues = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) != nil }
+        let otherChecks = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) == nil }
         return VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
             if state.isPartial, let failure = state.failure {
                 HStack {
@@ -142,12 +142,9 @@ struct JarvisStatusArea: View {
             if !issues.isEmpty {
                 JarvisInsightsCard(title: text(.statusFilterIssues)) { ForEach(issues) { checkRow($0) } }
             }
-            if !unknown.isEmpty {
-                JarvisInsightsCard(title: text(.unconfirmedChecks)) { ForEach(unknown) { checkRow($0) } }
-            }
-            if !healthy.isEmpty {
-                JarvisInsightsDisclosure(title: text(.healthyChecks) + " · \(healthy.count)") {
-                    ForEach(healthy) { checkRow($0) }
+            if !otherChecks.isEmpty {
+                JarvisInsightsDisclosure(title: text(.statusCheckDetails) + " · \(otherChecks.count)") {
+                    ForEach(otherChecks) { checkRow($0) }
                 }
             }
             JarvisInsightsDisclosure(title: text(.maintenance)) {
@@ -194,22 +191,35 @@ struct JarvisStatusArea: View {
     private func checkRow(_ entry: JarvisStatusEntry) -> some View {
         let title = entry.check.map { text($0.localizationKey) } ?? JarvisStatusLogic.readable(entry.id)
         let tone = JarvisStatusLogic.displayStatus(for: entry, now: now)
+        let lastIssue = tone == .unknown ? JarvisStatusLogic.reportedIssue(for: entry, now: now) : nil
         let reason = JarvisStatusLogic.reason(for: entry, now: now)
         let checked = checkedText(entry.checkedAt)
+        let label: JarvisInsightsLocalizationKey
+        if let lastIssue {
+            label = lastIssue == .down ? .statusLastFailed : .statusLastDegraded
+        } else if tone == .unknown, reason == .key(.statusReasonRuntimeStale) {
+            label = .statusNoRecentResult
+        } else if tone == .unknown, reason == .key(.statusReasonRunnerNotProbed) || reason == .key(.statusReasonPiNotProbed) {
+            label = .statusNotChecked
+        } else {
+            label = tone.localizationKey
+        }
         let evidence = JarvisStatusLogic.detailEvidence(for: entry)
         return JarvisStatusRow(
             title: title,
-            tone: tone,
-            toneTitle: text(tone.localizationKey),
+            tone: lastIssue ?? tone,
+            toneTitle: text(label),
             isExpanded: expanded.contains(entry.id),
             identifier: "status.row.\(entry.id)",
             language: language,
-            subtitle: reasonText(reason) ?? checked
+            subtitle: lastIssue == nil ? reasonText(reason) ?? checked : checked
         ) {
             toggle(entry.id)
         } detail: {
             VStack(alignment: .leading, spacing: 6) {
-                if reason != nil, let checked {
+                if lastIssue != nil, let failure = entry.details?["reason"], case .string(let code) = failure {
+                    Text(JarvisStatusLogic.readable(code)).font(.subheadline)
+                } else if lastIssue == nil, reason != nil, let checked {
                     Text(checked)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -422,7 +432,9 @@ struct JarvisStatusArea: View {
     private func checkedText(_ timestamp: String) -> String? {
         guard let date = JarvisInsightsDates.parse(timestamp) else { return nil }
         return JarvisInsightsLocalization.format(.statusChecked, language: language,
-            JarvisInsightsDates.format(date, language: language, dateStyle: .none, timeStyle: .short))
+            JarvisInsightsDates.format(date, language: language,
+                dateStyle: JarvisInsightsDates.dayKey(date) == JarvisInsightsDates.dayKey(now) ? .none : .short,
+                timeStyle: .short))
     }
 
     private func smokeRow(_ smoke: JarvisStatusSmoke?) -> some View {
