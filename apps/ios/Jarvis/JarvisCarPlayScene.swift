@@ -412,8 +412,9 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
 
     private func taskRow(_ task: VaultTask) -> CPListItem {
         let detail = JarvisCarPlayPresentation.taskDeadline(date: task.dueDate, time: task.dueTime, today: tasks?.today) ?? task.scope.rawValue.capitalized
-        let item = row(task.text, detail) { [weak self] in
-            self?.actions(task.text, detail, [
+        let title = JarvisTaskTitle.plain(task.text)
+        let item = row(title, detail) { [weak self] in
+            self?.actions(title, detail, [
                 ("Complete", { [weak self] in self?.write(task, complete: true) }),
                 ("Move to tomorrow", { [weak self] in self?.write(task, complete: false) })
             ])

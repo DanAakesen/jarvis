@@ -28,17 +28,36 @@ public enum JarvisCarPlayPresentation {
         guard let date, !date.isEmpty else { return nil }
         let label: String
         if date == today { label = "Due today" }
-        else if let today, date < today { label = "Overdue · " + date }
-        else { label = "Due " + date }
+        else if let day = JarvisInsightsDates.date(fromDayKey: date) {
+            let tomorrow = today.flatMap(JarvisInsightsDates.date(fromDayKey:)).flatMap {
+                JarvisInsightsDates.calendar.date(byAdding: .day, value: 1, to: $0)
+            }
+            if day == tomorrow { label = "Due tomorrow" }
+            else {
+                let template = today?.prefix(4) == date.prefix(4) ? "dMMM" : "dMMMyyyy"
+                let formatted = JarvisInsightsDates.template(day, template, language: .default)
+                label = (today.map { date < $0 } == true ? "Overdue · " : "Due ") + formatted
+            }
+        } else { label = "Due " + date }
         return [label, time].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// Show the body under its own note row, keeping the excerpt readable on narrow screens.
     public static func noteExcerpt(_ markdown: String) -> [String] {
         let body = JarvisNoteParts(markdown).body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let excerpt = JarvisMarkdownBlock.parse(String(body.prefix(400))).map { block in
+            if let table = block.table {
+                return table.rows.map { $0.joined(separator: " · ") }.joined(separator: "\n")
+            }
+            return block.text
+        }.joined(separator: "\n")
+        let prose = excerpt.split(whereSeparator: \.isNewline).map { line in
+            let source = String(line)
+            return (try? AttributedString(markdown: source)).map { String($0.characters) } ?? source
+        }.joined(separator: " ")
         var lines: [String] = []
         var line = ""
-        for word in body.prefix(400).split(whereSeparator: { $0.isWhitespace }) {
+        for word in prose.split(whereSeparator: { $0.isWhitespace }) {
             if !line.isEmpty, line.count + word.count + 1 > 42 {
                 lines.append(line)
                 line = ""
