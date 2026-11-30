@@ -226,6 +226,7 @@
 "insights.proactiveAddToTasks" = "Add to tasks";
 "insights.proactiveSnooze" = "Snooze until tomorrow 07:00";
 "insights.proactiveFewer" = "Show me fewer like this";
+"insights.proactiveUseful" = "This was useful";
 "insights.proactiveUndoFewer" = "Undo fewer like this";
 "insights.proactiveDismiss" = "Dismiss";
 "insights.proactiveMarkSeen" = "Seen";

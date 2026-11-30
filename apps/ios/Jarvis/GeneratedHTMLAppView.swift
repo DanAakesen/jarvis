@@ -9,6 +9,7 @@ struct HTMLAppRenderer: View {
     let language: JarvisAppLanguage
     var artifactVersion: Int? = nil
     var voiceHeight: CGFloat? = nil
+    var isInlineChat = false
     var revision: String? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -23,6 +24,7 @@ struct HTMLAppRenderer: View {
                 SandboxedHTMLApp(
                     artifact: artifact,
                     voiceStyle: voiceHeight == nil ? nil : (colorScheme == .dark ? .dark : .light),
+                    inlineStyle: isInlineChat ? colorScheme : nil,
                     palette: JarvisPalette.shared.selection
                 )
                     .frame(minHeight: voiceHeight == nil ? 560 : JarvisDesignTokens.controlMinimumHeight,
@@ -63,6 +65,7 @@ struct HTMLAppRenderer: View {
 private struct SandboxedHTMLApp: UIViewRepresentable {
     let artifact: HtmlArtifact
     let voiceStyle: UIUserInterfaceStyle?
+    let inlineStyle: ColorScheme?
     let palette: JarvisPaletteSelection
 
     func makeCoordinator() -> Coordinator {
@@ -95,7 +98,15 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
             webView.overrideUserInterfaceStyle = voiceStyle
         }
         let coordinator = context.coordinator
-        let theme = voiceStyle == nil ? nil : Self.voiceAppearance(palette)
+        let theme: String?
+        if let inlineStyle {
+            theme = Self.voiceAppearance(palette) + """
+
+            html, body { background: transparent !important; color-scheme: \(inlineStyle == .dark ? "dark" : "light") !important; }
+            """
+        } else {
+            theme = voiceStyle == nil ? nil : Self.voiceAppearance(palette)
+        }
         let themeChanged = coordinator.theme != theme
         coordinator.theme = theme
         if coordinator.loadedArtifact != artifact {

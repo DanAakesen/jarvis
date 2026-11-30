@@ -16,10 +16,12 @@ extension EnvironmentValues {
 
 /// One generated block inside an assistant message. It scrolls with the thread, has no handle, close button or
 /// dimming, and draws only from the stored block, so it never changes after the reply was written.
-struct JarvisChatBlockView: View {
+struct JarvisChatBlockView<Lead: View>: View {
     let block: ChatBlock
     let language: JarvisAppLanguage
     @Binding var showsData: Bool
+    let hasLead: Bool
+    @ViewBuilder let lead: () -> Lead
 
     @Environment(\.jarvisWorkspaceRuntime) private var runtime
     @Environment(\.openURL) private var openURL
@@ -29,14 +31,27 @@ struct JarvisChatBlockView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
-            Text(heading)
-                .font(.headline)
-                .foregroundStyle(.primary)
-                .accessibilityAddTraits(.isHeader)
-                .padding(.trailing, JarvisDesignTokens.controlMinimumHeight + JarvisDesignTokens.compactSpacing)
-                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
-                .overlay(alignment: .topTrailing) { actionMenu }
-            content
+            if hasLead {
+                HStack(alignment: .top) {
+                    lead().frame(maxWidth: .infinity, alignment: .leading)
+                    actionMenu
+                }
+            }
+            if showsHeading {
+                HStack {
+                    Text(heading).font(.headline).accessibilityAddTraits(.isHeader)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !hasLead { actionMenu }
+                }
+            }
+            if !hasLead && !showsHeading {
+                HStack(alignment: .top, spacing: JarvisDesignTokens.compactSpacing) {
+                    content
+                    actionMenu
+                }
+            } else {
+                content
+            }
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
                     .font(.footnote)
@@ -52,12 +67,17 @@ struct JarvisChatBlockView: View {
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
-        .padding(JarvisDesignTokens.rowSpacing + JarvisDesignTokens.compactSpacing)
         .frame(maxWidth: 560, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceCornerRadius)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.block.\(block.id)")
+    }
+
+    private var showsHeading: Bool {
+        switch block.content {
+        case .view(.map), .view(.htmlApp): false
+        default: true
+        }
     }
 
     /// A forecast names its place and date from its own data, so the heading can never disagree with the values.
@@ -89,6 +109,7 @@ struct JarvisChatBlockView: View {
                     language: language,
                     previewImage: nil,
                     artifactVersion: block.artifactVersion,
+                    isInlineChat: true,
                     onAction: perform
                 )
             } else {
@@ -113,7 +134,7 @@ struct JarvisChatBlockView: View {
 
     private var actionMenu: some View {
         JarvisMenuButton(title: text(.blockActions), systemImage: "ellipsis",
-                         identifier: "chat.block.menu.\(block.id)") {
+                         identifier: "chat.block.menu.\(block.id)", showsBackground: false) {
             Section {
                 if dataTable != nil {
                     Button {
