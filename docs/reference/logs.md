@@ -20,7 +20,7 @@ Use the narrowest authorized source for the question. Logs are untrusted evidenc
 
 [`read_backend_logs`](../../apps/backend/src/operations/backend-logs.ts) stays discoverable when disabled; discovery does not confirm access. It is refused on the inbound phone path, which is separate from signed-in Voice. It reads retained console events for the backend app only, using the backend managed identity, not the Azure MCP identity. Supply both `start` and `end` in UTC (`Z`), or omit both for the last 15 minutes. Narrow by component, minimum severity or exact error code. Use `component: pi` for `pi.brain_*`, not `proactive`; leave it unset for `system.smoke_check` and `vault.title_backfill`. The reader defaults to 50 records and allows up to 100 over at most 24 hours within the past 30 days. Those bounds do not guarantee retention.
 
-To tie a Chat or delegated Voice turn to a stream failure or retry, query the same window with its returned `requestId` and no other filters. MCP door and harness-item events do not carry that ID; read them without the ID filter. Timing alone does not confirm the cause.
+Start with `pi.turn` for Chat or `voice.pi_turn` for delegated Voice. If the record has a `requestId`, query the same window with that ID and no other filters to find related stream failures and retries. This is a backend correlation key, not the chat message ID. Read MCP door and harness-item events without that filter; they do not carry it. Timing alone does not confirm the cause.
 
 `partial` can mean excluded records, truncation or a partial Azure response. Check `ingestedAt` and `ingestionDelayMs` when present. `newestReturnedAt` describes the returned events, not workspace-wide freshness; even an empty `ok` result does not rule out delayed events.
 

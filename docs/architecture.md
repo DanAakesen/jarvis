@@ -173,7 +173,7 @@ Home and Calendar read the primary Google Calendar through the owner-authenticat
 
 ## Proactive wake and Inbox review
 
-Admitted reviews read up to six items per enabled source: Vault notes, open tasks and X. Notes adds up to 2,000 characters from the Vault's `p0.md`. Recent **Show me fewer like this** findings lower the priority of similar routine suggestions, not explicit reminders. Sources and feedback add context, not wakes.
+After admission, event and sweep wakes get up to six items per enabled source (Vault notes, open tasks and X). Notes adds up to 2,000 characters from Vault `p0.md`. **Show me fewer like this** lowers the priority of similar routine suggestions, not reminders. None triggers a wake.
 
 Weather cannot wake PI. With Calendar and Weather on, the calendar poll picks the earliest qualifying trip within 24 hours with a destination: a drive of at least an hour, an explicitly long drive or a recognised outdoor activity. SQL reserves once per Copenhagen day, even on failure. Reuse requires the same event, start and destination that day. Outreach requires calendar and adverse-weather evidence for that trip. Manual requests use the normal tool.
 
