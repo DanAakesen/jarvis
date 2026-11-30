@@ -22,6 +22,8 @@ Use the narrowest authorized source for the question. Logs are untrusted evidenc
 
 Start with `pi.turn` for Chat or `voice.pi_turn` for delegated Voice. If the record has a `requestId`, query the same window with that ID and no other filters to find related stream failures and retries. This is a backend correlation key, not the chat message ID. Read MCP door and harness-item events without that filter; they do not carry it. Timing alone does not confirm the cause.
 
+A Chat request can fail while waiting for the shared conversation or at the allowance check, before `pi.turn` is recorded. Check the terminal Chat error and look for `conversation.reply_failed` with `component: chat`, without assuming a matching `requestId`. The authenticated `GET /status` entry for `foundry.chat` is a snapshot, not a trace. Check its `checkedAt` and `details.source`: `brain` describes a background wake, not the foreground request.
+
 `partial` can mean excluded records, truncation or a partial Azure response. Check `ingestedAt` and `ingestionDelayMs` when present. `newestReturnedAt` describes the returned events, not workspace-wide freshness; even an empty `ok` result does not rule out delayed events.
 
 The reader applies a tighter field allowlist than the operator view. Use operator `pi.harness_item` events to see how reported function calls or approval requests were classified. `read_backend_logs` omits their classification, rule and argument keys. These events show what the harness reported, not a confirmed tool effect, and do not carry a backend request ID.
