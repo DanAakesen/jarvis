@@ -3,6 +3,7 @@ import { normalizeSearchText, resolveNutrients, text, writeDefinition, type Food
 
 const command = /^(?:(?:can|could|would)\s+you\s+|kan\s+du\s+)?(?:(?:please|venligst)\s+)?(?:logge|log|record|track|save|add|registrere|registrer|registr\u00e9r|gem|tilf\u00f8j)\s+(.+?)[.!?]?\s*$/iu;
 const uncertain = /\b(?:approx(?:imate(?:ly)?)?|about|roughly|estimate[ds]?|maybe|guess|omkring|cirka)\b/iu;
+export function describesEstimate(food: string): boolean { return uncertain.test(food); }
 const qualified = /\b(?:if|unless|when|provided|not|never|don['\u2019]t|instead|but|ikke|aldrig|hvis|men|yesterday|tomorrow|earlier|later|last|next|today|tonight|morgen|tidligere|senere)\b|\bi\s+g\u00e5r\b|\b\d{1,4}[-/]\d{1,2}\b|\b(?:at|kl)\s+\d/iu;
 const quantity = '(\\d{1,5}(?:\\.\\d{1,2})?)';
 const macroNames: Readonly<Record<string, Exclude<keyof Nutrients, 'energyKcal'>>> = {
@@ -38,7 +39,7 @@ export function favoriteIntent(message: string): string {
 /** Values come from the human message, never the tool's proposed nutrients. */
 export function exactLabelIntent(message: string): FoodDefinition {
   const food = requestedFood(message).replace(/(\d),(?=\d)/gu, '$1.');
-  if (uncertain.test(food)) {
+  if (describesEstimate(food)) {
     throw new ToolRefusal('This message has a word such as about, roughly or estimate, so it is not an exact label and no intake was logged. health_food logs exact label values only; propose uncertain amounts with health_food_review.');
   }
   const match = new RegExp('^("[^"]+"|[\\p{L}\\p{N}][\\p{L}\\p{N}\\s’\\x27_-]*?)(?:\\s*[:,]\\s*|\\s+)' + quantity + '\\s*(?:kcal|calories|kalorier)(.*)$', 'iu').exec(food);

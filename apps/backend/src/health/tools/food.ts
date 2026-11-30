@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import type { ConversationAttachmentReference, ConversationMessage } from '../../core/conversation-store.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
-import { exactLabelIntent, favoriteIntent, requestedFood } from '../nutrition/intent.js';
+import { describesEstimate, exactLabelIntent, favoriteIntent, requestedFood } from '../nutrition/intent.js';
 import { canonicalJson, prepareMeal, resolveNutrients, type FoodDefinition, type MealInput } from '../nutrition/model.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { resolveHealthOwner } from '../owner.js';
@@ -142,10 +142,10 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
           if (previous && sourceAttachments(previous).hasPhoto) photoSource = previous;
         }
         const { mealName, ...nutrients } = input.label;
+        if (describesEstimate(food)) throw new ToolRefusal('Propose the estimated portion with health_food_review and ask whether to save.');
         if (!photoSource) {
           const numbers = new Set((food.match(/\d+(?:[.,]\d+)?/gu) ?? []).map(n => Number(n.replace(',', '.'))));
-          if (/\b(?:about|roughly|estimate[ds]?|guess|cirka|omkring)\b/iu.test(food) ||
-              Object.values(nutrients).some(value => value != null && !numbers.has(value))) {
+          if (Object.values(nutrients).some(value => value != null && !numbers.has(value))) {
             throw new ToolRefusal('Propose these uncertain quantities with health_food_review and ask whether to save.');
           }
         }

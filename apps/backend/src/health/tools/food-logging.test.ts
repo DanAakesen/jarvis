@@ -51,6 +51,14 @@ describe('owner food logging', () => {
     expect(changes.publish).toHaveBeenCalledTimes(1);
   });
 
+  it('asks before saving a guessed serving even with a clear label', async () => {
+    const { turn, exact, estimate, changes } = setup();
+    const req = turn('Log roughly half this bottle', [photo]);
+    await expect(exact.execute({ operation: 'log_exact', label }, req, signal)).rejects.toThrow('estimated portion');
+    expect(await estimate(req, 202)).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false });
+    expect(changes.publish).not.toHaveBeenCalled();
+  });
+
   it('accepts a delayed current request and catches an older superseded request', async () => {
     const { turn, exact, advance } = setup();
     const earlier = turn('Log my shake', [photo]);
