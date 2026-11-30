@@ -191,7 +191,7 @@ struct JarvisNotesArea: View {
                     refreshVersion += 1
                 }
             case .newTask:
-                JarvisTaskEditorSheet(client: client, copy: copy, mode: .create(scope: .work)) {
+                JarvisTaskEditorSheet(client: client, copy: copy, scope: .work) {
                     sheet = nil
                     successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
                     refreshVersion += 1

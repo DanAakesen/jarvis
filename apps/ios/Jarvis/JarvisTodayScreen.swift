@@ -710,7 +710,7 @@ struct JarvisTodayScreen: View {
         switch presented {
         case .task:
             if let client = model.notesClient {
-                JarvisTaskEditorSheet(client: client, copy: JarvisNotesCopy(language: language), mode: .create(scope: .work)) {
+                JarvisTaskEditorSheet(client: client, copy: JarvisNotesCopy(language: language), scope: .work) {
                     sheet = nil
                     Task { await model.refreshTasks() }
                 }
