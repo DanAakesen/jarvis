@@ -52,8 +52,11 @@ public enum JarvisCarPlayPresentation {
             return block.text
         }.joined(separator: "\n")
         let prose = excerpt.split(whereSeparator: \.isNewline).map { line in
-            let source = String(line)
-            return (try? AttributedString(markdown: source)).map { String($0.characters) } ?? source
+            String(line)
+                .replacingOccurrences(of: #"^\s{0,3}#{1,6}\s+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
+                .replacingOccurrences(of: #"(?<!\w)(\*{1,3}|_{1,3}|==|~~|`+)(?=\S)(.+?)\1(?!\w)"#,
+                                      with: "$2", options: .regularExpression)
         }.joined(separator: " ")
         var lines: [String] = []
         var line = ""

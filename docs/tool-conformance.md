@@ -43,7 +43,7 @@ and when this file no longer matches the registry.
 | 1 | `show_in_chat` | 13075 | 3735 | 13363 |
 | 2 | `workspace_command` | 12597 | 3422 | 13566 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
-| 4 | `health_food_review` | 819 | 819 | 1264 |
+| 4 | `health_food_review` | 824 | 824 | 994 |
 | 5 | `github_write` | 590 | 590 | 946 |
 | 6 | `health_show` | 498 | 498 | 1065 |
 | 7 | `health_saved_food` | 489 | 489 | 686 |
@@ -122,11 +122,11 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 188 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
-| `health_food` | health | chat and voice | action | ok | "log to æg og toast til morgenmad" (da, #3) | ok (9 calls, 6 typed refusals or failures proven) | 38 |  |
-| `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (9 calls, 2 typed refusals or failures proven) | 819 |  |
+| `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (9 calls, 6 typed refusals or failures proven) | 164 |  |
+| `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 824 |  |
 | `health_nutrition_history` | health | chat and voice | unclassified | ok | "what did I eat today" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 447 |  |
 | `health_nutrition_suggest` | health | chat and voice | unclassified | ok | "how many calories have I logged today" (en, #3) | ok (2 calls) | 47 |  |
-| `health_nutrition_targets` | health | chat and voice | unclassified | ok | "how much protein do I still need today" (en, #3) | ok (4 calls, 1 typed refusals or failures proven) | 167 |  |
+| `health_nutrition_targets` | health | chat and voice | unclassified | ok | "how much protein do I still need today" (en, #2) | ok (4 calls, 1 typed refusals or failures proven) | 167 |  |
 | `health_query` | health | chat and voice | unclassified | ok | "how did I sleep last night" (en, #1) | ok (15 calls, 1 typed refusals or failures proven) | 391 |  |
 | `health_saved_food` | health | chat and voice | unclassified | ok | "save this as a favourite meal" (en, #1) | ok (11 calls, 2 typed refusals or failures proven) | 489 |  |
 | `health_show` | health | chat and voice | unclassified | ok | "show me a chart of my sleep" (en, #2) | ok (10 calls, 1 typed refusals or failures proven) | 498 |  |
@@ -176,7 +176,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `pi_note` | pi | background wake | action | ok | "Keep a free-text note in PI's own corner of the vault (PI/Notes), for…" (derived, #2) | ok (3 calls) | 63 |  |
 | `pin_restore` | workspace | chat and voice | unclassified | ok | "bring back my pinned spending window" (en, #2) | ok (2 calls) | 54 |  |
 | `pins_list` | workspace | chat and voice | unclassified | ok | "what do I have pinned" (en, #2) | ok | 16 |  |
-| `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build file review" (derived, #3) | ok (2 calls) | 103 |  |
+| `pr_diff` | factory | chat and voice | unclassified | ok | "patches optionally build file review" (derived, #2) | ok (2 calls) | 103 |  |
 | `pr_get` | factory | chat and voice | unclassified | ok | "pull request summary and linked issues" (en, #2) | ok (2 calls) | 89 |  |
 | `pr_reviews` | factory | chat and voice | unclassified | ok | "Read bounded pull request review threads and comments, including reso…" (derived, #2) | ok | 89 |  |
 | `proactive_item_feedback` | notes | chat and voice | action | ok | "that finding was not useful" (en, #1) | ok (3 calls) | 106 |  |
@@ -201,7 +201,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `set_presence_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #2) | ok (3 calls) | 37 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
 | `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 207 |  |
-| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
+| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my sleep" (en, #3) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |
