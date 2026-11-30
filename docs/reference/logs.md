@@ -40,6 +40,8 @@ The reader queries retained Container Apps console rows in the configured Log An
 
 ## Native device diagnostics
 
+For Watch dictation, look for `Dictation captured` in the Watch's `WatchVoice` log. It precedes the silence check and does not prove the direct or paired-iPhone path reached the backend. Compare with `watch_transcription.stage` and check the draft separately.
+
 On a paired Mac, compare `WatchVoice` on Watch and iPhone for call startup, transfer and reconnect. `Voice link stalled` can precede a recovery heartbeat; use `WatchConnection` and later audio acknowledgements to distinguish recovery from a terminal stall. `Audio route recovered` means the Watch saw fresh microphone buffers, not that it played a reply. Use `WatchAudio` for capture and route errors; iPhone capture start reports route ports, output volume and Voice Processing state. Compare with relay output evidence; neither proves audible playback.
 
 Use local Xcode crash reports or authorized App Store Connect feedback for crashes. The manual [iOS crash logs workflow](../../.github/workflows/ios-crash-logs.yml) prints tester comments and crash excerpts into public Actions logs; do not use it to inspect private feedback. Share only redacted findings.
