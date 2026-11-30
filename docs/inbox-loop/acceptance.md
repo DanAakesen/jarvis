@@ -1,6 +1,6 @@
 # Loose Ends: switch-on and acceptance
 
-Dan approved capture and automatic follow-ups. Production parameters enable both. Use the checks below to verify the deployed revision and device.
+Dan approved capture and automatic follow-ups. Production parameters enable both. Ordinary follow-up delivery is **not accepted on device**.
 
 ## What each switch turns on
 
@@ -14,7 +14,7 @@ Production overrides both template defaults in `infra/main.parameters.json`. Rev
 ## Deployment and acceptance
 
 1. **Switch-on:** read the deployed revision and `GET /inbox/status`. Confirm both flags before testing.
-2. **External assistants:** Use the [MCP contract](mcp.md). OAuth connectors are not built.
+2. **External assistants:** Use a client that can supply an Inbox bearer credential; see the [MCP contract](mcp.md).
 3. **Device acceptance:** Run the checklist after approved switch-on.
 
 ## Acceptance checklist (owner, on a real device)
@@ -27,14 +27,14 @@ Use one test idea and its normal 07:00 or 18:00 Copenhagen review. An item recei
 - [ ] Ask Jarvis for an inbox credential, run the [Shortcut](shortcut.md) on iPhone and Watch, then verify the revoked credential no longer works.
 - [ ] Connect one [MCP assistant](mcp.md) and capture from it.
 - [ ] Open `GET /inbox/status` (owner token): live items, nudges, spend today and over 30 days by kind.
-- [ ] With nudges on: wait for 07:00 or 18:00 (or use the manual proactive check). When follow-up is warranted, verify the linked card and the change in `/inbox/status`. Check any eligible push on the device separately. Give the card a thumb, then check for the feedback in the note's trail after the next run.
+- [ ] With nudges on: wait for 07:00 or 18:00 (or use the manual proactive check). When follow-up is warranted, verify the linked card and the change in `/inbox/status`. Check any eligible push on the device separately.
+- [ ] If Proactive is enabled on web, choose **Useful** or **Wrong** on the linked card. After the next eligible Inbox review, check the rating in `/inbox/status` and look for the best-effort update to the note's trail.
 - [ ] After a day, check `lastAuditDay`; after a Sunday, `lastWeeklyReviewDay` and "what is my nudge style?" in chat.
 - [ ] Use the private status view to verify ledger entries by day and kind. Do not publish spend or owner limits.
 
 ## Known gaps
 
-- Thumbs on the push notification itself (iOS and web notification actions) are not built; thumbs come from the proactive card's useful and wrong buttons.
+- Push notifications have no Inbox rating actions. On iPhone, **Show me fewer like this** and **Undo** affect similar suggestions, not the Inbox rating.
 - A native "Add to inbox" action in the Jarvis Watch app is not built; the Shortcut runs on the watch.
-- ChatGPT and claude.ai custom connectors need [Entra OAuth setup](mcp.md) by the owner.
-- The inbox spend is also visible only in `/inbox/status`, not yet on the Proactive page.
+- Inbox spend is visible only in `/inbox/status`, not on the Proactive page.
 - First import or index rebuild starts a 48-hour cooldown for existing notes. The seven-day count is of live notes with a recent linked follow-up card, not imports, pushes or confirmed deliveries.
