@@ -30,7 +30,7 @@ Use native car tabs and the shared Voice orb; reserve generated visuals for the 
 
 ### 2026-11-27 · Background context is not a wake trigger
 
-Use enabled Vault notes, open tasks and X searches only as context for admitted reviews. Keep current focus in the Vault's `p0.md`, standing interests in My preferences and the editable routine under Advanced. The brain skill owns tool and evidence procedures. [#2118](https://github.com/DanAakesen/jarvis/pull/2118).
+Use enabled Vault notes, open tasks and X only after wake admission. Keep focus in Vault `p0.md`, interests in My preferences and the routine under Advanced. The brain skill owns tool and evidence procedures. [#2118](https://github.com/DanAakesen/jarvis/pull/2118).
 
 ### 2026-11-27 · Calendar-gated background weather
 

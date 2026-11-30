@@ -71,7 +71,7 @@ Answer for the current Copenhagen day: kcal logged, kcal left and protein still 
 
 ### Proactive
 
-Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. **Proactive suggestions** is one default-off setting. Preserve edits to My preferences (interests) and Advanced (routine); Vault `p0.md` holds focus. Notes, tasks, configured X and reversible **Show me fewer like this** feedback inform admitted reviews, not wakes. Report ran, skipped or failed.
+Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. **Proactive suggestions** is one default-off setting. Preserve edits to My preferences (interests) and Advanced (routine); Vault `p0.md` holds focus. Notes, tasks, configured X and reversible **Show me fewer like this** feedback inform PI after wake admission; none triggers a wake. Report ran, skipped or failed.
 
 ### Memory vs Vault Knowledge
 

@@ -46,4 +46,4 @@ Widgets and Live Activities are glanceable summaries and routes back into the re
 
 ## CarPlay
 
-`JarvisCarPlayScene` shows Schedule (Calendar and due tasks), Notes (pinned or recent), Tasks (work or personal), and a Voice shortcut in each tab. Event actions can call a number from the event location or track the event in a Live Activity. The car shows call controls and Live Activity state; generated results open on iPhone. See [dashboard behaviour](DESIGN.md#carplay) and [Apple capabilities](docs/ios/apple-capabilities.md).
+`JarvisCarPlayScene` shows Schedule (Today or Later), Notes (Pinned or Recent) and Tasks (Work or Personal), each with a Voice shortcut. Schedule pairs Calendar events and due tasks; an event can offer a call to a number in its location or tracking in a Live Activity. Tasks can be completed or moved to tomorrow. The car shows call controls; generated results open on iPhone. See [dashboard behaviour](DESIGN.md#carplay) and [Apple capabilities](docs/ios/apple-capabilities.md).
