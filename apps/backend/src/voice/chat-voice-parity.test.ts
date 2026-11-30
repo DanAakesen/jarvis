@@ -283,18 +283,18 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
     }, 90_000);
 
     it('S5 Nutrition: log a meal, ask for calories logged and left, then protein still needed', async () => {
-      const nutritionList = rule(
-        'chat shows the server\'s canonical nutrition list under a meal estimate (presentNutritionList in conversation.ts); a spoken reply stays PI\'s own sentence',
-        ((chat: string[], voice: string[]) => chat.length === voice.length && chat.every((text, index) => index === 0
-          ? text.startsWith(voice[index]!) && text.includes('Estimated nutrition (not measured):') : text === voice[index])) as never,
-      );
       const { rows, chat, chatWorld, voiceWorld } = await runBoth({
         title: 'S5 Nutrition: "log 200 g chicken and rice", "calories logged and left", "protein still needed"',
-        ...sequence(['Log 200 grams of chicken and rice.', 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
+        ...sequence(['Log 200 grams of chicken and rice.', 'OK', 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
         script: [
           { steps: [
             { say: 'Logging that meal.' }, find('health food review log estimate'),
             call('health_food_review', { change: { operation: 'log_estimate', food: { mealName: 'Chicken and rice', referenceComponents: [{ name: 'chicken', grams: 100 }, { name: 'rice', grams: 100 }] } } }),
+            { say: tools => String(result(tools).presentation) },
+          ] },
+          { steps: [
+            find('health food review confirm estimate'),
+            call('health_food_review', { change: { operation: 'confirm_estimate' } }),
             { say: tools => `Logged chicken and rice: about ${result(tools).record.energyKcal} calories and ${result(tools).record.proteinGrams} grams of protein.` },
           ] },
           { steps: [
@@ -309,16 +309,13 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           ] },
         ],
         rules: {
-          'what Dan gets: reply text': nutritionList,
-          'assistant messages stored: text (spoken progress note removed)': nutritionList,
-          'reply text, flattened': nutritionList,
           'meal capture method': rule('the meal records how it was captured: typed text in chat, voice when spoken', ((chat: string[], voice: string[]) => chat.length === 1 && chat[0] === 'text' && voice.length === 1 && voice[0] === 'voice') as never),
         },
         extra: (chatSide, voiceSide) => ({
           'meal capture method': { chat: chatSide.daily.nutrition.meals.map(meal => meal.captureMethod), voice: voiceSide.daily.nutrition.meals.map(meal => meal.captureMethod) },
         }),
       });
-      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply']);
+      expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
       expect([chatWorld.daily.nutrition.meals.length, voiceWorld.daily.nutrition.meals.length]).toEqual([1, 1]);
       expectParity(rows);
     }, 120_000);

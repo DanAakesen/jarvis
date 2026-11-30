@@ -214,3 +214,5 @@ The pages call `GET /usage?period=`, `GET /status`, `GET /proactive/status`, `GE
 ## Calendar
 
 Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
+
+During CarPlay Voice, the open iPhone Chat follows incoming transcript updates through row resizing. CarPlay reads the ordered iPhone note pins from account-scoped Application Support. Existing cached pins migrate on access. Missing summary metadata falls back to the note filename. The voice template receives a compact red handset and yellow microphone artwork. CarPlay manages the surrounding buttons.

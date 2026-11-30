@@ -56,6 +56,7 @@ struct JarvisChatFollowLatest: ViewModifier {
     let jumpToLatestTitle: String
     var isEnabled = true
     var focusMessageID: String?
+    var followsCarPlayVoice = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var follow = ChatFollowState()
     @State private var position = ScrollPosition()
@@ -75,13 +76,19 @@ struct JarvisChatFollowLatest: ViewModifier {
                 var updated = follow
                 let needsScroll = updated.viewportChanged(from: old, to: new)
                 if updated != follow { follow = updated }
-                if needsScroll { followBottom() }
+                if needsScroll || (followsCarPlayVoice && old.bottom != new.bottom) { followBottom() }
+            }
+            .onChange(of: followsCarPlayVoice, initial: true) { _, active in
+                if active {
+                    follow.jumpedToLatest()
+                    followBottom()
+                }
             }
             .onChange(of: scenePhase) { _, _ in
                 followBottom()
             }
             .onChange(of: contentState) { _, _ in
-                if follow.messageArrived() { followBottom() }
+                if follow.messageArrived() || followsCarPlayVoice { followBottom() }
             }
             .onChange(of: sendRevision) { _, _ in
                 follow.messageSent()
@@ -98,12 +105,12 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .onChange(of: focusMessageID, initial: true) { _, focusMessageID in
-                if focusMessageID != nil {
+                if focusMessageID != nil && !followsCarPlayVoice {
                     follow.notificationMessageOpened()
                 }
             }
             .task(id: focusMessageID) {
-                guard let focusMessageID else { return }
+                guard !followsCarPlayVoice, let focusMessageID else { return }
                 await Task.yield()
                 guard !Task.isCancelled, scenePhase == .active else { return }
                 var transaction = Transaction(animation: nil)
@@ -113,7 +120,7 @@ struct JarvisChatFollowLatest: ViewModifier {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if isEnabled && follow.shouldShowJumpToLatest {
+                if isEnabled && !followsCarPlayVoice && follow.shouldShowJumpToLatest {
                     JarvisIconButton(
                         title: jumpToLatestTitle,
                         systemImage: "arrow.down",
@@ -129,7 +136,7 @@ struct JarvisChatFollowLatest: ViewModifier {
     }
 
     private func followBottom() {
-        guard isEnabled, follow.shouldFollow, scenePhase == .active else { return }
+        guard isEnabled, (followsCarPlayVoice || follow.shouldFollow), scenePhase == .active else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {

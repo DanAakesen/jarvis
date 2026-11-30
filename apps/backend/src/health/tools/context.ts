@@ -16,9 +16,13 @@ export async function currentHealthMessage(request: FastifyRequest, signal: Abor
   return message;
 }
 
-export async function activeHealthSession(request: FastifyRequest, source: ConversationMessage, signal: AbortSignal, clock: number) {
+export async function activeHealthSession(request: FastifyRequest, source: ConversationMessage, signal: AbortSignal, clock: number, allowLatestFoodRequest = false) {
+  const old = source.at instanceof Date && clock - source.at.getTime() > 600_000;
+  const newer = old && allowLatestFoodRequest ? await request.server.conversationStore?.getDanMessagesAfter({
+    sessionId: source.sessionId, after: source.id, limit: 1,
+  }) : undefined;
   if (!(source.at instanceof Date) || !Number.isFinite(source.at.getTime()) ||
-      source.at.getTime() > clock + 300_000 || clock - source.at.getTime() > 600_000) {
+      source.at.getTime() > clock + 300_000 || (old && newer?.length !== 0)) {
     throw new ToolRefusal('This Health change must come from a message Dan sent within the last 10 minutes, and this one did not. Nothing was changed; ask Dan to send the request again.');
   }
   const session = await request.server.conversationStore?.getSession(source.sessionId);

@@ -6,7 +6,7 @@ public struct ChatFollowState: Equatable, Sendable {
     public struct Viewport: Equatable, Sendable {
         let offset: Double
         let top: Double
-        let bottom: Double
+        public let bottom: Double
 
         public init(offset: Double, top: Double, bottom: Double) {
             self.offset = offset

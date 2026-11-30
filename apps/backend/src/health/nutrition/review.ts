@@ -32,6 +32,7 @@ const food = z.object({
 const changes = z.object(fields).partial().strict().refine(value => Object.keys(value).length > 0);
 export const foodReviewSchema = z.object({ change: z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('log_estimate'), food }).strict(),
+  z.object({ operation: z.literal('confirm_estimate') }).strict(),
   z.object({ operation: z.literal('lookup_components'), components: foodLookupComponents }).strict(),
   z.object({ operation: z.literal('correct'), ...target, changes }).strict(),
   z.object({ operation: z.literal('delete'), ...target }).strict(),
@@ -39,7 +40,7 @@ export const foodReviewSchema = z.object({ change: z.discriminatedUnion('operati
 // Ajv removes valid branch fields with strict anyOf; the tool enforces the union.
 export const foodReviewInputSchema = inlineJsonValueSchema(z.toJSONSchema(z.object({
   change: z.object({
-    operation: z.enum(['log_estimate', 'lookup_components', 'correct', 'delete']), food: food.optional(),
+    operation: z.enum(['log_estimate', 'confirm_estimate', 'lookup_components', 'correct', 'delete']), food: food.optional(),
     components: foodLookupComponents.optional(),
     idempotencyKey: target.idempotencyKey.optional(), expectedRevision: target.expectedRevision.optional(), changes: changes.optional(),
   }).strict(),
@@ -125,7 +126,7 @@ function shown(value: unknown, missing = 'not set'): string {
   return typeof value === 'string' ? JSON.stringify(value) : JSON.stringify(value) ?? String(value);
 }
 export function shownNutrient(value: number | null): string {
-  return value === null ? 'unknown (not zero)' : String(Math.round(value));
+  return value === null ? 'unknown (not zero)' : String(Number(value.toFixed(2)));
 }
 export function nutritionSummary(input: { energyKcal: number | null; proteinGrams: number | null; carbohydratesGrams: number | null; fatGrams: number | null; fiberGrams: number | null }): string {
   return [

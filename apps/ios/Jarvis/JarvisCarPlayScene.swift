@@ -62,6 +62,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         updateShortcuts()
         NotificationCenter.default.addObserver(self, selector: #selector(accountAccessChanged), name: .jarvisAccountAccessChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(revoked), name: .jarvisSessionRevoked, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(notePinsChanged), name: .jarvisNotePinsChanged, object: nil)
         interfaceController.setRootTemplate(root, animated: false) { [weak self] success, _ in
             if success { Task { @MainActor in
                 self?.refresh()
@@ -84,6 +85,13 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         if voiceTemplate == nil, controller?.rootTemplate === dashboard { refresh() }
+    }
+
+    @objc nonisolated private func notePinsChanged() {
+        Task { @MainActor [weak self] in
+            guard let self, !self.recent, self.voiceTemplate == nil else { return }
+            self.refresh()
+        }
     }
 
     @objc private func accountAccessChanged() {
@@ -199,8 +207,22 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         if recent { return try await api.notes(recentFirst: true).notes }
         await JarvisAppCache.bindIfNeeded()
         let paths = await JarvisAppCache.shared.pinnedNotePaths()
-        let summaries = try await api.noteSummaries(paths: paths)
-        return paths.compactMap { path in summaries.first { $0.path == path } }
+        guard !paths.isEmpty else { return [] }
+        let summaries: [VaultNoteSummary]
+        do {
+            summaries = try await api.noteSummaries(paths: paths)
+        } catch JarvisClientError.signInRequired {
+            throw JarvisClientError.signInRequired
+        } catch JarvisClientError.notOwner {
+            throw JarvisClientError.notOwner
+        } catch {
+            try Task.checkCancellation()
+            summaries = []
+        }
+        return paths.map { path in
+            summaries.first { $0.path == path } ?? VaultNoteSummary(path: path, title: JarvisNoteTitle.fileTitle(path: path),
+                folder: "", directory: JarvisNoteTitle.location(path: path), updatedAt: "")
+        }
     }
 
     private static func errorText(_ error: Error, for source: String) -> String {
@@ -460,18 +482,33 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         controller?.presentTemplate(CPActionSheetTemplate(title: title, message: detail, actions: [close]), animated: true) { _, _ in }
     }
 
+    /// Padding is part of the submitted image so the handset and microphone have comparable visual weight.
+    private func voiceControlIcon(_ name: String, color: UIColor, bounds: CGSize) -> UIImage {
+        let canvas = CGSize(width: 32, height: 32)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = max(1, controller?.carTraitCollection.displayScale ?? 2)
+        let symbol = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(weight: .semibold))!
+            .withTintColor(color, renderingMode: .alwaysOriginal)
+        let scale = min(bounds.width / symbol.size.width, bounds.height / symbol.size.height)
+        let size = CGSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
+        return UIGraphicsImageRenderer(size: canvas, format: format).image { _ in
+            symbol.draw(in: CGRect(x: (canvas.width - size.width) / 2, y: (canvas.height - size.height) / 2,
+                                   width: size.width, height: size.height))
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
     private func startVoice(startIfIdle: Bool = true) {
         guard let controller, voiceTemplate == nil, controller.presentedTemplate == nil, !JarvisComposition.accountAccessSuspended else { return }
         let generation = UUID()
         voiceGeneration = generation
-        let end = CPButton(image: UIImage(systemName: "phone.down.fill")!.withTintColor(.systemRed, renderingMode: .alwaysOriginal)) { [weak self] _ in self?.endVoice() }
+        let end = CPButton(image: voiceControlIcon("phone.down.fill", color: .systemRed, bounds: CGSize(width: 20, height: 12))) { [weak self] _ in self?.endVoice() }
         end.title = "End"
-        let mute = CPButton(image: UIImage(systemName: "mic.slash.fill")!) { [weak self] _ in
+        let mute = CPButton(image: voiceControlIcon("mic.slash.fill", color: .systemYellow, bounds: CGSize(width: 19, height: 20))) { [weak self] _ in
             guard let self, voice.canUseControls else { return }
             Task { try? await self.voice.performLiveActivityCommand(.setMuted(true)) }
         }
         mute.title = "Mute"
-        let unmute = CPButton(image: UIImage(systemName: "mic.fill")!) { [weak self] _ in
+        let unmute = CPButton(image: voiceControlIcon("mic.fill", color: .systemYellow, bounds: CGSize(width: 19, height: 20))) { [weak self] _ in
             guard let self, voice.canUseControls else { return }
             Task { try? await self.voice.performLiveActivityCommand(.setMuted(false)) }
         }

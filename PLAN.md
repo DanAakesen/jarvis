@@ -21,7 +21,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 ### Next steps and blockers
 
-Use TestFlight 148 for the outstanding device checks below.
+Use TestFlight 148 for the outstanding device checks below. In the next local bundle, verify continuous iPhone transcript scrolling during CarPlay Voice, pin changes while connected, and call icon size and color on the head unit. Check that a readable product label logs immediately and an estimated portion logs once after approval.
 
 1. **Daily core, Chat and Voice:** Check project status and the approved issue-to-worker flow; save a note, find it without refreshing and edit its title without changing its path; create a task, verify its reminder, then complete it; read workouts and lifts in Danish and English. On the bundle, check Training's session heart rate, daily calorie drill-down and All totals against workout energy. When logging food, save one meal and count it once. Check that foreground sync supplies active energy, then compare Nutrition Today with both channels: logged and remaining kcal, resting target, active kcal, deficit and protein still needed. Track parity in [#2012](https://github.com/DanAakesen/jarvis/issues/2012).
 2. **Voice and Watch:** Dan confirmed iPhone Voice works on build 148. Check the revised caption position on the next build, with and without a result card. Dan confirmed Watch transcription and sending on build 148. Tapping Message or a dictated draft failed to open editing. On the next build, type from an empty composer and correct a dictated draft, then verify Done leaves each draft unsent until Send. Watch Voice remains parked; the scrolling Watch Home heading is unconfirmed.

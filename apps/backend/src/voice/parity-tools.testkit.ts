@@ -97,6 +97,7 @@ const targets = { energyKcal: 2400, proteinGrams: 160 };
 function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; factory: FactoryFixture; nutrition: NutritionFixture } {
   const factory: FactoryFixture = { issues: [] };
   const nutrition: NutritionFixture = { meals: [] };
+  const drafts = new Map<string, NutritionFixture['meals'][number]>();
   const owner = async (request: Parameters<JarvisTool['execute']>[1], signal: AbortSignal) => {
     const message = await readAttachedOwnerMessage(request, signal);
     if (!message) throw new ToolRefusal('A verified Dan message is required for this change.');
@@ -133,10 +134,10 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
     },
     {
       name: 'health_food_review',
-      description: 'Log an estimated meal Dan describes (change.operation log_estimate) from food, portion and preparation, without another approval. Fixture with the real tool name and result shape.',
+      description: 'Log an estimated meal Dan describes (change.operation log_estimate) and confirm the shown estimate on Dan’s later OK. Fixture with the real tool name and result shape.',
       inputSchema: {
         type: 'object',
-        properties: { change: { type: 'object', properties: { operation: { type: 'string', enum: ['log_estimate', 'correct', 'delete'] }, food: { type: 'object' } }, required: ['operation'], additionalProperties: false } },
+        properties: { change: { type: 'object', properties: { operation: { type: 'string', enum: ['log_estimate', 'confirm_estimate', 'correct', 'delete'] }, food: { type: 'object' } }, required: ['operation'], additionalProperties: false } },
         required: ['change'], additionalProperties: false,
       },
       execution: { defaultEffect: 'action' },
@@ -144,12 +145,16 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
         const source = await owner(request, signal);
         // The real tool records how the meal was captured from the session it was said in: typed text or voice.
         const captureMethod = (await store.getSession(source.sessionId))?.channel === 'voice' ? 'voice' : 'text';
-        const food = (input as { change: { food: { mealName: string } } }).change.food;
-        const meal = { name: food.mealName, kcal: 330, proteinGrams: 40, fatGrams: 4, captureMethod, ownerMessage: source.id };
-        if (!nutrition.meals.some(existing => existing.ownerMessage === source.id)) nutrition.meals.push(meal);
-        const presentation = `Estimated nutrition (not measured):\n- Protein: ${meal.proteinGrams} g\n- Calories: ${meal.kcal} kcal\n- Fat: ${meal.fatGrams} g`;
-        request.server.nowEventHub.publish({ type: 'food_estimate_result', sessionId: source.sessionId, sourceMessageId: source.id, summary: presentation });
-        return { status: 'committed', record: { id: 'meal-1', mealName: meal.name, energyKcal: meal.kcal, proteinGrams: meal.proteinGrams, captureMethod }, presentation };
+        const { change } = input as { change: { operation: string; food?: { mealName: string } } };
+        if (change.operation === 'log_estimate') {
+          const meal = { name: change.food!.mealName, kcal: 330, proteinGrams: 40, fatGrams: 4, captureMethod, ownerMessage: source.id };
+          drafts.set(source.sessionId, meal);
+          return { status: 'awaiting_confirmation', intakeLogged: false, presentation: 'Estimated chicken and rice: 330 kcal, 40 g protein and 4 g fat. Save it?' };
+        }
+        const meal = drafts.get(source.sessionId);
+        if (!meal || source.text.toLowerCase() !== 'ok') throw new Error('Expected confirmation of the meal.');
+        if (!nutrition.meals.some(existing => existing.ownerMessage === meal.ownerMessage)) nutrition.meals.push(meal);
+        return { status: 'committed', record: { id: 'meal-1', mealName: meal.name, energyKcal: meal.kcal, proteinGrams: meal.proteinGrams, captureMethod } };
       },
     },
     {

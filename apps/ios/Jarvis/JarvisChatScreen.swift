@@ -469,7 +469,8 @@ struct JarvisChatScreen: View {
                     sendRevision: sendRevision,
                     keyboardRevision: keyboardRevision,
                     jumpToLatestTitle: JarvisChatLocalization.string(.jumpToLatest, language: appLanguage),
-                    focusMessageID: model.replyTargetMessageID
+                    focusMessageID: model.replyTargetMessageID,
+                    followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true
                 ))
                 .onChange(of: model.isSending) { _, sending in
                     if sending { liveToolsExpanded = true }
