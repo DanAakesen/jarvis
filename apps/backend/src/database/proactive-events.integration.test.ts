@@ -85,6 +85,22 @@ describe('proactive event queue on SQL Server', () => {
     expect(await other.claim(now, 10, 60_000)).toEqual([]);
   });
 
+  it('keeps one daily cost crossing after settlement across replicas and changing estimates', async () => {
+    const costOwner = randomUUID();
+    const first = createProactiveEventStore(pool, costOwner);
+    const cost = { source: 'cost', kind: 'spike.daily', dedupeKey: 'cost:spike:2026-11-15',
+      summary: 'Spend crossed threshold', detail: { todayDkk: 50 }, occurredAt: now };
+    const original = await first.enqueue(cost, now);
+    expect(original.inserted).toBe(true);
+    await first.claim(now, 1, 60_000);
+    await first.settle([{ id: original.id, outcome: 'silence' }], now);
+    const later = new Date(now.getTime() + 6 * 3_600_000);
+    const results = await Promise.all([60, 65].map(todayDkk =>
+      createProactiveEventStore(pool, costOwner).enqueue({ ...cost, detail: { todayDkk }, occurredAt: later }, later)));
+    expect(results).toEqual(Array(2).fill({ id: original.id, inserted: false }));
+    expect(await first.claim(later, 10, 60_000)).toEqual([]);
+  });
+
   it('leases claimed events, lets two workers claim disjoint events, and releases them on retry', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     for (let index = 0; index < 4; index += 1) await queue.enqueue(event(`lease-${index}`), new Date(now.getTime() + index));

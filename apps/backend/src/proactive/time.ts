@@ -143,7 +143,7 @@ export function localDateTimeInstant(date: string, time: string): Date {
   return instant;
 }
 
-function shiftDate(key: string, days: number): string {
+export function shiftDate(key: string, days: number): string {
   const [year, month, day] = dateParts(key);
   return new Date(Date.UTC(year, month - 1, day + days)).toISOString().slice(0, 10);
 }
