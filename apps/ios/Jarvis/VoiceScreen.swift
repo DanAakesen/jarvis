@@ -35,22 +35,10 @@ struct VoiceScreenView: View {
                 JarvisNeuralStage(activity: orbActivity)
 
                 VStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
-                    Spacer(minLength: JarvisDesignTokens.controlMinimumHeight)
-                        .frame(maxWidth: .infinity)
-                        .overlay {
-                            GeometryReader { room in
-                                let fitsBelowOrb = belowOrb + JarvisDesignTokens.controlMinimumHeight <= room.size.height
-                                statusLabel
-                                    .offset(y: fitsBelowOrb ? belowOrb : 0)
-                                    .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
-                            }
-                        }
+                    statusAndCaptions(belowOrb: belowOrb, screenSize: geometry.size)
                     if model.showsConnectionRecovery {
                         connectionRecoveryActions
                     } else {
-                        if model.isCaptionsEnabled, hasCaptions, !expandedWindow {
-                            captions(maximumHeight: captionMaximumHeight(in: geometry.size, alongsidePanel: visiblePanelHeight > 0))
-                        }
                         if let errorMessage = model.errorMessage {
                             Text(errorMessage)
                                 .font(.footnote)
@@ -142,6 +130,27 @@ struct VoiceScreenView: View {
         } message: {
             Text(screenShareProblem ?? "")
         }
+    }
+
+    private func statusAndCaptions(belowOrb: CGFloat, screenSize: CGSize) -> some View {
+        let showsCaptions = model.isCaptionsEnabled && hasCaptions && !expandedWindow && !model.showsConnectionRecovery
+        let captionHeight = captionMaximumHeight(in: screenSize, alongsidePanel: visiblePanelHeight > 0)
+        let statusHeight = JarvisDesignTokens.controlMinimumHeight
+        return GeometryReader { room in
+            let needed = statusHeight + (showsCaptions ? captionHeight + JarvisDesignTokens.voiceStatusSpacing : 0)
+            let fitsBelowOrb = belowOrb + needed <= room.size.height
+            VStack(spacing: 0) {
+                statusLabel.fixedSize(horizontal: false, vertical: true)
+                if showsCaptions {
+                    captions(maximumHeight: captionHeight)
+                        .frame(maxHeight: .infinity, alignment: .center)
+                }
+            }
+            .padding(.top, fitsBelowOrb ? belowOrb : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
+        }
+        .frame(minHeight: statusHeight)
     }
 
     private var statusLabel: some View {
@@ -298,6 +307,7 @@ struct VoiceScreenView: View {
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.center, for: .alignment)
             .defaultScrollAnchor(captionFollow.shouldFollow ? .bottom : nil, for: .sizeChanges)
             .onScrollPhaseChange { _, new in
                 if captionFollow.scrollPhaseChanged(.init(new)) {
