@@ -92,15 +92,19 @@ export function replyNotificationPayload(
     readonly preview?: string;
     readonly text?: string;
     readonly proactiveText?: string | null;
+    readonly subscriptionSummary?: string | null;
   },
 ): Buffer {
   const preview = input.preview ?? safeReplyNotificationPreview(input.text ?? '');
   if (!validId(input.sessionId) || !validId(input.messageId) || !preview.trim() || [...preview].length > 160) {
     throw new TypeError('Invalid reply notification');
   }
+  const alert = input.subscriptionSummary
+    ? { title: 'Azure subscription', body: safeReplyNotificationPreview(input.subscriptionSummary) }
+    : input.proactiveText ? proactiveAlert(input.proactiveText) : { title: 'Jarvis', body: preview };
   return Buffer.from(JSON.stringify({
     aps: {
-      alert: input.proactiveText ? proactiveAlert(input.proactiveText) : { title: 'Jarvis', body: preview },
+      alert,
       category: replyCategory,
       'thread-id': replyCategory,
       sound: 'default',

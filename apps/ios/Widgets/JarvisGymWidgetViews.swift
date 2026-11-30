@@ -88,20 +88,20 @@ struct JarvisGymMediumWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: entry.staleDayActivityAt == nil ? 7 : 5) {
             JarvisWidgetStateView(state: entry.composition, language: entry.language, emptyCopy: .emptyGym, skeletonRows: 3) { data, stale in
-                HStack(spacing: 4) {
-                    Rectangle().fill(.white.opacity(0.22)).frame(height: 0.5)
-                    Text("30 days").font(.caption2.weight(.medium)).fixedSize()
-                    Rectangle().fill(.white.opacity(0.22)).frame(height: 0.5)
-                    if stale {
-                        Text(JarvisWidgetFormat.updated(data.generatedAt, language: entry.language)).font(.caption2).fixedSize()
-                    }
+                JarvisWidgetHeader(
+                    symbol: "chart.xyaxis.line",
+                    title: JarvisHealthLocalization.string(.bodyTrend, language: entry.language)
+                        + " · " + JarvisHealthLocalization.string(.thirtyDays, language: entry.language),
+                    staleText: stale ? JarvisWidgetFormat.updated(data.generatedAt, language: entry.language) : nil
+                )
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+                    metric(.weight, symbol: "scalemass", unit: "kg", color: .blue, points: data.weight)
+                    metric(.leanMass, symbol: "figure.strengthtraining.traditional", unit: "kg", color: .teal, points: data.leanMass)
+                    metric(.bodyFat, symbol: "drop", unit: "%", color: .orange, points: data.bodyFat)
                 }
-                .foregroundStyle(.secondary)
-                metric("Weight", symbol: "scalemass", unit: "kg", color: .blue, points: data.weight)
-                metric("Lean mass", symbol: "figure.strengthtraining.traditional", unit: "kg", color: Color(red: 0.04, green: 0.85, blue: 0.82), points: data.leanMass)
-                metric("Body fat", symbol: "drop", unit: "%", color: .orange, points: data.bodyFat)
+                .privacySensitive()
             }
             Divider()
             HStack(spacing: 4) {
@@ -116,31 +116,27 @@ struct JarvisGymMediumWidgetView: View {
                 JarvisWidgetFreshnessLine(text: "Activity \u{00B7} " + JarvisWidgetFormat.updated(updated, language: entry.language))
             }
         }
-        .foregroundStyle(.white)
-        .environment(\.colorScheme, .dark)
-        .containerBackground(for: .widget) { Color.black }
+        .jarvisWidgetSurface()
     }
 
-    private func metric(_ name: String, symbol: String, unit: String, color: Color,
+    private func metric(_ key: JarvisHealthLocalizationKey, symbol: String, unit: String, color: Color,
                         points: [JarvisWidgetComposition.Point]) -> some View {
+        let name = JarvisHealthLocalization.string(key, language: entry.language)
         let latest = points.last?.value.formatted(.number.precision(.fractionLength(1))) ?? "—"
-        return HStack(spacing: 4) {
-            Image(systemName: symbol).font(.caption).foregroundStyle(color).frame(width: 15)
-            Text(name).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: 53, alignment: .leading)
+        return GridRow {
+            Image(systemName: symbol).font(.caption).foregroundStyle(color).gridColumnAlignment(.center)
+                .accessibilityHidden(true)
+            Text(name).font(.caption.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
+                .accessibilityValue(points.isEmpty ? "No measurements in 30 days" : "\(latest) \(unit)")
             GymWidgetTrend(points: points, color: color)
             (Text(latest).fontWeight(.bold) + Text(" " + unit).font(.caption2))
-                .font(.subheadline).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: 61, alignment: .trailing)
+                .font(.subheadline).monospacedDigit().fixedSize(horizontal: true, vertical: false)
+                .gridColumnAlignment(.trailing)
+                .accessibilityHidden(true)
         }
-        .frame(maxHeight: .infinity)
-        .privacySensitive()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(name)
-        .accessibilityValue(points.isEmpty ? "No measurements in 30 days" : "\(latest) \(unit)")
     }
 
-    private func footer(_ symbol: String, _ value: Int?, _ label: String, color: Color = .white) -> some View {
+    private func footer(_ symbol: String, _ value: Int?, _ label: String, color: Color = .primary) -> some View {
         HStack(spacing: 3) {
             Image(systemName: symbol).foregroundStyle(color).accessibilityHidden(true)
             (Text(value?.formatted() ?? "—").bold() + Text(" " + label))
@@ -169,7 +165,7 @@ private struct GymWidgetTrend: View {
             var axis = Path()
             axis.move(to: CGPoint(x: 0, y: baseline))
             axis.addLine(to: CGPoint(x: size.width, y: baseline))
-            context.stroke(axis, with: .color(.white.opacity(0.22)), lineWidth: 0.5)
+            context.stroke(axis, with: .color(.secondary.opacity(0.4)), lineWidth: 0.5)
 
             var trace = Path()
             trace.move(to: first)

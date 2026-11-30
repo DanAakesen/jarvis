@@ -257,6 +257,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
     public static let maximumBuckets = 60
 
     public let period: JarvisUsagePeriod
+    public let asOf: Date?
     public let entries: [JarvisUsageEntry]
     public let truncated: Bool
     public let totalEntries: String
@@ -271,6 +272,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
 
     public init(report: JarvisUsageReport, period: JarvisUsagePeriod) {
         self.period = period
+        asOf = JarvisInsightsDates.parse(report.to)
         entries = report.entries
         truncated = report.truncated
         totalEntries = report.totalEntries
@@ -292,7 +294,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         codexResearchCalls = report.codexToolCallsToday.map { $0.reduce(0) { $0 + (Int($1.count) ?? 0) } }
     }
 
-    public var isEmpty: Bool { entries.isEmpty }
+    public var isEmpty: Bool { entries.isEmpty && totalValue == 0 }
 
     static func measure(_ entry: JarvisUsageEntry, usesCost: Bool) -> Double {
         usesCost ? (entry.costDkk ?? 0) : 1
@@ -434,7 +436,7 @@ public struct JarvisUsageSummary: Equatable, Sendable {
             while cursor <= lastStart, ranges.count < maximumBuckets {
                 guard let interval = calendar.dateInterval(of: unit, for: cursor),
                       let last = calendar.date(byAdding: .day, value: -1, to: interval.end) else { break }
-                ranges.append((utcDayKey(interval.start), utcDayKey(last)))
+                ranges.append((utcDayKey(max(interval.start, first)), utcDayKey(min(last, end))))
                 cursor = interval.end
             }
         case .month:

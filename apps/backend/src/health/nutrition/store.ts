@@ -100,6 +100,33 @@ export class NutritionStore {
       return result;
     }
   }
+  /** Keep the exact estimate shown in chat across tool calls, restarts and replicas. */
+  async stageEstimate(sessionId: string, messageId: string, meal: MealInput, signal: AbortSignal): Promise<MealInput> {
+    return this.transaction(signal, async transaction => {
+      const req = this.request(transaction, signal).input('session', sql.BigInt, BigInt(sessionId))
+        .input('message', sql.BigInt, BigInt(messageId)).input('meal', sql.NVarChar(sql.MAX), canonicalJson(meal));
+      const result = await this.query(req, `
+        IF NOT EXISTS (SELECT 1 FROM daily.nutrition_estimate_drafts WITH (UPDLOCK,HOLDLOCK) WHERE owner_object_id=@owner AND session_id=@session)
+          INSERT INTO daily.nutrition_estimate_drafts(owner_object_id,session_id,source_message_id,meal_json) VALUES (@owner,@session,@message,@meal);
+        ELSE
+          UPDATE daily.nutrition_estimate_drafts SET source_message_id=@message,meal_json=@meal,proposed_at=SYSUTCDATETIME()
+            WHERE owner_object_id=@owner AND session_id=@session AND source_message_id<@message;
+        SELECT meal_json FROM daily.nutrition_estimate_drafts WHERE owner_object_id=@owner AND session_id=@session AND source_message_id=@message;`, signal);
+      const saved = result.recordset[0]?.meal_json;
+      if (typeof saved !== 'string') throw new ToolRefusal('A newer food estimate is pending.');
+      return JSON.parse(saved) as MealInput;
+    });
+  }
+
+  async pendingEstimate(sessionId: string, signal: AbortSignal) {
+    const req = this.request(this.pool, signal).input('session', sql.BigInt, BigInt(sessionId));
+    const result = await this.read(req, `SELECT source_message_id, proposed_at, meal_json FROM daily.nutrition_estimate_drafts
+      WHERE owner_object_id=@owner AND session_id=@session`, signal);
+    const row = result.recordset[0];
+    return row ? { messageId: String(row.source_message_id), proposedAt: row.proposed_at as Date,
+      meal: JSON.parse(String(row.meal_json)) as MealInput } : null;
+  }
+
   async log(input: MealInput, authority: IntakeAuthority, signal: AbortSignal): Promise<Record<string, unknown>> {
     writeMeal(input, this.now()); input = structuredClone(input); authorizeIntake(input, authority);
     const favoriteReview = authority.favorite ? { ...authority.favorite } : undefined;

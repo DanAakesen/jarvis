@@ -469,7 +469,8 @@ struct JarvisChatScreen: View {
                     sendRevision: sendRevision,
                     keyboardRevision: keyboardRevision,
                     jumpToLatestTitle: JarvisChatLocalization.string(.jumpToLatest, language: appLanguage),
-                    focusMessageID: model.replyTargetMessageID
+                    focusMessageID: model.replyTargetMessageID,
+                    followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true
                 ))
                 .onChange(of: model.isSending) { _, sending in
                     if sending { liveToolsExpanded = true }
@@ -485,6 +486,9 @@ struct JarvisChatScreen: View {
     private func messageRow(_ row: RenderedChatRow) -> some View {
         let images = row.message.attachments.filter { $0.contentType.hasPrefix("image/") }
         let files = row.message.attachments.filter { !$0.contentType.hasPrefix("image/") }
+        let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
+        let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
             if selectedTimestampID == row.id {
                 Text(timeString(row.message.at))
@@ -494,15 +498,8 @@ struct JarvisChatScreen: View {
                     .accessibilityLabel("Message time, \(timeString(row.message.at))")
                     .accessibilityIdentifier("chat.timestamp.\(row.id)")
             }
-            if !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                messageBubble(
-                    text: row.message.text,
-                    role: row.message.role,
-                    note: row.message.interrupted ? copy(row.message.channel == .chat ? .turnSuperseded : .turnPartial) : nil,
-                    messageID: row.message.id,
-                    onTap: { toggleTimestamp(row.id) }
-                )
-                .accessibilityAction(named: copy(.turnShowTime)) { toggleTimestamp(row.id) }
+            if hasText && !textBesideMenu {
+                messageText(row)
             }
             if model.supersededMessageIDs.contains(row.id) {
                 Text(copy(.turnSuperseded))
@@ -510,7 +507,7 @@ struct JarvisChatScreen: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
+            if !singleResult && !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
             if !row.message.blocks.isEmpty {
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
                     ForEach(row.message.blocks) { block in
@@ -523,8 +520,12 @@ struct JarvisChatScreen: View {
                                     if isOpen { model.expandedBlockDataIDs.insert(block.id) }
                                     else { model.expandedBlockDataIDs.remove(block.id) }
                                 }
-                            )
-                        )
+                            ),
+                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty)
+                        ) {
+                            if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
+                            else if textBesideMenu { messageText(row) }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -556,6 +557,13 @@ struct JarvisChatScreen: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    private func messageText(_ row: RenderedChatRow) -> some View {
+        messageBubble(text: row.message.text, role: row.message.role,
+                      note: row.message.interrupted ? copy(row.message.channel == .chat ? .turnSuperseded : .turnPartial) : nil,
+                      messageID: row.message.id, onTap: { toggleTimestamp(row.id) })
+            .accessibilityAction(named: copy(.turnShowTime)) { toggleTimestamp(row.id) }
     }
 
     private func toggleTimestamp(_ id: String) {

@@ -59,6 +59,17 @@ export class FakeNutrition implements NutritionPort {
 
   constructor(private readonly context: ConformanceContext, private readonly changes: HealthChangeSink, private readonly now: () => string = () => new Date().toISOString()) {}
 
+  private drafts = new Map<string, { messageId: string; proposedAt: Date; meal: MealInput }>();
+
+  async stageEstimate(session: string, messageId: string, meal: MealInput) {
+    const previous = this.drafts.get(session);
+    if (previous && BigInt(previous.messageId) > BigInt(messageId)) throw new ToolRefusal('A newer food estimate is already pending.');
+    if (previous?.messageId !== messageId) this.drafts.set(session, { messageId, proposedAt: new Date(this.now()), meal: clone(meal) });
+    return clone(this.drafts.get(session)!.meal);
+  }
+
+  async pendingEstimate(session: string) { return clone(this.drafts.get(session) ?? null); }
+
   private published(source: 'daily.nutrition.meals' | 'daily.nutrition.favorites' | 'daily.nutrition.plans') {
     this.changes.publish({ owner: this.context.owner, sources: [source as never] });
   }

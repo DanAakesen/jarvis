@@ -50,10 +50,10 @@ final class JarvisStatusEvidenceTests: XCTestCase {
             ]
         )
         XCTAssertEqual(JarvisStatusLogic.displayStatus(for: entry, now: now), .unknown)
-        XCTAssertEqual(JarvisStatusLogic.issueCount([entry], now: now), 1)
+        XCTAssertEqual(JarvisStatusLogic.issueCount([entry], now: now), 0)
         XCTAssertEqual(
             JarvisStatusLogic.visible([entry], filter: .issues, now: now),
-            [entry]
+            []
         )
         XCTAssertEqual(
             JarvisStatusLogic.reason(for: entry, now: now),
@@ -84,6 +84,23 @@ final class JarvisStatusEvidenceTests: XCTestCase {
             JarvisStatusLogic.reason(for: embedding),
             .key(.statusReasonEmbeddingFailed)
         )
+    }
+
+    func testOnlyReportedFailuresSurfaceAcrossIdleAndExpiredChecks() {
+        let at = "2026-11-19T01:00:00Z"
+        let idle = JarvisStatusEntry(id: "runner", status: .unknown, checkedAt: at,
+            details: ["healthProbe": .string("not_run")])
+        let staleOK = JarvisStatusEntry(id: "foundry.voice", status: .unknown, checkedAt: at,
+            details: ["runtimeProbe": .string("stale"), "lastRuntimeStatus": .string("ok")])
+        let staleFailure = JarvisStatusEntry(id: "foundry.chat", status: .unknown, checkedAt: at,
+            details: ["runtimeProbe": .string("stale"), "lastRuntimeStatus": .string("down")])
+        let degraded = JarvisStatusEntry(id: "github_app", status: .degraded, checkedAt: at)
+        let locallyAged = JarvisStatusEntry(id: "foundry.chat", status: .down, checkedAt: at,
+            details: ["runtimeProbe": .string("runtime")])
+        XCTAssertEqual(JarvisStatusLogic.reportedIssue(for: locallyAged, now: now), .down)
+        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: staleFailure, now: now), .unknown)
+        XCTAssertEqual(JarvisStatusLogic.visible([idle, staleOK, staleFailure, degraded], filter: .issues, now: now),
+                       [degraded, staleFailure])
     }
 
     func testExpandedDetailUsesEvidenceNotTheRepeatedSubtitleReason() {

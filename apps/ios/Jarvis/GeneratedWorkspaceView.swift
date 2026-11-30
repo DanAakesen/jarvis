@@ -91,6 +91,7 @@ struct GeneratedViewContent: View {
     let previewImage: Image?
     var artifactVersion: Int? = nil
     var voiceHTMLHeight: CGFloat? = nil
+    var isInlineChat = false
     let onAction: (GeneratedViewAction) -> Void
 
     var body: some View {
@@ -143,6 +144,7 @@ struct GeneratedViewContent: View {
                 language: language,
                 artifactVersion: artifactVersion,
                 voiceHeight: voiceHTMLHeight,
+                isInlineChat: isInlineChat,
                 revision: voiceHTMLHeight == nil ? nil : envelope.source.updatedAt
             )
         case .knowledgeGraph(let envelope):

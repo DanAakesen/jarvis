@@ -195,6 +195,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       if (active?.materialHash === event.materialHash) return { id: active.id, inserted: false };
       const existing = byKey.get(event.dedupeKey);
       const existingRow = existing ? rows.get(existing) : undefined;
+      if (existingRow && event.source === 'cost' && event.kind === 'spike.daily') {
+        return { id: existingRow.id, inserted: false };
+      }
       const sameMaterial = [...rows.values()]
         .filter((row) => row.identity === event.identity && row.materialHash === event.materialHash)
         .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())[0];

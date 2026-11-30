@@ -71,6 +71,7 @@ public struct JarvisProactiveEvidence: Codable, Equatable, Sendable {
 public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let fewerLikeThis: Bool?
+    public let feedback: String?
     public let kind: String
     public let title: String
     public let body: String
@@ -85,7 +86,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
     public let createdAt: String
 
     public init(
-        id: String, kind: String = "finding", title: String, body: String, fewerLikeThis: Bool? = nil,
+        id: String, kind: String = "finding", title: String, body: String, fewerLikeThis: Bool? = nil, feedback: String? = nil,
         category: JarvisProactiveCategory? = nil, urgency: JarvisProactiveUrgency = .normal,
         dueAt: String? = nil, evidence: [JarvisProactiveEvidence] = [], state: JarvisProactiveItemState = .new,
         snoozedUntil: String? = nil, todoAdded: Bool = false, language: String? = nil, createdAt: String
@@ -93,6 +94,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
         self.id = id
         self.kind = kind
         self.fewerLikeThis = fewerLikeThis
+        self.feedback = feedback
         self.title = title
         self.body = body
         self.category = category
@@ -114,7 +116,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
 
     func with(state: JarvisProactiveItemState? = nil, todoAdded: Bool? = nil) -> JarvisProactiveItem {
         JarvisProactiveItem(
-            id: id, kind: kind, title: title, body: body, fewerLikeThis: fewerLikeThis, category: category, urgency: urgency, dueAt: dueAt,
+            id: id, kind: kind, title: title, body: body, fewerLikeThis: fewerLikeThis, feedback: feedback, category: category, urgency: urgency, dueAt: dueAt,
             evidence: evidence, state: state ?? self.state, snoozedUntil: snoozedUntil,
             todoAdded: todoAdded ?? self.todoAdded, language: language, createdAt: createdAt
         )
@@ -623,6 +625,7 @@ public enum JarvisProactiveItemAction: Sendable {
     case dismiss
     case snooze(until: String)
     case fewer(Bool)
+    case useful
 }
 
 public final class JarvisProactiveClient: Sendable {
@@ -779,6 +782,7 @@ public final class JarvisProactiveClient: Sendable {
         switch action {
         case .seen: body = ["action": "seen"]
         case .fewer(let enabled): body = ["action": enabled ? "fewer" : "undo_fewer"]
+        case .useful: body = ["action": "useful"]
         case .dismiss: body = ["action": "dismiss"]
         case .snooze(let until): body = ["action": "snooze", "snoozeUntil": until]
         }

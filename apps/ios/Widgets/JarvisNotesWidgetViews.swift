@@ -89,10 +89,20 @@ struct JarvisUpcomingWidgetView: View {
     }
 
     private func layout(_ data: JarvisNotesWidgetData?, stale: Bool) -> some View {
-        VStack(alignment: .leading, spacing: family == .systemLarge ? 14 : 6) {
+        ViewThatFits(in: .vertical) {
+            if family != .systemSmall {
+                list(data, stale: stale, titleLines: 2).fixedSize(horizontal: false, vertical: true)
+            }
+            list(data, stale: stale, titleLines: 1)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func list(_ data: JarvisNotesWidgetData?, stale: Bool, titleLines: Int) -> some View {
+        VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
             JarvisWidgetHeader(symbol: tasksSymbol, title: JarvisWidgetCopy.upcoming.text(language: entry.language))
             if let data, !data.tasks.isEmpty {
-                ForEach(data.tasks.prefix(rowLimit)) { task in row(task, future: false) }
+                ForEach(data.tasks.prefix(rowLimit)) { task in row(task, future: false, titleLines: titleLines) }
             } else {
                 Label {
                     Text(JarvisWidgetCopy.upToDate.text(language: entry.language)).font(.subheadline.weight(.semibold))
@@ -100,20 +110,18 @@ struct JarvisUpcomingWidgetView: View {
                     Image(systemName: "checkmark").foregroundStyle(JarvisPalette.shared.primaryColor)
                 }
             }
-            Spacer(minLength: 0)
             if let next = data?.futureTasks?.first {
                 Divider()
-                row(next, future: true)
+                row(next, future: true, titleLines: titleLines)
             }
             if let data, stale {
                 JarvisWidgetFreshnessLine(text: freshness(data.generatedAt, stale: true, language: entry.language))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func row(_ task: JarvisNotesWidgetData.Task, future: Bool) -> some View {
-        let title = Text(task.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+    private func row(_ task: JarvisNotesWidgetData.Task, future: Bool, titleLines: Int) -> some View {
+        let title = Text(JarvisTaskTitle.plain(task.title)).font(.subheadline.weight(.semibold)).lineLimit(titleLines)
         let due = Text(JarvisWidgetPhrase.due(task, future: future, language: entry.language))
             .font(.caption).monospacedDigit().lineLimit(1).foregroundStyle(JarvisWidgetPalette.secondaryText)
         return Group {
@@ -123,13 +131,12 @@ struct JarvisUpcomingWidgetView: View {
                     due
                 }
             } else {
-                HStack(spacing: 7) {
-                    if !future {
-                        Circle().fill(JarvisPalette.shared.primaryColor).frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                    }
-                    title
-                    Spacer(minLength: 4)
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: future ? "circle" : "circle.fill")
+                        .font(.system(size: 6)).foregroundStyle(JarvisPalette.shared.primaryColor)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                        .accessibilityHidden(true)
+                    title.frame(maxWidth: .infinity, alignment: .leading)
                     due.layoutPriority(1)
                 }
             }

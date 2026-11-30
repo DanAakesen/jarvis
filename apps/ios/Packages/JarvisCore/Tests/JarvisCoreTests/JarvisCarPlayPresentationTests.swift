@@ -25,9 +25,9 @@ final class JarvisCarPlayPresentationTests: XCTestCase {
 
     func testDeadlineUsesVaultDateIncludingAcrossYearBoundary() {
         let today = "2027-01-01"
-        XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: "2026-12-31", time: "15:00", today: today), "Overdue · 2026-12-31 · 15:00")
+        XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: "2026-12-31", time: "15:00", today: today), "Overdue · 31 Dec 2026 · 15:00")
         XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: today, time: nil, today: today), "Due today")
-        XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: "2027-01-02", time: "", today: today), "Due 2027-01-02")
+        XCTAssertEqual(JarvisCarPlayPresentation.taskDeadline(date: "2027-01-02", time: "", today: today), "Due tomorrow")
         XCTAssertNil(JarvisCarPlayPresentation.taskDeadline(date: nil, time: nil, today: today))
     }
 
@@ -37,5 +37,7 @@ final class JarvisCarPlayPresentationTests: XCTestCase {
         XCTAssertGreaterThan(lines.count, 1)
         XCTAssertEqual(lines.joined(separator: " "), "Bring the board and the drawings to the workshop. Check the measurements.")
         XCTAssertEqual(JarvisCarPlayPresentation.noteExcerpt(""), ["Empty note"])
+        let table = "# Workshop\n\n## **Parts**\n\n| Part | Qty |\n| --- | --- |\n| Bolt | 3 |"
+        XCTAssertEqual(JarvisCarPlayPresentation.noteExcerpt(table).joined(separator: " "), "Parts Part · Qty Bolt · 3")
     }
 }

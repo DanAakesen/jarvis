@@ -1,8 +1,9 @@
 import { ToolRefusal } from '../../core/tool-registry.js';
 import { normalizeSearchText, resolveNutrients, text, writeDefinition, type FoodDefinition, type Nutrients } from './model.js';
 
-const command = /^(?:(?:can|could|would)\s+you\s+|kan\s+du\s+)?(?:(?:please|venligst)\s+)?(?:logge|log|record|registrere|registrer|registr\u00e9r)\s+(.+?)[.!?]?\s*$/iu;
-const uncertain = /\b(?:approx(?:imate(?:ly)?)?|about|roughly|estimate[ds]?|maybe|photo|picture|image|guess|omkring|cirka)\b/iu;
+const command = /^(?:(?:can|could|would)\s+you\s+|kan\s+du\s+)?(?:(?:please|venligst)\s+)?(?:logge|log|record|track|save|add|registrere|registrer|registr\u00e9r|gem|tilf\u00f8j)\s+(.+?)[.!?]?\s*$/iu;
+const uncertain = /\b(?:approx(?:imate(?:ly)?)?|about|roughly|estimate[ds]?|maybe|guess|omkring|cirka)\b/iu;
+export function describesEstimate(food: string): boolean { return uncertain.test(food); }
 const qualified = /\b(?:if|unless|when|provided|not|never|don['\u2019]t|instead|but|ikke|aldrig|hvis|men|yesterday|tomorrow|earlier|later|last|next|today|tonight|morgen|tidligere|senere)\b|\bi\s+g\u00e5r\b|\b\d{1,4}[-/]\d{1,2}\b|\b(?:at|kl)\s+\d/iu;
 const quantity = '(\\d{1,5}(?:\\.\\d{1,2})?)';
 const macroNames: Readonly<Record<string, Exclude<keyof Nutrients, 'energyKcal'>>> = {
@@ -14,10 +15,10 @@ const macroPattern = Object.keys(macroNames).join('|');
 const namedMacro = new RegExp(`^(${macroPattern})\\s*:?\\s*${quantity}\\s*(?:g|grams?)$`, 'iu');
 const measuredMacro = new RegExp(`^${quantity}\\s*(?:g|grams?)\\s+(?:of\\s+)?(${macroPattern})$`, 'iu');
 
-function requestedFood(message: string): string {
-  text(message, 4000);
-  const normalized = message.trim().replace(/\s+(?:today|i dag)(?=[.!?]?\s*$)/iu, '');
-  if (/[\r\n;]/u.test(normalized) || /\?/.test(normalized.slice(0, -1))) {
+export function requestedFood(message: string): string {
+  text(message, 20_000);
+  const normalized = message.trim().replace(/[\r\n;]+/gu, ', ').replace(/^(?:(?:hey|hej)\s+)?jarvis[,:\s]+/iu, '').replace(/\s+(?:today|i dag)(?=[.!?]?\s*$)/iu, '');
+  if (/\?/.test(normalized.slice(0, -1))) {
     throw new ToolRefusal('Use one food-log request. No intake was logged.');
   }
   const food = command.exec(normalized)?.[1]?.trim();
@@ -30,21 +31,19 @@ export function favoriteIntent(message: string): string {
   const food = requestedFood(message);
   const withoutPossessive = food.replace(/^(?:my|the|min|mit)\s+/iu, '');
   const name = withoutPossessive.replace(/^(?:(?:saved\s+)?(?:favourite|favorite)|favorit)\s+/iu, '');
+  if (!name || name.length > 256) throw new ToolRefusal('Use a label or estimated meal for this description.');
   normalizeSearchText(name);
   return name;
 }
 
 /** Values come from the human message, never the tool's proposed nutrients. */
 export function exactLabelIntent(message: string): FoodDefinition {
-  const food = requestedFood(message);
-  if (uncertain.test(food)) {
-    throw new ToolRefusal('This message has a word such as about, roughly or estimate, so it is not an exact label and no intake was logged. health_food logs exact label values only; log an estimated or photographed meal with health_food_review.');
+  const food = requestedFood(message).replace(/(\d),(?=\d)/gu, '$1.');
+  if (describesEstimate(food)) {
+    throw new ToolRefusal('This message has a word such as about, roughly or estimate, so it is not an exact label and no intake was logged. health_food logs exact label values only; propose uncertain amounts with health_food_review.');
   }
-  if (/\d,\d/u.test(food)) {
-    throw new ToolRefusal('This message has a comma between two digits, which this path does not read as a decimal, so no intake was logged. Ask Dan to write decimals with a dot ("protein 1.3 g", not "1,3 g") and send the message again.');
-  }
-  const match = new RegExp(`^("[^"]+"|[\\p{L}\\p{N}][\\p{L}\\p{N}'\\u2019_-]*)\\s*[:,]\\s*${quantity}\\s*(?:kcal|calories|kalorier)(.*)$`, 'iu').exec(food);
-  if (!match) throw new ToolRefusal('This message is not an exact label, so no intake was logged. health_food needs the food name, a colon or comma, then calories: "Log yoghurt: 200 kcal, protein 10 g". Put a name of several words in quotes, as in "Log "Greek yoghurt": 200 kcal". For a meal without a label, use health_food_review.');
+  const match = new RegExp('^("[^"]+"|[\\p{L}\\p{N}][\\p{L}\\p{N}\\s’\\x27_-]*?)(?:\\s*[:,]\\s*|\\s+)' + quantity + '\\s*(?:kcal|calories|kalorier)(.*)$', 'iu').exec(food);
+  if (!match) throw new ToolRefusal('Use a clear product label from the attachment or propose the meal with health_food_review when quantities are uncertain.');
   const exact: Partial<Nutrients> = { energyKcal: Number(match[2]) };
   const rest = match[3]!.trim();
   if (rest && !rest.startsWith(',')) throw new ToolRefusal('All label quantities must be explicit named values. No intake was logged.');

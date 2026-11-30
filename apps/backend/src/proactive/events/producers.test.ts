@@ -90,31 +90,64 @@ it('observes weather as calendar context without enqueuing an event, even when t
 });
 
 describe('cost spike detection', () => {
-  const day = (offset: number, costDkk: number) => ({ costDkk, at: new Date(NOW.getTime() - offset * 86_400_000).toISOString() });
   it('flags a day far above the weekly average', () => {
-    const entries = [day(0, 40), ...[1, 2, 3, 4, 5, 6, 7].map((offset) => day(offset, 2))];
-    const spike = detectCostSpike(entries, NOW)!;
+    const spike = detectCostSpike(40, 14)!;
     expect(spike.todayDkk).toBe(40);
     expect(spike.usualDkk).toBeCloseTo(2, 5);
   });
   it('ignores normal days, small amounts and missing costs', () => {
-    expect(detectCostSpike([day(0, 6), day(1, 2)], NOW)).toBeUndefined();
-    expect(detectCostSpike([day(0, 40), ...[1, 2, 3, 4, 5, 6, 7].map((offset) => day(offset, 20))], NOW)).toBeUndefined();
-    expect(detectCostSpike([{ costDkk: null, at: NOW.toISOString() }], NOW)).toBeUndefined();
+    expect(detectCostSpike(6, 2)).toBeUndefined();
+    expect(detectCostSpike(40, 140)).toBeUndefined();
+    expect(detectCostSpike(0, 0)).toBeUndefined();
+  });
+
+  it('ignores a low-spend day at every six-hour check after a more expensive week', () => {
+    const priorWeek = 25 * 7;
+    for (const spend of [0.05, 1.5, 5.5, 7.5]) {
+      expect(detectCostSpike(spend, priorWeek)).toBeUndefined();
+    }
   });
 });
 
 describe('timer producer', () => {
   it('queues one review per slot and a spend event when spend spikes', async () => {
     const sink = { enqueue: vi.fn<(event: ProactiveEventInput) => Promise<void>>(async () => undefined) };
-    const usageStore = { list: vi.fn(async () => ({
-      entries: [{ costDkk: 50, at: NOW.toISOString() }], totalEntries: '1',
-    })) } as never;
+    const usageStore = { totalCostDkk: vi.fn().mockResolvedValueOnce(50).mockResolvedValueOnce(14) };
     const timer = createTimerProducer({ sink, usageStore, now: () => NOW });
     await timer.fire(new Date('2026-11-15T06:00:00.000Z'));
     const kinds = sink.enqueue.mock.calls.map(([event]) => `${event.source}:${event.kind}`);
     expect(kinds).toEqual(['timer:review', 'cost:spike.daily']);
     expect(sink.enqueue.mock.calls[0]![0].dedupeKey).toBe('timer:review:2026-11-15T06:00:00.000Z');
+  });
+
+  it('uses disjoint Copenhagen ledger windows even when the week includes a clock change', async () => {
+    const now = new Date('2026-10-26T06:00:00Z');
+    const sink = { enqueue: vi.fn<(event: ProactiveEventInput) => Promise<void>>().mockResolvedValue(undefined) };
+    const totalCostDkk = vi.fn().mockResolvedValueOnce(8).mockResolvedValueOnce(175);
+    await createTimerProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire(now);
+    const midnight = new Date('2026-10-25T23:00:00Z');
+    expect(totalCostDkk.mock.calls).toEqual([[midnight, now], [new Date('2026-10-18T22:00:00Z'), midnight]]);
+    expect(sink.enqueue.mock.calls.map(([event]) => event.kind)).toEqual(['review']);
+  });
+
+  it('keeps the first cost crossing after settlement and permits a new one the next day', async () => {
+    const queue = createMemoryEventQueueStore();
+    let now = NOW;
+    let cost = 50;
+    const totalCostDkk = async (_from: Date, to: Date) => to === now ? cost : 14;
+    const sink = { enqueue: async (event: ProactiveEventInput) => { await queue.enqueue(event, now); } };
+    const fire = () => createTimerProducer({ sink, usageStore: { totalCostDkk }, now: () => now }).fire(now);
+    await fire();
+    const initial = await queue.claim(now, 10, 1000);
+    expect(initial.filter(event => event.kind === 'spike.daily')).toHaveLength(1);
+    await queue.settle(initial.map(event => ({ id: event.id, outcome: 'silence' })), now);
+    now = new Date(NOW.getTime() + 6 * 3_600_000);
+    cost = 60;
+    await Promise.all([fire(), fire()]);
+    expect((await queue.claim(now, 10, 1000)).map(event => event.kind)).toEqual(['review']);
+    now = new Date('2026-11-15T23:30:00Z');
+    await fire();
+    expect((await queue.claim(now, 10, 1000)).filter(event => event.kind === 'spike.daily')).toHaveLength(1);
   });
 });
 

@@ -555,12 +555,21 @@ struct JarvisProactiveArea: View {
             if actionable {
                 let added = item.todoAdded || addedTaskIDs.contains(item.id)
                 let busy = busyIDs.contains(item.id)
-                JarvisLabelledButton(title: item.fewerLikeThis == true ? text(.proactiveUndoFewer) : text(.proactiveFewer),
-                                     systemImage: item.fewerLikeThis == true ? "arrow.uturn.backward" : "hand.thumbsdown",
-                                     identifier: "proactive.fewer.\(item.id)", isDisabled: busy) {
-                    Task { await perform(.fewer(item.fewerLikeThis != true), on: item) }
-                }
-                HStack(spacing: 8) {
+                let useful = item.feedback == "useful"
+                let fewer = item.fewerLikeThis == true
+                let buttonSize = JarvisDesignTokens.iconButtonDiameter
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: buttonSize, maximum: buttonSize), spacing: 8)],
+                          alignment: .leading, spacing: 8) {
+                    JarvisIconButton(title: text(.proactiveUseful),
+                                     systemImage: useful ? "hand.thumbsup.fill" : "hand.thumbsup",
+                                     identifier: "proactive.useful.\(item.id)", isDisabled: busy, isSelected: useful) {
+                        if !useful { Task { await perform(.useful, on: item) } }
+                    }
+                    JarvisIconButton(title: text(fewer ? .proactiveUndoFewer : .proactiveFewer),
+                                     systemImage: fewer ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                                     identifier: "proactive.fewer.\(item.id)", isDisabled: busy, isSelected: fewer) {
+                        Task { await perform(.fewer(!fewer), on: item) }
+                    }
                     JarvisIconButton(
                         title: added ? text(.proactiveTodoAdded) : text(.proactiveAddToTasks),
                         systemImage: added ? "checkmark.circle" : "checklist",
@@ -583,7 +592,6 @@ struct JarvisProactiveArea: View {
                         identifier: "proactive.dismiss.\(item.id)",
                         isDisabled: busy
                     ) { Task { await perform(.dismiss, on: item) } }
-                    Spacer(minLength: 0)
                 }
             }
         }
@@ -629,7 +637,7 @@ struct JarvisProactiveArea: View {
             let updated = try await client.apply(action, to: item.id)
             await JarvisAppCache.invalidate(.proactive, scope: "items")
             switch action {
-            case .seen, .fewer:
+            case .seen, .fewer, .useful:
                 if let index = openItems.firstIndex(where: { $0.id == item.id }) { openItems[index] = updated }
                 if notificationItem?.id == item.id { notificationItem = updated }
             case .dismiss, .snooze:

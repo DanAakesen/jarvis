@@ -113,6 +113,10 @@ async function enqueueInTransaction(
           received_at DESC, id DESC;`,
     );
   const previous = existing.recordset[0];
+  // The first threshold crossing owns the day, including events written by earlier releases.
+  if (previous && event.source === 'cost' && event.kind === 'spike.daily') {
+    return { id: previous.id.toLowerCase(), inserted: false };
+  }
   if (previous?.identity_key === event.identity &&
       previous.material_hash?.trim() === event.materialHash &&
       !previous.reopenable) {

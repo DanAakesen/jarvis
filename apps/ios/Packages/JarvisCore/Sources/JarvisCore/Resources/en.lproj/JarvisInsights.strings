@@ -24,6 +24,7 @@
 "insights.usageRangeLabel" = "Period";
 "insights.usageTotalCost" = "Total cost";
 "insights.usageIncludesEstimates" = "Includes estimates";
+"insights.usageAsOf" = "As of %@";
 "insights.usageNoCosts" = "No costs reported";
 "insights.usageTruncated" = "Latest %1$d of %2$@";
 "insights.usageRefreshReport" = "Refresh usage";
@@ -73,7 +74,15 @@
 "insights.statusDown" = "Failing";
 "insights.statusUnknown" = "Unknown";
 "insights.statusEvidence" = "Evidence";
-"insights.statusNoIssues" = "No issues";
+"insights.statusNoIssues" = "No issues reported";
+"insights.statusOneIssue" = "1 reported issue";
+"insights.statusIssueCount" = "%d reported issues";
+"insights.statusCheckDetails" = "Check details";
+"insights.statusAwaitingResults" = "Awaiting check results";
+"insights.statusLastFailed" = "Last check failed";
+"insights.statusLastDegraded" = "Last check degraded";
+"insights.statusNoRecentResult" = "No recent result";
+"insights.statusNotChecked" = "Not checked yet";
 "insights.statusPartial" = "Showing the last known status";
 "insights.statusCheckDatabase" = "SQL database";
 "insights.statusCheckChat" = "Foundry chat";
@@ -91,8 +100,8 @@
 "insights.statusReasonNoDeployment" = "No deployment for this capability was found in the live model catalogue.";
 "insights.statusReasonDeploymentListed" = "A compatible deployment is listed, but this check did not run a model request.";
 "insights.statusReasonDeploymentUnconfirmed" = "The required model deployment could not be confirmed.";
-"insights.statusReasonRunnerNotProbed" = "The runner is configured, but its runtime health has not been probed.";
-"insights.statusReasonRuntimeStale" = "The last runtime result is older than 15 minutes; current health is unknown.";
+"insights.statusReasonRunnerNotProbed" = "The runner is configured and has no recorded check in this process.";
+"insights.statusReasonRuntimeStale" = "The last result is outside the 15-minute window.";
 "insights.statusReasonPiNotProbed" = "Jarvis is configured, but this capability has no recent result.";
 "insights.statusReasonPiFailed" = "The latest Jarvis request failed.";
 "insights.statusReasonEmbeddingFailed" = "The latest Foundry embedding request failed; vault coverage may be incomplete.";
@@ -226,6 +235,7 @@
 "insights.proactiveAddToTasks" = "Add to tasks";
 "insights.proactiveSnooze" = "Snooze until tomorrow 07:00";
 "insights.proactiveFewer" = "Show me fewer like this";
+"insights.proactiveUseful" = "This was useful";
 "insights.proactiveUndoFewer" = "Undo fewer like this";
 "insights.proactiveDismiss" = "Dismiss";
 "insights.proactiveMarkSeen" = "Seen";

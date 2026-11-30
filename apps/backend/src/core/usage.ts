@@ -37,6 +37,8 @@ export interface FoundryModelUsage {
 }
 
 export interface UsageStore {
+  /** Total priced usage in [from, to), including active sandbox time in that interval. */
+  totalCostDkk?(from: Date, to: Date): Promise<number>;
   list(from: Date | null, to: Date, detailBy?: 'day' | 'month'): Promise<{
     entries: UsageEntry[];
     totalEntries: string;

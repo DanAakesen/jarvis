@@ -1,6 +1,7 @@
 import JarvisCore
 import SwiftUI
 import UIKit
+import WebKit
 
 struct VoiceContentSlot: View {
     @ObservedObject var runtime: WorkspaceRuntime
@@ -223,17 +224,18 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
             let velocity = pan.velocity(in: pan.view?.window)
             coordinator.horizontal = abs(velocity.x) > abs(velocity.y)
         case .changed where coordinator.horizontal && canPage:
-            drag(delta.x)
+            coordinator.whenWindowOwnsDrag { drag(delta.x) }
         case .ended where coordinator.horizontal && canPage:
             let projected = delta.x + pan.velocity(in: pan.view?.window).x * 0.15
-            finish(projected)
+            coordinator.whenWindowOwnsDrag { finish(projected) }
         case .ended where !coordinator.horizontal:
             let direction = VoiceVerticalSwipe(translation: CGSize(width: delta.x, height: delta.y),
                                                minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance)
             if (!isExpanded && direction == .up) || (isExpanded && coordinator.startedAtTop && direction == .down) {
-                resize()
+                coordinator.whenWindowOwnsDrag { resize() }
             }
         case .cancelled, .failed:
+            coordinator.reset()
             finish(0)
         default:
             break
@@ -243,20 +245,76 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var horizontal = false
         var startedAtTop = true
+        private var touchSequence = 0
+        private var windowOwnsDrag: Bool? = true
+        private var pendingAction: (() -> Void)?
+
+        func reset() {
+            touchSequence += 1
+            windowOwnsDrag = true
+            pendingAction = nil
+        }
+
+        func whenWindowOwnsDrag(_ action: @escaping () -> Void) {
+            // A quick flick can end before WebKit answers. Keep only the latest update.
+            if windowOwnsDrag == nil { pendingAction = action }
+            else if windowOwnsDrag == true { action() }
+        }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            reset()
             startedAtTop = true
             var view = touch.view
             while let child = view, child !== gestureRecognizer.view {
-                if let scroll = child as? UIScrollView,
-                   scroll.contentOffset.y > -scroll.adjustedContentInset.top + 1 {
-                    startedAtTop = false
-                    break
+                if child is UIControl { return false }
+                if let scroll = child as? UIScrollView {
+                    if scroll.contentOffset.y > -scroll.adjustedContentInset.top + 1 { startedAtTop = false }
+                    if scroll.isScrollEnabled && scroll.contentSize.width >
+                        scroll.bounds.width - scroll.adjustedContentInset.left - scroll.adjustedContentInset.right + 1 {
+                        return false
+                    }
+                }
+                if let web = child as? WKWebView {
+                    let point = touch.location(in: web)
+                    let width = max(web.bounds.width, 1)
+                    let topInset = max(0, -web.scrollView.contentOffset.y)
+                    let sequence = touchSequence
+                    windowOwnsDrag = nil
+                    web.callAsyncJavaScript(Self.hitTest, arguments: [
+                        "xFraction": point.x / width, "yFraction": (point.y - topInset) / width
+                    ], in: nil, in: .defaultClient) { [weak self] result in
+                        guard let self, sequence == self.touchSequence else { return }
+                        self.windowOwnsDrag = (try? result.get()) as? Bool ?? false
+                        let action = self.pendingAction
+                        self.pendingAction = nil
+                        if self.windowOwnsDrag == true { action?() }
+                    }
+                    return true
                 }
                 view = child.superview
             }
             return true
         }
+
+        // Inspect only the starting point. Crossing a control boundary never transfers a drag.
+        static let hitTest = """
+        const width = window.visualViewport?.width ?? window.innerWidth;
+        const x = xFraction * width, y = yFraction * width;
+        let element = document.elementFromPoint(x, y);
+        if (!element) return false;
+        while (element.shadowRoot) {
+            const inner = element.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === element) break;
+            element = inner;
+        }
+        for (; element; element = element.parentElement ?? element.getRootNode().host) {
+            if (element.matches('input,button,select,textarea,label,a[href],canvas,video,audio,summary,[draggable="true"],[role="slider"],[role="scrollbar"],[role="spinbutton"],[role="switch"],[role="button"],[role="tab"],[role="listbox"]') || element.isContentEditable) return false;
+            const style = getComputedStyle(element);
+            if (element.scrollWidth > element.clientWidth + 1 && /^(auto|scroll|overlay)$/.test(style.overflowX)) return false;
+            if (style.touchAction === 'none' || /^(grab|grabbing|ew-resize|col-resize)$/.test(style.cursor)) return false;
+        }
+        return true;
+        """
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {

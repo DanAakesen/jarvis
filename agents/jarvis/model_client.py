@@ -295,8 +295,11 @@ def runtime_instructions(instructions: str, role: str, *, phone: bool = False) -
             "For every meal estimate, "
             "show actual returned protein (g), calories (kcal) and fat (g) as a "
             "bulleted list; unknown stays unknown. When Dan asks to log an estimate, "
-            "use health_food_review log_estimate directly. Questions or previews alone "
-            "do not request a write. Never claim a write without a committed tool receipt."
+            "use health_food_review log_estimate, show the estimate and ask whether to save. "
+            "On his later OK use confirm_estimate. Clear product labels, including photos, "
+            "go straight to health_food log_exact for the consumed portion. "
+            "Questions or previews alone do not request a write. "
+            "Never claim a write without a committed tool receipt."
         )
     instructions += (
         "\n\nFor an overall capability overview, after get_system_health with "

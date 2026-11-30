@@ -201,6 +201,8 @@ flowchart LR
 
 The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) reads the previous UTC billing day and uses the reply outbox, not a PI wake. Chat delivery deduplicates by Copenhagen report day; group costs are included in subscription costs, not added to them.
 
+The six-hour review checks modeled usage since Copenhagen midnight. It queues one cost alert per local day when spend reaches both 15 DKK and three times the average daily spend over the previous seven complete local days. Each total uses ledger entries from its own time window.
+
 ## Reply push and reminders
 
 ```mermaid

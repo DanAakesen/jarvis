@@ -9,6 +9,7 @@ struct WatchChatView: View {
     /// The reader reopened the composer while browsing history; any new scroll away from the end clears it.
     @State private var reopened = false
     @State private var reading = false
+    @State private var editingDraft = false
     @AccessibilityFocusState private var messageFocused: Bool
     @State private var composerHeight: CGFloat = 52
     @State private var safeAreaBottom: CGFloat = 0
@@ -22,7 +23,7 @@ struct WatchChatView: View {
 
     /// Drafting, dictation and voice keep their controls on screen; only an idle composer may shrink.
     private var composerBusy: Bool {
-        !model.draft.isEmpty || model.startingVoice || model.dictationState != .idle
+        editingDraft || !model.draft.isEmpty || model.startingVoice || model.dictationState != .idle
     }
     private var expanded: Bool { !reading || reopened || composerBusy }
     private var composerDisabled: Bool {
@@ -43,6 +44,11 @@ struct WatchChatView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $editingDraft) {
+            NavigationStack {
+                WatchTextEditor(title: "Message", text: $model.draft, multiline: true)
+            }
+        }
         .task {
             beginPendingDictation()
             await model.history()
@@ -200,27 +206,22 @@ struct WatchChatView: View {
                     .padding(.horizontal, 4)
             }
             HStack(alignment: .bottom, spacing: 0) {
-                // watchOS gives its native field a full-height button. Let the visible draft size the row
-                // and put the bound editor over that exact area for direct native keyboard access.
-                Text(verbatim: model.draft.isEmpty ? "Message" : model.draft)
-                    .font(.callout)
-                    .foregroundStyle(model.draft.isEmpty ? Color.secondary : Color.primary)
-                    .lineLimit(model.draft.isEmpty ? 1 : 3)
-                    .minimumScaleFactor(model.draft.isEmpty ? 0.8 : 1)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .accessibilityHidden(true)
-                    .overlay {
-                        TextField("Message", text: $model.draft)
-                            .textFieldStyle(.plain)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                            .opacity(0.02)
-                            .disabled(composerDisabled)
-                            .accessibilityLabel("Message")
-                            .accessibilityFocused($messageFocused)
-                    }
+                Button { editingDraft = true } label: {
+                    Text(verbatim: model.draft.isEmpty ? "Message" : model.draft)
+                        .font(.callout)
+                        .foregroundStyle(model.draft.isEmpty ? Color.secondary : Color.primary)
+                        .lineLimit(model.draft.isEmpty ? 1 : 3)
+                        .minimumScaleFactor(model.draft.isEmpty ? 0.8 : 1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .disabled(composerDisabled)
+                .accessibilityLabel("Edit message")
+                .accessibilityValue(model.draft)
+                .accessibilityFocused($messageFocused)
+                .accessibilityIdentifier("watch.chat.editDraft")
                 if hasDraft {
                     Button { Task { await model.send() } } label: {
                         Image(systemName: "arrow.up.circle.fill")

@@ -207,10 +207,12 @@ Web Health and iPhone Training use the same owner routes.
 
 ## 14. Usage, Status and Proactive
 
-Usage charts read dated costs from `healthCostTotals` (UTC days) or `monthlyCostTotals` (all history). The headline covers the selected period, including partial days. Detail rows supply the task breakdown and activity counts and can be truncated. Model costs use list-price estimates.
+Usage charts read dated costs from `healthCostTotals` (UTC days) or `monthlyCostTotals` (all history). The headline shows the report cutoff, including on an offline fallback. Expired snapshots wait for refresh before display. Selecting a bar scopes the amount, breakdown, resources and Factory tasks to that interval. Detail rows can be truncated. Model costs use list-price estimates.
 
 The pages call `GET /usage?period=`, `GET /status`, `GET /proactive/status`, `GET /proactive/items?state=open|all` and `GET`/`POST /proactive/runs` (POST returns 202). Inline edits write `guidance` and `brainInstructions` through `PATCH /proactive/settings` with `expectedRevision`; on 409 `settings_changed`, re-fetch and rebase the draft. `POST /proactive/items/:id/feedback` accepts `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`; the last two change `fewerLikeThis` without dismissing the item. 401/403 require sign-in; a 404 on status means unavailable. **Add to tasks** uses the Notes task route.
 
 ## Calendar
 
 Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
+
+During CarPlay Voice, the open iPhone Chat follows incoming transcript updates through row resizing. CarPlay reads the ordered iPhone note pins from account-scoped Application Support. Existing cached pins migrate on access. Missing summary metadata falls back to the note filename. The voice template receives a compact red handset and yellow microphone artwork. CarPlay manages the surrounding buttons.

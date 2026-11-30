@@ -53,8 +53,11 @@ public actor JarvisInMemoryCacheStorage: JarvisCacheStorage {
 public actor JarvisFileCacheStorage: JarvisCacheStorage {
     private let root: URL
 
-    public init(root: URL) {
+    private let preferencesRoot: URL?
+
+    public init(root: URL, preferencesRoot: URL? = nil) {
         self.root = root
+        self.preferencesRoot = preferencesRoot
     }
 
     public static func defaultRoot() -> URL {
@@ -67,25 +70,36 @@ public actor JarvisFileCacheStorage: JarvisCacheStorage {
         value.utf8.map { String(format: "%02x", $0) }.joined()
     }
 
-    private func folder(_ account: String) -> URL {
-        root.appendingPathComponent(Self.name(account), isDirectory: true)
+    private func folder(_ account: String, under base: URL? = nil) -> URL {
+        (base ?? root).appendingPathComponent(Self.name(account), isDirectory: true)
     }
 
-    private func file(_ account: String, _ key: String) -> URL {
-        folder(account).appendingPathComponent(Self.name(key)).appendingPathExtension("json")
+    private func file(_ account: String, _ key: String, legacy: Bool = false) -> URL {
+        let base = key == "pinnedNotePaths" && !legacy ? preferencesRoot : nil
+        return folder(account, under: base).appendingPathComponent(Self.name(key)).appendingPathExtension("json")
     }
 
     public func read(account: String, key: String) -> JarvisCacheEntry? {
-        guard let data = try? Data(contentsOf: file(account, key)) else { return nil }
-        return try? JSONDecoder().decode(JarvisCacheEntry.self, from: data)
+        let target = file(account, key)
+        if let data = try? Data(contentsOf: target) { return try? JSONDecoder().decode(JarvisCacheEntry.self, from: data) }
+        let old = file(account, key, legacy: true)
+        guard old != target, let data = try? Data(contentsOf: old),
+              let entry = try? JSONDecoder().decode(JarvisCacheEntry.self, from: data) else { return nil }
+        write(entry, account: account, key: key)
+        return entry
     }
 
     public func write(_ entry: JarvisCacheEntry, account: String, key: String) {
-        let directory = folder(account)
-        guard let data = try? JSONEncoder().encode(entry) else { return }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var url = file(account, key)
-        try? data.write(to: url, options: .atomic)
+        guard let data = try? JSONEncoder().encode(entry) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var options: Data.WritingOptions = .atomic
+        #if os(iOS)
+        if key == "pinnedNotePaths" { options.insert(.completeFileProtectionUntilFirstUserAuthentication) }
+        #endif
+        do { try data.write(to: url, options: options) } catch { return }
+        let old = file(account, key, legacy: true)
+        if old != url { try? FileManager.default.removeItem(at: old) }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? url.setResourceValues(values)
@@ -93,9 +107,11 @@ public actor JarvisFileCacheStorage: JarvisCacheStorage {
 
     public func remove(account: String, key: String) {
         try? FileManager.default.removeItem(at: file(account, key))
+        if key == "pinnedNotePaths" { try? FileManager.default.removeItem(at: file(account, key, legacy: true)) }
     }
 
     public func remove(account: String, keyPrefix: String) {
+        if "pinnedNotePaths".hasPrefix(keyPrefix) { remove(account: account, key: "pinnedNotePaths") }
         let prefix = Self.name(keyPrefix)
         let urls = (try? FileManager.default.contentsOfDirectory(at: folder(account), includingPropertiesForKeys: nil)) ?? []
         for url in urls where url.lastPathComponent.hasPrefix(prefix) {
@@ -105,5 +121,6 @@ public actor JarvisFileCacheStorage: JarvisCacheStorage {
 
     public func removeAll() {
         try? FileManager.default.removeItem(at: root)
+        if let preferencesRoot { try? FileManager.default.removeItem(at: preferencesRoot) }
     }
 }

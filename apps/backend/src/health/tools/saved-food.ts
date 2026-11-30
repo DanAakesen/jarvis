@@ -7,7 +7,8 @@ import { internalSavedInput, internalSavedInputSchema, savedChangeSchema, savedR
 import { foodRecordRevision } from '../nutrition/review.js';
 import { resolveHealthOwner } from '../owner.js';
 import { favoriteFingerprint, projectHealthRecord, projectNutritionRecord } from '../records.js';
-import { activeFoodSession, foodMessageIdentity, foodSourceMessage } from './food.js';
+import { activeHealthSession as activeFoodSession } from './context.js';
+import { foodMessageIdentity, foodSourceMessage } from './food.js';
 
 export type InternalSavedNutrition = (request: FastifyRequest) => Pick<NutritionStore,
   'lookupSaved' | 'preferences' | 'intake' | 'findFavorite' | 'favorite' | 'favoriteRecords' |

@@ -57,6 +57,14 @@ usage_rows AS (
 
 export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
   return {
+    async totalCostDkk(from, to) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('from', sql.DateTime2, from)
+        .input('to', sql.DateTime2, to)
+        .query<{ dkk: number }>(`${usageRows}
+          SELECT COALESCE(SUM(costDkk), 0) AS dkk FROM usage_rows WHERE costDkk >= 0;`);
+      return recordset[0]!.dkk;
+    },
     async list(from, to, detailBy) {
       const healthFrom = from ?? new Date(to.getTime() - 90 * 24 * 60 * 60 * 1000);
       const utcDayStart = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate()));

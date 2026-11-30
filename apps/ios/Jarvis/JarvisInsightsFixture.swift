@@ -40,6 +40,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         "news": false, "weather": true, "status": true, "suggestion": true,
     ]
     private var fewerIDs: Set<String> = []
+    private var usefulIDs: Set<String> = []
     private var itemStates: [String: String] = [:]
     private var extraRuns: [[String: Any]] = []
 
@@ -255,7 +256,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "evidence": [["source": "calendar", "label": "Calendar event", "observedAt": Self.ago(minutes: 20)]],
             "state": state,
             "snoozedUntil": (state == "snoozed" ? "2026-11-02T06:00:00Z" : nil).map { $0 as Any } ?? NSNull(),
-            "fewerLikeThis": fewerIDs.contains(id), "feedback": NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
+            "fewerLikeThis": fewerIDs.contains(id), "feedback": usefulIDs.contains(id) ? "useful" as Any : NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
             "createdAt": Self.ago(hours: Double(index) + 2),
         ]
     }
@@ -416,6 +417,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         }
         switch action {
         case "fewer": fewerIDs.insert(parts[2])
+        case "useful": usefulIDs.insert(parts[2])
         case "undo_fewer": fewerIDs.remove(parts[2])
         case "seen": itemStates[parts[2]] = "seen"
         case "dismiss": itemStates[parts[2]] = "dismissed"

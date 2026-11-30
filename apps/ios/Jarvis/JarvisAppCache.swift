@@ -16,13 +16,16 @@ enum JarvisAppCache {
             return JarvisCache(storage: JarvisInMemoryCacheStorage())
         }
         #endif
-        return JarvisCache(storage: JarvisFileCacheStorage(root: JarvisFileCacheStorage.defaultRoot()))
+        let preferences = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("JarvisNotePins", isDirectory: true)
+        return JarvisCache(storage: JarvisFileCacheStorage(root: JarvisFileCacheStorage.defaultRoot(), preferencesRoot: preferences))
     }()
     private static let owner = "owner"
 
     /// Binds the cache to the signed-in owner before the first read or write.
     static func bindIfNeeded() async {
-        if await shared.currentAccount == nil { await shared.bind(account: owner) }
+        let account = await shared.currentAccount
+        if account == nil { await shared.bind(account: owner) }
     }
 
     /// Sign-out and account change: remove every cached entry.

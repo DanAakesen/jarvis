@@ -478,11 +478,13 @@ export function createSystemStatusReader(
   const withEvidence = (entry: SystemStatusEntry): SystemStatusEntry => {
     const observed = evidence.get(entry.id);
     if (!observed) return entry;
+    if (entry.status === 'down' && entry.details?.reason === 'check_failed' &&
+        entry.details.runtimeProbe === undefined) return entry;
     if (entry.details?.configured === false && observed.details?.configured !== true) return entry;
     const baseDetails = { ...entry.details };
     for (const key of [
       'reason', 'evidence', 'smokeCheck', 'smokePart', 'channel', 'outcome',
-      'source', 'runtimeProbe', 'lastEvidenceAt',
+      'source', 'runtimeProbe', 'lastEvidenceAt', 'lastRuntimeStatus',
     ]) delete baseDetails[key];
     const checkedAtMs = Date.parse(observed.checkedAt);
     const stale = !Number.isFinite(checkedAtMs) || checkedAtMs > now() + 30_000 ||
@@ -495,6 +497,7 @@ export function createSystemStatusReader(
         ...baseDetails,
         ...observed.details,
         runtimeProbe: stale ? 'stale' : 'runtime',
+        ...(stale ? { lastRuntimeStatus: observed.status } : {}),
         lastEvidenceAt: observed.checkedAt,
       },
     };

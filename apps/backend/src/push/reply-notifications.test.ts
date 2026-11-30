@@ -190,6 +190,7 @@ function delivery(overrides: Partial<FixtureDelivery> = {}): FixtureDelivery {
     notificationId: 'reply-42',
     preview: 'Design review moved to 10:30',
     proactiveText: null,
+    subscriptionSummary: null,
     expiresAt: new Date('2026-11-20T05:00:00.000Z'),
     attemptCount: 0,
     state: 'pending',

@@ -345,6 +345,7 @@ struct JarvisMenuButton<Content: View>: View {
     var tint: Color?
     var hint = ""
     var value = ""
+    var showsBackground: Bool
     let content: Content
 
     init(
@@ -356,6 +357,7 @@ struct JarvisMenuButton<Content: View>: View {
         tint: Color? = nil,
         hint: String = "",
         value: String = "",
+        showsBackground: Bool = true,
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
@@ -366,6 +368,7 @@ struct JarvisMenuButton<Content: View>: View {
         self.tint = tint
         self.hint = hint
         self.value = value
+        self.showsBackground = showsBackground
         self.content = content()
     }
 
@@ -378,7 +381,7 @@ struct JarvisMenuButton<Content: View>: View {
                 isDisabled: isDisabled, isSelected: false, tint: tint
             )
         }
-        .jarvisControlChrome()
+        .jarvisControlChrome(showsBackground: showsBackground)
         .disabled(isDisabled)
         .accessibilityLabel(title)
         .accessibilityValue(value)

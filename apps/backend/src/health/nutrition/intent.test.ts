@@ -13,18 +13,11 @@ describe('food intent', () => {
     expect(favoriteIntent('Log my favourite oatmeal')).toBe('oatmeal');
   });
 
-  it('says which messages health_food logs and where a described meal goes', () => {
-    const text = refusal(() => exactLabelIntent('Hey Jarvis, log banana: 105 kcal'));
-    expect(text).toContain('starts with log');
-    expect(text).toContain('health_food_review');
-    expect(text).toContain('no intake was logged');
+  it('accepts a greeting, an unquoted name and Danish decimal commas', () => {
+    expect(exactLabelIntent('Hey Jarvis, log Greek yoghurt 105 kcal, protein 1,3 g')).toMatchObject({
+      mealName: 'Greek yoghurt', energyKcal: 105, proteinGrams: 1.3,
+    });
     expect(refusal(() => favoriteIntent('I just had two eggs'))).toContain('health_food_review');
-  });
-
-  it('tells Dan to write a decimal with a dot', () => {
-    const text = refusal(() => exactLabelIntent('Log banana: 105 kcal, protein 1,3 g'));
-    expect(text).toContain('with a dot');
-    expect(text).toContain('no intake was logged');
   });
 
   it('sends an approximate amount to the review path', () => {
@@ -33,10 +26,4 @@ describe('food intent', () => {
     expect(text).toContain('health_food_review');
   });
 
-  it('shows the label format, including quotes for a name of several words', () => {
-    const text = refusal(() => exactLabelIntent('Log greek yoghurt 200 kcal'));
-    expect(text).toContain('"Log yoghurt: 200 kcal, protein 10 g"');
-    expect(text).toContain('quotes');
-    expect(text).toContain('health_food_review');
-  });
 });
