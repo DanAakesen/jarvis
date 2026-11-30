@@ -35,4 +35,19 @@ final class UsageCostChartTests: XCTestCase {
         XCTAssertEqual(summary.buckets.first?.value, 30)
         XCTAssertEqual(summary.totalValue, 39)
     }
+
+    func testWeeklyChartEndsAtTheSameCutoffAsTheHeadline() {
+        let report = JarvisUsageReport(period: "90d", from: "2026-09-01T21:17:30Z", to: "2026-11-30T21:17:30Z",
+            entries: [], totalEntries: "0", healthCostTotals: [
+                .init(period: "2026-11-29", dkk: 12, estimatedEntries: 1),
+                .init(period: "2026-11-30", dkk: 9, estimatedEntries: 1)
+            ])
+        let summary = JarvisUsageSummary(report: report, period: .ninetyDays)
+        XCTAssertFalse(summary.isEmpty)
+        XCTAssertEqual(summary.asOf, JarvisInsightsDates.parse(report.to))
+        XCTAssertEqual(summary.buckets.first?.startKey, "2026-09-01")
+        XCTAssertEqual(summary.buckets.last?.endKey, "2026-11-30")
+        XCTAssertEqual(summary.buckets.last?.value, 9)
+        XCTAssertEqual(summary.buckets.reduce(0) { $0 + $1.value }, summary.totalValue)
+    }
 }

@@ -31,6 +31,7 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case usageRangeLabel = "insights.usageRangeLabel"
     case usageTotalCost = "insights.usageTotalCost"
     case usageIncludesEstimates = "insights.usageIncludesEstimates"
+    case usageAsOf = "insights.usageAsOf"
     case usageNoCosts = "insights.usageNoCosts"
     case usageTruncated = "insights.usageTruncated"
     case usageRefreshReport = "insights.usageRefreshReport"

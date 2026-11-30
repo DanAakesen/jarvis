@@ -86,7 +86,7 @@ struct JarvisUsageArea: View {
                 breakdown(summary)
                 if let summary {
                     JarvisInsightsDisclosure(title: text(.resources)) { totalsGrid(summary.totals(in: selectedBucket(summary))) }
-                    if summary.topTasks().contains(where: { $0.taskId != nil }) { topTasks(summary) }
+                    if summary.topTasks(in: selectedBucket(summary)).contains(where: { $0.taskId != nil }) { topTasks(summary) }
                 }
             }
             toolCalls(summary)
@@ -135,7 +135,9 @@ struct JarvisUsageArea: View {
         for await update in repository.updates(force: force) {
             guard !Task.isCancelled, requestID == currentRequest, period == selected else { return }
             switch update {
-            case .cached(let report, _), .fresh(let report):
+            case .cached(_, isStale: true):
+                load = .loading
+            case .cached(let report, isStale: false), .fresh(let report):
                 loadedPeriod = selected
                 load = .loaded(JarvisUsageSummary(report: report, period: selected))
             case .refreshing:
@@ -210,8 +212,11 @@ struct JarvisUsageArea: View {
 
     private func indicators(_ summary: JarvisUsageSummary) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if summary.hasEstimates {
-                Text(text(.usageIncludesEstimates)).font(.caption).foregroundStyle(.secondary)
+            if let cutoff = summary.asOf {
+                let stamp = JarvisInsightsDates.format(cutoff, language: language, dateStyle: .medium, timeStyle: .short)
+                let asOf = JarvisInsightsLocalization.format(.usageAsOf, language: language, stamp)
+                Text([summary.hasEstimates ? text(.usageIncludesEstimates) : nil, asOf].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("usage.estimates")
             }
             if summary.truncated {
@@ -295,6 +300,7 @@ struct JarvisUsageArea: View {
             }
             return first
         case .week:
+            if bucket.startKey == bucket.endKey { return JarvisInsightsDates.template(start, "dMMM", language: language) }
             let end = JarvisInsightsDates.date(fromDayKey: bucket.endKey) ?? start
             return JarvisInsightsDates.template(start, "dMMM", language: language) + " – "
                 + JarvisInsightsDates.template(end, "dMMM", language: language)
@@ -351,8 +357,9 @@ struct JarvisUsageArea: View {
             )
             .onChange(of: groupBy) { _, _ in selectedSliceID = nil }
             if let summary {
-                let slices = summary.slices(by: groupBy)
-                let total = slices.reduce(0) { $0 + $1.value }
+                let bucket = selectedBucket(summary)
+                let slices = summary.slices(by: groupBy, in: bucket)
+                let total = summary.value(in: bucket)
                 VStack(spacing: 0) {
                     ForEach(Array(slices.prefix(8).enumerated()), id: \.element.id) { index, slice in
                         sliceRow(slice, index: index, summary: summary, total: total)
@@ -439,7 +446,7 @@ struct JarvisUsageArea: View {
     private func topTasks(_ summary: JarvisUsageSummary?) -> some View {
         JarvisInsightsDisclosure(title: text(.factoryTasks)) {
             if let summary {
-                let ranks = summary.topTasks().filter { $0.taskId != nil }
+                let ranks = summary.topTasks(in: selectedBucket(summary)).filter { $0.taskId != nil }
                 let maximum = ranks.map(\.value).max() ?? 0
                 VStack(spacing: 0) {
                     ForEach(showAllTasks ? ranks : Array(ranks.prefix(3))) { rank in

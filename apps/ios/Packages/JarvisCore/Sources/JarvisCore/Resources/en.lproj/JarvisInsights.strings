@@ -24,6 +24,7 @@
 "insights.usageRangeLabel" = "Period";
 "insights.usageTotalCost" = "Total cost";
 "insights.usageIncludesEstimates" = "Includes estimates";
+"insights.usageAsOf" = "As of %@";
 "insights.usageNoCosts" = "No costs reported";
 "insights.usageTruncated" = "Latest %1$d of %2$@";
 "insights.usageRefreshReport" = "Refresh usage";
