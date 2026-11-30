@@ -38,7 +38,7 @@ Keep one Voice screen without provider or speech settings. Show the real connect
 
 ## Proactive and notification opening
 
-- Findings precede Reviews: shared switch, next check, last outcome and expandable history. Findings offer **Show me fewer like this** or Undo. Edit My preferences inline and keep the routine under collapsed Advanced. Keep drafts on conflict; reload saved values and offer Retry on failure.
+- Findings precede Reviews: next check, last outcome and expandable history. Findings offer **Show me fewer like this** or Undo. Edit My preferences inline and keep the routine under collapsed Advanced. Keep drafts on conflict; reload saved values and offer Retry on failure.
 - **A reply push opens existing Chat.** Show one useful preview, not an approval summary. In Chat open the exact committed message without animating away from the target; allow Jump to latest. Watch waits until an active turn, dictation or Voice is idle and keeps the pending target across refresh. Proactive items and approval actions have distinct routes. If the target cannot load, show Chat's retry state, not another message.
 
 ## Watch
