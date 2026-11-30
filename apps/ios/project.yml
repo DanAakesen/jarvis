@@ -158,6 +158,7 @@ targets:
     deploymentTarget: "26.0"
     sources:
       - path: Widgets
+      - path: Jarvis/JarvisTaskTitle.swift
       - path: Shared/FactoryTaskActivityAttributes.swift
       - path: Shared/FactoryTaskActivitySurface.swift
       - path: Shared/FactoryWidgetIntents.swift
