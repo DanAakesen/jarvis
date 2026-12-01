@@ -68,10 +68,17 @@ struct WatchRoot: View {
                 case .menu:
                     menu.watchCaptureReady("actions")
                 case .health:
-                    WatchHealthView(entry: .init(date: Date(), health: connection.snapshot, current: connection.snapshot?.isCurrent(at: Date()) == true))
-                        .frame(height: 100).navigationTitle("Health")
-                        .task { await connection.refresh() }
-                        .watchCaptureReady("health")
+                    let now = Date()
+                    VStack(alignment: .leading, spacing: 2) {
+                        WatchHealthView(entry: .init(date: now, health: connection.snapshot))
+                        if let health = connection.snapshot, Calendar.current.isDate(now, inSameDayAs: health.dayStart),
+                           !health.stepsAreCurrent(at: now) {
+                            WatchSnapshotAge(date: health.stepsAsOf)
+                        }
+                    }
+                    .frame(height: 100).navigationTitle("Health")
+                    .task { await connection.refresh() }
+                    .watchCaptureReady("health")
                 case .tasks: WatchTasksView()
                 case .workouts: WatchHealthList(lifts: false)
                 case .lifts: WatchHealthList(lifts: true)

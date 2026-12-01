@@ -5,38 +5,12 @@ import WidgetKit
 struct WatchEntry: TimelineEntry {
     var date: Date
     var health: WatchHealthSnapshot?
-    var current: Bool
     var dashboard: WatchDashboardSnapshot? = nil
     var dashboardStale = false
-    /// Steps have their own age: the Watch reads them itself, independent of the iPhone push.
-    var stepsCurrent: Bool { health?.stepsAreCurrent(at: date) == true }
 }
 
 enum WatchComplicationKind {
     static let steps = "jarvis.watch.health"
-}
-
-struct WatchSnapshotAge: View {
-    let date: Date
-    var body: some View {
-        (Text("Saved") + Text(" ") + Text(date, style: .relative))
-            .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
-    }
-}
-
-struct WatchComplicationWithAge<Content: View>: View {
-    let date: Date?
-    let content: Content
-    init(date: Date?, @ViewBuilder content: () -> Content) {
-        self.date = date
-        self.content = content()
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            content
-            if let date { WatchSnapshotAge(date: date) }
-        }
-    }
 }
 
 struct WatchMacroBar: View {
@@ -349,15 +323,11 @@ struct WatchHealthView: View {
                 values: health?.steps == nil ? [] : health?.cumulativeSteps ?? [],
                 goal: health?.stepGoal
             ).frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !entry.stepsCurrent, let health { WatchSnapshotAge(date: health.stepsAsOf) }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(health?.steps != nil
             ? "Daily steps \(number(health?.steps)), target \(number(health?.stepGoal))."
             : "Steps unavailable. Open Jarvis on iPhone.")
-        .accessibilityValue(!entry.stepsCurrent && health != nil
-                            ? Text("Saved") + Text(" ") + Text(health!.stepsAsOf, style: .relative)
-                            : Text(""))
     }
 }
 struct WatchStepsChart: View {

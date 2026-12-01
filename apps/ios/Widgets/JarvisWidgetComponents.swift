@@ -36,7 +36,7 @@ private struct JarvisWidgetStaleAppearance: ViewModifier {
     let isStale: Bool
 
     func body(content: Content) -> some View {
-        // Updated-time copy carries freshness; fading light-mode text makes it unreadable.
+        // Keep cached content legible on a light widget surface.
         content.opacity(isStale && (colorScheme == .dark || renderingMode != .fullColor) ? 0.55 : 1)
     }
 }

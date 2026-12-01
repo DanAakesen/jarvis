@@ -14,17 +14,13 @@ private func title(_ status: JarvisFactoryWidgetData.Status) -> JarvisWidgetCopy
     }
 }
 
-private func staleText(_ data: JarvisFactoryWidgetData, stale: Bool, language: JarvisAppLanguage) -> String? {
-    stale ? JarvisWidgetFormat.updated(data.generatedAt, language: language) : nil
-}
-
 /// Status list (small): four rows with a dot, label and count.
 struct JarvisFactoryStatusWidgetView: View {
     let entry: JarvisWidgetEntry
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(statusOrder, id: \.self) { status in
                     HStack(spacing: 6) {
@@ -40,7 +36,6 @@ struct JarvisFactoryStatusWidgetView: View {
                     .frame(maxHeight: .infinity)
                     .accessibilityElement(children: .combine)
                 }
-                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()
@@ -53,7 +48,7 @@ struct JarvisFactoryDoneWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text("\(data.doneTotal)").font(.title.weight(.bold))
@@ -64,7 +59,6 @@ struct JarvisFactoryDoneWidgetView: View {
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
                     accessibilityText: "\(data.doneTotal) \(JarvisWidgetCopy.done.text(language: language)): \(data.doneLast7Days.map(String.init).joined(separator: ", "))"
                 )
-                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()
@@ -178,7 +172,7 @@ struct JarvisFactoryMediumWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
             VStack(alignment: .leading, spacing: 6) {
                 JarvisFactoryCountCells(data: data, language: language, compact: true)
                 if !data.tasks.isEmpty {
@@ -190,7 +184,6 @@ struct JarvisFactoryMediumWidgetView: View {
                 } else {
                     Text(JarvisWidgetCopy.noTasks.text(language: language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
                 }
-                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
@@ -212,7 +205,7 @@ struct JarvisFactoryLargeWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, stale in
+        JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
             VStack(alignment: .leading, spacing: 10) {
                 JarvisFactoryCountCells(data: data, language: language)
                 ForEach(data.tasks.prefix(5)) { task in
@@ -222,7 +215,6 @@ struct JarvisFactoryLargeWidgetView: View {
                 if data.tasks.isEmpty {
                     Text(JarvisWidgetCopy.noTasks.text(language: language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
                 }
-                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()

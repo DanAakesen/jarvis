@@ -6,7 +6,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case steps, workouts, ofGoal, thisWeek, lift, run, kilometers, calories, average
     case factory, softwareFactory, running, awaiting, review, failed, done
     case approve, pause, resume, retry
-    case loading, emptyGym, emptyFactory, emptyTasks, error, offline, updated, noTasks
+    case loading, emptyGym, emptyFactory, emptyTasks, error, offline, noTasks
     case displayNameGym, displayNameFactory
     case expiresAt, sessionEnded, checksRunning, checksPassed, checksFailed, pullRequest
     case upcoming, upToDate, anyTime
@@ -46,7 +46,6 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .emptyTasks: "No tasks today",
         .error: "Couldn't load data",
         .offline: "Offline",
-        .updated: "Updated %@",
         .noTasks: "No active tasks",
         .displayNameGym: "Gym",
         .displayNameFactory: "Factory",
@@ -112,15 +111,6 @@ public enum JarvisWidgetFormat {
             let day = calendar.date(byAdding: .day, value: -offset, to: lastDay) ?? lastDay
             return symbols[calendar.component(.weekday, from: day) - 1]
         }
-    }
-
-    public static func updated(_ date: Date, language: JarvisAppLanguage, calendar: Calendar = .current) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = language.locale
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "HH:mm"
-        return JarvisWidgetCopy.updated.formatted(formatter.string(from: date), language: language)
     }
 }
 

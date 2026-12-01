@@ -2,25 +2,6 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private func freshness(_ date: Date, stale: Bool, language: JarvisAppLanguage) -> String? {
-    stale ? JarvisWidgetFormat.updated(date, language: language) : nil
-}
-
-/// The "Updated HH:mm" line a stale widget shows under its content.
-struct JarvisWidgetFreshnessLine: View {
-    let text: String?
-
-    var body: some View {
-        if let text {
-            Text(text)
-                .font(.caption2)
-                .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        }
-    }
-}
-
 /// One list row in the Software Factory style: a small dot, the title and one muted line.
 struct JarvisWidgetListRow: View {
     let dot: Color
@@ -32,7 +13,7 @@ struct JarvisWidgetListRow: View {
             Circle().fill(dot).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
                 if let detail {
                     Text(detail).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText).lineLimit(1)
                 }
@@ -75,10 +56,10 @@ struct JarvisUpcomingWidgetView: View {
     var body: some View {
         Group {
             if case .empty = entry.notes {
-                layout(nil, stale: false)
+                layout(nil)
             } else {
                 JarvisWidgetStateView(state: entry.notes, language: entry.language, emptyCopy: .upToDate, skeletonRows: rowLimit) { data, stale in
-                    layout(data, stale: stale)
+                    layout(data)
                         .jarvisWidgetStaleAppearance(stale)
                 }
             }
@@ -86,18 +67,18 @@ struct JarvisUpcomingWidgetView: View {
         .jarvisWidgetSurface()
     }
 
-    private func layout(_ data: JarvisNotesWidgetData?, stale: Bool) -> some View {
+    private func layout(_ data: JarvisNotesWidgetData?) -> some View {
         ViewThatFits(in: .vertical) {
             if family != .systemSmall, (data?.tasks.count ?? 0) > rowLimit {
-                list(data, stale: stale, limit: rowLimit + 1, titleLines: 2).fixedSize(horizontal: false, vertical: true)
+                list(data, limit: rowLimit + 1, titleLines: 2).fixedSize(horizontal: false, vertical: true)
             }
-            list(data, stale: stale, limit: rowLimit, titleLines: 2).fixedSize(horizontal: false, vertical: true)
-            list(data, stale: stale, limit: rowLimit, titleLines: 1)
+            list(data, limit: rowLimit, titleLines: 2).fixedSize(horizontal: false, vertical: true)
+            list(data, limit: rowLimit, titleLines: 1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
-    private func list(_ data: JarvisNotesWidgetData?, stale: Bool, limit: Int, titleLines: Int) -> some View {
+    private func list(_ data: JarvisNotesWidgetData?, limit: Int, titleLines: Int) -> some View {
         VStack(alignment: .leading, spacing: family == .systemSmall ? 8 : 10) {
             if let data, !data.tasks.isEmpty {
                 ForEach(data.tasks.prefix(limit)) { task in row(task, future: false, titleLines: titleLines) }
@@ -111,9 +92,6 @@ struct JarvisUpcomingWidgetView: View {
             if let next = data?.futureTasks?.first {
                 Divider()
                 row(next, future: true, titleLines: titleLines)
-            }
-            if let data, stale {
-                JarvisWidgetFreshnessLine(text: freshness(data.generatedAt, stale: true, language: entry.language))
             }
         }
     }

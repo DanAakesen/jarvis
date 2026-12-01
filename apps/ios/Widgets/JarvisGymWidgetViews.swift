@@ -2,10 +2,6 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private func staleText(_ data: JarvisGymWidgetData, stale: Bool, language: JarvisAppLanguage) -> String? {
-    stale ? JarvisWidgetFormat.updated(data.generatedAt, language: language) : nil
-}
-
 private func stepsDescription(_ data: JarvisGymWidgetData, language: JarvisAppLanguage) -> String {
     "\(JarvisWidgetCopy.steps.text(language: language)): \(data.dailySteps.map(String.init).joined(separator: ", ")). "
         + JarvisWidgetFormat.ofGoal(data.stepGoal, language: language)
@@ -20,7 +16,7 @@ struct JarvisGymStepsWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
+        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Image(systemName: "figure.walk").foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
@@ -39,7 +35,6 @@ struct JarvisGymStepsWidgetView: View {
                     target: data.stepGoal,
                     accessibilityText: stepsDescription(data, language: language)
                 )
-                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()
@@ -52,7 +47,7 @@ struct JarvisGymWorkoutsWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
+        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
             VStack(alignment: .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(data.workoutsDone)/\(data.workoutsTarget)")
@@ -69,7 +64,6 @@ struct JarvisGymWorkoutsWidgetView: View {
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
                     accessibilityText: "\(JarvisWidgetCopy.workouts.text(language: language)) \(data.workoutsDone)/\(data.workoutsTarget) \(JarvisWidgetCopy.thisWeek.text(language: language))"
                 )
-                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()
@@ -109,14 +103,9 @@ struct JarvisGymMediumWidgetView: View {
             .privacySensitive()
             Divider()
             HStack(spacing: 4) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("7d").font(.caption.weight(.semibold)).accessibilityLabel("Last seven days")
-                    if let updated = staleDate {
-                        Text(updated, style: .time).font(.system(size: 9))
-                            .accessibilityLabel(JarvisWidgetFormat.updated(updated, language: entry.language))
-                    }
-                }
-                .foregroundStyle(JarvisWidgetPalette.secondaryText)
+                Text("7d").font(.caption.weight(.semibold))
+                    .foregroundStyle(JarvisWidgetPalette.secondaryText)
+                    .accessibilityLabel("Last seven days")
                 Spacer(minLength: 1)
                 footer("dumbbell", activity?.workouts, activity?.workouts == 1 ? "workout" : "workouts", color: JarvisPalette.shared.secondaryColor)
                 Spacer(minLength: 1)
@@ -125,13 +114,6 @@ struct JarvisGymMediumWidgetView: View {
             .privacySensitive()
         }
         .jarvisWidgetSurface()
-    }
-
-    private var staleDate: Date? {
-        if case .content(let data, true) = entry.composition {
-            return min(data.generatedAt, entry.staleRollingActivityAt ?? data.generatedAt)
-        }
-        return entry.staleRollingActivityAt
     }
 
     private func metric(_ key: JarvisHealthLocalizationKey, symbol: String, unit: String, color: Color,
@@ -243,7 +225,7 @@ struct JarvisGymLargeWidgetView: View {
 
     var body: some View {
         let language = entry.language
-        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
+        JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -277,7 +259,6 @@ struct JarvisGymLargeWidgetView: View {
                         accessibilityText: "\(JarvisWidgetCopy.lift.text(language: language)) \(lifts(data)), \(JarvisWidgetCopy.run.text(language: language)) \(runs(data))"
                     )
                 }
-                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()

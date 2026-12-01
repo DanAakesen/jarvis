@@ -37,7 +37,7 @@ public enum JarvisWidgetViewState<Value: Equatable & Sendable>: Equatable, Senda
     case empty
     case error
     case offline
-    /// Data to draw. `isStale` data is still drawn, with the age shown next to it.
+    /// Data to draw, including cached values when a refresh is overdue.
     case content(Value, isStale: Bool)
 }
 

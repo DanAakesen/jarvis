@@ -61,7 +61,7 @@ final class WatchStepsMonitor {
         let descriptor = HKStatisticsCollectionQueryDescriptor(
             predicate: .quantitySample(type: type, predicate: HKQuery.predicateForSamples(withStart: start, end: now)),
             options: .cumulativeSum, anchorDate: start, intervalComponents: DateComponents(hour: 1))
-        // A locked Watch or a transient database error keeps the last value; the complication shows its age.
+        // Keep the last reading across a locked Watch or a transient database error.
         guard let collection = try? await descriptor.result(for: store) else { return }
         var sums: [Double?] = []
         collection.enumerateStatistics(from: start, to: now) { statistics, _ in
