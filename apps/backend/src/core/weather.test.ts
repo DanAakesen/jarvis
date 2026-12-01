@@ -136,9 +136,48 @@ describe('weather provider fetch: phase logs and one retry', () => {
     ]);
   });
 
+  it('recovers a cold named-city correction from a stalled geocoder and fetches weather at the corrected coordinates', async () => {
+    const home = { 'location.home_city': JSON.stringify('Vejle'), 'location.latitude': '55.71', 'location.longitude': '9.53' };
+    const { call, calls, logs } = scripted({ geocoding: ['stall'] }, home);
+    await call({ days: 2, report: false });
+    const result = await call({ ...chat, location: 'Århus, Danmark' });
+    expect(result).toMatchObject({ location: { name: 'Aarhus', latitude: 56.1572, longitude: 10.2107 } });
+    expect(calls.at(-1)?.searchParams.get('latitude')).toBe('56.1572');
+    expect(calls.at(-1)?.searchParams.get('longitude')).toBe('10.2107');
+    expect(logs.slice(-3).map(entry => [entry.host, entry.outcome])).toEqual([
+      ['open-meteo-geocoding', 'timeout'], ['natural-earth', 'ok'], ['open-meteo-forecast', 'ok'],
+    ]);
+  });
+
+  it('reuses successful place lookups while requesting a new forecast each time', async () => {
+    const { call, calls } = scripted({ geocoding: ['ok', 'stall'] });
+    await call(chat);
+    await call({ ...chat, location: 'copenhagen' });
+    expect(calls.map(url => url.hostname)).toEqual(['geocoding-api.open-meteo.com', 'api.open-meteo.com', 'api.open-meteo.com']);
+  });
+
+  it('refreshes expired coordinates before the next forecast', async () => {
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const first = Date.now();
+      clock.mockReturnValue(first);
+      const { call, calls } = scripted({});
+      await call(chat);
+      clock.mockReturnValue(first + 7 * 86_400_000);
+      await call(chat);
+      expect(calls.filter(url => url.hostname.startsWith('geocoding'))).toHaveLength(2);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('does not replace an explicitly qualified foreign place with a similarly named Danish city', async () => {
+    const { call, calls } = scripted({ geocoding: ['network', 'network'] });
+    await expect(call({ ...chat, location: 'Aarhus, Norway' })).rejects.toThrow('place lookup step after 2 tries');
+    expect(calls.every(url => url.hostname.startsWith('geocoding'))).toBe(true);
+  });
+
   it('names the place lookup step when geocoding stalls', async () => {
     const { logs, call } = scripted({ geocoding: ['stall', 'stall'] });
-    await expect(call(chat)).rejects.toThrow('did not answer in time at the place lookup step after 2 tries');
+    await expect(call({ ...chat, location: 'London' })).rejects.toThrow('did not answer in time at the place lookup step after 2 tries');
     expect(logs.map((entry) => entry.host)).toEqual(['open-meteo-geocoding', 'open-meteo-geocoding']);
   });
 
@@ -158,7 +197,7 @@ describe('weather provider fetch: phase logs and one retry', () => {
 
   it('retries a network error once', async () => {
     const { logs, call } = scripted({ geocoding: ['network', 'ok'] });
-    await call(chat);
+    await call({ ...chat, location: 'London' });
     expect(phases(logs).slice(0, 2)).toEqual([
       { phase: 'geocode', outcome: 'network', attempt: 1 },
       { phase: 'geocode', outcome: 'ok', attempt: 2 },
@@ -178,7 +217,7 @@ describe('weather provider fetch: phase logs and one retry', () => {
 
   it('does not start a second attempt when too little of the overall budget is left', async () => {
     const { calls, call } = scripted({ geocoding: ['stall', 'ok'] }, undefined, { ...quick, requestTimeoutMs: 80, attemptTimeoutMs: 60, minRetryMs: 50 });
-    await expect(call(chat)).rejects.toThrow(/did not answer in time at the place lookup step\.$/u);
+    await expect(call({ ...chat, location: 'Unknown city' })).rejects.toThrow(/did not answer in time at the place lookup step\.$/u);
     expect(calls).toHaveLength(1);
   });
 
@@ -292,6 +331,7 @@ function stubClock() {
 type Timed = 'stall' | { answerAfterMs: number } | 'ok';
 
 describe('weather retry under the real default budget (8000 / 3000 / 1000 ms) on a stub clock', () => {
+  const uncachedPlace = { ...chat, location: 'London' }; // The name needs a country for offline matching.
   const defaults = { requestTimeoutMs: 8_000, attemptTimeoutMs: 3_000, minRetryMs: 1_000, homeLookupTimeoutMs: 2_000 };
 
   function timed(script: { geocoding?: Timed[]; forecast?: Timed[] }, clock: ReturnType<typeof stubClock>, timing = defaults) {
@@ -315,7 +355,7 @@ describe('weather retry under the real default budget (8000 / 3000 / 1000 ms) on
     const clock = stubClock();
     try {
       const { logs, start } = timed({ geocoding: ['stall', { answerAfterMs: 2_500.6 }] }, clock);
-      const pending = start(chat);
+      const pending = start(uncachedPlace);
       await clock.flush();
       await clock.tick(3_000);
       await clock.tick(2_500.6);
@@ -333,7 +373,7 @@ describe('weather retry under the real default budget (8000 / 3000 / 1000 ms) on
     const clock = stubClock();
     try {
       const { logs, start } = timed({ geocoding: ['stall', { answerAfterMs: 2_500.6 }], forecast: ['stall'] }, clock);
-      const pending = start(chat).catch((error: unknown) => error);
+      const pending = start(uncachedPlace).catch((error: unknown) => error);
       await clock.flush();
       await clock.tick(3_000);
       await clock.tick(2_500.6);
@@ -349,7 +389,7 @@ describe('weather retry under the real default budget (8000 / 3000 / 1000 ms) on
     const clock = stubClock();
     try {
       const { logs, start } = timed({ geocoding: [{ answerAfterMs: 2_000.7 }], forecast: ['stall', 'stall'] }, clock);
-      const pending = start(chat).catch((error: unknown) => error);
+      const pending = start(uncachedPlace).catch((error: unknown) => error);
       await clock.flush();
       await clock.tick(2_000.7);
       await clock.tick(3_000);
@@ -367,7 +407,7 @@ describe('weather retry under the real default budget (8000 / 3000 / 1000 ms) on
     const clock = stubClock();
     try {
       const { logs, start } = timed({ geocoding: ['stall', 'stall'] }, clock, { ...defaults, attemptTimeoutMs: 5_000 });
-      const pending = start(chat).catch((error: unknown) => error);
+      const pending = start(uncachedPlace).catch((error: unknown) => error);
       await clock.flush();
       await clock.tick(5_000);
       await clock.tick(3_000);
