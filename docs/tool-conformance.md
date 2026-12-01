@@ -43,7 +43,7 @@ and when this file no longer matches the registry.
 | 1 | `show_in_chat` | 13075 | 3735 | 13363 |
 | 2 | `workspace_command` | 12597 | 3422 | 13566 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
-| 4 | `health_food_review` | 891 | 891 | 1085 |
+| 4 | `health_food_review` | 891 | 891 | 1073 |
 | 5 | `github_write` | 590 | 590 | 946 |
 | 6 | `health_show` | 498 | 498 | 1065 |
 | 7 | `health_saved_food` | 489 | 489 | 686 |
@@ -51,7 +51,7 @@ and when this file no longer matches the registry.
 | 9 | `health_nutrition_history` | 447 | 447 | 660 |
 | 10 | `message_dan` | 397 | 397 | 808 |
 | 11 | `health_query` | 391 | 391 | 1182 |
-| 12 | `health_food` | 340 | 340 | 581 |
+| 12 | `health_food` | 340 | 340 | 542 |
 | 13 | `github_read` | 337 | 337 | 657 |
 | 14 | `pc_browser_act` | 281 | 281 | 392 |
 | 15 | `update_project` | 270 | 270 | 311 |
@@ -201,7 +201,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `set_presence_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #2) | ok (3 calls) | 37 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
 | `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #1) | ok (3 calls) | 207 |  |
-| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my sleep" (en, #3) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
+| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |
@@ -220,7 +220,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `vault_search` | notes | chat and voice | unclassified | ok | "what tasks are due today" (en, #2) | ok (5 calls) | 87 |  |
 | `vault_task_complete` | notes | chat and voice | action | ok | "mark the milk task as done" (en, #1) | ok (2 calls) | 90 |  |
 | `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (3 calls) | 201 |  |
-| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #3) | ok (2 calls) | 207 |  |
+| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #3) | ok (2 calls) | 220 |  |
 | `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls) | 110 |  |
 | `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #1) | ok (2 calls) | 123 |  |
 | `watch_for` | pc | chat and voice | action | ok | "watch my camera and tell me when a package arrives" (en, #1) | ok (3 calls) | 59 |  |
