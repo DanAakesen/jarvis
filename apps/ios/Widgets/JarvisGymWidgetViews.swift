@@ -191,13 +191,16 @@ private struct GymWidgetTrend: View {
 
     var body: some View {
         Canvas { context, size in
-            guard let low = points.map(\.value).min(), let high = points.map(\.value).max(),
+            guard let firstDay = points.first?.day, let lastDay = points.last?.day,
+                  let low = points.map(\.value).min(), let high = points.map(\.value).max(),
                   size.width > 4, size.height > 6 else { return }
+            // Fit the measured dates to the chart width while keeping the spacing between readings.
+            let daySpan = CGFloat(max(1, lastDay - firstDay))
             let padding = max((high - low) * 0.15, 0.1)
             let floor = low - padding
             let baseline = size.height - 1
             let coords = points.map { point in
-                CGPoint(x: 2 + (size.width - 4) * CGFloat(point.day) / 29,
+                CGPoint(x: 2 + (size.width - 4) * CGFloat(point.day - firstDay) / daySpan,
                         y: baseline - 2 - (size.height - 6) * CGFloat((point.value - floor) / (high + padding - floor)))
             }
             guard let first = coords.first, let last = coords.last else { return }
