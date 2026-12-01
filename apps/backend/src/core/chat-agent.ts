@@ -62,6 +62,9 @@ export interface ConversationAgentInput {
   readonly reflexNote?: string;
   readonly proactiveContext?: string;
   readonly steering?: boolean;
+  readonly earlierFollowUps?: readonly string[];
+  /** Owner messages accepted while the managed harness worked, drained once per response boundary. */
+  readonly takeFollowUps?: () => Promise<readonly string[]>;
   readonly onVisualResult?: (result: ConversationVisualResult) => void;
   readonly onAgentPhaseTimings?: (timings: AgentPhaseTimings) => void;
   readonly onAgentSessionTelemetry?: (telemetry: FoundryAgentSessionTelemetry) => void;

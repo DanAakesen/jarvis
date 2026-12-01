@@ -36,6 +36,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | Home Screen widget titles and spacing | Check the small, medium and large layouts. Body trends should start with Weight, Factory with counts and Upcoming with a task or its empty state. Check long task titles and stale readings. |
 | Generated HTML visuals in Chat | From a saved Voice result, swipe vertically inside the compact preview to scroll Chat. Expand from the ellipsis, scroll the visual and collapse it again. Check both edge fades and the slider. |
 | Status header and service checks | Check one chart segment per service. Idle Foundry services and a configured idle runner should show as working. Verify a recorded failure stays visible until recovery. |
+| Chat steering | Send a request and two follow-ups while it is running. Check that Jarvis addresses all three in order, preserves completed work and shows the replies after reopening Chat. |
 | Task scope | Dan confirmed the other inline task edits in build 150. Verify switching a task between Personal and Work, then reopening and filtering for it. |
 
 Use TestFlight 150 for the outstanding device checks below. Verify continuous iPhone transcript scrolling during CarPlay Voice, pin changes while connected, and call icon size and color on the head unit. For the next build, send a clear label with “Please log this yesterday”. Check that the photos leave the composer immediately and the ledger contains one meal on the requested date. Confirm an estimate after midnight and check its original meal date.

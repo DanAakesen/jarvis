@@ -20,6 +20,7 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 
 function setup(options: {
   piAgent?: ConversationAgent;
+  beforeSave?: (text: string) => Promise<void>;
   pi?: PiModuleOptions;
   runtimeTest?: string;
   notifyReply?: NonNullable<Parameters<typeof buildApp>[2]>['notifyReply'];
@@ -30,6 +31,7 @@ function setup(options: {
     getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null, ...(options.runtimeTest ? { runtimeTest: options.runtimeTest } : {}) }),
     addMessage: async (input: Parameters<ConversationStore['addMessage']>[0]) => {
       const { sessionId, role, text, model, replyToTurnId } = input;
+      await options.beforeSave?.(text);
       const message = { id: String(messages.length + 1), sessionId, role, text, model, at: new Date(),
         ...(replyToTurnId === undefined ? {} : { replyToTurnId }) };
       messages.push(message);
@@ -249,28 +251,69 @@ describe('PI is the default engine on the chat turn', () => {
     expect(messages.map(message => message.role)).toEqual(['dan']);
   });
 
-  it('marks a steered attempt with no partial reply as replaced and still delivers the new answer', async () => {
+  it('keeps the original result and delivers both follow-ups in order on the original turn', async () => {
     const entered = Promise.withResolvers<void>();
-    const { app, turn } = setup({
+    const finish = Promise.withResolvers<void>();
+    const inputs: string[][] = [];
+    const { app, turn, messages } = setup({
       piAgent: { stream: async function* (input, _authorization, signal) {
-        if (input.steering) {
-          yield 'Reply to the follow-up';
-        } else {
+        inputs.push([...(input.earlierFollowUps ?? []), input.text]);
+        if (!input.steering) {
           entered.resolve();
-          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+          await finish.promise;
+          expect(signal.aborted).toBe(false);
+          yield 'I checked the map.';
+        } else {
+          expect(input.turnId).toBe('1');
+          yield 'Here is what happened.';
         }
       } },
     });
-    const result = turn({ text: 'hi' });
+    const result = turn({ text: 'Find the Maps problem' });
     await entered.promise;
-    expect((await app.inject({
-      method: 'POST', url: '/conversation/sessions/7/steer',
-      headers: { authorization: 'Bearer a.b.c' }, payload: { text: 'Actually, try this' },
-    })).statusCode).toBe(202);
+    for (const text of ['Find out', 'Include the iPhone result']) {
+      const response = await app.inject({
+        method: 'POST', url: '/conversation/sessions/7/steer', headers: { authorization: 'Bearer a.b.c' }, payload: { text },
+      });
+      expect(response.statusCode).toBe(202);
+    }
+    finish.resolve();
     const { events } = await result;
-    expect(events.map(event => event.name)).toEqual(['user', 'superseded', 'delta', 'done']);
-    expect(events[1]!.data).toEqual({ messageId: '1' });
-    expect(events.at(-1)?.data).toMatchObject({ text: 'Reply to the follow-up', replyToTurnId: '1' });
+    expect(inputs).toEqual([['Find the Maps problem'], ['Find out', 'Include the iPhone result']]);
+    expect(events.map(event => event.name)).toEqual(['user', 'delta', 'continued', 'delta', 'done']);
+    expect(events.at(-1)?.data).toMatchObject({ text: 'Here is what happened.', replyToTurnId: '1' });
+    expect(messages.map(message => message.text)).toEqual([...inputs.flat(), 'I checked the map.', 'Here is what happened.']);
+  });
+
+  it('waits for an accepted follow-up write when the original reply finishes at the same time', async () => {
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const writing = Promise.withResolvers<void>();
+    const save = Promise.withResolvers<void>();
+    const { app, turn, messages } = setup({
+      async beforeSave(text) {
+        if (text === 'Find out') { writing.resolve(); await save.promise; }
+      },
+      piAgent: { stream: async function* (input) {
+        if (!input.steering) { entered.resolve(); await finish.promise; }
+        yield input.steering ? 'I followed up.' : 'First answer.';
+      } },
+    });
+    const answer = turn({ text: 'Original request' });
+    await entered.promise;
+    const steer = (target: string) => app.inject({
+      method: 'POST', url: '/conversation/sessions/7/steer',
+      headers: { authorization: 'Bearer a.b.c', 'x-jarvis-turn-id': target }, payload: { text: 'Find out' },
+    });
+    expect((await steer('99')).statusCode).toBe(409);
+    const followUp = steer('1').then(response => response.statusCode);
+    await writing.promise;
+    finish.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    save.resolve();
+    expect(await followUp).toBe(202);
+    expect((await answer).events.at(-1)?.data.text).toBe('I followed up.');
+    expect(messages.map(message => message.text)).toEqual(['Original request', 'Find out', 'First answer.', 'I followed up.']);
   });
 
   it('refuses the obsolete Current engine selection', async () => {

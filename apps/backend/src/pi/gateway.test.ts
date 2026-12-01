@@ -1322,6 +1322,33 @@ describe('PI gateway', () => {
       expect(harnessCalls(logs)).toEqual([expect.objectContaining({ classification: 'native', rule: 'final_output' })]);
     });
 
+    it('adds steering as ordered owner messages alongside the tool result on the same conversation', async () => {
+      const pending: string[] = [];
+      const { gateway, calls } = setup([
+        () => {
+          pending.push('Find out', 'Check the iPhone too');
+          return sse(...functionCall('lookup', 'call_1', '{}'), completed(1, 0, 1));
+        },
+        () => sse(delta('I checked both.'), completed(1, 0, 1)),
+      ]);
+      const chunks = [];
+      for await (const chunk of gateway.stream({
+        messageId: '42', text: 'Investigate the Maps problem', takeFollowUps: async () => pending.splice(0),
+      }, 'Bearer x', new AbortController().signal)) chunks.push(chunk);
+      const responses = responsesOf(calls);
+      expect(responses).toHaveLength(2);
+      expect(responses[0]!.body!.input).toEqual([{ role: 'user', content: expect.stringContaining('Investigate the Maps problem') }]);
+      expect(responses[1]!.body).toMatchObject({
+        conversation: responses[0]!.body!.conversation,
+        input: [
+          { type: 'function_call_output', call_id: 'call_1' },
+          { role: 'user', content: expect.stringMatching(/\nFind out$/u) },
+          { role: 'user', content: expect.stringMatching(/\nCheck the iPhone too$/u) },
+        ],
+      });
+      expect(chunks).toContain('I checked both.');
+    });
+
     it('answers a genuine client-owned function call with exactly one follow-up and bills each round once', async () => {
       const { logs, log } = capture();
       const args = '{"query":"private query","limit":3,"bad key":1}';

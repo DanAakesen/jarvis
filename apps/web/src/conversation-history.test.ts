@@ -28,6 +28,17 @@ async function send(...frames: string[]) {
 beforeEach(() => { vi.mocked(backendFetch).mockReset(); });
 
 describe('a chat turn on the web', () => {
+  it('displays the completed intermediate answer and waits for the follow-up answer', async () => {
+    const onIntermediate = vi.fn();
+    vi.mocked(backendFetch).mockResolvedValueOnce(stream(user, frame('continued', {
+      id: '44', sessionId: '7', role: 'jarvis', text: 'I checked the map.', model: 'pi', at: '2026-11-21T10:00:01.000Z',
+    }), reply));
+    const result = await sendChatTurn(async () => 'token', config, session, 'hi', vi.fn(), vi.fn(),
+      undefined, undefined, undefined, undefined, onIntermediate);
+    expect(onIntermediate).toHaveBeenCalledWith(expect.objectContaining({ text: 'I checked the map.' }), false);
+    expect(result.id).toBe('43');
+  });
+
   it('stays a success when an error frame follows the saved reply', async () => {
     const message = await send(user, reply, frame('error', { error: failureCopy.stopped.chat }));
     expect(message).toMatchObject({ id: '43', text: 'Hello' });

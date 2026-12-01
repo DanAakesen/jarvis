@@ -368,6 +368,7 @@ export function ConversationHistory({
   useEffect(() => { writeDraft(draft); }, [draft]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
   const turnController = useRef<AbortController | null>(null);
+  const steeringWrite = useRef(Promise.resolve());
   const turnSession = useRef<ChatSession | null>(null);
 
   useEffect(() => () => { turnController.current?.abort(); }, []);
@@ -796,7 +797,13 @@ export function ConversationHistory({
     const visualRequest = cameraRequest || screenRequest || (screenShare?.sharing && isSharedBrowserRequest(text));
     if (sending && !queueOnly && activeSession && files.length === 0 && !visualRequest) {
       setSteering(true);
-      void steerChatTurn(tokenProvider, config, activeSession, text).then((message) => {
+      const target = turnController.current;
+      steeringWrite.current = steeringWrite.current.then(async () => {
+        if (target !== turnController.current) {
+          setQueue((current) => [...current, queued]);
+          return;
+        }
+        const message = await steerChatTurn(tokenProvider, config, activeSession, text);
         setMessages((current) => mergeMessages(current, [asHistoryMessage(message)]));
       }).catch((reason: unknown) => {
         setSteering(false);
@@ -907,13 +914,13 @@ export function ConversationHistory({
         contextForTurn,
         sharedContextForTurn,
         controller.signal,
-        (message) => {
+        (message, interrupted) => {
           partialReply = '';
           acknowledgment = '';
           setStreamedAcknowledgment('');
           setMessages((current) => mergeMessages(current, [{
             ...asHistoryMessage(message),
-            interrupted: true,
+            interrupted,
           }]));
           setStreamedText('');
           setSteering(false);

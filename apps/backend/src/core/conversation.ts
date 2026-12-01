@@ -221,6 +221,8 @@ interface ActiveChatTurn {
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
   roundController: AbortController | null;
+  steeringWrites: Promise<void>;
+  readonly pendingFollowUps: ConversationSteeringMessage[];
 }
 
 const maxSteeringMessages = 100;
@@ -710,6 +712,8 @@ return {
         phase: 'model',
         consumedThrough: '',
         roundController: null,
+        steeringWrites: Promise.resolve(),
+        pendingFollowUps: [],
       };
       activeTurns.set(sessionId, activeTurn);
       if (request.body.sharedScreenContext !== undefined) {
@@ -811,6 +815,11 @@ return {
           let turnMessageId = userMessage.id;
           let turnText = text;
           let isSteering = false;
+          let earlierFollowUps: readonly string[] = [];
+          const takeFollowUps = async () => {
+            await activeTurn.steeringWrites;
+            return activeTurn.pendingFollowUps.splice(0, maxSteeringMessages);
+          };
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
             let partial = '';
@@ -861,7 +870,10 @@ return {
                 text: turnText,
                 ...(proactiveContext ? { proactiveContext } : {}),
                 turnId: activeTurn.rootMessageId,
-                ...(piRequested ? { sessionId } : {}),
+                ...(piRequested ? {
+                  sessionId, earlierFollowUps,
+                  takeFollowUps: async () => (await takeFollowUps()).map(message => message.text),
+                } : {}),
                 onAgentPhaseTimings: (timings) => {
                   const replyTimings: AgentPhaseTimings = {};
                   for (const phase of CHAT_AGENT_PHASES) {
@@ -946,25 +958,42 @@ return {
 
             if (controller.signal.aborted) break;
             activeTurn.phase = 'finishing';
-            const steeringMessages: readonly ConversationSteeringMessage[] = await store.getDanMessagesAfter({
+            const steeringMessages = piRequested ? await takeFollowUps() : await store.getDanMessagesAfter({
               sessionId,
               after: activeTurn.consumedThrough,
-              limit: maxSteeringMessages,
+              limit: 1,
             });
+            if (foodResult && !receiptFailure) {
+              const presented = presentNutritionList(partial, foodResult);
+              if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
+              partial = presented;
+            }
+            if (!isSteering && visualContext) {
+              const metadata = { ...persistedVisualContext(visualContext),
+                ...(visualResult?.visualPath === 'caption' && visualResult.description
+                  ? { description: visualResult.description } : {}),
+                visualPath: visualResult?.visualPath ?? 'caption' as const,
+                ...(visualResult?.visualReason ? { visualReason: visualResult.visualReason } :
+                  visualResult ? {} : { visualReason: 'legacy_agent' }) };
+              if (store.setVisualContext) await store.setVisualContext({
+                sessionId, messageId: userMessage.id, visualContext: metadata,
+              });
+            }
             if (steeringMessages.length > 0) {
+              activeTurn.phase = 'model';
               const partialBlocks = app.chatBlocks.take(sessionId);
-              const partialMessage = partial.trim()
+              const partialMessage = partial.trim() || partialBlocks.length > 0
                 ? await store.addMessage({
                   sessionId,
                   role: 'jarvis',
                   text: partial,
-                  model: null,
-                  interrupted: true,
+                  model: piRequested ? 'pi' : null,
+                  interrupted,
                   ...(partialBlocks.length > 0 ? { blocks: partialBlocks } : {}),
                 })
                 : null;
-              if (partialMessage) yield streamEvent('interrupted', { ...partialMessage, interrupted: true });
-              else yield streamEvent('superseded', { messageId: turnMessageId });
+              if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
+              earlierFollowUps = steeringMessages.slice(0, -1).map(message => message.text);
               const latest = steeringMessages.at(-1)!;
               activeTurn.consumedThrough = latest.id;
               turnMessageId = latest.id;
@@ -977,23 +1006,7 @@ return {
             if (interrupted) {
               throw new Error('Chat turn was interrupted without a steering message');
             }
-            if (foodResult && !receiptFailure) {
-              const presented = presentNutritionList(partial, foodResult);
-              if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
-              partial = presented;
-            }
             if (!partial.trim()) throw new EmptyReplyError();
-            if (!isSteering && visualContext) {
-              const metadata = { ...persistedVisualContext(visualContext),
-                ...(visualResult?.visualPath === 'caption' && visualResult.description
-                  ? { description: visualResult.description } : {}),
-                visualPath: visualResult?.visualPath ?? 'caption' as const,
-                ...(visualResult?.visualReason ? { visualReason: visualResult.visualReason } :
-                  visualResult ? {} : { visualReason: 'legacy_agent' }) };
-              if (store.setVisualContext) await store.setVisualContext({
-                sessionId, messageId: userMessage.id, visualContext: metadata,
-              });
-            }
             const replyBlocks = app.chatBlocks.take(sessionId);
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
@@ -1122,27 +1135,29 @@ return {
       const text = request.body.text.trim();
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
       const activeTurn = activeTurns.get(sessionId);
-      if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing') {
+      const target = request.headers['x-jarvis-turn-id'];
+      if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing' ||
+          (target !== undefined && target !== activeTurn.rootMessageId)) {
         return reply.code(409).send({ error: 'No active chat turn to steer' });
       }
-      const message = await store.addMessage({
-        sessionId,
-        role: 'dan',
-        text,
-        model: null,
+      // Register the write before yielding so a response finishing concurrently waits for admitted steering.
+      const write = activeTurn.steeringWrites.then(async () => {
+        const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null });
+        if (!saved) return null;
+        const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
+          saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),
+        );
+        if (!activeTurn.runtimeTest) {
+          if (!handled) activeTurn.pendingFollowUps.push(saved);
+        } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {
+          if (handled) activeTurn.consumedThrough = saved.id;
+          else if (activeTurn.phase === 'model') activeTurn.roundController?.abort();
+        }
+        return saved;
       });
+      activeTurn.steeringWrites = write.then(() => {}, () => {});
+      const message = await write;
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
-      const foodReplyHandled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
-        message, approvalDeciderFor(request), AbortSignal.timeout(10_000),
-      );
-      if (activeTurns.get(sessionId) !== activeTurn || BigInt(message.id) <= BigInt(activeTurn.consumedThrough)) {
-        return reply.code(202).send(message);
-      }
-      if (foodReplyHandled) {
-        activeTurn.consumedThrough = message.id;
-        return reply.code(202).send(message);
-      }
-      if (activeTurn.phase === 'model') activeTurn.roundController?.abort();
       return reply.code(202).send(message);
     });
 

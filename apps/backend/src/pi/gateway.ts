@@ -1045,8 +1045,18 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each
    * response's own usage for a turn that fails part-way.
    */
-  async function* respond(conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn): AsyncGenerator<PiEvent> {
-    let next: readonly unknown[] = [{ role: 'user', content: input }];
+  async function* respond(
+    conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn,
+    steering?: Pick<PiTurnInput, 'earlierFollowUps' | 'takeFollowUps'>,
+  ): AsyncGenerator<PiEvent> {
+    const ownerMessage = (content: string) => ({ role: 'user', content });
+    const followUpMessage = (text: string) => ownerMessage(turn ? formatTurn({
+      turn: turn.grant.turn, now: now(), timeZone: options.timeZone, text,
+    }) : text);
+    let next: readonly unknown[] = [
+      ...(steering?.earlierFollowUps ?? []).map(followUpMessage), ownerMessage(input),
+      ...((await steering?.takeFollowUps?.()) ?? []).map(followUpMessage),
+    ];
     let answered = 0;
     const resolved = new Set<string>();
     const total = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
@@ -1102,7 +1112,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         }
       }
       answered += replies.length;
-      next = replies;
+      next = [...replies, ...((await steering?.takeFollowUps?.()) ?? []).map(followUpMessage)];
       yield { kind: 'round_start', round: round + 1, answered };
     }
   }
@@ -1300,7 +1310,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       let segment = '';
       let boundaries = 0;
       let retainedReply = false;
-      for await (const event of respond(conversationId, text, deadline, turn)) {
+      for await (const event of respond(conversationId, text, deadline, turn, input)) {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
         if (overviewSent) { noteSent = overviewSent; overviewSent = undefined; }

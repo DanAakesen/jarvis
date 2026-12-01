@@ -169,13 +169,14 @@ public final class JarvisChatClient: Sendable {
     /// Adds a follow-up message to the turn that is still running, so the user can steer it mid-answer.
     /// Returns the persisted message so the optimistic row can be replaced by identity.
     /// A nil result means no turn is active any more; it does not resubmit the text.
-    public func steerTurn(sessionId: String, text: String) async throws -> ChatMessage? {
+    public func steerTurn(sessionId: String, text: String, turnId: String? = nil) async throws -> ChatMessage? {
         guard Self.validID(sessionId) else { throw JarvisChatClientError.invalidResponse }
         try validateTurn(text: text, attachmentIds: [], screenContext: nil)
         do {
             let response = try await client.performAuthenticatedRequest(
                 method: .post,
                 path: ["conversation", "sessions", sessionId, "steer"],
+                headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
                 body: try encode(SteerTurnRequest(text: text)),
                 idempotent: false
             )
@@ -497,6 +498,8 @@ public final class JarvisChatClient: Sendable {
                 throw JarvisChatClientError.invalidResponse
             }
             return .foodInvitation(invitation)
+        case "continued":
+            return .continued(try decodeMessage(data, expectedRole: .jarvis, sessionId: sessionId))
         case "interrupted":
             return .interrupted(try decodeMessage(data, expectedRole: .jarvis, sessionId: sessionId))
         case "superseded":

@@ -501,12 +501,6 @@ struct JarvisChatScreen: View {
             if hasText && !textBesideMenu {
                 messageText(row)
             }
-            if model.supersededMessageIDs.contains(row.id) {
-                Text(copy(.turnSuperseded))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
             if !singleResult && !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
             if !row.message.blocks.isEmpty {
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
@@ -564,7 +558,7 @@ struct JarvisChatScreen: View {
 
     private func messageText(_ row: RenderedChatRow) -> some View {
         messageBubble(text: row.message.text, role: row.message.role,
-                      note: row.message.interrupted ? copy(row.message.channel == .chat ? .turnSuperseded : .turnPartial) : nil,
+                      note: row.message.interrupted ? copy(.turnPartial) : nil,
                       messageID: row.message.id, onTap: { toggleTimestamp(row.id) })
             .accessibilityAction(named: copy(.turnShowTime)) { toggleTimestamp(row.id) }
     }

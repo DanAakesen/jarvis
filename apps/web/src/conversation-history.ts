@@ -379,7 +379,7 @@ export async function sendChatTurn(
   screenContext?: string,
   sharedScreenContext?: { screenDescription: string; sharedWindowTitle?: string },
   signal?: AbortSignal,
-  onInterrupted?: (message: ChatMessage) => void,
+  onIntermediateReply?: (message: ChatMessage, interrupted: boolean) => void,
   attachmentIds?: readonly string[],
   visualContext?: VisualTurnContext,
   onAcknowledgment?: (text: string) => void,
@@ -463,9 +463,9 @@ export async function sendChatTurn(
         onFoodInvitation?.(Date.parse(payload.expiresAt) > Date.now()
           ? { id: payload.id, summary: payload.summary, expiresAt: payload.expiresAt } : null);
       }
-    } else if (event.event === 'interrupted') {
+    } else if (event.event === 'continued' || event.event === 'interrupted') {
       if (!isChatMessage(payload, 'jarvis', session.id)) throw new Error(clientFailureCopy.unreadable_reply.chat);
-      onInterrupted?.(chatMessageResult(payload));
+      onIntermediateReply?.(chatMessageResult(payload), event.event === 'interrupted');
     } else if (event.event === 'done') {
       if (!isChatMessage(payload, 'jarvis', session.id)) throw new Error(clientFailureCopy.unreadable_reply.chat);
       assistantMessage = chatMessageResult(payload);
