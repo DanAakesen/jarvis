@@ -121,7 +121,7 @@ export const coreGroup: GroupFactory = (context) => {
       },
       { label: 'delete an unused deployment', arguments: { action: 'delete', name: 'text-embedding-3-large' }, check: (result) => expectFields(result, { status: 'accepted' }) },
     ],
-    get_usage: ['today', '7d', '30d', '90d', 'all'].map((period) => ({
+    get_usage: ['today', '7d', '30d', '90d', 'all', 'current_month', 'last_month'].map((period) => ({
       label: `period ${period}`, arguments: { period },
       check: (result: unknown) => { expectFields(result, { period }); if (!isObject(result) || !isObject(result.total)) throw new Error('expected a spend total'); },
     })),

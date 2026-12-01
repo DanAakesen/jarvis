@@ -32,10 +32,23 @@ describe('food intent', () => {
       .toBe('2026-11-27T07:30:00.000Z');
     expect(mealOccurrence('Today I bought next Monday’s lunch; put it on that day.', at, '2026-12-07'))
       .toBe('2026-12-07T11:00:00.000Z');
+    expect(mealOccurrence('Log the sandwich I bought today for last Friday', at, '2026-11-27', '2026-11-27T12:00:00Z'))
+      .toBe('2026-11-27T12:00:00.000Z');
+    expect(mealOccurrence('Log my lunch for last Friday, the one I bought yesterday', at, '2026-11-27', '2026-11-27T12:00:00Z'))
+      .toBe('2026-11-27T12:00:00.000Z');
     expect(mealOccurrence('Log dinner tomorrow at 7:30 pm', at)).toBe('2026-12-02T18:30:00.000Z');
     expect(mealOccurrence('Log lunch at 12 pm', at)).toBe('2026-12-01T11:00:00.000Z');
     expect(mealOccurrence('Log det i går kl. 16', at)).toBe('2026-11-30T15:00:00.000Z');
     expect(mealOccurrence('Lunch on my birthday', at, '2030-07-14')).toBe('2030-07-14T10:00:00.000Z');
+  });
+
+  it.each([
+    ['Log banana: 105 kcal yesterday', undefined, '2026-12-01T12:00:00Z', '2026-11-30T12:00:00.000Z'],
+    ['Log my favourite oatmeal yesterday', '2026-12-01', undefined, '2026-11-30T11:00:00.000Z'],
+    ['Log this yesterday at 09:00', '2026-11-30', '2026-11-30T12:00:00Z', '2026-11-30T08:00:00.000Z'],
+    ['Log lunch at 12 pm', undefined, '2026-12-01T12:00:00Z', '2026-12-01T11:00:00.000Z'],
+  ] as const)('uses the explicit timing of %s over the proposed occurrence', (message, mealDate, occurredAt, expected) => {
+    expect(mealOccurrence(message, new Date('2026-12-01T22:00:00Z'), mealDate, occurredAt)).toBe(expected);
   });
 
   it('keeps the original occurrence through a revision and honors a new local day or time', () => {

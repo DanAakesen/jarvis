@@ -20,32 +20,38 @@ const relativeDays: Readonly<Record<string, number>> = {
 /** Interpret relative dates against the owner's Copenhagen day, even when confirmation arrives after midnight. */
 export function mealOccurrence(message: string, at: Date, mealDate?: string, occurredAt?: string, previousOccurrence?: string): string {
   const submittedDay = dayKey(at);
-  const dates = Array.from(message.matchAll(new RegExp(calendarDay, 'giu')), match => match[0].toLowerCase());
-  const word = dates.length === 1 ? dates[0] : undefined;
+  const dates = Array.from(message.matchAll(new RegExp(calendarDay, 'giu')));
+  const word = dates.length === 1 ? dates[0]![0].toLowerCase() : undefined;
   const offset = word ? relativeDays[word] : undefined;
   const literalDay = offset === undefined ? word : shiftDate(submittedDay, offset);
-  const clock = clockTime.exec(message);
+  const clocks = Array.from(message.matchAll(new RegExp(clockTime, 'giu')));
+  const clock = clocks[0];
   const hour = Number(clock?.[1]);
   const meridiem = clock?.[3]?.toLowerCase();
   if (meridiem && (hour < 1 || hour > 12)) throw new ToolRefusal('Use a valid local meal time.');
   const localHour = meridiem ? hour % 12 + (meridiem === 'p' ? 12 : 0) : hour;
   const literalTime = clock ? String(localHour).padStart(2, '0') + ':' + (clock[2] ?? '00') : undefined;
-  // A standalone "log this yesterday" has an unambiguous owner-supplied day, including on a replay.
-  // In free prose a date may concern something else. Prefer the selected meal occurrence in that case.
-  const simpleTarget = command.exec(message.trim())?.[1]?.replace(calendarDay, '').replace(clockTime, '')
-    .replace(/[.!?]/gu, '').trim();
-  const bareDateRequest = word !== undefined && /^(?:this|that|it|det|den)(?:\s+(?:for|on|til|den))?$/iu.test(simpleTarget ?? '');
+  // In a direct command a trailing day and clock qualify the log. Elsewhere they may describe another event.
+  const timingStart = Math.min(dates[0]?.index ?? message.length, clock?.index ?? message.length);
+  const suffix = message.slice(timingStart).replace(calendarDay, '').replace(clockTime, '');
+  const target = timingStart < message.length && dates.length <= 1 && clocks.length <= 1 && /^[\s,.!?]*$/u.test(suffix)
+    ? explicitFoodCommand(message) : undefined;
+  const directTiming = target && !/\b(?:I|we|you|jeg|vi|du|som|which|when|then|instead)\b/iu.test(target)
+    && !/[;\r\n]/u.test(message);
+  const ownerDay = directTiming ? literalDay : undefined;
+  const ownerTime = directTiming ? literalTime : undefined;
   const previous = previousOccurrence ? new Date(previousOccurrence) : undefined;
   if (occurredAt) {
     const instant = new Date(occurredAt);
     const suppliedDay = dayKey(instant);
-    if (bareDateRequest && literalDay !== suppliedDay) {
-      return localDateTimeInstant(literalDay!, literalTime ?? localTimeLabel(instant)).toISOString();
+    if (!ownerDay && mealDate && mealDate !== suppliedDay) throw new ToolRefusal('Use a mealDate and occurredAt that identify the same Copenhagen day.');
+    const suppliedTime = localTimeLabel(instant);
+    if ((ownerDay && ownerDay !== suppliedDay) || (ownerTime && ownerTime !== suppliedTime)) {
+      return localDateTimeInstant(ownerDay ?? suppliedDay, ownerTime ?? suppliedTime).toISOString();
     }
-    if (mealDate && mealDate !== suppliedDay) throw new ToolRefusal('Use a mealDate and occurredAt that identify the same Copenhagen day.');
     return instant.toISOString();
   }
-  const day = (bareDateRequest ? literalDay : mealDate ?? literalDay) ?? (previous ? dayKey(previous) : submittedDay);
+  const day = ownerDay ?? mealDate ?? literalDay ?? (previous ? dayKey(previous) : submittedDay);
   if (!literalTime && day === dayKey(previous ?? at)) return (previous ?? at).toISOString();
   const time = literalTime ?? (previous ? localTimeLabel(previous) : day === submittedDay ? localTimeLabel(at) : '12:00');
   return localDateTimeInstant(day, time).toISOString();

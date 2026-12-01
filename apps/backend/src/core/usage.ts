@@ -57,6 +57,7 @@ const periodDays: Record<Exclude<UsagePeriod, 'current_month' | 'last_month'>, n
   '90d': 90,
   all: null,
 };
+const usagePeriods = [...Object.keys(periodDays), 'current_month', 'last_month'];
 const maxResponseBytes = 1024 * 1024;
 const roleCoverage: UsageRoleCoverage[] = [
   {
@@ -170,7 +171,7 @@ export async function registerUsageRoutes(app: FastifyInstance) {
     schema: {
       querystring: {
         type: 'object',
-        properties: { period: { type: 'string', enum: [...Object.keys(periodDays), 'current_month', 'last_month'], default: '30d' } },
+        properties: { period: { type: 'string', enum: usagePeriods, default: '30d' } },
         additionalProperties: false,
       },
     },
@@ -249,7 +250,7 @@ export const getUsageTool: JarvisTool = {
   sensitive: true,
   inputSchema: {
     type: 'object',
-    properties: { period: { type: 'string', enum: Object.keys(periodDays) } },
+    properties: { period: { type: 'string', enum: usagePeriods } },
     required: ['period'],
     additionalProperties: false,
   },

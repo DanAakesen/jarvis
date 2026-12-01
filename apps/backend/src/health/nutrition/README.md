@@ -14,6 +14,7 @@ retain the `daily` namespace.
   same key, occurrence and nutrient values; an exact retry does not add another meal.
 - Chat and Voice save clear labels from photos, text and saved favourites directly
   on the requested Copenhagen calendar day. Relative dates use the original request.
+  A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
   Estimates show the assumed portion, nutrients and date. Dan can approve in his own
   words, revise the portion or decline. Approval after midnight keeps the requested
   meal date. Retrying the same message returns the same meal.
