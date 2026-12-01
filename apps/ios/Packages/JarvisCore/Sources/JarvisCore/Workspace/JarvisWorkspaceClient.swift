@@ -114,6 +114,19 @@ public final class JarvisWorkspaceClient: Sendable {
         return artifact
     }
 
+    public func imageArtifactURL(id: String) async throws -> URL {
+        struct ImageLocation: Decodable { let url: String; let trustedBlobHost: String? }
+        guard Self.validArtifactID(id) else { throw JarvisWorkspaceClientError.invalidResponse }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["factory", "workspace-artifacts", "images", id], idempotent: true
+        )
+        guard response.statusCode == 200, response.body.count <= 8_192,
+              let location = try? JSONDecoder().decode(ImageLocation.self, from: response.body),
+              GeneratedImage.permitsURL(location.url, trustedBlobHost: location.trustedBlobHost),
+              let url = URL(string: location.url) else { throw JarvisWorkspaceClientError.invalidResponse }
+        return url
+    }
+
     public func acknowledge(
         commandId: String,
         expiresAtMilliseconds: Int64,

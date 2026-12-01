@@ -28,6 +28,8 @@ Around the destinations: the opening screen (`JarvisOpeningView`, startup only),
 
 Generated windows stay in the transcript. The expand icon opens a full-screen interactive view. Close returns to Chat, and reopening loads the saved revision. Compact HTML previews have soft edges and let the conversation scroll. Long-press a preview for its data actions.
 
+Generated images stay with their chat reply and can be reopened from history. Opening a saved image fetches a fresh, owner-authenticated image link.
+
 Home and Chat share the folding `JarvisComposerBar`. Sending moves attached photos into the outgoing message immediately. A failed upload keeps the attachments available for retry.
 
 ## Apple Watch

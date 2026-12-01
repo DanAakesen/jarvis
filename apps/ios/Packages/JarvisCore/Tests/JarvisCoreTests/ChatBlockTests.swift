@@ -48,6 +48,18 @@ final class ChatBlockTests: XCTestCase {
         }
     }
 
+    func testSavedImagesFromChatAndVoiceRoundTripWithoutSignedURLs() throws {
+        let id = UUID().uuidString.lowercased()
+        for type in ["view", "voice-window"] {
+            let block = try decode(ChatBlock.self, """
+            {"version":1,"id":"\(UUID().uuidString)","type":"\(type)","title":"Lighthouse","summary":"Lighthouse",
+             "source":{"label":"Jarvis","issuedAt":"2026-11-16T16:04:00.000Z"},"data":{"imageArtifactId":"\(id)"}}
+            """)
+            XCTAssertEqual(block.content, .imageArtifact(id))
+            XCTAssertEqual(try JSONDecoder().decode(ChatBlock.self, from: JSONEncoder().encode(block)), block)
+        }
+    }
+
     func testReopenedTranscriptKeepsEachWindowAndItsOwnArtifactVersion() throws {
         let windows = try [("One", 2), ("Two", 1)].map { name, version in
             let artifactID = UUID().uuidString

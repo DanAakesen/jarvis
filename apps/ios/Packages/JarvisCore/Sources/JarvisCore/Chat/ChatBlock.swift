@@ -91,6 +91,7 @@ public struct ChatBlock: Equatable, Sendable, Identifiable {
         case forecast(ChatBlockForecast)
         case chart(ChatBlockChart)
         case view(GeneratedView)
+        case imageArtifact(String)
         /// A newer or malformed block: it keeps its raw data and still shows its title and text alternative.
         case unsupported(type: String, raw: JSONValue)
     }
@@ -167,6 +168,7 @@ extension ChatBlock: Codable {
         case .forecast(let value): try container.encode(value, forKey: .data)
         case .chart(let value): try container.encode(value, forKey: .data)
         case .view(let value): try container.encode(["view": value], forKey: .data)
+        case .imageArtifact(let id): try container.encode(["imageArtifactId": id], forKey: .data)
         case .unsupported(_, let raw): try container.encode(raw, forKey: .data)
         }
     }
@@ -189,6 +191,8 @@ extension ChatBlock: Codable {
                   !chart.panels.isEmpty else { return unsupported }
             return .chart(chart)
         case "view", "voice-window":
+            if case .object(let object) = raw, case .string(let id) = object["imageArtifactId"],
+               UUID(uuidString: id) != nil { return .imageArtifact(id) }
             guard case .object(let object) = raw, let view = object["view"],
                   let viewData = try? JSONEncoder().encode(view),
                   let decoded = try? decoder.decode(GeneratedView.self, from: viewData) else { return unsupported }

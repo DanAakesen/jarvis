@@ -5,6 +5,8 @@ import { loadConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { isChatBlock } from '@jarvis/contracts';
 import { createHtmlViewModule } from './html-view.js';
+import { createImageGenerationModule } from './image-generation.js';
+import type { BackendModule } from '../modules.js';
 import { ChatBlockBuffer, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationAgent } from './chat-agent.js';
@@ -31,6 +33,7 @@ function setup(
     readonly awaitApproval: (turnMessageId: string) => Promise<void>;
     readonly onAssistantStored?: () => void;
   },
+  modules: BackendModule[] = [],
 ) {
   const messages: (ConversationMessage & { blocks?: unknown })[] = [];
   const running: { app?: ReturnType<typeof buildApp> } = {};
@@ -57,7 +60,7 @@ function setup(
   } as unknown as ConversationStore;
   const agent: ConversationAgent = { stream: () => agentTurn(running.app!) };
   const app = buildApp(config, undefined, {
-    modules: [createConversationModule()],
+    modules: [createConversationModule(), ...modules],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     conversationStore: store, piAgent: agent,
     ...(notification ? {
@@ -135,6 +138,37 @@ describe('show_in_chat', () => {
 });
 
 describe('chat turn with blocks', () => {
+  it('saves an offline phone image preview without putting a signed link in history and renews its URL on reopen', async () => {
+    const artifactId = randomUUID();
+    const readUrl = vi.fn(async () => 'https://raw.githubusercontent.com/generated/image.png?sig=' + randomUUID());
+    const artifacts = { registerUpload: vi.fn(() => ({ artifactId, uploadKey: 'fixture' })), upload: vi.fn(),
+      readUrl, releaseUpload: vi.fn() };
+    const imageModule = createImageGenerationModule({
+      generator: { generate: vi.fn(async () => ({ contentType: 'image/png' as const, bytes: Buffer.from('local fixture') })) },
+      artifacts: artifacts as never,
+    });
+    const { app, turn } = setup(async function* (server) {
+      const request = Object.assign(toolRequest(server, { 'x-jarvis-message-id': '1' }), { agentPrincipal: { kind: 'jarvis-agent' } });
+      await imageModule.tools[0]!.execute({ prompt: 'A lighthouse' }, request, new AbortController().signal);
+      yield 'Here it is.';
+    }, 'chat', undefined, [imageModule]);
+    const dispatch = vi.spyOn(app.workspaceCommands, 'execute');
+    const reply = (await turn()).at(-1)!;
+    expect(reply.name).toBe('done');
+    expect(reply.data.blocks).toMatchObject([{ type: 'view', data: { imageArtifactId: artifactId } }]);
+    const headers = { authorization: 'Bearer a.b.c' };
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7', headers });
+    expect(history.json().messages[1].blocks).toEqual(reply.data.blocks);
+    expect(history.body).not.toContain('sig=');
+    const reopen = () => app.inject({ method: 'GET', url: '/factory/workspace-artifacts/images/' + artifactId, headers });
+    const first = await reopen();
+    const next = await reopen();
+    expect([first.statusCode, next.statusCode]).toEqual([200, 200]);
+    expect(next.json().url).not.toBe(first.json().url);
+    expect(readUrl).toHaveBeenLastCalledWith(artifactId, app.ownerObjectId, expect.any(AbortSignal));
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it('saves two generated apps inline with their revisions and retains them after another turn', async () => {
     const artifacts = { create: async (_owner: string, title: string) => ({ id: randomUUID(), title }),
       update: async (id: string) => ({ id, title: 'First, edited', version: 2 }) };

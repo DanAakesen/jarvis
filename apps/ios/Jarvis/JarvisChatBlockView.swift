@@ -152,6 +152,10 @@ struct JarvisChatBlockView<Lead: View>: View {
             } else {
                 unsupported
             }
+        case .imageArtifact(let id):
+            if let runtime {
+                ChatImageArtifact(id: id, title: block.title, language: language, runtime: runtime)
+            } else { unsupported }
         case .unsupported:
             unsupported
         }
@@ -214,7 +218,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 header: [text(.blockFieldHeader), text(.blockValueHeader)],
                 rows: forecast.dataRows(labels: labels, dateText: date, locale: locale, missing: text(.blockMissing))
             )
-        case .view, .unsupported:
+        case .view, .imageArtifact, .unsupported:
             return nil
         }
     }
@@ -236,6 +240,50 @@ struct JarvisChatBlockView<Lead: View>: View {
 
     private func text(_ key: JarvisChatLocalizationKey) -> String {
         JarvisChatLocalization.string(key, language: language)
+    }
+}
+
+private struct ChatImageArtifact: View {
+    let id: String
+    let title: String
+    let language: JarvisAppLanguage
+    let runtime: WorkspaceRuntime
+    @State private var url: URL?
+    @State private var failed = false
+    @State private var retry = 0
+
+    var body: some View {
+        Group {
+            if let url {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFit().accessibilityLabel(title)
+                    case .failure: retryButton
+                    default: loading
+                    }
+                }
+            } else if failed { retryButton }
+            else { loading }
+        }
+        .task(id: "\(id)-\(retry)") {
+            url = nil
+            failed = false
+            do { url = try await runtime.imageArtifactURL(id: id) }
+            catch { if !Task.isCancelled { failed = true } }
+        }
+    }
+
+    private var loading: some View {
+        JarvisLoadingView(title: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
+            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+    }
+
+    private var retryButton: some View {
+        VStack {
+            Text(JarvisWorkspaceLocalization.string(.imageUnavailable, language: language))
+            JarvisLabelledButton(title: JarvisWorkspaceLocalization.string(.retry, language: language)) { retry += 1 }
+        }
     }
 }
 

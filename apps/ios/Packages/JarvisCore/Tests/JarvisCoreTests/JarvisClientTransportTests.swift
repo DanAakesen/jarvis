@@ -551,6 +551,27 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(body["path"], "Personal/Health/Gym log/2026-11-16-1000-legs.md")
     }
 
+    func testReopeningSavedImageResolvesANewOwnerURLAndRejectsAnotherStorageHost() async throws {
+        let id = "13fce7d7-065f-4b24-abdb-55198659207b"
+        let host = "fixture.blob.core.windows.net"
+        let locations = ["https://\(host)/\(id).png?sig=one", "https://\(host)/\(id).png?sig=two",
+                         "https://other.blob.core.windows.net/\(id).png?sig=three"]
+        let transport = FakeHTTPTransport(locations.map { location in
+            .response(jsonResponse(status: 200, body: ["url": location, "trustedBlobHost": host]))
+        })
+        let client = JarvisWorkspaceClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "session.fixture.token")))
+        let first = try await client.imageArtifactURL(id: id)
+        let reopened = try await client.imageArtifactURL(id: id)
+        XCTAssertEqual(first.absoluteString, locations[0])
+        XCTAssertEqual(reopened.absoluteString, locations[1])
+        do {
+            _ = try await client.imageArtifactURL(id: id)
+            XCTFail("Accepted another storage host")
+        } catch JarvisWorkspaceClientError.invalidResponse {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), Array(repeating: "/api/factory/workspace-artifacts/images/\(id)", count: 3))
+    }
+
     private func makeClient(
         transport: FakeHTTPTransport,
         tokenStore: FakeTokenStore = FakeTokenStore(),

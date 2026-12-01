@@ -103,6 +103,16 @@ function validReplyToTurnId(value: unknown): value is string {
   return typeof value === 'string' && /^[1-9]\d{0,18}$/u.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n;
 }
 
+function restoreArchivedImage(block: ChatBlock, trustedHost?: string): ChatBlock {
+  if (!trustedHost || block.type !== 'voice-window' || !('view' in block.data)) return block;
+  const { view } = block.data;
+  if (view.renderer !== 'image' || view.source.id !== 'image_generation' || view.data.images.length !== 1) return block;
+  const url = new URL(view.data.images[0]!.url);
+  if (url.hostname !== trustedHost) return block;
+  const imageId = /\/workspace-images\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.(?:png|webp|jpe?g)$/iu.exec(url.pathname)?.[1];
+  return imageId ? { ...block, data: { imageArtifactId: imageId } } : block;
+}
+
 function messageFromRow(row: MessageRow): ConversationMessage {
   let visualContext;
   let replyToTurnId: string | undefined;
@@ -114,7 +124,7 @@ function messageFromRow(row: MessageRow): ConversationMessage {
     if (row.role === 'jarvis' && Array.isArray(metadata?.blocks)) {
       const trustedBlobHost = trustedBlobHostFromEnvironment();
       blocks = metadata.blocks.filter((block): block is ChatBlock =>
-        isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {}));
+        isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})).map(block => restoreArchivedImage(block, trustedBlobHost));
     }
   } catch { /* Ignore malformed legacy metadata. */ }
   return {
@@ -344,7 +354,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       .input('channel', sql.NVarChar(16), channel)
       .input('turnId', sql.BigInt, BigInt(turnId))
       .input('owner', sql.UniqueIdentifier, owner)
-      .input('artifactId', sql.UniqueIdentifier, block.data.view.renderer === 'html-app' ? block.data.view.data.artifactId : null)
+      .input('artifactId', sql.UniqueIdentifier, 'view' in block.data && block.data.view.renderer === 'html-app' ? block.data.view.data.artifactId : null)
       .input('requestedVersion', sql.Int, block.artifactVersion ?? null)
       .input('sourceItemId', sql.NVarChar(128), sourceItemId)
       .input('title', sql.NVarChar(200), block.title)

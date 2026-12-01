@@ -114,6 +114,9 @@ export function createChatBlockValidator(isGeneratedView) {
         !chatBlockTypes.includes(value.type) || !text(value.title, 200) || !text(value.summary, 1_000) ||
         !validSource(value.source, stored)) return false;
     if (window) {
+      if (isObject(value.data) && onlyKeys(value.data, ['imageArtifactId']) && idPattern.test(value.data.imageArtifactId)) {
+        return value.artifactVersion === undefined;
+      }
       // Server-stamped windows keep their data and artifact references without live tool controls.
       return isObject(value.data) && onlyKeys(value.data, ['view']) &&
         isGeneratedView(value.data.view, options) && !value.data.view.actions?.length &&
