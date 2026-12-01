@@ -35,7 +35,7 @@ struct JarvisGymWorkoutsWidget: Widget {
 struct JarvisGymMediumWidget: Widget {
     var body: some WidgetConfiguration {
         homeWidget(.gymMedium, name: .displayNameGym, family: .systemMedium) { JarvisGymMediumWidgetView(entry: $0).padding(16) }
-            .description(JarvisHealthLocalization.string(.bodyTrend, language: .default) + " · " + JarvisHealthLocalization.string(.thirtyDays, language: .default))
+            .description("See 30-day body trends, daily steps, and workouts and workout kcal for the last seven days.")
     }
 }
 

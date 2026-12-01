@@ -172,7 +172,8 @@ export const healthGroup: GroupFactory = (context): ConformanceGroup => {
     health_show: [
       query('sleep as a table', { source: sources.sleep, startDate: weekAgo, endDate: day }, (result) => expect(result.view).toMatchObject({ renderer: 'table' })),
       query('sleep as a chart', { source: sources.sleep, startDate: weekAgo, endDate: day, display: 'chart' }, (result) => expect(result.view).toMatchObject({ renderer: 'chart' })),
-      query('the same sleep chart again refreshes the view', { source: sources.sleep, startDate: weekAgo, endDate: day, display: 'chart' }, (result) => expect(result.view).toMatchObject({ operation: 'refreshed' })),
+      query('showing the sleep chart again uses the same Chat window', { source: sources.sleep, startDate: weekAgo, endDate: day, display: 'chart' },
+        (result) => expect(result.view).toMatchObject({ viewId: 'daily-sleep-chart', operation: 'attached' })),
       query('steps as a chart', { source: sources.metrics, startDate: weekAgo, endDate: day, metric: 'step_count', display: 'chart' }, (result) => expect(result.view).toMatchObject({ renderer: 'chart' })),
       query('workouts as a table', { source: sources.workouts, startDate: fortnightAgo, endDate: day }, (result) => expect(result.view).toMatchObject({ renderer: 'table' })),
       query('daily calories as a chart', { source: sources.days, startDate: weekAgo, endDate: day, metric: 'energy_kcal', display: 'chart' }, (result) => expect(result.view).toMatchObject({ renderer: 'chart' })),

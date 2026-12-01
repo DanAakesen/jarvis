@@ -120,10 +120,15 @@ test('Apple Maps history stores the original lookup; a route or result cannot en
   assert.equal(isWorkspaceSnapshot({ windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true } }), true);
 });
 
-test('only a stored Voice window may carry its validated chart snapshot without live actions', () => {
+test('only stored windows can carry server-owned snapshots and versioned HTML references', () => {
   const block = { ...list, type: 'voice-window', data: { view: { ...list.data.view, renderer: 'chart',
     data: { kind: 'line', series: [{ name: 'Temperature', points: [{ x: '12:00', y: 9 }] }] } } } };
   assert.equal(isChatBlock(block), true);
   assert.equal(isChatBlock(withoutStamp(block), { stored: false }), false);
   assert.equal(isChatBlock({ ...block, data: { view: { ...block.data.view, actions: [{ type: 'close-window' }] } } }), false);
+  const html = { ...list, windowId: 'html-first', artifactVersion: 2, data: { view: { ...list.data.view,
+    renderer: 'html-app', source: { id: 'html_generation', status: 'complete' }, data: { artifactId: id } } } };
+  assert.equal(isChatBlock(html), true);
+  assert.equal(isChatBlock(withoutStamp(html), { stored: false }), false);
+  assert.equal(isChatBlock({ ...html, artifactVersion: 0 }), false);
 });

@@ -5,38 +5,12 @@ import WidgetKit
 struct WatchEntry: TimelineEntry {
     var date: Date
     var health: WatchHealthSnapshot?
-    var current: Bool
     var dashboard: WatchDashboardSnapshot? = nil
     var dashboardStale = false
-    /// Steps have their own age: the Watch reads them itself, independent of the iPhone push.
-    var stepsCurrent: Bool { health?.stepsAreCurrent(at: date) == true }
 }
 
 enum WatchComplicationKind {
     static let steps = "jarvis.watch.health"
-}
-
-struct WatchSnapshotAge: View {
-    let date: Date
-    var body: some View {
-        (Text("Saved") + Text(" ") + Text(date, style: .relative))
-            .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
-    }
-}
-
-struct WatchComplicationWithAge<Content: View>: View {
-    let date: Date?
-    let content: Content
-    init(date: Date?, @ViewBuilder content: () -> Content) {
-        self.date = date
-        self.content = content()
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            content
-            if let date { WatchSnapshotAge(date: date) }
-        }
-    }
 }
 
 struct WatchMacroBar: View {
@@ -269,6 +243,35 @@ struct WatchNutritionComplicationView: View {
     }
 }
 
+struct WatchProteinLeftComplicationView: View {
+    let entry: WatchEntry
+
+    var body: some View {
+        let remaining = entry.dashboard?.nutrition?.proteinRemaining(at: entry.date, calendar: .current)
+        ZStack {
+            Circle().strokeBorder(.secondary.opacity(0.35), lineWidth: 3)
+            if let remaining, remaining.fraction > 0 {
+                Circle().inset(by: 1.5)
+                    .trim(from: 0, to: CGFloat(remaining.fraction))
+                    .stroke(WatchStyle.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .widgetAccentable()
+            }
+            Text(remaining.map { ($0.isUpperBound ? "≤" : "") + $0.grams.formatted() + "g" } ?? "—")
+                .font(.system(.headline, design: .rounded, weight: .semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.55).padding(5)
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Protein left")
+        .accessibilityValue(Text(remaining.map {
+            if $0.grams == 0 { return "Daily goal reached" }
+            return ($0.isUpperBound ? "Up to " : "") + $0.grams.formatted() + " grams remaining today"
+        } ?? "Unavailable for today"))
+        .privacySensitive()
+    }
+}
+
 struct WatchHomeComplicationView: View {
     let entry: WatchEntry
     var body: some View {
@@ -349,15 +352,11 @@ struct WatchHealthView: View {
                 values: health?.steps == nil ? [] : health?.cumulativeSteps ?? [],
                 goal: health?.stepGoal
             ).frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !entry.stepsCurrent, let health { WatchSnapshotAge(date: health.stepsAsOf) }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(health?.steps != nil
             ? "Daily steps \(number(health?.steps)), target \(number(health?.stepGoal))."
             : "Steps unavailable. Open Jarvis on iPhone.")
-        .accessibilityValue(!entry.stepsCurrent && health != nil
-                            ? Text("Saved") + Text(" ") + Text(health!.stepsAsOf, style: .relative)
-                            : Text(""))
     }
 }
 struct WatchStepsChart: View {

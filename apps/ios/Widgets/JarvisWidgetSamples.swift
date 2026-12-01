@@ -90,7 +90,7 @@ enum JarvisWidgetSamples {
         case .empty: entry.composition = .empty
         case .offline: entry.composition = .offline
         case .error: entry.composition = .error
-        case .content(_, let stale):
+        case .content(let data, let stale):
             func series(_ values: [Double]) -> [JarvisWidgetComposition.Point] {
                 values.enumerated().map { index, value in .init(day: index * 29 / (values.count - 1), value: value) }
             }
@@ -98,7 +98,9 @@ enum JarvisWidgetSamples {
                 weight: series([74.2, 74.0, 74.1, 73.9, 74.0, 73.7, 73.8, 73.6]),
                 leanMass: series([56.7, 56.9, 56.8, 57.0, 57.1, 57.0, 57.2, 57.3]),
                 bodyFat: series([23.4, 23.1, 23.3, 22.9, 23.0, 22.7, 22.5, 22.1])), isStale: stale)
-            entry.dayActivity = .init(steps: 6840, workouts: 2, workoutKcal: 310)
+            entry.rollingActivity = .init(dailySteps: data.dailySteps.map { Optional($0) },
+                                          workouts: 4, workoutKcal: 1240)
+            entry.staleRollingActivityAt = stale ? data.generatedAt : nil
         }
         return entry
     }

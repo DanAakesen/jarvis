@@ -117,7 +117,12 @@ export function createMcpClient(options: {
         ...(turnOptions.wake ? { brain: { runId: 'conformance-wake', sent: [], wrote: [], looked: [] } } : {}),
         ...(turnOptions.activation ? { activation: turnOptions.activation } : {}),
       });
-      return { grant, close: () => { registry.close(grant.turn); controller.abort(); } };
+      return { grant, close() {
+        registry.close(grant.turn);
+        // The real chat consumes the reply blocks when its turn ends. The tool-door fixture has no reply writer.
+        app.chatBlocks.discard(options.sessionId);
+        controller.abort();
+      } };
     },
     async find(turn, query) {
       const answer = await rpc('tools/call', { name: 'find_tools', arguments: { turn: turn.grant.turn, query } });

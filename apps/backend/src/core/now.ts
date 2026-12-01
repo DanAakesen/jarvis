@@ -260,7 +260,7 @@ export function registerNowRoutes(app: FastifyInstance) {
     return { dismissed };
   });
 
-  app.get('/now/events', async (request, reply) => {
+  app.get<{ Querystring: { client?: string } }>('/now/events', async (request, reply) => {
     const principal = request.principal;
     if (!principal || principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
@@ -322,6 +322,9 @@ export function registerNowRoutes(app: FastifyInstance) {
     });
     response.flushHeaders();
     const viewValidation = generatedViewValidationOptions(app);
+    // Older web bundles also identify their fetch through browser-supplied headers.
+    const browser = request.query.client === 'browser' || typeof request.headers.origin === 'string' ||
+      typeof request.headers['sec-fetch-mode'] === 'string';
     const workspaceConnection = app.workspaceCommands.connect(principal.objectId, (event, data) => {
       const candidate = { event, data };
       if (!isNowSseEvent(candidate, viewValidation)) return false;
@@ -329,7 +332,7 @@ export function registerNowRoutes(app: FastifyInstance) {
       const frame = formatSseEvent(workspaceEvent);
       if (response.writableLength + Buffer.byteLength(frame) > 1024 * 1024) return false;
       return writeSseEvent(response, workspaceEvent);
-    });
+    }, browser);
     closeWorkspace = workspaceConnection.close;
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready = {

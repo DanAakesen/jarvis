@@ -572,7 +572,7 @@ export function createRecipeFake(): RecipeStore {
 export const tabWindows = { chart: 'spending-chart', notes: 'weekly-notes' } as const;
 
 /**
- * One signed-in browser tab, attached the way the production WebSocket attaches one. It reports a layout snapshot and
+ * A signed-in browser tab and native phone, attached through the workspace event stream. The browser reports a layout and
  * acknowledges every command as applied, as the page does, so a command succeeds only because a tab said so.
  */
 export function createWorkspaceTabFake(context: ConformanceContext): WorkspaceCommandBroker {
@@ -583,7 +583,7 @@ export function createWorkspaceTabFake(context: ConformanceContext): WorkspaceCo
       queueMicrotask(() => { broker.acknowledge(context.owner, connection.sessionId, commandId, true); });
     }
     return true;
-  });
+  }, true);
   const snapshot: WorkspaceSnapshot = {
     windows: [
       { viewId: tabWindows.chart, title: 'Spending this month', state: 'open', placement: 'auto', front: true, content: 'Groceries 3,200 DKK; Transport 650 DKK; Dining out 1,150 DKK.' },

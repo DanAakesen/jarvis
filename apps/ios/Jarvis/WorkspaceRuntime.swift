@@ -236,6 +236,11 @@ final class WorkspaceRuntime: ObservableObject {
         return try await workspaceClient.htmlArtifact(id: id, version: version)
     }
 
+    func imageArtifactURL(id: String) async throws -> URL {
+        guard let workspaceClient else { throw JarvisWorkspaceClientError.invalidResponse }
+        return try await workspaceClient.imageArtifactURL(id: id)
+    }
+
     func canPerform(_ action: GeneratedViewAction) -> Bool {
         switch action {
         case .openRoute(let route):

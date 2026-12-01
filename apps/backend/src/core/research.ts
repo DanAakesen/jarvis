@@ -16,6 +16,7 @@ import {
 import { parse } from 'parse5';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { BackendModule } from '../modules.js';
+import { chatWindowTurn, deliverChatWindow } from './chat-blocks.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { defaultSettings, readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
@@ -322,9 +323,11 @@ function workspaceCommand(
   return { commandId: randomUUID(), operation, viewId, view };
 }
 
+type PublishResearchWindow = (command: ReturnType<typeof workspaceCommand>, signal: AbortSignal, artifactVersion?: number) => Promise<unknown>;
+
 async function sendProgress(
   app: FastifyInstance,
-  ownerId: string,
+  publish: PublishResearchWindow,
   viewId: string,
   windowTitle: string,
   searches: readonly SearchProgress[],
@@ -341,7 +344,7 @@ async function sendProgress(
   if (!isWorkspaceCommand(command, generatedViewValidationOptions(app))) {
     throw new ToolFailure('Research progress did not pass workspace validation.');
   }
-  await app.workspaceCommands.execute(ownerId, command, signal);
+  await publish(command, signal);
 }
 
 function reportRequest(
@@ -372,6 +375,10 @@ export function createHtmlResearchModule(
         const topic = safeTopic(input.topic);
         const windowTitle = researchWindowTitle(input.title, topic);
         const ownerId = request.server.ownerObjectId;
+        const turn = await chatWindowTurn(request);
+        const publish: PublishResearchWindow = (command, windowSignal, version) => turn
+          ? deliverChatWindow(request.server, turn.sessionId, command, windowSignal, version, turn.messageId)
+          : request.server.workspaceCommands.execute(ownerId, command, windowSignal);
         if (!workspaceItems) throw new ToolFailure('Research result storage is unavailable.');
         if (!request.agentPrincipal &&
             request.principal?.objectId.toLowerCase() !== ownerId.toLowerCase()) {
@@ -412,7 +419,7 @@ export function createHtmlResearchModule(
             throw new ToolFailure('Research progress did not pass workspace validation.');
           }
           // The persisted job owns the research; losing its progress window must not stop it.
-          await request.server.workspaceCommands.execute(ownerId, initialCommand, signal).catch(() => undefined);
+          await publish(initialCommand, signal).catch(() => undefined);
         } catch (error) {
           job.done = true;
           await tracker.fail('Research could not be started. Try again shortly.');
@@ -429,7 +436,7 @@ export function createHtmlResearchModule(
           try {
             // Progress windows are best effort: a tab that misses one update must not stop the research.
             const progress = (status: 'running' | 'writing' = 'running') => sendProgress(
-              app, ownerId, viewId, windowTitle, searches, sources(), jobSignal, status,
+              app, publish, viewId, windowTitle, searches, sources(), jobSignal, status,
             )
               .catch(() => { jobSignal.throwIfAborted(); });
             for (const [index, search] of searches.entries()) {
@@ -514,10 +521,10 @@ export function createHtmlResearchModule(
             notifyCompletion(announceCompletion, { status: 'complete', summary: result.spokenSummary });
             let deliveryError: unknown;
             try {
-              await app.workspaceCommands.execute(ownerId, command, jobSignal);
+              await publish(command, jobSignal, 1);
             } catch (error) {
               deliveryError = error;
-              if (error instanceof ToolRefusal && app.workspaceCommands.isConnected(ownerId)) {
+              if (!turn && error instanceof ToolRefusal && app.workspaceCommands.isConnected(ownerId)) {
                 try {
                   await app.workspaceCommands.execute(ownerId, workspaceCommand('create', viewId, view), jobSignal);
                   deliveryError = undefined;
@@ -539,7 +546,7 @@ export function createHtmlResearchModule(
               await tracker.fail(reason);
               await sendProgress(
                 app,
-                ownerId,
+                publish,
                 viewId,
                 windowTitle,
                 searches,
@@ -555,7 +562,7 @@ export function createHtmlResearchModule(
             job.done = true;
           }
         }).catch(() => undefined);
-        return { jobId: tracker.jobId, message: 'Research has started. The workspace window will show progress and the completed report.' };
+        return { jobId: tracker.jobId, message: turn ? 'Research has started. Its window in Chat will update with the completed report.' : 'Research has started. The workspace window will show progress and the completed report.' };
   };
   return {
     id: 'html-research',

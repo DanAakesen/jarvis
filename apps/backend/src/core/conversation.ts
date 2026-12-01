@@ -1005,8 +1005,8 @@ return {
             if (interrupted) {
               throw new Error('Chat turn was interrupted without a steering message');
             }
-            if (!partial.trim()) throw new EmptyReplyError();
             const replyBlocks = app.chatBlocks.take(sessionId);
+            if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError();
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
             }

@@ -59,10 +59,18 @@ public enum JarvisWidgetBuilder {
             calories: Int(thisWeek.reduce(0) { $0 + ($1.calories ?? 0) }.rounded()),
             weeks: weeks
         )
-        let sessions = workouts.filter { $0.date >= today && $0.date <= now }
-        let energy = sessions.compactMap(\.calories)
-        data.dayActivity = .init(steps: dailySteps[today], workouts: sessions.count,
-                                 workoutKcal: energy.count == sessions.count ? Int(energy.reduce(0, +).rounded()) : nil)
+        let recent = workouts.filter { $0.date >= (days.first ?? today) && $0.date <= now }
+        let byDay = Dictionary(grouping: recent) { calendar.startOfDay(for: $0.date) }
+        data.activityDays = days.map { day in
+            let sessions = byDay[day] ?? []
+            let energy = sessions.compactMap(\.calories)
+            return .init(steps: dailySteps[day], workouts: sessions.count,
+                         workoutKcal: energy.count == sessions.count ? energy.reduce(0, +) : nil)
+        }
+        if let current = data.activityDays?.last {
+            data.dayActivity = .init(steps: current.steps, workouts: current.workouts,
+                                     workoutKcal: current.workoutKcal.map { Int($0.rounded()) })
+        }
         return data
     }
 

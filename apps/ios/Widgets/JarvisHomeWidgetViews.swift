@@ -2,10 +2,6 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private func freshness(_ data: JarvisHomeWidgetData, stale: Bool, language: JarvisAppLanguage) -> String? {
-    stale ? JarvisWidgetFormat.updated(data.generatedAt, language: language) : nil
-}
-
 /// The Now phrase beside the orb: the approvals needed, runs in progress or "All quiet". Uses the primary accent when Dan is needed.
 private struct JarvisHomeNowPhrase: View {
     let data: JarvisHomeWidgetData
@@ -40,8 +36,8 @@ private struct JarvisHomeTile: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.vertical, 6)
         .overlay {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(isAccent ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.35), lineWidth: 1)
@@ -61,7 +57,6 @@ struct JarvisHomeSmallWidgetView: View {
                 JarvisWidgetOrb(size: 36)
                 Spacer(minLength: 0)
                 JarvisHomeNowPhrase(data: data, language: language, font: .title3)
-                JarvisWidgetFreshnessLine(text: freshness(data, stale: stale, language: language))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)
@@ -96,8 +91,6 @@ struct JarvisHomeMediumWidgetView: View {
                         isAccent: (tasks ?? 0) > 0
                     )
                 }
-                Spacer(minLength: 0)
-                JarvisWidgetFreshnessLine(text: freshness(data, stale: stale, language: language))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)
@@ -136,8 +129,6 @@ struct JarvisHomeLargeWidgetView: View {
                         rows(language: language)
                     }
                 }
-                Spacer(minLength: 0)
-                JarvisWidgetFreshnessLine(text: freshness(data, stale: stale, language: language))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)

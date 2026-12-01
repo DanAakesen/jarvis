@@ -4,6 +4,7 @@ import {
   type WorkspaceCommand,
 } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
+import { chatReplySession, deliverChatWindow } from '../../core/chat-blocks.js';
 import { generatedViewValidationOptions } from '../../core/generated-view-validation.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { resolveHealthOwner } from '../owner.js';
@@ -144,16 +145,20 @@ function parse(raw: unknown): ShowRequest {
 
 /** Refreshes the view when it is open and opens it when it is not, so asking again never stacks a duplicate. */
 async function publish(
-  request: FastifyRequest, ownerId: string, build: HealthViewBuild, signal: AbortSignal,
-): Promise<'created' | 'refreshed'> {
+  request: FastifyRequest, ownerId: string, build: HealthViewBuild, signal: AbortSignal, sessionId: string | null,
+): Promise<'created' | 'refreshed' | 'attached'> {
   const broker = request.server.workspaceCommands;
-  const command = (operation: 'create' | 'update'): WorkspaceCommand => {
-    const candidate: WorkspaceCommand = { commandId: randomUUID(), operation, viewId: build.viewId, view: build.view };
+  const command = (operation: 'create' | 'update') => {
+    const candidate: Extract<WorkspaceCommand, { operation: 'create' | 'update' }> = { commandId: randomUUID(), operation, viewId: build.viewId, view: build.view };
     if (!isWorkspaceCommand(candidate, generatedViewValidationOptions(request.server))) {
       throw new ToolFailure('The Health view did not pass workspace validation.');
     }
     return candidate;
   };
+  if (sessionId) {
+    await deliverChatWindow(request.server, sessionId, command('update'), signal);
+    return 'attached';
+  }
   try {
     await broker.execute(ownerId, command('update'), signal);
   } catch (error) {
@@ -183,7 +188,8 @@ export function healthShowTool(service: Pick<HealthQueryService, 'query'>): Jarv
       if (request.healthConnectorPrincipal) throw new ToolRefusal('Health views are for the signed-in workspace, not for external clients.');
       const { query, display, metric, workoutId } = parse(raw);
       // Refuse before reading: private data that cannot be shown should not be fetched.
-      if (!request.server.workspaceCommands.isConnected(ownerId)) {
+      const sessionId = await chatReplySession(request);
+      if (!sessionId && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace to see a Health view, or read the records with health_query and answer in words.');
       }
       const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(showDeadlineMs)]);
@@ -191,7 +197,7 @@ export function healthShowTool(service: Pick<HealthQueryService, 'query'>): Jarv
         const result = await service.query(query, request, operationSignal);
         operationSignal.throwIfAborted();
         const build = buildHealthView(result, { display, metric, workoutId });
-        const operation = await publish(request, ownerId, build, operationSignal);
+        const operation = await publish(request, ownerId, build, operationSignal, sessionId);
         // A late success after the abort or the deadline must not look like one.
         operationSignal.throwIfAborted();
         return { view: { viewId: build.viewId, operation, ...build.receipt }, result };

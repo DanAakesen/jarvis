@@ -16,14 +16,20 @@ retain the `daily` namespace.
   on the requested Copenhagen calendar day. Relative dates use the original request.
   A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
   Estimates show the assumed portion, nutrients and date. Dan can approve in his own
-  words, revise the portion or decline. Approval after midnight keeps the requested
-  meal date. Retrying the same message returns the same meal.
+  words, revise the portion or decline. Chat and Voice can recover an estimate shown
+  in an earlier assistant message. They use its displayed nutrient totals and apply
+  a requested meal slot, day or time in the same save. A changed portion gets a revised
+  estimate. Approval after midnight keeps the requested meal date unless Dan changes it.
+  When a newer conversation offer is accepted, it supersedes an unanswered draft for
+  an earlier meal. Retrying the same message returns the same meal.
 - `health_food_review` looks up components and handles estimates, corrections
   and deletion. Lookup never writes. For a requested reference-based estimate,
   the server resolves the components and derives the nutrients again; it does
   not accept model-supplied reference totals. A changed identity, preparation
   or quantity needs a fresh lookup. Corrections and deletions require the
-  exact owned entry and its current revision. Deletion retains a tombstone.
+  exact owned entry and its current revision. Chat and Voice can identify the entry
+  from a recent receipt or meal history and ask which meal Dan means if several match.
+  An edit preserves untouched fields. Deletion retains a tombstone.
 - `health_saved_food` reads or changes owned favourites, plans and preferences.
   The server resolves plan slots from owned favourites and snapshots them.
   Saving a favourite or plan does not log intake. These tools do not export to

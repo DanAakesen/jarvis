@@ -92,7 +92,7 @@ struct GeneratedViewContent: View {
     var artifactVersion: Int? = nil
     var voiceHTMLHeight: CGFloat? = nil
     var isInlineChat = false
-    var chatVisualExpanded = false
+    var fullScreenHTML = false
     let onAction: (GeneratedViewAction) -> Void
 
     var body: some View {
@@ -146,7 +146,7 @@ struct GeneratedViewContent: View {
                 artifactVersion: artifactVersion,
                 voiceHeight: voiceHTMLHeight,
                 isInlineChat: isInlineChat,
-                chatVisualExpanded: chatVisualExpanded,
+                fullScreen: fullScreenHTML,
                 revision: voiceHTMLHeight == nil ? nil : envelope.source.updatedAt
             )
         case .knowledgeGraph(let envelope):

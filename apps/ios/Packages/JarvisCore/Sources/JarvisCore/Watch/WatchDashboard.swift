@@ -94,6 +94,13 @@ public struct WatchBodyFatPoint: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct WatchProteinRemaining: Equatable, Sendable {
+    public let grams: Double
+    /// Progress toward the saved daily protein goal, from zero to one.
+    public let fraction: Double
+    public let isUpperBound: Bool
+}
+
 public struct WatchNutritionSnapshot: Codable, Equatable, Sendable {
     public var date: String
     public var updatedAt: Date?
@@ -141,6 +148,15 @@ public struct WatchNutritionSnapshot: Codable, Equatable, Sendable {
                   fatGoalGrams: fatGoalGrams, proteinGoalGrams: proteinGoalGrams,
                   partialNutrients: partial, updatedAt: updatedAt, energyKcal: number("energy_kcal"))
     }
+    public func proteinRemaining(at now: Date, calendar: Calendar = .current) -> WatchProteinRemaining? {
+        guard date == JarvisTodayTaskLists.dayKey(now, calendar: calendar),
+              let goal = Self.goal(proteinGoalGrams), let logged = Self.quantity(proteinGrams) else { return nil }
+        let remaining = max(0, goal - logged)
+        let partial = partialNutrients.contains { ["protein", "protein_grams"].contains($0.lowercased()) }
+        return WatchProteinRemaining(grams: ceil(remaining), fraction: min(logged, goal) / goal,
+                                     isUpperBound: remaining > 0 && partial)
+    }
+
     private static func quantity(_ value: Double?) -> Double? {
         value.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
     }

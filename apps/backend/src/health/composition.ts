@@ -22,7 +22,7 @@ export interface HealthCompositionOptions {
   readonly ownerObjectId: string;
   /** The vault client for Gym log copies and iPhone notes. Without it SQL saves still succeed with the copy pending. */
   readonly gymVault?: HealthGymVault;
-  readonly liftCaptureModel?: ApprovalModelPort;
+  readonly healthTextModel?: ApprovalModelPort;
 }
 
 const uuid = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/iu;
@@ -39,7 +39,7 @@ export function composeHealth(options: HealthCompositionOptions): BackendModule 
   if (!uuid.test(options.ownerObjectId)) throw new ConfigurationError('The Health owner must be a UUID');
   const { pool } = options;
   const data = { ...createHealthData(pool, options.ownerObjectId, Date.now, new FridaLookupAdapter(),
-    options.gymVault), ...(options.liftCaptureModel ? { liftCaptureModel: options.liftCaptureModel } : {}) };
+    options.gymVault), ...(options.healthTextModel ? { healthTextModel: options.healthTextModel } : {}) };
   // createHealthData applies this check to its own accessors; the two composed here get the same one.
   const owned = (request: FastifyRequest) => {
     if (resolveHealthOwner(request).toLowerCase() !== options.ownerObjectId.toLowerCase()) throw new AuthenticationDenied(403);

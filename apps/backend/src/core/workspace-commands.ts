@@ -15,7 +15,7 @@ import {
   type GeneratedView,
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
-import { archiveVoiceWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
+import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
 import { appleMapsGuidance, generatedViewValidationOptions } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isJarvisToolCall } from './tool-origin.js';
@@ -40,6 +40,7 @@ type WorkspaceEventSender = (...args: WorkspaceEventArgs) => boolean;
 interface WorkspaceConnection {
   readonly sessionId: string;
   readonly send: WorkspaceEventSender;
+  readonly browser: boolean;
   snapshot?: WorkspaceSnapshot;
   snapshotAt?: number;
 }
@@ -187,14 +188,14 @@ export class WorkspaceCommandBroker {
     return undefined;
   }
 
-  connect(ownerId: string, send: WorkspaceEventSender): { sessionId: string; close: () => void } {
+  connect(ownerId: string, send: WorkspaceEventSender, browser = false): { sessionId: string; close: () => void } {
     const sessionId = randomUUID();
     let ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections) {
       ownerConnections = new Map();
       this.connections.set(ownerId, ownerConnections);
     }
-    ownerConnections.set(sessionId, { sessionId, send });
+    ownerConnections.set(sessionId, { sessionId, send, browser });
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
   }
 
@@ -222,10 +223,16 @@ export class WorkspaceCommandBroker {
     return { lookupId, ...receipt };
   }
 
-  private async dispatch(ownerId: string, command: WorkspaceCommand, signal: AbortSignal): Promise<AppleMapsReceipt | undefined> {
+  async displayChatWindowInBrowser(ownerId: string, command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>,
+    signal: AbortSignal): Promise<void> {
+    await this.dispatch(ownerId, command, signal, true);
+  }
+
+  private async dispatch(ownerId: string, command: WorkspaceCommand, signal: AbortSignal, browserOnly = false): Promise<AppleMapsReceipt | undefined> {
     if (signal.aborted) throw new ToolFailure('Workspace command was cancelled before delivery.');
     const ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections || ownerConnections.size === 0) {
+      if (browserOnly) return;
       throw new ToolRefusal(command.target === 'desktop' || command.target === 'phone'
         ? `No ${command.target} workspace is connected. Connected devices: none.`
         : 'No active signed-in workspace is connected.');
@@ -258,11 +265,12 @@ export class WorkspaceCommandBroker {
         ? connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true &&
           (!needsNearest || connection.snapshot.device.appleMapsNearest === true) &&
           (!needsNearby || connection.snapshot.device.appleMapsNearby === true) && (!prior || prior.sessionIds.has(connection.sessionId))
-        : (!mapSession || mapSession.has(connection.sessionId)) &&
+        : (!browserOnly || connection.browser) && (!mapSession || mapSession.has(connection.sessionId)) &&
           (target === 'active' || target === 'all' || connection.snapshot?.device?.kind === target));
     const latest = this.latestConnection(candidates);
     const recipients = target === 'all' ? candidates : latest ? [latest] : [];
     if (!recipients.length) {
+      if (browserOnly) return;
       if (selection) return { matches: 0, reason: 'expired_lookup' };
       if (needsNearest) throw new ToolRefusal('Open an updated Jarvis iPhone app to find the closest matching business.');
       if (needsNearby) throw new ToolRefusal('Open an updated Jarvis iPhone app to check nearby places.');
@@ -632,6 +640,16 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
     if (input.operation === 'navigate' && (input.page === 'daily' || input.page === 'health') &&
         request.server.jarvisTools.get('health_query')?.moduleId !== 'health') {
       throw new ToolRefusal('Health services are not enabled. No page was opened.');
+    }
+    if ((input.operation === 'create' || input.operation === 'update') && input.target !== 'desktop' && input.target !== 'all') {
+      const sessionId = await chatReplySession(request);
+      if (sessionId) {
+        const view = input.view;
+        const version = view.renderer === 'html-app'
+          ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(view.data.artifactId, request.server.ownerObjectId, signal))?.version
+          : undefined;
+        return { type: 'generated-view', view, ...await deliverChatWindow(request.server, sessionId, input, signal, version) };
+      }
     }
     await request.server.workspaceCommands.execute(request.server.ownerObjectId, input, signal);
     if (input.operation === 'create' || input.operation === 'update' ||

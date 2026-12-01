@@ -9,6 +9,8 @@ import { validateHtmlApp } from './html-artifact-validation.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
+import { chatReplySession, deliverChatWindow } from './chat-blocks.js';
+import { offlineWeatherPlace } from './weather-places.js';
 
 const requestTimeoutMs = 8_000;
 /** One try may use at most this much of the overall budget, so a stalled connection leaves room for a second try. */
@@ -101,7 +103,7 @@ class WeatherFetchError extends Error {
 
 /** The ToolFailure the agent sees; it names the safe cause and remembers the outcome for the report log. */
 class WeatherProviderFailure extends ToolFailure {
-  constructor(message: string, readonly outcome: FailureOutcome) {
+  constructor(message: string, readonly outcome: FailureOutcome, readonly transient: boolean) {
     super(message);
   }
 }
@@ -121,7 +123,7 @@ function providerFailure(phase: FetchPhase, failure: WeatherFetchError, attempts
     too_large: `The weather provider's answer was too large at the ${step} step.`,
     invalid: `The weather provider's answer could not be read at the ${step} step.`,
   };
-  return new WeatherProviderFailure(messages[failure.outcome], failure.outcome);
+  return new WeatherProviderFailure(messages[failure.outcome], failure.outcome, retryable(failure));
 }
 
 function retryable(failure: WeatherFetchError): boolean {
@@ -318,7 +320,32 @@ function reportHtml(report: WeatherReport): string {
     `<td>${day.precipitationProbabilityPercent}%</td></tr>`,
   ).join('');
   const location = `${report.location.name}${report.location.country ? `, ${report.location.country}` : ''}`;
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Weather in ${escapeHtml(report.location.name)}</title><style>body{font:16px system-ui,sans-serif;margin:2rem auto;max-width:56rem;padding:0 1rem;color:#20242a}h1{font-size:2rem}table{border-collapse:collapse;width:100%}th,td{padding:.65rem;text-align:left;border-bottom:1px solid #ccd0d5}caption{text-align:left;padding:.5rem 0}small{color:#59616b}</style></head><body><main><h1>Weather in ${escapeHtml(location)}</h1><p>${escapeHtml(report.current.conditions)} · ${report.current.temperatureC}°C, feels like ${report.current.feelsLikeC}°C</p><p>Humidity ${report.current.humidityPercent}% · Wind ${report.current.windSpeedKmh} km/h · Precipitation ${report.current.precipitationMm} mm</p><table><caption>Day-by-day forecast</caption><thead><tr><th>Date</th><th>Conditions</th><th>High</th><th>Low</th><th>Rain chance</th></tr></thead><tbody>${rows}</tbody></table><p><small>Local time: ${escapeHtml(report.current.time)}${report.timeZone ? ` (${escapeHtml(report.timeZone)})` : ''}. Weather data by Open-Meteo.</small></p></main></body></html>`;
+  const title = `Weather in ${escapeHtml(report.location.name)}`;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title><style>
+  :root { color-scheme: light dark; }
+  html, body { background: transparent; }
+  body { margin: 0; color: var(--jarvis-text, CanvasText); font: 1rem/1.45 system-ui, sans-serif; }
+  main { max-width: 56rem; margin-inline: auto; padding: 1rem; }
+  h1, p { margin: 0 0 .65rem; }
+  h1 { font-size: 1.5rem; }
+  .current { font-size: 1.25rem; font-weight: 650; }
+  .days { overflow-x: auto; margin-block: 1.25rem .75rem; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  caption, th, td { text-align: start; }
+  caption { font-weight: 650; }
+  th, td { padding: .5rem .35rem; border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
+  th:first-child, td:first-child { padding-inline-start: 0; }
+  th, small { color: var(--jarvis-muted, GrayText); }
+</style></head><body><main data-jarvis-document-root>
+<h1 data-jarvis-standalone-title>Weather forecast</h1>
+<p>${escapeHtml(location)}</p>
+<p class="current">${escapeHtml(report.current.conditions)} · ${report.current.temperatureC}°C, feels like ${report.current.feelsLikeC}°C</p>
+<p>Humidity ${report.current.humidityPercent}% · Wind ${report.current.windSpeedKmh} km/h · Precipitation ${report.current.precipitationMm} mm</p>
+<div class="days"><table><caption>Day-by-day forecast</caption><thead><tr><th>Date</th><th>Conditions</th><th>High</th><th>Low</th><th>Rain chance</th></tr></thead><tbody>${rows}</tbody></table></div>
+<p><small>Local time: ${escapeHtml(report.current.time)}${report.timeZone ? ` (${escapeHtml(report.timeZone)})` : ''}. Weather data by Open-Meteo.</small></p>
+</main></body></html>`;
 }
 
 function statusView(title: string, value: string): GeneratedView {
@@ -368,7 +395,7 @@ interface PhaseLog {
   startedAt: number;
   attempt?: number;
   status?: number;
-  host?: typeof phaseHosts[FetchPhase];
+  host?: typeof phaseHosts[FetchPhase] | 'natural-earth';
 }
 
 function logPhase(request: FastifyRequest, entry: PhaseLog): void {
@@ -392,6 +419,7 @@ export function createWeatherModule(
   const timing: WeatherTiming = {
     requestTimeoutMs, attemptTimeoutMs, minRetryMs, homeLookupTimeoutMs, ...timingOverrides,
   };
+  const namedPlaces = new Map<string, { place: WeatherPlace; expiresAt: number }>();
   const jobs = new Map<AbortController, Promise<void>>();
 
   function startBudget(caller: AbortSignal): WeatherBudget {
@@ -400,7 +428,7 @@ export function createWeatherModule(
 
   // One transparent retry for a stalled or briefly failing provider; the overall budget never grows.
   async function requestJson(
-    phase: FetchPhase, url: URL, budget: WeatherBudget, maxBytes: number, request: FastifyRequest,
+    phase: FetchPhase, url: URL, budget: WeatherBudget, maxBytes: number, request: FastifyRequest, attempts = maxAttempts,
   ): Promise<unknown> {
     for (let attempt = 1; ; attempt += 1) {
       budget.caller.throwIfAborted();
@@ -435,7 +463,7 @@ export function createWeatherModule(
         phase, outcome: failure.outcome, attempt, startedAt, host: phaseHosts[phase],
         ...(failure.status === undefined ? {} : { status: failure.status }),
       });
-      if (attempt >= maxAttempts || !retryable(failure) || budget.endsAt - performance.now() < timing.minRetryMs) {
+      if (attempt >= attempts || !retryable(failure) || budget.endsAt - performance.now() < timing.minRetryMs) {
         throw providerFailure(phase, failure, attempt);
       }
     }
@@ -477,18 +505,34 @@ export function createWeatherModule(
       }
       return home.place;
     }
+    budget.caller.throwIfAborted();
+    const cacheKey = inputLocation.trim().normalize('NFC').toLowerCase();
+    const cached = namedPlaces.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.place;
+    const fallback = offlineWeatherPlace(inputLocation);
     const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
     url.searchParams.set('name', inputLocation);
     url.searchParams.set('count', '1');
     url.searchParams.set('language', 'en');
     url.searchParams.set('format', 'json');
-    const result = await requestJson('geocode', url, budget, geocodingResponseLimit, request);
+    let result: unknown;
+    try {
+      result = await requestJson('geocode', url, budget, geocodingResponseLimit, request, fallback ? 1 : maxAttempts);
+    } catch (error) {
+      budget.caller.throwIfAborted();
+      if (!fallback || budget.deadline.aborted || performance.now() >= budget.endsAt || !(error instanceof WeatherProviderFailure) || !error.transient) throw error;
+      logPhase(request, { phase: 'geocode', outcome: 'ok', attempt: 2, startedAt: performance.now(), host: 'natural-earth' });
+      return fallback;
+    }
     if (!isObject(result) || (result.results !== undefined && !Array.isArray(result.results))) {
       throw new ToolFailure('Open-Meteo returned an invalid place result.');
     }
     const results = Array.isArray(result.results) ? result.results : [];
     const place = results.length > 0 ? validatePlace(results[0]) : null;
     if (!place) throw new ToolRefusal(`Could not find a place named "${inputLocation}".`);
+    namedPlaces.delete(cacheKey);
+    if (namedPlaces.size >= 128) namedPlaces.delete(namedPlaces.keys().next().value!);
+    namedPlaces.set(cacheKey, { place, expiresAt: Date.now() + 7 * 86_400_000 });
     return place;
   }
 
@@ -512,6 +556,7 @@ export function createWeatherModule(
         if (!data) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
         return { ...data, issuedAt: new Date().toISOString(), confirmation: 'Forecast returned. No workspace report was opened.' };
       }
+      const sessionId = await chatReplySession(request);
       const ownerId = request.server.ownerObjectId;
       if (!workspaceItems) throw new ToolFailure('Weather result storage is unavailable.');
       const title = (location ? `Weather in ${location}` : 'Home weather forecast').slice(0, 80);
@@ -531,7 +576,7 @@ export function createWeatherModule(
       }
       let finish!: () => void;
       jobs.set(controller, new Promise<void>((resolve) => { finish = resolve; }));
-      const command = (operation: 'create' | 'update', view: GeneratedView): WorkspaceCommand => ({
+      const command = (operation: 'create' | 'update', view: GeneratedView): Extract<WorkspaceCommand, { operation: 'create' | 'update' }> => ({
         commandId: randomUUID(),
         operation,
         viewId,
@@ -545,7 +590,7 @@ export function createWeatherModule(
         }
         // Presentation is optional once the persisted job owns the work.
         const progressSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(progressTimeoutMs)]);
-        await request.server.workspaceCommands.execute(ownerId, initialCommand, progressSignal).catch(() => undefined);
+        if (!sessionId) await request.server.workspaceCommands.execute(ownerId, initialCommand, progressSignal).catch(() => undefined);
         controller.signal.throwIfAborted();
         const budget = startBudget(controller.signal);
         const jobSignal = AbortSignal.any([controller.signal, budget.deadline]);
@@ -582,9 +627,10 @@ export function createWeatherModule(
         let deliveryError: unknown;
         try {
           try {
-            await request.server.workspaceCommands.execute(ownerId, finalCommand, jobSignal);
+            if (sessionId) await deliverChatWindow(request.server, sessionId, finalCommand, jobSignal, 1);
+            else await request.server.workspaceCommands.execute(ownerId, finalCommand, jobSignal);
           } catch (error) {
-            if (!(error instanceof ToolRefusal) || !request.server.workspaceCommands.isConnected(ownerId)) throw error;
+            if (sessionId || !(error instanceof ToolRefusal) || !request.server.workspaceCommands.isConnected(ownerId)) throw error;
             await request.server.workspaceCommands.execute(
               ownerId, command('create', reportView(title, artifact.id)), jobSignal,
             );
@@ -601,7 +647,7 @@ export function createWeatherModule(
           artifactId: artifact.id,
           ...report,
           confirmation: deliveryError === undefined
-            ? 'Weather report opened in the workspace.'
+            ? sessionId ? 'Weather report attached to this reply.' : 'Weather report opened in the workspace.'
             : 'Weather report saved, but workspace delivery was not confirmed. Open it from Background work.',
         };
       } catch (error) {

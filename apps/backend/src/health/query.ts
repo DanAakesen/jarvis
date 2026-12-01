@@ -10,6 +10,7 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { AuthenticationDenied } from '../auth/verify.js';
 import { resolveHealthBrowserOwner, resolveHealthOwner } from './owner.js';
 import { HealthReadModel } from './health/read-model.js';
+import type { ReadMealLog } from './routes/meal-log.js';
 import { healthDefinitions } from './health/persistence.js';
 import { SqlHealthProcessor } from './health/processor.js';
 import { NutritionStore } from './nutrition/store.js';
@@ -286,6 +287,10 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
     : undefined;
   return {
     query: new HealthQueryService(readers, now), changes, trainingTargets, lifts, workouts, deviceSync,
+    mealLog: (request: FastifyRequest, range: Parameters<ReadMealLog>[1], signal: AbortSignal) => {
+      checkOwner(request);
+      return HealthReadModel.forRequest(pool, request).mealLog(range, signal);
+    },
     dashboardHistory: (request: FastifyRequest, kind: Parameters<HealthReadModel['dashboardHistory']>[0], signal: AbortSignal) => {
       checkOwner(request);
       return HealthReadModel.forRequest(pool, request).dashboardHistory(kind, signal);
@@ -304,8 +309,9 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
   };
 }
 export interface HealthData {
+  mealLog?: ReadMealLog;
   dashboardHistory?: (request: FastifyRequest, kind: Parameters<HealthReadModel['dashboardHistory']>[0], signal: AbortSignal) => Promise<unknown>;
-  liftCaptureModel?: ApprovalModelPort;
+  healthTextModel?: ApprovalModelPort;
   query: Pick<HealthQueryService, 'query'>;
   changes: HealthChanges;
   trainingTargets?: TrainingTargetsAccess;

@@ -205,7 +205,7 @@ extension ChatBlock {
             }
         case .chart(let chart):
             lines += chart.panels.map { $0.dataDescription(xLabel: chart.xLabel, locale: locale, missing: missing) }
-        case .view, .unsupported:
+        case .view, .imageArtifact, .unsupported:
             lines.append(summary)
         }
         lines.append(sourceLine)

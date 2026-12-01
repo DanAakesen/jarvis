@@ -4,7 +4,7 @@ import {
   authorizeIntake, canonicalJson, copenhagenDate, date, favoriteSearchKey, instant, normalizeSearchText, preparePlan, suggest, text, writeDefinition, writeMeal,
   type BudgetContext, type FavoriteAuthority, type FavoriteInput, type IntakeAuthority, type MealInput, type PlanRequest, type Suggestion,
 } from '../../../health/nutrition/model.js';
-import type { DaysPage, HistoryPage, NutritionStore } from '../../../health/nutrition/store.js';
+import type { DaysPage, EstimateResolutionEvidence, HistoryPage, NutritionStore } from '../../../health/nutrition/store.js';
 import { emptyNutritionTargets, nutritionTargetFields, parseNutritionTargetsPatch, type NutritionTargetsPatch, type StoredNutritionTargets } from '../../../health/nutrition/targets.js';
 import type { NutritionTargetsStore } from '../../../health/nutrition/targets-store.js';
 import { favoriteFingerprint } from '../../../health/records.js';
@@ -82,16 +82,26 @@ export class FakeNutrition implements NutritionPort {
     return !draft.decision || draft.replyId === replyId || mayRevise ? clone(draft) : null;
   }
 
-  async resolveEstimate(session: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal) {
+  async resolveEstimate(session: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal,
+    evidence?: EstimateResolutionEvidence) {
     signal.throwIfAborted();
-    const draft = this.drafts.get(session);
+    let draft = this.drafts.get(session);
+    if (evidence?.conversationOffer && (!draft || (BigInt(draft.messageId) < BigInt(messageId) &&
+        (draft.replyId ? BigInt(draft.replyId) < BigInt(messageId) : draft.messageId === evidence.supersededDraftId)))) {
+      draft = { messageId, proposedAt: evidence.conversationOffer.at, meal: clone(evidence.expectedMeal), decision: null, replyId: null };
+    }
     if (!draft || draft.messageId !== messageId || BigInt(replyId) <= BigInt(messageId) ||
+        (!draft.decision && evidence && canonicalJson(draft.meal) !== canonicalJson(evidence.expectedMeal)) ||
         (draft.decision && (draft.decision !== decision || draft.replyId !== replyId))) {
       throw new ToolRefusal('The food estimate or owner reply has changed. Nothing new was saved.');
     }
-    const row = decision === 'approve' ? this.logMeal(draft.meal, {
+    const meal = !draft.decision && evidence ? { ...draft.meal, mealType: evidence.scheduledMeal.mealType,
+      mealDate: evidence.scheduledMeal.mealDate, occurredAt: evidence.scheduledMeal.occurredAt } : draft.meal;
+    const row = decision === 'approve' ? this.logMeal(meal, {
       intent: 'log-intake', explicit: true, proposalRequired: true, estimateAccepted: true,
     }, signal) : null;
+    draft.meal = meal;
+    this.drafts.set(session, draft);
     draft.decision = decision;
     draft.replyId = replyId;
     return row;

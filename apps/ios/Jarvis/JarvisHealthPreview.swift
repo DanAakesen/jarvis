@@ -449,6 +449,16 @@ private actor JarvisHealthPreviewTransport: HTTPTransport {
         try Task.checkCancellation()
         let body = try request.body.map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? nil
         let source = body?["source"] as? String
+        if request.method == .get, request.url.path == "/api/health/meals" {
+            let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let start = query.first { $0.name == "startDate" }?.value ?? ""
+            let end = query.first { $0.name == "endDate" }?.value ?? "9999-12-31"
+            let meal: [String: Any] = ["id": "synthetic-meal-1", "name": "Yogurt with berries",
+                "mealType": "breakfast", "occurredAt": "2026-10-31T08:00:00Z", "confidence": "estimate",
+                "kcal": 450, "protein": 32, "carbs": 48, "fat": 14]
+            return try response(["items": start <= "2026-10-31" && "2026-10-31" <= end ? [meal] : [],
+                                 "next": NSNull()])
+        }
         let readKey = [request.url.path, source ?? "", body?["metric"] as? String ?? "",
                        body?["startDate"] as? String ?? "", body?["endDate"] as? String ?? "",
                        body?["lastPerExercise"] as? Bool == true ? "last" : "history"].joined(separator: ":")

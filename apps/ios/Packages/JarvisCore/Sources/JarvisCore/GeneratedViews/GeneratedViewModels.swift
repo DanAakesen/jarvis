@@ -307,6 +307,11 @@ public struct GeneratedStatusData: Codable, Equatable, Sendable {
 public struct GeneratedImage: Codable, Equatable, Sendable {
     public let url: String
     public let alt: String
+
+    static func permitsURL(_ value: String, trustedBlobHost: String?) -> Bool {
+        GeneratedViewValidator.safeHTTPS(value, hosts: ["github.com", "raw.githubusercontent.com", "avatars.githubusercontent.com"],
+                                         allowAzureSubdomains: false, trustedBlobHost: trustedBlobHost)
+    }
 }
 
 public struct GeneratedImageData: Codable, Equatable, Sendable {
@@ -987,12 +992,7 @@ private enum GeneratedViewValidator {
                 let image = try object(imageValue, path: imagePath)
                 try checkKeys(image, path: imagePath, allowed: ["url", "alt"], required: ["url", "alt"])
                 let url = try string(image["url"], path: "\(imagePath).url", min: 1, max: 2_000)
-                guard safeHTTPS(
-                    url,
-                    hosts: ["github.com", "raw.githubusercontent.com", "avatars.githubusercontent.com"],
-                    allowAzureSubdomains: false,
-                    trustedBlobHost: trustedBlobHost
-                ) else {
+                guard GeneratedImage.permitsURL(url, trustedBlobHost: trustedBlobHost) else {
                     throw invalid("\(imagePath).url", "must be a safe HTTPS image URL")
                 }
                 _ = try string(image["alt"], path: "\(imagePath).alt", min: 1, max: 500)
@@ -1174,7 +1174,7 @@ private enum GeneratedViewValidator {
         _ = try dateTime(.string(value), path: path)
     }
 
-    private static func safeHTTPS(
+    fileprivate static func safeHTTPS(
         _ value: String,
         hosts: Set<String>,
         allowAzureSubdomains: Bool,

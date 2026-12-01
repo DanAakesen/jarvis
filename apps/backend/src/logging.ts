@@ -256,7 +256,7 @@ const piHarnessCallRules = new Set([
 /** Fixed vocabularies of `weather.phase`: the step, how it ended and which provider host it called. */
 const weatherPhases = new Set(['geocode', 'forecast', 'home_location', 'report']);
 const weatherOutcomes = new Set(['ok', 'timeout', 'network', 'http_status', 'invalid', 'too_large']);
-const weatherHosts = new Set(['open-meteo-geocoding', 'open-meteo-forecast']);
+const weatherHosts = new Set(['open-meteo-geocoding', 'open-meteo-forecast', 'natural-earth']);
 const piStreamEvents = new Set(['response.failed', 'response.incomplete', 'error']);
 /** Fixed vocabularies of `pi.mcp_tool`: how a door call ended, the channel of its turn, which provider's tool it ran and whether replays could be recognised. */
 const piMcpOutcomes = new Set(['ok', 'refused', 'error']);

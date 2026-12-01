@@ -37,7 +37,7 @@ public enum JarvisWidgetViewState<Value: Equatable & Sendable>: Equatable, Senda
     case empty
     case error
     case offline
-    /// Data to draw. `isStale` data is still drawn, with the age shown next to it.
+    /// Data to draw, including cached values when a refresh is overdue.
     case content(Value, isStale: Bool)
 }
 
@@ -80,6 +80,8 @@ public struct JarvisWidgetEntry: Equatable, Sendable {
     public var composition: JarvisWidgetViewState<JarvisWidgetComposition> = .loading
     public var dayActivity: JarvisGymWidgetData.DayActivity?
     public var staleDayActivityAt: Date?
+    public var rollingActivity: JarvisGymWidgetData.RollingActivity?
+    public var staleRollingActivityAt: Date?
     public var gym: JarvisWidgetViewState<JarvisGymWidgetData>
     public var factory: JarvisWidgetViewState<JarvisFactoryWidgetData>
     public var notes: JarvisWidgetViewState<JarvisNotesWidgetData>
@@ -163,6 +165,12 @@ public enum JarvisWidgetTimeline {
             if case let .content(gym, stale) = daily, calendar.isDate(gym.lastDay, inSameDayAs: date) {
                 result.dayActivity = gym.dayActivity
                 result.staleDayActivityAt = stale ? gym.generatedAt : nil
+            }
+            if let gym = snapshot.gym.value, let rolling = gym.rollingActivity(at: date, calendar: calendar) {
+                result.rollingActivity = rolling
+                let stale = snapshot.gym.status != .ok || !calendar.isDate(gym.lastDay, inSameDayAs: date)
+                    || date.timeIntervalSince(gym.generatedAt) >= JarvisWidgetPolicy.staleAfter(.gym)
+                result.staleRollingActivityAt = stale ? gym.generatedAt : nil
             }
             return result
         }

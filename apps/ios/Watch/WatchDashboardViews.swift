@@ -1,6 +1,14 @@
 import JarvisCore
 import SwiftUI
 
+struct WatchSnapshotAge: View {
+    let date: Date
+    var body: some View {
+        (Text("Saved") + Text(" ") + Text(date, style: .relative))
+            .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+    }
+}
+
 struct WatchDashboardView: View {
     let voiceActive: Bool
     @EnvironmentObject private var connection: WatchConnection
@@ -347,7 +355,7 @@ struct WatchComplicationPreviewView: View {
             .replacingOccurrences(of: "--watch-complication=", with: "")
     }
     var body: some View {
-        let entry = WatchEntry(date: Date(), health: connection.snapshot, current: true, dashboard: connection.dashboard)
+        let entry = WatchEntry(date: Date(), health: connection.snapshot, dashboard: connection.dashboard)
         GeometryReader { proxy in
             let width = min(193, proxy.size.width)
             let height = width * 82 / 193
@@ -356,6 +364,9 @@ struct WatchComplicationPreviewView: View {
                     if kind == nil { Text("Synthetic data").font(.caption).foregroundStyle(.secondary) }
                     if kind == nil || kind == "nutrition" {
                         WatchNutritionComplicationView(entry: entry).frame(width: width, height: height)
+                    }
+                    if kind == nil || kind == "protein-left" {
+                        WatchProteinLeftComplicationView(entry: entry).frame(width: 48, height: 48)
                     }
                     if kind == nil || kind == "home" {
                         WatchHomeComplicationView(entry: entry).frame(width: width, height: height)

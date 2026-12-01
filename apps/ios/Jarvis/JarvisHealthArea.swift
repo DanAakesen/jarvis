@@ -118,7 +118,6 @@ struct JarvisHealthDashboardData {
     var dailyActivityStale = false
     var activityNow = Date()
     var nutritionDays = JarvisHealthRead.loading
-    var meals = JarvisHealthRead.loading
     var sleep = JarvisHealthRead.loading
     var metricCatalog = JarvisHealthRead.loading
     var sync = JarvisHealthRead.loading
@@ -134,7 +133,7 @@ struct JarvisHealthDashboardData {
 
     var hasFailure: Bool {
         failure != nil || trainingTargetFailure != nil || nutritionTargetFailure != nil || budgetFailure != nil ||
-            [workouts, steps, activeEnergy, exerciseTime, nutritionDays, meals, sleep, metricCatalog, sync]
+            [workouts, steps, activeEnergy, exerciseTime, nutritionDays, sleep, metricCatalog, sync]
             .contains { $0.failure != nil } || bodyMetrics.contains { $0.read.failure != nil }
     }
 
@@ -142,19 +141,19 @@ struct JarvisHealthDashboardData {
         failure != nil && capabilities != nil ||
             trainingTargetFailure != nil && trainingTargets != nil ||
             nutritionTargetFailure != nil && nutritionTargets != nil ||
-            [workouts, steps, activeEnergy, exerciseTime, nutritionDays, meals, sleep, metricCatalog, sync]
+            [workouts, steps, activeEnergy, exerciseTime, nutritionDays, sleep, metricCatalog, sync]
                 .contains { $0.isStale } || bodyMetrics.contains { $0.read.isStale }
     }
 
     var isPartial: Bool {
-        [workouts, steps, activeEnergy, exerciseTime, nutritionDays, meals, sleep, metricCatalog, sync]
+        [workouts, steps, activeEnergy, exerciseTime, nutritionDays, sleep, metricCatalog, sync]
             .contains { $0.hasMore } || bodyMetrics.contains { $0.read.hasMore }
     }
 
     var latestUpdatedAt: String? {
         let values = [
             workouts.updatedAt, steps.updatedAt, nutritionDays.updatedAt,
-            meals.updatedAt, sleep.updatedAt, metricCatalog.updatedAt, sync.updatedAt,
+            sleep.updatedAt, metricCatalog.updatedAt, sync.updatedAt,
         ] + bodyMetrics.map(\.read.updatedAt)
         return values.compactMap { $0 }.max()
     }
@@ -926,7 +925,7 @@ struct JarvisHealthArea: View {
     private func firstFailure(in data: JarvisHealthDashboardData) -> JarvisHealthFailure {
         data.trainingTargetFailure ?? data.nutritionTargetFailure ?? data.budgetFailure ??
             [data.workouts, data.steps, data.activeEnergy, data.exerciseTime, data.nutritionDays,
-             data.meals, data.sleep, data.metricCatalog, data.sync]
+             data.sleep, data.metricCatalog, data.sync]
             .compactMap(\.failure).first ?? data.bodyMetrics.compactMap(\.read.failure).first ?? .failed
     }
 
@@ -1013,10 +1012,6 @@ struct JarvisHealthArea: View {
             \.nutritionDays, source: .nutritionDays, queryPeriod: chartPeriod(selectedPeriod), limit: 400,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        async let meals: Void = publishRead(
-            \.meals, source: .meals, queryPeriod: selectedPeriod, limit: 100,
-            client: client, mode: mode, period: selectedPeriod, loadID: loadID
-        )
         async let sleep: Void = publishRead(
             \.sleep, source: .sleep, queryPeriod: chartPeriod(sleepPeriod(selectedPeriod)), limit: 500,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
@@ -1029,7 +1024,7 @@ struct JarvisHealthArea: View {
             \.sync, source: .sync, queryPeriod: nil, limit: nil,
             client: client, mode: mode, period: selectedPeriod, loadID: loadID
         )
-        _ = await (workouts, steps, energy, exercise, nutrition, meals, sleep, catalog, sync)
+        _ = await (workouts, steps, energy, exercise, nutrition, sleep, catalog, sync)
     }
 
     @MainActor
@@ -1099,7 +1094,7 @@ struct JarvisHealthArea: View {
 
     private func finishUnavailableReads(_ failure: JarvisHealthFailure) {
         let keyPaths: [WritableKeyPath<JarvisHealthDashboardData, JarvisHealthRead>] = [
-            \.workouts, \.steps, \.activeEnergy, \.exerciseTime, \.nutritionDays, \.meals, \.sleep, \.metricCatalog, \.sync,
+            \.workouts, \.steps, \.activeEnergy, \.exerciseTime, \.nutritionDays, \.sleep, \.metricCatalog, \.sync,
         ]
         for keyPath in keyPaths where dashboard?[keyPath: keyPath].state == .loading {
             dashboard?[keyPath: keyPath] = JarvisHealthRead(error: failure, previous: nil)

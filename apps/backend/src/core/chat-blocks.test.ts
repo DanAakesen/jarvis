@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
-import { ChatBlockBuffer, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
+import { randomUUID } from 'node:crypto';
+import { isChatBlock } from '@jarvis/contracts';
+import { createHtmlViewModule } from './html-view.js';
+import { createImageGenerationModule } from './image-generation.js';
+import type { BackendModule } from '../modules.js';
+import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationAgent } from './chat-agent.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
@@ -28,12 +33,18 @@ function setup(
     readonly awaitApproval: (turnMessageId: string) => Promise<void>;
     readonly onAssistantStored?: () => void;
   },
+  modules: BackendModule[] = [],
 ) {
   const messages: (ConversationMessage & { blocks?: unknown })[] = [];
   const running: { app?: ReturnType<typeof buildApp> } = {};
   const store = {
     getSession: async (id: string) => ({ id, channel, language: 'en', startedAt: new Date(), endedAt: null }),
     getMessageSessionId: async () => '7',
+    getHistory: async () => ({
+      messages: messages.map(message => ({ ...message, channel, language: 'en', interrupted: false,
+        voiceMinutes: null, toolCalls: [], attachments: [] })),
+      nextCursor: null,
+    }),
     addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; blocks?: unknown }) => {
       const message = {
         id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,
@@ -49,7 +60,7 @@ function setup(
   } as unknown as ConversationStore;
   const agent: ConversationAgent = { stream: () => agentTurn(running.app!) };
   const app = buildApp(config, undefined, {
-    modules: [createConversationModule()],
+    modules: [createConversationModule(), ...modules],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     conversationStore: store, piAgent: agent,
     ...(notification ? {
@@ -127,6 +138,105 @@ describe('show_in_chat', () => {
 });
 
 describe('chat turn with blocks', () => {
+  it.each(['phone', 'tablet', 'desktop'] as const)('delivers an actionable window to the %s browser and persists its native preview', async kind => {
+    const view = { version: 1, title: 'Meal details', renderer: 'text', source: { id: 'now', status: 'complete' },
+      data: { format: 'plain', content: 'Lunch' } } as const;
+    const command = { commandId: randomUUID(), viewId: 'lunch', operation: 'create', view,
+      ...(kind === 'phone' ? { target: 'phone' as const } : {}) } as const;
+    const { app, turn } = setup(async function* (server) {
+      await deliverChatWindow(server, '7', command, new AbortController().signal);
+      yield 'Meal details';
+    });
+    const broker = app.workspaceCommands;
+    const received: string[] = [];
+    const browser = broker.connect(app.ownerObjectId, (event, data) => {
+      if (event === 'workspace-command') {
+        received.push(data.command.commandId);
+        queueMicrotask(() => broker.acknowledge(app.ownerObjectId, browser.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, true);
+    const nativeDelivery = vi.fn(() => true);
+    const native = broker.connect(app.ownerObjectId, nativeDelivery);
+    const layout = { windows: [], contextPanelOpen: false };
+    broker.updateSnapshot(app.ownerObjectId, browser.sessionId, { ...layout, device: { kind } });
+    broker.updateSnapshot(app.ownerObjectId, native.sessionId, { ...layout, device: { kind: 'phone', label: 'iPhone', appleMaps: true } });
+    const done = (await turn()).at(-1)!;
+    expect(done.data.blocks).toMatchObject([{ type: 'view', windowId: 'lunch', data: { view } }]);
+    expect(received).toEqual([command.commandId]);
+    expect(nativeDelivery).not.toHaveBeenCalled();
+  });
+
+  it('saves an offline phone image preview without putting a signed link in history and renews its URL on reopen', async () => {
+    const artifactId = randomUUID();
+    const readUrl = vi.fn(async () => 'https://raw.githubusercontent.com/generated/image.png?sig=' + randomUUID());
+    const artifacts = { registerUpload: vi.fn(() => ({ artifactId, uploadKey: 'fixture' })), upload: vi.fn(),
+      readUrl, releaseUpload: vi.fn() };
+    const imageModule = createImageGenerationModule({
+      generator: { generate: vi.fn(async () => ({ contentType: 'image/png' as const, bytes: Buffer.from('local fixture') })) },
+      artifacts: artifacts as never,
+    });
+    const { app, turn } = setup(async function* (server) {
+      const request = Object.assign(toolRequest(server, { 'x-jarvis-message-id': '1' }), { agentPrincipal: { kind: 'jarvis-agent' } });
+      await imageModule.tools[0]!.execute({ prompt: 'A lighthouse' }, request, new AbortController().signal);
+      yield 'Here it is.';
+    }, 'chat', undefined, [imageModule]);
+    const dispatch = vi.spyOn(app.workspaceCommands, 'execute');
+    const reply = (await turn()).at(-1)!;
+    expect(reply.name).toBe('done');
+    expect(reply.data.blocks).toMatchObject([{ type: 'view', data: { imageArtifactId: artifactId } }]);
+    const headers = { authorization: 'Bearer a.b.c' };
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7', headers });
+    expect(history.json().messages[1].blocks).toEqual(reply.data.blocks);
+    expect(history.body).not.toContain('sig=');
+    const reopen = () => app.inject({ method: 'GET', url: '/factory/workspace-artifacts/images/' + artifactId, headers });
+    const first = await reopen();
+    const next = await reopen();
+    expect([first.statusCode, next.statusCode]).toEqual([200, 200]);
+    expect(next.json().url).not.toBe(first.json().url);
+    expect(readUrl).toHaveBeenLastCalledWith(artifactId, app.ownerObjectId, expect.any(AbortSignal));
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('saves two generated apps inline with their revisions and retains them after another turn', async () => {
+    const artifacts = { create: async (_owner: string, title: string) => ({ id: randomUUID(), title }),
+      update: async (id: string) => ({ id, title: 'First, edited', version: 2 }) };
+    const tools = createHtmlViewModule(artifacts as never).tools;
+    const create = tools.find(tool => tool.name === 'create_html_view')!;
+    const update = tools.find(tool => tool.name === 'update_html_view')!;
+    const html = '<!doctype html><html><head><title>Test</title></head><body><input type="range"></body></html>';
+    let firstTurn = true;
+    const { app, turn, messages } = setup(async function* (server) {
+      if (firstTurn) {
+        firstTurn = false;
+        const request = Object.assign(toolRequest(server, { 'x-jarvis-message-id': '1' }), { agentPrincipal: { kind: 'jarvis-agent' } });
+        const signal = new AbortController().signal;
+        const first = await create.execute({ title: 'First', html, sources: [] }, request, signal) as { artifactId: string };
+        await create.execute({ title: 'Second', html, sources: [] }, request, signal);
+        await update.execute({ artifactId: first.artifactId, html }, request, signal);
+        return;
+      }
+      yield 'Ready.';
+    });
+    const dispatch = vi.spyOn(app.workspaceCommands, 'execute');
+    const first = (await turn()).at(-1)!;
+    expect(first.name).toBe('done');
+    expect(first.data.blocks).toMatchObject([
+      { type: 'view', title: 'First, edited', artifactVersion: 2 },
+      { type: 'view', title: 'Second', artifactVersion: 1 },
+    ]);
+    await turn();
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7',
+      headers: { authorization: 'Bearer a.b.c' } });
+    expect(history.statusCode).toBe(200);
+    const reopened = history.json().messages[1].blocks as { id: string; windowId: string }[];
+    expect(messages[1]!.blocks).toEqual(reopened);
+    expect(reopened.every(block => isChatBlock(block))).toBe(true);
+    expect(new Set(reopened.map(block => block.id)).size).toBe(2);
+    expect(new Set(reopened.map(block => block.windowId)).size).toBe(2);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it('saves the blocks in the assistant message and sends them with the reply', async () => {
     const { turn, messages } = setup(async function* (app) {
       app.chatBlocks.add('7', finalizeChatBlock(forecastInput));

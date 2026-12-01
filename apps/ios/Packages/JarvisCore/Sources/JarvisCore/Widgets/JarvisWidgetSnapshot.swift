@@ -107,6 +107,49 @@ public struct JarvisGymWidgetData: Codable, Equatable, Sendable {
         }
     }
     public var dayActivity: DayActivity?
+
+    struct ActivityDay: Codable, Equatable, Sendable {
+        let steps: Int?
+        let workouts: Int
+        let workoutKcal: Double?
+    }
+
+    /// Old snapshots do not have measured daily workout totals. Their weekly targets cover a different period.
+    var activityDays: [ActivityDay]?
+
+    public struct RollingActivity: Equatable, Sendable {
+        public let dailySteps: [Int?]
+        public let workouts: Int?
+        public let workoutKcal: Int?
+
+        public init(dailySteps: [Int?], workouts: Int?, workoutKcal: Int?) {
+            self.dailySteps = dailySteps
+            self.workouts = workouts
+            self.workoutKcal = workoutKcal
+        }
+    }
+
+    func rollingActivity(at date: Date, calendar: Calendar) -> RollingActivity? {
+        let count = JarvisWidgetSnapshot.days
+        guard lastDay == calendar.startOfDay(for: lastDay),
+              let elapsed = calendar.dateComponents([.day], from: lastDay, to: calendar.startOfDay(for: date)).day,
+              (0..<count).contains(elapsed) else { return nil }
+        let unmeasured = Array<Int?>(repeating: nil, count: elapsed)
+        if let activityDays, activityDays.count == count {
+            let observed = activityDays.dropFirst(elapsed)
+            let energy = observed.compactMap(\.workoutKcal)
+            return RollingActivity(
+                dailySteps: observed.map(\.steps) + unmeasured,
+                workouts: observed.reduce(0) { $0 + $1.workouts },
+                workoutKcal: energy.count == observed.count ? Int(energy.reduce(0, +).rounded()) : nil
+            )
+        }
+        // Earlier step arrays filled missing readings with zero. Only the optional daily reading distinguishes them.
+        guard dailySteps.count == count else { return nil }
+        var known = dailySteps.map { $0 > 0 ? $0 : nil }
+        if let dayActivity { known[count - 1] = dayActivity.steps }
+        return RollingActivity(dailySteps: Array(known.dropFirst(elapsed)) + unmeasured, workouts: nil, workoutKcal: nil)
+    }
     public var stepGoal: Int
     /// Steps for the last seven days, oldest first; the last value is today.
     public var dailySteps: [Int]

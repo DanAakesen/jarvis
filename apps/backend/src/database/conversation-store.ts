@@ -103,6 +103,16 @@ function validReplyToTurnId(value: unknown): value is string {
   return typeof value === 'string' && /^[1-9]\d{0,18}$/u.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n;
 }
 
+function restoreArchivedImage(block: ChatBlock, trustedHost?: string): ChatBlock {
+  if (!trustedHost || block.type !== 'voice-window' || !('view' in block.data)) return block;
+  const { view } = block.data;
+  if (view.renderer !== 'image' || view.source.id !== 'image_generation' || view.data.images.length !== 1) return block;
+  const url = new URL(view.data.images[0]!.url);
+  if (url.hostname !== trustedHost) return block;
+  const imageId = /\/workspace-images\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.(?:png|webp|jpe?g)$/iu.exec(url.pathname)?.[1];
+  return imageId ? { ...block, data: { imageArtifactId: imageId } } : block;
+}
+
 function messageFromRow(row: MessageRow): ConversationMessage {
   let visualContext;
   let replyToTurnId: string | undefined;
@@ -114,7 +124,7 @@ function messageFromRow(row: MessageRow): ConversationMessage {
     if (row.role === 'jarvis' && Array.isArray(metadata?.blocks)) {
       const trustedBlobHost = trustedBlobHostFromEnvironment();
       blocks = metadata.blocks.filter((block): block is ChatBlock =>
-        isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {}));
+        isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})).map(block => restoreArchivedImage(block, trustedBlobHost));
     }
   } catch { /* Ignore malformed legacy metadata. */ }
   return {
@@ -335,6 +345,41 @@ async function addMessageWithReplyNotification(
 export function createConversationStore(pool: sql.ConnectionPool): ConversationStore {
   let initialized = false;
   let fullTextSearchAvailable = false;
+  async function saveWindow(channel: 'voice' | 'chat', owner: string, turnId: string, sourceItemId: string,
+    block: Extract<ChatBlock, { type: 'voice-window' | 'view' }>) {
+    if (!validReplyToTurnId(turnId)) return false;
+    const trustedBlobHost = trustedBlobHostFromEnvironment();
+    if (!isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})) throw new TypeError('Invalid conversation window');
+    const result = await pool.request()
+      .input('channel', sql.NVarChar(16), channel)
+      .input('turnId', sql.BigInt, BigInt(turnId))
+      .input('owner', sql.UniqueIdentifier, owner)
+      .input('artifactId', sql.UniqueIdentifier, 'view' in block.data && block.data.view.renderer === 'html-app' ? block.data.view.data.artifactId : null)
+      .input('requestedVersion', sql.Int, block.artifactVersion ?? null)
+      .input('sourceItemId', sql.NVarChar(128), sourceItemId)
+      .input('title', sql.NVarChar(200), block.title)
+      .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ blocks: [block], ...(channel === 'voice' ? { replyToTurnId: turnId } : {}) }))
+      .query<{ id: string }>(`IF @artifactId IS NOT NULL
+        BEGIN
+          DECLARE @version int = (SELECT COALESCE(@requestedVersion, artifact.version_number)
+            FROM dbo.workspace_html_artifacts AS artifact WHERE artifact.id = @artifactId AND artifact.owner_object_id = @owner
+              AND (@requestedVersion IS NULL OR artifact.version_number = @requestedVersion OR EXISTS (
+                SELECT 1 FROM dbo.workspace_html_artifact_versions AS history
+                WHERE history.artifact_id = artifact.id AND history.version_number = @requestedVersion)));
+          IF @version IS NULL THROW 51000, 'Conversation window artifact unavailable', 1;
+          SET @metadata = JSON_MODIFY(@metadata, '$.blocks[0].artifactVersion', @version);
+        END;
+        MERGE dbo.messages WITH (HOLDLOCK) AS target
+        USING (SELECT s.id, s.language FROM dbo.jarvis_sessions s JOIN dbo.messages m ON m.jarvis_session_id = s.id
+               WHERE m.id = @turnId AND m.role = N'dan' AND s.channel = @channel) AS source
+        ON target.jarvis_session_id = source.id AND target.source_item_id = @sourceItemId AND target.role = N'jarvis'
+        WHEN MATCHED THEN UPDATE SET text = @title,
+          metadata = JSON_MODIFY(@metadata, '$.blocks[0].id', JSON_VALUE(target.metadata, '$.blocks[0].id'))
+        WHEN NOT MATCHED THEN INSERT (jarvis_session_id, role, text, language, interrupted, source_item_id, metadata)
+          VALUES (source.id, N'jarvis', @title, source.language, 0, @sourceItemId, @metadata)
+        OUTPUT CONVERT(varchar(20), inserted.id) AS id;`);
+    return result.recordset.length === 1;
+  }
   return {
     async initialize() {
       if (initialized) return;
@@ -428,35 +473,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset[0]?.session_exists === 1;
     },
 
-    async saveVoiceWindow(owner, turnId, sourceItemId, block) {
-      if (!validReplyToTurnId(turnId)) return false;
-      const trustedBlobHost = trustedBlobHostFromEnvironment();
-      if (!isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})) throw new TypeError('Invalid voice window');
-      const result = await pool.request()
-        .input('turnId', sql.BigInt, BigInt(turnId))
-        .input('owner', sql.UniqueIdentifier, owner)
-        .input('artifactId', sql.UniqueIdentifier, block.data.view.renderer === 'html-app' ? block.data.view.data.artifactId : null)
-        .input('sourceItemId', sql.NVarChar(128), sourceItemId)
-        .input('title', sql.NVarChar(200), block.title)
-        .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ blocks: [block], replyToTurnId: turnId }))
-        .query<{ id: string }>(`IF @artifactId IS NOT NULL
-          BEGIN
-            DECLARE @version int = (SELECT version_number FROM dbo.workspace_html_artifacts
-                                    WHERE id = @artifactId AND owner_object_id = @owner);
-            IF @version IS NULL THROW 51000, 'Voice window artifact unavailable', 1;
-            SET @metadata = JSON_MODIFY(@metadata, '$.blocks[0].artifactVersion', @version);
-          END;
-          MERGE dbo.messages WITH (HOLDLOCK) AS target
-          USING (SELECT s.id, s.language FROM dbo.jarvis_sessions s JOIN dbo.messages m ON m.jarvis_session_id = s.id
-                 WHERE m.id = @turnId AND m.role = N'dan' AND s.channel = N'voice') AS source
-          ON target.jarvis_session_id = source.id AND target.source_item_id = @sourceItemId AND target.role = N'jarvis'
-          WHEN MATCHED THEN UPDATE SET text = @title,
-            metadata = JSON_MODIFY(@metadata, '$.blocks[0].id', JSON_VALUE(target.metadata, '$.blocks[0].id'))
-          WHEN NOT MATCHED THEN INSERT (jarvis_session_id, role, text, language, interrupted, source_item_id, metadata)
-            VALUES (source.id, N'jarvis', @title, source.language, 0, @sourceItemId, @metadata)
-          OUTPUT CONVERT(varchar(20), inserted.id) AS id;`);
-      return result.recordset.length === 1;
-    },
+    saveVoiceWindow: (owner, turnId, sourceItemId, block) => saveWindow('voice', owner, turnId, sourceItemId, block),
+    saveChatWindow: (owner, turnId, sourceItemId, block) => saveWindow('chat', owner, turnId, sourceItemId, block),
 
     async addMessage(input) {
       if (input.attachmentIds?.length) return addMessageWithAttachments(pool, input);
