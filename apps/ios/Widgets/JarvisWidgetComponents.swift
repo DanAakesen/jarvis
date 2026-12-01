@@ -41,37 +41,6 @@ private struct JarvisWidgetStaleAppearance: ViewModifier {
     }
 }
 
-/// Bare icon and label, no background.
-struct JarvisWidgetHeader: View {
-    let symbol: String
-    let title: String
-    var staleText: String?
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(JarvisPalette.shared.primaryColor)
-                .widgetAccentable()
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.footnote.weight(.semibold))
-                .lineLimit(1)
-                .layoutPriority(1)
-                .accessibilityIdentifier("widget.header.title")
-            if let staleText {
-                Spacer(minLength: 4)
-                Text(staleText)
-                    .font(.caption2)
-                    .foregroundStyle(JarvisWidgetPalette.secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 /// Loading, empty, error and offline: a bare symbol and one line, never a spinner.
 struct JarvisWidgetMessage: View {
     let symbol: String
@@ -122,14 +91,13 @@ struct JarvisWidgetStateView<Value: Equatable & Sendable, Content: View>: View {
     }
 }
 
-/// Loading skeleton: a short heading bar and rows of muted bars. Static, so Reduce Motion needs no special case.
+/// Loading skeleton: rows of muted bars. Static, so Reduce Motion needs no special case.
 struct JarvisWidgetSkeleton: View {
     let rows: Int
     let language: JarvisAppLanguage
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            bar(fraction: 0.4, height: 14)
             ForEach(0..<rows, id: \.self) { index in
                 bar(fraction: index.isMultiple(of: 2) ? 0.92 : 0.66, height: 10)
             }

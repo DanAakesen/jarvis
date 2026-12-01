@@ -22,11 +22,8 @@ struct JarvisGymStepsWidgetView: View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
             VStack(alignment: .leading, spacing: 4) {
-                JarvisWidgetHeader(
-                    symbol: "figure.walk", title: JarvisWidgetCopy.steps.text(language: language),
-                    staleText: staleText(data, stale: stale, language: language)
-                )
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Image(systemName: "figure.walk").foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
                     Text(JarvisWidgetFormat.count(data.stepsToday, language: language))
                         .font(.title.weight(.bold))
                         .lineLimit(1)
@@ -42,6 +39,7 @@ struct JarvisGymStepsWidgetView: View {
                     target: data.stepGoal,
                     accessibilityText: stepsDescription(data, language: language)
                 )
+                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()
@@ -56,18 +54,12 @@ struct JarvisGymWorkoutsWidgetView: View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
             VStack(alignment: .leading, spacing: 4) {
-                JarvisWidgetHeader(
-                    symbol: "figure.strengthtraining.traditional",
-                    title: JarvisWidgetCopy.workouts.text(language: language),
-                    staleText: staleText(data, stale: stale, language: language)
-                )
-                Spacer(minLength: 0)
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("\(data.workoutsDone)/\(data.workoutsTarget)")
                         .font(.largeTitle.weight(.bold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
-                    Text(JarvisWidgetCopy.thisWeek.text(language: language))
+                    Label(JarvisWidgetCopy.thisWeek.text(language: language), systemImage: "figure.strengthtraining.traditional")
                         .font(.caption)
                         .foregroundStyle(JarvisWidgetPalette.secondaryText)
                 }
@@ -77,6 +69,7 @@ struct JarvisGymWorkoutsWidgetView: View {
                     labels: JarvisWidgetFormat.dayLetters(endingOn: data.lastDay, language: language),
                     accessibilityText: "\(JarvisWidgetCopy.workouts.text(language: language)) \(data.workoutsDone)/\(data.workoutsTarget) \(JarvisWidgetCopy.thisWeek.text(language: language))"
                 )
+                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()
@@ -90,18 +83,16 @@ struct JarvisGymMediumWidgetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: entry.staleDayActivityAt == nil ? 7 : 5) {
             JarvisWidgetStateView(state: entry.composition, language: entry.language, emptyCopy: .emptyGym, skeletonRows: 3) { data, stale in
-                JarvisWidgetHeader(
-                    symbol: "chart.xyaxis.line",
-                    title: JarvisHealthLocalization.string(.bodyTrend, language: entry.language)
-                        + " · " + JarvisHealthLocalization.string(.thirtyDays, language: entry.language),
-                    staleText: stale ? JarvisWidgetFormat.updated(data.generatedAt, language: entry.language) : nil
-                )
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     metric(.weight, symbol: "scalemass", unit: "kg", color: .blue, points: data.weight)
                     metric(.leanMass, symbol: "figure.strengthtraining.traditional", unit: "kg", color: .teal, points: data.leanMass)
                     metric(.bodyFat, symbol: "drop", unit: "%", color: .orange, points: data.bodyFat)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .privacySensitive()
+                if stale {
+                    JarvisWidgetFreshnessLine(text: JarvisWidgetFormat.updated(data.generatedAt, language: entry.language))
+                }
             }
             Divider()
             HStack(spacing: 4) {
@@ -204,11 +195,8 @@ struct JarvisGymLargeWidgetView: View {
         JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, stale in
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    JarvisWidgetHeader(
-                        symbol: "figure.walk", title: JarvisWidgetCopy.steps.text(language: language),
-                        staleText: staleText(data, stale: stale, language: language)
-                    )
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "figure.walk").foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
                         Text(JarvisWidgetFormat.count(data.averageSteps, language: language))
                             .font(.title.weight(.bold))
                         Text(JarvisWidgetCopy.average.text(language: language))
@@ -227,10 +215,6 @@ struct JarvisGymLargeWidgetView: View {
                     )
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    JarvisWidgetHeader(
-                        symbol: "figure.strengthtraining.traditional",
-                        title: JarvisWidgetCopy.workouts.text(language: language)
-                    )
                     HStack(spacing: 18) {
                         headline(.lift, lifts(data), JarvisWidgetPalette.lift)
                         headline(.run, runs(data), JarvisWidgetPalette.run)
@@ -242,6 +226,7 @@ struct JarvisGymLargeWidgetView: View {
                         accessibilityText: "\(JarvisWidgetCopy.lift.text(language: language)) \(lifts(data)), \(JarvisWidgetCopy.run.text(language: language)) \(runs(data))"
                     )
                 }
+                JarvisWidgetFreshnessLine(text: staleText(data, stale: stale, language: language))
             }
         }
         .jarvisWidgetSurface()
