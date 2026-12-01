@@ -365,6 +365,9 @@ struct WatchComplicationPreviewView: View {
                     if kind == nil || kind == "nutrition" {
                         WatchNutritionComplicationView(entry: entry).frame(width: width, height: height)
                     }
+                    if kind == nil || kind == "protein-left" {
+                        WatchProteinLeftComplicationView(entry: entry).frame(width: 48, height: 48)
+                    }
                     if kind == nil || kind == "home" {
                         WatchHomeComplicationView(entry: entry).frame(width: width, height: height)
                     }

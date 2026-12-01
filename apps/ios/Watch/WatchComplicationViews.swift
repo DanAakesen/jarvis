@@ -243,6 +243,35 @@ struct WatchNutritionComplicationView: View {
     }
 }
 
+struct WatchProteinLeftComplicationView: View {
+    let entry: WatchEntry
+
+    var body: some View {
+        let remaining = entry.dashboard?.nutrition?.proteinRemaining(at: entry.date, calendar: .current)
+        ZStack {
+            Circle().strokeBorder(.secondary.opacity(0.35), lineWidth: 3)
+            if let remaining, remaining.fraction > 0 {
+                Circle().inset(by: 1.5)
+                    .trim(from: 0, to: CGFloat(remaining.fraction))
+                    .stroke(WatchStyle.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .widgetAccentable()
+            }
+            Text(remaining.map { ($0.isUpperBound ? "≤" : "") + $0.grams.formatted() + "g" } ?? "—")
+                .font(.system(.headline, design: .rounded, weight: .semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.55).padding(5)
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Protein left")
+        .accessibilityValue(Text(remaining.map {
+            if $0.grams == 0 { return "Daily goal reached" }
+            return ($0.isUpperBound ? "Up to " : "") + $0.grams.formatted() + " grams remaining today"
+        } ?? "Unavailable for today"))
+        .privacySensitive()
+    }
+}
+
 struct WatchHomeComplicationView: View {
     let entry: WatchEntry
     var body: some View {

@@ -7,7 +7,8 @@ struct WatchProvider: TimelineProvider {
     func getSnapshot(in context: Context, completion: @escaping (WatchEntry) -> Void) { completion(entry()) }
     func getTimeline(in context: Context, completion: @escaping (Timeline<WatchEntry>) -> Void) {
         let value = entry()
-        let expiries = [value.health?.expiresAt(), value.health?.stepsExpireAt(), value.dashboard?.expiresAt(),
+        let nutritionMidnight = value.dashboard?.nutrition == nil ? nil : Calendar.current.dateInterval(of: .day, for: value.date)?.end
+        let expiries = [value.health?.expiresAt(), value.health?.stepsExpireAt(), value.dashboard?.expiresAt(), nutritionMidnight,
                         value.dashboard?.brief?.generatedAt.addingTimeInterval(900)]
             .compactMap { $0 }.filter { $0 > value.date }.sorted()
         let entries = [value] + Array(Set(expiries)).sorted().map { entry(at: $0) }
@@ -86,6 +87,17 @@ struct JarvisWatchNutritionWidget: Widget {
             .supportedFamilies([.accessoryRectangular]).contentMarginsDisabled()
     }
 }
+struct JarvisWatchProteinLeftWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "jarvis.watch.protein-left", provider: WatchProvider()) { entry in
+            WatchProteinLeftComplicationView(entry: entry)
+                .containerBackground(.clear, for: .widget)
+                .widgetURL(WatchAppLink.nutrition.url)
+        }.configurationDisplayName("Protein left").description("Grams left to reach today’s protein goal.")
+            .supportedFamilies([.accessoryCircular])
+    }
+}
+
 struct JarvisWatchHomeWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "jarvis.watch.home", provider: WatchProvider()) { entry in
@@ -137,5 +149,6 @@ struct JarvisWatchWidgetBundle: WidgetBundle {
         JarvisWatchTaskListWidget()
         JarvisWatchBodyFatWidget()
         JarvisWatchLogLiftWidget()
+        JarvisWatchProteinLeftWidget()
     }
 }
