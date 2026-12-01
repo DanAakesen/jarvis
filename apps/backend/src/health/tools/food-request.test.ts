@@ -1,6 +1,6 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
-import { createApprovalInterpreter, type ApprovalModelPrompt } from '../../core/approval-interpreter.js';
+import { createApprovalInterpreter, type ApprovalModelPort, type ApprovalModelPrompt } from '../../core/approval-interpreter.js';
 import { FakeNutrition } from '../../pi/conformance/groups/health-nutrition.testkit.js';
 import { healthFoodTool } from './food.js';
 import { healthFoodReviewTool } from './food-review.js';
@@ -8,7 +8,7 @@ import { healthFoodReviewTool } from './food-review.js';
 const owner = '11111111-1111-4111-8111-111111111111';
 const signal = new AbortController().signal;
 
-function turn(channel: 'chat' | 'voice', text: string, approve: boolean | ((prompt: ApprovalModelPrompt) => boolean)) {
+function turn(channel: 'chat' | 'voice', text: string, approve: boolean | ((prompt: ApprovalModelPrompt) => boolean), offerModel?: ApprovalModelPort) {
   let submitted = new Date('2026-12-01T22:58:00Z');
   const messages = [{ id: '1', sessionId: '4', role: 'dan', text, at: submitted }];
   const publish = vi.fn();
@@ -22,17 +22,63 @@ function turn(channel: 'chat' | 'voice', text: string, approve: boolean | ((prom
       getHistory: async ({ before }: { before: string }) => ({ messages: messages.filter(m => +m.id < +before) }), getSession: async () => ({ id: '4', channel, endedAt: null }),
       getDanMessagesAfter: async () => [],
     } } } as unknown as FastifyRequest);
-  const next = (words: string) => {
+  const next = (words: string, role = 'dan') => {
     submitted = new Date(submitted.getTime() + 4 * 60_000);
     const id = String(messages.length + 1);
-    messages.push({ id, sessionId: '4', role: 'dan', text: words, at: submitted });
+    messages.push({ id, sessionId: '4', role, text: words, at: submitted });
     return requestFor(id);
   };
   return { request: requestFor('1'), next, model, publish, nutrition, direct: healthFoodTool(() => nutrition, () => submitted.getTime()),
-    review: healthFoodReviewTool(() => nutrition, () => submitted.getTime()) };
+    review: healthFoodReviewTool(() => nutrition, () => submitted.getTime(), undefined, offerModel) };
 }
 
 describe('food diary request meaning', () => {
+  it.each(['log_estimate', 'confirm_estimate'])('commits an estimate already shown in chat from %s on the first natural acceptance', async operation => {
+    const offerModel = vi.fn(async () => JSON.stringify({ status: 'approved', offerMessageId: '2', mealType: 'lunch',
+      mealDate: '2026-12-02', localTime: null, food: { mealName: 'double smash burger',
+        energyKcal: { value: 850, quote: '850 kcal' }, proteinGrams: { value: 45, quote: '45 g protein' },
+        fatGrams: { value: 55, quote: '55 g fat' }, carbohydratesGrams: null, fiberGrams: null } }));
+    const { next, review, publish } = turn('chat', 'What about the double smash burger without fries or mayo?', false, offerModel);
+    next('I estimate 850 kcal, 45 g protein and 55 g fat for the double smash burger.', 'jarvis');
+    const request = next('Sounds good, log it for lunch today');
+    const change = operation === 'log_estimate' ? { operation, food: { mealName: 'burger', energyKcal: 900 } } : { operation };
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await review.execute({ change }, request, signal)).toMatchObject({ status: 'committed',
+        record: { meal_name: 'double smash burger', energy_kcal: 850, protein_grams: 45, fat_grams: 55,
+          carbohydrates_grams: null, meal_type: 'lunch', meal_date: '2026-12-02' } });
+    }
+    expect(offerModel).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it('updates the approved schedule while committing the original draft once even if the second call supplies different numbers', async () => {
+    const offerModel = vi.fn(async () => JSON.stringify({ status: 'approved', offerMessageId: '1', food: null,
+      mealType: 'lunch', mealDate: '2026-12-01', localTime: null }));
+    const { next, request, review, publish } = turn('voice', 'Log the soup', false, offerModel);
+    const change = { operation: 'log_estimate', food: { mealName: 'Soup', energyKcal: 400 } };
+    expect(await review.execute({ change }, request, signal)).toMatchObject({ status: 'awaiting_confirmation' });
+    next('Soup is about 400 kcal; shall I log it?', 'jarvis');
+    const acceptance = next('Yesterday for lunch, please, that works for me');
+    expect(await review.execute({ change: { ...change, food: { ...change.food, energyKcal: 450 } } }, acceptance, signal))
+      .toMatchObject({ status: 'committed', record: { energy_kcal: 400, meal_type: 'lunch', meal_date: '2026-12-01' } });
+    expect(await review.execute({ change: { operation: 'confirm_estimate' } }, acceptance, signal)).toMatchObject({ status: 'committed' });
+    expect(offerModel).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it('keeps new food requests separate from old pending dates, then stops on a natural refusal', async () => {
+    const model = vi.fn().mockResolvedValueOnce('{"status":"new"}').mockResolvedValueOnce('{"status":"declined"}');
+    const { next, request, review, publish, nutrition } = turn('voice', 'Log the soup yesterday', false, model);
+    const soup = { operation: 'log_estimate', food: { mealName: 'Soup', energyKcal: 400 } };
+    expect(await review.execute({ change: soup }, request, signal)).toMatchObject({ status: 'awaiting_confirmation' });
+    next('I estimate 400 kcal for the soup.', 'jarvis');
+    const other = { operation: 'log_estimate', food: { mealName: 'Salad', energyKcal: 200 } };
+    expect(await review.execute({ change: other }, next('Actually I would like to enter my salad.'), signal)).toMatchObject({ status: 'awaiting_confirmation' });
+    expect((await nutrition.pendingEstimate('4', '3', signal))?.meal).toMatchObject({ mealName: 'Salad', mealDate: '2026-12-02' });
+    expect(await review.execute({ change: { operation: 'confirm_estimate' } }, next('On second thought leave it out.'), signal))
+      .toMatchObject({ status: 'declined', intakeLogged: false });
+    expect(publish).not.toHaveBeenCalled();
+  });
   it.each(['chat', 'voice'] as const)('uses verified natural phrasing and per-portion arithmetic in %s', async channel => {
     const source = 'Jeg fik to yoghurter på 150 kcal og 10 g protein hver. De skal med i min maddagbog under sidste fredag klokken otte.';
     const { request, model, publish, direct } = turn(channel, source, true);

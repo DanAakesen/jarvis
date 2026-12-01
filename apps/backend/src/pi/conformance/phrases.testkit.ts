@@ -151,6 +151,8 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'conversation', en: 'what did we do yesterday', da: 'hvad lavede vi i går', tools: ['conversation_search'] },
   { intent: 'workouts', en: 'log 3 sets of squats at 100 kg', da: 'log 3 sæt squat på 100 kg', tools: ['gym_lifts'] },
   { intent: 'workouts', en: 'I ran 5 km today', da: 'jeg har løbet 5 km i dag', tools: ['gym_sessions'] },
+  { intent: 'nutrition', en: 'correct the burger in my food log', da: 'ret burgeren i min madlog', tools: ['health_food_review', 'health_nutrition_history'] },
+  { intent: 'nutrition', en: 'remove the duplicate meal from my lunch log', da: 'slet det ekstra måltid fra min frokost', tools: ['health_food_review', 'health_nutrition_history'] },
   { intent: 'nutrition', en: 'what did I eat today', da: 'hvad har jeg spist i dag', tools: ['health_nutrition_history', 'health_query', 'health_food_review'] },
   { intent: 'nutrition', en: 'set my calorie target to 2200', da: 'sæt mit kaloriemål til 2200', tools: ['health_nutrition_targets'] },
   { intent: 'pc', en: 'turn the volume down on my pc', da: 'skru ned for lyden på min pc', tools: ['pc_media'] },

@@ -43,6 +43,13 @@ function same(row: Record<string, unknown>, input: MealInput): boolean {
 }
 export interface HistoryPage { rows: Record<string, unknown>[]; next: { createdAt: string; id: string } | null }
 export interface DaysPage { rows: Record<string, unknown>[]; next: { date: string } | null }
+export interface EstimateResolutionEvidence {
+  /** Snapshot read before interpretation. Only the occurrence and meal slot may change. */
+  expectedMeal: MealInput;
+  scheduledMeal: MealInput;
+  /** Present only for an offer recovered from actual Jarvis text. */
+  conversationOffer?: { text: string; at: Date };
+}
 
 /** No production registration. Construct only after existing Jarvis authentication. */
 export class NutritionStore {
@@ -131,23 +138,47 @@ export class NutritionStore {
       decision: row.decision as 'approve' | 'decline' | null, meal: JSON.parse(String(row.meal_json)) as MealInput } : null;
   }
 
-  async resolveEstimate(sessionId: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal) {
+  async resolveEstimate(sessionId: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal,
+    evidence?: EstimateResolutionEvidence) {
+    const updated = evidence ? { ...evidence.expectedMeal, mealType: evidence.scheduledMeal.mealType,
+      mealDate: evidence.scheduledMeal.mealDate, occurredAt: evidence.scheduledMeal.occurredAt } : null;
+    if (updated) writeMeal(updated, this.now());
     return this.transaction(signal, async (transaction, changed) => {
       const req = this.request(transaction, signal).input('session', sql.BigInt, BigInt(sessionId))
         .input('proposal', sql.BigInt, BigInt(messageId)).input('reply', sql.BigInt, BigInt(replyId))
-        .input('decision', sql.VarChar(7), decision);
+        .input('decision', sql.VarChar(7), decision)
+        .input('expected', sql.NVarChar(sql.MAX), evidence ? canonicalJson(evidence.expectedMeal) : null)
+        .input('updated', sql.NVarChar(sql.MAX), updated ? canonicalJson(updated) : null)
+        .input('offer', sql.NVarChar(sql.MAX), evidence?.conversationOffer?.text ?? null);
       const result = await this.query(req, `
+        IF @offer IS NOT NULL
+        BEGIN
+          DECLARE @offeredAt datetime2(7) = (
+            SELECT at FROM dbo.messages WITH (HOLDLOCK) WHERE id=@proposal AND jarvis_session_id=@session
+              AND role=N'jarvis' AND text COLLATE Latin1_General_100_BIN2=@offer AND DATALENGTH(text)=DATALENGTH(@offer));
+          IF @offeredAt IS NOT NULL
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM daily.nutrition_estimate_drafts WITH (UPDLOCK,HOLDLOCK) WHERE owner_object_id=@owner AND session_id=@session)
+              INSERT INTO daily.nutrition_estimate_drafts(owner_object_id,session_id,source_message_id,proposed_at,meal_json)
+                VALUES (@owner,@session,@proposal,@offeredAt,@expected);
+            ELSE
+              UPDATE daily.nutrition_estimate_drafts SET source_message_id=@proposal, proposed_at=@offeredAt,
+                meal_json=@expected, decision=NULL, decision_message_id=NULL
+                WHERE owner_object_id=@owner AND session_id=@session AND decision_message_id<@proposal AND source_message_id<@proposal;
+          END;
+        END;
         UPDATE draft WITH (UPDLOCK,HOLDLOCK)
-        SET decision=@decision, decision_message_id=@reply
+        SET decision=@decision, decision_message_id=@reply,
+          meal_json=CASE WHEN draft.decision IS NULL AND @updated IS NOT NULL THEN @updated ELSE draft.meal_json END
         OUTPUT INSERTED.meal_json
         FROM daily.nutrition_estimate_drafts AS draft
         WHERE draft.owner_object_id=@owner AND draft.session_id=@session AND draft.source_message_id=@proposal
           AND @reply>@proposal AND (
             (draft.decision=@decision AND draft.decision_message_id=@reply) OR
-            (draft.decision IS NULL AND EXISTS (
+            (draft.decision IS NULL AND (@expected IS NULL OR draft.meal_json COLLATE Latin1_General_100_BIN2=@expected) AND EXISTS (
               SELECT 1 FROM dbo.messages AS m JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
               WHERE s.id=@session AND s.ended_at IS NULL AND s.channel IN (N'chat',N'voice') AND
-                m.id=@reply AND m.role=N'dan' AND m.at>=draft.proposed_at
+                m.id=@reply AND m.role=N'dan' AND CONVERT(datetime2(3),m.at)>=draft.proposed_at
             ) AND NOT EXISTS (
               SELECT 1 FROM dbo.messages WITH (HOLDLOCK) WHERE jarvis_session_id=@session AND role=N'dan' AND id>@reply
             ))

@@ -6,6 +6,7 @@ import { healthInboxByteLimit, healthInboxRowLimit } from '../health-upload/sql-
 import { healthSqlQuery, healthSqlTransaction } from '../health-upload/sql-transaction.js';
 import { healthDefinitions } from './persistence.js';
 import { dateOnly, instant, key } from './value.js';
+import type { MealLogRange } from '../routes/meal-log.js';
 
 type HistoryKind = 'metrics' | 'sleep' | 'workouts';
 export interface HealthCursor { date: string; key: string }
@@ -133,6 +134,30 @@ export class HealthReadModel {
   static forRequest(pool: sql.ConnectionPool, request: FastifyRequest) { return new HealthReadModel(pool, ownerId(resolveHealthOwner(request))); }
   /** Server-owned background reads; never pass an owner from request input. */
   static forOwner(pool: sql.ConnectionPool, owner: string) { return new HealthReadModel(pool, ownerId(owner)); }
+
+  async mealLog(range: MealLogRange, signal: AbortSignal) {
+    const request = this.pool.request().input('owner', sql.UniqueIdentifier, this.owner)
+      .input('start', sql.Date, range.startDate ? new Date(range.startDate) : null)
+      .input('end', sql.Date, range.endDate ? new Date(range.endDate) : null)
+      .input('beforeAt', sql.NVarChar(64), range.beforeAt ?? null)
+      .input('beforeId', sql.NVarChar(256), range.beforeId ?? null);
+    const pageSize = 10;
+    request.input('limit', sql.Int, pageSize + 1);
+    const result = await healthSqlQuery<{ id: string; occurredAt: string }>(request, `
+      SELECT TOP (@limit) id, meal_name AS name, meal_type AS mealType, occurred_at AS occurredAt,
+        energy_kcal AS kcal, protein_grams AS protein, carbohydrates_grams AS carbs,
+        fat_grams AS fat, fiber_grams AS fiber, confidence
+      FROM daily.nutrition_meals
+      CROSS APPLY (VALUES (CONVERT(datetimeoffset, occurred_at))) t(occurred)
+      WHERE owner_object_id=@owner AND deleted_at IS NULL
+        AND (@start IS NULL OR meal_date>=@start) AND (@end IS NULL OR meal_date<=@end)
+        AND (@beforeAt IS NULL OR t.occurred<CONVERT(datetimeoffset,@beforeAt)
+          OR (t.occurred=CONVERT(datetimeoffset,@beforeAt) AND id<@beforeId))
+      ORDER BY t.occurred DESC, id DESC;`, signal);
+    const items = result.recordset.slice(0, pageSize);
+    const last = items.at(-1);
+    return { items, next: last && result.recordset.length > pageSize ? { occurredAt: last.occurredAt, id: last.id } : null };
+  }
 
   /** Return monthly totals, or occupied measurement ranges for body trends. */
   async dashboardHistory(kind: 'training' | 'steps' | 'sleep' | 'nutrition' | 'body', signal: AbortSignal) {

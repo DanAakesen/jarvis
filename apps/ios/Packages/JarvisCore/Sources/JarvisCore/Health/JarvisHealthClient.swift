@@ -15,6 +15,29 @@ public enum JarvisHealthSource: String, CaseIterable, Codable, Sendable {
 
 public enum JarvisHistoryMetric: String, Sendable { case training, steps, sleep, nutrition }
 
+public struct JarvisMealLogPage: Decodable, Sendable {
+    public struct Meal: Decodable, Identifiable, Sendable {
+        public let id: String
+        public let name: String
+        public let occurredAt: String
+        public let mealType: String?
+        public let kcal: Double?
+        public let protein: Double?
+        public let carbs: Double?
+        public let fat: Double?
+        public let fiber: Double?
+        public let confidence: String?
+    }
+
+    public struct Cursor: Decodable, Equatable, Sendable {
+        public let occurredAt: String
+        public let id: String
+    }
+
+    public let items: [Meal]
+    public let next: Cursor?
+}
+
 public struct JarvisMonthlyHistory: Decodable, Sendable {
     public struct Month: Decodable, Identifiable, Sendable {
         public let month: String
@@ -265,6 +288,23 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
               receipt.proteinGrams == meal.proteinGrams else {
             throw JarvisHealthClientError.invalidResponse
         }
+    }
+
+    public func mealLog(period: JarvisHealthPeriod?, before: JarvisMealLogPage.Cursor?) async throws -> JarvisMealLogPage {
+        var query: [URLQueryItem] = []
+        if let period {
+            query.append(URLQueryItem(name: "startDate", value: period.startDate))
+            query.append(URLQueryItem(name: "endDate", value: period.endDate))
+        }
+        if let before {
+            query.append(URLQueryItem(name: "beforeAt", value: before.occurredAt))
+            query.append(URLQueryItem(name: "beforeId", value: before.id))
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["health", "meals"], queryItems: query, idempotent: true
+        )
+        guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+        return try decode(response.body)
     }
 
     public func trainingTargets() async throws -> JarvisHealthTargets {

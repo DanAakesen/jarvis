@@ -27,6 +27,7 @@ struct JarvisHealthCards<Lifts: View>: View {
     @State private var captured: Data?
     @State private var captureError: String?
     @State private var mealReceipt: JarvisManualMeal?
+    @State private var showingMealLog = false
 
     @Environment(\.dynamicTypeSize) private var typeSize
     private let accent = JarvisDesignTokens.healthAccent
@@ -93,6 +94,21 @@ struct JarvisHealthCards<Lifts: View>: View {
                 }.frame(maxWidth: .infinity).padding(.top, 4).id("meal-actions")
                 if let captureError { Text(captureError).font(.footnote) }
                 if let mealReceipt { Text("\(number(mealReceipt.energyKcal)) kcal logged").font(.footnote).accessibilityIdentifier("health.nutrition.saved") }
+                Divider()
+                DisclosureGroup(isExpanded: $showingMealLog) {
+                    if showingMealLog {
+                        JarvisMealLogRows(client: client, period: fullHistory.contains(.nutrition) ? nil : period(nutrition),
+                                          language: language)
+                            .id(fullHistory.contains(.nutrition) ? "all" : period(nutrition).startDate + period(nutrition).endDate)
+                            .id(dashboardLoadID)
+                    }
+                } label: {
+                    Text(showingMealLog ? "Show fewer meals" : "Show more")
+                        .font(.subheadline.weight(.semibold))
+                        .accessibilityLabel(showingMealLog ? "Hide logged meals" : "Show more logged meals")
+                }
+                .tint(accent)
+                .accessibilityIdentifier("health.nutrition.mealLog")
             }.environment(\.jarvisCardRole, "nutrition").accessibilityIdentifier("health.hero.nutrition").id("nutrition")
         }
         .onChange(of: training) { _, _ in selectedDay = nil }

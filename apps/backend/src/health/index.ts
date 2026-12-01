@@ -20,6 +20,7 @@ import { healthSourceTools } from './tools/source-tools.js';
 import { isLegacyDailyRequest, serveLegacyDailyAlias } from './legacy-alias.js';
 import { gymTools } from './tools/gym.js';
 import { manualMealRoutes } from './routes/manual-meals.js';
+import { mealLogRoutes } from './routes/meal-log.js';
 import { liftRoutes } from './routes/lifts.js';
 import { workoutRoutes } from './routes/workouts.js';
 import { deviceSyncRoutes } from './routes/sync.js';
@@ -36,7 +37,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
   if (nutritionSuggestions && !nutritionTargets) throw new TypeError('Health nutrition suggestions require nutrition targets');
   const tools = data ? [healthQueryTool(data.query), healthShowTool(data.query),
     ...(data.gymTools ? gymTools(data.gymTools) : []),
-    ...(internalNutrition ? [healthFoodTool(internalNutrition), healthFoodReviewTool(internalNutrition, Date.now, data.foodLookup)] : []),
+    ...(internalNutrition ? [healthFoodTool(internalNutrition), healthFoodReviewTool(internalNutrition, Date.now, data.foodLookup, data.healthTextModel)] : []),
     ...(savedNutrition ? [healthSavedFoodTool(savedNutrition)] : []),
     ...(nutritionTargets ? [healthNutritionTargetsTool(nutritionTargets)] : []),
     ...(nutritionTargets && nutritionSuggestions ? [healthNutritionSuggestTool(nutritionTargets, nutritionSuggestions)] : []),
@@ -49,6 +50,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
       serveLegacyDailyAlias(app);
       if (data) {
         await app.register(healthQueryRoutes(data.query));
+        if (data.mealLog) await app.register(mealLogRoutes(data.mealLog));
         const history = data.dashboardHistory;
         if (history) {
           app.get<{ Params: { kind: 'training' | 'steps' | 'sleep' | 'nutrition' | 'body' } }>('/health/dashboard-history/:kind', {
@@ -64,7 +66,7 @@ export function createHealthModules(enabled = false, data?: HealthData, connecto
         if (nutritionTargets) await app.register(nutritionTargetsRoutes(nutritionTargets, nutritionSuggestions));
         if (trainingTargets) await app.register(trainingTargetsRoutes(trainingTargets));
         if (internalNutrition) await app.register(manualMealRoutes(internalNutrition));
-        if (data.lifts) await app.register(liftRoutes(data.lifts, data.liftCaptureModel));
+        if (data.lifts) await app.register(liftRoutes(data.lifts, data.healthTextModel));
         if (data.workouts) await app.register(workoutRoutes(data.workouts));
         if (data.deviceSync) await app.register(deviceSyncRoutes(data.deviceSync));
         if (data.retryGymVault) {
