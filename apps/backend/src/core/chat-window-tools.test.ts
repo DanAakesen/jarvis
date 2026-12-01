@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { expect, it, vi } from 'vitest';
-import type { ChatBlock, HealthQueryResult } from '@jarvis/contracts';
+import type { ChatBlock, HealthQueryResult, WorkspaceCommand } from '@jarvis/contracts';
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
 import { healthShowTool } from '../health/tools/show.js';
 import { createFoundryStub, createOpenMeteoStub } from '../pi/conformance/groups/workspace-services.testkit.js';
@@ -9,17 +9,30 @@ import { InMemoryHtmlArtifacts, InMemoryWorkspaceItems } from '../pi/conformance
 import { createHtmlResearchModule } from './research.js';
 import { createWeatherModule } from './weather.js';
 import { ChatBlockBuffer } from './chat-blocks.js';
+import { WorkspaceCommandBroker } from './workspace-commands.js';
 
-it.each(['disconnected Chat', 'desktop Chat', 'Voice'] as const)('delivers Health and weather reports to %s', async mode => {
+it.each(['disconnected Chat', 'desktop Chat', 'native Chat', 'Voice'] as const)('delivers Health and weather reports to %s', async mode => {
   const owner = randomUUID();
   const chatBlocks = new ChatBlockBuffer();
-  const execute = vi.fn(async (_owner: string, command: { operation: string; target?: string }) => command.operation);
+  const workspaceCommands = new WorkspaceCommandBroker();
+  const commands: WorkspaceCommand[] = [];
+  if (mode !== 'disconnected Chat') {
+    const browser = mode === 'desktop Chat';
+    const connection = workspaceCommands.connect(owner, (event, data) => {
+      if (event === 'workspace-command') {
+        commands.push(data.command);
+        queueMicrotask(() => workspaceCommands.acknowledge(owner, connection.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, browser);
+    workspaceCommands.updateSnapshot(owner, connection.sessionId, { windows: [], contextPanelOpen: false,
+      device: browser ? { kind: 'desktop' } : { kind: 'phone', label: 'iPhone', appleMaps: true } });
+  }
   const tracker = { jobId: randomUUID(), progress: vi.fn(), done: vi.fn(), setResultDelivery: vi.fn(async () => {}), fail: vi.fn(async () => {}) };
   const voice = mode === 'Voice';
   const request = { headers: { 'x-jarvis-message-id': '42', 'x-jarvis-pi-channel': voice ? 'voice' : 'chat' }, principal: { objectId: owner }, log: { info: vi.fn() },
     server: { ownerObjectId: owner, jarvisTools: { list: () => [] }, chatBlocks, backgroundJobs: { start: async () => tracker },
-      workspaceCommands: { snapshot: () => mode === 'desktop Chat' ? { device: { kind: 'desktop' } } : null,
-        isConnected: () => mode !== 'disconnected Chat', execute },
+      workspaceCommands,
       conversationStore: { getMessageSessionId: async () => '7', getSession: async () => ({ channel: 'chat' }) },
     },
   } as unknown as FastifyRequest;
@@ -46,9 +59,8 @@ it.each(['disconnected Chat', 'desktop Chat', 'Voice'] as const)('delivers Healt
   expect(report.html).toContain('Day-by-day forecast');
   expect(report.html).toContain('Weather data by Open-Meteo');
   expect(chatBlocks.take('7')).toMatchObject(voice ? [] : [{ type: 'view' }, { type: 'view', artifactVersion: 1, data: { view: { renderer: 'html-app' } } }]);
-  const commands = execute.mock.calls.map(([, command]) => [command.operation, command.target]);
-  if (voice) expect(commands).toEqual([['update', undefined], ['show', undefined], ['create', undefined], ['update', undefined]]);
-  else if (mode === 'desktop Chat') expect(commands).toEqual([['update', 'desktop'], ['update', 'desktop']]);
+  if (voice) expect(commands.map(command => command.operation)).toEqual(['update', 'show', 'create', 'update']);
+  else if (mode === 'desktop Chat') expect(commands.map(command => command.operation)).toEqual(['update', 'update']);
   else expect(commands).toEqual([]);
 });
 
@@ -58,7 +70,7 @@ it('updates the originating chat window after a new turn starts and the phone is
   const artifacts = new InMemoryHtmlArtifacts();
   const items = new InMemoryWorkspaceItems(artifacts) as unknown as WorkspaceItemsStore;
   const research = createHtmlResearchModule(() => client, 'test-model', artifacts, { pollIntervalMs: 1 }, items);
-  const execute = vi.fn();
+  const workspaceCommands = new WorkspaceCommandBroker();
   const setResultDelivery = vi.fn(async () => {});
   const saveChatWindow = vi.fn<(owner: string, turn: string, key: string, block: ChatBlock) => Promise<boolean>>().mockResolvedValue(true);
   let release!: () => void;
@@ -68,7 +80,7 @@ it('updates the originating chat window after a new turn starts and the phone is
   const request = {
     headers, principal: { objectId: owner }, server: {
       ownerObjectId: owner, jarvisTools: { list: () => [] },
-      workspaceCommands: { snapshot: () => null, execute },
+      workspaceCommands,
       conversationStore: { getMessageSessionId: async () => '7', getSession: async () => ({ channel: 'chat' }), saveChatWindow },
       backgroundJobs: { start: async () => tracker }, nowEventHub: { publish: vi.fn() },
     },
@@ -82,5 +94,5 @@ it('updates the originating chat window after a new turn starts and the phone is
   expect(writes.length).toBeGreaterThan(2);
   expect(writes.every(([id, turn, key]) => id === owner && turn === '42' && key === writes[0]![2])).toBe(true);
   expect(writes.at(-1)![3]).toMatchObject({ type: 'view', artifactVersion: 1, data: { view: { renderer: 'html-app' } } });
-  expect(execute).not.toHaveBeenCalled();
+  expect(workspaceCommands.isConnected(owner)).toBe(false);
 });
