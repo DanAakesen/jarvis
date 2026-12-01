@@ -105,6 +105,16 @@ struct JarvisStatusArea: View {
                 Text(summaryTitle(snapshot, issueCount: count))
                     .font(.title.bold())
                 checkedLine(snapshot)
+                if !snapshot.entries.isEmpty {
+                    HStack(spacing: 3) {
+                        ForEach(snapshot.entries) { entry in
+                            let tone = JarvisStatusLogic.displayStatus(for: entry, now: now)
+                            Capsule().fill(tone.tint)
+                        }
+                    }
+                    .frame(height: 10)
+                    .accessibilityHidden(true)
+                }
             } else { Text("—").font(.title.bold()) }
         }
         .accessibilityIdentifier("status.hero")
@@ -191,35 +201,22 @@ struct JarvisStatusArea: View {
     private func checkRow(_ entry: JarvisStatusEntry) -> some View {
         let title = entry.check.map { text($0.localizationKey) } ?? JarvisStatusLogic.readable(entry.id)
         let tone = JarvisStatusLogic.displayStatus(for: entry, now: now)
-        let lastIssue = tone == .unknown ? JarvisStatusLogic.reportedIssue(for: entry, now: now) : nil
         let reason = JarvisStatusLogic.reason(for: entry, now: now)
         let checked = checkedText(entry.checkedAt)
-        let label: JarvisInsightsLocalizationKey
-        if let lastIssue {
-            label = lastIssue == .down ? .statusLastFailed : .statusLastDegraded
-        } else if tone == .unknown, reason == .key(.statusReasonRuntimeStale) {
-            label = .statusNoRecentResult
-        } else if tone == .unknown, reason == .key(.statusReasonRunnerNotProbed) || reason == .key(.statusReasonPiNotProbed) {
-            label = .statusNotChecked
-        } else {
-            label = tone.localizationKey
-        }
         let evidence = JarvisStatusLogic.detailEvidence(for: entry)
         return JarvisStatusRow(
             title: title,
-            tone: lastIssue ?? tone,
-            toneTitle: text(label),
+            tone: tone,
+            toneTitle: text(tone.localizationKey),
             isExpanded: expanded.contains(entry.id),
             identifier: "status.row.\(entry.id)",
             language: language,
-            subtitle: lastIssue == nil ? reasonText(reason) ?? checked : checked
+            subtitle: reasonText(reason) ?? checked
         ) {
             toggle(entry.id)
         } detail: {
             VStack(alignment: .leading, spacing: 6) {
-                if lastIssue != nil, let failure = entry.details?["reason"], case .string(let code) = failure {
-                    Text(JarvisStatusLogic.readable(code)).font(.subheadline)
-                } else if lastIssue == nil, reason != nil, let checked {
+                if reason != nil, let checked {
                     Text(checked)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -458,6 +455,17 @@ struct JarvisStatusArea: View {
 
 }
 
+private extension JarvisStatusValue {
+    var tint: Color {
+        switch self {
+        case .ok: JarvisDesignTokens.secondaryAccent
+        case .degraded: JarvisDesignTokens.primaryAccent
+        case .down: .red
+        case .unknown: .secondary
+        }
+    }
+}
+
 /// One expandable row. The whole header is the button; the sentence under it appears when it is open.
 private struct JarvisStatusRow<Detail: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -480,14 +488,7 @@ private struct JarvisStatusRow<Detail: View>: View {
         }
     }
 
-    private var tint: Color {
-        switch tone {
-        case .ok: JarvisDesignTokens.secondaryAccent
-        case .degraded: JarvisDesignTokens.primaryAccent
-        case .down: .red
-        case .unknown: .secondary
-        }
-    }
+    private var tint: Color { tone.tint }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
