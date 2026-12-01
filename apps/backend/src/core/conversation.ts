@@ -827,6 +827,7 @@ return {
             let agentIterator: AsyncIterator<ConversationAgentChunk> | undefined;
             let interrupted = false;
             let receiptFailure: PiGatewayError | undefined;
+            let activationFailure: Error | undefined;
             let invitationId: string | undefined;
             let foodResult: string | undefined;
             const invitations: string[] = [];
@@ -940,6 +941,8 @@ return {
               else if (error instanceof PiGatewayError && error.receipt) {
                 receiptFailure = error;
                 partial = error.receipt;
+              } else if (piRequested) {
+                activationFailure = error instanceof Error ? error : new Error('PI activation failed');
               } else throw error;
             } finally {
               unsubscribeInvitation();
@@ -949,11 +952,19 @@ return {
             if (controller.signal.aborted) break;
             activeTurn.phase = 'finishing';
             await activeTurn.steeringWrites;
+            if (controller.signal.aborted) break;
             // Each owner message needs its own activation. Tools verify and deduplicate writes against that message ID.
             const nextFollowUp = piRequested ? activeTurn.pendingFollowUps.shift() : (await store.getDanMessagesAfter({
               sessionId, after: activeTurn.consumedThrough, limit: 1,
             }))[0];
-            if (foodResult && !receiptFailure) {
+            if (activationFailure) {
+              if (!nextFollowUp) throw activationFailure;
+              // Keep the failure in the transcript. Each admitted follow-up can still run independently.
+              request.log.warn({ code: activationFailure instanceof PiGatewayError ? activationFailure.code : 'pi_failed' }, 'conversation.reply_failed');
+              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : failureCopy.cut_off.chat;
+              interrupted = true;
+            }
+            if (foodResult && !receiptFailure && !activationFailure) {
               const presented = presentNutritionList(partial, foodResult);
               if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
               partial = presented;

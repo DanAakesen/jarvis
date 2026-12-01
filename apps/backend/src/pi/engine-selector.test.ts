@@ -202,10 +202,12 @@ describe('PI is the default engine on the chat turn', () => {
     expect(history.json().messages.at(-1)).toMatchObject({ replyToTurnId: '1', text: 'Saved answer' });
   });
 
-  it('confirms a stopped reply separately from a failure', async () => {
+  it('confirms an owner stop without activating an already queued follow-up', async () => {
     const entered = Promise.withResolvers<void>();
+    const activated: string[] = [];
     const { app, turn, messages } = setup({
-      piAgent: { stream: async function* (_input, _authorization, signal) {
+      piAgent: { stream: async function* (input, _authorization, signal) {
+        activated.push(input.text);
         entered.resolve();
         await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
         if (!signal.aborted) yield 'Uncancelled fixture reply';
@@ -214,13 +216,18 @@ describe('PI is the default engine on the chat turn', () => {
     const result = turn({ text: 'hi' });
     await entered.promise;
     expect((await app.inject({
+      method: 'POST', url: '/conversation/sessions/7/steer',
+      headers: { authorization: 'Bearer a.b.c', 'x-jarvis-turn-id': '1' }, payload: { text: 'One more request' },
+    })).statusCode).toBe(202);
+    expect((await app.inject({
       method: 'POST', url: '/conversation/sessions/7/turns/1/cancel',
       headers: { authorization: 'Bearer a.b.c' }, payload: {},
     })).statusCode).toBe(200);
     expect((await result).events.at(-1)).toEqual({
       name: 'error', data: { code: 'stopped', error: failureCopy.stopped.chat },
     });
-    expect(messages.map(message => message.role)).toEqual(['dan']);
+    expect(activated).toEqual(['hi']);
+    expect(messages.map(message => message.text)).toEqual(['hi', 'One more request']);
   });
 
   it('does not report a service shutdown as a user stop', async () => {
@@ -288,7 +295,7 @@ describe('PI is the default engine on the chat turn', () => {
     ]);
   });
 
-  it('waits for an accepted follow-up write when the original reply finishes at the same time', async () => {
+  it.each(['completes', 'fails'])('waits for an admitted follow-up write when the original activation %s', async outcome => {
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
     const writing = Promise.withResolvers<void>();
@@ -298,7 +305,13 @@ describe('PI is the default engine on the chat turn', () => {
         if (text === 'Find out') { writing.resolve(); await save.promise; }
       },
       piAgent: { stream: async function* (input) {
-        if (!input.steering) { entered.resolve(); await finish.promise; }
+        if (!input.steering) {
+          entered.resolve();
+          await finish.promise;
+          if (outcome === 'fails') throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'http_503' });
+        } else {
+          expect(input.messageId).toBe('2');
+        }
         yield input.steering ? 'I followed up.' : 'First answer.';
       } },
     });
@@ -315,8 +328,11 @@ describe('PI is the default engine on the chat turn', () => {
     await new Promise<void>(resolve => setImmediate(resolve));
     save.resolve();
     expect(await followUp).toBe(202);
-    expect((await answer).events.at(-1)?.data.text).toBe('I followed up.');
-    expect(messages.map(message => message.text)).toEqual(['Original request', 'Find out', 'First answer.', 'I followed up.']);
+    const { events } = await answer;
+    const firstReply = outcome === 'fails' ? failureCopy.unreachable.chat : 'First answer.';
+    expect(events).toContainEqual({ name: outcome === 'fails' ? 'interrupted' : 'continued', data: expect.objectContaining({ text: firstReply }) });
+    expect(events.at(-1)).toMatchObject({ name: 'done', data: { text: 'I followed up.' } });
+    expect(messages.map(message => message.text)).toEqual(['Original request', 'Find out', firstReply, 'I followed up.']);
   });
 
   it('refuses the obsolete Current engine selection', async () => {
