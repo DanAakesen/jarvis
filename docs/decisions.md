@@ -6,6 +6,7 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
+| 2026-12-01 - Medium Gym widget | Show Daily steps below Body fat and give workout count and workout active kcal a shared rolling seven-day period. Weight, Body fat and workout kcal use the primary theme color. Lean mass, Daily steps and workouts use secondary. |
 | 2026-12-01 - Generated windows on iPhone | Use one native window for every visual. Chat keeps a compact preview with Expand and Close. Jarvis lays out the content on a transparent page so the window is framed once. |
 | 2026-12-01 - Daily Azure cost report | Show posted month-to-date subscription spend each morning and the rg-jarvis share in Chat. Reset both periods on the first of each month. |
 | 2026-12-01 - Service status | Treat configured Foundry services and the runner as working between uses. Only a conclusive result can clear a reported runtime failure. |

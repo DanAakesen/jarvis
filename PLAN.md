@@ -21,6 +21,8 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 ### Next steps and blockers
 
+Dan reports testing the current build apart from CarPlay. His remaining Gym widget feedback is implemented locally. The revised medium widget still needs an iPhone layout check.
+
 Device acceptance for the feedback since build 150 is tracked below.
 
 | Feedback | Remaining verification |
