@@ -152,13 +152,34 @@ describe('PI gateway', () => {
     expect(input()).not.toContain('Channel: voice');
   });
 
-  it('directs a parked driver to the iPhone only after a visual succeeds', async () => {
-    const { gateway, calls } = setup([() => sse(delta('ok'), completed(1, 0, 1))]);
-    for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'forecast', channel: 'voice', voiceSurface: 'carplay' }, '', new AbortController().signal)) void chunk;
-    const prompt = (calls.at(-1)!.body!.input as Array<{ content: string }>)[0]!.content;
-    expect(prompt).toContain('Wait for the phone workspace to acknowledge success');
-    expect(prompt).toContain('Check your iPhone for the visualization when you’re parked');
-    expect(prompt).not.toContain('his screen in front of him');
+  it.each(['phone', 'carplay'] as const)('sends display intent and follow-ups to the same PI conversation in %s Voice', async surface => {
+    const utterances = ['Show me a visual', 'One more', 'Now describe it in words'];
+    const { gateway, calls, conversations } = setup(utterances.map(() => () => sse(delta('ok'), completed(1, 0, 1))));
+    for (const [index, text] of utterances.entries()) {
+      for await (const chunk of gateway.stream({
+        messageId: String(42 + index), sessionId: '7', text, channel: 'voice',
+        ...(surface === 'carplay' ? { voiceSurface: surface } : {}),
+      }, '', new AbortController().signal)) void chunk;
+      const request = calls.at(-1)!.body!;
+      const prompt = (request.input as Array<{ content: string }>)[0]!.content;
+      expect(prompt.endsWith('\n\n' + text)).toBe(true);
+      expect(prompt).toContain('another distinct view on the same topic');
+      expect(prompt).toContain('find_tools and execute it with call_tool');
+      expect(prompt).toContain('create_html_view for a creative or interactive demo');
+      expect(prompt).toContain('image_generation for an explicitly requested generated image');
+      expect(prompt).toContain('workspace_command (operation create');
+      expect(prompt).toContain('describe it aloud');
+      if (surface === 'carplay') {
+        expect(prompt).toContain('target "phone"');
+        expect(prompt).toContain('After the tool confirms the visual was saved to Chat');
+        expect(prompt).toContain('when he is parked');
+      } else {
+        expect(prompt).toContain('show it on his screen');
+        expect(prompt).not.toContain('when he is parked');
+      }
+      expect(request.conversation).toBe('conv_1');
+    }
+    expect(conversations()).toBe(1);
   });
 
   it('records only bounded runtime evidence for chat and voice turns', async () => {

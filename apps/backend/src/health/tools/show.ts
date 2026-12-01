@@ -4,7 +4,7 @@ import {
   type WorkspaceCommand,
 } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
-import { chatReplySession, deliverChatWindow } from '../../core/chat-blocks.js';
+import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from '../../core/chat-blocks.js';
 import { generatedViewValidationOptions } from '../../core/generated-view-validation.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { resolveHealthOwner } from '../owner.js';
@@ -160,7 +160,7 @@ async function publish(
     return 'attached';
   }
   try {
-    await broker.execute(ownerId, command('update'), signal);
+    if (await broker.execute(ownerId, command('update'), signal) === 'chat') return 'attached';
   } catch (error) {
     if (!(error instanceof ToolRefusal)) throw error;
     await broker.execute(ownerId, command('create'), signal);
@@ -189,7 +189,7 @@ export function healthShowTool(service: Pick<HealthQueryService, 'query'>): Jarv
       const { query, display, metric, workoutId } = parse(raw);
       // Refuse before reading: private data that cannot be shown should not be fetched.
       const sessionId = await chatReplySession(request);
-      if (!sessionId && !request.server.workspaceCommands.isConnected(ownerId)) {
+      if (!sessionId && !isCarPlayVisualTurn() && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace to see a Health view, or read the records with health_query and answer in words.');
       }
       const operationSignal = AbortSignal.any([signal, AbortSignal.timeout(showDeadlineMs)]);

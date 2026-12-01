@@ -65,6 +65,12 @@ interface CommandRecord {
   abort?: () => void;
 }
 type WorkspaceCommandOutcome = 'refused' | 'error';
+const chatDeliveryReceipts = {
+  chat: 'Visual saved in Chat.',
+  chatAndDesktop: 'Visual saved in Chat. A desktop workspace also confirmed display.',
+  chatWithoutDesktop: 'Visual saved in Chat. Display on a desktop was not confirmed.',
+} as const;
+
 
 const mapReceiptReasons = ['needs_origin', 'no_matches', 'partial', 'unavailable', 'expired_lookup', 'invalid_choice'] as const;
 const mapOriginSources = ['precise_iphone', 'provided_address'] as const;
@@ -235,14 +241,27 @@ export class WorkspaceCommandBroker {
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
   }
 
-  async execute(ownerId: string, command: WorkspaceCommand, signal: AbortSignal): Promise<void> {
+  async execute(ownerId: string, command: WorkspaceCommand, signal: AbortSignal): Promise<keyof typeof chatDeliveryReceipts | void> {
     if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
-    await this.dispatch(ownerId, command, signal);
     const turn = voiceWindowTurn.getStore();
+    const window = 'view' in command && command.view && (command.operation === 'create' || command.operation === 'update' ||
+      (command.operation === 'context-panel' && command.action === 'open'))
+      ? { id: 'viewId' in command ? command.viewId : command.commandId, view: command.view } : undefined;
+    if (turn?.carPlay && window && command.target !== 'desktop') {
+      signal.throwIfAborted();
+      await archiveVoiceWindow(turn, window.id, window.view);
+      if (command.target !== 'all') return 'chat';
+      try {
+        await this.dispatch(ownerId, command, signal, 'desktops');
+        return 'chatAndDesktop';
+      } catch {
+        return 'chatWithoutDesktop';
+      }
+    }
+    await this.dispatch(ownerId, command, signal);
     const record = this.records.get(ownerId)?.get(command.commandId);
-    if (turn && record && 'view' in command && command.view && (command.operation === 'create' || command.operation === 'update' ||
-        (command.operation === 'context-panel' && command.action === 'open'))) {
-      record.archive ??= archiveVoiceWindow(turn, 'viewId' in command ? command.viewId : command.commandId, command.view)
+    if (turn && record && window) {
+      record.archive ??= archiveVoiceWindow(turn, window.id, window.view)
         .catch(() => {
           delete record.archive;
           throw new VoiceWindowArchiveFailure();
@@ -275,14 +294,14 @@ export class WorkspaceCommandBroker {
 
   async displayChatWindowInBrowser(ownerId: string, command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>,
     signal: AbortSignal): Promise<void> {
-    await this.dispatch(ownerId, command, signal, true);
+    await this.dispatch(ownerId, command, signal, 'browsers');
   }
 
-  private async dispatch(ownerId: string, command: WorkspaceCommand, signal: AbortSignal, browserOnly = false): Promise<AppleMapsReceipt | undefined> {
+  private async dispatch(ownerId: string, command: WorkspaceCommand, signal: AbortSignal, recipientsOnly?: 'browsers' | 'desktops'): Promise<AppleMapsReceipt | undefined> {
     if (signal.aborted) throw new ToolFailure('Workspace command was cancelled before delivery.');
     const ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections || ownerConnections.size === 0) {
-      if (browserOnly) return;
+      if (recipientsOnly === 'browsers') return;
       throw new ToolRefusal(command.target === 'desktop' || command.target === 'phone'
         ? `No ${command.target} workspace is connected. Connected devices: none.`
         : 'No active signed-in workspace is connected.');
@@ -318,13 +337,15 @@ export class WorkspaceCommandBroker {
         ? connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true &&
           (!needsNearest || connection.snapshot.device.appleMapsNearest === true) &&
           (!needsNearby || connection.snapshot.device.appleMapsNearby === true) && (!prior || prior.sessionIds.has(connection.sessionId))
-        : (!browserOnly || connection.browser) && (!mapSession || mapSession.has(connection.sessionId)) &&
+        : (recipientsOnly !== 'browsers' || connection.browser) &&
+          (recipientsOnly !== 'desktops' || connection.snapshot?.device?.kind === 'desktop') &&
+          (!mapSession || mapSession.has(connection.sessionId)) &&
           (target === 'active' || target === 'all' || connection.snapshot?.device?.kind === target);
     });
     const latest = this.latestConnection(candidates);
     const recipients = target === 'all' ? candidates : latest ? [latest] : [];
     if (!recipients.length) {
-      if (browserOnly) return;
+      if (recipientsOnly === 'browsers') return;
       if (selection) return { matches: 0, reason: 'expired_lookup' };
       if (command.operation === 'current-location') throw new ToolRefusal('Open an updated Jarvis iPhone app to get the current location.');
       if (needsNearest) throw new ToolRefusal('Open an updated Jarvis iPhone app to find the closest matching business.');
@@ -725,10 +746,10 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         return { type: 'generated-view', view, ...await deliverChatWindow(request.server, sessionId, input, signal, version) };
       }
     }
-    await request.server.workspaceCommands.execute(request.server.ownerObjectId, input, signal);
+    const delivery = await request.server.workspaceCommands.execute(request.server.ownerObjectId, input, signal);
     if (input.operation === 'create' || input.operation === 'update' ||
         (input.operation === 'context-panel' && input.action === 'open' && input.view !== undefined)) {
-      return { type: 'generated-view', view: input.view };
+      return { type: 'generated-view', view: input.view, ...(delivery ? { confirmation: chatDeliveryReceipts[delivery] } : {}) };
     }
     if (input.operation === 'navigate') return { applied: true, ...input };
     if (input.operation === 'conversation' || input.operation === 'session') return { applied: true, ...input };

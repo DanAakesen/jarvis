@@ -19,9 +19,10 @@ async function present(data: AppleMapsViewData, receipt: AppleMapsReceipt, voice
   const status = receipt.reason ? 'partial' : 'complete';
   const view: GeneratedView = { version: 1, renderer: 'map', title, data, source: { id: 'now', status } };
   if (voice) {
-    await app.workspaceCommands.execute(app.ownerObjectId, {
+    const delivery = await app.workspaceCommands.execute(app.ownerObjectId, {
       operation: 'create', target: 'phone', commandId: randomUUID(), viewId: `map-${data.lookupId}`, view,
     }, signal);
+    if (delivery === 'chat') return { presentation: 'Map saved in Chat.', cardDisplay: 'attached' };
     return { presentation: 'Map shown on the phone.', cardDisplay: 'displayed' };
   }
   const messageId = request.headers['x-jarvis-message-id'] ?? request.jarvisMemorySourceMessageId;

@@ -65,7 +65,7 @@ Circular complications draw their symbols and task count on a clear background. 
 
 ## CarPlay
 
-Use native Schedule, Notes and Tasks tabs, each with the shared Voice orb and two filters. Show time and place in Schedule, expand pinned notes in iPhone pin order, and open Tasks on Work with overdue first. Animate the orb for actual call state; show a still pose with Reduce Motion. Use a compact red handset and yellow microphone for End and Mute. Speak the answer aloud; mention an iPhone visual only after delivery is confirmed. End returns to the selected tab. Apple owns system chrome. The neural backdrop requires Swift 6.4 or later and iOS 27 or later.
+Use native Schedule, Notes and Tasks tabs, each with the shared Voice orb and two filters. Show time and place in Schedule, expand pinned notes in iPhone pin order, and open Tasks on Work with overdue first. Animate the orb for actual call state; show a still pose with Reduce Motion. Use small outline symbols in the native button targets. The live microphone has a soft primary tint and switches to an accented, slashed microphone when muted. End uses a subdued adaptive red handset. Speak the answer and place CarPlay visuals inline in iPhone Chat. Expand opens a visual on demand. End returns to the selected tab. Apple owns system chrome. The neural backdrop requires Swift 6.4 or later and iOS 27 or later.
 
 ## Acceptance
 

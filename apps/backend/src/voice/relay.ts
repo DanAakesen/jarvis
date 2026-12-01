@@ -41,6 +41,7 @@ type ActivityReason =
 
 interface InputGroup {
   readonly id: string;
+  readonly carPlay: boolean;
   text: string;
   lastDeltaAt: number;
   quietSent: boolean;
@@ -538,6 +539,7 @@ function registerVoiceRoute(
         closeSession(1008, 'Too many voice turns');
       }
       const group: InputGroup = {
+        carPlay,
         id: `input_${randomUUID().replaceAll('-', '')}`,
         text: '',
         lastDeltaAt: performance.now(),
@@ -701,7 +703,7 @@ function registerVoiceRoute(
         messageId: message.id,
         sessionId: message.sessionId,
         delegationId,
-        ...(carPlay ? { voiceSurface: 'carplay' as const } : {}),
+        ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         startedAt: performance.now(),
       });

@@ -13,6 +13,7 @@ import {
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import { WorkspacePinLimitExceeded, type WorkspacePinStore } from '../database/workspace-pin-store.js';
+import { isCarPlayVisualTurn } from './chat-blocks.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 
@@ -95,7 +96,7 @@ function pinTools(store: WorkspacePinStore): JarvisTool[] {
         const pin = matches[0]!;
         const broker = request.server.workspaceCommands;
         const ownerId = request.server.ownerObjectId;
-        if (!broker.isConnected(ownerId)) throw new ToolRefusal('No active signed-in workspace is connected.');
+        if (!isCarPlayVisualTurn() && !broker.isConnected(ownerId)) throw new ToolRefusal('No active signed-in workspace is connected.');
         const existing = broker.snapshot(ownerId)?.windows.some((window) => window.viewId === pin.viewId) ?? false;
         const command = {
           commandId: randomUUID(),
@@ -106,7 +107,9 @@ function pinTools(store: WorkspacePinStore): JarvisTool[] {
         if (!isWorkspaceCommand(command, generatedViewValidationOptions(request.server))) {
           throw new ToolFailure('The saved workspace pin could not be restored.');
         }
-        await broker.execute(ownerId, command, signal);
+        if (await broker.execute(ownerId, command, signal) === 'chat') {
+          return { viewId: pin.viewId, title: pin.view.title, attached: true, confirmation: 'Visual saved in Chat.', untrusted: true };
+        }
         await broker.execute(ownerId, { commandId: randomUUID(), operation: 'focus', viewId: pin.viewId }, signal);
         return { viewId: pin.viewId, title: pin.view.title, restored: true, untrusted: true };
       },

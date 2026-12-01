@@ -4,6 +4,7 @@ import {
   isGeneratedView, type GeneratedView, type GeneratedViewListItem, type GeneratedViewSource, type WorkspaceCommand, type WorkspaceSnapshot,
 } from '@jarvis/contracts';
 import { knowledgeGraphView } from '../vault/index.js';
+import { archiveVoiceWindow } from './chat-blocks.js';
 import { readSettings } from './settings.js';
 import type { WorkspaceCommandBroker } from './workspace-commands.js';
 
@@ -254,28 +255,24 @@ function codeView(tool: string, input: Record<string, unknown>, result: Record<s
 }
 
 /** Presentation has its own bounded lifetime and never delays a tool or its confirmation. */
-export type PresentationSurface = 'chat' | 'voice';
+export type PresentationSurface = 'chat' | 'voice' | 'carplay';
 
-/**
- * Surface policy (10 Oct): typed chat answers inline, so nothing opens on its own there; Dan
- * asks for a window ("show me", "open", "put it on screen") and Jarvis creates one through the
- * view tools. Voice has no visible answer, so lookups open their window automatically.
- */
+/** Phone Voice opens work visuals live. CarPlay adds them to the shared transcript; typed Chat supplies its own blocks. */
 export function startWorkPresentation(tool: string, rawInput: unknown, request: FastifyRequest, activityId: string, turnId: string, signal: AbortSignal, surface: PresentationSurface): { finish: (result: unknown, successful: boolean) => void } {
   if (surface === 'chat') return { finish: () => {} };
   try {
-    return beginWorkPresentation(tool, rawInput, request, activityId, turnId, signal);
+    return beginWorkPresentation(tool, rawInput, request, activityId, turnId, signal, surface);
   } catch {
     return { finish: () => {} };
   }
 }
 
-function beginWorkPresentation(tool: string, rawInput: unknown, request: FastifyRequest, activityId: string, turnId: string, signal: AbortSignal) {
+function beginWorkPresentation(tool: string, rawInput: unknown, request: FastifyRequest, activityId: string, turnId: string, signal: AbortSignal, surface: 'voice' | 'carplay') {
   const app = request.server;
   const input = object(rawInput);
   const google = tool.startsWith('calendar_') || tool.startsWith('mail_');
   const selected = vaultTools.has(tool) || repoTools.has(tool) || taskTools.has(tool) || google || tool === 'web_search' || tool === 'web_research';
-  if (!selected || !app.workspaceCommands.isConnected(app.ownerObjectId) || signal.aborted) return { finish: () => {} };
+  if (!selected || (surface !== 'carplay' && !app.workspaceCommands.isConnected(app.ownerObjectId)) || signal.aborted) return { finish: () => {} };
   const publish = (event: Parameters<typeof app.jarvisActivityHub.publish>[0]) => {
     try { app.jarvisActivityHub.publish(event); } catch { /* Presentation is best effort. */ }
   };
@@ -322,6 +319,10 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
           }
           const showView = (viewId: string, view: GeneratedView) => {
             if (!isGeneratedView(view)) return;
+            if (surface === 'carplay') {
+              void archiveVoiceWindow({ app, turnId }, viewId, view).catch(() => {});
+              return;
+            }
             const cached = state.views.has(viewId) ? state : viewId === 'knowledge-graph'
               ? [...ownerTurns.values()].find((turn) => turn.views.has(viewId)) : undefined;
             const snapshot = app.workspaceCommands.snapshot(app.ownerObjectId);
@@ -341,7 +342,7 @@ function beginWorkPresentation(tool: string, rawInput: unknown, request: Fastify
               : (Array.isArray(value.results) ? value.results.map(object) : []).map((row) => safeText(row.path, 1024));
             showView('knowledge-graph', knowledgeGraphView(safeText(input.query ?? input.path, 500), paths.filter(Boolean)));
           } else if (repoTools.has(tool)) showView(`code-${turnId}`, codeView(tool, input, value));
-          else if (taskTools.has(tool)) {
+          else if (taskTools.has(tool) && surface !== 'carplay') {
             const taskId = value.id ?? input.taskId;
             if (typeof taskId === 'string' && /^[1-9]\d{0,18}$/u.test(taskId) && BigInt(taskId) <= 9_223_372_036_854_775_807n) {
               void deliver({ commandId: randomUUID(), operation: 'navigate', page: 'factory', taskId });

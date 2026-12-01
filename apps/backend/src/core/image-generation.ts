@@ -10,7 +10,7 @@ import {
 } from '../database/workspace-artifact-store.js';
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
 import { generatedViewValidationOptions, trustedBlobHostFromEnvironment } from './generated-view-validation.js';
-import { chatReplySession, deliverChatWindow } from './chat-blocks.js';
+import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const promptLengthLimit = 4096;
@@ -68,7 +68,7 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
       }
       const ownerObjectId = request.server.ownerObjectId;
       const sessionId = await chatReplySession(request);
-      if (!sessionId && !request.server.workspaceCommands.isConnected(ownerObjectId)) {
+      if (!sessionId && !isCarPlayVisualTurn() && !request.server.workspaceCommands.isConnected(ownerObjectId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before generating an image.');
       }
 
@@ -106,14 +106,15 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
         try {
           await request.server.workspaceCommands.execute(ownerObjectId, command, signal);
         } catch {
+          const reason = isCarPlayVisualTurn() ? 'saving its Chat visual could not be confirmed' : 'the active workspace could not display it';
           throw new ToolFailure(
-            `Image artifact ${upload.artifactId} was saved, but the active workspace could not display it.`,
+            `Image artifact ${upload.artifactId} was saved, but ${reason}.`,
             { outcomeUnknown: true },
           );
         }
         return {
           artifactId: upload.artifactId,
-          confirmation: `Generated image opened in the workspace. Artifact ID: ${upload.artifactId}.`,
+          confirmation: isCarPlayVisualTurn() ? 'Generated image saved in Chat.' : `Generated image opened in the workspace. Artifact ID: ${upload.artifactId}.`,
         };
       } catch (error) {
         if (saved) {

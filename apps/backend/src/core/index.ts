@@ -282,9 +282,11 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
+        const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
+          request.headers['x-jarvis-voice-surface'] === 'carplay';
         const presentation = smoke || brain ? undefined : startWorkPresentation(tool.name, request.body, request, activityId,
           messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-          voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat');
+          carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat');
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         try {
@@ -300,7 +302,7 @@ export const coreModule: BackendModule = {
               execute: () => tool.execute(request.body, request, controller.signal),
             });
           const run = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId
-            ? () => voiceWindowTurn.run({ app, turnId: messageId! }, execute) : execute;
+            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, execute) : execute;
           result = validMessageId
             ? await withConfirmationTurn(messageId!, run)
             : await run();

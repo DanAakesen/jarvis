@@ -71,7 +71,7 @@ async function openItem(
   id: string,
   signal: AbortSignal,
   savedViewId?: string,
-): Promise<WorkspaceItem> {
+): Promise<{ item: WorkspaceItem; attached: boolean }> {
   const ownerObjectId = request.server.ownerObjectId;
   const { item, sourceId, payload } = await store.get(ownerObjectId, id, signal);
   let view: Record<string, unknown>;
@@ -113,13 +113,13 @@ async function openItem(
   if (!isWorkspaceCommand(command, generatedViewValidationOptions(request.server))) {
     throw new ToolFailure('The saved Workspace item could not be opened.');
   }
-  await request.server.workspaceCommands.execute(ownerObjectId, command, signal);
+  if (await request.server.workspaceCommands.execute(ownerObjectId, command, signal) === 'chat') return { item, attached: true };
   await request.server.workspaceCommands.execute(ownerObjectId, {
     commandId: randomUUID(),
     operation: 'focus',
     viewId: activeViewId,
   }, signal);
-  return item;
+  return { item, attached: false };
 }
 
 function workspaceItemTools(
@@ -175,8 +175,9 @@ function workspaceItemTools(
         if (!isObject(input)) throw new ToolRefusal('Choose a Workspaces item to open.');
         const id = await resolveId(input, request, signal);
         try {
-          const item = await openItem(store, htmlArtifacts, imageArtifacts, request, id, signal);
-          return { id: item.id, title: item.title, kind: item.kind, opened: true };
+          const { item, attached } = await openItem(store, htmlArtifacts, imageArtifacts, request, id, signal);
+          return { id: item.id, title: item.title, kind: item.kind,
+            ...(attached ? { attached: true, confirmation: 'Visual saved in Chat.' } : { opened: true }) };
         } catch (error) {
           if (error instanceof WorkspaceItemNotFound || error instanceof WorkspaceHtmlArtifactNotFound ||
               error instanceof WorkspaceArtifactNotFound) throw new ToolRefusal('That Workspaces item was not found.');
@@ -290,7 +291,7 @@ export function createWorkspacesModule(
         if (!isOwner(request)) return reply.code(403).send({ error: 'Forbidden' });
         const lifecycle = requestLifecycle(request, reply);
         try {
-          const item = await openItem(store, htmlArtifacts, imageArtifacts, request, request.params.id, lifecycle.signal);
+          const { item } = await openItem(store, htmlArtifacts, imageArtifacts, request, request.params.id, lifecycle.signal);
           reply.header('Cache-Control', 'no-store');
           return item;
         } catch (error) {
@@ -330,7 +331,7 @@ export function createWorkspacesModule(
                     job.kind === 'html_app' && /^html_app:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(job.resultId))) {
                 throw new WorkspaceItemNotFound();
               }
-              const item = await openItem(
+              const { item } = await openItem(
                 store, htmlArtifacts, imageArtifacts, request, job.resultId, lifecycle.signal, job.viewId,
               );
               await app.backgroundJobs.setResultDelivery(jobId, 'delivered');
