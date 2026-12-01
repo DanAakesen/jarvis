@@ -295,3 +295,7 @@ node positions, not a screenshot.
 - Where the web and iOS disagree, the newer decision wins. The web's `.primary-button` still uses a tonal fill (P14-07,
   18 Oct); the newer Notes direction (15 Nov) says neutral smoked glass with amber text. Follow the newer one.
 - A Windows widget has no Live Activity or Dynamic Island. Map them to the still orb for each phase, as iOS does.
+
+### Generated windows on iPhone
+
+Chat gives each generated visual a compact preview with a native expand button. Expand opens that saved visual full screen. Close returns to its position in the transcript. The app owns window sizing, title and navigation. Jarvis designs the responsive content, including its charts, artwork and controls.

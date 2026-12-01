@@ -41,6 +41,7 @@ struct JarvisChatScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
+    @State private var expandedChatBlock: ChatBlock?
     @State private var pendingActivityTaskID: String?
     @StateObject private var dictation = ChatDictation()
     @State private var fileImporterPresented = false
@@ -287,6 +288,12 @@ struct JarvisChatScreen: View {
 
     var body: some View {
         attachmentPickers
+        .fullScreenCover(item: $expandedChatBlock) { block in
+            JarvisChatBlockView(
+                block: block, language: appLanguage, showsData: .constant(false), hasLead: false,
+                leadIsTitle: false, isExpanded: true, toggleWindow: { expandedChatBlock = nil }
+            ) { EmptyView() }
+        }
         .jarvisAmbientBackground(transparentNavigationBar: true, stage: JarvisNeuralStage(activity: orbActivity))
         .onAppear {
             model.warmPiIfNeeded()
@@ -318,6 +325,7 @@ struct JarvisChatScreen: View {
             .accessibilityHidden(true)
         }
         .onDisappear {
+            guard expandedChatBlock == nil else { return }
             dictation.stop()
             model.suspendObservation()
             model.stopLiveStream()
@@ -469,6 +477,7 @@ struct JarvisChatScreen: View {
                     sendRevision: sendRevision,
                     keyboardRevision: keyboardRevision,
                     jumpToLatestTitle: JarvisChatLocalization.string(.jumpToLatest, language: appLanguage),
+                    windowIsExpanded: expandedChatBlock != nil,
                     focusMessageID: model.replyTargetMessageID,
                     followsCarPlayVoice: voiceModel?.carPlayConnected == true && voiceModel?.isSessionActive == true
                 ))
@@ -515,7 +524,10 @@ struct JarvisChatScreen: View {
                                     else { model.expandedBlockDataIDs.remove(block.id) }
                                 }
                             ),
-                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty)
+                            hasLead: singleResult && (hasText || !row.replyTools.isEmpty),
+                            leadIsTitle: singleResult && row.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                .localizedCaseInsensitiveCompare(block.title) == .orderedSame,
+                            toggleWindow: { expandedChatBlock = block }
                         ) {
                             if !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
                             else if textBesideMenu { messageText(row) }

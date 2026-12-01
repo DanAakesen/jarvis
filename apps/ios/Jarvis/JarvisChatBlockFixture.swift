@@ -82,10 +82,12 @@ enum JarvisChatBlockFixture {
                 "version": 1, "renderer": "html-app", "title": title,
                 "source": ["id": "html_generation", "status": "complete"], "data": ["artifactId": rawValue],
             ]
-            return [
-                "version": 1, "id": rawValue, "type": "voice-window", "title": title, "summary": title,
+            var block: [String: Any] = [
+                "version": 1, "id": rawValue, "type": self == .short ? "view" : "voice-window", "title": title, "summary": title,
                 "source": JarvisChatBlockFixture.source, "artifactVersion": 1, "data": ["view": view],
             ]
+            if self == .short { block["windowId"] = "html-" + rawValue.replacingOccurrences(of: "-", with: "") }
+            return block
         }
 
         var artifact: [String: Any] {
@@ -95,7 +97,7 @@ enum JarvisChatBlockFixture {
             let html = """
             <!doctype html><html lang="en"><head><title>\(title)</title><style>
             body {margin:0;padding:8px} h2 {margin:0} label {display:block;padding:12px 0}
-            </style></head><body><h2>\(title)</h2>\(items)</body></html>
+            </style></head><body><label>Level <input type="range" min="0" max="10" value="5"></label>\(items)</body></html>
             """
             return [
                 "id": rawValue, "kind": "html", "title": title, "html": html, "sources": [],

@@ -104,6 +104,8 @@ export interface ConversationStore {
   }): Promise<boolean>;
   /** Upserts the window in the voice session that owns the authoritative user turn. */
   saveVoiceWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'voice-window' }>): Promise<boolean>;
+  /** Updates the originating typed chat's background window, including after the reply finishes. */
+  saveChatWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'view' }>): Promise<boolean>;
   addMessage(input: {
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;

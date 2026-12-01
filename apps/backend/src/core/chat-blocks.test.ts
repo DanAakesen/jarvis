@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
+import { randomUUID } from 'node:crypto';
+import { isChatBlock } from '@jarvis/contracts';
+import { createHtmlViewModule } from './html-view.js';
 import { ChatBlockBuffer, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationAgent } from './chat-agent.js';
@@ -34,6 +37,11 @@ function setup(
   const store = {
     getSession: async (id: string) => ({ id, channel, language: 'en', startedAt: new Date(), endedAt: null }),
     getMessageSessionId: async () => '7',
+    getHistory: async () => ({
+      messages: messages.map(message => ({ ...message, channel, language: 'en', interrupted: false,
+        voiceMinutes: null, toolCalls: [], attachments: [] })),
+      nextCursor: null,
+    }),
     addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null; blocks?: unknown }) => {
       const message = {
         id: String(messages.length + 1), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,
@@ -127,6 +135,45 @@ describe('show_in_chat', () => {
 });
 
 describe('chat turn with blocks', () => {
+  it('saves two generated apps inline with their revisions and retains them after another turn', async () => {
+    const artifacts = { create: async (_owner: string, title: string) => ({ id: randomUUID(), title }),
+      update: async (id: string) => ({ id, title: 'First, edited', version: 2 }) };
+    const tools = createHtmlViewModule(artifacts as never).tools;
+    const create = tools.find(tool => tool.name === 'create_html_view')!;
+    const update = tools.find(tool => tool.name === 'update_html_view')!;
+    const html = '<!doctype html><html><head><title>Test</title></head><body><input type="range"></body></html>';
+    let firstTurn = true;
+    const { app, turn, messages } = setup(async function* (server) {
+      if (firstTurn) {
+        firstTurn = false;
+        const request = Object.assign(toolRequest(server, { 'x-jarvis-message-id': '1' }), { agentPrincipal: { kind: 'jarvis-agent' } });
+        const signal = new AbortController().signal;
+        const first = await create.execute({ title: 'First', html, sources: [] }, request, signal) as { artifactId: string };
+        await create.execute({ title: 'Second', html, sources: [] }, request, signal);
+        await update.execute({ artifactId: first.artifactId, html }, request, signal);
+        return;
+      }
+      yield 'Ready.';
+    });
+    const dispatch = vi.spyOn(app.workspaceCommands, 'execute');
+    const first = (await turn()).at(-1)!;
+    expect(first.name).toBe('done');
+    expect(first.data.blocks).toMatchObject([
+      { type: 'view', title: 'First, edited', artifactVersion: 2 },
+      { type: 'view', title: 'Second', artifactVersion: 1 },
+    ]);
+    await turn();
+    const history = await app.inject({ method: 'GET', url: '/conversation/history?sessionId=7',
+      headers: { authorization: 'Bearer a.b.c' } });
+    expect(history.statusCode).toBe(200);
+    const reopened = history.json().messages[1].blocks as { id: string; windowId: string }[];
+    expect(messages[1]!.blocks).toEqual(reopened);
+    expect(reopened.every(block => isChatBlock(block))).toBe(true);
+    expect(new Set(reopened.map(block => block.id)).size).toBe(2);
+    expect(new Set(reopened.map(block => block.windowId)).size).toBe(2);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it('saves the blocks in the assistant message and sends them with the reply', async () => {
     const { turn, messages } = setup(async function* (app) {
       app.chatBlocks.add('7', finalizeChatBlock(forecastInput));

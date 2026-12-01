@@ -10,7 +10,7 @@ struct HTMLAppRenderer: View {
     var artifactVersion: Int? = nil
     var voiceHeight: CGFloat? = nil
     var isInlineChat = false
-    var chatVisualExpanded = false
+    var fullScreen = false
     var revision: String? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -25,13 +25,13 @@ struct HTMLAppRenderer: View {
                 let app = SandboxedHTMLApp(
                     artifact: artifact,
                     voiceStyle: voiceHeight == nil ? nil : (colorScheme == .dark ? .dark : .light),
-                    inlineStyle: isInlineChat ? colorScheme : nil,
-                    compactPreview: isInlineChat && !chatVisualExpanded,
+                    inlineStyle: isInlineChat || fullScreen ? colorScheme : nil,
+                    compactPreview: isInlineChat,
                     palette: JarvisPalette.shared.selection
                 )
                 if isInlineChat {
                     app.containerRelativeFrame(.vertical) { height, _ in
-                        chatVisualExpanded ? height * 0.8 : min(height * 0.42, JarvisDesignTokens.chatVisualPreviewMaxHeight)
+                        min(height * 0.42, JarvisDesignTokens.chatVisualPreviewMaxHeight)
                     }
                     .mask {
                         VStack(spacing: 0) {
@@ -42,6 +42,8 @@ struct HTMLAppRenderer: View {
                                 .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
                         }
                     }
+                } else if fullScreen {
+                    app.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     app.frame(minHeight: voiceHeight == nil ? 560 : JarvisDesignTokens.controlMinimumHeight,
                               maxHeight: voiceHeight ?? 560)
@@ -113,6 +115,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         let allowsInternalScrolling = !compactPreview
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = !compactPreview
         if inlineStyle != nil && webView.scrollView.isScrollEnabled != allowsInternalScrolling {
             webView.scrollView.isScrollEnabled = allowsInternalScrolling
             if compactPreview {

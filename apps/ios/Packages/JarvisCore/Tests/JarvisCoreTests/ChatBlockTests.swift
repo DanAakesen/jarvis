@@ -48,6 +48,22 @@ final class ChatBlockTests: XCTestCase {
         }
     }
 
+    func testReopenedTranscriptKeepsEachWindowAndItsOwnArtifactVersion() throws {
+        let windows = try [("One", 2), ("Two", 1)].map { name, version in
+            let artifactID = UUID().uuidString
+            return try decode(ChatBlock.self, """
+            {"version":1,"id":"\(UUID().uuidString)","type":"view","windowId":"html-\(name)","artifactVersion":\(version),
+             "title":"\(name)","source":{"label":"Jarvis","issuedAt":"2026-11-16T16:02:00Z"},"summary":"\(name)",
+             "data":{"view":{"version":1,"title":"\(name)","renderer":"html-app","source":{"id":"html_generation","status":"complete"},
+                             "data":{"artifactId":"\(artifactID)"}}}}
+            """)
+        }
+        let reopened = try JSONDecoder().decode([ChatBlock].self, from: JSONEncoder().encode(windows))
+        XCTAssertEqual(reopened, windows)
+        XCTAssertEqual(reopened.map(\.artifactVersion), [2, 1])
+        XCTAssertEqual(reopened.map(\.canOpenWindow), [true, true])
+    }
+
     func testViewBlockCarriesAnExistingRenderer() throws {
         let block = try decode(ChatBlock.self, """
         {"version":1,"id":"7d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c13","type":"view","title":"Packing list",

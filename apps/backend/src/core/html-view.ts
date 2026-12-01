@@ -10,6 +10,7 @@ import {
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
 import { validateHtmlApp } from './html-artifact-validation.js';
 import { isJarvisToolCall } from './tool-origin.js';
+import { chatReplySession, deliverChatWindow } from './chat-blocks.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const maxHtmlCharacters = 512 * 1024;
@@ -105,13 +106,15 @@ function htmlView(artifactId: string, title: string) {
   };
 }
 
+const htmlContentGuidance = 'Design the content inside the window: its layout, artwork, charts, controls and interactions. On iPhone the app supplies the title, compact preview, full-screen presentation, Expand and Close. Start with the content and adapt to the available viewport. Leave outer frames, repeated window titles and window-management controls to the host.';
+
 function createHtmlViewTool(
   artifacts: WorkspaceHtmlArtifactStore,
   workspaceItems?: WorkspaceItemsStore,
 ): BackendModule['tools'][number] {
   return {
     name: 'create_html_view',
-    description: 'Create a self-contained HTML/JavaScript app in the active workspace sandbox for richer visuals. Keep its content readable at the available window width: wrap long text and make wide tables or charts scroll within a labelled, keyboard-focusable region. Fit images to their container without changing aspect ratio. When Dan refers to an existing report or app, read it with read_html_view and edit it with update_html_view instead of creating another. Keep it within 512 KB and include up to 50 HTTPS sources used. The sandbox allows inline scripts and styles, img-src data: https:, and connect-src \'none\'; do not use external libraries, scripts, stylesheets or fetches. Draw charts or timelines with hand-written inline SVG or canvas.',
+    description: 'Create a self-contained HTML/JavaScript app in the active workspace sandbox for richer visuals. Keep its content readable at the available window width: wrap long text and make wide tables or charts scroll within a labelled, keyboard-focusable region. Fit images to their container without changing aspect ratio. When Dan refers to an existing report or app, read it with read_html_view and edit it with update_html_view instead of creating another. Keep it within 512 KB and include up to 50 HTTPS sources used. The sandbox allows inline scripts and styles, img-src data: https:, and connect-src \'none\'; do not use external libraries, scripts, stylesheets or fetches. Draw charts or timelines with hand-written inline SVG or canvas. ' + htmlContentGuidance,
     inputSchema: createHtmlViewSchema,
     bodyLimit: maxToolBodyBytes,
     sensitive: true,
@@ -122,7 +125,8 @@ function createHtmlViewTool(
         throw new ToolRefusal(invalidHtmlReason);
       }
       const ownerId = request.server.ownerObjectId;
-      if (!request.server.workspaceCommands.isConnected(ownerId)) {
+      const sessionId = await chatReplySession(request);
+      if (!sessionId && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before creating an HTML app.');
       }
       const artifact = await artifacts.create(
@@ -149,6 +153,7 @@ function createHtmlViewTool(
       if (!isWorkspaceCommand(command)) {
         throw new ToolFailure(`HTML app ${artifact.id} was saved, but its workspace view was invalid.`, { outcomeUnknown: true });
       }
+      if (sessionId) return { artifactId: artifact.id, version: 1, ...await deliverChatWindow(request.server, sessionId, command, signal, 1) };
       try {
         await request.server.workspaceCommands.execute(ownerId, command, signal);
       } catch {
@@ -195,7 +200,7 @@ function readHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModule[
 function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModule['tools'][number] {
   return {
     name: 'update_html_view',
-    description: 'When Dan refers to an existing HTML report or app, edit it with update_html_view instead of creating a new one. Read with read_html_view first. Keep its artifactId, Workspaces entry and pin state; store a new version and update the existing window. Omitted title and sources are preserved; sources replaces the list when supplied. Use a valid self-contained HTML document within 512 KB, up to 50 HTTPS sources, no base element or script src.',
+    description: 'When Dan refers to an existing HTML report or app, edit it with update_html_view instead of creating a new one. Read with read_html_view first. Keep its artifactId, Workspaces entry and pin state; store a new version and update the existing window. Omitted title and sources are preserved; sources replaces the list when supplied. Use a valid self-contained HTML document within 512 KB, up to 50 HTTPS sources, no base element or script src. ' + htmlContentGuidance,
     inputSchema: updateHtmlViewSchema,
     bodyLimit: maxToolBodyBytes,
     sensitive: true,
@@ -210,7 +215,8 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
         throw new ToolRefusal('Workspace HTML artifact was not found.');
       }
       const ownerId = request.server.ownerObjectId;
-      if (!request.server.workspaceCommands.isConnected(ownerId)) {
+      const sessionId = await chatReplySession(request);
+      if (!sessionId && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before updating an HTML app.');
       }
       let artifact;
@@ -228,6 +234,8 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
         commandId: randomUUID(), operation: 'update', viewId, view: htmlView(artifact.id, artifact.title),
       };
       if (!isWorkspaceCommand(command)) throw new ToolFailure(`HTML app ${artifact.id} version ${artifact.version} was saved, but its workspace view was invalid.`, { outcomeUnknown: true });
+      if (sessionId) return { artifactId: artifact.id, version: artifact.version,
+        ...await deliverChatWindow(request.server, sessionId, command, signal, artifact.version) };
       let opened = false;
       try {
         try {

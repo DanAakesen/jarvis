@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
-  chatBlockInputSchema, chatBlockLimits, isChatBlock, type ChatBlock, type ChatBlockInput, type GeneratedView,
+  chatBlockInputSchema, chatBlockLimits, isChatBlock, type ChatBlock, type ChatBlockInput, type GeneratedView, type WorkspaceCommand,
 } from '@jarvis/contracts';
 import { appleMapsGuidance, generatedViewValidationOptions } from './generated-view-validation.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
@@ -27,6 +27,14 @@ export class ChatBlockBuffer {
       if (now - entry.at > pendingTtlMs) this.pending.delete(key);
     }
     const entry = this.pending.get(sessionId) ?? { blocks: [], at: now };
+    if (block.type === 'view' && block.windowId) {
+      const index = entry.blocks.findIndex(existing => existing.type === 'view' && existing.windowId === block.windowId);
+      if (index >= 0) {
+        entry.blocks[index] = { ...block, id: entry.blocks[index]!.id };
+        entry.at = now;
+        return true;
+      }
+    }
     if (entry.blocks.length >= chatBlockLimits.blocksPerMessage) return false;
     entry.blocks.push(block);
     entry.at = now;
@@ -56,6 +64,51 @@ export function finalizeChatBlock(input: ChatBlockInput, now = new Date()): Chat
 
 // Detached tool jobs inherit the turn that started them, including when another call has since opened.
 export const voiceWindowTurn = new AsyncLocalStorage<{ app: FastifyInstance; turnId: string }>();
+
+export async function chatWindowTurn(request: FastifyRequest) {
+  if (voiceWindowTurn.getStore() || request.headers?.['x-jarvis-pi-channel'] === 'voice') return null;
+  const messageId = request.headers?.['x-jarvis-message-id'] ?? request.jarvisConversationMessage?.id ?? request.jarvisMemorySourceMessageId;
+  const store = request.server.conversationStore;
+  const sessionId = typeof messageId === 'string' ? await store?.getMessageSessionId?.(messageId) : null;
+  return sessionId && typeof messageId === 'string' && (await store?.getSession(sessionId))?.channel === 'chat' ? { sessionId, messageId } : null;
+}
+
+export async function chatReplySession(request: FastifyRequest) {
+  return (await chatWindowTurn(request))?.sessionId ?? null;
+}
+
+export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
+  command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>, signal: AbortSignal, artifactVersion?: number, backgroundTurnId?: string) {
+  const { viewId: windowId, view } = command;
+  const snapshot = { ...view };
+  delete snapshot.actions;
+  const title = view.title.trim().slice(0, 200) || 'Window';
+  const block: ChatBlock = { version: 1, type: 'view', windowId, id: randomUUID(), title, summary: title,
+    source: { label: 'Jarvis', issuedAt: new Date().toISOString() }, data: { view: snapshot },
+    ...(artifactVersion !== undefined ? { artifactVersion } : {}) };
+  if (!isChatBlock(block, generatedViewValidationOptions(app))) throw new ToolRefusal('Invalid chat window.');
+  if (backgroundTurnId) {
+    // A background job can finish after the next turn. Keep its updates on one row tied to its source message.
+    const sourceItemId = 'chat-window:' + createHash('sha256').update(backgroundTurnId + ':' + windowId).digest('hex');
+    const saved = await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block);
+    if (!saved) throw new ToolFailure('Saving the background window in Chat could not be confirmed.');
+    app.nowEventHub.publish({ type: 'refresh' });
+  } else if (!app.chatBlocks.add(sessionId, block)) {
+    throw new ToolRefusal('The window could not be attached to this reply.');
+  }
+  // Desktop clients display live windows. Target desktop explicitly so this cannot open a sheet on the phone.
+  if (command.target !== 'phone' && app.workspaceCommands.snapshot(app.ownerObjectId)?.device?.kind === 'desktop') {
+    try {
+      await app.workspaceCommands.execute(app.ownerObjectId, { ...command, target: 'desktop' }, signal);
+    } catch (error) {
+      if (command.operation === 'update' && error instanceof ToolRefusal) {
+        await app.workspaceCommands.execute(app.ownerObjectId,
+          { ...command, target: 'desktop', commandId: randomUUID(), operation: 'create' }, signal).catch(() => undefined);
+      }
+    }
+  }
+  return { confirmation: 'Window attached to this chat reply. No additional display command is needed.' };
+}
 
 export class VoiceWindowArchiveFailure extends ToolFailure {
   constructor() { super('Window displayed. Saving it in Chat could not be confirmed.', { outcomeUnknown: true }); }

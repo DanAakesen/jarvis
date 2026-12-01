@@ -55,6 +55,7 @@ struct JarvisChatFollowLatest: ViewModifier {
     var keyboardRevision = 0
     let jumpToLatestTitle: String
     var isEnabled = true
+    var windowIsExpanded = false
     var focusMessageID: String?
     var followsCarPlayVoice = false
     @Environment(\.scenePhase) private var scenePhase
@@ -136,7 +137,7 @@ struct JarvisChatFollowLatest: ViewModifier {
     }
 
     private func followBottom() {
-        guard isEnabled, (followsCarPlayVoice || follow.shouldFollow), scenePhase == .active else { return }
+        guard isEnabled, !windowIsExpanded, (followsCarPlayVoice || follow.shouldFollow), scenePhase == .active else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {

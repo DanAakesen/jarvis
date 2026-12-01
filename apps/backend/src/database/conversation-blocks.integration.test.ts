@@ -92,6 +92,40 @@ it('atomically decides and replays only the exact pending food estimate for the 
   expect(await store.intake(revised.idempotencyKey, signal)).toMatchObject({ energy_kcal: 150, revision: '1' });
 });
 
+it('recovers a displayed food offer at its original SQL timestamp and persists the approved day across replicas', async () => {
+  const conversations = createConversationStore(pool);
+  const owner = randomUUID();
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const add = (role: 'jarvis' | 'dan', text: string) => conversations.addMessage({ sessionId: session.id, role, text, model: null });
+  const offer = await add('jarvis', 'About 850 kcal and 45 g protein for the burger.');
+  const reply = await add('dan', 'Sounds good, that can go under lunch yesterday.');
+  const store = NutritionStore.forOwner(pool, owner);
+  const replica = NutritionStore.forOwner(pool, owner);
+  const signal = new AbortController().signal;
+  const now = new Date().toISOString();
+  const original = prepareMeal({ id: randomUUID(), idempotencyKey: randomUUID(), mealName: 'Burger', mealType: null,
+    components: [], energyKcal: 850, proteinGrams: 45, confidence: 'estimate', captureMethod: 'text', provenance: {} }, now);
+  const scheduled = { ...original, mealDate: '2026-11-29', occurredAt: '2026-11-29T11:00:00.000Z', mealType: 'lunch' };
+  const evidence = { expectedMeal: original, scheduledMeal: scheduled, conversationOffer: offer };
+  await expect(store.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal,
+    { ...evidence, conversationOffer: { ...offer, text: 'Different, never shown food.' } })).rejects.toThrow();
+  expect(await store.intake(original.idempotencyKey, signal)).toBeNull();
+  const rows = await Promise.all([store, replica].map(instance => instance.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal, evidence)));
+  expect(rows.map(row => row?.id)).toEqual([original.id, original.id]);
+  expect(await store.pendingEstimate(session.id, reply.id, signal)).toMatchObject({
+    messageId: offer.id, proposedAt: expect.any(Date), decision: 'approve', meal: scheduled });
+  expect(await store.intake(original.idempotencyKey, signal)).toMatchObject({ energy_kcal: 850, protein_grams: 45, meal_type: 'lunch', revision: '1' });
+
+  const request = await add('dan', 'Log the next portion');
+  const latest = { ...original, id: randomUUID(), idempotencyKey: randomUUID() };
+  await store.stageEstimate(session.id, request.id, latest, signal);
+  const approval = await add('dan', 'Yes, please');
+  await expect(replica.resolveEstimate(session.id, request.id, approval.id, 'approve', signal, {
+    expectedMeal: { ...latest, energyKcal: 849 }, scheduledMeal: latest,
+  })).rejects.toThrow();
+  expect(await store.intake(latest.idempotencyKey, signal)).toBeNull();
+});
+
 describe('persisted Inbox nudge keys', () => {
   it('adopts the archived card once across concurrent reviews and preserves owner isolation', async () => {
     const owner = createProactiveStore(pool, randomUUID());
@@ -119,6 +153,32 @@ describe('persisted Inbox nudge keys', () => {
 });
 
 describe('conversation blocks in the message store', () => {
+  it('updates a detached research window in its originating chat and preserves the published artifact revision', async () => {
+    const store = createConversationStore(pool);
+    const owner = randomUUID(), signal = new AbortController().signal;
+    const artifacts = new WorkspaceHtmlArtifactStore(pool);
+    const saved = await artifacts.create(owner, 'Research', '<p>Original</p>', [], signal);
+    const first = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const turn = await store.addMessage({ sessionId: first.id, role: 'dan', text: 'Start research', model: null });
+    const progress = {
+      version: 1, type: 'view', windowId: 'research-example', id: randomUUID(), title: 'Research', summary: 'Research',
+      source: { label: 'Jarvis', issuedAt: new Date().toISOString() },
+      data: { view: { version: 1, renderer: 'detail', title: 'Research', source: { id: 'research', status: 'complete' },
+        data: { fields: [{ label: 'Search', value: 'In progress' }] } } },
+    } as const;
+    expect(await store.saveChatWindow!(owner, turn!.id, 'research-example', progress)).toBe(true);
+    await store.endSession(first.id);
+    const second = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    await artifacts.update(saved.id, owner, '<p>Edited</p>', signal);
+    const result = { ...progress, id: randomUUID(), artifactVersion: 1, data: { view: { ...progress.data.view,
+      renderer: 'html-app', data: { artifactId: saved.id } } } } as const;
+    expect(await store.saveChatWindow!(owner, turn!.id, 'research-example', result)).toBe(true);
+    const history = await store.getHistory({ sessionId: first.id, limit: 10 });
+    expect(history.messages.flatMap(message => message.blocks ?? [])).toEqual([{ ...result, id: progress.id }]);
+    expect(history.messages.map(message => message.replyToTurnId)).toEqual([undefined, undefined]);
+    expect((await store.getHistory({ sessionId: second.id, limit: 10 })).messages).toEqual([]);
+  });
+
   it('updates one archived window per call and keeps it in history after the next call starts', async () => {
     const store = createConversationStore(pool);
     const owner = randomUUID();

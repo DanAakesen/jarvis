@@ -21,38 +21,40 @@ struct JarvisChatBlockView<Lead: View>: View {
     let language: JarvisAppLanguage
     @Binding var showsData: Bool
     let hasLead: Bool
+    let leadIsTitle: Bool
+    var isExpanded = false
+    let toggleWindow: () -> Void
     @ViewBuilder let lead: () -> Lead
 
     @Environment(\.jarvisWorkspaceRuntime) private var runtime
     @Environment(\.openURL) private var openURL
     @State private var notice: String?
-    @State private var visualExpanded = false
 
     private var locale: Locale { language.locale }
 
     var body: some View {
+        if isExpanded { expandedWindow } else { inlineWindow }
+    }
+
+    private var inlineWindow: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
             if hasLead {
                 HStack(alignment: .top) {
                     lead().frame(maxWidth: .infinity, alignment: .leading)
-                    actionMenu
+                    if !showsHeading { expandButton }
                 }
             }
             if showsHeading {
                 HStack {
                     Text(heading).font(.headline).accessibilityAddTraits(.isHeader)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if !hasLead { actionMenu }
+                    expandButton
                 }
             }
             if !hasLead && !showsHeading {
-                HStack(alignment: .top, spacing: JarvisDesignTokens.compactSpacing) {
-                    content
-                    actionMenu
-                }
-            } else {
-                content
+                HStack { Spacer(); expandButton }
             }
+            preview
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
                     .font(.footnote)
@@ -72,13 +74,35 @@ struct JarvisChatBlockView<Lead: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.block.\(block.id)")
+        .contextMenu { menuItems }
+    }
+
+    private var expandedWindow: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(heading).font(.headline).lineLimit(1).accessibilityAddTraits(.isHeader)
+                Spacer()
+                JarvisSheetCloseButton(title: text(.close), action: toggleWindow)
+                    .accessibilityIdentifier("chat.block.close.\(block.id)")
+            }
+            .padding(.horizontal, JarvisDesignTokens.contentInset)
+            if case .view(.htmlApp) = block.content {
+                content(fullScreen: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    content(fullScreen: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(JarvisDesignTokens.contentInset)
+                }
+            }
+        }
+        .background { JarvisScreenBackground() }
     }
 
     private var showsHeading: Bool {
-        switch block.content {
-        case .view(.map), .view(.htmlApp): false
-        default: true
-        }
+        if case .view(.map) = block.content { return false }
+        return !leadIsTitle
     }
 
     /// A forecast names its place and date from its own data, so the heading can never disagree with the values.
@@ -95,8 +119,19 @@ struct JarvisChatBlockView<Lead: View>: View {
         return String(format: text(.blockSourceLine), block.source.label, issued)
     }
 
-    @ViewBuilder
-    private var content: some View {
+    @ViewBuilder private var preview: some View {
+        switch block.content {
+        case .view(.map), .view(.htmlApp):
+            content(fullScreen: false)
+        default:
+            content(fullScreen: false)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxHeight: JarvisDesignTokens.chatVisualPreviewMaxHeight, alignment: .top)
+                .clipped()
+        }
+    }
+
+    @ViewBuilder private func content(fullScreen: Bool) -> some View {
         switch block.content {
         case .forecast(let forecast):
             ChatBlockForecastView(forecast: forecast, summary: block.summary, language: language)
@@ -110,8 +145,8 @@ struct JarvisChatBlockView<Lead: View>: View {
                     language: language,
                     previewImage: nil,
                     artifactVersion: block.artifactVersion,
-                    isInlineChat: true,
-                    chatVisualExpanded: visualExpanded,
+                    isInlineChat: !fullScreen,
+                    fullScreenHTML: fullScreen,
                     onAction: perform
                 )
             } else {
@@ -134,31 +169,29 @@ struct JarvisChatBlockView<Lead: View>: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var actionMenu: some View {
-        JarvisMenuButton(title: text(.blockActions), systemImage: "ellipsis",
-                         identifier: "chat.block.menu.\(block.id)", showsBackground: false) {
-            Section {
-                if case .view(.htmlApp) = block.content, runtime != nil {
-                    Button {
-                        visualExpanded.toggle()
-                    } label: {
-                        Label(text(visualExpanded ? .blockCollapseVisual : .blockExpandVisual),
-                              systemImage: visualExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                    }
-                }
-                if dataTable != nil {
-                    Button {
-                        showsData.toggle()
-                    } label: {
-                        Label(text(showsData ? .blockHideData : .blockViewData), systemImage: "tablecells")
-                    }
-                }
-                Button(action: copyData) {
-                    Label(text(.blockCopyData), systemImage: "doc.on.doc")
-                }
-            } header: {
-                Text(sourceLine)
+    @ViewBuilder private var expandButton: some View {
+        if block.canOpenWindow {
+            JarvisIconButton(title: "\(text(.blockExpandVisual)), \(block.title)", systemImage: "arrow.up.left.and.arrow.down.right",
+                             identifier: "chat.block.open.\(block.id)", showsBackground: false) {
+                toggleWindow()
             }
+        }
+    }
+
+    @ViewBuilder private var menuItems: some View {
+        Section {
+            if dataTable != nil {
+                Button {
+                    showsData.toggle()
+                } label: {
+                    Label(text(showsData ? .blockHideData : .blockViewData), systemImage: "tablecells")
+                }
+            }
+            Button(action: copyData) {
+                Label(text(.blockCopyData), systemImage: "doc.on.doc")
+            }
+        } header: {
+            Text(sourceLine)
         }
     }
 

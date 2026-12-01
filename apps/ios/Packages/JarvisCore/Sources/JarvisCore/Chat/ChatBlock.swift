@@ -103,7 +103,13 @@ public struct ChatBlock: Equatable, Sendable, Identifiable {
     /// Text alternative that states what the block shows.
     public let summary: String
     public let artifactVersion: Int?
+    public let windowId: String?
     public let content: Content
+
+    public var canOpenWindow: Bool {
+        if case .unsupported = content { return false }
+        return true
+    }
 
     public init(
         version: Int = ChatBlock.supportedVersion,
@@ -113,7 +119,8 @@ public struct ChatBlock: Equatable, Sendable, Identifiable {
         source: ChatBlockSource,
         summary: String,
         content: Content,
-        artifactVersion: Int? = nil
+        artifactVersion: Int? = nil,
+        windowId: String? = nil
     ) {
         self.version = version
         self.id = id
@@ -123,12 +130,13 @@ public struct ChatBlock: Equatable, Sendable, Identifiable {
         self.summary = summary
         self.content = content
         self.artifactVersion = artifactVersion
+        self.windowId = windowId
     }
 }
 
 extension ChatBlock: Codable {
     private enum Keys: String, CodingKey {
-        case version, id, type, title, source, summary, data, artifactVersion
+        case version, id, type, title, source, summary, data, artifactVersion, windowId
     }
 
     public init(from decoder: Decoder) throws {
@@ -140,6 +148,7 @@ extension ChatBlock: Codable {
         source = try container.decode(ChatBlockSource.self, forKey: .source)
         summary = try container.decode(String.self, forKey: .summary)
         artifactVersion = try container.decodeIfPresent(Int.self, forKey: .artifactVersion)
+        windowId = try container.decodeIfPresent(String.self, forKey: .windowId)
         let raw = try container.decodeIfPresent(JSONValue.self, forKey: .data) ?? .null
         content = Self.content(type: type, version: version, raw: raw, userInfo: decoder.userInfo)
     }
@@ -153,6 +162,7 @@ extension ChatBlock: Codable {
         try container.encode(source, forKey: .source)
         try container.encode(summary, forKey: .summary)
         try container.encodeIfPresent(artifactVersion, forKey: .artifactVersion)
+        try container.encodeIfPresent(windowId, forKey: .windowId)
         switch content {
         case .forecast(let value): try container.encode(value, forKey: .data)
         case .chart(let value): try container.encode(value, forKey: .data)

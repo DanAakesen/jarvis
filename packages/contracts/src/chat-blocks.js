@@ -103,20 +103,24 @@ function validView(data, isGeneratedView, options) {
 export function createChatBlockValidator(isGeneratedView) {
   return function isChatBlock(value, options = {}) {
     const stored = options.stored !== false;
+    const chatWindow = stored && value?.type === 'view' && typeof value.windowId === 'string' &&
+      /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value.windowId);
+    const window = chatWindow || (stored && value?.type === 'voice-window');
     let serialized;
     try { serialized = JSON.stringify(value); } catch { return false; }
-    if (serialized === undefined || new TextEncoder().encode(serialized).byteLength > (stored && value?.type === 'voice-window' ? 260 * 1024 : chatBlockLimits.bytes) ||
-        !isObject(value) || !onlyKeys(value, stored && value.type === 'voice-window' ? [...chatBlockKeys, 'artifactVersion'] : chatBlockKeys) || value.version !== chatBlockVersion ||
+    if (serialized === undefined || new TextEncoder().encode(serialized).byteLength > (window ? 260 * 1024 : chatBlockLimits.bytes) ||
+        !isObject(value) || !onlyKeys(value, window ? [...chatBlockKeys, 'artifactVersion', ...(chatWindow ? ['windowId'] : [])] : chatBlockKeys) || value.version !== chatBlockVersion ||
         (stored ? !idPattern.test(value.id ?? '') : value.id !== undefined) ||
         !chatBlockTypes.includes(value.type) || !text(value.title, 200) || !text(value.summary, 1_000) ||
         !validSource(value.source, stored)) return false;
+    if (window) {
+      // Server-stamped windows keep their data and artifact references without live tool controls.
+      return isObject(value.data) && onlyKeys(value.data, ['view']) &&
+        isGeneratedView(value.data.view, options) && !value.data.view.actions?.length &&
+        (value.artifactVersion === undefined || (value.data.view.renderer === 'html-app' &&
+          Number.isInteger(value.artifactVersion) && value.artifactVersion >= 1 && value.artifactVersion <= 2147483647));
+    }
     switch (value.type) {
-      case 'voice-window':
-        // Only the server archives windows. Retain their data and artifact references, not live tool controls.
-        return stored && isObject(value.data) && onlyKeys(value.data, ['view']) &&
-          isGeneratedView(value.data.view, options) && !value.data.view.actions?.length &&
-          (value.artifactVersion === undefined || (value.data.view.renderer === 'html-app' &&
-            Number.isInteger(value.artifactVersion) && value.artifactVersion >= 1 && value.artifactVersion <= 2147483647));
       case 'forecast': return validForecast(value.data);
       case 'chart': return validChart(value.data);
       case 'view': return validView(value.data, isGeneratedView, options);

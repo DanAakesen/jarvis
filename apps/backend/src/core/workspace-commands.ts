@@ -15,7 +15,7 @@ import {
   type GeneratedView,
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
-import { archiveVoiceWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
+import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
 import { appleMapsGuidance, generatedViewValidationOptions } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isJarvisToolCall } from './tool-origin.js';
@@ -632,6 +632,16 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
     if (input.operation === 'navigate' && (input.page === 'daily' || input.page === 'health') &&
         request.server.jarvisTools.get('health_query')?.moduleId !== 'health') {
       throw new ToolRefusal('Health services are not enabled. No page was opened.');
+    }
+    if ((input.operation === 'create' || input.operation === 'update') && input.target !== 'desktop' && input.target !== 'all') {
+      const sessionId = await chatReplySession(request);
+      if (sessionId) {
+        const view = input.view;
+        const version = view.renderer === 'html-app'
+          ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(view.data.artifactId, request.server.ownerObjectId, signal))?.version
+          : undefined;
+        return { type: 'generated-view', view, ...await deliverChatWindow(request.server, sessionId, input, signal, version) };
+      }
     }
     await request.server.workspaceCommands.execute(request.server.ownerObjectId, input, signal);
     if (input.operation === 'create' || input.operation === 'update' ||
