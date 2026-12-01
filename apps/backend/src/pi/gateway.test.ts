@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
-import { appleMapsChatAttachment, confirmToolCall } from '../core/tool-calls.js';
+import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
 import { buildPiContext, buildPiEnvironment } from './context.js';
 import { failureCopy } from '@jarvis/contracts';
@@ -850,7 +850,7 @@ describe('PI gateway', () => {
     });
 
     it.each([false, true])('preserves the Maps answer after the stream fails (other work uncertain: %s)', async uncertain => {
-      const confirmation = confirmToolCall('apple_maps', 'ok', { matches: 1, nearest: true, presentation: appleMapsChatAttachment });
+      const confirmation = confirmToolCall('apple_maps', 'ok', { matches: 1, nearest: true, cardDisplay: 'attached' });
       const { run, calls, registry } = setup([call => {
         const grant = registry.resolve(turnOf(call))!;
         grant.results.push({ tool: 'apple_maps', outcome: 'ok' });
