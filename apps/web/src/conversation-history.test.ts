@@ -37,6 +37,13 @@ describe('a chat turn on the web', () => {
     }));
   });
 
+  it('lets the composer queue the follow-up if the original turn has ended', async () => {
+    vi.mocked(backendFetch).mockResolvedValueOnce(Response.json({ error: 'No active chat turn to steer' }, { status: 409 }));
+    await expect(steerChatTurn(async () => 'token', config, session, 'follow-up', '42')).rejects.toMatchObject({
+      message: 'No active chat turn to steer', delivery: 'not_accepted',
+    });
+  });
+
   it('displays the completed intermediate answer and waits for the follow-up answer', async () => {
     const onIntermediate = vi.fn();
     vi.mocked(backendFetch).mockResolvedValueOnce(stream(user, frame('continued', {

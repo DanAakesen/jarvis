@@ -212,6 +212,7 @@ const preacceptChatMessages: ReadonlySet<string> = new Set([
   'Chat is unavailable until the Jarvis agent is configured', 'Conversation storage unavailable',
   'The selected test runtime is unavailable. No other runtime was used.', 'Test conversation storage is unavailable.',
   'Active chat session not found', 'Session is not a chat session', 'Message text cannot be empty',
+  'No active chat turn to steer',
   failureCopy.still_answering.chat, 'Too many recent replies. Try again shortly.',
   'Conversation attachments are unavailable.', 'One or more attachments are unavailable.',
   'This visual turn has already been received', 'Runtime tests require a new chat conversation.',
