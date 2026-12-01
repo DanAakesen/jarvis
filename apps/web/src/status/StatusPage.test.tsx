@@ -49,11 +49,12 @@ describe('StatusPage evidence copy', () => {
     expect(screen.getByText(/does not establish whether the scheduled job exists or ran/u)).not.toBeNull();
   });
 
-  it('explains never-probed PI and historical backend-error rows', async () => {
+  it('shows idle configured services as working while preserving historical HTTP errors', async () => {
     render(<StatusPage backendUrl="https://api.example.test" getAccessToken={async () => 'token'} />);
-    expect(await screen.findAllByText('The active PI engine is configured, but no recent runtime result is recorded for this capability.')).toHaveLength(2);
+    for (const service of ['Foundry chat', 'Foundry voice', 'Agent runner']) {
+      expect(within(await screen.findByLabelText(service)).getByText('OK')).not.toBeNull();
+    }
     expect(screen.getByText(/No recent backend server error is recorded\. The last one was at/u)).not.toBeNull();
-    expect(screen.getByText('The runner is configured, but no runtime probe has completed for this backend process.')).not.toBeNull();
   });
 
   it('does not downgrade a fresh PI runtime success into unconfirmed catalogue copy', async () => {
@@ -148,7 +149,7 @@ describe('StatusPage evidence copy', () => {
     expect(screen.getByText('The latest Foundry embedding request failed; vault embedding coverage may be incomplete.')).not.toBeNull();
   });
 
-  it('expires runtime evidence locally while the page remains open', async () => {
+  it('keeps the latest runtime result visible during inactivity', async () => {
     const data = snapshot();
     const old = new Date(Date.now() - 16 * 60_000).toISOString();
     data.entries = data.entries.map(entry => entry.id === 'foundry.chat' ? {
@@ -163,7 +164,7 @@ describe('StatusPage evidence copy', () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json(data)));
     render(<StatusPage backendUrl="https://api.example.test" getAccessToken={async () => 'token'} />);
     const chat = await screen.findByLabelText('Foundry chat');
-    expect(within(chat).getByText('Unknown')).not.toBeNull();
-    expect(within(chat).getByText(/older than 15 minutes/u)).not.toBeNull();
+    expect(within(chat).getByText('OK')).not.toBeNull();
+    expect(within(chat).queryByText('Stale')).toBeNull();
   });
 });

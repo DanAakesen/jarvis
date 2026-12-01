@@ -99,6 +99,7 @@ import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
 import { createGitHubDeliveryHandler } from './github/delivery.js';
 import { createPcBridgeModule } from './pc-bridge/bridge.js';
+import { createStatusEvidenceStore } from './database/status-evidence-store.js';
 import { createPcBridgeStatusStore } from './database/pc-bridge-status-store.js';
 import { createAlertNotifier, notifyAlert } from './alerts.js';
 import type { NowFeedUpdate } from './core/now.js';
@@ -162,7 +163,7 @@ import { createFoundryScreenVisionModel } from './vision/foundry-model.js';
 import { createScreenVisionModule, ScreenVisionService } from './vision/screen.js';
 import { createVisionWatchModule, VisionWatchService } from './vision/watch.js';
 import { createWebResearchModule } from './core/web-research.js';
-import { createResearchSmokeProbe } from './core/research-smoke.js';
+import { createResearchSmokeProbe, researchSmokeFailureReason } from './core/research-smoke.js';
 import { createHtmlResearchModule } from './core/research.js';
 import { HtmlArtifactStore } from './database/html-artifact-store.js';
 import { createConfirmationStore } from './database/confirmation-store.js';
@@ -844,15 +845,20 @@ try {
     }
     return client;
   };
+  const recordRunnerResult = (status: 'ok' | 'down', error?: unknown) => recordStatusEvidence('runner', {
+    status,
+    checkedAt: new Date().toISOString(),
+    details: { evidence: 'runner-invocation', ...(status === 'down' ? { reason: researchSmokeFailureReason(error) } : {}) },
+  });
   const webResearchModule = database && credential && config.foundryEndpoints && config.foundryRunnerAgentName
-    ? createWebResearchModule(() => clientFor(config.foundryRunnerAgentName!), config.codexToolModel)
+    ? createWebResearchModule(() => clientFor(config.foundryRunnerAgentName!), config.codexToolModel, { onResult: recordRunnerResult })
     : undefined;
   const htmlResearchModule = htmlArtifactStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createHtmlResearchModule(
       () => clientFor(config.foundryRunnerAgentName!),
       config.codexToolModel,
       htmlArtifactStore,
-      {},
+      { onResult: recordRunnerResult },
       workspaceItemsStore,
     )
     : undefined;
@@ -1364,7 +1370,7 @@ try {
         return { status: 'unknown' as const, details: { configured: true, deploymentAvailable, catalogue: 'fallback' } };
       }
       return {
-        status: deploymentAvailable ? 'unknown' as const : 'down' as const,
+        status: deploymentAvailable ? 'ok' as const : 'down' as const,
         details: { configured: true, deploymentAvailable, catalogue: 'live' },
       };
     } catch {
@@ -1444,11 +1450,10 @@ try {
       }
     },
     'foundry.chat': async () => ({
-      status: piGateway ? 'unknown' : 'down',
+      status: piGateway ? 'ok' : 'down',
       details: {
         configured: Boolean(piGateway),
         engine: 'pi',
-        runtimeProbe: 'not_run',
         ...(piGateway ? {} : { reason: 'active_engine_unconfigured' }),
       },
     }),
@@ -1456,11 +1461,10 @@ try {
       const configured = Boolean(piGateway && credential &&
         config.foundryProjectEndpoint && config.foundryVoiceAgentName);
       return {
-        status: configured ? 'unknown' : 'down',
+        status: configured ? 'ok' : 'down',
         details: {
           configured,
           engine: 'pi',
-          runtimeProbe: 'not_run',
           ...(configured ? {} : { reason: 'active_engine_unconfigured' }),
         },
       };
@@ -1516,17 +1520,17 @@ try {
       };
     },
     runner: async () => {
-      const configured = Boolean(database && config.foundryEndpoints && config.foundryRunnerAgentName);
+      const configured = Boolean(webResearchModule);
       return {
-        status: configured ? 'unknown' : 'down',
+        status: configured ? 'ok' : 'down',
         details: {
           configured,
           activeSessions: sandboxHeartbeat?.trackedSessionCount() ?? 0,
-          healthProbe: 'not_run',
         },
       };
     },
-  }, deployedCommit && /^[\da-f]{7,64}$/iu.test(deployedCommit) ? deployedCommit.toLowerCase() : undefined);
+  }, deployedCommit && /^[\da-f]{7,64}$/iu.test(deployedCommit) ? deployedCommit.toLowerCase() : undefined,
+  Date.now, undefined, database ? createStatusEvidenceStore(database.pool) : undefined);
   statusEvidenceWriter.current = systemStatusReader;
   // A cold managed-identity token took about 7 s on the first Watch dictation; keep one warm and refreshed.
   const watchSpeechToken = credential && config.foundryEndpoints ? createVoiceCredentialCache(async (scope, signal) => {
@@ -1866,6 +1870,7 @@ try {
   if (dispatcher) app.addHook('onClose', async () => { await dispatcher.stop(); });
   if (database) registerDatabase(app, database);
   else logger.info('database.not_configured');
+  app.addHook('onClose', () => systemStatusReader.flush());
   let stopBudgetMonitor: (() => Promise<void>) | undefined;
   if (budgetReader && budgetAlertStore) {
     app.addHook('onClose', async () => { await stopBudgetMonitor?.(); });

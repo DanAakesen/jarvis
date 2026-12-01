@@ -7,6 +7,7 @@ import { WorkspaceHtmlArtifactStore } from './workspace-html-artifact-store.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
+import { createStatusEvidenceStore } from './status-evidence-store.js';
 import { createPiStore } from './pi-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { createProactiveStore } from './proactive-store.js';
@@ -37,6 +38,20 @@ afterAll(async () => {
       DROP DATABASE [${database}]; END;`);
   }
   await administrator.close();
+});
+
+it('retains the newest service result across store instances and ignores a late older write', async () => {
+  const store = createStatusEvidenceStore(pool);
+  const old = '2026-01-01T10:00:00.000Z';
+  const latest = '2026-01-01T11:00:00.000Z';
+  await Promise.all([
+    store.write({ id: 'runner', status: 'ok', checkedAt: old }),
+    store.write({ id: 'runner', status: 'down', checkedAt: latest, details: { reason: 'research_runner_failed' } }),
+  ]);
+  const reader = createStatusEvidenceStore(pool);
+  expect((await reader.read()).find(row => row.id === 'runner')).toEqual({
+    id: 'runner', checkedAt: latest, status: 'down', details: { reason: 'research_runner_failed' },
+  });
 });
 
 describe('persisted Inbox nudge keys', () => {

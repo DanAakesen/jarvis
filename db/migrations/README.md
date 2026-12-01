@@ -156,3 +156,5 @@ Roll back the dependent backend before running it.
 `0105_proactive_brain_instructions.sql` stores an optional owner override for the background procedure.
 
 `0108_nutrition_estimate_drafts.sql` keeps one proposed food estimate per owner and conversation. Confirming it uses the stored portion and nutrients. Rolling back removes pending proposals only.
+
+`0109_service_status_evidence.sql` stores the latest conclusive service result for Foundry Chat, Voice, embeddings and the agent runner. Earlier revisions can ignore the table. Reverting drops those saved observations.

@@ -77,7 +77,7 @@ export interface SystemStatusReader {
   recordEvidence(id: SystemStatusSubsystem, evidence: {
     readonly status: SystemStatusValue;
     readonly checkedAt: string;
-    readonly details?: SystemStatusEntry['details'];
+    readonly details?: NonNullable<SystemStatusEntry['details']>;
   }): void;
   recordError(route: string | undefined, statusCode: number): void;
   recordSmoke(report: SystemSmokeStatus): void;
@@ -103,7 +103,16 @@ const subsystems: readonly SystemStatusSubsystem[] = [
 
 const cacheTtlMs = 60_000;
 const lastErrorFreshMs = 5 * 60_000;
-const runtimeEvidenceFreshMs = 15 * 60_000;
+export const runtimeServices = ['foundry.chat', 'foundry.voice', 'foundry.embeddings', 'runner'] as const;
+export type RuntimeService = typeof runtimeServices[number];
+export function isRuntimeService(id: SystemStatusSubsystem): id is RuntimeService {
+  return runtimeServices.some(service => service === id);
+}
+
+export interface StatusEvidenceStore {
+  read(): Promise<readonly SystemStatusEntry[]>;
+  write(entry: SystemStatusEntry): Promise<void>;
+}
 export const researchSmokeFailureReasons: ReadonlySet<string> = new Set([
   'research_settings_unavailable',
   'research_runner_auth',
@@ -462,44 +471,69 @@ export function createSystemStatusReader(
   deployedCommit: string | undefined,
   now: () => number = Date.now,
   ttlMs = cacheTtlMs,
-): SystemStatusReader {
+  store?: StatusEvidenceStore,
+): SystemStatusReader & { flush(): Promise<void> } {
   let cached: { expiresAt: number; value: SystemStatus } | undefined;
   let pending: Promise<SystemStatus> | undefined;
   let lastError: { occurredAt: string; route: string | null; statusCode: number } | undefined;
   let latestSmoke: SystemSmokeStatus | undefined;
   let latest: SystemStatus | undefined;
   const observedSince = new Date(now()).toISOString();
-  const evidence = new Map<SystemStatusSubsystem, {
-    readonly status: SystemStatusValue;
-    readonly checkedAt: string;
-    readonly details?: SystemStatusEntry['details'];
-  }>();
+  const evidence = new Map<SystemStatusSubsystem, SystemStatusEntry>();
+  const unsaved = new Map<SystemStatusSubsystem, SystemStatusEntry>();
+  let writing: Promise<void> | undefined;
+  let historyUnavailable = false;
+
+  // Coalesce overlapping observations per service. A failed write is retried on the next read or result.
+  const flush = (): Promise<void> => {
+    if (!store || !unsaved.size) return Promise.resolve();
+    if (writing) return writing;
+    writing = (async () => {
+      while (unsaved.size) {
+        const batch = [...unsaved.values()];
+        for (const entry of batch) {
+          await store.write(entry);
+          if (unsaved.get(entry.id) === entry) unsaved.delete(entry.id);
+        }
+      }
+    })().catch(() => { /* Keep unsaved observations for retry. */ }).finally(() => { writing = undefined; });
+    return writing;
+  };
+
+  const remember = (entry: SystemStatusEntry): boolean => {
+    const at = Date.parse(entry.checkedAt);
+    const previous = evidence.get(entry.id);
+    if (!isRuntimeService(entry.id) || !isStatus(entry.status) || entry.status === 'unknown' ||
+        !Number.isFinite(at) || at > now() + 30_000 || (previous && at < Date.parse(previous.checkedAt))) return false;
+    evidence.set(entry.id, entry);
+    return true;
+  };
+
+  const readHistory = async (): Promise<void> => {
+    if (!store) return;
+    await flush();
+    try {
+      for (const entry of await store.read()) {
+        const local = evidence.get(entry.id);
+        if (!local || Date.parse(entry.checkedAt) > Date.parse(local.checkedAt)) remember(entry);
+      }
+      historyUnavailable = false;
+    } catch { historyUnavailable = true; }
+  };
 
   const withEvidence = (entry: SystemStatusEntry): SystemStatusEntry => {
+    if (!isRuntimeService(entry.id)) return entry;
     const observed = evidence.get(entry.id);
-    if (!observed) return entry;
-    if (entry.status === 'down' && entry.details?.reason === 'check_failed' &&
-        entry.details.runtimeProbe === undefined) return entry;
-    if (entry.details?.configured === false && observed.details?.configured !== true) return entry;
-    const baseDetails = { ...entry.details };
-    for (const key of [
-      'reason', 'evidence', 'smokeCheck', 'smokePart', 'channel', 'outcome',
-      'source', 'runtimeProbe', 'lastEvidenceAt', 'lastRuntimeStatus',
-    ]) delete baseDetails[key];
-    const checkedAtMs = Date.parse(observed.checkedAt);
-    const stale = !Number.isFinite(checkedAtMs) || checkedAtMs > now() + 30_000 ||
-      now() - checkedAtMs > runtimeEvidenceFreshMs;
+    // Current configuration and live catalogue errors take precedence over past runtime success.
+    if (!probes[entry.id] && observed?.details?.configured === true) return observed;
+    if (entry.details?.configured === false || entry.status === 'down' || entry.status === 'degraded') return entry;
+    if ((historyUnavailable || unsaved.has(entry.id)) && (!observed || observed.status === 'ok')) {
+      return { ...entry, status: 'unknown', details: { ...entry.details, reason: 'status_history_unavailable' } };
+    }
+    if (!observed || (entry.details?.catalogue === 'fallback' && observed.status === 'ok')) return entry;
     return {
-      id: entry.id,
-      status: stale ? 'unknown' : isStatus(observed.status) ? observed.status : 'unknown',
-      checkedAt: observed.checkedAt,
-      details: {
-        ...baseDetails,
-        ...observed.details,
-        runtimeProbe: stale ? 'stale' : 'runtime',
-        ...(stale ? { lastRuntimeStatus: observed.status } : {}),
-        lastEvidenceAt: observed.checkedAt,
-      },
+      ...observed,
+      details: { ...entry.details, ...observed.details, runtimeProbe: 'runtime', lastEvidenceAt: observed.checkedAt },
     };
   };
 
@@ -538,54 +572,35 @@ export function createSystemStatusReader(
     }
 
     const probe = probes[id];
-    if (!probe) return withEvidence({
-      id, checkedAt, status: 'unknown', details: { configured: false },
-    });
+    if (!probe) {
+      return { id, checkedAt, status: 'unknown', details: { configured: false } };
+    }
     try {
       const result = await probe();
-      return withEvidence({
-        id,
-        checkedAt,
-        status: isStatus(result.status) ? result.status : 'unknown',
-        ...(result.details ? { details: result.details } : {}),
-      });
+      return { id, checkedAt, status: isStatus(result.status) ? result.status : 'unknown',
+        ...(result.details ? { details: result.details } : {}) };
     } catch {
-      return withEvidence({
-        id, checkedAt, status: 'down', details: { reason: 'check_failed' },
-      });
+      return { id, checkedAt, status: 'down', details: { reason: 'check_failed' } };
     }
   };
 
-  const refreshEntryEvidence = (id: SystemStatusSubsystem): void => {
-    if (cached) {
-      cached.value = {
-        ...cached.value,
-        entries: cached.value.entries.map(entry => entry.id === id ? withEvidence(entry) : entry),
-      };
-    }
-    if (latest) {
-      latest = {
-        ...latest,
-        entries: latest.entries.map(entry => entry.id === id ? withEvidence(entry) : entry),
-      };
-    }
-  };
+  const snapshot = (base: SystemStatus): SystemStatus => ({
+    ...base,
+    ...(latestSmoke ? { smoke: latestSmoke } : {}),
+    entries: base.entries.map(entry => entry.id === 'last_error' ? lastErrorEntry() : withEvidence(entry)),
+  });
 
   return {
+    flush,
     peek() {
-      return latest ? {
-        ...latest,
-        ...(latestSmoke ? { smoke: latestSmoke } : {}),
-        entries: latest.entries.map(entry => entry.id === 'last_error'
-          ? lastErrorEntry()
-          : withEvidence(entry)),
-      } : latestSmoke ? { checkedAt: latestSmoke.checkedAt, entries: [], smoke: latestSmoke } : undefined;
+      return latest ? snapshot(latest)
+        : latestSmoke ? { checkedAt: latestSmoke.checkedAt, entries: [], smoke: latestSmoke } : undefined;
     },
     async read() {
       const timestamp = now();
-      if (cached && timestamp < cached.expiresAt) return cached.value;
+      if (cached && timestamp < cached.expiresAt) return snapshot(cached.value);
       if (pending) return pending;
-      pending = Promise.all(subsystems.map(readProbe)).then((entries) => {
+      pending = Promise.all([Promise.all(subsystems.map(readProbe)), readHistory()]).then(([entries]) => {
         const value: SystemStatus = {
           checkedAt: new Date(timestamp).toISOString(),
           entries,
@@ -593,7 +608,7 @@ export function createSystemStatusReader(
         };
         cached = { expiresAt: timestamp + ttlMs, value };
         latest = value;
-        return value;
+        return snapshot(value);
       }).finally(() => { pending = undefined; });
       return pending;
     },
@@ -602,10 +617,11 @@ export function createSystemStatusReader(
       return this.read();
     },
     recordEvidence(id, recorded) {
-      if (id === 'last_error' || id === 'deployed_commit') return;
-      if (!Number.isFinite(Date.parse(recorded.checkedAt))) return;
-      evidence.set(id, recorded);
-      refreshEntryEvidence(id);
+      const entry = { id, ...recorded };
+      if (remember(entry) && store) {
+        unsaved.set(id, entry);
+        void flush();
+      }
     },
     recordError(route, statusCode) {
       if (!Number.isInteger(statusCode) || statusCode < 500 || statusCode > 599) return;
@@ -632,7 +648,7 @@ export function createSystemStatusReader(
       for (const [id, checkId] of evidenceChecks) {
         const entry = latestSmoke.entries.find(candidate => candidate.id === checkId);
         if (!entry) continue;
-        evidence.set(id, {
+        this.recordEvidence(id, {
           status: entry.status,
           checkedAt: entry.checkedAt,
           details: {
@@ -641,7 +657,6 @@ export function createSystemStatusReader(
             ...(entry.reason ? { reason: entry.reason } : {}),
           },
         });
-        refreshEntryEvidence(id);
       }
       if (cached) cached.value = { ...cached.value, smoke: latestSmoke };
     },
@@ -656,7 +671,6 @@ export function createSystemSmokeReader(
   const sourceFor: Readonly<Partial<Record<SystemSmokeCheckId, SystemStatusSubsystem>>> = {
     google: 'google',
     github_app: 'github_app',
-    'foundry.embeddings': 'foundry.embeddings',
     pc_bridge: 'pc_bridge',
   };
   return {

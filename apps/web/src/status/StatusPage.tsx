@@ -21,7 +21,6 @@ const checks: Readonly<Record<SystemStatusSubsystem, string>> = {
 };
 const statuses: Record<SystemStatusValue, string> = { ok: 'OK', degraded: 'Degraded', down: 'Failing', unknown: 'Unknown' };
 const staleAfterMs = 5 * 60_000;
-const runtimeEvidenceStaleAfterMs = 15 * 60_000;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -54,20 +53,28 @@ function readableKey(key: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+function runtimeService(entry: SystemStatusEntry): boolean {
+  return entry.id.startsWith('foundry.') || entry.id === 'runner';
+}
+
+// Older snapshots represented idle services as unknown, retaining the last verdict in details.
 function statusAt(entry: SystemStatusEntry, now: number): SystemStatusValue {
-  const runtime = entry.details?.runtimeProbe === 'runtime';
-  const checkedAt = Date.parse(entry.checkedAt);
-  return runtime && (!Number.isFinite(checkedAt) || checkedAt > now + 30_000 ||
-    now - checkedAt >= runtimeEvidenceStaleAfterMs)
-    ? 'unknown'
-    : entry.status;
+  const details = entry.details;
+  if (details?.runtimeProbe === 'runtime' && Date.parse(entry.checkedAt) > now + 30_000) return 'unknown';
+  if (entry.status !== 'unknown' || !runtimeService(entry) || details?.configured === false) return entry.status;
+  if (details?.runtimeProbe === 'stale') {
+    const last = details.lastRuntimeStatus;
+    return Date.parse(entry.checkedAt) <= now + 30_000 && (last === 'ok' || last === 'down' || last === 'degraded')
+      ? last : 'unknown';
+  }
+  if (details?.configured === true && !details.reason && (details.runtimeProbe === 'not_run' ||
+      details.healthProbe === 'not_run' || (details.catalogue === 'live' && details.deploymentAvailable === true))) return 'ok';
+  return 'unknown';
 }
 
 function reason(entry: SystemStatusEntry, now: number): string | undefined {
   const details = entry.details;
-  if (statusAt(entry, now) !== entry.status && entry.details?.runtimeProbe === 'runtime') {
-    return 'The last runtime result is older than 15 minutes; this check no longer claims current health.';
-  }
+  if (details?.reason === 'status_history_unavailable') return 'The service status record is unavailable.';
   if (details?.reason === 'active_engine_unconfigured') {
     return 'The active PI engine is not configured; the legacy engine is not treated as a fallback.';
   }
@@ -82,17 +89,6 @@ function reason(entry: SystemStatusEntry, now: number): string | undefined {
     return isTime(details?.observedSince)
       ? `No backend HTTP server error has been recorded since ${formatDateTime(details.observedSince)}.`
       : 'No backend HTTP server error is recorded in this process.';
-  }
-  if (details?.runtimeProbe === 'stale') {
-    return 'The last runtime result is older than 15 minutes; this check no longer claims current health.';
-  }
-  if (details?.runtimeProbe === 'not_run') {
-    if (entry.id === 'runner') {
-      return 'The runner is configured, but no runtime probe has completed for this backend process.';
-    }
-    if (entry.id.startsWith('foundry.')) {
-      return 'The active PI engine is configured, but no recent runtime result is recorded for this capability.';
-    }
   }
   if (details?.reason === 'embedding_request_failed') {
     return 'The latest Foundry embedding request failed; vault embedding coverage may be incomplete.';
@@ -111,12 +107,10 @@ function reason(entry: SystemStatusEntry, now: number): string | undefined {
       ? 'The latest PI turn was interrupted; no current runtime verdict is available.'
       : 'The latest PI runtime turn failed.';
   }
-  if (entry.status === 'ok' &&
-      ['runtime-turn', 'voice-turn', 'vault-index', 'smoke', 'deploy-smoke'].includes(String(details?.evidence))) {
-    return undefined;
-  }
   if (typeof details?.reason === 'string' && details.reason.trim()) return readableKey(details.reason);
-  if (entry.id.startsWith('foundry.')) {
+  const status = statusAt(entry, now);
+  if (runtimeService(entry) && status === 'ok') return undefined;
+  if (entry.id.startsWith('foundry.') && !details?.evidence && details?.runtimeProbe !== 'stale') {
     if (details?.catalogue === 'fallback') return 'The model catalogue uses fallback configuration; live deployment availability is not verified.';
     if (details?.catalogue === 'live' && details.deploymentAvailable === false) {
       return 'No deployment for this capability was found in the live model catalogue.';
@@ -125,9 +119,6 @@ function reason(entry: SystemStatusEntry, now: number): string | undefined {
       return 'A compatible deployment is listed, but this check did not run a model request.';
     }
     if (details?.configured === true) return 'The required model deployment could not be confirmed.';
-  }
-  if (entry.id === 'runner' && details?.configured === true && details.healthProbe === 'not_run') {
-    return 'The runner is configured, but no runtime probe has completed for this backend process.';
   }
   if (entry.id === 'vault_index') {
     if (details?.syncOutcome === 'pending') {
@@ -162,10 +153,10 @@ function reason(entry: SystemStatusEntry, now: number): string | undefined {
       if (reasons.length) return reasons.join(' ');
     }
   }
-  if (entry.status === 'unknown') return 'Runtime health is not established by this check.';
-  if (entry.status === 'down') return entry.id === 'pc_bridge' && entry.details?.connected === false
+  if (status === 'unknown') return 'Runtime health is not established by this check.';
+  if (status === 'down') return entry.id === 'pc_bridge' && entry.details?.connected === false
     ? undefined : 'The check failed; no further reason was reported.';
-  if (entry.status === 'degraded') return 'The check reports degraded status. See its recorded details.';
+  if (status === 'degraded') return 'The check reports degraded status. See its recorded details.';
   return undefined;
 }
 
@@ -287,7 +278,7 @@ export function StatusPage({ backendUrl, getAccessToken }: AreaProps) {
       </p>}
       <section className="system-status-panel" aria-labelledby="system-checks-heading" aria-busy={pending}>
         <h2 id="system-checks-heading">System checks</h2>
-        <p className="system-status-note">Configuration alone never proves runtime health. Unknown means no recent runtime result; stale evidence is labelled rather than kept green. PI is the active chat and voice engine.</p>
+        <p className="system-status-note">Foundry services and the agent runner show their latest reported failure until a successful result clears it.</p>
         <VaultMirrorRow
           value={data?.vaultMirror}
           loading={!data && pending}
@@ -308,8 +299,8 @@ export function StatusPage({ backendUrl, getAccessToken }: AreaProps) {
             <CheckedAt
               value={entry.checkedAt}
               now={now}
-              label="Status check"
-              staleAfter={entry.details?.runtimeProbe === 'runtime' ? runtimeEvidenceStaleAfterMs : staleAfterMs}
+              label={runtimeService(entry) && entry.details?.lastEvidenceAt ? 'Last result' : 'Status check'}
+              staleAfter={runtimeService(entry) ? Infinity : staleAfterMs}
             />
             {entry.id === 'vault_index' && <>
               <EvidenceTime label="Latest sync attempt" value={entry.details?.latestSyncAttemptAt} />

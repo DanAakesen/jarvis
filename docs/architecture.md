@@ -17,6 +17,7 @@ System map from source. See the [plan](../PLAN.md) for release status and the [o
 | Tool dispatcher | [PI MCP door](../apps/backend/src/pi/mcp.ts), [core routes](../apps/backend/src/core/index.ts) | Turn-scoped discovery and execution. GitHub (`gh_`) and Azure (`az_`) are backend bridges; the managed harness runs its own built-ins. |
 | Proactive and push | [PI brain](../apps/backend/src/pi/brain), [scheduler](../apps/backend/src/proactive), [push](../apps/backend/src/push) | Ingest signals, wake PI, and durably send owner-visible outcomes via APNs. Not every event should wake the brain or send a push. |
 | Software Factory | [Backend Factory](../apps/backend/src/factory), [runner](../runner), [PC bridge](../pc-bridge) | Durable coding work, GitHub status and worker events. PC actions run through the separately authenticated bridge, not in the Foundry session. |
+| Service status | [Status reader](../apps/backend/src/system-status.ts) | Foundry Chat, Voice, embeddings and the agent runner report working when configured. SQL retains the latest conclusive runtime or smoke result across replicas. Configuration failures, missing deployments and unreadable status history remain visible. Refresh reads existing evidence without running a model or starting a runner. |
 
 ```mermaid
 flowchart TB

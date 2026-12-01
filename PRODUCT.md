@@ -43,7 +43,7 @@ Show actual issues, PRs, worker state and releases, and surface what needs Dan's
 
 ### Usage and Status
 
-Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must expose check freshness, separate unconfirmed results from healthy ones, and keep maintenance evidence available without requiring a live probe.
+Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must show configured Foundry services and the runner as working between uses. Keep a reported failure visible until recovery, show when a status read fails, and retain the check times and maintenance evidence.
 
 ### Notes
 
