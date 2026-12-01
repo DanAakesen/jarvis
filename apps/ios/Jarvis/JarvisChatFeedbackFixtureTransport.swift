@@ -37,6 +37,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         guard Self.isEnabled else { return try await base.send(request) }
+        if let artifact = JarvisChatBlockFixture.htmlArtifact(for: request.url) {
+            return try json(artifact)
+        }
         switch request.url.path {
         case "/api/conversation/attachments" where JarvisChatPhotoFixture.isEnabled:
             guard let body = request.body, let upload = JarvisChatPhotoFixture.upload(body) else {
