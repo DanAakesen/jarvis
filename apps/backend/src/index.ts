@@ -184,6 +184,8 @@ import { WorkspaceItemsStore } from './database/workspace-items-store.js';
 import { createWorkspacePinsModule } from './core/workspace-pins.js';
 import { WorkspacePinStore } from './database/workspace-pin-store.js';
 import { createNotesFolderOrderModule } from './vault/folder-order.js';
+import { createNotesPreferencesModule } from './vault/notes-preferences.js';
+import { createNotesPreferencesStore } from './database/notes-preferences-store.js';
 import { createNotesFolderOrderStore } from './database/notes-folder-order-store.js';
 import { createWeatherModule } from './core/weather.js';
 import {
@@ -682,12 +684,14 @@ try {
       ...(usageStore ? { usageStore } : {}),
     })
     : undefined;
+  const notesPreferencesStore = database ? createNotesPreferencesStore(database.pool) : undefined;
   const vaultModule = memoryStore && vaultIndexStore && vaultClient
     ? createVaultModule({
       client: vaultClient,
       indexStore: vaultIndexStore,
       memoryStore,
       apiMemoryStore: memoryStore,
+      ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
       ...(database ? { watchTaskSubmissions: createWatchTaskSubmissionStore(database.pool) } : {}),
       ...(approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage ? {
         watchTaskModel: createFoundryJsonCompletion({
@@ -1302,6 +1306,7 @@ try {
     workspaces: workspacesModule,
     workspacePins: workspacePinsModule,
     notesFolderOrder: notesFolderOrderModule,
+    notesPreferences: notesPreferencesStore ? createNotesPreferencesModule(notesPreferencesStore) : undefined,
     screenVision: screenVisionModule,
     visionWatch: visionWatchModule,
     voiceRelay: voiceRelayModule,

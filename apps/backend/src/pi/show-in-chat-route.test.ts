@@ -114,7 +114,7 @@ describe('Apple Maps through the shared PI door', () => {
       stateHash: null, policyRevision: '1', staleSources: 0, disabledSources: [] } as const;
     const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal, activation });
     const commands: Json[] = [];
-    let searchReceipt: { matches: number; nearest?: true; nearbyRadiusMeters?: number; reason?: 'no_matches' } = { matches: 2, nearbyRadiusMeters: 10_000 };
+    let searchReceipt: { matches: number; nearest?: true; nearbyRadiusMeters?: number; originSource?: 'precise_iphone'; reason?: 'no_matches' } = { matches: 2, nearbyRadiusMeters: 10_000 };
     const post = (url: string, payload: Record<string, unknown>) => app.inject({
       method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload,
     });
@@ -186,16 +186,16 @@ describe('Apple Maps through the shared PI door', () => {
     const unranked = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
     expect(unranked).toMatchObject({ outcome: 'refused' });
     saveVoiceWindow.mockResolvedValue(true);
-    searchReceipt = { matches: 1, nearest: true };
+    searchReceipt = { matches: 1, nearest: true, originSource: 'precise_iphone' };
     const nearest = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
     expect(nearest).toMatchObject({ outcome: 'ok', result: searchReceipt });
     if (channel === 'chat') {
       expect(nearest.result.cardDisplay).toBe('attached');
-      expect(nearest.confirmation).toBe('Apple Maps identified the closest match it returned. A map card is attached to this reply.');
-      expect(app.chatBlocks.take('7')).toMatchObject([{ summary: 'Apple Maps identified the closest match it returned.' }]);
+      expect(nearest.confirmation).toBe('Apple Maps used your precise iPhone location to find the closest match it returned. A map card is attached to this reply.');
+      expect(app.chatBlocks.take('7')).toMatchObject([{ summary: 'Apple Maps used your precise iPhone location to find the closest match it returned.' }]);
     } else {
       expect(nearest.result.cardDisplay).toBe('displayed');
-      expect(nearest.confirmation).toBe('Apple Maps identified the closest match it returned. See the map on your iPhone.');
+      expect(nearest.confirmation).toBe('Apple Maps used your precise iPhone location to find the closest match it returned. See the map on your iPhone.');
       const map = commands.at(-1)!.view;
       expect(map.data).toMatchObject({ lookupId: commands.at(-2)!.commandId, request: nearestQuery });
       expect(saveVoiceWindow).toHaveBeenLastCalledWith(owner, '42', expect.any(String),

@@ -31,7 +31,11 @@ export interface ToolCallStore {
 
 /** Only facts the iPhone can return in the lookup receipt, independent of presenting the card. */
 export function appleMapsMatchSummary(receipt: AppleMapsReceipt): string {
-  if (receipt.nearest === true && receipt.matches === 1) return 'Apple Maps identified the closest match it returned.';
+  if (receipt.nearest === true && receipt.matches === 1) {
+    if (receipt.originSource === 'precise_iphone') return 'Apple Maps used your precise iPhone location to find the closest match it returned.';
+    if (receipt.originSource === 'provided_address') return 'Apple Maps used your starting address to find the closest match it returned.';
+    return 'Apple Maps identified the closest match it returned.';
+  }
   const count = receipt.matches === 1 ? 'one match' : `${receipt.matches} matches`;
   const radius = receipt.nearbyRadiusMeters;
   return `Apple Maps found ${count}${radius ? ` within ${radius / 1000} km` : ''}.`;

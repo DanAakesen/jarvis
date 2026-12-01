@@ -38,10 +38,13 @@ public struct ComposerDraft: Equatable, Sendable {
 public final class ChatComposerDraft {
     public var value = ComposerDraft() {
         didSet {
+            if oldValue.revision == value.revision, oldValue.text != value.text { onEdit?(value.text) }
             let containsText = value.text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
             if containsText != hasMessage { hasMessage = containsText }
         }
     }
+
+    @ObservationIgnored public var onEdit: ((String) -> Void)?
 
     // Send and the composer rim observe only transitions between empty and sendable.
     public private(set) var hasMessage = false

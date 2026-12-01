@@ -1,11 +1,11 @@
 import Foundation
 
-public enum JarvisNoteSort: String, CaseIterable, Sendable {
+public enum JarvisNoteSort: String, Codable, CaseIterable, Sendable {
     /// Folders follow the owner's manual order; notes in a folder are listed by title.
     case updated, title, manual
 }
 
-public enum JarvisTaskSort: String, CaseIterable, Sendable {
+public enum JarvisTaskSort: String, Codable, CaseIterable, Sendable {
     case due, priority
 }
 

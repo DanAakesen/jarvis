@@ -30,6 +30,7 @@ export interface ProductionModules {
   readonly proactive?: BackendModule | undefined;
   readonly backendLogs?: BackendModule | undefined;
   readonly notesFolderOrder?: BackendModule | undefined;
+  readonly notesPreferences?: BackendModule | undefined;
 }
 
 export function createProductionModules(modules: ProductionModules): BackendModule[] {
@@ -63,5 +64,6 @@ export function createProductionModules(modules: ProductionModules): BackendModu
     ...(modules.proactive ? [modules.proactive] : []),
     ...(modules.backendLogs ? [modules.backendLogs] : []),
     ...(modules.notesFolderOrder ? [modules.notesFolderOrder] : []),
+    ...(modules.notesPreferences ? [modules.notesPreferences] : []),
   ];
 }

@@ -38,7 +38,15 @@ async function present(data: AppleMapsViewData, receipt: AppleMapsReceipt, voice
 
 export const appleMapsTool: JarvisTool = {
   name: 'apple_maps',
-  description: 'Find a place, nearby business, route or travel time in Apple Maps on the connected iPhone. For a nearby named shop use nearby=name and the brand alone as query. For a nearby type of business use nearby=category and the category as query. A nearby result needs nearbyRadiusMeters in the phone receipt. For no_matches, report the empty result and include the radius only if returned. When reason=needs_origin, ask for a starting address. When asked for the nearest named business, including after a nearby search finds none, use nearest=true with the brand alone. The iPhone compares matching businesses by straight-line distance from the origin and shows the closest returned match on the card. Use searchOnly for an unrestricted place lookup, or omit nearby for directions to a destination. Use origin for a manual starting address, arriveBy and optional bufferMinutes for departure estimates, and driving or walking mode. For a choice, send the earlier lookupId and one-based ordinal together. The iPhone displays the map and speaks Voice results locally. Report only the receipt; ask for an origin or a fresh search when needed.',
+  description: [
+    'Find a place, nearby business, route or travel time in Apple Maps on the connected iPhone.',
+    'For near me or my current location, omit origin. Let the iPhone acquire its location. Only pass origin when the user gives a starting place; never fill it from a last-reported city.',
+    'For the nearest named business use nearest=true and the brand alone, including after an empty nearby search. The iPhone ranks MapKit matches by straight-line distance.',
+    'For a nearby named shop use nearby=name and the brand alone; for a nearby category use nearby=category and the category. Include the checked radius only when returned.',
+    'Use searchOnly for an unrestricted place lookup. For directions send a destination, driving or walking mode, and optional arriveBy and bufferMinutes. For a choice send lookupId and one-based ordinal.',
+    'Report the origin source only when returned. For needs_origin on a current-location request, suggest enabling Precise Location for Jarvis or using a starting address. For a manual origin, ask for the full starting address.',
+    'The iPhone renders the map and speaks Voice results locally. Report only the receipt.',
+  ].join(' '),
   inputSchema: appleMapsQuerySchema,
   sensitive: true,
   execution: { defaultEffect: 'read' },

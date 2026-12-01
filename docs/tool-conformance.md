@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 169 |
-| Visible to chat and voice | 155 |
+| Registered tools | 170 |
+| Visible to chat and voice | 156 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
-| Static contract ok | 169 |
-| Discoverable, top 3 | 163 |
+| Static contract ok | 170 |
+| Discoverable, top 3 | 164 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 161 |
+| Callable: ok | 162 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -45,9 +45,9 @@ and when this file no longer matches the registry.
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
 | 4 | `health_food_review` | 891 | 891 | 1188 |
 | 5 | `github_write` | 590 | 590 | 946 |
-| 6 | `health_show` | 498 | 498 | 1065 |
-| 7 | `health_saved_food` | 489 | 489 | 686 |
-| 8 | `apple_maps` | 468 | 468 | 763 |
+| 6 | `apple_maps` | 536 | 536 | 828 |
+| 7 | `health_show` | 498 | 498 | 1065 |
+| 8 | `health_saved_food` | 489 | 489 | 686 |
 | 9 | `health_nutrition_history` | 447 | 447 | 686 |
 | 10 | `message_dan` | 397 | 397 | 808 |
 | 11 | `health_query` | 391 | 391 | 1182 |
@@ -65,7 +65,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 
 | Tool | Group | Visible to | Effect | Static | Discoverable | Callable | Schema tokens | Notes |
 | --- | --- | --- | --- | --- | --- | --- | ---: | --- |
-| `apple_maps` | core | chat and voice | read | ok | "find a coffee shop near me" (en, #2) | ok | 468 |  |
+| `apple_maps` | core | chat and voice | read | ok | "find a coffee shop near me" (en, #1) | ok | 536 |  |
 | `archive_project` | factory | chat and voice | action | ok | "Archive the active Software Factory project requested by the owner wi…" (derived, #1) | ok | 41 |  |
 | `attachment_list` | core | chat and voice | unclassified | ok | "List files Dan sent in conversation history" (derived, #1) | ok | 16 |  |
 | `attachment_read` | core | chat and voice | unclassified | ok | "Read a bounded text page, search snippet, or cached image description…" (derived, #1) | ok (3 calls) | 75 |  |
@@ -106,11 +106,12 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `folio_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #1) | ok (4 calls) | 105 |  |
 | `folio_open` | workspace | chat and voice | unclassified | ok | "reopen the report from last week" (en, #1) | ok (4 calls) | 77 |  |
 | `folio_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #2) | ok (3 calls) | 53 |  |
+| `get_current_location` | core | chat and voice | read | ok | "where am I" (en, #1) | ok | 16 |  |
 | `get_deployment_status` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #1) | ok | 41 |  |
 | `get_job` | core | chat and voice | unclassified | ok | "annullér researchjobbet" (da, #2) | ok (2 calls) | 50 |  |
 | `get_pending_issue` | factory | HTTP only (legacy) | unclassified | ok | n/a | not advertised | 16 | kept for cached clients; the door refuses it |
 | `get_release` | factory | chat and voice | unclassified | ok | "what is the deployment status" (en, #2) | ok | 41 |  |
-| `get_settings` | core | chat and voice | unclassified | ok | "where am I" (en, #1) | ok (5 calls) | 54 |  |
+| `get_settings` | core | chat and voice | unclassified | ok | "gå til indstillinger" (da, #3) | ok (5 calls) | 54 |  |
 | `get_status_summary` | core | chat and voice | unclassified | ok | "is everything working" (en, #2) | ok | 16 |  |
 | `get_system_health` | core | chat and voice | unclassified | ok | "is everything working" (en, #3) | ok | 35 |  |
 | `get_task` | factory | chat and voice | read | ok | "how is the worker doing on task 5" (en, #3) | ok (2 calls) | 69 |  |

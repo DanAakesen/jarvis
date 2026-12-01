@@ -211,6 +211,11 @@ struct JarvisNoteEditorSheet: View {
             )
         }
         .task {
+            if case .edit(let opened) = mode {
+                await JarvisSharedNotes.shared.change(.visit(opened.path), client: client)
+            }
+        }
+        .task {
             try? await Task.sleep(for: .milliseconds(300))
             if isCreating { focus = .title }
             if graph == nil { graph = try? await client.graph() }
@@ -405,15 +410,15 @@ struct JarvisNoteEditorSheet: View {
         // The write landed even if the follow-up read fails.
         await JarvisAppCache.invalidateAll(.notes)
         await JarvisAppCache.invalidateAll(.tasks)
+        if let previous = baseline?.path, previous != path {
+            await JarvisSharedNotes.shared.change(.init(.renameNote, from: previous, to: path), client: client)
+        }
         let refreshed: VaultNote
         do {
             if let confirmed { refreshed = confirmed } else { refreshed = try await client.readNote(path: path) }
         } catch {
             failure = .unconfirmed
             return
-        }
-        if let previous = baseline?.path, previous != refreshed.path {
-            await JarvisAppCache.shared.remapPinnedNote(from: previous, to: refreshed.path)
         }
         onSaved(refreshed)
         dismiss()

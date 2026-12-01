@@ -29,6 +29,14 @@ extension JarvisNotesArea {
         }
     }
 
+    var taskPinItems: [JarvisReorderItem] {
+        let tasks = Dictionary((taskList?.items ?? []).map { ($0.pinKey, $0) }, uniquingKeysWith: { first, _ in first })
+        return pinnedTaskIDs.compactMap { key in
+            guard let task = tasks[key] else { return nil }
+            return JarvisReorderItem(path: key, title: JarvisTaskTitle.plain(task.text), location: JarvisNoteTitle.fileTitle(path: task.path))
+        }
+    }
+
     /// Manual sort lists the folders in the owner's order; every other sort keeps them alphabetical.
     var childFolders: [VaultFolderNode] {
         let folders = JarvisNotesPresentation.childFolders(in: selectedFolder, paths: tree?.directories ?? [])
@@ -76,6 +84,17 @@ extension JarvisNotesArea {
                             }
                         }
                     }
+                }
+                if selectedFolder.isEmpty, !preferences.current.recentVisits.isEmpty {
+                    DisclosureGroup("Recently opened") {
+                        ForEach(preferences.current.recentVisits, id: \.path) { visit in
+                            JarvisDetailRow(title: pinnedSummaries[visit.path]?.title ?? JarvisNoteTitle.fileTitle(path: visit.path),
+                                            subtitle: JarvisNoteTitle.location(path: visit.path), identifier: "recent." + visit.path) {
+                                Task { await openNote(path: visit.path) }
+                            }
+                        }
+                    }
+                    .padding().jarvisDashboardSurface()
                 }
                 if !folders.isEmpty {
                     sectionHeader(copy[.folders])

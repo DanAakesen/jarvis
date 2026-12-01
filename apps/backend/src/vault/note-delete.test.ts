@@ -25,7 +25,9 @@ function fixture(auth?: BuildAppOptions['auth']) {
     deleteFiles: vi.fn(async () => {}),
     files: vi.fn(async () => []),
   };
+  const onPreferenceChange = vi.fn(async () => {});
   const module = createVaultModule({
+    onPreferenceChange,
     client: client as unknown as ReturnType<typeof createGitHubVaultClient>,
     indexStore: index as unknown as VaultIndexStore,
     memoryStore: { getSourceMessage: vi.fn() },
@@ -38,7 +40,7 @@ function fixture(auth?: BuildAppOptions['auth']) {
   const call = (payload: unknown, authenticated = true) => app.inject({
     method: 'DELETE', url: '/notes/note', headers: authenticated ? headers : {}, payload,
   });
-  return { client, index, module, call };
+  return { client, index, module, call, onPreferenceChange };
 }
 
 describe('owner note deletion', () => {
@@ -55,10 +57,11 @@ describe('owner note deletion', () => {
   });
 
   it('deletes the exact matching version and clears the index', async () => {
-    const { call, client, index } = fixture();
+    const { call, client, index, onPreferenceChange } = fixture();
     const response = await call({ path, sha: sha.toUpperCase() });
     expect(response.statusCode).toBe(204);
     expect(response.headers['cache-control']).toBe('no-store');
+    expect(onPreferenceChange).toHaveBeenCalledWith({ op: 'removeNote', path });
     expect(client.delete).toHaveBeenCalledOnce();
     expect(client.delete).toHaveBeenCalledWith(path, sha, expect.stringContaining('jarvis: forget vault note'), expect.any(AbortSignal));
     expect(index.deleteFiles).toHaveBeenCalledWith([path], expect.any(AbortSignal));

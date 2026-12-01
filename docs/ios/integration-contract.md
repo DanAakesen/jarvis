@@ -13,6 +13,8 @@ The backend endpoints the native iPhone app uses. Check the [shared client](../.
 
 ## 2. Chat (HTTP plus SSE)
 
+For cross-device composer reads, saves and send revisions, see [Shared Chat draft](#shared-chat-draft).
+
 1. `POST /conversation/sessions` with `{channel: "chat", language: "da" or "en"}` returns 201 and `{id, ...}`.
 2. `POST /conversation/sessions/:id/turns` with `{text (1 to 20000 characters), attachmentIds (up to 5), screenContext}` answers as a server-sent event stream.
 3. Stream events include `user`, `delta {text}`, `acknowledgment`, `food_invitation`, `continued`, `interrupted`, `done` and `error`. To steer, POST `{text}` to `/conversation/sessions/:sessionId/steer` with the original message ID in `X-Jarvis-Turn-Id`. A 202 returns the saved owner message. A 409 means that turn is no longer accepting messages. A `continued` event contains a saved assistant reply. If PI fails while a follow-up is queued, `interrupted` carries the saved failure message. Display either event and keep reading for the follow-up answer.
@@ -68,7 +70,8 @@ The backend endpoints the native iPhone app uses. Check the [shared client](../.
 - Stream: authenticated SSE at `GET /now/events` with the events `workspace-ready`, `workspace-command`, `workspace-cancel`. The `workspace-ready` event carries a server-issued `sessionId` (a UUID) for this connection. Send it back in every register and acknowledge call, which answer 409 once that connection is gone.
 - Register: `POST /now/workspace/state` with the snapshot fields flat beside the id: `{sessionId, windows, contextPanelOpen}` plus optional `device`, `frame` and `view`. There is no `snapshot` wrapper, and a body that nests the fields under one is rejected with 400. `windows` holds at most 32 entries, each with a required `viewId` and `title`. `device` is `{kind, label}` where `kind` is `desktop`, `phone` or `tablet` and `label` is optional. It answers 204, 400 for an invalid snapshot and 409 when the connection is stale. The most recent snapshot marks the active client.
 - Acknowledge each command by the `expiresAt` deadline delivered in its SSE event: `POST /now/workspace/commands/:commandId/ack` with `{sessionId, applied}` and optionally `outcome` (`refused` or `error`) and `reason` (1 to 300 characters). It answers 204, also for an identical repeat, 404 when the command is no longer pending, and 409 when the connection is stale. At most 8 commands are pending, and a command id is idempotent by payload fingerprint.
-- A foreground iPhone advertises `appleMaps`, `appleMapsNearby` and `appleMapsNearest` in its device capabilities. The receipt carries the match count, local narration status and optional reason. A positive nearby receipt includes the checked radius in `nearbyRadiusMeters`. A successful nearest lookup returns one match and `nearest: true` after comparing named results from the origin. The inline card accepts the same search options as the phone lookup. Attaching a Chat card leaves its display unconfirmed. Places and routes stay in iPhone memory for five minutes. Refresh reruns the saved request.
+- A foreground iPhone advertises `appleMaps`, `appleMapsNearby` and `appleMapsNearest` in its device capabilities. The Maps receipt carries the match count, local narration status, optional reason and optional origin source (`precise_iphone` or `provided_address`). Older receipts leave origin precision unspecified. A positive nearby receipt includes the checked radius in `nearbyRadiusMeters`. A successful nearest lookup returns one match and `nearest: true` after comparing named results from the origin. The inline card accepts the same search options as the phone lookup. Attaching a Chat card leaves its display unconfirmed. Places and routes stay in iPhone memory for five minutes. Refresh reruns the saved request.
+- For a direct location question, the foreground iPhone advertises `preciseLocation` and answers `current-location` with a separate `locationReceipt`. It contains latitude, longitude, horizontal accuracy in metres, observation time and an optional street address. Denied permission, reduced accuracy or a missing recent fix produces an unavailable response.
 - A command `target` is `active`, `desktop`, `phone` or `all`.
 - UNVERIFIED: replay after an SSE reconnect, which commands are desktop only, version negotiation, and how the phone and the desktop choose the active client.
 - iPhone registers as a `phone` client and acknowledges each received command by its deadline. A successful open request is not evidence that the phone was selected.
@@ -138,6 +141,51 @@ Native Settings uses the verified owner session and the shared settings routes.
 | List, view, edit or delete memory | `GET /memory?folder=General&limit=50&offset=N&query=TEXT` returns SQL Personal Memory only in `items`, with `count`, `limit`, `offset` and `hasMore`; numeric IDs identify one memory and `type` is `memory`. The iPhone client preserves raw `count`/computed `nextOffset`, filters legacy Vault rows separately and versions its Memory cache scope so old filtered-page cursors are discarded. `GET /memory/:id` reads one with source-linked history; `PATCH /memory/:id` accepts `{text}`; `DELETE /memory/:id` returns 204 after the committed forget. Vault notes use the Notes API and never appear here. |
 | List and delete routines | `GET /routines` returns `{routines}`. The web panel deletes through `DELETE /recipes/:id`, which returns 204. |
 | Read account and sign out | `GET /me` returns the validated owner display name. `DELETE /auth/session` revokes the current session; `DELETE /auth/sessions` revokes all sessions. The existing client removes the device's Keychain token only after the server confirms the revocation. |
+
+### Shared Chat draft
+
+The owner's everyday Chat has one text draft across iPhone and Windows, including before a transport session exists. Read `GET /conversation/draft` on opening Chat and refresh while visible. The initial result is `{"text":"","revision":0}`. Debounce typing and `PUT /conversation/draft` with `{"text":"draft text","expectedRevision":0}`. The response contains the authoritative text and revision. Preserve a local edit on 409 and use the returned draft to resolve the conflict. Empty text clears a draft. Attachments stay on the originating device until sent.
+
+On explicit Send or steering, include the integer `draftRevision` with the normal message request. Acceptance consumes that revision in the message transaction. A concurrent edit survives. An unrelated Voice or Watch message omits the field. Read the current draft again after acceptance before saving text typed while sending.
+
+### Shared Notes and Tasks preferences
+
+The owner's `GET /notes/preferences` returns ordered `pinnedNotePaths` and `pinnedTaskIds`, `recentVisits` (up to 50 distinct paths, most recently opened first), `noteSort` and `taskSort`. Record a visit when a note opens. Task pin IDs use the source path and task version joined by `#`. The manual folder order remains at `/notes/folder-order`.
+
+`PATCH /notes/preferences` returns the updated preferences. Each installation persists a UUID and a sequence starting at 1. Persist the batch before sending and replay it intact on uncertain delivery. A 409 and `expectedSequence` identify a gap. Reordering preserves pins added concurrently by another client.
+
+```json
+{"clientId":"b57bfe3a-9970-4194-ad39-9d0fac347aa8","sequence":1,"operations":[{"op":"pinNote","path":"Personal/Plan.md"},{"op":"noteSort","value":"title"}]}
+```
+
+| Operation | Fields |
+| --- | --- |
+| `pinNote`, `unpinNote`, `removeNote` | `path` |
+| `pinTask`, `unpinTask` | `id` |
+| `orderNotes`, `orderTasks` | `paths` or `ids` in display order |
+| `visit` | `path`, ISO timestamp `openedAt` |
+| `noteSort`, `taskSort` | `value`, one of updated/title/manual for Notes or due/priority for Tasks |
+| `renameNote`, `replaceTask` | `from`, `to` |
+| `initialize` | Existing `pinnedNotePaths`, `pinnedTaskIds`, `recentVisits` and optional sorting preferences. Merges surviving local choices during migration. |
+
+### Shared Appearance on iPhone and Windows
+
+Use the authenticated owner's API base and existing Settings credentials. `GET /settings/appearance` returns the following.
+
+| Property | Client use |
+| --- | --- |
+| `appearance` | Saved settings. A missing optional colour means the owner has no override. |
+| `effective` | Values to render, including primary and secondary colours, finish percentages, Card glow, icon, opening screen and background motion. A null surface tint uses the native material. Individual cards inherit the shared card tint unless overridden. |
+| `options.orbPresets` | Each preset’s ID, display label and primary hex colour. Use the ID to select the platform artwork. |
+| `options.fields` | Supported keys, allowed values and numeric bounds for editors. |
+
+Save only the changed fields with `PATCH /settings`. For example, selecting the Teal preset writes both the icon ID and its primary colour in one request. A custom accent edit writes only the relevant accent. Send `null` to clear an optional colour override.
+
+```json
+{"settings":{"appearance":{"app-icon":"teal","accent":"#14CBA5"}}}
+```
+
+Read the profile on launch and foreground entry. While active, revalidate periodically using the last ETag in `If-None-Match`. A 304 keeps the cached profile. After a successful save, revalidate to pick up concurrent edits. The iPhone uses the migration-only `initializeAppearance` field to seed previously local choices when missing.
 
 See [Settings routes](../../apps/backend/src/core/settings.ts) and the [Proactive code](../../apps/backend/src/proactive).
 
@@ -215,4 +263,4 @@ The pages call `GET /usage?period=`, `GET /status`, `GET /proactive/status`, `GE
 
 Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
 
-During CarPlay Voice, the open iPhone Chat follows incoming transcript updates through row resizing. CarPlay reads the ordered iPhone note pins from account-scoped Application Support. Existing cached pins migrate on access. Missing summary metadata falls back to the note filename. The voice template receives a compact red handset and yellow microphone artwork. CarPlay manages the surrounding buttons.
+During CarPlay Voice, the open iPhone Chat follows incoming transcript updates through row resizing. CarPlay reads the shared note pins and recent visits through the iPhone. The phone imports previously local pins and caches the shared preferences offline. Missing summary metadata falls back to the note filename. The voice template receives a compact red handset and yellow microphone artwork. CarPlay manages the surrounding buttons.

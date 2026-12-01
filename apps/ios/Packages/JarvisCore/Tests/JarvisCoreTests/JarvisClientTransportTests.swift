@@ -4,6 +4,49 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testNotePreferenceReorderKeepsUnseenPinsAndRemapsTasksAndVisits() throws {
+        var preferences = JarvisNotesPreferences()
+        for path in ["B.md", "A.md", "New.md"] { preferences.apply(.init(.pinNote, path: path)) }
+        preferences.apply(.init(.orderNotes, paths: ["B.md", "A.md"]))
+        XCTAssertEqual(preferences.pinnedNotePaths, ["New.md", "B.md", "A.md"])
+        preferences.apply(.visit("A.md", at: Date(timeIntervalSince1970: 10)))
+        preferences.apply(.visit("B.md", at: Date(timeIntervalSince1970: 20)))
+        preferences.apply(.visit("A.md", at: Date(timeIntervalSince1970: 5)))
+        preferences.apply(.init(.pinTask, id: "A.md#original"))
+        preferences.apply(.init(.renameNote, from: "A.md", to: "C.md"))
+        XCTAssertEqual(preferences.recentVisits.map(\.path), ["B.md", "C.md"])
+        XCTAssertEqual(preferences.pinnedTaskIds, ["C.md#original"])
+        preferences.apply(.init(.replaceTask, from: "C.md#original", to: "C.md#revised"))
+        XCTAssertEqual(preferences.pinnedTaskIds, ["C.md#revised"])
+        preferences.apply(.init(.removeNote, path: "C.md"))
+        XCTAssertEqual(preferences.pinnedNotePaths, ["New.md", "B.md"])
+        XCTAssertEqual(preferences.recentVisits.map(\.path), ["B.md"])
+        XCTAssertEqual(preferences.pinnedTaskIds, [])
+    }
+
+    func testNotePreferenceWriteUsesTheExplicitOperationAndChecksItsReceipt() async throws {
+        let response = jsonResponse(status: 200, body: [
+            "pinnedNotePaths": ["Sample.md"], "pinnedTaskIds": [], "recentVisits": [],
+            "taskSort": "due", "noteSort": "updated", "appliedSequence": 7
+        ] as [String: Any])
+        let transport = FakeHTTPTransport([.response(response), .response(response)])
+        let api = JarvisNotesClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "owner.fixture.token")))
+        let id = UUID()
+        let result = try await api.updatePreferences(clientId: id, sequence: 7, change: .init(.pinNote, path: "Sample.md"))
+        XCTAssertEqual(result.pinnedNotePaths, ["Sample.md"])
+        do {
+            _ = try await api.updatePreferences(clientId: id, sequence: 8, change: .init(.unpinNote, path: "Sample.md"))
+            XCTFail("An acknowledgement of an older write must leave this write pending")
+        } catch JarvisNotesClientError.invalidResponse {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.first?.url.path, "/api/notes/preferences")
+        let data = try XCTUnwrap(requests.first?.body)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["clientId"] as? String, id.uuidString.lowercased())
+        XCTAssertEqual(object["sequence"] as? Int, 7)
+        XCTAssertEqual(object["operations"] as? [[String: String]], [["op": "pinNote", "path": "Sample.md"]])
+    }
+
     func testTodayBudgetKeepsVisibleTargetsWhenActiveEnergyIsUnknown() throws {
         let data = Data(#"{"localDate":"2026-05-02","kcal":{"restingKcal":1950,"activeKcal":null,"deficitKcal":0,"remainingKcal":null}}"#.utf8)
         let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: data)

@@ -6,6 +6,7 @@ import { defaultProactiveSettings } from '../proactive/store.js';
 import { createTodosSource } from '../proactive/sources/todos.js';
 import { VaultWriteConflictError } from './github-client.js';
 import { createVaultModule } from './index.js';
+import { applyPreferenceOperations, emptyNotesPreferences, type VaultPreferenceChange } from './notes-preferences.js';
 import { encodeTaskMetadata } from './task-metadata.js';
 
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
@@ -14,8 +15,10 @@ const headers = { authorization: ['Bearer', 'header.owner.signature'].join(' ') 
 function fixture(path: string, content: string) {
   const vault = createMemoryVault();
   vault.seed(path, content);
+  const preferences = emptyNotesPreferences();
+  const onPreferenceChange = vi.fn(async (change: VaultPreferenceChange) => { applyPreferenceOperations(preferences, [change]); });
   const app = buildApp(config, undefined, {
-    modules: [createVaultModule({ client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() } })],
+    modules: [createVaultModule({ onPreferenceChange, client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() } })],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
   });
   const list = async () => {
@@ -27,20 +30,51 @@ function fixture(path: string, content: string) {
     app.inject({ url: '/vault/tasks', method: 'PUT', headers, payload: {
       path, line: task.line, text: task.text, newText: task.text, version: task.version, ...fields,
     } });
-  return { app, vault, list, edit };
+  return { app, vault, list, edit, onPreferenceChange, preferences };
 }
 
 describe('task scope edits', () => {
+  it('unpins completion and reopens without reviving either stored version', async () => {
+    const path = 'Tasks.md';
+    const { app, list, preferences, onPreferenceChange } = fixture(path, '# Personal\n- [ ] Call the dentist\n');
+    const toggle = (task: { line: number; text: string; version: string }, done: boolean) => app.inject({
+      method: 'PATCH', url: '/vault/tasks', headers, payload: { path, line: task.line, text: task.text, version: task.version, done },
+    });
+    try {
+      const [original] = await list();
+      const openKey = path + '#' + original.version;
+      preferences.pinnedTaskIds = ['another task', openKey];
+      const completed = await toggle(original, true);
+      expect(completed.statusCode).toBe(200);
+      expect(preferences.pinnedTaskIds).toEqual(['another task']);
+      const closed = completed.json();
+      const closedKey = path + '#' + closed.version;
+      expect(closedKey).not.toBe(openKey);
+      // An older device may already have left copies against either form of the line.
+      preferences.pinnedTaskIds.push(closedKey, openKey);
+      const reopened = await toggle(closed, false);
+      expect(reopened.statusCode).toBe(200);
+      expect(reopened.json().version).toBe(original.version);
+      expect(preferences.pinnedTaskIds).toEqual(['another task']);
+      expect(onPreferenceChange.mock.calls.every(([change]) => change.op === 'unpinTask')).toBe(true);
+      // Retrying reopen after a deliberate re-pin of the open task should keep the new choice.
+      preferences.pinnedTaskIds.push(openKey);
+      expect((await toggle(reopened.json(), false)).statusCode).toBe(200);
+      expect(preferences.pinnedTaskIds).toContain(openKey);
+    } finally { await app.close(); }
+  });
+
   it('switches both ways on the same line and preserves sibling tasks, raw Markdown, reminder and identity', async () => {
     const path = 'Personal/Projects/Review.md';
     const metadata = encodeTaskMetadata({ notes: 'Keep my note', timeZone: 'Europe/Copenhagen', dueAt: '2026-12-03T11:00:00.000Z' });
     const text = `# Notes\r\n\r\n  * [ ]  [Review](plan.md)  ⏫ 📅 2026-12-03 12:00 [reminder:: at_due_time] 🆔 a1  ${metadata} ^review\r\n    - [ ] Child\r\n`;
-    const { app, vault, list, edit } = fixture(path, text);
+    const { app, vault, list, edit, onPreferenceChange } = fixture(path, text);
     try {
       const [original, child] = await list();
       expect(original.scope).toBe('personal');
       const changed = await edit(original, { scope: 'work' });
       expect(changed.statusCode).toBe(200);
+      expect(onPreferenceChange).toHaveBeenCalledWith({ op: 'replaceTask', from: path + '#' + original.version, to: path + '#' + changed.json().version });
       expect(changed.json()).toMatchObject({ scope: 'work', path, id: original.id, line: original.line });
       const [work, other] = await list();
       expect(work).toEqual({ ...original, scope: 'work', version: changed.json().version });

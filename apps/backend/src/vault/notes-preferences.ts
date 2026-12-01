@@ -1,0 +1,176 @@
+import { z } from 'zod';
+import type { BackendModule } from '../modules.js';
+import { isVaultNotePath } from './index.js';
+
+const note = z.string().refine(isVaultNotePath);
+const task = z.string().min(1).max(400).refine(id => !Array.from(id).some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127));
+const noteSort = z.enum(['updated', 'title', 'manual']);
+const taskSort = z.enum(['due', 'priority']);
+const timestamp = z.iso.datetime({ offset: true });
+const visit = z.strictObject({ path: note, openedAt: timestamp });
+const noteList = z.array(note);
+const taskList = z.array(task);
+const operation = z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('pinNote'), path: note }),
+  z.strictObject({ op: z.literal('unpinNote'), path: note }),
+  z.strictObject({ op: z.literal('pinTask'), id: task }),
+  z.strictObject({ op: z.literal('unpinTask'), id: task }),
+  z.strictObject({ op: z.literal('orderNotes'), paths: noteList }),
+  z.strictObject({ op: z.literal('orderTasks'), ids: taskList }),
+  z.strictObject({ op: z.literal('renameNote'), from: note, to: note }),
+  z.strictObject({ op: z.literal('replaceTask'), from: task, to: task }),
+  z.strictObject({ op: z.literal('visit'), path: note, openedAt: timestamp }),
+  z.strictObject({ op: z.literal('removeNote'), path: note }),
+  z.strictObject({ op: z.literal('noteSort'), value: noteSort }),
+  z.strictObject({ op: z.literal('taskSort'), value: taskSort }),
+  z.strictObject({ op: z.literal('initialize'), pinnedNotePaths: noteList, pinnedTaskIds: taskList,
+    recentVisits: z.array(visit), noteSort: noteSort.optional(), taskSort: taskSort.optional() }),
+]);
+const batch = z.strictObject({
+  clientId: z.uuid().transform(id => id.toLowerCase()), sequence: z.number().int().positive(),
+  operations: z.array(operation).min(1).max(500),
+});
+export type NotesPreferenceBatch = z.infer<typeof batch>;
+export type VaultPreferenceChange = Extract<z.infer<typeof operation>, { op: 'renameNote' | 'removeNote' | 'replaceTask' | 'unpinTask' }>;
+export interface NotesPreferences {
+  pinnedNotePaths: string[];
+  pinnedTaskIds: string[];
+  recentVisits: z.infer<typeof visit>[];
+  noteSort: z.infer<typeof noteSort>;
+  taskSort: z.infer<typeof taskSort>;
+}
+export interface StoredNotesPreferences extends NotesPreferences {
+  // A legacy import must never restore an item another client explicitly removed.
+  unpinnedNotes: string[];
+  unpinnedTasks: string[];
+  removedNotes: string[];
+  explicitNoteSort: boolean;
+  explicitTaskSort: boolean;
+  cursors: Record<string, number>;
+}
+export function emptyNotesPreferences(): StoredNotesPreferences {
+  return { pinnedNotePaths: [], pinnedTaskIds: [], recentVisits: [], noteSort: 'updated', taskSort: 'due',
+    unpinnedNotes: [], unpinnedTasks: [], removedNotes: [], explicitNoteSort: false, explicitTaskSort: false, cursors: {} };
+}
+export function publicNotesPreferences(state: StoredNotesPreferences): NotesPreferences {
+  const { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort } = state;
+  return { pinnedNotePaths, pinnedTaskIds, recentVisits, noteSort, taskSort };
+}
+export class SequenceGap extends Error {
+  constructor(readonly expectedSequence: number) { super('Send the earlier Notes changes first.'); }
+}
+// Reorder only shared pins the sender actually saw. Preserve the slots of new pins from other clients.
+function reorder(current: string[], desired: string[]): string[] {
+  const pins = new Set(current);
+  const known = new Set(desired.filter(key => pins.has(key)));
+  const ordered = [...known];
+  let index = 0;
+  return current.map(key => known.has(key) ? ordered[index++]! : key);
+}
+function remove(list: string[], key: string): string[] { return list.filter(item => item !== key); }
+function remember(list: string[], key: string): void { if (!list.includes(key)) list.push(key); }
+function replacePinned(list: string[], from: string, to: string): string[] {
+  return list.includes(from) ? remove(list, to).map(key => key === from ? to : key) : list;
+}
+function mergeVisits(visits: NotesPreferences['recentVisits']): NotesPreferences['recentVisits'] {
+  const latest = new Map<string, number>();
+  for (const { path, openedAt } of visits) latest.set(path, Math.max(latest.get(path) ?? -Infinity, Date.parse(openedAt)));
+  return [...latest].sort(([a, x], [b, y]) => y - x || a.localeCompare(b)).slice(0, 50)
+    .map(([path, time]) => ({ path, openedAt: new Date(time).toISOString() }));
+}
+export function applyNotesPreferences(state: StoredNotesPreferences, change: NotesPreferenceBatch): boolean {
+  const previous = state.cursors[change.clientId] ?? 0;
+  if (change.sequence <= previous) return false;
+  if (change.sequence !== previous + 1) throw new SequenceGap(previous + 1);
+  applyPreferenceOperations(state, change.operations);
+  state.cursors[change.clientId] = change.sequence;
+  return true;
+}
+export function applyPreferenceOperations(state: StoredNotesPreferences, operations: NotesPreferenceBatch['operations']): void {
+  for (const op of operations) {
+    switch (op.op) {
+      case 'initialize': {
+        for (const path of op.pinnedNotePaths) if (!state.unpinnedNotes.includes(path)) remember(state.pinnedNotePaths, path);
+        for (const id of op.pinnedTaskIds) {
+          if (!state.unpinnedTasks.includes(id) && !state.removedNotes.includes(id.split('#')[0]!)) remember(state.pinnedTaskIds, id);
+        }
+        state.recentVisits = mergeVisits([...state.recentVisits, ...op.recentVisits.filter(v => !state.removedNotes.includes(v.path))]);
+        if (op.noteSort && !state.explicitNoteSort) { state.noteSort = op.noteSort; state.explicitNoteSort = true; }
+        if (op.taskSort && !state.explicitTaskSort) { state.taskSort = op.taskSort; state.explicitTaskSort = true; }
+        break;
+      }
+      case 'pinNote':
+        state.pinnedNotePaths = [op.path, ...remove(state.pinnedNotePaths, op.path)];
+        state.unpinnedNotes = remove(state.unpinnedNotes, op.path);
+        break;
+      case 'unpinNote':
+        state.pinnedNotePaths = remove(state.pinnedNotePaths, op.path);
+        remember(state.unpinnedNotes, op.path);
+        break;
+      case 'pinTask':
+        state.pinnedTaskIds = [op.id, ...remove(state.pinnedTaskIds, op.id)];
+        state.unpinnedTasks = remove(state.unpinnedTasks, op.id);
+        break;
+      case 'unpinTask':
+        state.pinnedTaskIds = remove(state.pinnedTaskIds, op.id);
+        remember(state.unpinnedTasks, op.id);
+        break;
+      case 'orderNotes': state.pinnedNotePaths = reorder(state.pinnedNotePaths, op.paths); break;
+      case 'orderTasks': state.pinnedTaskIds = reorder(state.pinnedTaskIds, op.ids); break;
+      case 'noteSort': state.noteSort = op.value; state.explicitNoteSort = true; break;
+      case 'taskSort': state.taskSort = op.value; state.explicitTaskSort = true; break;
+      case 'visit':
+        state.recentVisits = mergeVisits([...state.recentVisits, { path: op.path, openedAt: op.openedAt }]);
+        break;
+      case 'replaceTask':
+        if (op.from !== op.to) {
+          state.pinnedTaskIds = replacePinned(state.pinnedTaskIds, op.from, op.to);
+          remember(state.unpinnedTasks, op.from);
+        }
+        break;
+      case 'renameNote':
+      case 'removeNote': {
+        const path = op.op === 'renameNote' ? op.from : op.path;
+        if (op.op === 'renameNote' && path === op.to) break;
+        remember(state.unpinnedNotes, path);
+        remember(state.removedNotes, path);
+        if (op.op === 'renameNote') {
+          state.pinnedNotePaths = replacePinned(state.pinnedNotePaths, path, op.to);
+          state.recentVisits = mergeVisits(state.recentVisits.map(v => v.path === path ? { ...v, path: op.to } : v));
+          state.pinnedTaskIds = [...new Set(state.pinnedTaskIds.map(id => id.startsWith(path + '#') ? op.to + id.slice(path.length) : id))];
+        } else {
+          state.pinnedNotePaths = remove(state.pinnedNotePaths, path);
+          state.recentVisits = state.recentVisits.filter(v => v.path !== path);
+          state.pinnedTaskIds = state.pinnedTaskIds.filter(id => !id.startsWith(path + '#'));
+        }
+        break;
+      }
+    }
+  }
+}
+export interface NotesPreferencesStore {
+  read(owner: string): Promise<NotesPreferences>;
+  apply(owner: string, change: NotesPreferenceBatch): Promise<NotesPreferences & { appliedSequence: number }>;
+}
+export function createNotesPreferencesModule(store: NotesPreferencesStore): BackendModule {
+  return {
+    id: 'notes-preferences', tools: [],
+    async registerRoutes(app) {
+      app.get('/notes/preferences', async (request, reply) => {
+        if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) return reply.code(403).send({ error: 'Forbidden' });
+        try { return await store.read(app.ownerObjectId); }
+        catch { return reply.code(503).send({ error: 'Notes preferences are unavailable.' }); }
+      });
+      app.patch('/notes/preferences', async (request, reply) => {
+        if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) return reply.code(403).send({ error: 'Forbidden' });
+        const parsed = batch.safeParse(request.body);
+        if (!parsed.success) return reply.code(400).send({ error: 'Invalid Notes preferences update.' });
+        try { return await store.apply(app.ownerObjectId, parsed.data); }
+        catch (error) {
+          if (error instanceof SequenceGap) return reply.code(409).send({ error: error.message, expectedSequence: error.expectedSequence });
+          return reply.code(503).send({ error: 'Notes changes could not be saved. Retry this batch.' });
+        }
+      });
+    },
+  };
+}

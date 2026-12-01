@@ -3,14 +3,7 @@ import JarvisCore
 import MapKit
 
 @MainActor
-final class JarvisAppleMaps: NSObject, CLLocationManagerDelegate {
-    private lazy var locationManager: CLLocationManager = {
-        let manager = CLLocationManager()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        return manager
-    }()
-
+final class JarvisAppleMaps {
     func lookup(_ request: AppleMapsRequest) async throws -> (result: AppleMapsResult, status: WorkspaceMapReceipt.Reason?) {
         var origin: AppleMapsOrigin?
         var reason: String?
@@ -31,12 +24,13 @@ final class JarvisAppleMaps: NSObject, CLLocationManagerDelegate {
                 reason = "Apple Maps could not look up the starting address."
             }
         } else if request.searchOnly != true {
-            if let point = try await currentOrigin() {
-                start = MKMapItem(location: CLLocation(latitude: point.latitude, longitude: point.longitude), address: nil)
-                origin = AppleMapsOrigin(name: "Current location", latitude: point.latitude, longitude: point.longitude, isCurrentLocation: true)
-            } else {
-                let denied = [.denied, .restricted].contains(locationManager.authorizationStatus)
-                reason = denied ? "Location access is off. Ask for a starting address." : "The iPhone has no recent location fix for this route. Ask for a starting address."
+            do {
+                let fix = try await JarvisPreciseLocation().fix(for: .maps)
+                start = MKMapItem(location: CLLocation(latitude: fix.latitude, longitude: fix.longitude), address: nil)
+                let displayPoint = AppleMapsRequest.approximate(AppleMapsPoint(latitude: fix.latitude, longitude: fix.longitude))
+                origin = AppleMapsOrigin(name: "Current location", latitude: displayPoint.latitude, longitude: displayPoint.longitude, isCurrentLocation: true)
+            } catch let failure as JarvisPreciseLocation.Failure {
+                reason = failure.message + " You can also give a starting address."
             }
         }
 
@@ -46,15 +40,18 @@ final class JarvisAppleMaps: NSObject, CLLocationManagerDelegate {
 
         var places: [AppleMapsPlace] = []
         do {
-            let matches = try await search(request.query, near: start?.location.coordinate, business: request)
-            let indices: [Int]
+            let matches: [MKMapItem]
             if (request.nearby != nil || request.nearest == true), let center = start?.location {
-                indices = request.rankedBusinessIndices(matches.map { ($0.name, $0.location.distance(from: center)) })
+                matches = try await request.searchBusinesses { radius in
+                    try await self.search(request.query, near: center.coordinate, business: true, requiredRadius: radius)
+                } measure: { item in
+                    (item.name, item.location.distance(from: center))
+                }
             } else {
-                indices = Array(matches.indices.prefix(3))
+                let results = try await search(request.query, near: start?.location.coordinate)
+                matches = Array(results.prefix(3))
             }
-            for index in indices {
-                let item = matches[index]
+            for item in matches {
                 try Task.checkCancellation()
                 let route: MKRoute?
                 if let start {
@@ -94,45 +91,22 @@ final class JarvisAppleMaps: NSObject, CLLocationManagerDelegate {
         return (result, status)
     }
 
-    private func search(_ query: String, near coordinate: CLLocationCoordinate2D? = nil, business: AppleMapsRequest? = nil) async throws -> [MKMapItem] {
+    private func search(_ query: String, near coordinate: CLLocationCoordinate2D? = nil,
+                        business: Bool = false, requiredRadius: Int? = nil) async throws -> [MKMapItem] {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
-        let nearby = business?.nearby != nil
-        let nearest = business?.nearest == true
-        request.resultTypes = nearby || nearest ? [.pointOfInterest] : [.address, .pointOfInterest]
+        request.resultTypes = business ? [.pointOfInterest] : [.address, .pointOfInterest]
         if let coordinate {
-            // For nearest, bias the regional search around the origin while allowing results beyond it.
-            let span = nearest ? 500_000.0 : Double(AppleMapsRequest.nearbyRadiusMeters * 2)
+            let radius = requiredRadius ?? (business ? 250_000 : AppleMapsRequest.nearbyRadiusMeters)
+            let span = Double(radius) * 2
             request.region = MKCoordinateRegion(center: coordinate, latitudinalMeters: span, longitudinalMeters: span)
-            if nearby { request.regionPriority = .required }
+            if requiredRadius != nil { request.regionPriority = .required }
         }
         do {
             return try await MKLocalSearch(request: request).start().mapItems
         } catch let error as MKError where error.code == .placemarkNotFound {
             return []
         }
-    }
-
-    private func currentOrigin() async throws -> AppleMapsPoint? {
-        let manager = locationManager
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
-            for _ in 0..<24 where manager.authorizationStatus == .notDetermined {
-                try await Task.sleep(for: .milliseconds(250))
-            }
-        }
-        guard [.authorizedWhenInUse, .authorizedAlways].contains(manager.authorizationStatus) else { return nil }
-        manager.startUpdatingLocation()
-        defer { manager.stopUpdatingLocation() }
-        for _ in 0..<24 {
-            try Task.checkCancellation()
-            if let fix = manager.location, abs(fix.timestamp.timeIntervalSinceNow) < 120,
-               (0...500).contains(fix.horizontalAccuracy), CLLocationCoordinate2DIsValid(fix.coordinate) {
-                return AppleMapsRequest.approximate(AppleMapsPoint(latitude: fix.coordinate.latitude, longitude: fix.coordinate.longitude))
-            }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        return nil
     }
 
     private func sampledPath(_ polyline: MKPolyline, fromDevice: Bool) -> [AppleMapsPoint] {

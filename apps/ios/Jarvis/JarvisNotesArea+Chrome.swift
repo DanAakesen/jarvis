@@ -53,7 +53,9 @@ extension JarvisNotesArea {
                 Button { sheet = .folderScope } label: {
                     Label("\(copy[.folderScope]): \(scopeLabel)", systemImage: "folder")
                 }
-                Picker(copy[.sortBy], selection: $noteSort) {
+                Picker(copy[.sortBy], selection: Binding(get: { noteSort }, set: { mode in
+                    Task { await preferences.change(.init(.noteSort, value: mode.rawValue), client: client) }
+                })) {
                     Text(copy[.sortUpdated]).tag(JarvisNoteSort.updated)
                     Text(copy[.sortTitle]).tag(JarvisNoteSort.title)
                     Text(copy[.sortManual]).tag(JarvisNoteSort.manual)
@@ -71,10 +73,14 @@ extension JarvisNotesArea {
             JarvisMenuButton(
                 title: copy[.more], systemImage: "ellipsis", identifier: "notes.more", isDisabled: client == nil
             ) {
-                Picker(copy[.sortBy], selection: $taskSort) {
+                Picker(copy[.sortBy], selection: Binding(get: { taskSort }, set: { mode in
+                    Task { await preferences.change(.init(.taskSort, value: mode.rawValue), client: client) }
+                })) {
                     Text(copy[.sortDue]).tag(JarvisTaskSort.due)
                     Text(copy[.sortPriority]).tag(JarvisTaskSort.priority)
                 }
+                Button { sheet = .reorderTaskPins } label: { Label(copy[.reorderPins], systemImage: "arrow.up.arrow.down") }
+                    .disabled(taskPinItems.count < 2)
                 Picker(copy.scope, selection: $taskScope) {
                     Text(copy[.allTasks]).tag(JarvisTaskScopeFilter.all)
                     Text(copy.work).tag(JarvisTaskScopeFilter.work)

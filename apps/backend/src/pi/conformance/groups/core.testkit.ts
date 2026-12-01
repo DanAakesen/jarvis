@@ -8,6 +8,8 @@ import { createBackendLogsModule, loadBackendLogsConfig } from '../../../operati
 import { createSleepModule } from '../../../operations/sleep.js';
 import { createPhoneStatusModule } from '../../../phone/status.js';
 import { createGithubWebhookModule } from '../../../github/webhook.js';
+import { createNotesPreferencesModule } from '../../../vault/notes-preferences.js';
+import { createNotesPreferencesFake } from '../../../vault/notes-preferences.testkit.js';
 import { createNotesFolderOrderModule } from '../../../vault/folder-order.js';
 import type { SystemStatusProbe } from '../../../system-status.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
@@ -84,6 +86,12 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'dark appearance', arguments: { tokens: { appearance: 'dark' } }, check: (result) => expectFields(result, { updated: true }) },
       { label: 'accent colour and glow', arguments: { tokens: { accent: '#3366ff', glow: 0.4 } } },
       { label: 'reset the colour overrides', arguments: { tokens: { reset: true } } },
+    ],
+    get_current_location: [
+      { label: 'current precise iPhone location', arguments: {}, check: (result) => {
+        expectFields(result, { latitude: 12.3456, longitude: 23.4567, accuracyMeters: 8, streetAddress: 'Example Street 4' });
+        if (!isObject(result) || typeof result.observedAt !== 'string' || !Number.isFinite(Date.parse(result.observedAt))) throw new Error('expected a timestamped fix');
+      } },
     ],
     get_settings: [
       { label: 'last observed iPhone location', arguments: { area: 'location' }, check: (result) => {
@@ -229,7 +237,7 @@ export const coreGroup: GroupFactory = (context) => {
 
   return {
     id: 'core',
-    covers: ['core', 'conversation', 'sleep', 'recipes', 'backendLogs', 'phoneStatus', 'githubWebhook', 'notesFolderOrder'],
+    covers: ['core', 'conversation', 'sleep', 'recipes', 'backendLogs', 'phoneStatus', 'githubWebhook', 'notesFolderOrder', 'notesPreferences'],
     modules: [
       core,
       conversation,
@@ -246,6 +254,7 @@ export const coreGroup: GroupFactory = (context) => {
         isTrackedRepository: (repository) => repository === 'DanAakesen/jarvis', onMapping: async () => {},
       }),
       createNotesFolderOrderModule(createNotesFolderOrderFake()),
+      createNotesPreferencesModule(createNotesPreferencesFake()),
     ],
     appOptions: {
       settingsStore,

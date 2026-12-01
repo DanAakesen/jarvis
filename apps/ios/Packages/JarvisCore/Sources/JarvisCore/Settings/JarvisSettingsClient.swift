@@ -372,6 +372,29 @@ public struct JarvisSettingsClient: Sendable {
         }
     }
 
+    public func fetchAppearance(validator: String?) async throws -> JarvisFetchResult<JarvisAppearanceConfiguration> {
+        do {
+            return try await client.conditionalGet(path: ["settings", "appearance"], validator: validator) {
+                guard let value = try? JSONDecoder().decode(JarvisAppearanceConfiguration.self, from: $0.body) else {
+                    throw JarvisSettingsClientError.invalidResponse
+                }
+                return value
+            }
+        } catch let error as JarvisSettingsClientError { throw error }
+          catch { throw Self.map(error) }
+    }
+
+    /// The server initializes each legacy field only if no device has saved it yet.
+    public func initializeAppearance(_ values: [String: JarvisSettingsValue]) async throws -> JarvisSettingsResponse {
+        let keys: Set<String> = ["app-icon", "opening-screen", "background-motion"]
+        guard !values.isEmpty, Set(values.keys).isSubset(of: keys) else {
+            throw JarvisSettingsClientError.invalidRequest
+        }
+        try JarvisSettingsLogic.validateSettingsPatch(.init(areas: ["appearance": values]))
+        let body = try JSONEncoder().encode(["initializeAppearance": values])
+        return try await send(.patch, path: ["settings"], body: body)
+    }
+
     public func saveSettings(_ patch: JarvisSettingsPatch) async throws -> JarvisSettingsResponse {
         try JarvisSettingsLogic.validateSettingsPatch(patch)
         let body = try JSONEncoder().encode(patch)
@@ -768,6 +791,10 @@ public enum JarvisSettingsLogic {
                 switch (area, key) {
                 case ("appearance", _) where JarvisMaterialControl(rawValue: key) != nil:
                     valid = value.integerValue.map { (0...100).contains($0) } == true
+                case ("appearance", "app-icon"):
+                    valid = value.stringValue.map { ["orange", "red", "teal", "violet"].contains($0) } == true
+                case ("appearance", "opening-screen"), ("appearance", "background-motion"):
+                    valid = value.booleanValue != nil
                 case ("appearance", "card-glow"):
                     valid = value.stringValue.flatMap(JarvisCardGlow.init(rawValue:)) != nil
                 case ("appearance", "theme"):

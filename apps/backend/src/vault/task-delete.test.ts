@@ -23,7 +23,9 @@ function fixture(auth?: BuildAppOptions['auth']) {
     write: vi.fn(async () => 'b'.repeat(40)),
     tree: vi.fn(async () => []),
   };
+  const onPreferenceChange = vi.fn(async () => {});
   const module = createVaultModule({
+    onPreferenceChange,
     client: client as unknown as ReturnType<typeof createGitHubVaultClient>,
     indexStore: { files: vi.fn(async () => []) } as unknown as VaultIndexStore,
     memoryStore: { getSourceMessage: vi.fn() },
@@ -40,7 +42,7 @@ function fixture(auth?: BuildAppOptions['auth']) {
   const call = (payload: unknown, authenticated = true) => app.inject({
     method: 'DELETE', url: '/vault/tasks', headers: authenticated ? headers : {}, payload,
   });
-  return { client, call, identity };
+  return { client, call, identity, onPreferenceChange };
 }
 
 describe('owner task deletion', () => {
@@ -53,9 +55,10 @@ describe('owner task deletion', () => {
   });
 
   it('removes only the identified task line and keeps the note', async () => {
-    const { call, client, identity } = fixture();
+    const { call, client, identity, onPreferenceChange } = fixture();
     const response = await call(identity());
     expect(response.statusCode).toBe(204);
+    expect(onPreferenceChange).toHaveBeenCalledWith({ op: 'unpinTask', id: path + '#' + identity().version });
     expect(client.write).toHaveBeenCalledOnce();
     expect(client.write).toHaveBeenCalledWith(
       path, '# Inbox\n\n- [ ] Call back\n', expect.stringContaining('jarvis: delete a task'), sha, expect.any(AbortSignal),

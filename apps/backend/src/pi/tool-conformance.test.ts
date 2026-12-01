@@ -25,13 +25,12 @@ const world = await buildConformanceWorld();
 afterAll(async () => { await world.close(); });
 
 type Visibility = 'chat' | 'activation' | 'wake' | 'legacy';
-const visibilityOf = (name: string): Visibility => !isWakeTool(name) ? 'legacy'
-  : isCurrentAssistantTool(name) ? 'chat'
-    : isSituationActivationTool(name) ? 'activation' : 'wake';
+const visibilityOf = (name: string): Visibility => isCurrentAssistantTool(name) ? 'chat'
+  : isSituationActivationTool(name) ? 'activation'
+    : isWakeTool(name) ? 'wake' : 'legacy';
 
 const tools: readonly RegisteredTool[] = [...world.tools].sort((left, right) => left.name.localeCompare(right.name));
 const names = tools.map((tool) => tool.name);
-const visibleIn = (kind: 'chat' | 'wake') => tools.filter((tool) => kind === 'wake' ? visibilityOf(tool.name) !== 'legacy' : visibilityOf(tool.name) === 'chat' || visibilityOf(tool.name) === 'activation');
 
 /** Largest schemas allowed above the default ceiling, with the reason. A new entry needs Dan's decision. */
 const defaultSchemaTokens = 2_000;
@@ -128,6 +127,23 @@ describe('daily reads and writes through the existing MCP door', () => {
     } finally {
       turn.close();
     }
+  });
+
+  it('answers a voice location question with the live fix and redacts its tool audit', async () => {
+    const turn = world.client.openTurn({ activation: {
+      id: '00000000-0000-4000-8000-000000000022', type: 'voice', source: null, slotKey: null,
+      stateRevision: 0, stateHash: null, policyRevision: 'conformance', staleSources: 0, disabledSources: [],
+    } });
+    try {
+      expect((await world.client.find(turn, 'Hvor er jeg?')).tools[0]?.name).toBe('get_current_location');
+      const answer = await world.client.call(turn, 'get_current_location', {});
+      expect(answer.outcome).toBe('ok');
+      expect(answer.result).toMatchObject({ streetAddress: 'Example Street 4', accuracyMeters: 8 });
+      expect(world.recorded.at(-1)).toMatchObject({
+        tool: 'get_current_location', arguments: { redacted: true }, result: { redacted: true }, outcome: 'ok',
+      });
+      expect(turn.grant.actions.count).toBe(0);
+    } finally { turn.close(); }
   });
 
   it('finds weather on Dan’s first search and answers without advertising it as a third MCP tool', async () => {
@@ -273,7 +289,7 @@ describe('discoverable: Dan’s words find the right tool in the top 3 of the fi
     expect(rank, `top 3 for "${entry.phrase}": ${top.join(', ')}; expected one of ${entry.tools.join(', ')}`).toBeGreaterThanOrEqual(0);
   });
 
-  it.each(visibleIn('wake').map((tool) => tool.name))('every tool is found by a phrase of its own: %s', async (name) => {
+  it.each(names.filter((name) => visibilityOf(name) !== 'legacy'))('every tool is found by a phrase of its own: %s', async (name) => {
     const tool = world.app.jarvisTools.get(name)!;
     const kind = visibilityOf(name) === 'wake' ? 'wake' : 'chat';
     const curatedHit = await curatedHitFor(name);

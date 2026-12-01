@@ -295,6 +295,25 @@ public final class JarvisNotesClient: Sendable {
     /// Today's calendar, read through the same authenticated backend client.
     public var calendarSource: JarvisBackendCalendarSource { JarvisBackendCalendarSource(client: client) }
 
+    public func preferences(validator: String?) async throws -> JarvisFetchResult<JarvisNotesPreferences> {
+        try await client.conditionalGet(path: ["notes", "preferences"], validator: validator) {
+            try JSONDecoder().decode(JarvisNotesPreferences.self, from: $0.body)
+        }
+    }
+
+    public func updatePreferences(clientId: UUID, sequence: Int, change: NotePreferenceChange) async throws -> JarvisNotesPreferences {
+        struct Write: Encodable {
+            let clientId: String
+            let sequence: Int
+            let operations: [NotePreferenceChange]
+        }
+        let body = try JSONEncoder().encode(Write(clientId: clientId.uuidString.lowercased(), sequence: sequence, operations: [change]))
+        let response = try await request(method: .patch, path: ["notes", "preferences"], body: body, idempotent: true)
+        let result = try JSONDecoder().decode(JarvisNotesPreferences.self, from: response.body)
+        guard result.appliedSequence == sequence else { throw JarvisNotesClientError.invalidResponse }
+        return result
+    }
+
     public func folderTree() async throws -> VaultNoteTree {
         let response = try await request(method: .get, path: ["notes", "tree"], idempotent: true)
         return try Self.parseTree(response.body)

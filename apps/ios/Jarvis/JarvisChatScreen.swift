@@ -300,6 +300,9 @@ struct JarvisChatScreen: View {
         }
         .onChange(of: liveSource) { _, _ in updateLiveStream() }
         .task(id: scenePhase) {
+            if scenePhase == .active { await model.sharedDraft?.follow() }
+        }
+        .task(id: scenePhase) {
             guard scenePhase != .background else { return }
             while !Task.isCancelled {
                 let previous = screenShare
@@ -695,6 +698,18 @@ struct JarvisChatScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
                     .accessibilityAddTraits(.updatesFrequently)
+            }
+            if let shared = model.sharedDraft, let other = shared.conflict {
+                VStack(alignment: .leading) {
+                    Text(other.text.isEmpty ? "The draft was cleared on another device." : "Draft on your other device")
+                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(.secondary) }
+                    HStack {
+                        JarvisLabelledButton(title: "Keep mine", isCompact: true) { shared.choose(useLocal: true) }
+                        JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }
+                    }
+                }
+                .font(.footnote)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let feedback = model.actionError ?? model.turnNotice {
                 HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {

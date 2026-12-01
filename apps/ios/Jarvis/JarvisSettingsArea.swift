@@ -6,7 +6,8 @@ extension JarvisSettingsResponse {
     var materialSettings: JarvisMaterialSettings {
         var values: [String: Int] = [:]
         for control in JarvisMaterialControl.allCases {
-            values[control.rawValue] = value(area: "appearance", key: control.rawValue)?.integerValue
+            values[control.rawValue] = (value(area: "appearance", key: control.rawValue)
+                ?? options["appearanceDefaults"]?[control.rawValue])?.integerValue
         }
         return JarvisMaterialSettings(values,
             glow: string(area: "appearance", key: "card-glow").flatMap(JarvisCardGlow.init(rawValue:)) ?? .primary,
@@ -91,7 +92,6 @@ private struct JarvisSettingsGroup: Identifiable {
 
 struct JarvisSettingsArea: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Binding var storedTheme: String
     @AppStorage(JarvisOpening.enabledKey) private var openingEnabled = true
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var backgroundMotion = true
 
@@ -278,16 +278,18 @@ struct JarvisSettingsArea: View {
                 }
                 if section == .general && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section {
-                        Toggle(copy(.openingScreen), isOn: $openingEnabled)
+                        Toggle(copy(.openingScreen), isOn: appearanceToggle("opening-screen", current: openingEnabled))
                             .tint(JarvisDesignTokens.primaryAccent)
+                            .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.openingScreen")
                     } footer: {
                         Text(copy(.openingScreenHint))
                     }
                     .textCase(nil)
                     Section {
-                        Toggle(copy(.backgroundMotion), isOn: $backgroundMotion)
+                        Toggle(copy(.backgroundMotion), isOn: appearanceToggle("background-motion", current: backgroundMotion))
                             .tint(JarvisDesignTokens.primaryAccent)
+                            .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.backgroundMotion")
                     } footer: {
                         Text(copy(.backgroundMotionHint))
@@ -365,8 +367,23 @@ struct JarvisSettingsArea: View {
         .padding(.vertical, JarvisPageHeaderMetrics.actionSpacing)
     }
 
+    private func appearanceToggle(_ key: String, current: Bool) -> Binding<Bool> {
+        Binding(get: { current }, set: { enabled in
+            guard let client, !readOnly else { return }
+            do {
+                try JarvisNativeAppearance.shared.edit([key: .boolean(enabled)], base: response)
+                Task {
+                    do { try await JarvisNativeAppearance.shared.sync(client) }
+                    catch { noteFailure(error) }
+                }
+            } catch { noteFailure(error) }
+        })
+    }
+
     private func needsSettings(_ detail: JarvisSettingsDetail) -> Bool {
         switch detail {
+        case .appearance:
+            JarvisNativeAppearance.shared.editorResponse(response) == nil
         case .routines, .memory, .deployments, .newDeployment,
              .trainingTargets, .nutritionTargets, .healthGoals, .healthCredential, .owner:
             false
@@ -456,7 +473,8 @@ struct JarvisSettingsArea: View {
     ) -> JarvisSettingsRow {
         let settingValue: String?
         if let area, let key {
-            settingValue = response?.value(area: area, key: key).flatMap(displayValue)
+            let source = area == "appearance" ? JarvisNativeAppearance.shared.editorResponse(response) : response
+            settingValue = source?.value(area: area, key: key).flatMap(displayValue)
         } else {
             settingValue = value
         }
@@ -576,7 +594,7 @@ struct JarvisSettingsArea: View {
         default:
             JarvisSettingsEditorView(
                 detail: detail == .personality || detail == .identity ? .instructions : detail,
-                response: response,
+                response: detail == .appearance ? JarvisNativeAppearance.shared.editorResponse(response) : response,
                 client: client,
                 language: language,
                 readOnly: readOnly,
@@ -584,11 +602,7 @@ struct JarvisSettingsArea: View {
                     loadGeneration += 1
                     loading = false
                     response = fresh
-                    fresh.applyNativePalette()
                     Task { await JarvisAppCache.invalidate(.settings) }
-                    if let theme = fresh.string(area: "appearance", key: "theme") {
-                        storedTheme = theme
-                    }
                 },
                 onFailure: noteResourceFailure
             )
@@ -614,13 +628,9 @@ struct JarvisSettingsArea: View {
             guard !Task.isCancelled, loadGeneration == generation else { return }
             switch update {
             case .cached(let fresh, _), .fresh(let fresh):
-                if case .fresh = update { fresh.applyNativePalette() }
                 response = fresh
                 loadError = nil
                 readOnly = false
-                if let theme = fresh.string(area: "appearance", key: "theme") {
-                    storedTheme = theme
-                }
             case .refreshing:
                 break
             case .failed(let error, _):

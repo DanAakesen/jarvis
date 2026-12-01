@@ -19,17 +19,64 @@ public struct WorkspaceDevice: Codable, Equatable, Sendable {
     public let appleMaps: Bool?
     public let appleMapsNearby: Bool?
     public let appleMapsNearest: Bool?
+    public let preciseLocation: Bool?
 
     public enum Kind: String, Codable, Equatable, Sendable {
         case phone
     }
 
-    public init(kind: Kind = .phone, label: String? = nil, appleMaps: Bool? = nil, appleMapsNearby: Bool? = nil, appleMapsNearest: Bool? = nil) {
+    public init(kind: Kind = .phone, label: String? = nil, appleMaps: Bool? = nil, appleMapsNearby: Bool? = nil,
+                appleMapsNearest: Bool? = nil, preciseLocation: Bool? = nil) {
         self.kind = kind
         self.label = label
         self.appleMaps = appleMaps
         self.appleMapsNearby = appleMapsNearby
         self.appleMapsNearest = appleMapsNearest
+        self.preciseLocation = preciseLocation
+    }
+}
+
+/// Returned only for an explicitly requested current-location lookup. Maps receipts carry no coordinates.
+public struct WorkspaceLocationReceipt: Encodable, Equatable, Sendable {
+    public let latitude: Double
+    public let longitude: Double
+    public let accuracyMeters: Double
+    public let observedAt: String
+    public private(set) var streetAddress: String?
+
+    public init?(latitude: Double, longitude: Double, accuracyMeters: Double, observedAt: Date, now: Date = Date()) {
+        guard (-90...90).contains(latitude), (-180...180).contains(longitude),
+              (0...50).contains(accuracyMeters), (0...10).contains(now.timeIntervalSince(observedAt)) else { return nil }
+        self.latitude = latitude
+        self.longitude = longitude
+        self.accuracyMeters = accuracyMeters
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        self.observedAt = formatter.string(from: observedAt)
+    }
+
+    public func resolvingStreetAddress(from addresses: AsyncStream<String>, within timeout: Duration = .seconds(2)) async throws -> Self {
+        let formatted = try await withThrowingTaskGroup(of: String?.self) { group -> String? in
+            group.addTask {
+                for await address in addresses { return address }
+                return nil
+            }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                return nil
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
+        }
+        try Task.checkCancellation()
+        guard let formatted else { return self }
+        let address = formatted.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: ", ")
+        guard !address.isEmpty, address.utf16.count <= 240,
+              address.rangeOfCharacter(from: .controlCharacters) == nil else { return self }
+        var result = self
+        result.streetAddress = address
+        return result
     }
 }
 
@@ -53,6 +100,10 @@ public struct WorkspaceCommand: Decodable, Equatable, Sendable {
     public let commandId: String
     public let operation: String
     public let fields: [String: JSONValue]
+
+    public var requestsCurrentLocation: Bool {
+        operation == "current-location" && fields == ["target": .string("phone")]
+    }
 
     public init(commandId: String, operation: String, fields: [String: JSONValue]) {
         self.commandId = commandId

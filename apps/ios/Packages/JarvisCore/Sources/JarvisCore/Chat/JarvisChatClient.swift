@@ -36,6 +36,18 @@ public final class JarvisChatClient: Sendable {
         self.clock = clock
     }
 
+    public func sharedDraft() async throws -> SharedChatDraftSnapshot {
+        let response = try await client.performAuthenticatedRequest(method: .get, path: ["conversation", "draft"], idempotent: true)
+        return try JSONDecoder().decode(SharedChatDraftSnapshot.self, from: response.body)
+    }
+
+    public func saveDraft(_ text: String, expectedRevision: Int) async throws -> (applied: Bool, draft: SharedChatDraftSnapshot) {
+        struct Edit: Encodable { let text: String; let expectedRevision: Int }
+        let response = try await client.performAuthenticatedRequest(method: .put, path: ["conversation", "draft"],
+            body: try encode(Edit(text: text, expectedRevision: expectedRevision)), idempotent: true, additionalSuccessStatuses: [409])
+        return (response.statusCode == 200, try JSONDecoder().decode(SharedChatDraftSnapshot.self, from: response.body))
+    }
+
     public func runtimeTestAvailability() async throws -> ChatRuntimeAvailability {
         let response = try await client.performAuthenticatedRequest(
             method: .get, path: ["conversation", "runtime-tests"], idempotent: true
@@ -91,7 +103,8 @@ public final class JarvisChatClient: Sendable {
         text: String,
         attachmentIds: [String] = [],
         screenContext: String? = nil,
-        visualContext: ChatVisualContext? = nil
+        visualContext: ChatVisualContext? = nil,
+        draftRevision: Int? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -100,7 +113,8 @@ public final class JarvisChatClient: Sendable {
             text: text,
             attachmentIds: attachmentIds.isEmpty ? nil : attachmentIds,
             screenContext: screenContext,
-            visualContext: visualContext
+            visualContext: visualContext,
+            draftRevision: draftRevision
         ))
         let response = try await client.performChatStream(
             method: .post,
@@ -169,7 +183,7 @@ public final class JarvisChatClient: Sendable {
     /// Adds a follow-up message to the turn that is still running, so the user can steer it mid-answer.
     /// Returns the persisted message so the optimistic row can be replaced by identity.
     /// A nil result means no turn is active any more; it does not resubmit the text.
-    public func steerTurn(sessionId: String, text: String, turnId: String? = nil) async throws -> ChatMessage? {
+    public func steerTurn(sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil) async throws -> ChatMessage? {
         guard Self.validID(sessionId) else { throw JarvisChatClientError.invalidResponse }
         try validateTurn(text: text, attachmentIds: [], screenContext: nil)
         do {
@@ -177,7 +191,7 @@ public final class JarvisChatClient: Sendable {
                 method: .post,
                 path: ["conversation", "sessions", sessionId, "steer"],
                 headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
-                body: try encode(SteerTurnRequest(text: text)),
+                body: try encode(SteerTurnRequest(draftRevision: draftRevision, text: text)),
                 idempotent: false
             )
             guard response.statusCode == 202 else { throw JarvisChatClientError.invalidResponse }
@@ -592,6 +606,7 @@ private struct SendTurnRequest: Encodable {
     let attachmentIds: [String]?
     let screenContext: String?
     let visualContext: ChatVisualContext?
+    let draftRevision: Int?
 }
 
 private struct PiFailureBody: Decodable {
@@ -600,6 +615,7 @@ private struct PiFailureBody: Decodable {
 }
 
 private struct SteerTurnRequest: Encodable {
+    let draftRevision: Int?
     let text: String
 }
 

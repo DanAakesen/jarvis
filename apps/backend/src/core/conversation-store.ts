@@ -87,7 +87,14 @@ export interface ConversationSearchInput {
   readonly limit: number;
 }
 
+export interface ConversationDraft {
+  readonly text: string;
+  readonly revision: number;
+}
+
 export interface ConversationStore {
+  readDraft?(owner: string): Promise<ConversationDraft>;
+  writeDraft?(owner: string, text: string, expectedRevision: number): Promise<{ applied: boolean; draft: ConversationDraft }>;
   initialize?(): Promise<void>;
   createSession(input: {
     readonly channel: ConversationChannel;
@@ -107,6 +114,8 @@ export interface ConversationStore {
   /** Updates the originating typed chat's background window, including after the reply finishes. */
   saveChatWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'view' }>): Promise<boolean>;
   addMessage(input: {
+    /** Only an explicit send from the shared composer may consume its last observed revision. */
+    readonly draft?: { readonly owner: string; readonly revision: number };
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;
     readonly sessionId: string;

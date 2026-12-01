@@ -2,6 +2,10 @@ import Foundation
 
 /// The only lookup evidence that leaves the phone.
 public struct WorkspaceMapReceipt: Encodable, Equatable, Sendable {
+    public enum OriginSource: String, Encodable, Sendable {
+        case preciseIPhone = "precise_iphone"
+        case providedAddress = "provided_address"
+    }
     public enum Reason: String, Encodable, Sendable {
         case needsOrigin = "needs_origin"
         case noMatches = "no_matches"
@@ -14,13 +18,16 @@ public struct WorkspaceMapReceipt: Encodable, Equatable, Sendable {
     public let reason: Reason?
     public let nearbyRadiusMeters: Int?
     public let nearest: Bool?
+    public let originSource: OriginSource?
 
-    public init(matches: Int, spoken: Bool, reason: Reason? = nil, nearbyRadiusMeters: Int? = nil, nearest: Bool? = nil) {
+    public init(matches: Int, spoken: Bool, reason: Reason? = nil, nearbyRadiusMeters: Int? = nil,
+                nearest: Bool? = nil, origin: AppleMapsOrigin? = nil) {
         self.matches = matches
         self.spoken = spoken
         self.reason = reason
         self.nearbyRadiusMeters = nearbyRadiusMeters
         self.nearest = nearest
+        self.originSource = origin.map { $0.isCurrentLocation == true ? .preciseIPhone : .providedAddress }
     }
 }
 
@@ -67,6 +74,23 @@ extension AppleMapsRequest {
 
     public static let nearbyRadiusMeters = 10_000
 
+    /// MapKit returns a limited set of places per search. Look for local matches before widening.
+    @MainActor
+    public func searchBusinesses<Place>(search: @MainActor (Int?) async throws -> [Place],
+                                        measure: (Place) -> (name: String?, distanceMeters: Double)) async throws -> [Place] {
+        let radii: [Int?] = nearest == true ? [Self.nearbyRadiusMeters, 50_000, nil] : [Self.nearbyRadiusMeters]
+        for radius in radii {
+            try Task.checkCancellation()
+            let places = try await search(radius)
+            let measurements = places.map(measure)
+            let matches = rankedBusinessIndices(measurements).filter { index in
+                radius.map { measurements[index].distanceMeters <= Double($0) } ?? true
+            }
+            if !matches.isEmpty { return matches.map { places[$0] } }
+        }
+        return []
+    }
+
     /// MapKit can return an approximate name match. A branded lookup needs the requested name on the POI itself.
     public func acceptsBusinessPlace(name: String?, distanceMeters: Double) -> Bool {
         guard nearby != nil || nearest == true, distanceMeters.isFinite, distanceMeters >= 0,
@@ -97,7 +121,7 @@ extension AppleMapsRequest {
         return date?.addingTimeInterval(-Double(bufferMinutes ?? 0) * 60)
     }
 
-    /// Quantize before passing a device fix into directions, so route geometry never starts from raw GPS.
+    /// Round the device origin for the temporary map card after using the original fix for search and directions.
     public static func approximate(_ point: AppleMapsPoint) -> AppleMapsPoint {
         let latitude = (point.latitude * 1000).rounded() / 1000
         let degreesPerStep = 0.001 / max(0.05, cos(latitude * .pi / 180))

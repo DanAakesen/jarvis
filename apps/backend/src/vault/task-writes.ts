@@ -1,3 +1,4 @@
+import type { VaultPreferenceChange } from './notes-preferences.js';
 import { createHash } from 'node:crypto';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { parseTodosWithContext } from '../proactive/todo-file.js';
@@ -215,6 +216,7 @@ export interface TaskWriterOptions {
   vaultTaskId: (path: string, line: number) => string;
   loggedFolder: (path: string) => string;
   onWrite: () => void;
+  onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   log: (event: 'vault.write', fields: { outcome: 'ok' | 'error' | 'refused'; folder: string }) => void;
 }
 
@@ -314,7 +316,10 @@ export function createTaskWriter(options: TaskWriterOptions) {
           });
         if (change.status === 'mismatch') throw new TaskWriteError(409, changedMessage);
         if (change.status === 'refused') throw new TaskWriteError(400, 'That wording cannot be saved on this task line.');
-        if (change.status === 'unchanged') return persisted(current.content, path, input.line, null);
+        if (change.status === 'unchanged') {
+          if (complete && input.done) await options.onPreferenceChange?.({ op: 'unpinTask', id: path + '#' + input.version });
+          return persisted(current.content, path, input.line, null);
+        }
         checkSize(change.content);
         const result = persisted(change.content, path, input.line, null);
         try {
@@ -322,6 +327,15 @@ export function createTaskWriter(options: TaskWriterOptions) {
           const commit = await options.client.write(path, change.content,
             `jarvis: ${complete ? input.done ? 'complete' : 'reopen' : 'edit'} a task\n\nCo-authored-by: Jarvis`,
             current.sha, signal);
+          const oldKey = path + '#' + input.version;
+          const newKey = path + '#' + result.version;
+          if (complete) {
+            await options.onPreferenceChange?.({ op: 'unpinTask', id: oldKey });
+            // Reopening can reproduce the original unchecked line hash, including pins left by older clients.
+            if (!input.done) await options.onPreferenceChange?.({ op: 'unpinTask', id: newKey });
+          } else if (oldKey !== newKey) {
+            await options.onPreferenceChange?.({ op: 'replaceTask', from: oldKey, to: newKey });
+          }
           saved(folder);
           return { ...result, commit };
         } catch (error) {
@@ -358,6 +372,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
           try {
             signal.throwIfAborted();
             await options.client.write(path, change.content, 'jarvis: delete a task\n\nCo-authored-by: Jarvis', current.sha, signal);
+            await options.onPreferenceChange?.({ op: 'unpinTask', id: path + '#' + input.version });
             saved(folder);
             return;
           } catch (error) {

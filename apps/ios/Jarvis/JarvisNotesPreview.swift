@@ -58,6 +58,8 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
         Note(path: "Personal/weekend.md", content: "---\ntags: [synthetic]\n---\n# Weekend\n\nKeep decisions and next steps together.\n\n## Plan\n\n- [ ] Check the list\n- [ ] Plan the day\n\nSee also [[release]].\n"),
     ]
     private var inventory = ["Work", "Work/Projects", "Personal", "Attachments/Scans"]
+    private var preferences = JarvisNotesPreferences()
+    private var preferenceSequences: [UUID: Int] = [:]
     private var folderOrder: [String: [String]] = [:]
     private let timestamp = "2026-11-05T09:00:00Z"
     private var readCounts: [String: Int] = [:]
@@ -125,6 +127,18 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
         let query = Dictionary((URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, last in last })
         let body = request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         switch (request.method, request.url.path) {
+        case (.get, "/api/notes/preferences"):
+            return HTTPResponse(statusCode: 200, body: try JSONEncoder().encode(preferences))
+        case (.patch, "/api/notes/preferences"):
+            struct Changes: Decodable { let clientId: UUID; let sequence: Int; let operations: [NotePreferenceChange] }
+            let change = try JSONDecoder().decode(Changes.self, from: request.body ?? Data())
+            if change.sequence > preferenceSequences[change.clientId, default: 0] {
+                for operation in change.operations { preferences.apply(operation) }
+                preferenceSequences[change.clientId] = change.sequence
+            }
+            var receipt = preferences
+            receipt.appliedSequence = change.sequence
+            return HTTPResponse(statusCode: 200, body: try JSONEncoder().encode(receipt))
         case (.get, "/api/notes/tree"):
             return try json(["directories": inventory, "rootNoteCount": notes.filter { $0.directory.isEmpty }.count,
                              "truncated": false, "updatedAt": timestamp])

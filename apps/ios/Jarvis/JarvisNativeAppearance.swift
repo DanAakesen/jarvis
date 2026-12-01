@@ -1,0 +1,163 @@
+import JarvisCore
+import SwiftUI
+import UIKit
+
+@MainActor @Observable final class JarvisNativeAppearance {
+    static let shared = JarvisNativeAppearance()
+    private static let migrationKey = "jarvis.appearance.migratedDevicePreferences.v1"
+    private static let stateKey = "jarvis.appearance.sync.v1"
+    private var state: JarvisAppearanceState
+    private var validator: String?
+    @ObservationIgnored private var syncing: Task<Void, Error>?
+    @ObservationIgnored private var iconTask: Task<Void, Never>?
+
+    private init() {
+        state = UserDefaults.standard.data(forKey: Self.stateKey)
+            .flatMap { try? JSONDecoder().decode(JarvisAppearanceState.self, from: $0) } ?? .init()
+    }
+
+    private func localLegacyFields() -> [String: JarvisSettingsValue] {
+        // Registered SwiftUI defaults on a new installation must not preempt another device's actual choices.
+        let saved = Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0) }
+        var fields: [String: JarvisSettingsValue] = [:]
+        if let value = saved?[JarvisOpening.enabledKey] as? Bool {
+            fields["opening-screen"] = .boolean(value)
+        }
+        if let value = saved?[JarvisNeuralEffects.motionEnabledKey] as? Bool {
+            fields["background-motion"] = .boolean(value)
+        }
+        if let name = UIApplication.shared.alternateIconName,
+           let icon = JarvisIconTheme.allCases.first(where: { $0.iconName == name }) {
+            fields["app-icon"] = .string(icon.setting)
+        }
+        return fields
+    }
+
+    func editorResponse(_ base: JarvisSettingsResponse?) -> JarvisSettingsResponse? {
+        var areas: [String: JarvisSettingsValue] = [:]
+        if case .object(let values)? = base?.settings { areas = values }
+        var fallback: [String: JarvisSettingsValue] = [:]
+        if case .object(let values)? = areas["appearance"] { fallback = values }
+        guard !fallback.isEmpty || state.server != nil else { return base }
+        var values = state.values(fallback: fallback)
+        for (key, value) in localLegacyFields() where values[key] == nil { values[key] = value }
+        areas["appearance"] = .object(values)
+        var options: [String: JarvisSettingsValue] = [:]
+        if case .object(let stored)? = base?.options { options = stored }
+        let metadata = state.configuration?.options
+        options["themes"] = metadata?["fields"]?["theme"]?["enum"] ?? options["themes"]
+            ?? .array(["light", "dark", "system"].map { .string($0) })
+        options["orbPresets"] = metadata?["orbPresets"]
+        options["appearanceDefaults"] = .object(state.inheritedDefaults)
+        return JarvisSettingsResponse(settings: .object(areas), options: .object(options), credentials: base?.credentials ?? [])
+    }
+
+    func edit(_ fields: [String: JarvisSettingsValue], base: JarvisSettingsResponse?) throws {
+        try JarvisSettingsLogic.validateSettingsPatch(.init(areas: ["appearance": fields]))
+        if state.server == nil, case .object(let values)? = base?.settings["appearance"] {
+            state.receive(values)
+        }
+        state.edit(fields)
+        persist()
+        apply()
+    }
+
+    /// One in-flight synchronization orders foreground reads and saves, including edits arriving mid-request.
+    func sync(_ client: JarvisSettingsClient) async throws {
+        if let syncing {
+            try await syncing.value
+            return
+        }
+        let task = Task { @MainActor in
+            defer { if !Task.isCancelled { syncing = nil } }
+            let snapshot = try await client.fetchAppearance(validator: validator)
+            try Task.checkCancellation()
+            var received = false
+            if case .modified(let appearance, let tag) = snapshot {
+                received = true
+                state.receive(appearance)
+                validator = tag
+            }
+            if let server = state.server, !UserDefaults.standard.bool(forKey: Self.migrationKey) {
+                let missing = localLegacyFields().filter { server[$0.key] == nil && state.pending[$0.key] == nil }
+                if !missing.isEmpty {
+                    let seeded = try await client.initializeAppearance(missing)
+                    try Task.checkCancellation()
+                    try accept(seeded)
+                    received = true
+                }
+                UserDefaults.standard.set(true, forKey: Self.migrationKey)
+            }
+            if received {
+                persist()
+                apply()
+            } else {
+                applyIconIfNeeded()
+            }
+            while !state.pending.isEmpty {
+                let submitted = state.pending
+                let saved = try await client.saveSettings(.init(areas: ["appearance": submitted]))
+                try Task.checkCancellation()
+                try accept(saved, acknowledging: submitted)
+                persist()
+                apply()
+                await JarvisAppCache.invalidate(.settings)
+            }
+        }
+        syncing = task
+        try await task.value
+    }
+
+    func resetSession() {
+        syncing?.cancel()
+        syncing = nil
+        iconTask?.cancel()
+        validator = nil
+        state = JarvisAppearanceState()
+        UserDefaults.standard.removeObject(forKey: Self.stateKey)
+    }
+
+    private func accept(_ response: JarvisSettingsResponse,
+                        acknowledging submitted: [String: JarvisSettingsValue] = [:]) throws {
+        guard case .object(let fields)? = response.settings["appearance"] else {
+            throw JarvisSettingsClientError.invalidResponse
+        }
+        state.receive(fields, acknowledging: submitted)
+        validator = nil
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(state) { UserDefaults.standard.set(data, forKey: Self.stateKey) }
+    }
+
+    private func apply() {
+        let values = state.rendered
+        let defaults = UserDefaults.standard
+        if let theme = values["theme"]?.stringValue { defaults.set(theme, forKey: "jarvis.appTheme") }
+        if let enabled = values["opening-screen"]?.booleanValue { defaults.set(enabled, forKey: JarvisOpening.enabledKey) }
+        if let enabled = values["background-motion"]?.booleanValue { defaults.set(enabled, forKey: JarvisNeuralEffects.motionEnabledKey) }
+        if state.server != nil {
+            JarvisSettingsResponse(settings: .object(["appearance": .object(values)]), options: .object([:]),
+                                   credentials: []).applyNativePalette()
+        }
+        applyIconIfNeeded()
+    }
+
+    private func applyIconIfNeeded() {
+        let app = UIApplication.shared
+        guard iconTask == nil, app.applicationState == .active, app.supportsAlternateIcons else { return }
+        func desiredIcon() -> JarvisIconTheme? {
+            guard let setting = state.rendered["app-icon"]?.stringValue else { return nil }
+            return JarvisIconTheme.allCases.first { $0.setting == setting }
+        }
+        guard let desired = desiredIcon(), app.alternateIconName != desired.iconName else { return }
+        iconTask = Task { @MainActor in
+            defer { iconTask = nil }
+            while !Task.isCancelled, app.applicationState == .active,
+                  let target = desiredIcon(), target.iconName != app.alternateIconName {
+                do { try await app.setAlternateIconName(target.iconName) } catch { return }
+                if target == desiredIcon() { return }
+            }
+        }
+    }
+}

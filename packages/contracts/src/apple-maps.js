@@ -7,7 +7,9 @@ const mode = { type: 'string', enum: ['driving', 'walking'] };
 const instant = { type: 'string', format: 'date-time', maxLength: 40 };
 const bufferMinutes = { type: 'integer', minimum: 0, maximum: 1_440 };
 const searchSchema = object({
-  query: string(300), origin: string(300), searchOnly: { type: 'boolean' }, mode, arriveBy: instant, bufferMinutes,
+  query: string(300),
+  origin: { ...string(300), description: 'Only a starting place specified by the user. For near me or current location, omit origin so the iPhone locates itself.' },
+  searchOnly: { type: 'boolean' }, mode, arriveBy: instant, bufferMinutes,
   nearest: { type: 'boolean', description: 'Closest named business among MapKit matches, measured from the origin without a fixed radius.' },
   nearby: { type: 'string', enum: ['name', 'category'], description: 'For a local business search, use name with the business name alone, or category with the kind of place.' },
 }, ['query']);

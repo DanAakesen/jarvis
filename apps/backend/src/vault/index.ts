@@ -1,3 +1,4 @@
+import type { VaultPreferenceChange } from './notes-preferences.js';
 import type { FastifyRequest } from 'fastify';
 import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import {
@@ -869,6 +870,7 @@ export function createVaultModule(options: {
   readonly indexStore: VaultIndexStore;
   readonly memoryStore: Pick<MemoryStore, 'getSourceMessage'>;
   readonly apiMemoryStore?: MemoryStore;
+  readonly onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   readonly embedder?: MemoryEmbedder;
   readonly getEmbedder?: () => Promise<MemoryEmbedder | undefined>;
   readonly getEmbeddingModel?: () => Promise<string>;
@@ -1547,6 +1549,16 @@ export function createVaultModule(options: {
     });
   }
 
+  // The vault commit has already succeeded. An auxiliary SQL failure must never invite repeating a GitHub edit.
+  async function reconcilePreferences(operation: VaultPreferenceChange) {
+    if (!options.onPreferenceChange) return;
+    try { await options.onPreferenceChange(operation); }
+    catch {
+      try { await options.onPreferenceChange(operation); }
+      catch { log('vault.write', { outcome: 'error', folder: 'notes-preferences' }); }
+    }
+  }
+
   async function deleteNote(path: string, expectedSha: string, signal: AbortSignal): Promise<string> {
     const latest = await options.client.read(path, signal);
     if (!latest || latest.path !== path) throw new ToolRefusal('The vault note no longer exists. Nothing was deleted.');
@@ -1559,6 +1571,7 @@ export function createVaultModule(options: {
         'jarvis: forget vault note\n\nCo-authored-by: Jarvis',
         signal,
       );
+      await reconcilePreferences({ op: 'removeNote', path });
       await options.indexStore.deleteFiles([path], signal);
     } finally {
       graphCache = undefined;
@@ -1572,6 +1585,7 @@ export function createVaultModule(options: {
     ...taskWriteHelpers,
     client: options.client,
     onWrite: indexAfterNoteWrite,
+    onPreferenceChange: reconcilePreferences,
     log,
   });
   const captureWatchTask = createWatchTaskCapture({
@@ -2682,7 +2696,10 @@ export function createVaultModule(options: {
             });
           }
           try {
-            if (moving) await options.indexStore.deleteFiles([note.path], signal);
+            if (moving) {
+              await reconcilePreferences({ op: 'renameNote', from: note.path, to: destination });
+              await options.indexStore.deleteFiles([note.path], signal);
+            }
             await indexWrittenNote(destination, note.content, signal);
           } finally {
             indexAfterNoteWrite();

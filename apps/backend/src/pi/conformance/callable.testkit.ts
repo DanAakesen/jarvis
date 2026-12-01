@@ -119,7 +119,7 @@ const schemaRefusal = (message: string | undefined) => typeof message === 'strin
  */
 export async function exerciseTool(world: ConformanceWorld, tool: RegisteredTool, group: ConformanceGroup | undefined): Promise<CallableStatus> {
   const name = tool.name;
-  if (!isWakeTool(name)) {
+  if (!isWakeTool(name) && !isCurrentAssistantTool(name)) {
     // Legacy confirmation endpoints are not advertised: the door must treat them as unknown.
     const turn = openTurn(world, 'chat');
     try {

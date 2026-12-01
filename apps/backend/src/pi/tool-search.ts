@@ -120,7 +120,7 @@ export const intentAliases: readonly IntentAlias[] = [
     terms: ['presence', 'away', 'mode'] },
   { stems: ['model*', 'modeller', 'reasoning', 'tænkning*'], terms: ['model', 'settings'] },
   { stems: ['personality', 'personlighed*', 'tone', 'tonen'], phrases: ['home city', 'home location', 'hjemby'], terms: ['settings'] },
-  { stems: [], phrases: ['where am i', 'my location', 'my current location', 'device location', 'hvor er jeg', 'min placering', 'min position'], terms: ['get_settings'] },
+  { stems: [], phrases: ['where am i', 'my location', 'my current location', 'my precise location', 'my coordinates', 'my current address', 'device location', 'hvor er jeg', 'min placering', 'min position', 'mine koordinater', 'hvilken adresse er jeg på'], terms: ['get_current_location'] },
   { stems: ['maps', 'directions', 'rute*', 'kørselsvejledning', 'gangrute', 'eta'], phrases: ['near me', 'nearby', 'the nearest', 'the closest', 'den nærmeste', 'how long to drive', 'when should i leave', 'i nærheden', 'tæt på mig', 'hvornår skal jeg køre'], terms: ['apple_maps'] },
   { stems: ['pc', 'pcen', 'computer*', 'windows', 'laptop'], terms: ['pc'] },
   { stems: ['vindue*', 'window*'], terms: ['window'] },

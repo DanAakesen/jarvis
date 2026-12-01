@@ -143,9 +143,9 @@ Foundry, not the backend, runs the harness's native shell and sub-agent work.
 
 **Limits.** Foundry owns compaction and shares quota across rounds. A denial can precede the MCP door; compare `pi.stream_failed` and `pi.mcp_tool`. Live replay IDs are unverified.
 
-`get_settings` (`location`) reads the iPhone's timestamped coarse fix and reported permission. iPhone checks on foreground entry and every five minutes while active on any page. Successful writes are hourly at most unless permission changes.
+`get_current_location` requests a fresh fix from the foreground iPhone for direct Chat and Voice questions. Core Location supplies the coordinates, horizontal accuracy and observation time. On-device reverse geocoding can add a street address. `get_settings` (`location`) reads the separately sampled coarse location and reported permission. iPhone checks on foreground entry and every five minutes while active on any page. Successful writes are hourly at most unless permission changes.
 
-Apple Maps requests use the signed-in iPhone workspace connection. MapKit searches and routes on the phone. The native card and local spoken estimate use a temporary result. For nearby searches the iPhone checks matching businesses and distance, then returns the count and checked radius to PI. An explicit nearest search ranks MapKit matches by straight-line distance, not global proximity. Only a bounded receipt returns to PI, not the resolved addresses, route distances or coordinates. Conversation history keeps the lookup request and handle so the owner can request a fresh estimate. [Apple Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
+Apple Maps requests use the signed-in iPhone workspace connection. MapKit searches and routes on the phone. The native card and local spoken estimate use a temporary result. For nearby searches the iPhone checks matching businesses and distance, then returns the count and checked radius to PI. An explicit nearest search checks named matches within 10 km, then 50 km, then a wider region if needed. MapKit searches and routes from the unrounded phone fix or the supplied starting address. Its receipt identifies which origin was used. Resolved destinations, routes and GPS coordinates stay on the phone for Maps lookups. Conversation history keeps the lookup request and handle so the owner can request a fresh estimate. [Apple Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
 
 ## Memory and Vault Knowledge
 
@@ -170,7 +170,9 @@ Health uses SQL `daily`. Foreground Chat, Voice and Health on iPhone sync permit
 
 Home and Calendar read the primary Google Calendar through the owner-authenticated backend. Edits use Google event versions and publish a Home refresh after Google confirms the write. The Home brief expands short model citations back to original source references.
 
-`PATCH /settings` saves validated appearance settings, including material percentages and Card glow. The iPhone caches the palette and finish in its App Group and sends them via WatchConnectivity application context. Watch caches both and uses the palette in complications. Per-card iPhone overrides change colour only.
+The owner API stores Notes preferences and Chat draft revisions in SQL. Notes clients replay ordered operation batches. Chat draft writes compare revisions, and the message transaction conditionally clears the submitted draft.
+
+The owner API serves the shared Appearance profile at `GET /settings/appearance`. It reads only appearance keys and supports conditional GET. `PATCH /settings` saves individual changed fields in SQL. Existing iPhones can seed previously local icon, opening-screen and motion choices without overwriting values another client already saved. The iPhone caches the palette and finish in its App Group and sends them via WatchConnectivity application context. Watch caches both and uses the palette in complications. Per-card iPhone overrides change colour only.
 
 ## Proactive wake and Inbox review
 
