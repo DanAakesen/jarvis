@@ -18,6 +18,8 @@
 "insights.daysAgo" = "%d d ago";
 "insights.currencyUnit" = "DKK";
 "insights.usageRange7" = "7 d";
+"insights.usageRangeCurrentMonth" = "Current month";
+"insights.usageRangeLastMonth" = "Last month";
 "insights.usageRange30" = "30 d";
 "insights.usageRange90" = "90 d";
 "insights.usageRangeAll" = "All";
@@ -317,7 +319,7 @@
 "insights.unconfirmedChecks" = "Unconfirmed";
 "insights.maintenance" = "Maintenance";
 "insights.spend" = "Spend";
-"insights.costBreakdown" = "Cost breakdown";
+"insights.cost" = "Cost";
 "insights.resources" = "Resources";
 "insights.factoryTasks" = "Factory tasks";
 "insights.findingsTitle" = "Findings";
