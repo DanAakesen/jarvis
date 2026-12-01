@@ -51,6 +51,26 @@ describe('food diary request meaning', () => {
     expect(publish).toHaveBeenCalledOnce();
   });
 
+  it('saves the newer plain-chat burger offer on first acceptance when an older salad draft is unanswered', async () => {
+    const model = vi.fn(async () => JSON.stringify({ status: 'approved', offerMessageId: '4', mealType: 'lunch',
+      mealDate: null, localTime: null, food: { mealName: 'burger', energyKcal: { value: 850, quote: '850 kcal' },
+        proteinGrams: null, fatGrams: null, carbohydratesGrams: null, fiberGrams: null } }));
+    const { request, next, review, publish } = turn('chat', 'Log the salad', false, model);
+    expect(await review.execute({ change: { operation: 'log_estimate', food: { mealName: 'Salad', energyKcal: 300 } } }, request, signal))
+      .toMatchObject({ status: 'awaiting_confirmation' });
+    next('I estimate 300 kcal for the salad.', 'jarvis');
+    next('What about my burger?');
+    next('I estimate 850 kcal for the burger.', 'jarvis');
+    const reply = next('Sounds good, lunch works.');
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await review.execute({ change: { operation: 'confirm_estimate' } }, reply, signal)).toMatchObject({
+        status: 'committed', record: { meal_name: 'burger', energy_kcal: 850, meal_type: 'lunch' },
+      });
+    }
+    expect(model).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
   it('updates the approved schedule while committing the original draft once even if the second call supplies different numbers', async () => {
     const offerModel = vi.fn(async () => JSON.stringify({ status: 'approved', offerMessageId: '1', food: null,
       mealType: 'lunch', mealDate: '2026-12-01', localTime: null }));

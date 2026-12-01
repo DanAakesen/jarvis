@@ -20,7 +20,8 @@ retain the `daily` namespace.
   in an earlier assistant message. They use its displayed nutrient totals and apply
   a requested meal slot, day or time in the same save. A changed portion gets a revised
   estimate. Approval after midnight keeps the requested meal date unless Dan changes it.
-  Retrying the same message returns the same meal.
+  When a newer conversation offer is accepted, it supersedes an unanswered draft for
+  an earlier meal. Retrying the same message returns the same meal.
 - `health_food_review` looks up components and handles estimates, corrections
   and deletion. Lookup never writes. For a requested reference-based estimate,
   the server resolves the components and derives the nutrients again; it does

@@ -86,7 +86,8 @@ export class FakeNutrition implements NutritionPort {
     evidence?: EstimateResolutionEvidence) {
     signal.throwIfAborted();
     let draft = this.drafts.get(session);
-    if (evidence?.conversationOffer && (!draft || (draft.replyId && BigInt(draft.replyId) < BigInt(messageId)))) {
+    if (evidence?.conversationOffer && (!draft || (BigInt(draft.messageId) < BigInt(messageId) &&
+        (draft.replyId ? BigInt(draft.replyId) < BigInt(messageId) : draft.messageId === evidence.supersededDraftId)))) {
       draft = { messageId, proposedAt: evidence.conversationOffer.at, meal: clone(evidence.expectedMeal), decision: null, replyId: null };
     }
     if (!draft || draft.messageId !== messageId || BigInt(replyId) <= BigInt(messageId) ||

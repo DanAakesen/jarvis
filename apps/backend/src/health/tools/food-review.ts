@@ -99,7 +99,8 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
                 captureMethod: session.channel === 'voice' ? 'voice' : 'text', confidence: 'estimate', components: [],
                 provenance: { source: 'conversation-estimate', jarvisIntake: { sourceMessageId: offer.id,
                   sourceFingerprint: identity.sourceFingerprint, operation: 'log_estimate' } } }, new Date(now()).toISOString());
-              evidence = { expectedMeal: recovered, scheduledMeal: recovered, conversationOffer: offer };
+              evidence = { expectedMeal: recovered, scheduledMeal: recovered, conversationOffer: offer,
+                ...(draft ? { supersededDraftId: draft.messageId } : {}) };
             } else throw new ToolRefusal('The previously shown food estimate is unavailable.');
             const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence);
             if (!row) throw new ToolFailure('The approved food log receipt is unavailable.');

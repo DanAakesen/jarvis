@@ -102,7 +102,7 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
     // A background job can finish after the next turn. Keep its updates on one row tied to its source message.
     const sourceItemId = 'chat-window:' + createHash('sha256').update(backgroundTurnId + ':' + windowId).digest('hex');
     const saved = await app.conversationStore?.saveChatWindow?.(app.ownerObjectId, backgroundTurnId, sourceItemId, block);
-    if (!saved) throw new ToolFailure('Saving the background window in Chat could not be confirmed.');
+    if (!saved) throw new ToolFailure('The background window was not saved to Chat.');
     app.nowEventHub.publish({ type: 'refresh' });
   } else if (!app.chatBlocks.add(sessionId, block)) {
     throw new ToolRefusal('The window could not be attached to this reply.');

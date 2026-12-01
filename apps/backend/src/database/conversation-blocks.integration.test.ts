@@ -97,6 +97,7 @@ it('recovers a displayed food offer at its original SQL timestamp and persists t
   const owner = randomUUID();
   const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
   const add = (role: 'jarvis' | 'dan', text: string) => conversations.addMessage({ sessionId: session.id, role, text, model: null });
+  const saladRequest = await add('dan', 'Log my salad.');
   const offer = await add('jarvis', 'About 850 kcal and 45 g protein for the burger.');
   const reply = await add('dan', 'Sounds good, that can go under lunch yesterday.');
   const store = NutritionStore.forOwner(pool, owner);
@@ -106,12 +107,17 @@ it('recovers a displayed food offer at its original SQL timestamp and persists t
   const original = prepareMeal({ id: randomUUID(), idempotencyKey: randomUUID(), mealName: 'Burger', mealType: null,
     components: [], energyKcal: 850, proteinGrams: 45, confidence: 'estimate', captureMethod: 'text', provenance: {} }, now);
   const scheduled = { ...original, mealDate: '2026-11-29', occurredAt: '2026-11-29T11:00:00.000Z', mealType: 'lunch' };
-  const evidence = { expectedMeal: original, scheduledMeal: scheduled, conversationOffer: offer };
+  const salad = { ...original, id: randomUUID(), idempotencyKey: randomUUID(), mealName: 'Salad', energyKcal: 300 };
+  await store.stageEstimate(session.id, saladRequest.id, salad, signal);
+  const evidence = { expectedMeal: original, scheduledMeal: scheduled, conversationOffer: offer, supersededDraftId: saladRequest.id };
+  await expect(store.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal,
+    { ...evidence, supersededDraftId: reply.id })).rejects.toThrow();
   await expect(store.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal,
     { ...evidence, conversationOffer: { ...offer, text: 'Different, never shown food.' } })).rejects.toThrow();
   expect(await store.intake(original.idempotencyKey, signal)).toBeNull();
   const rows = await Promise.all([store, replica].map(instance => instance.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal, evidence)));
   expect(rows.map(row => row?.id)).toEqual([original.id, original.id]);
+  expect(await store.intake(salad.idempotencyKey, signal)).toBeNull();
   expect(await store.pendingEstimate(session.id, reply.id, signal)).toMatchObject({
     messageId: offer.id, proposedAt: expect.any(Date), decision: 'approve', meal: scheduled });
   expect(await store.intake(original.idempotencyKey, signal)).toMatchObject({ energy_kcal: 850, protein_grams: 45, meal_type: 'lunch', revision: '1' });

@@ -49,6 +49,8 @@ export interface EstimateResolutionEvidence {
   scheduledMeal: MealInput;
   /** Present only for an offer recovered from actual Jarvis text. */
   conversationOffer?: { text: string; at: Date };
+  /** Unanswered draft observed when the owner chose a newer offer from the conversation. */
+  supersededDraftId?: string;
 }
 
 /** No production registration. Construct only after existing Jarvis authentication. */
@@ -149,7 +151,8 @@ export class NutritionStore {
         .input('decision', sql.VarChar(7), decision)
         .input('expected', sql.NVarChar(sql.MAX), evidence ? canonicalJson(evidence.expectedMeal) : null)
         .input('updated', sql.NVarChar(sql.MAX), updated ? canonicalJson(updated) : null)
-        .input('offer', sql.NVarChar(sql.MAX), evidence?.conversationOffer?.text ?? null);
+        .input('offer', sql.NVarChar(sql.MAX), evidence?.conversationOffer?.text ?? null)
+        .input('supersededDraft', sql.BigInt, evidence?.supersededDraftId ? BigInt(evidence.supersededDraftId) : null);
       const result = await this.query(req, `
         IF @offer IS NOT NULL
         BEGIN
@@ -164,7 +167,8 @@ export class NutritionStore {
             ELSE
               UPDATE daily.nutrition_estimate_drafts SET source_message_id=@proposal, proposed_at=@offeredAt,
                 meal_json=@expected, decision=NULL, decision_message_id=NULL
-                WHERE owner_object_id=@owner AND session_id=@session AND decision_message_id<@proposal AND source_message_id<@proposal;
+                WHERE owner_object_id=@owner AND session_id=@session AND source_message_id<@proposal
+                  AND (decision_message_id<@proposal OR (decision IS NULL AND source_message_id=@supersededDraft));
           END;
         END;
         UPDATE draft WITH (UPDLOCK,HOLDLOCK)
