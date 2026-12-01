@@ -22,7 +22,7 @@ import { isJarvisToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const commandTimeoutMs = 10_000;
-const appleMapsTimeoutMs = 30_000;
+const phoneLookupTimeoutMs = 30_000;
 const maxPendingCommands = 8;
 const maxCachedCommands = 128;
 
@@ -49,7 +49,7 @@ interface CommandRecord {
   archive?: Promise<void>;
   view?: { viewId: string; view: GeneratedView };
   readonly fingerprint: string;
-  readonly expectsMapReceipt: boolean;
+  readonly receiptKind: 'map' | 'location' | undefined;
   readonly htmlView?: { viewId: string; artifactId: string };
   /** Every tab the command was delivered to; the first tab that applies it settles the command. */
   readonly sessionIds: Set<string>;
@@ -67,11 +67,13 @@ interface CommandRecord {
 type WorkspaceCommandOutcome = 'refused' | 'error';
 
 const mapReceiptReasons = ['needs_origin', 'no_matches', 'partial', 'unavailable', 'expired_lookup', 'invalid_choice'] as const;
+const mapOriginSources = ['precise_iphone', 'provided_address'] as const;
 export interface AppleMapsReceipt {
   matches: number;
   spoken?: boolean;
   nearbyRadiusMeters?: number;
   nearest?: true;
+  originSource?: typeof mapOriginSources[number];
   reason?: typeof mapReceiptReasons[number];
 }
 
@@ -81,6 +83,7 @@ const mapReceiptSchema = {
     matches: { type: 'integer', minimum: 0, maximum: 3 },
     spoken: { type: 'boolean' },
     nearest: { const: true, type: 'boolean' },
+    originSource: { type: 'string', enum: mapOriginSources },
     nearbyRadiusMeters: { type: 'integer', minimum: 1, maximum: 100_000 },
     reason: { type: 'string', enum: mapReceiptReasons },
   },
@@ -91,6 +94,7 @@ function isAppleMapsReceipt(value: unknown): value is AppleMapsReceipt {
   return Object.keys(receipt).every(key => Object.hasOwn(mapReceiptSchema.properties, key)) &&
     Number.isInteger(receipt.matches) && Number(receipt.matches) >= 0 && Number(receipt.matches) <= 3 &&
     (receipt.nearest === undefined || (receipt.nearest === true && receipt.matches === 1)) &&
+    (receipt.originSource === undefined || mapOriginSources.some(source => source === receipt.originSource)) &&
     (receipt.spoken === undefined || typeof receipt.spoken === 'boolean') &&
     (receipt.nearbyRadiusMeters === undefined || (Number.isInteger(receipt.nearbyRadiusMeters) &&
       Number(receipt.nearbyRadiusMeters) >= 1 && Number(receipt.nearbyRadiusMeters) <= 100_000)) &&
@@ -101,15 +105,45 @@ function safeReason(reason: string): boolean {
   return reason.trim().length > 0 && reason.length <= 300 &&
     !Array.from(reason).some((character) => {
       const code = character.charCodeAt(0);
-      return code < 32 || code === 127;
+      return code < 32 || (code >= 127 && code <= 159);
     });
+}
+
+export interface CurrentLocationReceipt {
+  latitude: number;
+  longitude: number;
+  accuracyMeters: number;
+  observedAt: string;
+  streetAddress?: string;
+}
+
+const locationReceiptSchema = {
+  type: 'object', additionalProperties: false, required: ['latitude', 'longitude', 'accuracyMeters', 'observedAt'],
+  properties: {
+    latitude: { type: 'number', minimum: -90, maximum: 90 },
+    longitude: { type: 'number', minimum: -180, maximum: 180 },
+    accuracyMeters: { type: 'number', minimum: 0, maximum: 50 },
+    observedAt: { type: 'string', format: 'date-time', maxLength: 40 },
+    streetAddress: { type: 'string', minLength: 1, maxLength: 300 },
+  },
+};
+
+function isLocationReceipt(value: unknown): value is CurrentLocationReceipt {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const fix = value as Record<string, unknown>;
+  const bounded = (n: unknown, min: number, max: number) => typeof n === 'number' && n >= min && n <= max;
+  return Object.keys(fix).every(key => Object.hasOwn(locationReceiptSchema.properties, key)) &&
+    bounded(fix.latitude, -90, 90) && bounded(fix.longitude, -180, 180) && bounded(fix.accuracyMeters, 0, 50) &&
+    typeof fix.observedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u.test(fix.observedAt) &&
+    Number.isFinite(Date.parse(fix.observedAt)) &&
+    (fix.streetAddress === undefined || (typeof fix.streetAddress === 'string' && safeReason(fix.streetAddress) && fix.streetAddress === fix.streetAddress.trim()));
 }
 
 export type WorkspaceAcknowledgement =
   | { status: 'accepted' | 'duplicate' }
   | { status: 'unknown' | 'stale' };
 
-function fingerprint(command: WorkspaceCommand): string {
+function fingerprint(command: unknown): string {
   const canonical = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(canonical);
     if (typeof value !== 'object' || value === null) return value;
@@ -133,6 +167,8 @@ export class WorkspaceCommandBroker {
   /** Every open signed-in tab per owner. */
   private readonly connections = new Map<string, Map<string, WorkspaceConnection>>();
   private readonly records = new Map<string, Map<string, CommandRecord>>();
+  /** One-shot consumers. Command replay records must never retain the owner's coordinates or address. */
+  private readonly locationReplies = new Map<string, (receipt: CurrentLocationReceipt) => void>();
   private snapshotClock = 0;
 
   isConnected(ownerId: string): boolean {
@@ -200,6 +236,7 @@ export class WorkspaceCommandBroker {
   }
 
   async execute(ownerId: string, command: WorkspaceCommand, signal: AbortSignal): Promise<void> {
+    if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
     await this.dispatch(ownerId, command, signal);
     const turn = voiceWindowTurn.getStore();
     const record = this.records.get(ownerId)?.get(command.commandId);
@@ -221,6 +258,19 @@ export class WorkspaceCommandBroker {
     }, signal);
     if (!receipt) throw new ToolFailure('Apple Maps did not acknowledge the lookup.');
     return { lookupId, ...receipt };
+  }
+
+  async currentLocation(ownerId: string, signal: AbortSignal): Promise<CurrentLocationReceipt> {
+    const commandId = randomUUID();
+    let fix: CurrentLocationReceipt | undefined;
+    this.locationReplies.set(commandId, receipt => { fix = receipt; });
+    try {
+      await this.dispatch(ownerId, { operation: 'current-location', commandId, target: 'phone' }, signal);
+      if (!fix) throw new ToolFailure('The iPhone did not return a current location.');
+      return fix;
+    } finally {
+      this.locationReplies.delete(commandId);
+    }
   }
 
   async displayChatWindowInBrowser(ownerId: string, command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>,
@@ -255,23 +305,28 @@ export class WorkspaceCommandBroker {
       ? ownerRecords.get(command.view.data.lookupId)?.sessionIds : undefined;
     const selection = command.operation === 'apple-maps' && 'lookupId' in command ? command : undefined;
     const prior = selection && ownerRecords.get(selection.lookupId);
-    if (selection && !(prior?.expectsMapReceipt && prior.state === 'applied')) {
+    if (selection && !(prior?.receiptKind === 'map' && prior.state === 'applied')) {
       return { matches: 0, reason: 'expired_lookup' };
     }
     const needsNearest = command.operation === 'apple-maps' && 'nearest' in command && command.nearest === true;
     const needsNearby = command.operation === 'apple-maps' && 'nearby' in command && command.nearby !== undefined;
-    const candidates = [...ownerConnections.values()].filter((connection) =>
-      command.operation === 'apple-maps'
+    const candidates = [...ownerConnections.values()].filter((connection) => {
+      if (command.operation === 'current-location') {
+        return !connection.browser && connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.preciseLocation === true;
+      }
+      return command.operation === 'apple-maps'
         ? connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true &&
           (!needsNearest || connection.snapshot.device.appleMapsNearest === true) &&
           (!needsNearby || connection.snapshot.device.appleMapsNearby === true) && (!prior || prior.sessionIds.has(connection.sessionId))
         : (!browserOnly || connection.browser) && (!mapSession || mapSession.has(connection.sessionId)) &&
-          (target === 'active' || target === 'all' || connection.snapshot?.device?.kind === target));
+          (target === 'active' || target === 'all' || connection.snapshot?.device?.kind === target);
+    });
     const latest = this.latestConnection(candidates);
     const recipients = target === 'all' ? candidates : latest ? [latest] : [];
     if (!recipients.length) {
       if (browserOnly) return;
       if (selection) return { matches: 0, reason: 'expired_lookup' };
+      if (command.operation === 'current-location') throw new ToolRefusal('Open an updated Jarvis iPhone app to get the current location.');
       if (needsNearest) throw new ToolRefusal('Open an updated Jarvis iPhone app to find the closest matching business.');
       if (needsNearby) throw new ToolRefusal('Open an updated Jarvis iPhone app to check nearby places.');
       if (command.operation === 'apple-maps') throw new ToolRefusal('Open Jarvis on an iPhone with Apple Maps support, then ask again.');
@@ -295,7 +350,7 @@ export class WorkspaceCommandBroker {
     const promise = new Promise<AppleMapsReceipt | undefined>((accept, decline) => { resolve = accept; reject = decline; });
     const record: CommandRecord = {
       fingerprint: digest,
-      expectsMapReceipt: command.operation === 'apple-maps',
+      receiptKind: command.operation === 'apple-maps' ? 'map' : command.operation === 'current-location' ? 'location' : undefined,
       ...((command.operation === 'create' || command.operation === 'update') && command.view.renderer === 'html-app'
         ? { htmlView: { viewId: command.viewId, artifactId: command.view.data.artifactId.toLowerCase() } }
         : {}),
@@ -319,7 +374,6 @@ export class WorkspaceCommandBroker {
       signal.removeEventListener('abort', onAbort);
       record.reject(error);
     };
-    record.abort = onAbort;
     onAbort = () => {
       if (record.state !== 'pending') return;
       for (const sessionId of record.sessionIds) {
@@ -328,9 +382,11 @@ export class WorkspaceCommandBroker {
       settleError(new ToolFailure('Workspace command was cancelled; the client may already have applied it.', { outcomeUnknown: true }), 'error');
     };
 
-    const timeoutMs = record.expectsMapReceipt ? appleMapsTimeoutMs : commandTimeoutMs;
+    record.abort = onAbort;
+    const timeoutMs = record.receiptKind ? phoneLookupTimeoutMs : commandTimeoutMs;
     record.timer = setTimeout(() => {
-      const error = record.expectsMapReceipt ? new ToolFailure('Apple Maps did not return a result within 30 seconds.')
+      const error = record.receiptKind === 'map' ? new ToolFailure('Apple Maps did not return a result within 30 seconds.')
+        : record.receiptKind === 'location' ? new ToolFailure('The iPhone did not return a current location within 30 seconds.')
         : new ToolFailure('The workspace did not acknowledge the command within 10 seconds; it may already have been applied.', { outcomeUnknown: true });
       settleError(error, 'error');
     }, timeoutMs);
@@ -359,21 +415,30 @@ export class WorkspaceCommandBroker {
     commandId: string,
     applied: boolean,
     reason?: string,
-    outcome: WorkspaceCommandOutcome = 'refused',
+    outcome?: WorkspaceCommandOutcome,
     mapReceipt?: AppleMapsReceipt,
+    locationReceipt?: CurrentLocationReceipt,
   ): WorkspaceAcknowledgement {
     if (!this.connections.get(ownerId)?.has(sessionId)) return { status: 'stale' };
     const record = this.records.get(ownerId)?.get(commandId);
     if (!record) return { status: 'unknown' };
     if (!record.sessionIds.has(sessionId)) return { status: 'stale' };
-    if (mapReceipt !== undefined && !(record.expectsMapReceipt && applied && isAppleMapsReceipt(mapReceipt))) return { status: 'unknown' };
-    if (record.expectsMapReceipt && applied && mapReceipt === undefined) return { status: 'unknown' };
-    // A phone failure may contain provider text. Only the bounded receipt crosses into Jarvis.
-    if (record.expectsMapReceipt) reason = undefined;
-    const acknowledgement = JSON.stringify({ applied, reason: reason ?? null, outcome, mapReceipt });
+    if (mapReceipt !== undefined && !(record.receiptKind === 'map' && applied && isAppleMapsReceipt(mapReceipt))) return { status: 'unknown' };
+    if (record.receiptKind === 'map' && applied && mapReceipt === undefined) return { status: 'unknown' };
+    if (locationReceipt !== undefined && (reason !== undefined || outcome !== undefined)) return { status: 'unknown' };
+    if (locationReceipt !== undefined && !(record.receiptKind === 'location' && applied && isLocationReceipt(locationReceipt))) return { status: 'unknown' };
+    if (record.receiptKind === 'location' && applied && locationReceipt === undefined) return { status: 'unknown' };
+    // MapKit errors may include provider content. The location client instead supplies a user-facing permission or availability message.
+    if (record.receiptKind === 'map') reason = undefined;
+    outcome ??= 'refused';
+    const acknowledgement = fingerprint({ applied, reason: reason ?? null, outcome, mapReceipt, locationReceipt });
     const previous = record.acknowledgements.get(sessionId);
     if (previous !== undefined) return previous === acknowledgement ? { status: 'duplicate' } : { status: 'stale' };
-    if (record.expectsMapReceipt && record.state !== 'pending') return { status: 'stale' };
+    if (record.receiptKind && record.state !== 'pending') return { status: 'stale' };
+    if (locationReceipt) {
+      const age = Date.now() - Date.parse(locationReceipt.observedAt);
+      if (age < -5_000 || age > 30_000) return { status: 'unknown' };
+    }
     if (!applied && reason !== undefined && !safeReason(reason)) {
       return { status: 'unknown' };
     }
@@ -383,8 +448,11 @@ export class WorkspaceCommandBroker {
       record.state = 'applied';
       clearTimeout(record.timer);
       if (record.abort) record.signal.removeEventListener('abort', record.abort);
+      if (locationReceipt) this.locationReplies.get(commandId)?.(locationReceipt);
       record.resolve(mapReceipt);
-    } else if (record.expectsMapReceipt) {
+    } else if (record.receiptKind === 'location') {
+      this.decline(record, sessionId, outcome, reason ?? 'The iPhone could not get a fresh precise location. Try again.');
+    } else if (record.receiptKind === 'map') {
       this.decline(record, sessionId, outcome, 'Apple Maps was unavailable on the iPhone.');
     } else {
       this.decline(record, sessionId, outcome, reason ?? (outcome === 'error'
@@ -476,6 +544,7 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
               appleMaps: { type: 'boolean' },
               appleMapsNearby: { type: 'boolean' },
               appleMapsNearest: { type: 'boolean' },
+              preciseLocation: { const: true, type: 'boolean' },
             },
             required: ['kind'], additionalProperties: false,
           },
@@ -500,10 +569,13 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
   });
   app.post<{
     Params: { commandId: string };
-    Body: { sessionId: string; applied: boolean; outcome?: WorkspaceCommandOutcome; reason?: string; mapReceipt?: AppleMapsReceipt };
+    Body: { sessionId: string; applied: boolean; outcome?: WorkspaceCommandOutcome; reason?: string; mapReceipt?: AppleMapsReceipt; locationReceipt?: CurrentLocationReceipt };
   }>('/now/workspace/commands/:commandId/ack', {
     preValidation: async (request, reply) => {
       const body = request.body;
+      if (body && typeof body === 'object' && 'locationReceipt' in body && !isLocationReceipt(body.locationReceipt)) {
+        return reply.code(400).send({ error: 'Expected a bounded iPhone location receipt' });
+      }
       if (body && typeof body === 'object' && ('mapResult' in body ||
           ('mapReceipt' in body && !isAppleMapsReceipt(body.mapReceipt)))) {
         return reply.code(400).send({ error: 'Expected a bounded Apple Maps receipt' });
@@ -525,6 +597,7 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
           applied: { type: 'boolean' },
           outcome: { type: 'string', enum: ['refused', 'error'] },
           mapReceipt: mapReceiptSchema,
+          locationReceipt: locationReceiptSchema,
           reason: { type: 'string', minLength: 1, maxLength: 300, pattern: '^[^\u0000-\u001f\u007f]+$' },
         },
         required: ['sessionId', 'applied'],
@@ -544,6 +617,7 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
       request.body.reason,
       request.body.outcome,
       request.body.mapReceipt,
+      request.body.locationReceipt,
     );
     if (result.status === 'accepted' || result.status === 'duplicate') return reply.code(204).send();
     return reply.code(result.status === 'stale' ? 409 : 404).send({

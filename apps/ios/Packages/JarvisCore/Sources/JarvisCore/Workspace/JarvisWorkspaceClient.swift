@@ -133,11 +133,13 @@ public final class JarvisWorkspaceClient: Sendable {
         applied: Bool,
         outcome: WorkspaceCommandOutcome? = nil,
         reason: String? = nil,
-        mapReceipt: WorkspaceMapReceipt? = nil
+        mapReceipt: WorkspaceMapReceipt? = nil,
+        locationReceipt: WorkspaceLocationReceipt? = nil
     ) async throws {
         guard Self.validCommandID(commandId),
               expiresAtMilliseconds > 0,
-              reason.map(Self.validReason) ?? true else {
+              reason.map(Self.validReason) ?? true,
+              locationReceipt == nil || (applied && outcome == nil && reason == nil && mapReceipt == nil) else {
             throw JarvisWorkspaceClientError.invalidAcknowledgement
         }
         guard let sessionId = await connection.currentSessionID() else {
@@ -158,7 +160,8 @@ public final class JarvisWorkspaceClient: Sendable {
                 applied: applied,
                 outcome: outcome,
                 reason: reason,
-                mapReceipt: mapReceipt
+                mapReceipt: mapReceipt,
+                locationReceipt: locationReceipt
             ))
         } catch {
             throw JarvisClientError.responseEncodingFailure
@@ -344,6 +347,7 @@ private struct WorkspaceAcknowledgementRequest: Encodable {
     let outcome: WorkspaceCommandOutcome?
     let reason: String?
     let mapReceipt: WorkspaceMapReceipt?
+    let locationReceipt: WorkspaceLocationReceipt?
 }
 
 private struct WorkspaceReadyEvent: Decodable {

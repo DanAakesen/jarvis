@@ -1,6 +1,8 @@
 ## Apple Maps on iPhone
 
-Ask for a nearby place, a route, or when to leave for a calendar event with an address. Apple Maps on the active iPhone supplies the estimate. The card opens Directions and Voice can read the result hands-free. For multiple matches, tap a place or say “the second one”. The choice uses the list already on the phone. If it expired, ask again. Supply a starting address for nearby searches or routes when location is unavailable.
+Ask for a nearby place, a route, or when to leave for a calendar event with an address. Apple Maps uses the active iPhone’s precise location unless you give a starting address. For the nearest named business, it checks local branches before widening the search. The card opens Directions and Voice can read the result hands-free. For multiple matches, tap a place or say “the second one”. The choice uses the list already on the phone. If it expired, ask again. Supply a starting address for nearby searches or routes when location is unavailable.
+
+Ask “Where am I?” in Chat or Voice for your current street address when available, or coordinates from your iPhone. Jarvis needs a connected foreground iPhone with Precise Location enabled for a live fix.
 
 ## Foundry administration
 

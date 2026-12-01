@@ -137,6 +137,72 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         XCTAssertTrue(AppleMapsRequest(query: "North Loom", nearby: .name).rankedBusinessIndices(candidates).isEmpty)
     }
 
+    @MainActor
+    func testNearestSearchFindsTheLocalBranchBeforeWidening() async throws {
+        let request = AppleMapsRequest(query: "North Loom", nearest: true)
+        var radii: [Int?] = []
+        let matches = try await request.searchBusinesses { radius -> [(String, Double)] in
+            radii.append(radius)
+            return radius == 10_000 ? [("North Loom", 1_200), ("North Loom", 450)] : [("North Loom", 67_000)]
+        } measure: { ($0.0, $0.1) }
+        XCTAssertEqual(radii, [10_000])
+        XCTAssertEqual(matches.map { $0.1 }, [450])
+    }
+
+    @MainActor
+    func testBusinessSearchWidensOnlyAnExplicitNearestRequestAfterCheckingDistanceAndName() async throws {
+        for isNearest in [false, true] {
+            let request = AppleMapsRequest(query: "North Loom", nearby: isNearest ? nil : .name, nearest: isNearest)
+            var radii: [Int?] = []
+            let matches = try await request.searchBusinesses { radius -> [(String, Double)] in
+                radii.append(radius)
+                // A regional result can leak out of the MapKit search rectangle; neither local
+                // pass should accept it. The similarly named local business is unrelated.
+                return [("North Looming", 100), ("North Loom", 67_000)]
+            } measure: { ($0.0, $0.1) }
+            XCTAssertEqual(radii, isNearest ? [10_000, 50_000, nil] : [10_000])
+            XCTAssertEqual(matches.map { $0.1 }, isNearest ? [67_000] : [])
+        }
+    }
+
+    func testPreciseLocationReceiptUsesOriginalMeasurementAndRejectsBadFixes() async throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        func fix(age: TimeInterval = 2, accuracy: Double = 10, latitude: Double = 55.12345678) -> WorkspaceLocationReceipt? {
+            WorkspaceLocationReceipt(latitude: latitude, longitude: 10.12345678, accuracyMeters: accuracy,
+                                     observedAt: now.addingTimeInterval(-age), now: now)
+        }
+        let receipt = try XCTUnwrap(fix())
+        let wire = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(receipt))
+        XCTAssertEqual(wire, ["latitude": .number(55.12345678), "longitude": .number(10.12345678),
+                              "accuracyMeters": .number(10), "observedAt": .string("1970-01-01T00:16:38.000Z")])
+        let withAddress = try await receipt.resolvingStreetAddress(from: AsyncStream { values in
+            values.yield("Examplevej 12\n1234 Eksempelby")
+            values.finish()
+        })
+        let addressWire = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(withAddress))
+        var expected = wire
+        expected["streetAddress"] = .string("Examplevej 12, 1234 Eksempelby")
+        XCTAssertEqual(addressWire, expected)
+        let (silentGeocoder, continuation) = AsyncStream<String>.makeStream()
+        defer { continuation.finish() }
+        let fallback = try await receipt.resolvingStreetAddress(from: silentGeocoder, within: .milliseconds(5))
+        XCTAssertEqual(fallback, receipt)
+        XCTAssertNotNil(fix(age: 10, accuracy: 50))
+        XCTAssertNil(fix(age: 11))
+        XCTAssertNil(fix(age: -1))
+        XCTAssertNil(fix(accuracy: 51))
+        XCTAssertNil(fix(accuracy: -1))
+        XCTAssertNil(fix(latitude: 91))
+    }
+
+    func testCurrentLocationCommandAcceptsOnlyAnExplicitPhoneTarget() {
+        XCTAssertTrue(command("current-location", ["target": .string("phone")]).requestsCurrentLocation)
+        XCTAssertFalse(command("current-location", [:]).requestsCurrentLocation)
+        XCTAssertFalse(command("current-location", ["target": .string("desktop")]).requestsCurrentLocation)
+        XCTAssertFalse(command("current-location", ["target": .string("phone"), "origin": .string("London")]).requestsCurrentLocation)
+        XCTAssertFalse(command("apple-maps", ["target": .string("phone")]).requestsCurrentLocation)
+    }
+
     func testAppleMapsSamplesOnlyRealIndicesAndCoarsensTheDeviceOrigin() {
         XCTAssertEqual(AppleMapsRequest.sampleIndices(pointCount: 1), [0])
         let samples = AppleMapsRequest.sampleIndices(pointCount: 10_000)
@@ -154,6 +220,12 @@ final class WorkspaceCommandInterpreterTests: XCTestCase {
         let receipt = WorkspaceMapReceipt(matches: 2, spoken: true, reason: .needsOrigin)
         let wire = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(receipt))
         XCTAssertEqual(wire, ["matches": .number(2), "spoken": .bool(true), "reason": .string("needs_origin")])
+        for (isDevice, expected) in [(true, "precise_iphone"), (false, "provided_address")] {
+            let origin = AppleMapsOrigin(name: "Example", latitude: 1, longitude: 2, isCurrentLocation: isDevice)
+            let located = WorkspaceMapReceipt(matches: 1, spoken: false, nearest: true, origin: origin)
+            let payload = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(located))
+            XCTAssertEqual(payload, ["matches": .number(1), "spoken": .bool(false), "nearest": .bool(true), "originSource": .string(expected)])
+        }
     }
 }
 

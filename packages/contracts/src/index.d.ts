@@ -478,6 +478,7 @@ export interface WorkspaceSnapshotWindow {
 export type WorkspaceDeviceKind = 'desktop' | 'phone' | 'tablet';
 export type WorkspaceCommandTarget = 'active' | 'desktop' | 'phone' | 'all';
 export interface WorkspaceDevice {
+  preciseLocation?: true;
   appleMaps?: true;
   appleMapsNearby?: true;
   appleMapsNearest?: true;
@@ -547,6 +548,7 @@ export type WorkspaceSettingsSection = typeof workspaceSettingsSections[number];
 
 /** `target` is optional on every operation and addresses a device kind; the broker routes it (P9-61). */
 export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
+  | { commandId: string; operation: 'current-location'; target: 'phone' }
   | (AppleMapsQuery & { commandId: string; operation: 'apple-maps'; target: 'phone'; speakResult?: boolean })
   | { commandId: string; operation: 'navigate'; page: 'settings'; section?: WorkspaceSettingsSection }
   | { commandId: string; operation: 'navigate'; page: 'factory'; taskId?: string; issueNumber?: number }

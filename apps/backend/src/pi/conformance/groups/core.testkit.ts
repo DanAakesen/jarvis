@@ -85,6 +85,12 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'accent colour and glow', arguments: { tokens: { accent: '#3366ff', glow: 0.4 } } },
       { label: 'reset the colour overrides', arguments: { tokens: { reset: true } } },
     ],
+    get_current_location: [
+      { label: 'current precise iPhone location', arguments: {}, check: (result) => {
+        expectFields(result, { latitude: 12.3456, longitude: 23.4567, accuracyMeters: 8, streetAddress: 'Example Street 4' });
+        if (!isObject(result) || typeof result.observedAt !== 'string' || !Number.isFinite(Date.parse(result.observedAt))) throw new Error('expected a timestamped fix');
+      } },
+    ],
     get_settings: [
       { label: 'last observed iPhone location', arguments: { area: 'location' }, check: (result) => {
         if (!isObject(result) || result.state !== 'ok' || !JSON.stringify(result.facts).includes('Aarhus') || !result.observedAt) throw new Error('expected a timestamped device observation');

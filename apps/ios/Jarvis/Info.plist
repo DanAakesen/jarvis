@@ -37,6 +37,13 @@
 	<string>Jarvis uses the camera when you scan a meal, add a Chat photo, or share video during a conversation. Images stay on this device until you send them.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Jarvis uses your location for nearby places, travel estimates, local weather and location questions.</string>
+	<key>NSLocationTemporaryUsageDescriptionDictionary</key>
+	<dict>
+		<key>MapsSearch</key>
+		<string>Jarvis uses your precise location to find the closest places and calculate routes from where you are.</string>
+		<key>CurrentLocation</key>
+		<string>When you ask where you are, Jarvis uses your precise coordinates to answer with your location and street address.</string>
+	</dict>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Jarvis reads your Health data (steps, workouts, sleep, nutrition, heart, body measurements and activity) to show it in the app. Nothing is written to Health.</string>
 	<key>NSHealthUpdateUsageDescription</key>

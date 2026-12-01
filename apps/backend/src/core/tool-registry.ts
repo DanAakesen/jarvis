@@ -18,9 +18,9 @@ export function isCurrentAssistantTool(name: string): boolean {
   return !legacyConfirmationTools.has(name) && !isBrainOnlyTool(name) && !isSituationActivationTool(name);
 }
 
-/** A background wake sees everything chat does, plus the brain's own tools. */
+/** A fresh precise iPhone location is requested during an interactive turn. Wakes use passive observations. */
 export function isWakeTool(name: string): boolean {
-  return !legacyConfirmationTools.has(name);
+  return !legacyConfirmationTools.has(name) && name !== 'get_current_location';
 }
 
 export interface JarvisTool {

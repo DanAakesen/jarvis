@@ -53,7 +53,8 @@ final class WorkspaceRuntime: ObservableObject {
     private var lastPresentedViewId: String?
     private var trustedBlobHost: String?
     private var sessionGeneration = 0
-    private var mapLookups: [String: Task<Void, Never>] = [:]
+    private var deviceLookups: [String: Task<Void, Never>] = [:]
+    private var acknowledgedLocationCommands: [String: Int64] = [:]
     weak var mapVoice: VoiceScreenModel?
 
     private var language: JarvisAppLanguage {
@@ -70,7 +71,7 @@ final class WorkspaceRuntime: ObservableObject {
     func run() async {
         guard let workspaceClient else { return }
         let generation = sessionGeneration
-        defer { if generation == sessionGeneration { cancelMapLookups() } }
+        defer { if generation == sessionGeneration { cancelDeviceLookups() } }
         do {
             for try await event in workspaceClient.events() {
                 guard !Task.isCancelled, generation == sessionGeneration else { return }
@@ -86,15 +87,15 @@ final class WorkspaceRuntime: ObservableObject {
                         updateConnectionStatus(for: error)
                     }
                 case .workspaceCommand(let command, let expiresAtMilliseconds, let host):
-                    if command.operation == "apple-maps" {
-                        startMapLookup(command, expiresAt: expiresAtMilliseconds, using: workspaceClient)
+                    if command.operation == "apple-maps" || command.operation == "current-location" {
+                        startDeviceLookup(command, expiresAt: expiresAtMilliseconds, using: workspaceClient)
                     } else {
                         await handle(command, expiresAtMilliseconds: expiresAtMilliseconds, trustedBlobHost: host)
                     }
                 case .workspaceCancel(let id):
-                    mapLookups.removeValue(forKey: id)?.cancel()
+                    deviceLookups.removeValue(forKey: id)?.cancel()
                 case .connectionInterrupted:
-                    cancelMapLookups()
+                    cancelDeviceLookups()
                     connectionStatus = .reconnecting
                 case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged, .chatToolActivity, .unknown:
                     break
@@ -109,7 +110,7 @@ final class WorkspaceRuntime: ObservableObject {
     }
 
     func resetSession() {
-        cancelMapLookups()
+        cancelDeviceLookups()
         JarvisAppleMapsStore.shared.clear()
         sessionGeneration += 1
         workspaceClient = client.map { JarvisWorkspaceClient(client: $0) }
@@ -283,25 +284,33 @@ final class WorkspaceRuntime: ObservableObject {
         return true
     }
 
-    private func cancelMapLookups() {
-        for lookup in mapLookups.values { lookup.cancel() }
-        mapLookups.removeAll()
+    private func cancelDeviceLookups() {
+        for lookup in deviceLookups.values { lookup.cancel() }
+        deviceLookups.removeAll()
+        acknowledgedLocationCommands.removeAll()
     }
 
-    private func startMapLookup(_ command: WorkspaceCommand, expiresAt: Int64, using client: JarvisWorkspaceClient) {
+    private func startDeviceLookup(_ command: WorkspaceCommand, expiresAt: Int64, using client: JarvisWorkspaceClient) {
         let id = command.commandId
-        let remaining = Double(expiresAt) / 1_000 - Date().timeIntervalSince1970
-        guard mapLookups[id] == nil, remaining > 0 else { return }
-        mapLookups[id] = Task {
+        let nowMilliseconds = Date().timeIntervalSince1970 * 1_000
+        let remaining = (Double(expiresAt) - nowMilliseconds) / 1_000
+        acknowledgedLocationCommands = acknowledgedLocationCommands.filter { Double($0.value) > nowMilliseconds }
+        guard deviceLookups[id] == nil, acknowledgedLocationCommands[id] == nil, remaining > 0 else { return }
+        deviceLookups[id] = Task {
             let deadline = Task {
                 do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
-                mapLookups.removeValue(forKey: id)?.cancel()
+                deviceLookups.removeValue(forKey: id)?.cancel()
             }
             defer {
                 deadline.cancel()
-                if !Task.isCancelled { mapLookups[id] = nil }
+                if !Task.isCancelled { deviceLookups[id] = nil }
             }
             do {
+                if command.operation == "current-location" {
+                    try await acknowledgeCurrentLocation(command, expiresAt: expiresAt, using: client)
+                    if !Task.isCancelled { acknowledgedLocationCommands[id] = expiresAt }
+                    return
+                }
                 guard UIApplication.shared.applicationState == .active else {
                     try await client.acknowledge(commandId: id, expiresAtMilliseconds: expiresAt, applied: false,
                         outcome: .refused, reason: "Open Jarvis on the iPhone to search Apple Maps.")
@@ -325,13 +334,43 @@ final class WorkspaceRuntime: ObservableObject {
                 }
                 try Task.checkCancellation()
                 let receipt = WorkspaceMapReceipt(matches: lookup.result.places.count, spoken: spoken, reason: lookup.status,
-                                                  nearbyRadiusMeters: lookup.result.nearbyRadiusMeters, nearest: lookup.result.nearest)
+                                                  nearbyRadiusMeters: lookup.result.nearbyRadiusMeters, nearest: lookup.result.nearest,
+                                                  origin: lookup.result.origin)
                 try await client.acknowledge(commandId: id, expiresAtMilliseconds: expiresAt, applied: true, mapReceipt: receipt)
             } catch {
                 if !Task.isCancelled, let error = error as? JarvisWorkspaceClientError, error == .staleConnection {
                     updateConnectionStatus(for: error)
                 }
             }
+        }
+    }
+
+    private func acknowledgeCurrentLocation(_ command: WorkspaceCommand, expiresAt: Int64, using client: JarvisWorkspaceClient) async throws {
+        func refuse(_ reason: String) async throws {
+            try Task.checkCancellation()
+            try await client.acknowledge(commandId: command.commandId, expiresAtMilliseconds: expiresAt, applied: false,
+                                         outcome: .refused, reason: reason)
+        }
+        guard command.requestsCurrentLocation else {
+            try await refuse("The iPhone could not read the current location request.")
+            return
+        }
+        let inactiveReason = "Open Jarvis on the iPhone to get your current location."
+        guard UIApplication.shared.applicationState == .active else {
+            try await refuse(inactiveReason)
+            return
+        }
+        do {
+            let fix = try await JarvisPreciseLocation().currentLocationAnswer()
+            try Task.checkCancellation()
+            guard UIApplication.shared.applicationState == .active else {
+                try await refuse(inactiveReason)
+                return
+            }
+            try await client.acknowledge(commandId: command.commandId, expiresAtMilliseconds: expiresAt, applied: true,
+                                         locationReceipt: fix)
+        } catch let failure as JarvisPreciseLocation.Failure {
+            try await refuse(failure.message)
         }
     }
 
@@ -459,7 +498,7 @@ final class WorkspaceRuntime: ObservableObject {
         try await workspaceClient.register(WorkspaceSnapshot(
             windows: windows,
             contextPanelOpen: false,
-            device: WorkspaceDevice(kind: .phone, label: "iPhone", appleMaps: true, appleMapsNearby: true, appleMapsNearest: true)
+            device: WorkspaceDevice(kind: .phone, label: "iPhone", appleMaps: true, appleMapsNearby: true, appleMapsNearest: true, preciseLocation: true)
         ))
     }
 

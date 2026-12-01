@@ -516,7 +516,8 @@ export const workspaceDeviceKinds = Object.freeze(['desktop', 'phone', 'tablet']
 export const workspaceCommandTargets = Object.freeze(['active', 'desktop', 'phone', 'all']);
 
 function isWorkspaceDevice(value) {
-  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest'].includes(key)) &&
+  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation'].includes(key)) &&
+    (value.preciseLocation === undefined || (value.kind === 'phone' && value.preciseLocation === true)) &&
     (value.appleMapsNearest === undefined || (value.appleMaps === true && value.appleMapsNearest === true)) &&
     (value.appleMapsNearby === undefined || (value.appleMaps === true && value.appleMapsNearby === true)) &&
     (value.appleMaps === undefined || (value.kind === 'phone' && value.appleMaps === true)) &&
@@ -1027,6 +1028,8 @@ export function isWorkspaceCommand(value, options = {}) {
   const hasOnly = (...keys) => Object.keys(value).every((key) => ['commandId', 'operation', 'target', ...keys].includes(key));
   if (value.target !== undefined && !workspaceCommandTargets.includes(value.target)) return false;
   switch (value.operation) {
+    case 'current-location':
+      return hasOnly() && value.target === 'phone';
     case 'apple-maps': {
       const keys = Object.keys(appleMapsQuerySchema.properties);
       const query = Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));

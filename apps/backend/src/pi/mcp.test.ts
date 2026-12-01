@@ -478,7 +478,7 @@ describe('PI MCP server', () => {
     expect(blocked.body).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('disabled') } });
   });
 
-  it('finds through find_tools what chat finds, plus exactly the tools only a wake has', async () => {
+  it('discovers the interactive and background tools appropriate to each turn', async () => {
     // The tools are only listed in this test, never run: the stores behind them stay empty and any turn registry will do.
     const empty = {} as never;
     const turns = createPiTurnRegistry();
@@ -518,9 +518,9 @@ describe('PI MCP server', () => {
     const missingFrom = (names: string[], others: string[]) => names.filter((name) => !others.includes(name));
     // Only a wake has: what the brain registers, the watch tool that records a look, and anything else brainOnlyTools lists.
     const wakeOnly = [...new Set([...brainTools.map(({ name }) => name), 'watch_look', ...brainOnlyTools])].sort();
-    // A failure lists the tools that differ. The Proactive source switches are the one thing that narrows a wake, and none is off here.
+    // A fresh precise location is available to an interactive turn. All passive Proactive sources are enabled here.
     expect({ 'only in a wake': missingFrom(inWake, inChat), 'only in chat': missingFrom(inChat, inWake) })
-      .toEqual({ 'only in a wake': wakeOnly, 'only in chat': [] });
+      .toEqual({ 'only in a wake': wakeOnly, 'only in chat': ['get_current_location'] });
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
   });

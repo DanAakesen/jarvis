@@ -71,9 +71,21 @@ export async function applySettingsPatch(
   return notifications.runRequested('other', summary, save, signal);
 }
 
+export const getCurrentLocationTool: JarvisTool = {
+  name: 'get_current_location',
+  description: 'Answer an owner request for their current location using a fresh, precise fix from the connected iPhone. Give the returned street address when available, otherwise give the coordinates. Use accuracyMeters to express the uncertainty. If the phone cannot get a fix, explain the reported reason. For nearby places or directions, use apple_maps.',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  sensitive: true,
+  execution: { defaultEffect: 'read' },
+  async execute(_input, request, signal) {
+    if (request.jarvisPi !== 'turn') throw new ToolRefusal('Request your current location in chat or voice.');
+    return request.server.workspaceCommands.currentLocation(request.server.ownerObjectId, signal);
+  },
+};
+
 export const getSettingsTool: JarvisTool = {
   name: 'get_settings',
-  description: 'Read non-secret settings and valid options before updates. For "where am I?" use area location to get the last observed approximate iPhone location and time, or the reason it is unavailable.',
+  description: 'Read non-secret settings and valid options before updates. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
   inputSchema: getSettingsSchema,
   sensitive: true,
   async execute(input, request, signal) {

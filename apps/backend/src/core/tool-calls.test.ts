@@ -17,6 +17,10 @@ describe('the confirmation of a failed or refused tool call', () => {
 
   it('distinguishes a Maps lookup and chat attachment from an acknowledged phone window', () => {
     const result = { matches: 1, presentation: 'Map attached to the reply.' };
+    expect(confirmToolCall('apple_maps', 'ok', { ...result, nearest: true }))
+      .toBe('Apple Maps identified the closest match it returned. A map card is attached to this reply.');
+    expect(confirmToolCall('apple_maps', 'ok', { ...result, nearest: true, originSource: 'provided_address' }))
+      .toBe('Apple Maps used your starting address to find the closest match it returned. A map card is attached to this reply.');
     expect(confirmToolCall('apple_maps', 'ok', result)).toBe('Apple Maps found one match. A map card is attached to this reply.');
     expect(confirmToolCall('apple_maps', 'ok', { ...result, presentation: 'Map shown on the phone.' }))
       .toBe('Apple Maps found one match. See the map on your iPhone.');

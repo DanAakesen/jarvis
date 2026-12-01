@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isWorkspaceCommand, workspaceCommandProblems, workspaceCommandSchema } from './index.js';
+import { isWorkspaceCommand, isWorkspaceSnapshot, workspaceCommandProblems, workspaceCommandSchema } from './index.js';
+
+test('only a phone can advertise and receive a direct current-location lookup', () => {
+  const command = { commandId: 'live-fix', operation: 'current-location', target: 'phone' };
+  assert.ok(isWorkspaceCommand(command));
+  assert.equal(isWorkspaceCommand({ ...command, target: 'all' }), false);
+  assert.equal(isWorkspaceCommand({ ...command, latitude: 56 }), false);
+  assert.equal(workspaceCommandSchema.properties.operation.enum.includes('current-location'), false);
+  for (const kind of ['phone', 'desktop', 'tablet']) {
+    const snapshot = { windows: [], contextPanelOpen: false, device: { kind, preciseLocation: true } };
+    assert.equal(isWorkspaceSnapshot(snapshot), kind === 'phone');
+  }
+});
 
 test('the schema the model reads offers only actions and values that some command accepts', () => {
   const { action, value } = workspaceCommandSchema.properties;
