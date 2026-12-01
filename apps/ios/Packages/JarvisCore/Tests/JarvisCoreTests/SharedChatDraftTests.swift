@@ -15,6 +15,18 @@ final class SharedChatDraftTests: XCTestCase {
         XCTAssertNil(restored.pending)
     }
 
+    func testRelaunchAfterAcceptedSendKeepsComposerEmptyWhileOffline() throws {
+        var state = SharedChatDraftState()
+        state.observe(.init(text: "ready", revision: 3))
+        state.beginSubmission()
+        state.acceptedSubmission(revision: 3)
+        var restored = try JSONDecoder().decode(SharedChatDraftState.self, from: JSONEncoder().encode(state))
+        XCTAssertEqual(restored.text, "")
+        restored.edit("ready")
+        restored.observe(.init(text: "", revision: 4))
+        XCTAssertEqual(restored.pending, "ready")
+    }
+
     func testSavingAnOlderKeystrokeKeepsTheNextOne() {
         var state = SharedChatDraftState()
         state.edit("a")

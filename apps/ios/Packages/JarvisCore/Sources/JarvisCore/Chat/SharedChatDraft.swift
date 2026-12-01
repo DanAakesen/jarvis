@@ -13,12 +13,12 @@ public struct SharedChatDraftState: Codable, Equatable, Sendable {
     public private(set) var pending: String?
     public private(set) var conflict: SharedChatDraftSnapshot?
     public private(set) var awaitingClear = false
-    public var text: String { pending ?? base.text }
+    public var text: String { pending ?? (awaitingClear ? "" : base.text) }
 
     public init() {}
 
     public mutating func edit(_ text: String) {
-        pending = text == base.text && conflict == nil ? nil : text
+        pending = text == base.text && conflict == nil && !awaitingClear ? nil : text
     }
 
     public mutating func observe(_ remote: SharedChatDraftSnapshot) {

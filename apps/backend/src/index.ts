@@ -684,12 +684,14 @@ try {
       ...(usageStore ? { usageStore } : {}),
     })
     : undefined;
+  const notesPreferencesStore = database ? createNotesPreferencesStore(database.pool) : undefined;
   const vaultModule = memoryStore && vaultIndexStore && vaultClient
     ? createVaultModule({
       client: vaultClient,
       indexStore: vaultIndexStore,
       memoryStore,
       apiMemoryStore: memoryStore,
+      ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
       ...(database ? { watchTaskSubmissions: createWatchTaskSubmissionStore(database.pool) } : {}),
       ...(approvalEndpoint && credential && settingsStore && usageStore?.recordFoundryUsage ? {
         watchTaskModel: createFoundryJsonCompletion({
@@ -1304,7 +1306,7 @@ try {
     workspaces: workspacesModule,
     workspacePins: workspacePinsModule,
     notesFolderOrder: notesFolderOrderModule,
-    notesPreferences: database ? createNotesPreferencesModule(createNotesPreferencesStore(database.pool)) : undefined,
+    notesPreferences: notesPreferencesStore ? createNotesPreferencesModule(notesPreferencesStore) : undefined,
     screenVision: screenVisionModule,
     visionWatch: visionWatchModule,
     voiceRelay: voiceRelayModule,

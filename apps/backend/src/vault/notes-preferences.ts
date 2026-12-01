@@ -31,6 +31,7 @@ const batch = z.strictObject({
   operations: z.array(operation).min(1).max(500),
 });
 export type NotesPreferenceBatch = z.infer<typeof batch>;
+export type VaultPreferenceChange = Extract<z.infer<typeof operation>, { op: 'renameNote' | 'removeNote' | 'replaceTask' | 'unpinTask' }>;
 export interface NotesPreferences {
   pinnedNotePaths: string[];
   pinnedTaskIds: string[];
@@ -81,7 +82,12 @@ export function applyNotesPreferences(state: StoredNotesPreferences, change: Not
   const previous = state.cursors[change.clientId] ?? 0;
   if (change.sequence <= previous) return false;
   if (change.sequence !== previous + 1) throw new SequenceGap(previous + 1);
-  for (const op of change.operations) {
+  applyPreferenceOperations(state, change.operations);
+  state.cursors[change.clientId] = change.sequence;
+  return true;
+}
+export function applyPreferenceOperations(state: StoredNotesPreferences, operations: NotesPreferenceBatch['operations']): void {
+  for (const op of operations) {
     switch (op.op) {
       case 'initialize': {
         for (const path of op.pinnedNotePaths) if (!state.unpinnedNotes.includes(path)) remember(state.pinnedNotePaths, path);
@@ -141,8 +147,6 @@ export function applyNotesPreferences(state: StoredNotesPreferences, change: Not
       }
     }
   }
-  state.cursors[change.clientId] = change.sequence;
-  return true;
 }
 export interface NotesPreferencesStore {
   read(owner: string): Promise<NotesPreferences>;

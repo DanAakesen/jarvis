@@ -704,8 +704,8 @@ struct JarvisChatScreen: View {
                     Text(other.text.isEmpty ? "The draft was cleared on another device." : "Draft on your other device")
                     if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(.secondary) }
                     HStack {
-                        Button("Keep mine") { shared.choose(useLocal: true) }
-                        Button("Use other draft") { shared.choose(useLocal: false) }
+                        JarvisLabelledButton(title: "Keep mine", isCompact: true) { shared.choose(useLocal: true) }
+                        JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }
                     }
                 }
                 .font(.footnote)

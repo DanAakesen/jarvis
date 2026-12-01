@@ -8,6 +8,8 @@ import { createBackendLogsModule, loadBackendLogsConfig } from '../../../operati
 import { createSleepModule } from '../../../operations/sleep.js';
 import { createPhoneStatusModule } from '../../../phone/status.js';
 import { createGithubWebhookModule } from '../../../github/webhook.js';
+import { createNotesPreferencesModule } from '../../../vault/notes-preferences.js';
+import { createNotesPreferencesFake } from '../../../vault/notes-preferences.testkit.js';
 import { createNotesFolderOrderModule } from '../../../vault/folder-order.js';
 import type { SystemStatusProbe } from '../../../system-status.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
@@ -235,7 +237,7 @@ export const coreGroup: GroupFactory = (context) => {
 
   return {
     id: 'core',
-    covers: ['core', 'conversation', 'sleep', 'recipes', 'backendLogs', 'phoneStatus', 'githubWebhook', 'notesFolderOrder'],
+    covers: ['core', 'conversation', 'sleep', 'recipes', 'backendLogs', 'phoneStatus', 'githubWebhook', 'notesFolderOrder', 'notesPreferences'],
     modules: [
       core,
       conversation,
@@ -252,6 +254,7 @@ export const coreGroup: GroupFactory = (context) => {
         isTrackedRepository: (repository) => repository === 'DanAakesen/jarvis', onMapping: async () => {},
       }),
       createNotesFolderOrderModule(createNotesFolderOrderFake()),
+      createNotesPreferencesModule(createNotesPreferencesFake()),
     ],
     appOptions: {
       settingsStore,

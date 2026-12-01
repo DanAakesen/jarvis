@@ -1,3 +1,4 @@
+import type { VaultPreferenceChange } from './notes-preferences.js';
 import { createHash } from 'node:crypto';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { parseTodosWithContext } from '../proactive/todo-file.js';
@@ -215,6 +216,7 @@ export interface TaskWriterOptions {
   vaultTaskId: (path: string, line: number) => string;
   loggedFolder: (path: string) => string;
   onWrite: () => void;
+  onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   log: (event: 'vault.write', fields: { outcome: 'ok' | 'error' | 'refused'; folder: string }) => void;
 }
 
@@ -322,6 +324,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
           const commit = await options.client.write(path, change.content,
             `jarvis: ${complete ? input.done ? 'complete' : 'reopen' : 'edit'} a task\n\nCo-authored-by: Jarvis`,
             current.sha, signal);
+          if (input.version !== result.version) await options.onPreferenceChange?.({ op: 'replaceTask', from: path + '#' + input.version, to: path + '#' + result.version });
           saved(folder);
           return { ...result, commit };
         } catch (error) {
@@ -358,6 +361,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
           try {
             signal.throwIfAborted();
             await options.client.write(path, change.content, 'jarvis: delete a task\n\nCo-authored-by: Jarvis', current.sha, signal);
+            await options.onPreferenceChange?.({ op: 'unpinTask', id: path + '#' + input.version });
             saved(folder);
             return;
           } catch (error) {

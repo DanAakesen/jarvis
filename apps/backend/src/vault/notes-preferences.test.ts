@@ -2,9 +2,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import {
-  applyNotesPreferences, createNotesPreferencesModule, emptyNotesPreferences, publicNotesPreferences,
-  type NotesPreferenceBatch, type NotesPreferencesStore,
+  applyNotesPreferences, createNotesPreferencesModule, emptyNotesPreferences,
+  type NotesPreferenceBatch,
 } from './notes-preferences.js';
+
+import { createNotesPreferencesFake } from './notes-preferences.testkit.js';
 
 const a = '00000000-0000-4000-8000-000000000001';
 const b = '00000000-0000-4000-8000-000000000002';
@@ -12,14 +14,7 @@ const config = loadConfig({});
 const apps: ReturnType<typeof buildApp>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map(app => app.close())); });
 function fixture(owner = config.auth.ownerObjectId) {
-  const state = emptyNotesPreferences();
-  const store: NotesPreferencesStore = {
-    read: async () => publicNotesPreferences(state),
-    apply: async (_owner, change) => {
-      applyNotesPreferences(state, change);
-      return { ...publicNotesPreferences(state), appliedSequence: state.cursors[change.clientId]! };
-    },
-  };
+  const store = createNotesPreferencesFake();
   const app = buildApp(config, undefined, { modules: [createNotesPreferencesModule(store)],
     auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }) });
   apps.push(app);

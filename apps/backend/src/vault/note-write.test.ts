@@ -51,14 +51,16 @@ async function fixture(seed?: (vault: ReturnType<typeof createMemoryVault>) => v
   });
   const index = createVaultIndexFake();
   const replaceFile = vi.spyOn(index, 'replaceFile');
+  const onPreferenceChange = vi.fn(async () => {});
   const module = createVaultModule({
+    onPreferenceChange,
     client: vault, indexStore: index,
     memoryStore: { getSourceMessage: async (messageId) => ({ messageId, text: 'Save a note about the pergola.' }) },
   });
   await module.synchronize(signal);
   const call = (name: string, args: Record<string, unknown>) =>
     callTool(module, name, args);
-  return { index, replaceFile, vault, write, module, call, releaseReindex, ownerApp: () => ownerApp(module) };
+  return { index, replaceFile, vault, write, module, call, releaseReindex, onPreferenceChange, ownerApp: () => ownerApp(module) };
 }
 
 describe('vault_search straight after vault_write', () => {
@@ -96,7 +98,7 @@ describe('vault_search straight after vault_write', () => {
     } finally { await app.close(); }
   });
   it('moves an edited note without replacing a destination or accepting a stale source', async () => {
-    const { ownerApp, vault, releaseReindex, module } = await fixture();
+    const { ownerApp, vault, releaseReindex, module, onPreferenceChange } = await fixture();
     const app = ownerApp();
     const path = 'Personal/Garden plan.md';
     const destination = 'General/Garden plan.md';
@@ -111,6 +113,7 @@ describe('vault_search straight after vault_write', () => {
       const result = await move(sha);
       expect(result.statusCode).toBe(200);
       expect(result.json().path).toBe(destination);
+      expect(onPreferenceChange.mock.calls).toEqual([[{ op: 'renameNote', from: path, to: destination }]]);
       expect(vault.files.has(path)).toBe(false);
       expect(vault.files.get(destination)).toBe(content);
       vault.seed(path, gardenPlan);

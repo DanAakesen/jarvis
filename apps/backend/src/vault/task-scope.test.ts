@@ -14,8 +14,9 @@ const headers = { authorization: ['Bearer', 'header.owner.signature'].join(' ') 
 function fixture(path: string, content: string) {
   const vault = createMemoryVault();
   vault.seed(path, content);
+  const onPreferenceChange = vi.fn(async () => {});
   const app = buildApp(config, undefined, {
-    modules: [createVaultModule({ client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() } })],
+    modules: [createVaultModule({ onPreferenceChange, client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() } })],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
   });
   const list = async () => {
@@ -27,7 +28,7 @@ function fixture(path: string, content: string) {
     app.inject({ url: '/vault/tasks', method: 'PUT', headers, payload: {
       path, line: task.line, text: task.text, newText: task.text, version: task.version, ...fields,
     } });
-  return { app, vault, list, edit };
+  return { app, vault, list, edit, onPreferenceChange };
 }
 
 describe('task scope edits', () => {
@@ -35,12 +36,13 @@ describe('task scope edits', () => {
     const path = 'Personal/Projects/Review.md';
     const metadata = encodeTaskMetadata({ notes: 'Keep my note', timeZone: 'Europe/Copenhagen', dueAt: '2026-12-03T11:00:00.000Z' });
     const text = `# Notes\r\n\r\n  * [ ]  [Review](plan.md)  ⏫ 📅 2026-12-03 12:00 [reminder:: at_due_time] 🆔 a1  ${metadata} ^review\r\n    - [ ] Child\r\n`;
-    const { app, vault, list, edit } = fixture(path, text);
+    const { app, vault, list, edit, onPreferenceChange } = fixture(path, text);
     try {
       const [original, child] = await list();
       expect(original.scope).toBe('personal');
       const changed = await edit(original, { scope: 'work' });
       expect(changed.statusCode).toBe(200);
+      expect(onPreferenceChange).toHaveBeenCalledWith({ op: 'replaceTask', from: path + '#' + original.version, to: path + '#' + changed.json().version });
       expect(changed.json()).toMatchObject({ scope: 'work', path, id: original.id, line: original.line });
       const [work, other] = await list();
       expect(work).toEqual({ ...original, scope: 'work', version: changed.json().version });
