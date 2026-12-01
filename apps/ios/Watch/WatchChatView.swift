@@ -201,16 +201,28 @@ struct WatchChatView: View {
                     .padding(.horizontal, 4)
             }
             HStack(alignment: .bottom, spacing: 0) {
-                TextField("Message", text: $model.draft, axis: .vertical)
-                    .textFieldStyle(.plain)
+                // The preview sizes the glass row. The native field still handles the tap and opens the keyboard.
+                Text(verbatim: model.draft.isEmpty ? "Message" : model.draft)
                     .font(.callout)
-                    .lineLimit(1...3)
+                    .foregroundStyle(model.draft.isEmpty ? Color.secondary : Color.primary)
+                    .lineLimit(model.draft.isEmpty ? 1 : 3)
+                    .minimumScaleFactor(model.draft.isEmpty ? 0.8 : 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 4)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .focused($editingDraft)
-                    .disabled(composerDisabled)
-                    .accessibilityLabel("Edit message")
-                    .accessibilityFocused($messageFocused)
-                    .accessibilityIdentifier("watch.chat.editDraft")
+                    .accessibilityHidden(true)
+                    .overlay {
+                        TextField("Message", text: $model.draft, axis: .vertical)
+                            .textFieldStyle(.plain)
+                            .focused($editingDraft)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .mask { Color.clear }
+                            .contentShape(Rectangle())
+                            .disabled(composerDisabled)
+                            .accessibilityLabel("Edit message")
+                            .accessibilityFocused($messageFocused)
+                            .accessibilityIdentifier("watch.chat.editDraft")
+                    }
                 if hasDraft {
                     Button { Task { await model.send() } } label: {
                         Image(systemName: "arrow.up.circle.fill")
