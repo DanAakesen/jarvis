@@ -123,7 +123,10 @@ struct JarvisStatusArea: View {
     private func summaryTitle(_ snapshot: JarvisStatusSnapshot, issueCount: Int) -> String {
         if issueCount == 1 { return text(.statusOneIssue) }
         if issueCount > 1 { return JarvisInsightsLocalization.format(.statusIssueCount, language: language, issueCount) }
-        if state.isPartial || JarvisStatusLogic.isStale(checkedAt: snapshot.checkedAt, now: now) {
+        let historyUnavailable = snapshot.entries.contains {
+            $0.status == .unknown && $0.details?["reason"] == .string("status_history_unavailable")
+        }
+        if state.isPartial || historyUnavailable || JarvisStatusLogic.isStale(checkedAt: snapshot.checkedAt, now: now) {
             return text(.statusPartial)
         }
         return text(snapshot.entries.contains { JarvisStatusLogic.displayStatus(for: $0, now: now) == .ok }
