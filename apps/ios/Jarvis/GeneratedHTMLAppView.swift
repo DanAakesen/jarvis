@@ -10,6 +10,7 @@ struct HTMLAppRenderer: View {
     var artifactVersion: Int? = nil
     var voiceHeight: CGFloat? = nil
     var isInlineChat = false
+    var chatVisualExpanded = false
     var revision: String? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -21,14 +22,30 @@ struct HTMLAppRenderer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
             if let artifact, artifact.id.caseInsensitiveCompare(artifactId) == .orderedSame {
-                SandboxedHTMLApp(
+                let app = SandboxedHTMLApp(
                     artifact: artifact,
                     voiceStyle: voiceHeight == nil ? nil : (colorScheme == .dark ? .dark : .light),
                     inlineStyle: isInlineChat ? colorScheme : nil,
+                    compactPreview: isInlineChat && !chatVisualExpanded,
                     palette: JarvisPalette.shared.selection
                 )
-                    .frame(minHeight: voiceHeight == nil ? 560 : JarvisDesignTokens.controlMinimumHeight,
-                           maxHeight: voiceHeight ?? 560)
+                if isInlineChat {
+                    app.containerRelativeFrame(.vertical) { height, _ in
+                        chatVisualExpanded ? height * 0.8 : min(height * 0.42, JarvisDesignTokens.chatVisualPreviewMaxHeight)
+                    }
+                    .mask {
+                        VStack(spacing: 0) {
+                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                        }
+                    }
+                } else {
+                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisDesignTokens.controlMinimumHeight,
+                              maxHeight: voiceHeight ?? 560)
+                }
             }
             if failedArtifactID == artifactId {
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
@@ -66,6 +83,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
     let artifact: HtmlArtifact
     let voiceStyle: UIUserInterfaceStyle?
     let inlineStyle: ColorScheme?
+    let compactPreview: Bool
     let palette: JarvisPaletteSelection
 
     func makeCoordinator() -> Coordinator {
@@ -94,6 +112,13 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        let allowsInternalScrolling = !compactPreview
+        if inlineStyle != nil && webView.scrollView.isScrollEnabled != allowsInternalScrolling {
+            webView.scrollView.isScrollEnabled = allowsInternalScrolling
+            if compactPreview {
+                webView.scrollView.setContentOffset(CGPoint(x: 0, y: -webView.scrollView.adjustedContentInset.top), animated: false)
+            }
+        }
         if let voiceStyle, webView.overrideUserInterfaceStyle != voiceStyle {
             webView.overrideUserInterfaceStyle = voiceStyle
         }

@@ -172,6 +172,8 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case blockSourceLine = "chat.block.sourceLine"
     case blockPartial = "chat.block.partial"
     case blockActions = "chat.block.actions"
+    case blockExpandVisual = "chat.block.expandVisual"
+    case blockCollapseVisual = "chat.block.collapseVisual"
     case blockViewData = "chat.block.viewData"
     case blockHideData = "chat.block.hideData"
     case blockCopyData = "chat.block.copyData"

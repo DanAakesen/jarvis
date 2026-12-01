@@ -179,6 +179,8 @@
 "chat.block.sourceLine" = "%@ · Issued %@";
 "chat.block.partial" = "Partial result";
 "chat.block.actions" = "Block actions";
+"chat.block.expandVisual" = "Expand visual";
+"chat.block.collapseVisual" = "Collapse visual";
 "chat.block.viewData" = "View data";
 "chat.block.hideData" = "Hide data";
 "chat.block.copyData" = "Copy data";
