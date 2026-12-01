@@ -6,6 +6,7 @@ import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 export const cacheableGetRoutes: ReadonlySet<string> = new Set([
   '/status',
   '/settings',
+  '/settings/appearance',
   '/now',
   '/usage',
   '/notes',

@@ -140,6 +140,25 @@ Native Settings uses the verified owner session and the shared settings routes.
 | List and delete routines | `GET /routines` returns `{routines}`. The web panel deletes through `DELETE /recipes/:id`, which returns 204. |
 | Read account and sign out | `GET /me` returns the validated owner display name. `DELETE /auth/session` revokes the current session; `DELETE /auth/sessions` revokes all sessions. The existing client removes the device's Keychain token only after the server confirms the revocation. |
 
+### Shared Appearance on iPhone and Windows
+
+Use the authenticated owner's API base and existing Settings credentials. `GET /settings/appearance` returns the following.
+
+| Property | Client use |
+| --- | --- |
+| `appearance` | Saved settings. A missing optional colour means the owner has no override. |
+| `effective` | Values to render, including primary and secondary colours, finish percentages, Card glow, icon, opening screen and background motion. A null surface tint uses the native material. Individual cards inherit the shared card tint unless overridden. |
+| `options.orbPresets` | Each preset’s ID, display label and primary hex colour. Use the ID to select the platform artwork. |
+| `options.fields` | Supported keys, allowed values and numeric bounds for editors. |
+
+Save only the changed fields with `PATCH /settings`. For example, selecting the Teal preset writes both the icon ID and its primary colour in one request. A custom accent edit writes only the relevant accent. Send `null` to clear an optional colour override.
+
+```json
+{"settings":{"appearance":{"app-icon":"teal","accent":"#14CBA5"}}}
+```
+
+Read the profile on launch and foreground entry. While active, revalidate periodically using the last ETag in `If-None-Match`. A 304 keeps the cached profile. After a successful save, revalidate to pick up concurrent edits. The iPhone uses the migration-only `initializeAppearance` field to seed previously local choices when missing.
+
 See [Settings routes](../../apps/backend/src/core/settings.ts) and the [Proactive code](../../apps/backend/src/proactive).
 
 ## 11. Health dashboard

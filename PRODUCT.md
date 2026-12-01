@@ -59,7 +59,7 @@ Browse and edit the primary Google Calendar used by Home, Chat and Voice. Schedu
 
 ### Appearance
 
-Dan can change or reset the accent colours and the shared Gradient, Frost and Glass finish on iPhone. The paired Watch picks up the saved settings when it connects. An iPhone orb theme pairs its icon with a primary colour. All dashboard cards share a glow colour, and individual cards can override their base tint.
+iPhone and Windows share one owner Appearance profile. It includes the display mode, orb and icon preset, accent colours, surface and card overrides, Card glow, Gradient, Frost, Glass, opening screen and background motion. An edit on either client applies to the other when it syncs. The paired Watch picks up the saved settings when it connects. An iPhone orb theme pairs its icon with a primary colour. All dashboard cards share a glow colour, and individual cards can override their base tint.
 
 ### Workouts
 

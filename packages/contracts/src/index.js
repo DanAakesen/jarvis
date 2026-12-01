@@ -12,6 +12,20 @@ export {
 
 import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
 export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
+export const appearanceSurfaceKeys = Object.freeze(['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda']);
+// Orb presets change the primary accent and app icon. The secondary accent is an independent preference.
+export const appearanceOrbPresets = Object.freeze([
+  { id: 'orange', label: 'Orange', primary: '#FFB45C' },
+  { id: 'red', label: 'Red', primary: '#FF0000' },
+  { id: 'teal', label: 'Teal', primary: '#14CBA5' },
+  { id: 'violet', label: 'Violet', primary: '#AA65F4' },
+]);
+export const appearanceDefaults = Object.freeze({
+  theme: 'light', accent: '#FFB45C', 'accent-secondary': '#52DCFA', 'card-glow': 'primary',
+  'card-glow-color': '#FFB45C', gradient: 50, frost: 20, glass: 65,
+  'app-icon': 'orange', 'opening-screen': true, 'background-motion': true,
+  background: 'living-aurora', glow: 1, motion: 'full', radius: 18, density: 'comfortable',
+});
 export const generatedViewVersion = 1;
 export const systemSmokeCheckIds = Object.freeze([
   'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract',

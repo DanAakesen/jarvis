@@ -5,12 +5,12 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import { builtInModeInstructions } from './presence-instructions.js';
 import {
-  homeLocationSettingsSchema, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceDefaults, appearanceOrbPresets, appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, AppearanceSurfaceKey, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
@@ -23,10 +23,7 @@ export interface RoleModelSettings {
   reasoningEffort: ReasoningEffort;
 }
 
-const mobileSurfaceKeys = ['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda'] as const;
 const materialControls = ['gradient', 'frost', 'glass'] as const;
-type MaterialControl = typeof materialControls[number];
-type MobileSurfaceKey = typeof mobileSurfaceKeys[number];
 
 export interface Settings {
   identity: {
@@ -43,19 +40,7 @@ export interface Settings {
     /** Which service scores decisions: Jev (Typesafe) or Microsoft-Decision-1 (Foundry). */
     provider: DecisionProviderId;
   };
-  appearance: {
-    theme: 'light' | 'dark' | 'system';
-    accent?: string;
-    'accent-secondary'?: string;
-    'card-glow'?: 'primary' | 'secondary' | 'custom';
-    'card-glow-color'?: string;
-    'surface-tint'?: string;
-    background?: 'living-aurora' | 'daylight-studio';
-    glow?: number;
-    motion?: 'full' | 'calm' | 'reduced';
-    radius?: number;
-    density?: 'compact' | 'comfortable';
-  } & Partial<Record<MobileSurfaceKey, string>> & Partial<Record<MaterialControl, number>>;
+  appearance: AppearancePreferences;
   jarvis: {
     model: string;
     reasoning: string;
@@ -117,9 +102,10 @@ export type SettingsPatch = {
 const clearableAppearanceKeys = ['accent', 'accent-secondary', 'surface-tint', 'card-glow-color', ...mobileSurfaceKeys] as const;
 type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 
+export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
-  read(): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch): Promise<void>;
+  read(area?: 'appearance'): Promise<Record<string, unknown>>;
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance): Promise<void>;
 }
 
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
@@ -206,9 +192,12 @@ const settingKeys = {
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
   appearance: {
-    ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, `appearance.${key}`])) as Record<MobileSurfaceKey, string>,
-    ...Object.fromEntries(materialControls.map(key => [key, 'appearance.' + key])) as Record<MaterialControl, string>,
+    ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, `appearance.${key}`])) as Record<AppearanceSurfaceKey, string>,
+    ...Object.fromEntries(materialControls.map(key => [key, 'appearance.' + key])) as Record<typeof materialControls[number], string>,
     theme: 'appearance.theme',
+    'app-icon': 'appearance.app-icon',
+    'opening-screen': 'appearance.opening-screen',
+    'background-motion': 'appearance.background-motion',
     accent: 'appearance.accent',
     'accent-secondary': 'appearance.accent-secondary',
     'card-glow': 'appearance.card-glow',
@@ -281,6 +270,7 @@ const settingKeys = {
   }])) as Record<ModelRole, { model: string; reasoningEffort: string }>,
 } as const;
 
+export const appearanceStoreKeys = Object.freeze(Object.values(settingKeys.appearance));
 export const settingsStoreKeys = Object.freeze(
   Object.values(settingKeys).flatMap((area) =>
     Object.values(area).flatMap((key) => typeof key === 'string' ? [key] : Object.values(key))),
@@ -312,6 +302,8 @@ function validSetting(
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
   if (area === 'appearance') {
+    if (key === 'app-icon') return appearanceOrbPresets.some(preset => preset.id === value);
+    if (key === 'opening-screen' || key === 'background-motion') return typeof value === 'boolean';
     if (key === 'card-glow') return isOption(value, ['primary', 'secondary', 'custom']);
     if (key === 'theme') return isOption(value, settingsOptions.themes);
     if ((clearableAppearanceKeys as readonly string[]).includes(key)) {
@@ -460,11 +452,17 @@ const rolesSchema = {
     },
   }])),
 };
+const legacyAppearanceFields = {
+  'app-icon': selectSchema(appearanceOrbPresets.map(preset => preset.id)),
+  'opening-screen': { type: 'boolean' },
+  'background-motion': { type: 'boolean' },
+} as const;
 const settingsPatchSchema = {
   type: 'object',
-  required: ['settings'],
+  anyOf: [{ required: ['settings'] }, { required: ['initializeAppearance'] }],
   additionalProperties: true,
   properties: {
+    initializeAppearance: { type: 'object', minProperties: 1, additionalProperties: false, properties: legacyAppearanceFields },
     settings: {
       type: 'object',
       minProperties: 1,
@@ -492,6 +490,7 @@ const settingsPatchSchema = {
         appearance: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
+            ...legacyAppearanceFields,
             theme: selectSchema(settingsOptions.themes),
             accent: { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
             'accent-secondary': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
@@ -1065,6 +1064,21 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     return catalogue;
   });
 
+  app.get('/settings/appearance', async (request, reply) => {
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
+    const saved = parseStoredValues(await app.settingsStore.read('appearance')).appearance;
+    const appearance = { ...defaultSettings.appearance, ...saved };
+    const inheritedTints = Object.fromEntries([...mobileSurfaceKeys, 'surface-tint'].map(key => [key, null]));
+    return {
+      appearance,
+      effective: { ...inheritedTints, ...appearanceDefaults, ...appearance },
+      options: { orbPresets: appearanceOrbPresets, fields: settingsFieldSchemas.appearance!.properties },
+    };
+  });
+
   app.get('/settings', async (request, reply) => {
     if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
@@ -1192,6 +1206,18 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
   app.patch('/settings', {
     schema: { body: settingsPatchSchema },
     preValidation: async (request, reply) => {
+      const body = request.body as { settings?: { appearance?: Record<string, unknown> }; initializeAppearance?: Record<string, unknown> } | undefined;
+      const initial = body?.initializeAppearance;
+      if (initial !== undefined && (!initial || typeof initial !== 'object' || Array.isArray(initial) ||
+          Object.keys(initial).some(key => !Object.hasOwn(legacyAppearanceFields, key)))) {
+        return reply.code(400).send({ error: 'Invalid initial appearance' });
+      }
+      for (const appearance of [initial, body?.settings?.appearance]) {
+        if (appearance && ['opening-screen', 'background-motion'].some(key =>
+          appearance[key] !== undefined && typeof appearance[key] !== 'boolean')) {
+          return reply.code(400).send({ error: 'Invalid appearance value' });
+        }
+      }
       const presentation = (request.body as {
         settings?: { presentation?: Record<string, unknown> };
       } | undefined)?.settings?.presentation;
@@ -1245,14 +1271,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(403).send({ error: 'Forbidden' });
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
-    const body = request.body as { settings: unknown };
+    const body = request.body as { settings?: unknown; initializeAppearance?: LegacyAppearance };
     const catalogue = await app.modelCatalogue.read();
     const current = await readSettings(app.settingsStore, catalogue);
-    const patch = validateSettingsPatch(body.settings, catalogue, current);
+    const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
-    await app.settingsStore.write(patch);
+    await app.settingsStore.write(patch, body.initializeAppearance);
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];

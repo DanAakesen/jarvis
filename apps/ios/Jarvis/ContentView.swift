@@ -156,15 +156,10 @@ struct ContentView: View {
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
-            let palette = JarvisPalette.shared
-            let atStart = (palette.primaryHex, palette.secondaryHex)
-            let repository: JarvisRepository<JarvisSettingsResponse> = await JarvisAppCache.repository(.settings) {
-                try await settingsClient.fetchSettings(validator: $0)
+            while !Task.isCancelled {
+                try? await JarvisNativeAppearance.shared.sync(settingsClient)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
-            let result = await repository.resolve()
-            guard !Task.isCancelled, result.error == nil,
-                  atStart == (palette.primaryHex, palette.secondaryHex) else { return }
-            result.value?.applyNativePalette()
         }
         .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
             guard scenePhase == .active, !fixtureMode, let healthClient,
@@ -454,7 +449,6 @@ struct ContentView: View {
             )
         } else if destination == .settings {
             JarvisSettingsArea(
-                storedTheme: $storedTheme,
                 client: settingsClient,
                 proactiveClient: proactiveClient,
                 onSignedOut: {

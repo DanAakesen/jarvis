@@ -1,5 +1,44 @@
 import type { ZodType } from 'zod';
 
+export declare const appearanceSurfaceKeys: readonly ['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda'];
+export type AppearanceAppIcon = 'orange' | 'red' | 'teal' | 'violet';
+export declare const appearanceOrbPresets: readonly { readonly id: AppearanceAppIcon; readonly label: string; readonly primary: string }[];
+export declare const appearanceDefaults: Readonly<{
+  theme: 'light'; accent: '#FFB45C'; 'accent-secondary': '#52DCFA'; 'card-glow': 'primary';
+  'card-glow-color': '#FFB45C'; gradient: 50; frost: 20; glass: 65;
+  'app-icon': 'orange'; 'opening-screen': true; 'background-motion': true;
+  background: 'living-aurora'; glow: 1; motion: 'full'; radius: 18; density: 'comfortable';
+}>;
+
+export type AppearanceSurfaceKey = typeof appearanceSurfaceKeys[number];
+export type AppearancePreferences = {
+  theme: 'light' | 'dark' | 'system';
+  'app-icon'?: AppearanceAppIcon;
+  'opening-screen'?: boolean;
+  'background-motion'?: boolean;
+  accent?: string;
+  'accent-secondary'?: string;
+  'card-glow'?: 'primary' | 'secondary' | 'custom';
+  'card-glow-color'?: string;
+  'surface-tint'?: string;
+  background?: 'living-aurora' | 'daylight-studio';
+  glow?: number;
+  motion?: 'full' | 'calm' | 'reduced';
+  radius?: number;
+  density?: 'compact' | 'comfortable';
+  gradient?: number;
+  frost?: number;
+  glass?: number;
+} & Partial<Record<AppearanceSurfaceKey, string>>;
+export interface AppearanceSnapshot {
+  appearance: AppearancePreferences;
+  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint'>> & Record<AppearanceSurfaceKey | 'surface-tint', string | null>;
+  options: {
+    orbPresets: typeof appearanceOrbPresets;
+    fields: Record<keyof AppearancePreferences, { type: string | readonly string[]; enum?: readonly string[]; minimum?: number; maximum?: number; pattern?: string; maxLength?: number }>;
+  };
+}
+
 export interface VaultMirrorStatus {
   runId: string;
   startedAt: string;

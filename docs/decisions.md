@@ -6,6 +6,7 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
+| 2026-12-01 — Shared Appearance | Store all existing iPhone Appearance choices in the owner profile. Windows reads the same preset catalogue, defaults and overrides and writes changes through the same settings API. |
 | 2026-12-01 - Medium Gym widget | Show Daily steps below Body fat and give workout count and workout active kcal a shared rolling seven-day period. Body trend lines span the first through last measured date in the 30-day window, preserving the intervals between readings. Weight, Body fat and workout kcal use the primary theme color. Lean mass, Daily steps and workouts use secondary. |
 | 2026-12-01 - Generated windows on iPhone | Native Chat keeps a compact preview with Expand and Close. Jarvis lays out the content on a transparent page so the window is framed once. Web Chat opens generated windows in the browser workspace on phones, tablets and desktops. |
 | 2026-12-01 - Daily Azure cost report | Show posted month-to-date subscription spend each morning and the rg-jarvis share in Chat. Reset both periods on the first of each month. |

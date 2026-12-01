@@ -19,9 +19,10 @@ private struct JarvisSettingsField: Identifiable {
     let maximumLength: Int?
 }
 
-private enum JarvisIconTheme: String, CaseIterable {
+enum JarvisIconTheme: String, CaseIterable {
     case orange = "Orange", red = "Red", teal = "Teal", violet = "Violet"
 
+    var setting: String { rawValue.lowercased() }
     var iconName: String? { self == .orange ? nil : "Orb" + rawValue }
     var primary: String {
         switch self {
@@ -139,7 +140,7 @@ struct JarvisSettingsEditorView: View {
     }
 
     private var hasChanges: Bool {
-        editState?.isDirty == true || needsIconChange
+        editState?.isDirty == true
     }
 
     private var previewPalette: JarvisPaletteSelection {
@@ -153,30 +154,45 @@ struct JarvisSettingsEditorView: View {
         ) ?? .standard
     }
 
-    private var needsIconChange: Bool {
-        guard let pendingTheme else { return false }
-        return UIApplication.shared.supportsAlternateIcons && UIApplication.shared.alternateIconName != pendingTheme.iconName
+    private var selectedIcon: JarvisIconTheme {
+        if let pendingTheme { return pendingTheme }
+        let saved = response?.string(area: "appearance", key: "app-icon")
+        return JarvisIconTheme.allCases.first { $0.setting == saved }
+            ?? JarvisIconTheme.allCases.first { $0.iconName == UIApplication.shared.alternateIconName } ?? .orange
+    }
+
+    private var iconChoices: [JarvisIconTheme] {
+        guard case .array(let presets)? = response?.options["orbPresets"] else { return JarvisIconTheme.allCases }
+        return presets.compactMap { preset in JarvisIconTheme.allCases.first { $0.setting == preset["id"]?.stringValue } }
+    }
+
+    private func preset(_ theme: JarvisIconTheme, key: String, fallback: String) -> String {
+        guard case .array(let presets)? = response?.options["orbPresets"] else { return fallback }
+        return presets.first { $0["id"]?.stringValue == theme.setting }?[key]?.stringValue ?? fallback
     }
 
     private var themeChoices: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 62))]) {
-            ForEach(JarvisIconTheme.allCases, id: \.self) { theme in
-                let selected = previewPalette.primaryHex.caseInsensitiveCompare(String(theme.primary.dropFirst())) == .orderedSame
-                    && (pendingTheme.map { $0 == theme } ?? (UIApplication.shared.alternateIconName == theme.iconName))
+            ForEach(iconChoices, id: \.self) { theme in
+                let accent = preset(theme, key: "primary", fallback: theme.primary)
+                let label = preset(theme, key: "label", fallback: theme.rawValue)
+                let selected = previewPalette.primaryHex.caseInsensitiveCompare(String(accent.dropFirst())) == .orderedSame
+                    && selectedIcon == theme
                 Button {
                     guard let primary = fields.first(where: { $0.id == "appearance.accent" }) else { return }
                     pendingTheme = theme
-                    setDraft(theme.primary, for: primary)
+                    editState?.set(.string(theme.setting), area: "appearance", key: "app-icon")
+                    setDraft(accent, for: primary)
                 } label: {
                     VStack {
                         Image("Theme" + theme.rawValue).resizable().scaledToFit().frame(width: 48, height: 48)
                             .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
                         HStack(spacing: 2) {
                             if selected { Image(systemName: "checkmark") }
-                            Text(theme.rawValue)
+                            Text(label)
                         }.font(.caption)
                     }
-                }.buttonStyle(.plain).accessibilityLabel(theme.rawValue)
+                }.buttonStyle(.plain).accessibilityLabel(label)
                     .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -314,7 +330,13 @@ struct JarvisSettingsEditorView: View {
             .sharedBackgroundVisibility(.hidden)
         }
         .task { initializeDraft() }
-        .onChange(of: response) { _, _ in initializeDraft() }
+        .onChange(of: response) { _, _ in
+            if detail == .appearance, !hasChanges {
+                editState = nil
+                pendingTheme = nil
+            }
+            initializeDraft()
+        }
         .onChange(of: readOnly) { _, isReadOnly in
             if isReadOnly { error = copy(.readOnly) }
         }
@@ -538,22 +560,23 @@ struct JarvisSettingsEditorView: View {
         error = nil
         do {
             if let patch = editState?.changes {
-                let saved = try await client.saveSettings(patch)
-                editState = JarvisSettingsEditState(saved.settings)
-                onSaved(saved)
-            }
-            if let pendingTheme, needsIconChange {
-                do {
-                    try await UIApplication.shared.setAlternateIconName(pendingTheme.iconName)
-                } catch {
-                    self.error = "Colours saved. The Home Screen icon could not change. Tap Save to retry."
-                    saving = false
-                    return
+                if detail == .appearance, let fields = patch.areas["appearance"] {
+                    try JarvisNativeAppearance.shared.edit(fields, base: response)
+                    try await JarvisNativeAppearance.shared.sync(client)
+                } else {
+                    let saved = try await client.saveSettings(patch)
+                    editState = JarvisSettingsEditState(saved.settings)
+                    onSaved(saved)
                 }
             }
             dismiss()
         } catch {
-            self.error = copy(.saveFailed)
+            if detail == .appearance,
+               let failure = error as? JarvisSettingsClientError, [.offline, .timedOut, .unavailable].contains(failure) {
+                self.error = "Saved on this iPhone. Appearance will sync when Jarvis is online."
+            } else {
+                self.error = copy(.saveFailed)
+            }
             onFailure(error)
         }
         saving = false
