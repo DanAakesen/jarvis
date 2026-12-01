@@ -30,8 +30,8 @@ export function queryAzureActualCost(
   });
 }
 
-async function queryCost(scope: string, date: string, token: string, fetcher: typeof fetch, signal: AbortSignal) {
-  const response = await queryAzureActualCost(scope, date + 'T00:00:00Z', date + 'T23:59:59Z', token, fetcher, signal);
+async function queryCost(scope: string, from: string, to: string, token: string, fetcher: typeof fetch, signal: AbortSignal) {
+  const response = await queryAzureActualCost(scope, from, to, token, fetcher, signal);
   if (response.status === 401 || response.status === 403) return 'Billing access unavailable';
   if (response.status === 204) return 'No billing data posted yet';
   if (!response.ok) throw new Error('Billing query failed: ' + response.status);
@@ -62,19 +62,19 @@ export function createDailyCostReport(options: ReportOptions) {
     const today = dayKey(now);
     const local = localTimeLabel(now);
     if (delivered === today || local < '09:00' || local >= '22:00' || controller.signal.aborted) return;
-    const date = new Date(Date.parse(today + 'T00:00:00Z') - 86_400_000).toISOString().slice(0, 10);
+    const monthStart = today.slice(0, 7) + '-01T00:00:00Z';
+    const asOf = now.toISOString();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
     const token = await options.token(signal);
-    const results = await Promise.allSettled(scopes.map(s => queryCost(s, date, token, options.fetcher ?? fetch, signal)));
+    const results = await Promise.allSettled(scopes.map(s => queryCost(s, monthStart, asOf, token, options.fetcher ?? fetch, signal)));
     // Retry transient billing failures through the morning. After noon, send the available scopes.
     if (local < '12:00' && results.some(result => result.status === 'rejected')) throw new Error('Retry billing query');
     const [subscription, group] = results.map(result => result.status === 'fulfilled' ? result.value : 'Billing temporarily unavailable');
-    const shortDate = new Intl.DateTimeFormat('en-GB', {
-      day: 'numeric', month: 'short', timeZone: 'UTC',
-    }).format(new Date(date + 'T00:00:00Z'));
+    const month = new Intl.DateTimeFormat('en-GB', { month: 'long', timeZone: 'Europe/Copenhagen' }).format(now);
+    const period = month + ' so far';
     await options.deliver(today, {
-      text: ['Azure costs · ' + date, 'Subscription: ' + subscription, options.group + ': ' + group].join('\n'),
-      subscriptionSummary: subscription + ' · ' + shortDate,
+      text: ['Azure costs · ' + period, 'Subscription: ' + subscription, options.group + ': ' + group].join('\n'),
+      subscriptionSummary: subscription + ' · ' + period,
     }, controller.signal);
     delivered = today;
   }

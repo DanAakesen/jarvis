@@ -247,6 +247,6 @@ deleting an individual message requires Dan's existing browser confirmation.
 
 ### Daily Azure cost report
 
-The backend queries actual pretax costs for the previous UTC billing day at subscription and resource-group scope. From 09:00 Copenhagen time it posts one report to Chat through the existing notification outbox. The notification shows the subscription amount and billing date. Chat also shows the resource-group share of that total. Posting requires no model turn.
+From 09:00 Copenhagen time the backend queries Azure for posted charges from the start of the current UTC billing month through report time. It posts once per day through the notification outbox. The push shows the month and subscription total. Chat also shows the resource-group share. Each report reads the full period again to include billing revisions. If Azure has posted no charges yet, the report says so. Posting requires no model turn.
 
 The resource-group deployment grants Cost Management Reader for the group. Before enabling the subscription total, an authorized subscription administrator can deploy `billing-reader.bicep` at subscription scope with the backend identity's `principalId` as `backendPrincipalId`. The report labels inaccessible scopes explicitly.

@@ -200,7 +200,7 @@ flowchart LR
 - PI owns the 07:00 and 18:00 Copenhagen slots and Check now. At the daily turn cap, pending events wait until Copenhagen midnight. An event-covered slot can run its Inbox review once even at the cap, without a second PI wake. No brain configured means no slots claimed.
 - Background Calendar reads the next 48 hours; Travel queries its own days 3–7 window. Continuations keep the original Google query. Each background window reads at most two pages and 50 returned events.
 
-The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) reads the previous UTC billing day and uses the reply outbox, not a PI wake. Chat delivery deduplicates by Copenhagen report day; group costs are included in subscription costs, not added to them.
+The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) queries posted actual charges from the first UTC billing day of the current month through report time and uses the reply outbox, not a PI wake. Chat delivery deduplicates by Copenhagen report day; group costs are included in subscription costs, not added to them.
 
 The six-hour review checks modeled usage since Copenhagen midnight. It queues one cost alert per local day when spend reaches both 15 DKK and three times the average daily spend over the previous seven complete local days. Each total uses ledger entries from its own time window.
 

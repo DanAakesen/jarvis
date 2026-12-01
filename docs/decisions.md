@@ -6,6 +6,7 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
+| 2026-12-01 - Daily Azure cost report | Show posted month-to-date subscription spend each morning and the rg-jarvis share in Chat. Reset both periods on the first of each month. |
 | 2026-12-01 - Service status | Treat configured Foundry services and the runner as working between uses. Only a conclusive result can clear a reported runtime failure. |
 | 2026-11-25 — Dan’s Voice layout | Keep the iPhone orb fixed behind captions and generated windows. Window selection belongs to one call; its results remain in Chat. |
 | 2026-11-25 — Dan’s orb themes | Orange, Red, Teal and Violet pair an iPhone icon with its primary accent. Display mode (System, Light or Dark) is independent on iPhone and web. Card glow follows Primary, Secondary or a custom colour across all dashboard cards. |
