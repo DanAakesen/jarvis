@@ -39,6 +39,31 @@ afterAll(async () => {
   await administrator.close();
 });
 
+describe('persisted Inbox nudge keys', () => {
+  it('adopts the archived card once across concurrent reviews and preserves owner isolation', async () => {
+    const owner = createProactiveStore(pool, randomUUID());
+    const otherOwner = createProactiveStore(pool, randomUUID());
+    const key = 'inbox:11111111';
+    const legacy = {
+      dedupeKey: key + ':2026-11-10', title: 'Archived nudge', body: 'Weekend', category: 'suggestion' as const,
+      urgency: 'normal' as const, dueAt: null, runId: null, evidence: [],
+    };
+    const archived = await owner.items.upsertFinding(legacy);
+    await owner.items.applyFeedback(archived.id, 'dismiss');
+    await owner.items.upsertFinding({ ...legacy, dedupeKey: key + ':2026-11-11' });
+    const active = await otherOwner.items.upsertFinding(legacy);
+    const stable = { ...legacy, dedupeKey: key, adoptDatedInboxKey: true as const };
+
+    const reviews = await Promise.all([owner.items.upsertFinding(stable), owner.items.upsertFinding(stable)]);
+    for (const result of reviews) expect(result).toMatchObject({ id: archived.id, state: 'dismissed' });
+    const saved = await pool.request().input('id', sql.UniqueIdentifier, archived.id)
+      .query('SELECT dedupe_key FROM dbo.proactive_items WHERE id = @id');
+    expect(saved.recordset).toEqual([{ dedupe_key: key }]);
+    expect(await owner.items.list('all', 50, new Date())).toHaveLength(2);
+    expect(await otherOwner.items.upsertFinding(stable)).toMatchObject({ id: active.id, state: 'new' });
+  });
+});
+
 describe('conversation blocks in the message store', () => {
   it('updates one archived window per call and keeps it in history after the next call starts', async () => {
     const store = createConversationStore(pool);

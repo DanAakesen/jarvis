@@ -304,6 +304,28 @@ describe('inbox nudge hook', () => {
     expect(await store.items.list('open', 50, at)).toEqual([]);
   });
 
+  it('keeps an archived dated Inbox card dismissed on the first review after upgrading and on a retry', async () => {
+    const store = createMemoryProactiveStore('owner');
+    const { context } = proactive();
+    const input: FindingInput = {
+      dedupeKey: 'inbox:11111111:2026-11-10', title: 'Archived nudge', body: 'Weekend',
+      category: 'suggestion', urgency: 'normal', dueAt: null, runId: null, evidence: [],
+    };
+    const archived = await store.items.upsertFinding(input);
+    await store.items.applyFeedback(archived.id, 'dismiss');
+    await store.items.upsertFinding({ ...input, dedupeKey: 'inbox:11111111:2026-11-12', title: 'Later duplicate' });
+    const delivery = createProactiveNudgeDelivery(store, context, () => now);
+    const nudge = { id: '11111111', tier: 'medium' as const, title: 'Updated nudge', body: 'Weekend', why: 'why', itemTitle: 'Padel' };
+
+    expect(await delivery.deliver(nudge, signal)).toBeNull();
+    expect(await delivery.deliver(nudge, signal)).toBeNull();
+    expect(await store.items.get(archived.id, false)).toMatchObject({ state: 'dismissed', title: 'Updated nudge' });
+    expect(await store.items.list('all', 50, now)).toHaveLength(2);
+    expect(context.findings).toHaveLength(1);
+    expect(context.facts).toHaveLength(0);
+    expect(await delivery.deliver({ ...nudge, id: '111111112222' }, signal)).toBeTruthy();
+  });
+
   it('delivers a low nudge as a card only: nothing joins the push candidates', async () => {
     const { store, findings, context } = proactive();
     await createProactiveNudgeDelivery(store as never, context, () => now).deliver({

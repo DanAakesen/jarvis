@@ -64,6 +64,8 @@ export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong' 
 export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | 'title' | 'body' | 'dueAt' | 'urgency'>;
 export interface FindingInput {
   dedupeKey: string;
+  /** Reuse a pre-upgrade Inbox card whose key ended in its Copenhagen review date. */
+  adoptDatedInboxKey?: true;
   title: string;
   body: string;
   category: NonNullable<Item['category']>;
@@ -273,7 +275,15 @@ export function createMemoryProactiveStore(
             !findingAllowed(settings, input.category, input.suggestionScope ?? 'unknown', input.relatedCategories)) {
           throw new Error('finding_not_allowed');
         }
-        const existingId = findings.get(input.dedupeKey);
+        let existingKey = input.dedupeKey;
+        if (input.adoptDatedInboxKey && !findings.has(existingKey)) {
+          const prefix = existingKey + ':';
+          const matches = [...findings.keys()].filter(key => key.startsWith(prefix) &&
+            /^\d{4}-\d{2}-\d{2}$/u.test(key.slice(prefix.length))).sort().reverse();
+          existingKey = matches.find(key => items.get(findings.get(key)!)?.state === 'dismissed') ??
+            matches[0] ?? existingKey;
+        }
+        const existingId = findings.get(existingKey);
         const existing = existingId ? items.get(existingId) : undefined;
         const material = JSON.stringify([input.dueAt, input.eventStartAt ?? null, input.eventEndAt ?? null]);
         const changed = existing !== undefined && (materials.get(existing.id) !== material ||
@@ -308,6 +318,7 @@ export function createMemoryProactiveStore(
           }
         }
         items.set(item.id, item);
+        if (existingKey !== input.dedupeKey) findings.delete(existingKey);
         findings.set(input.dedupeKey, item.id);
         materials.set(item.id, material);
         return copyItem(item);

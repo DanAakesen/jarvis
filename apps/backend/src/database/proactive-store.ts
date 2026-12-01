@@ -463,12 +463,17 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 @LockOwner = 'Transaction', @LockTimeout = 10000;
               SELECT @result AS result;`);
           if ((lock.recordset[0]?.result ?? -1) < 0) throw new Error('Finding lock was not acquired');
+          // Prefer the stable key, then an explicit dismissal, then the most recent dated Inbox card.
+          const keyFilter = input.adoptDatedInboxKey
+            ? `(dedupe_key = @key OR dedupe_key LIKE @key + N':[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+               ORDER BY CASE WHEN dedupe_key = @key THEN 0 WHEN state = N'dismissed' THEN 1 ELSE 2 END, dedupe_key DESC`
+            : 'dedupe_key = @key';
           const existingResult = await query<ItemRow & { dedupe_key: string }>(new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, owner)
             .input('key', sql.NVarChar(64), input.dedupeKey),
             `SELECT TOP (1) ${itemSelect()}, dedupe_key
               FROM dbo.proactive_items WITH (UPDLOCK, HOLDLOCK)
-              WHERE owner_object_id = @owner AND dedupe_key = @key;`);
+              WHERE owner_object_id = @owner AND ${keyFilter};`);
           const existingRow = existingResult.recordset[0];
           const existing = existingRow ? mapItem(existingRow) : undefined;
           const priorEvidence = existingRow ? parseEvidence(existingRow.evidence_json) : undefined;

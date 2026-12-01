@@ -28,6 +28,7 @@ export function createProactiveNudgeDelivery(
       const dedupeKey = `inbox:${nudge.id}`;
       const item = await store.items.upsertFinding({
         dedupeKey,
+        adoptDatedInboxKey: true,
         title: nudge.title,
         body: nudge.body,
         category: 'suggestion',
