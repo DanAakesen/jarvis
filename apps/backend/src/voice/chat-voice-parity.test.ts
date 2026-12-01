@@ -2,6 +2,7 @@ import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
 import { failureCopy } from '@jarvis/contracts';
+import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
 import type { PiMessageRecord } from '../pi/store.js';
@@ -283,9 +284,17 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
     }, 90_000);
 
     it('S5 Nutrition: log a meal, ask for calories logged and left, then protein still needed', async () => {
+      const approval = 'That portion sounds about right. Put it in my food diary.';
+      const approvalPrompts: string[] = [];
       const { rows, chat, chatWorld, voiceWorld } = await runBoth({
         title: 'S5 Nutrition: "log 200 g chicken and rice", "calories logged and left", "protein still needed"',
-        ...sequence(['Log 200 grams of chicken and rice.', 'OK', 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
+        ...sequence(['Log 200 grams of chicken and rice.', approval, 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
+        setup(world) {
+          world.app.approvalInterpreter = createApprovalInterpreter({ model: async prompt => {
+            approvalPrompts.push(prompt.user);
+            return JSON.stringify({ verdict: 'approve', confidence: 1 });
+          } });
+        },
         script: [
           { steps: [
             { say: 'Logging that meal.' }, find('health food review log estimate'),
@@ -317,6 +326,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       });
       expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
       expect([chatWorld.daily.nutrition.meals.length, voiceWorld.daily.nutrition.meals.length]).toEqual([1, 1]);
+      expect(approvalPrompts).toHaveLength(2);
+      for (const prompt of approvalPrompts) {
+        expect(prompt).toContain(approval);
+        expect(prompt).toContain('Chicken and rice');
+      }
       expectParity(rows);
     }, 120_000);
   });

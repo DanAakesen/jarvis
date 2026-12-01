@@ -31,7 +31,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | Daily Azure cost report | Verify the push shows subscription spend for the current month and Chat also shows the rg-jarvis share. On the first, both totals start with the new month. |
 | False monthly Azure budget alert | Verify the deployed alert uses charges from the named month and fires once at the threshold. |
 | Photos linger in the iPhone composer | Check the photos appear in the outgoing bubble immediately, including on a slow upload. |
-| Dated food logging in Chat and Voice | Check a clear label saves once on the requested day. Approving an estimate later must preserve that day. |
+| Dated food logging in Chat and Voice | Check a clear label saves once on a past or future date. Approve an estimate in ordinary Danish or English after a follow-up question and verify the original meal date. Check a correction and a decline leave the original estimate unsaved. |
 | Body metric measurements | Check newest-first history in Weight, Lean mass and Body fat, including All across years. The chart reads from oldest to newest. |
 | Home Screen widget titles and spacing | Check the small, medium and large layouts. Body trends should start with Weight, Factory with counts and Upcoming with a task or its empty state. Check long task titles and stale readings. |
 | Generated HTML visuals in Chat | From a saved Voice result, swipe vertically inside the compact preview to scroll Chat. Expand from the ellipsis, scroll the visual and collapse it again. Check both edge fades and the slider. |

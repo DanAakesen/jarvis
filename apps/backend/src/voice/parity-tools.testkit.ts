@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import type { VaultIndexStore } from '../database/memory-store.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -134,7 +135,7 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
     },
     {
       name: 'health_food_review',
-      description: 'Log an estimated meal Dan describes (change.operation log_estimate) and confirm the shown estimate on Dan’s later OK. Fixture with the real tool name and result shape.',
+      description: 'Log an estimated meal Dan describes (change.operation log_estimate) and confirm the shown estimate when Dan agrees in his own words. Fixture with the real tool name and result shape.',
       inputSchema: {
         type: 'object',
         properties: { change: { type: 'object', properties: { operation: { type: 'string', enum: ['log_estimate', 'confirm_estimate', 'correct', 'delete'] }, food: { type: 'object' } }, required: ['operation'], additionalProperties: false } },
@@ -152,7 +153,12 @@ function fixtureTools(store: MemoryConversationStore): { tools: JarvisTool[]; fa
           return { status: 'awaiting_confirmation', intakeLogged: false, presentation: 'Estimated chicken and rice: 330 kcal, 40 g protein and 4 g fat. Save it?' };
         }
         const meal = drafts.get(source.sessionId);
-        if (!meal || source.text.toLowerCase() !== 'ok') throw new Error('Expected confirmation of the meal.');
+        if (!meal) throw new Error('No meal estimate is pending.');
+        const verdict = await approvalDeciderFor(request)({
+          family: 'food', reply: source.text, summary: meal.name, actionKey: meal.ownerMessage,
+          sessionId: source.sessionId, messageId: source.id,
+        }, signal);
+        if (verdict !== 'approve') return { status: verdict === 'decline' ? 'declined' : 'needs_clarification', intakeLogged: false };
         if (!nutrition.meals.some(existing => existing.ownerMessage === meal.ownerMessage)) nutrition.meals.push(meal);
         return { status: 'committed', record: { id: 'meal-1', mealName: meal.name, energyKcal: meal.kcal, proteinGrams: meal.proteinGrams, captureMethod } };
       },
