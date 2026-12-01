@@ -15,9 +15,13 @@ describe('the confirmation of a failed or refused tool call', () => {
     expect(confirmToolCall('weather', 'refused', {})).toBe('Not done. It was refused.');
   });
 
-  it('reports the Maps result and where the card actually appeared', () => {
+  it('distinguishes a Maps lookup and chat attachment from an acknowledged phone window', () => {
     const result = { matches: 1, presentation: 'Map attached to the reply.' };
-    expect(confirmToolCall('apple_maps', 'ok', result)).toBe('Apple Maps found one match. See the attached map.');
+    expect(confirmToolCall('apple_maps', 'ok', result)).toBe('Apple Maps found one match. A map card is attached to this reply.');
+    expect(confirmToolCall('apple_maps', 'ok', { ...result, presentation: 'Map shown on the phone.' }))
+      .toBe('Apple Maps found one match. See the map on your iPhone.');
+    expect(confirmToolCall('apple_maps', 'ok', { matches: 1, cardDisplay: 'unconfirmed' }))
+      .toBe('Apple Maps found one match. Your iPhone did not confirm opening the map.');
     expect(confirmToolCall('apple_maps', 'ok', { ...result, presentation: 'The map could not be shown.' }))
       .toBe('Apple Maps found one match. The map could not be shown.');
     expect(confirmToolCall('apple_maps', 'ok', { matches: 0, reason: 'no_matches', nearbyRadiusMeters: 10_000 }))

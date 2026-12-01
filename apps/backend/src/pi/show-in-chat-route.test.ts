@@ -183,7 +183,15 @@ describe('Apple Maps through the shared PI door', () => {
     searchReceipt = { matches: 1, nearest: true };
     const nearest = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
     expect(nearest).toMatchObject({ outcome: 'ok', result: searchReceipt });
-    if (channel === 'chat') expect(app.chatBlocks.take('7')).toHaveLength(1);
+    if (channel === 'chat') {
+      expect(nearest.result.cardDisplay).toBe('attached');
+      expect(nearest.confirmation).toBe('Apple Maps identified the closest match it returned. A map card is attached to this reply.');
+      expect(app.chatBlocks.take('7')).toMatchObject([{ summary: 'Apple Maps identified the closest match it returned.' }]);
+    } else {
+      // This fixture acknowledges the phone window but has no Chat archive.
+      expect(nearest.result.cardDisplay).toBe('displayed_archive_unconfirmed');
+      expect(nearest.confirmation).toBe('Apple Maps identified the closest match it returned. The map opened on your iPhone. Saving it in Chat could not be confirmed.');
+    }
 
     searchReceipt = { matches: 0, reason: 'no_matches', nearbyRadiusMeters: 10_000 };
     const noPlaces = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Unlisted Shop', nearby: 'name' } });

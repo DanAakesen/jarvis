@@ -57,6 +57,10 @@ export function finalizeChatBlock(input: ChatBlockInput, now = new Date()): Chat
 // Detached tool jobs inherit the turn that started them, including when another call has since opened.
 export const voiceWindowTurn = new AsyncLocalStorage<{ app: FastifyInstance; turnId: string }>();
 
+export class VoiceWindowArchiveFailure extends ToolFailure {
+  constructor() { super('Window displayed. Saving it in Chat could not be confirmed.', { outcomeUnknown: true }); }
+}
+
 export async function archiveVoiceWindow(
   { app, turnId }: { app: FastifyInstance; turnId: string }, viewId: string, view: GeneratedView,
 ): Promise<void> {
@@ -68,7 +72,7 @@ export async function archiveVoiceWindow(
     version: 1, type: 'voice-window', id: randomUUID(), title, summary: title,
     source: { label: 'Voice', issuedAt: new Date().toISOString() }, data: { view: snapshot },
   });
-  if (!saved) throw new ToolFailure('Window displayed. Saving it in Chat could not be confirmed.', { outcomeUnknown: true });
+  if (!saved) throw new VoiceWindowArchiveFailure();
   app.nowEventHub.publish({ type: 'refresh' });
 }
 

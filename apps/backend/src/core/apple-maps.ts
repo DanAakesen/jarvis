@@ -3,27 +3,37 @@ import {
   appleMapsQuerySchema, isAppleMapsQuery, type AppleMapsViewData, type GeneratedView,
 } from '@jarvis/contracts';
 import type { FastifyRequest } from 'fastify';
-import { finalizeChatBlock } from './chat-blocks.js';
+import { finalizeChatBlock, VoiceWindowArchiveFailure } from './chat-blocks.js';
+import { appleMapsMatchSummary } from './tool-calls.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
+import type { AppleMapsReceipt } from './workspace-commands.js';
 
-async function present(data: AppleMapsViewData, status: 'complete' | 'partial', voice: boolean, request: FastifyRequest, signal: AbortSignal): Promise<string> {
+interface MapPresentation {
+  presentation: string;
+  cardDisplay?: 'attached' | 'displayed' | 'displayed_archive_unconfirmed' | 'unconfirmed';
+}
+
+async function present(data: AppleMapsViewData, receipt: AppleMapsReceipt, voice: boolean, request: FastifyRequest, signal: AbortSignal): Promise<MapPresentation> {
   const app = request.server;
   const title = 'Apple Maps';
+  const status = receipt.reason ? 'partial' : 'complete';
   const view: GeneratedView = { version: 1, renderer: 'map', title, data, source: { id: 'now', status } };
   if (voice) {
     await app.workspaceCommands.execute(app.ownerObjectId, {
       operation: 'create', target: 'phone', commandId: randomUUID(), viewId: data.lookupId, view,
     }, signal);
-    return 'Map shown on the phone.';
+    return { presentation: 'Map shown on the phone.', cardDisplay: 'displayed' };
   }
   const messageId = request.headers['x-jarvis-message-id'] ?? request.jarvisMemorySourceMessageId;
   const sessionId = typeof messageId === 'string' ? await app.conversationStore?.getMessageSessionId?.(messageId) : null;
-  if (!sessionId || (await app.conversationStore?.getSession(sessionId))?.channel !== 'chat') return 'No typed reply to attach a map to.';
+  if (!sessionId || (await app.conversationStore?.getSession(sessionId))?.channel !== 'chat') return { presentation: 'No typed reply to attach a map to.' };
   const block = finalizeChatBlock({ version: 1, type: 'view', title, data: { view },
     source: { label: 'Apple Maps', status, ...(status === 'partial' ? { reason: 'The iPhone returned a partial result.' } : {}) },
-    summary: 'Open the map on your iPhone to see the result.',
+    summary: appleMapsMatchSummary(receipt),
   });
-  return app.chatBlocks.add(sessionId, block) ? 'Map attached to the reply.' : 'This reply already has its maximum number of cards.';
+  return app.chatBlocks.add(sessionId, block)
+    ? { presentation: 'Map attached to the reply. Display on the iPhone is unconfirmed.', cardDisplay: 'attached' }
+    : { presentation: 'This reply already has its maximum number of cards.' };
 }
 
 export const appleMapsTool: JarvisTool = {
@@ -43,11 +53,16 @@ export const appleMapsTool: JarvisTool = {
     if ('nearest' in input && input.nearest && receipt.matches > 0 && !receipt.nearest) {
       throw new ToolRefusal('The iPhone could not verify which matching business was closest.');
     }
-    let presentation = 'No places to show.';
+    let display: MapPresentation = { presentation: 'No places to show.' };
     if (receipt.matches > 0) {
-      presentation = await present({ lookupId, ...('query' in input ? { request: input } : {}) }, receipt.reason ? 'partial' : 'complete', voice, request, signal)
-        .catch((error: unknown) => error instanceof ToolFailure && error.outcomeUnknown ? error.message : 'The map could not be shown.');
+      try {
+        display = await present({ lookupId, ...('query' in input ? { request: input } : {}) }, receipt, voice, request, signal);
+      } catch (error) {
+        if (error instanceof VoiceWindowArchiveFailure) display = { presentation: error.message, cardDisplay: 'displayed_archive_unconfirmed' };
+        else if (error instanceof ToolFailure && error.outcomeUnknown) display = { presentation: 'Display on the iPhone is unconfirmed.', cardDisplay: 'unconfirmed' };
+        else display = { presentation: 'The map could not be shown.' };
+      }
     }
-    return { ...receipt, ...(receipt.matches > 1 ? { lookupId } : {}), presentation };
+    return { ...receipt, ...(receipt.matches > 1 ? { lookupId } : {}), ...display };
   },
 };

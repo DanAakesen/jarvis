@@ -29,8 +29,16 @@ export interface ToolCallStore {
   listCodexToolCalls?(from: Date, to: Date): Promise<CodexToolUsageCount[]>;
 }
 
+/** Only facts the iPhone can return in the lookup receipt, independent of presenting the card. */
+export function appleMapsMatchSummary(receipt: AppleMapsReceipt): string {
+  if (receipt.nearest === true && receipt.matches === 1) return 'Apple Maps identified the closest match it returned.';
+  const count = receipt.matches === 1 ? 'one match' : `${receipt.matches} matches`;
+  const radius = receipt.nearbyRadiusMeters;
+  return `Apple Maps found ${count}${radius ? ` within ${radius / 1000} km` : ''}.`;
+}
+
 function confirmAppleMaps(result: unknown): string {
-  const receipt = result as (AppleMapsReceipt & { presentation?: string }) | null;
+  const receipt = result as (AppleMapsReceipt & { presentation?: string; cardDisplay?: string }) | null;
   if (receipt?.matches === 0) {
     if (receipt.reason === 'needs_origin') return 'Apple Maps needs a starting address.';
     if (receipt.reason === 'expired_lookup' || receipt.reason === 'invalid_choice') return 'That map selection is no longer available.';
@@ -42,10 +50,11 @@ function confirmAppleMaps(result: unknown): string {
   if (!receipt || !Number.isInteger(receipt.matches) || !receipt.matches || receipt.matches < 1 || receipt.matches > 3) {
     return 'Apple Maps could not return a place for this lookup.';
   }
-  const found = receipt.nearest === true ? 'Apple Maps identified the closest match it returned.'
-    : receipt.matches === 1 ? 'Apple Maps found one match.' : `Apple Maps found ${receipt.matches} matches.`;
-  if (receipt.presentation === 'Map attached to the reply.') return `${found} See the attached map.`;
-  if (receipt.presentation === 'Map shown on the phone.') return `${found} See the map on your iPhone.`;
+  const found = appleMapsMatchSummary(receipt);
+  if (receipt.cardDisplay === 'attached' || receipt.presentation === 'Map attached to the reply.') return `${found} A map card is attached to this reply.`;
+  if (receipt.cardDisplay === 'displayed_archive_unconfirmed') return `${found} The map opened on your iPhone. Saving it in Chat could not be confirmed.`;
+  if (receipt.cardDisplay === 'unconfirmed') return `${found} Your iPhone did not confirm opening the map.`;
+  if (receipt.cardDisplay === 'displayed' || receipt.presentation === 'Map shown on the phone.') return `${found} See the map on your iPhone.`;
   return `${found} The map could not be shown.`;
 }
 
