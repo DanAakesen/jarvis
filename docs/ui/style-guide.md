@@ -298,4 +298,4 @@ node positions, not a screenshot.
 
 ### Generated windows on iPhone
 
-Chat gives each generated visual a compact preview with a native expand button. Expand opens that saved visual full screen. Close returns to its position in the transcript. The app owns window sizing, title and navigation. Jarvis designs the responsive content, including its charts, artwork and controls.
+Chat gives each generated visual a compact preview with a native expand button. Expand opens that saved visual full screen. Close returns to its position in the transcript. The app owns window sizing, title and navigation. Jarvis starts with the responsive chart, artwork or controls on a transparent page. Use `<main data-jarvis-document-root>` when a layout wrapper is needed. The native host keeps this wrapper transparent and borderless. Use colour, fills and depth within the content where they serve the visual. HTML may mark a repeated standalone report heading with `data-jarvis-standalone-title` so the native viewer displays the title once.

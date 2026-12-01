@@ -1172,9 +1172,13 @@ def _codex_html_report_prompt(report_request: str) -> str:
         "img-src data: https:, and connect-src 'none'. Use semantic accessible sections, concise key facts, and "
         "a table when useful. Identify partial coverage when partial "
         "is true, including in spokenSummary. Cite sources with the supplied URLs; "
-        "use the supplied frame as presentation context: match its theme, design tokens, fonts, density, "
-        "viewport, and layout, and honor reducedMotion without hiding essential information. "
-        "open links through window.jarvis.openUrl(url) when available, and do not navigate the frame. "
+        "Use the supplied frame for typography, density and responsive layout, and honor reducedMotion. "
+        "Jarvis supplies the surrounding window, title, Close and scrolling. Keep html, body and the "
+        "outer content wrapper transparent. Mark the layout wrapper with data-jarvis-document-root. Begin with the findings. A heading that repeats the window "
+        "title for standalone readers must carry data-jarvis-standalone-title. Use var(--jarvis-text, CanvasText) "
+        "and var(--jarvis-muted, GrayText) for theme-aware text. Charts, artwork and meaningful grouped "
+        "data sections may use their own colors and surfaces. Omit outer cards, title bars and window controls. "
+        "Open links through window.jarvis.openUrl(url) when available, and do not navigate the frame. "
         "The spokenSummary must be one or two short sentences with findings, not instructions.\n"
         "REPORT_REQUEST_JSON=" + json.dumps(data, ensure_ascii=True)
     )

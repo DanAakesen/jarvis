@@ -320,7 +320,32 @@ function reportHtml(report: WeatherReport): string {
     `<td>${day.precipitationProbabilityPercent}%</td></tr>`,
   ).join('');
   const location = `${report.location.name}${report.location.country ? `, ${report.location.country}` : ''}`;
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Weather in ${escapeHtml(report.location.name)}</title><style>body{font:16px system-ui,sans-serif;margin:2rem auto;max-width:56rem;padding:0 1rem;color:#20242a}h1{font-size:2rem}table{border-collapse:collapse;width:100%}th,td{padding:.65rem;text-align:left;border-bottom:1px solid #ccd0d5}caption{text-align:left;padding:.5rem 0}small{color:#59616b}</style></head><body><main><h1>Weather in ${escapeHtml(location)}</h1><p>${escapeHtml(report.current.conditions)} · ${report.current.temperatureC}°C, feels like ${report.current.feelsLikeC}°C</p><p>Humidity ${report.current.humidityPercent}% · Wind ${report.current.windSpeedKmh} km/h · Precipitation ${report.current.precipitationMm} mm</p><table><caption>Day-by-day forecast</caption><thead><tr><th>Date</th><th>Conditions</th><th>High</th><th>Low</th><th>Rain chance</th></tr></thead><tbody>${rows}</tbody></table><p><small>Local time: ${escapeHtml(report.current.time)}${report.timeZone ? ` (${escapeHtml(report.timeZone)})` : ''}. Weather data by Open-Meteo.</small></p></main></body></html>`;
+  const title = `Weather in ${escapeHtml(report.location.name)}`;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title><style>
+  :root { color-scheme: light dark; }
+  html, body { background: transparent; }
+  body { margin: 0; color: var(--jarvis-text, CanvasText); font: 1rem/1.45 system-ui, sans-serif; }
+  main { max-width: 56rem; margin-inline: auto; padding: 1rem; }
+  h1, p { margin: 0 0 .65rem; }
+  h1 { font-size: 1.5rem; }
+  .current { font-size: 1.25rem; font-weight: 650; }
+  .days { overflow-x: auto; margin-block: 1.25rem .75rem; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  caption, th, td { text-align: start; }
+  caption { font-weight: 650; }
+  th, td { padding: .5rem .35rem; border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent); }
+  th:first-child, td:first-child { padding-inline-start: 0; }
+  th, small { color: var(--jarvis-muted, GrayText); }
+</style></head><body><main data-jarvis-document-root>
+<h1 data-jarvis-standalone-title>Weather forecast</h1>
+<p>${escapeHtml(location)}</p>
+<p class="current">${escapeHtml(report.current.conditions)} · ${report.current.temperatureC}°C, feels like ${report.current.feelsLikeC}°C</p>
+<p>Humidity ${report.current.humidityPercent}% · Wind ${report.current.windSpeedKmh} km/h · Precipitation ${report.current.precipitationMm} mm</p>
+<div class="days"><table><caption>Day-by-day forecast</caption><thead><tr><th>Date</th><th>Conditions</th><th>High</th><th>Low</th><th>Rain chance</th></tr></thead><tbody>${rows}</tbody></table></div>
+<p><small>Local time: ${escapeHtml(report.current.time)}${report.timeZone ? ` (${escapeHtml(report.timeZone)})` : ''}. Weather data by Open-Meteo.</small></p>
+</main></body></html>`;
 }
 
 function statusView(title: string, value: string): GeneratedView {

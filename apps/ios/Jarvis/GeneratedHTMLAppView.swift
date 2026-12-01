@@ -24,8 +24,8 @@ struct HTMLAppRenderer: View {
             if let artifact, artifact.id.caseInsensitiveCompare(artifactId) == .orderedSame {
                 let app = SandboxedHTMLApp(
                     artifact: artifact,
-                    voiceStyle: voiceHeight == nil ? nil : (colorScheme == .dark ? .dark : .light),
-                    inlineStyle: isInlineChat || fullScreen ? colorScheme : nil,
+                    colorScheme: colorScheme,
+                    isVoicePanel: voiceHeight != nil,
                     compactPreview: isInlineChat,
                     palette: JarvisPalette.shared.selection
                 )
@@ -83,8 +83,8 @@ struct HTMLAppRenderer: View {
 
 private struct SandboxedHTMLApp: UIViewRepresentable {
     let artifact: HtmlArtifact
-    let voiceStyle: UIUserInterfaceStyle?
-    let inlineStyle: ColorScheme?
+    let colorScheme: ColorScheme
+    let isVoicePanel: Bool
     let compactPreview: Bool
     let palette: JarvisPaletteSelection
 
@@ -103,7 +103,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
-        if voiceStyle != nil {
+        if isVoicePanel {
             webView.scrollView.contentInsetAdjustmentBehavior = .never
             let inset = JarvisDesignTokens.voicePanelEdgeInset
             webView.scrollView.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
@@ -116,25 +116,18 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {
         let allowsInternalScrolling = !compactPreview
         webView.scrollView.pinchGestureRecognizer?.isEnabled = !compactPreview
-        if inlineStyle != nil && webView.scrollView.isScrollEnabled != allowsInternalScrolling {
+        if webView.scrollView.isScrollEnabled != allowsInternalScrolling {
             webView.scrollView.isScrollEnabled = allowsInternalScrolling
             if compactPreview {
                 webView.scrollView.setContentOffset(CGPoint(x: 0, y: -webView.scrollView.adjustedContentInset.top), animated: false)
             }
         }
-        if let voiceStyle, webView.overrideUserInterfaceStyle != voiceStyle {
-            webView.overrideUserInterfaceStyle = voiceStyle
+        let appearance: UIUserInterfaceStyle = colorScheme == .dark ? .dark : .light
+        if webView.overrideUserInterfaceStyle != appearance {
+            webView.overrideUserInterfaceStyle = appearance
         }
         let coordinator = context.coordinator
-        let theme: String?
-        if let inlineStyle {
-            theme = Self.voiceAppearance(palette) + """
-
-            html, body { background: transparent !important; color-scheme: \(inlineStyle == .dark ? "dark" : "light") !important; }
-            """
-        } else {
-            theme = voiceStyle == nil ? nil : Self.voiceAppearance(palette)
-        }
+        let theme = Self.windowAppearance(palette, scheme: colorScheme)
         let themeChanged = coordinator.theme != theme
         coordinator.theme = theme
         if coordinator.loadedArtifact != artifact {
@@ -165,7 +158,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
         return String(html[..<doctype.upperBound]) + policy + appearance + String(html[doctype.upperBound...])
     }
 
-    private static func voiceAppearance(_ palette: JarvisPaletteSelection) -> String {
+    private static func windowAppearance(_ palette: JarvisPaletteSelection, scheme: ColorScheme) -> String {
         func color(_ value: UIColor) -> String {
             func rgb(in style: UIUserInterfaceStyle) -> String {
                 var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
@@ -177,7 +170,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
         }
         return """
         :root {
-            color-scheme: light dark !important;
+            color-scheme: \(scheme == .dark ? "dark" : "light") !important;
             --jarvis-text: \(color(.label));
             --jarvis-muted: \(color(.secondaryLabel));
             --jarvis-background: \(color(UIColor(JarvisDesignTokens.glassSolid)));
@@ -186,7 +179,9 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
             --jarvis-accent-secondary: \(color(UIColor(palette.secondaryColor)));
             --jarvis-error: \(color(.systemRed));
         }
-        :where(body) { color: var(--jarvis-text); background: var(--jarvis-background); font-family: system-ui, sans-serif; }
+        html, body, [data-jarvis-document-root] { background: transparent !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
+        :where(body) { margin: 0; color: var(--jarvis-text); font-family: system-ui, sans-serif; }
+        [data-jarvis-standalone-title] { display: none !important; }
         body { overflow-wrap: anywhere; }
         :where(img, svg, canvas, video) { max-inline-size: 100%; }
         :where(pre) { white-space: pre-wrap; }
