@@ -3,6 +3,10 @@ import Foundation
 public struct AppleMapsRequest: Codable, Equatable, Sendable {
     public enum Nearby: String, Codable, Sendable { case name, category }
 
+    enum CodingKeys: String, CodingKey {
+        case query, origin, mode, arriveBy, bufferMinutes, searchOnly, nearby, nearest
+    }
+
     public let query: String
     public let origin: String?
     public let mode: String?

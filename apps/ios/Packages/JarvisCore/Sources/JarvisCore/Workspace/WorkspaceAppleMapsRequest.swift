@@ -41,15 +41,20 @@ public struct AppleMapsSelection: Equatable, Sendable {
 
 extension AppleMapsRequest {
     public init?(command: WorkspaceCommand) {
-        guard command.operation == "apple-maps", command.fields["target"] == .string("phone"),
-              command.fields["lookupId"] == nil, command.fields["ordinal"] == nil,
-              let data = try? JSONEncoder().encode(command.fields),
+        guard command.operation == "apple-maps", command.fields["target"] == .string("phone") else { return nil }
+        self.init(searchFields: command.fields.filter { $0.key != "target" && $0.key != "speakResult" })
+    }
+
+    /// The saved map must accept the same search that produced the live result.
+    init?(searchFields: [String: JSONValue]) {
+        guard searchFields.allSatisfy({ CodingKeys(rawValue: $0.key) != nil && $0.value != .null }),
+              let data = try? JSONEncoder().encode(searchFields),
               let request = try? JSONDecoder().decode(Self.self, from: data),
               request.nearby == nil || request.searchOnly != true,
               request.nearest != true || (request.nearby == nil && request.searchOnly != true),
               request.mode == nil || request.mode == "driving" || request.mode == "walking",
               !request.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              request.query.count <= 300, (request.origin?.count ?? 0) <= 300,
+              request.query.utf16.count <= 300, (request.origin?.utf16.count ?? 0) <= 300,
               request.origin?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true,
               request.bufferMinutes.map({ (0...1440).contains($0) }) ?? true,
               request.arriveBy == nil || request.arrivalDate != nil else { return nil }
