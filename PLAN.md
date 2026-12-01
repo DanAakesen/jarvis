@@ -14,10 +14,10 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 | Delivery | State |
 | --- | --- |
-| TestFlight **155** | Apple [confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46647105405) for version 1.0 on 1 December at 13:32 Copenhagen time. The [signed archive and upload](https://github.com/DanAakesen/jarvis/actions/runs/46643922601) used production source `c1a5089c9` and verified the embedded Watch companion and CarPlay entitlement. |
-| [Release bundle #2139](https://github.com/DanAakesen/jarvis/pull/2139) | Adds ordered Chat steering, iPhone Maps card decoding and accurate delivery status, dated food logging and estimate confirmation, calendar-month Usage, pinned-note menus and tile alignment, and the device changes listed below. |
+| TestFlight **157** | Apple [confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46700094551) for version 1.0 on 1 December. The [signed archive and upload](https://github.com/DanAakesen/jarvis/actions/runs/46693325805) used production source `bffd58e26` and verified the embedded iPhone and Watch apps. This build is **not accepted on device**; the optional Watch simulator screenshot job did not acquire a runner, so no fresh simulator screenshots were produced. |
+| [Release bundle #2141](https://github.com/DanAakesen/jarvis/pull/2141) | Adds post-155 Chat and Voice visuals and windows, Maps and weather recovery, conversational nutrition estimates and editable meal history, plus Watch and widget updates. |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian table formatting, themes, Watch complications, iPhone Voice Thinking and windows, and Directions from a nearby result. Watch Voice testing is parked. |
-| Production | [Deploy #2139](https://github.com/DanAakesen/jarvis/actions/runs/46640778001) applied infrastructure, backend, web and agent changes for `c1a5089c9`. Backend migrations, Foundry hosts, Vault Mirror and web readiness passed. Live model acceptance remains unverified. |
+| Production | [Deploy #2141](https://github.com/DanAakesen/jarvis/actions/runs/46686672700) applied infrastructure, backend, web and agent changes for `bffd58e26`; deterministic readiness passed and live conversation acceptance was skipped. The [runner deployment](https://github.com/DanAakesen/jarvis/actions/runs/46686673330) also succeeded. |
 
 ### Next steps and blockers
 
