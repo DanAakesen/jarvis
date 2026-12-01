@@ -1,4 +1,4 @@
-import { dayKey, localDateTimeInstant, shiftDate } from '../../proactive/time.js';
+import { dayKey, localDateTimeInstant, localTimeLabel, shiftDate } from '../../proactive/time.js';
 import { ToolRefusal } from '../../core/tool-registry.js';
 import { normalizeSearchText, resolveNutrients, text, writeDefinition, type FoodDefinition, type Nutrients } from './model.js';
 
@@ -7,7 +7,7 @@ const uncertain = /\b(?:approx(?:imate(?:ly)?)?|about|roughly|estimate[ds]?|mayb
 export function describesEstimate(food: string): boolean { return uncertain.test(food); }
 const conditional = /\b(?:if|unless|hvis)\b|\b(?:never|don['’]t|do not|aldrig|ikke)\s+(?:log|save|record|track|add|gem|registrer)|\b(?:log|gem|registrer)\s+ikke\b/iu;
 const calendarDay = /\b(day before yesterday|day after tomorrow|i forgårs|i overmorgen|overmorgen|yesterday|today|tomorrow|i går|i dag|i morgen|igår|imorgen|\d{4}-\d{2}-\d{2})\b/iu;
-const clockTime = /\b(?:at|kl\.?)\s+([01]?\d|2[0-3])[:.]([0-5]\d)\b/iu;
+const clockTime = /\b(?:at|kl\.?)\s+([01]?\d|2[0-3])(?:[:.]([0-5]\d))?(?:\s*([ap])\.?m\.?)?(?=\s|$|[,.!?;])/iu;
 
 const relativeDays: Readonly<Record<string, number>> = {
   'day before yesterday': -2, 'i forgårs': -2,
@@ -18,19 +18,37 @@ const relativeDays: Readonly<Record<string, number>> = {
 };
 
 /** Interpret relative dates against the owner's Copenhagen day, even when confirmation arrives after midnight. */
-export function mealOccurrence(message: string, at: Date, mealDate?: string, occurredAt?: string): string {
-  const localDay = dayKey(at);
+export function mealOccurrence(message: string, at: Date, mealDate?: string, occurredAt?: string, previousOccurrence?: string): string {
+  const submittedDay = dayKey(at);
   const dates = Array.from(message.matchAll(new RegExp(calendarDay, 'giu')), match => match[0].toLowerCase());
-  const word = dates.at(-1);
+  const word = dates.length === 1 ? dates[0] : undefined;
   const offset = word ? relativeDays[word] : undefined;
-  const parsedDay = offset === undefined ? word : shiftDate(localDay, offset);
-  // When several dates are mentioned, the tool can identify which one refers to the meal.
-  const day = dates.length === 1 ? parsedDay : mealDate ?? parsedDay;
-  const time = clockTime.exec(message);
-  if (time) return localDateTimeInstant(day ?? localDay, time[1]!.padStart(2, '0') + ':' + time[2]).toISOString();
-  if (occurredAt && (!day || dayKey(new Date(occurredAt)) === day)) return occurredAt;
-  if (!day || day === localDay) return at.toISOString();
-  return localDateTimeInstant(day, '12:00').toISOString();
+  const literalDay = offset === undefined ? word : shiftDate(submittedDay, offset);
+  const clock = clockTime.exec(message);
+  const hour = Number(clock?.[1]);
+  const meridiem = clock?.[3]?.toLowerCase();
+  if (meridiem && (hour < 1 || hour > 12)) throw new ToolRefusal('Use a valid local meal time.');
+  const localHour = meridiem ? hour % 12 + (meridiem === 'p' ? 12 : 0) : hour;
+  const literalTime = clock ? String(localHour).padStart(2, '0') + ':' + (clock[2] ?? '00') : undefined;
+  // A standalone "log this yesterday" has an unambiguous owner-supplied day, including on a replay.
+  // In free prose a date may concern something else. Prefer the selected meal occurrence in that case.
+  const simpleTarget = command.exec(message.trim())?.[1]?.replace(calendarDay, '').replace(clockTime, '')
+    .replace(/[.!?]/gu, '').trim();
+  const bareDateRequest = word !== undefined && /^(?:this|that|it|det|den)(?:\s+(?:for|on|til|den))?$/iu.test(simpleTarget ?? '');
+  const previous = previousOccurrence ? new Date(previousOccurrence) : undefined;
+  if (occurredAt) {
+    const instant = new Date(occurredAt);
+    const suppliedDay = dayKey(instant);
+    if (bareDateRequest && literalDay !== suppliedDay) {
+      return localDateTimeInstant(literalDay!, literalTime ?? localTimeLabel(instant)).toISOString();
+    }
+    if (mealDate && mealDate !== suppliedDay) throw new ToolRefusal('Use a mealDate and occurredAt that identify the same Copenhagen day.');
+    return instant.toISOString();
+  }
+  const day = (bareDateRequest ? literalDay : mealDate ?? literalDay) ?? (previous ? dayKey(previous) : submittedDay);
+  if (!literalTime && day === dayKey(previous ?? at)) return (previous ?? at).toISOString();
+  const time = literalTime ?? (previous ? localTimeLabel(previous) : day === submittedDay ? localTimeLabel(at) : '12:00');
+  return localDateTimeInstant(day, time).toISOString();
 }
 
 const quantity = '(\\d{1,5}(?:\\.\\d{1,2})?)';
@@ -43,16 +61,23 @@ const macroPattern = Object.keys(macroNames).join('|');
 const namedMacro = new RegExp(`^(${macroPattern})\\s*:?\\s*${quantity}\\s*(?:g|grams?)$`, 'iu');
 const measuredMacro = new RegExp(`^${quantity}\\s*(?:g|grams?)\\s+(?:of\\s+)?(${macroPattern})$`, 'iu');
 
-export function requestedFood(message: string): string {
+export function explicitFoodCommand(message: string): string | undefined {
   text(message, 20_000);
   const normalized = message.replace(calendarDay, '').replace(clockTime, '').trim().replace(/[\r\n;]+/gu, ', ').replace(/^(?:(?:hey|hej)\s+)?jarvis[,:\s]+/iu, '').replace(/\s+(?:for|on|til|den)\s*([.!?]?)$/iu, '$1').replace(/\s+/gu, ' ').trim();
-  // A request may follow the food description, e.g. “This was lunch. Please log it.”
-  const clauses = normalized.split(/[.!?]\\s+/u);
-  const food = clauses.map(clause => command.exec(clause)?.[1]?.trim()).find(Boolean);
-  if (!food || conditional.test(message.replace(/\b(?:if you can|if possible|hvis du kan)\b/giu, ''))) {
-    throw new ToolRefusal('Use health_food when Dan asks to log food. For a described meal with uncertain amounts use health_food_review to propose an estimate.');
-  }
+  // Multiple clauses, conditions and negation need the meaning of the whole owner turn.
+  if (/[.!?]\s+/u.test(normalized) || conditional.test(message) || /\b(?:but|except|however|instead|men|undtagen)\b/iu.test(normalized)) return undefined;
+  return command.exec(normalized)?.[1]?.trim();
+}
+
+function requestedFood(message: string): string {
+  const food = explicitFoodCommand(message);
+  if (!food) throw new ToolRefusal('Use health_food for a direct food log or health_food_review for a portion estimate.');
   return food;
+}
+
+export function optionalIntent<T>(parse: (text: string) => T, text: string): T | null {
+  try { return parse(text); }
+  catch (error) { if (error instanceof ToolRefusal) return null; throw error; }
 }
 
 export function favoriteIntent(message: string): string {
