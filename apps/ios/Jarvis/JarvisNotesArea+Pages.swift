@@ -72,7 +72,7 @@ extension JarvisNotesArea {
                             if let note = pinnedSummaries[path] {
                                 noteRow(note, first: true, last: true, tile: true)
                             } else {
-                                unresolvedPinRow(path, first: true, last: true)
+                                unresolvedPinTile(path)
                             }
                         }
                     }
@@ -118,16 +118,31 @@ extension JarvisNotesArea {
         JarvisHairline().padding(.leading, 52).opacity(last ? 0 : 1)
     }
 
-    private func unresolvedPinRow(_ path: String, first: Bool, last: Bool) -> some View {
-        HStack(spacing: 0) {
-            JarvisDetailRow(title: path)
-            JarvisIconButton(title: copy.unpin, systemImage: "pin.slash", identifier: "notes.unpin.\(path)") {
+    private func unresolvedPinTile(_ path: String) -> some View {
+        let location = JarvisNoteTitle.location(path: path)
+        return JarvisPinnedNoteTile(title: JarvisNoteTitle.fileTitle(path: path),
+                                    location: location.isEmpty ? copy.vaultRoot : location,
+                                    opening: openingNotePaths.contains(path), showsPin: false)
+        .overlay(alignment: .topTrailing) {
+            Button {
                 Task { await setPinned(path, pinned: false) }
+            } label: {
+                Image(systemName: "pin.slash")
+                    .font(.caption)
+                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
-            .padding(.trailing, JarvisPageHeaderMetrics.rowInset)
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.unpin)
+            .accessibilityIdentifier("notes.unpin.\(path)")
         }
-        .overlay(alignment: .bottom) { rowDivider(last) }
-        .jarvisLazyRowSurface(first: first, last: last)
+        .jarvisDashboardSurface()
+        .contentShape(Rectangle())
+        .jarvisPinnedNoteMenu(copy: copy,
+            onUnpin: { Task { await setPinned(path, pinned: false) } },
+            onDelete: { Task { await requestDeleteNote(path: path, title: path) } })
+        .disabled(openingNotePaths.contains(path))
     }
 
     @ViewBuilder func noteRow(_ note: VaultNoteSummary, first: Bool, last: Bool, tile: Bool = false, grouped: Bool = false) -> some View {
@@ -178,8 +193,13 @@ extension JarvisNotesArea {
                 .overlay(alignment: .bottom) { rowDivider(last) }
             }
         }
-        if grouped { row }
-        else if tile { row.jarvisDashboardSurface() }
+        if tile {
+            row.jarvisDashboardSurface()
+                .jarvisPinnedNoteMenu(copy: copy,
+                    onUnpin: { Task { await setPinned(note.path, pinned: false) } },
+                    onDelete: { Task { await requestDeleteNote(path: note.path, title: note.title) } })
+                .disabled(openingNotePaths.contains(note.path))
+        } else if grouped { row }
         else { row.jarvisLazyRowSurface(first: first, last: last) }
     }
 
@@ -476,16 +496,20 @@ struct JarvisPinnedNoteTile: View {
     let title: String
     let location: String
     let opening: Bool
+    var showsPin = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: opening ? "hourglass" : "doc.text")
                 Spacer()
-                Image(systemName: "pin.fill").font(.caption)
+                if showsPin { Image(systemName: "pin.fill").font(.caption) }
             }.foregroundStyle(JarvisDesignTokens.primaryAccent)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline).lineLimit(2)
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(2, reservesSpace: true)
+                    .truncationMode(.tail)
                 Text(location)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }

@@ -8,7 +8,7 @@ import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT }
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
 import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
-import { carPlayVoiceNote, formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
+import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
 import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
 import { azureToolPrefix } from './remote-mcp.js';
 import {
@@ -1211,6 +1211,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timedOut = () => deadline.reason instanceof DOMException && deadline.reason.name === 'TimeoutError';
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
     const notes: string[] = channel === 'voice' ? [carPlay ? carPlayVoiceNote : voiceChannelNote] : [];
+    if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
       const description = input.visualContext.description;
       if (!description) throw new PiGatewayError('pi_unsupported', 'cannot_see_frame', { detail: 'no_visual_description' });

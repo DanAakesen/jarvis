@@ -65,9 +65,9 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
           SELECT COALESCE(SUM(costDkk), 0) AS dkk FROM usage_rows WHERE costDkk >= 0;`);
       return recordset[0]!.dkk;
     },
-    async list(from, to, detailBy) {
+    async list(from, to, detailBy, todayAsOf = to) {
       const healthFrom = from ?? new Date(to.getTime() - 90 * 24 * 60 * 60 * 1000);
-      const utcDayStart = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate()));
+      const utcDayStart = new Date(Date.UTC(todayAsOf.getUTCFullYear(), todayAsOf.getUTCMonth(), todayAsOf.getUTCDate()));
       const detailBucket = detailBy === 'day' ? ', CONVERT(date, u.at)'
         : detailBy === 'month' ? ', YEAR(u.at), MONTH(u.at)' : '';
       const { recordset } = await databaseReadRequest(pool)
@@ -96,7 +96,7 @@ export function createUsageStore(pool: sql.ConnectionPool): UsageStore {
         ORDER BY at DESC, projectName, taskTitle, source, metric, role, model, costStatus, projectId, taskId;`);
       const toolCalls = await databaseReadRequest(pool)
         .input('from', sql.DateTime2, utcDayStart)
-        .input('to', sql.DateTime2, to)
+        .input('to', sql.DateTime2, todayAsOf)
         .query<HealthToolCount>(`SELECT tool, CONVERT(varchar(19), COUNT_BIG(*)) AS count
         FROM dbo.tool_calls
         WHERE at >= @from AND at < @to

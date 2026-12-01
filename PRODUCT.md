@@ -43,7 +43,7 @@ Show actual issues, PRs, worker state and releases, and surface what needs Dan's
 
 ### Usage and Status
 
-Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must expose check freshness, separate unconfirmed results from healthy ones, and keep maintenance evidence available without requiring a live probe.
+Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must show configured Foundry services and the runner as working between uses. Keep a reported failure visible until recovery, show when a status read fails, and retain the check times and maintenance evidence.
 
 ### Notes
 
@@ -67,7 +67,9 @@ Show workouts and lifts without double-counting or treating missing values as ze
 
 ### Nutrition
 
-Show kcal logged and left and protein still needed for the Copenhagen day. Mark missing targets and partial data. When asked to log food, save clear labels with known portions directly. Show uncertain portions first and save only on a later yes. A nutrition question never logs food. iPhone accepts one meal with kcal and optional protein. Remaining kcal = resting target + daily active energy − deficit − intake. With unknown meal protein, protein still needed is an upper bound.
+Chat and Voice save a clear food label and consumed portion directly on the Copenhagen date Dan requests. If the food or portion needs an estimate, show the assumption and nutrients, then save only when Dan agrees in his own words. Preserve the requested meal date when he confirms later.
+
+Answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Show missing targets or incomplete data. Chat and Voice can log or correct food; kcal and optional protein grams add one meal on iPhone. In all three, remaining kcal = resting target + total daily active energy − deficit − logged intake. With unknown meal protein, protein still needed is an upper bound.
 
 ### Proactive
 

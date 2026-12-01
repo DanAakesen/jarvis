@@ -17,6 +17,7 @@ System map from source. See the [plan](../PLAN.md) for release status and the [o
 | Tool dispatcher | [PI MCP door](../apps/backend/src/pi/mcp.ts), [core routes](../apps/backend/src/core/index.ts) | Turn-scoped discovery and execution. GitHub (`gh_`) and Azure (`az_`) are backend bridges; the managed harness runs its own built-ins. |
 | Proactive and push | [PI brain](../apps/backend/src/pi/brain), [scheduler](../apps/backend/src/proactive), [push](../apps/backend/src/push) | Ingest signals, wake PI, and durably send owner-visible outcomes via APNs. Not every event should wake the brain or send a push. |
 | Software Factory | [Backend Factory](../apps/backend/src/factory), [runner](../runner), [PC bridge](../pc-bridge) | Durable coding work, GitHub status and worker events. PC actions run through the separately authenticated bridge, not in the Foundry session. |
+| Service status | [Status reader](../apps/backend/src/system-status.ts) | Foundry Chat, Voice, embeddings and the agent runner report working when configured. SQL retains the latest conclusive runtime or smoke result across replicas. Configuration failures, missing deployments and unreadable status history remain visible. Refresh reads existing evidence without running a model or starting a runner. |
 
 ```mermaid
 flowchart TB
@@ -199,7 +200,7 @@ flowchart LR
 - PI owns the 07:00 and 18:00 Copenhagen slots and Check now. At the daily turn cap, pending events wait until Copenhagen midnight. An event-covered slot can run its Inbox review once even at the cap, without a second PI wake. No brain configured means no slots claimed.
 - Background Calendar reads the next 48 hours; Travel queries its own days 3–7 window. Continuations keep the original Google query. Each background window reads at most two pages and 50 returned events.
 
-The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) uses the reply outbox, not a PI wake. The push contains only the subscription summary; Chat has the full breakdown. Deduplication uses the Copenhagen report day.
+The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) queries posted actual charges from the first UTC billing day of the current month through report time and uses the reply outbox, not a PI wake. The push contains only the subscription summary; Chat has the full breakdown. Chat delivery deduplicates by Copenhagen report day; group costs are included in subscription costs, not added to them.
 
 The six-hour spike review compares ledger totals for today and the previous seven complete Copenhagen days. It can queue one cost alert per local day when both thresholds are met.
 

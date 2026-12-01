@@ -321,6 +321,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
         const policy = applyItemPolicy(request, settings);
         const where = state === 'all' ? '' : state === 'fewer' ? 'AND fewer_at IS NOT NULL' : state === 'open'
           ? `AND (state IN (N'new', N'seen') OR (state = N'snoozed' AND snoozed_until <= @now))`
+          : state === 'earlier' ? `AND (state = N'dismissed' OR (state = N'snoozed' AND (snoozed_until IS NULL OR snoozed_until > @now)))`
           : 'AND state = @state';
         if (state === 'new' || state === 'seen') request.input('state', sql.NVarChar(16), state);
         const { recordset } = await request.query<ItemRow>(`SELECT TOP (@limit) ${itemSelect()}
@@ -462,12 +463,19 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 @LockOwner = 'Transaction', @LockTimeout = 10000;
               SELECT @result AS result;`);
           if ((lock.recordset[0]?.result ?? -1) < 0) throw new Error('Finding lock was not acquired');
+          // Prefer the stable key, then an explicit dismissal, then the most recent dated Inbox card.
+          const datedKey = `LEFT(dedupe_key, LEN(@key) + 1) = @key + N':' AND
+            SUBSTRING(dedupe_key, LEN(@key) + 2, 64) LIKE N'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'`;
+          const keyFilter = input.adoptDatedInboxKey
+            ? `(dedupe_key = @key OR (${datedKey}))
+               ORDER BY CASE WHEN dedupe_key = @key THEN 0 WHEN state = N'dismissed' THEN 1 ELSE 2 END, dedupe_key DESC`
+            : 'dedupe_key = @key';
           const existingResult = await query<ItemRow & { dedupe_key: string }>(new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, owner)
             .input('key', sql.NVarChar(64), input.dedupeKey),
             `SELECT TOP (1) ${itemSelect()}, dedupe_key
               FROM dbo.proactive_items WITH (UPDLOCK, HOLDLOCK)
-              WHERE owner_object_id = @owner AND dedupe_key = @key;`);
+              WHERE owner_object_id = @owner AND ${keyFilter};`);
           const existingRow = existingResult.recordset[0];
           const existing = existingRow ? mapItem(existingRow) : undefined;
           const priorEvidence = existingRow ? parseEvidence(existingRow.evidence_json) : undefined;
@@ -519,6 +527,15 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 @evidence, @state, @runId, N'en', @key);`);
           const row = saved.recordset[0];
           if (!row) throw new Error('Finding could not be saved');
+          if (input.adoptDatedInboxKey) {
+            await query(new sql.Request(transaction)
+              .input('owner', sql.UniqueIdentifier, owner)
+              .input('key', sql.NVarChar(64), input.dedupeKey)
+              .input('id', sql.UniqueIdentifier, id),
+              `UPDATE dbo.proactive_items SET state = N'dismissed'
+                WHERE owner_object_id = @owner AND kind = N'finding' AND id <> @id
+                  AND state <> N'dismissed' AND ${datedKey};`);
+          }
           check();
           await transaction.commit();
           return mapItem(row);

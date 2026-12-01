@@ -14,6 +14,7 @@ const toolTimeoutMs = 305_000;
 const pollIntervalMs = 1_000;
 const cleanupTimeoutMs = 5_000;
 
+export type RunnerObservation = (status: 'ok' | 'down', error?: unknown) => void;
 export type WebResearchClient = Pick<FoundryClient, 'startCodexTool' | 'status' | 'cancel' | 'deleteSession'>;
 
 export const codexToolFailureReasons = [
@@ -93,47 +94,56 @@ export async function runCodexToolResult<T>(
   timeoutMs: number,
   pollInterval: number,
   parse: (value: unknown) => T,
-  options: { reasoningEffort?: string } = {},
+  options: { reasoningEffort?: string; onResult?: RunnerObservation | undefined } = {},
 ): Promise<T> {
   const name = tool === 'web_research' ? 'Web research' : 'HTML report generation';
-  const accepted = await client.startCodexTool(tool, query, model, {
-    signal,
-    ...(options.reasoningEffort && options.reasoningEffort !== 'none'
-      ? { reasoning: options.reasoningEffort }
-      : {}),
-  });
-  const deadline = Date.now() + timeoutMs;
-  let terminal = false;
+  let cancelled = false;
   try {
-    while (Date.now() < deadline) {
-      signal.throwIfAborted();
-      const snapshot = await client.status(accepted.invocationId, { signal });
-      if (snapshot.status === 'completed') {
-        terminal = true;
-        if (snapshot.result === null) throw new ToolFailure(`${name} completed without a result.`);
-        return parse(snapshot.result);
-      }
-      if (['failed', 'cancelled', 'interrupted', 'needs_attention', 'unknown'].includes(snapshot.status)) {
-        terminal = true;
-        if (snapshot.error === 'Codex usage limit reached') {
-          throw new ToolRefusal('Codex usage limit reached.');
+    const accepted = await client.startCodexTool(tool, query, model, {
+      signal,
+      ...(options.reasoningEffort && options.reasoningEffort !== 'none'
+        ? { reasoning: options.reasoningEffort }
+        : {}),
+    });
+    const deadline = Date.now() + timeoutMs;
+    let terminal = false;
+    try {
+      while (Date.now() < deadline) {
+        signal.throwIfAborted();
+        const snapshot = await client.status(accepted.invocationId, { signal });
+        if (snapshot.status === 'completed') {
+          terminal = true;
+          if (snapshot.result === null) throw new ToolFailure(`${name} completed without a result.`);
+          const result = parse(snapshot.result);
+          options.onResult?.('ok');
+          return result;
         }
-        const category = codexFailureReason(snapshot);
-        if (category) throw new CodexToolFailure(category, `${name} could not complete.`);
-        throw new ToolFailure(`${name} could not complete.`);
+        if (['failed', 'cancelled', 'interrupted', 'needs_attention', 'unknown'].includes(snapshot.status)) {
+          terminal = true;
+          cancelled = snapshot.status === 'cancelled';
+          if (snapshot.error === 'Codex usage limit reached') {
+            throw new ToolRefusal('Codex usage limit reached.');
+          }
+          const category = codexFailureReason(snapshot);
+          if (category) throw new CodexToolFailure(category, `${name} could not complete.`);
+          throw new ToolFailure(`${name} could not complete.`);
+        }
+        await delay(Math.min(pollInterval, deadline - Date.now()), signal);
       }
-      await delay(Math.min(pollInterval, deadline - Date.now()), signal);
+      throw new ToolFailure(`${name} timed out.`);
+    } finally {
+      await cleanup(client, accepted.invocationId, accepted.sessionId, !terminal);
     }
-    throw new ToolFailure(`${name} timed out.`);
-  } finally {
-    await cleanup(client, accepted.invocationId, accepted.sessionId, !terminal);
+  } catch (error) {
+    if (!cancelled && (!signal.aborted || signal.reason?.name === 'TimeoutError')) options.onResult?.('down', error);
+    throw error;
   }
 }
 
 export function createWebResearchModule(
   clientFor: () => WebResearchClient,
   model: string,
-  options: { timeoutMs?: number; pollIntervalMs?: number } = {},
+  options: { timeoutMs?: number; pollIntervalMs?: number; onResult?: RunnerObservation } = {},
 ): BackendModule {
   const timeoutMs = options.timeoutMs ?? toolTimeoutMs;
   const pollInterval = options.pollIntervalMs ?? pollIntervalMs;
@@ -160,7 +170,7 @@ export function createWebResearchModule(
             : undefined;
           return await runCodexToolResult(
             clientFor(), 'web_research', input.query, selected?.model ?? model, signal, timeoutMs, pollInterval,
-            resultFrom, { reasoningEffort: selected?.reasoningEffort ?? 'none' },
+            resultFrom, { reasoningEffort: selected?.reasoningEffort ?? 'none', onResult: options.onResult },
           );
         } catch (error) {
           if (error instanceof ToolFailure || error instanceof ToolRefusal) throw error;

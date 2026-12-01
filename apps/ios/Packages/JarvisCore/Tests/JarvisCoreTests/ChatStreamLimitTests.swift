@@ -31,6 +31,17 @@ final class ChatStreamLimitTests: XCTestCase {
         }
     }
 
+    func testSteeringKeepsTheCompletedReplyAndContinuesStreaming() async throws {
+        let body = frame("user", message(id: "430", role: "dan", text: "Check Maps"))
+            + frame("continued", message(id: "432", role: "jarvis", text: "First result"))
+            + frame("done", message(id: "433", role: "jarvis", text: "Follow-up result"))
+        let events = try await receive(Data(body.utf8))
+        guard events.count == 3, case .continued(let first) = events[1], case .done(let last) = events[2]
+        else { return XCTFail("Expected both replies") }
+        XCTAssertEqual(first.text, "First result")
+        XCTAssertEqual(last.text, "Follow-up result")
+    }
+
     func testAReplacedAttemptCanStillDeliverTheFollowUpReply() async throws {
         let body = frame("user", message(id: "430", role: "dan", text: "Hi"))
             + frame("superseded", #"{"messageId":"430"}"#)

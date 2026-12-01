@@ -13,6 +13,7 @@ struct JarvisChatRow: Identifiable, Equatable {
     var interrupted: Bool
     var toolCalls: [ChatHistoryToolCall]
     let attachments: [ChatHistoryAttachment]
+    var previewData: [String: Data] = [:]
     /// Generated content that belongs to this reply; it is saved with the reply and never refetched.
     var blocks: [ChatBlock] = []
 
@@ -35,7 +36,7 @@ struct JarvisChatRow: Identifiable, Equatable {
         attachment.name == "Screen.jpg" || attachment.name == "Video.jpg"
     }
 
-    init(id: String, role: ConversationRole, text: String, at: String) {
+    init(id: String, role: ConversationRole, text: String, at: String, pending: [PendingChatAttachment] = []) {
         self.id = id
         sessionID = "local"
         channel = .chat
@@ -45,7 +46,10 @@ struct JarvisChatRow: Identifiable, Equatable {
         order = .init(id: id, at: at)
         interrupted = false
         toolCalls = []
-        attachments = []
+        attachments = pending.map {
+            ChatHistoryAttachment(id: $0.id.uuidString, name: $0.name, contentType: $0.contentType, size: $0.data.count)
+        }
+        previewData = Dictionary(uniqueKeysWithValues: pending.map { ($0.id.uuidString, $0.data) })
     }
 
     init(_ message: ChatMessage, attachments: [ChatHistoryAttachment] = []) {
@@ -107,7 +111,7 @@ final class JarvisChatModel: ObservableObject {
     @Published var isLoadingOlder = false
     @Published var isSending = false
     private var optimisticMessageID: String?
-    private var steeringMessageIDs: [String] = []
+    private var steeringWrite: Task<Void, Never>?
     private var thinkingPhrase = ""
     @Published var isCancelling = false
     @Published var resolvingConfirmationDecisions = [String: ConfirmationDecision]()
@@ -120,7 +124,6 @@ final class JarvisChatModel: ObservableObject {
     @Published var actionError: String?
     @Published private(set) var turnNotice: String?
     private var unconfirmedTurnID: String?
-    @Published private(set) var supersededMessageIDs = Set<String>()
     @Published private(set) var replyTargetMessageID: String?
     /// Retry keeps what was sent, including its attachments.
     @Published private(set) var failedTurn: FailedTurn?
@@ -157,6 +160,8 @@ final class JarvisChatModel: ObservableObject {
     private var replyTarget: JarvisReplyNotificationTarget?
     private var sessionID: String?
     private var activeMessageID: String?
+    private var turnAcceptance: AsyncStream<String>.Continuation?
+    private var acceptedTurnID: Task<String?, Never>?
     private var uploadedAttachmentIDs: [UUID: String] = [:]
     private var sentTurnAttachments: [ChatHistoryAttachment] = []
     private let photoLoader = JarvisChatPhotoLoader()
@@ -473,6 +478,8 @@ final class JarvisChatModel: ObservableObject {
         toolActivities = []
         turnMessageIDs = []
         sentTurnAttachments = []
+        let submittedIDs = Set(attachments.map(\.id))
+        pendingAttachments.removeAll { submittedIDs.contains($0.id) }
         thinkingPhrase = ChatThinkingPhrase.phrase(
             forRequest: text,
             hasImage: visualFrame != nil || attachments.contains { $0.contentType.hasPrefix("image/") },
@@ -485,8 +492,15 @@ final class JarvisChatModel: ObservableObject {
             id: optimisticID,
             role: .dan,
             text: text,
-            at: ISO8601DateFormatter().string(from: Date())
+            at: ISO8601DateFormatter().string(from: Date()),
+            pending: attachments
         ))
+        let acceptance = AsyncStream<String>.makeStream()
+        turnAcceptance = acceptance.continuation
+        acceptedTurnID = Task {
+            for await id in acceptance.stream { return id }
+            return nil
+        }
         sendTask = Task {
             await sendTurn(text: text, attachments: attachments, visualFrame: visualFrame, draftRevision: draftRevision)
         }
@@ -494,7 +508,7 @@ final class JarvisChatModel: ObservableObject {
 
     /// The composer stays active while Jarvis answers: a follow-up joins the running turn instead of waiting for it.
     private func steer() {
-        guard let client, let sessionID, activeMessageID != nil else {
+        guard let client else {
             actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
             return
         }
@@ -503,23 +517,38 @@ final class JarvisChatModel: ObservableObject {
         addOrReplace(JarvisChatRow(
             id: followUpID, role: .dan, text: text, at: ISO8601DateFormatter().string(from: Date())
         ))
-        steeringMessageIDs.append(followUpID)
-        Task {
+        let previous = steeringWrite
+        let originalTurn = sendTask
+        let accepted = acceptedTurnID
+        let knownRoot = activeMessageID
+        steeringWrite = Task {
+            await previous?.value
             do {
-                if let saved = try await client.steerTurn(sessionId: sessionID, text: text) {
+                let rootID: String?
+                if let knownRoot { rootID = knownRoot } else { rootID = await accepted?.value }
+                guard let rootID, let sessionID else { throw JarvisChatClientError.streamEnded }
+                if activeMessageID == rootID, let saved = try await client.steerTurn(sessionId: sessionID, text: text, turnId: rootID) {
                     turnMessageIDs.insert(saved.id)
                     removeMessages(ids: [followUpID])
-                    steeringMessageIDs.removeAll { $0 == followUpID }
                     addOrReplace(JarvisChatRow(saved))
+                    return
+                }
+                // A definite refusal at the end of the stream means the server never saved this text.
+                // Submit it as the next message in the same conversation once the original reply settles.
+                await originalTurn?.value
+                if self.sessionID == sessionID && !isSending {
+                    removeMessages(ids: [followUpID])
+                    startTurn(text: text, attachments: [], visualFrame: nil, draftRevision: nil)
+                    await sendTask?.value
                     return
                 }
                 actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
             } catch {
                 actionError = message(for: error)
             }
-            steeringMessageIDs.removeAll { $0 == followUpID }
             removeMessages(ids: [followUpID])
-            if composerDraft.value.text.isEmpty { composerDraft.value.replace(with: text) }
+            let draft = composerDraft.value.text
+            composerDraft.value.replace(with: draft.isEmpty ? text : text + "\n" + draft)
         }
     }
 
@@ -828,25 +857,14 @@ final class JarvisChatModel: ObservableObject {
                 attachmentIds: attachmentIDs,
                 visualContext: visualContext
             )
-            try await consume(events, submittedAttachments: draftRevision == nil ? [] : attachments)
+            try await consume(events, submittedAttachments: attachments)
             discardOptimisticMessage()
-            discardSteeringPlaceholders()
             // The reply is already on screen from the stream, so a history refresh that fails now is not the turn failing.
             await refreshHistory(.afterTurn)
         } catch {
             discardOptimisticMessage()
-            discardSteeringPlaceholders()
             await reportTurnEnding(error, retry: retry, draftRevision: draftRevision)
         }
-    }
-
-    /// Removes the local placeholder once the server's copy arrived or the turn failed.
-    /// A sent message is never put back in the composer.
-    private func discardSteeringPlaceholders() {
-        guard !steeringMessageIDs.isEmpty else { return }
-        let ids = Set(steeringMessageIDs)
-        steeringMessageIDs = []
-        removeMessages(ids: ids)
     }
 
     private func discardOptimisticMessage() {
@@ -867,6 +885,9 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func finishObservingTurn() {
+        turnAcceptance?.finish()
+        turnAcceptance = nil
+        acceptedTurnID = nil
         activeMessageID = nil
         statusLine = nil
         isSending = false
@@ -882,8 +903,9 @@ final class JarvisChatModel: ObservableObject {
         acknowledgment = nil
         progressUpdates = []
         var failed = retry
-        if turnID == nil, let retry, let draftRevision,
+        if turnID == nil, let retry, let draftRevision, pendingAttachments.isEmpty,
            composerDraft.value.restore(retry.text, revision: draftRevision) {
+            pendingAttachments = retry.attachments
             failed?.restoredDraftRevision = draftRevision
         }
         switch ending {
@@ -962,18 +984,20 @@ final class JarvisChatModel: ObservableObject {
                 turnMessageIDs.insert(message.id)
                 if activeMessageID == nil {
                     activeMessageID = message.id
-                    if !submittedAttachments.isEmpty {
-                        let ids = Set(submittedAttachments.map(\.id))
-                        pendingAttachments.removeAll { ids.contains($0.id) }
-                        for id in ids { uploadedAttachmentIDs.removeValue(forKey: id) }
-                    }
+                    turnAcceptance?.yield(message.id)
+                    turnAcceptance?.finish()
+                    for attachment in submittedAttachments { uploadedAttachmentIDs.removeValue(forKey: attachment.id) }
                 }
                 sessionID = message.sessionId
                 discardOptimisticMessage()
                 let attachments = activeMessageID == message.id && !sentTurnAttachments.isEmpty
                     ? sentTurnAttachments
                     : messages.first(where: { $0.id == message.id })?.attachments ?? []
-                addOrReplace(JarvisChatRow(message, attachments: attachments))
+                var row = JarvisChatRow(message, attachments: attachments)
+                if activeMessageID == message.id {
+                    row.previewData = Dictionary(uniqueKeysWithValues: zip(attachments, submittedAttachments).map { ($0.0.id, $0.1.data) })
+                }
+                addOrReplace(row)
             case .delta(let text):
                 streamingText += text
             case .acknowledgment(let text):
@@ -989,8 +1013,10 @@ final class JarvisChatModel: ObservableObject {
                 streamingText = ""
                 // Preserve interim updates across steering within the same turn.
                 // An interrupted round can continue with a steering message on the same turn.
-            case .superseded(let messageID):
-                supersededMessageIDs.insert(messageID)
+            case .continued(let message):
+                addOrReplace(JarvisChatRow(message))
+                streamingText = ""
+            case .superseded:
                 streamingText = ""
             case .done(let message):
                 addOrReplace(JarvisChatRow(message))

@@ -85,17 +85,24 @@ public struct VaultTask: Codable, Equatable, Sendable, Identifiable {
     public let notes: String?
     public let timeZone: String?
     public let remindAtDue: Bool?
+    private let savedScope: VaultTaskScope?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, done, dueDate, dueTime, dueAt, priority, path, line, heading, version, notes, timeZone, remindAtDue
+        case savedScope = "scope"
+    }
 
     public init(
         id: String, text: String, done: Bool, dueDate: String?, dueTime: String?, dueAt: String?,
         priority: Priority, path: String, line: Int, heading: String?, version: String,
-        notes: String? = nil, timeZone: String? = nil, remindAtDue: Bool? = nil
+        notes: String? = nil, timeZone: String? = nil, remindAtDue: Bool? = nil, scope: VaultTaskScope? = nil
     ) {
         self.id = id; self.text = text; self.done = done
         self.dueDate = dueDate; self.dueTime = dueTime; self.dueAt = dueAt
         self.priority = priority; self.path = path; self.line = line
         self.heading = heading; self.version = version; self.notes = notes; self.timeZone = timeZone
         self.remindAtDue = remindAtDue
+        self.savedScope = scope
     }
 
     public enum Priority: String, Codable, Equatable, Sendable {
@@ -105,6 +112,7 @@ public struct VaultTask: Codable, Equatable, Sendable, Identifiable {
     }
 
     public var scope: VaultTaskScope {
+        if let savedScope { return savedScope }
         let root = path.split(separator: "/").first.map(String.init) ?? ""
         if root.caseInsensitiveCompare("Work") == .orderedSame { return .work }
         if root.caseInsensitiveCompare("Personal") == .orderedSame { return .personal }
@@ -122,6 +130,7 @@ public struct VaultTaskList: Codable, Equatable, Sendable {
 }
 
 public struct VaultTaskWrite: Codable, Equatable, Sendable {
+    public let scope: VaultTaskScope?
     public let id: String
     public let path: String
     public let line: Int
@@ -630,7 +639,8 @@ public final class JarvisNotesClient: Sendable {
         text: String,
         due: String?,
         time: String?,
-        priority: VaultTask.Priority
+        priority: VaultTask.Priority,
+        scope: VaultTaskScope? = nil
     ) async throws -> VaultTaskWrite {
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.validTask(task),
@@ -642,7 +652,7 @@ public final class JarvisNotesClient: Sendable {
         }
         let body = TaskEditRequest(
             path: task.path, line: task.line, text: task.text, version: task.version,
-            newText: cleanText, due: due, time: time, priority: priority
+            newText: cleanText, due: due, time: time, priority: priority, scope: scope
         )
         do {
             let response = try await request(
@@ -653,7 +663,10 @@ public final class JarvisNotesClient: Sendable {
                 additionalSuccessStatuses: [409]
             )
             if response.statusCode == 409 { throw JarvisNotesClientError.taskConflict }
-            return try decodeTaskWrite(response.body)
+            let write = try decodeTaskWrite(response.body)
+            guard write.id == task.id, write.path == task.path, write.line == task.line,
+                  scope == nil || write.scope == scope else { throw JarvisNotesClientError.writeOutcomeUnknown }
+            return write
         } catch JarvisClientError.serviceUnavailable {
             throw JarvisNotesClientError.writeOutcomeUnknown
         } catch JarvisClientError.networkFailure {
@@ -922,9 +935,10 @@ private struct TaskEditRequest: Encodable {
     let due: String?
     let time: String?
     let priority: VaultTask.Priority
+    let scope: VaultTaskScope?
 
     private enum CodingKeys: String, CodingKey {
-        case path, line, text, version, newText, due, time, priority
+        case path, line, text, version, newText, due, time, priority, scope
     }
 
     func encode(to encoder: Encoder) throws {
@@ -937,6 +951,7 @@ private struct TaskEditRequest: Encodable {
         try container.encode(due, forKey: .due)
         try container.encode(time, forKey: .time)
         try container.encode(priority, forKey: .priority)
+        try container.encodeIfPresent(scope, forKey: .scope)
     }
 }
 

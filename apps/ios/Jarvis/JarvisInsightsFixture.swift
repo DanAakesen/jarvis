@@ -73,10 +73,10 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             uniquingKeysWith: { first, _ in first }
         )
         switch (request.method, path) {
-        case (.get, "/usage"): return Self.response(200, usage(period: query["period"] ?? "30d"))
+        case (.get, "/usage"): return Self.response(200, usage(period: query["period"] ?? JarvisUsagePeriod.default.rawValue))
         case (.get, "/status"): return Self.response(200, Self.status())
         case (.get, "/proactive/status"): return Self.response(200, proactiveStatus())
-        case (.get, "/proactive/items"): return Self.response(200, ["items": items(all: query["state"] == "all")])
+        case (.get, "/proactive/items"): return Self.response(200, ["items": items(state: query["state"] ?? "open")])
         case (.get, "/proactive/runs"): return Self.response(200, ["runs": runs()])
         case (.post, "/proactive/runs"): return startRun()
         case (.get, "/proactive/settings"): return Self.response(200, settings())
@@ -130,17 +130,28 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     // MARK: Usage
 
     private func usage(period: String) -> [String: Any] {
-        let days: Int
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let thisMonth = calendar.dateInterval(of: .month, for: Self.now)!
+        let end: Date
+        let start: Date
         switch period {
-        case "7d": days = 7
-        case "90d": days = 90
-        case "all": days = 150
-        default: days = 30
+        case "last_month":
+            end = thisMonth.start.addingTimeInterval(-1)
+            start = calendar.dateInterval(of: .month, for: end)!.start
+        case "current_month":
+            end = Self.now
+            start = thisMonth.start
+        default:
+            end = Self.now
+            let days = period == "all" ? 150 : (Int(period.dropLast()) ?? 30)
+            start = calendar.date(byAdding: .day, value: 1 - days, to: calendar.startOfDay(for: end))!
         }
+        let days = calendar.dateComponents([.day], from: start, to: calendar.startOfDay(for: end)).day! + 1
         var entries: [[String: Any]] = []
         if mode != .empty {
             for day in 0..<days {
-                let at = Self.ago(days: Double(day), hours: 1)
+                let at = Self.iso(calendar.date(byAdding: .day, value: -day, to: end)!)
                 let project: (String, String) = day % 3 == 0 ? ("p-ios", "Jarvis iOS") : ("p-web", "Jarvis web")
                 entries.append([
                     "taskId": "task-\(day % 4)", "taskTitle": "Task \(day % 4 + 1)",
@@ -166,11 +177,11 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             }
         }
         var from: Any = NSNull()
-        if days < 150 { from = Self.ago(days: Double(days)) }
+        if period != "all" { from = Self.iso(start) }
         return [
             "period": period,
             "from": from,
-            "to": Self.iso(Self.now),
+            "to": Self.iso(end),
             "codexToolCallsToday": mode == .empty ? [] : [["tool": "web_research", "count": "3"]],
             "entries": entries,
             "totalEntries": String(entries.count),
@@ -261,10 +272,13 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         ]
     }
 
-    private func items(all: Bool) -> [[String: Any]] {
+    private func items(state: String) -> [[String: Any]] {
         if mode == .empty { return [] }
         let open = Set(["new", "seen"])
-        return (0..<Self.itemIDs.count).map(item).filter { all || open.contains($0["state"] as? String ?? "") }
+        return (0..<Self.itemIDs.count).map(item).filter {
+            let isOpen = open.contains($0["state"] as? String ?? "")
+            return state == "all" || (state == "earlier" ? !isOpen : isOpen)
+        }
     }
 
     private func budgetState() -> (spend: Double, state: String) {

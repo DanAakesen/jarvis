@@ -64,6 +64,8 @@ export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong' 
 export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | 'title' | 'body' | 'dueAt' | 'urgency'>;
 export interface FindingInput {
   dedupeKey: string;
+  /** Reuse a pre-upgrade Inbox card whose key ended in its Copenhagen review date. */
+  adoptDatedInboxKey?: true;
   title: string;
   body: string;
   category: NonNullable<Item['category']>;
@@ -92,7 +94,7 @@ export interface ProactiveSettingsStore {
   subscribePreferencesChanged(listener: () => void): () => void;
 }
 export interface ProactiveItemsStore {
-  list(state: 'new' | 'seen' | 'open' | 'all' | 'fewer', limit: number, now: Date): Promise<Item[]>;
+  list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
@@ -231,8 +233,9 @@ export function createMemoryProactiveStore(
           if (state === 'all') return true;
           if (state === 'fewer') return item.fewerLikeThis === true;
           if (state === 'new' || state === 'seen') return item.state === state;
-          return item.state === 'new' || item.state === 'seen' ||
+          const isOpen = item.state === 'new' || item.state === 'seen' ||
             (item.state === 'snoozed' && item.snoozedUntil !== null && Date.parse(item.snoozedUntil) <= now.getTime());
+          return state === 'earlier' ? !isOpen : isOpen;
         });
         return visible.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit).map(copyItem);
       },
@@ -272,7 +275,18 @@ export function createMemoryProactiveStore(
             !findingAllowed(settings, input.category, input.suggestionScope ?? 'unknown', input.relatedCategories)) {
           throw new Error('finding_not_allowed');
         }
-        const existingId = findings.get(input.dedupeKey);
+        let existingKey = input.dedupeKey;
+        let datedKeys: string[] = [];
+        if (input.adoptDatedInboxKey) {
+          const prefix = existingKey + ':';
+          datedKeys = [...findings.keys()].filter(key => key.startsWith(prefix) &&
+            /^\d{4}-\d{2}-\d{2}$/u.test(key.slice(prefix.length))).sort().reverse();
+          if (!findings.has(existingKey)) {
+            existingKey = datedKeys.find(key => items.get(findings.get(key)!)?.state === 'dismissed') ??
+              datedKeys[0] ?? existingKey;
+          }
+        }
+        const existingId = findings.get(existingKey);
         const existing = existingId ? items.get(existingId) : undefined;
         const material = JSON.stringify([input.dueAt, input.eventStartAt ?? null, input.eventEndAt ?? null]);
         const changed = existing !== undefined && (materials.get(existing.id) !== material ||
@@ -307,6 +321,13 @@ export function createMemoryProactiveStore(
           }
         }
         items.set(item.id, item);
+        for (const key of datedKeys) {
+          const duplicate = items.get(findings.get(key)!);
+          if (duplicate && duplicate.id !== item.id && duplicate.state !== 'dismissed') {
+            items.set(duplicate.id, { ...duplicate, state: 'dismissed' });
+          }
+        }
+        if (existingKey !== input.dedupeKey) findings.delete(existingKey);
         findings.set(input.dedupeKey, item.id);
         materials.set(item.id, material);
         return copyItem(item);

@@ -696,9 +696,17 @@ public final class JarvisProactiveClient: Sendable {
     }
 
     public func items(all: Bool) async throws -> [JarvisProactiveItem] {
+        try await items(state: all ? "all" : "open")
+    }
+
+    public func earlierItems() async throws -> [JarvisProactiveItem] {
+        try await items(state: "earlier")
+    }
+
+    private func items(state: String) async throws -> [JarvisProactiveItem] {
         let envelope: ItemsEnvelope = try await get(
             ["proactive", "items"],
-            query: [URLQueryItem(name: "state", value: all ? "all" : "open")]
+            query: [URLQueryItem(name: "state", value: state)]
         )
         guard envelope.items.count <= 100, envelope.items.allSatisfy(\.isValid) else {
             throw JarvisInsightsError.invalidResponse

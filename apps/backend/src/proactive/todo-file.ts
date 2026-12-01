@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
 import { MAX_VAULT_FILE_BYTES } from '../vault/github-client.js';
 import { localDateTimeInstant } from './time.js';
-import { readTaskMetadata, taskLocalInstant, taskLocalParts, taskMetadataComment } from '../vault/task-metadata.js';
+import { readTaskMetadata, taskLocalInstant, taskLocalParts, taskMetadataComment, type TaskScope } from '../vault/task-metadata.js';
 
 type VaultReader = Pick<ReturnType<typeof createGitHubVaultClient>, 'tree' | 'read'>;
 
@@ -16,6 +16,7 @@ export interface ParsedTodo {
 }
 
 export interface ParsedVaultTodo extends ParsedTodo {
+  scopeOverride?: TaskScope;
   priorityLevel: 'high' | 'medium' | 'normal';
   dueDate: string | null;
   dueTime: string | null;
@@ -139,6 +140,7 @@ export function parseTodosWithContext(content: string, path: string): ParsedVaul
       heading,
       taskIdentity: taskIdentity(rawText, text),
       version: taskLineVersion(line),
+      ...(metadata.scope === undefined ? {} : { scopeOverride: metadata.scope }),
       ...(metadata.notes === undefined ? {} : { notes: metadata.notes }),
       ...(metadata.timeZone === undefined ? {} : { timeZone: metadata.timeZone }),
     });

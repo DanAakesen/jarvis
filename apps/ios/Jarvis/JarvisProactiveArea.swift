@@ -36,7 +36,7 @@ struct JarvisProactiveArea: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var itemsLoaded = false
-    @State private var showAllItems = false
+    @State private var visibleOpenCount = 3
     @State private var statusRefreshFailed = false
     @State private var openItems: [JarvisProactiveItem] = []
     @State private var itemsFailure: JarvisInsightsFailure?
@@ -179,6 +179,8 @@ struct JarvisProactiveArea: View {
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
             switch update {
+            case .cached where itemsLoaded:
+                continue
             case .cached(let value, _), .fresh(let value):
                 openItems = value
                 itemsLoaded = true
@@ -216,9 +218,9 @@ struct JarvisProactiveArea: View {
         } else { earlierItems = .loading }
         earlierFailure = nil
         do {
-            let all = try await client.items(all: true)
+            let items = try await client.earlierItems()
             if Task.isCancelled || tab != .earlier { return }
-            earlierItems = .loaded(JarvisProactiveLogic.earlier(all: all, open: openItems))
+            earlierItems = .loaded(items)
         } catch {
             if Task.isCancelled || tab != .earlier { return }
             let failure = JarvisInsightsFailure(error)
@@ -423,10 +425,15 @@ struct JarvisProactiveArea: View {
             )
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach((showAllItems ? openItems : Array(openItems.prefix(3))).filter { $0.id != notificationItem?.id }) { item in itemRow(item, actionable: true) }
-                if openItems.count > 3 {
-                    JarvisTextButton(title: showAllItems ? text(.showLess) : JarvisInsightsLocalization.format(.showMore, language: language, openItems.count - 3),
-                        identifier: "proactive.showMore") { showAllItems.toggle() }
+                let rows = openItems.filter { $0.id != notificationItem?.id }
+                ForEach(rows.prefix(visibleOpenCount)) { item in itemRow(item, actionable: true) }
+                if rows.count > visibleOpenCount {
+                    let additional = min(5, rows.count - visibleOpenCount)
+                    JarvisTextButton(title: JarvisInsightsLocalization.format(.showMore, language: language, additional),
+                        identifier: "proactive.showMore") { visibleOpenCount += additional }
+                        .jarvisListRow(separator: false)
+                } else if visibleOpenCount > 3, rows.count > 3 {
+                    JarvisTextButton(title: text(.showLess), identifier: "proactive.showLess") { visibleOpenCount = 3 }
                         .jarvisListRow(separator: false)
                 }
             }
@@ -537,6 +544,9 @@ struct JarvisProactiveArea: View {
             }
         }
         .jarvisListRow()
+        .jarvisSwipeToDismiss(label: text(.proactiveDismiss), isEnabled: actionable && !busyIDs.contains(item.id)) {
+            Task { await perform(.dismiss, on: item) }
+        }
     }
 
     private func expanded(_ item: JarvisProactiveItem, actionable: Bool) -> some View {

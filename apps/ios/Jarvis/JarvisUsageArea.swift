@@ -7,6 +7,7 @@ import SwiftUI
 /// HIG: Charting data, Segmented controls, Layout, Accessibility. API: Charts (BarMark, chartXSelection), Picker.
 struct JarvisUsageArea: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     let client: JarvisUsageClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -21,7 +22,7 @@ struct JarvisUsageArea: View {
     @State private var refreshFailedWithCache = false
     @State private var forceReload = false
     @State private var showAllTasks = false
-    @State private var loadedPeriod: JarvisUsagePeriod?
+    @State private var loadedScope: String?
     @State private var requestID = UUID()
 
     private struct LoadKey: Hashable {
@@ -29,12 +30,16 @@ struct JarvisUsageArea: View {
         let token: Int
     }
 
+    private var reportScope: String {
+        period == .all ? "dated-all" : "\(period.rawValue)-\(Date.now.ISO8601Format().prefix(7))"
+    }
+
     private func text(_ key: JarvisInsightsLocalizationKey) -> String {
         jarvisInsightsText(key, language)
     }
 
     private var summary: JarvisUsageSummary? {
-        if case .loaded(let value) = load, value.period == period { return value }
+        if case .loaded(let value) = load, loadedScope == reportScope, value.period == period { return value }
         return nil
     }
 
@@ -70,6 +75,9 @@ struct JarvisUsageArea: View {
         .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
         .task(id: LoadKey(period: period, token: reloadToken)) { await reload() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, let loadedScope, loadedScope != reportScope { reloadToken += 1 }
+        }
         .onChange(of: chartSelection) { _, newValue in
             if let newValue { selectedBucketID = newValue }
         }
@@ -110,7 +118,8 @@ struct JarvisUsageArea: View {
         let currentRequest = UUID()
         requestID = currentRequest
         let selected = period
-        if loadedPeriod != selected {
+        let scope = reportScope
+        if loadedScope != scope {
             selectedBucketID = nil
             chartSelection = nil
             selectedSliceID = nil
@@ -124,13 +133,13 @@ struct JarvisUsageArea: View {
         forceReload = false
         refreshFailedWithCache = false
         // Reset before the cache bind can suspend, so old totals never acquire the new range label.
-        if case .loaded(let summary) = load, summary.period == selected {} else { load = .loading }
+        if summary == nil { load = .loading }
         await JarvisAppCache.bindIfNeeded()
         guard !Task.isCancelled, requestID == currentRequest, period == selected else { return }
         let repository = JarvisRepository<JarvisUsageReport>(
             cache: JarvisAppCache.shared,
             kind: .usage,
-            scope: "dated-\(selected.rawValue)"
+            scope: scope
         ) { try await client.fetchReport(period: selected, validator: $0) }
         for await update in repository.updates(force: force) {
             guard !Task.isCancelled, requestID == currentRequest, period == selected else { return }
@@ -138,13 +147,13 @@ struct JarvisUsageArea: View {
             case .cached(_, isStale: true):
                 load = .loading
             case .cached(let report, isStale: false), .fresh(let report):
-                loadedPeriod = selected
+                loadedScope = scope
                 load = .loaded(JarvisUsageSummary(report: report, period: selected))
             case .refreshing:
                 break
             case .failed(let error, let cached):
                 if let cached {
-                    loadedPeriod = selected
+                    loadedScope = scope
                     load = .loaded(JarvisUsageSummary(report: cached, period: selected))
                     refreshFailedWithCache = true
                 } else if summary != nil {
@@ -166,17 +175,17 @@ struct JarvisUsageArea: View {
     }
 
     private var periodSelector: some View {
-            JarvisPeriodSelector(
-                title: text(.usageRangeLabel),
-                identifierPrefix: "usage.range",
-                items: JarvisUsagePeriod.allCases.map { JarvisTabItem(tag: $0, title: text($0.localizationKey), identifier: "usage.range.\($0.rawValue)") },
-                selection: $period
-            )
+        JarvisPeriodSelector(
+            title: text(.usageRangeLabel),
+            identifierPrefix: "usage.range",
+            items: JarvisUsagePeriod.selectablePeriods.map { JarvisTabItem(tag: $0, title: text($0.localizationKey), identifier: "usage.range.\($0.rawValue)") },
+            selection: $period
+        )
     }
 
     private func overview(_ summary: JarvisUsageSummary?) -> some View {
-        JarvisInsightsCard(title: text(summary?.usesCost == false ? .usageRecords : .spend)) {
-            periodSelector
+        JarvisInsightsCard {
+            JarvisHeroHeader(text(summary?.usesCost == false ? .usageRecords : .spend)) { periodSelector }
             if let summary {
                 let bucket = selectedBucket(summary)
                 overviewAmount(summary, bucket: bucket)
@@ -348,14 +357,16 @@ struct JarvisUsageArea: View {
     }
 
     private func breakdown(_ summary: JarvisUsageSummary?) -> some View {
-        JarvisInsightsCard(title: text(summary?.usesCost == false ? .usageBreakdown : .costBreakdown)) {
-            JarvisPeriodSelector(
-                title: text(.usageBreakdown),
-                identifierPrefix: "usage.groupBy",
-                items: [JarvisUsageGroupBy.source, .project, .agent].map { JarvisTabItem(tag: $0, title: text($0.localizationKey), identifier: "usage.groupBy.\($0.rawValue)") },
-                selection: $groupBy
-            )
-            .onChange(of: groupBy) { _, _ in selectedSliceID = nil }
+        JarvisInsightsCard {
+            JarvisHeroHeader(text(summary?.usesCost == false ? .usageBreakdown : .cost)) {
+                JarvisPeriodSelector(
+                    title: text(.usageBreakdown),
+                    identifierPrefix: "usage.groupBy",
+                    items: [JarvisUsageGroupBy.source, .project, .agent].map { JarvisTabItem(tag: $0, title: text($0.localizationKey), identifier: "usage.groupBy.\($0.rawValue)") },
+                    selection: $groupBy
+                )
+                .onChange(of: groupBy) { _, _ in selectedSliceID = nil }
+            }
             if let summary {
                 let bucket = selectedBucket(summary)
                 let slices = summary.slices(by: groupBy, in: bucket)

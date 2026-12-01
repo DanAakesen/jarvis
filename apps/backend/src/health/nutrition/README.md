@@ -12,9 +12,12 @@ retain the `daily` namespace.
   occurrence and an idempotency key. The server derives the Copenhagen date,
   and leaves unsupplied macros null. If the save is unconfirmed, retry with the
   same key, occurrence and nutrient values; an exact retry does not add another meal.
-- `health_food` logs an explicit label or saved favourite from the verified
-  current owner message. The model supplies the operation, not the food,
-  amount, owner or operation key. One source message cannot log two meals.
+- Chat and Voice save clear labels from photos, text and saved favourites directly
+  on the requested Copenhagen calendar day. Relative dates use the original request.
+  A day or clock time stated at the end of a simple log command takes precedence over the tool’s proposed occurrence.
+  Estimates show the assumed portion, nutrients and date. Dan can approve in his own
+  words, revise the portion or decline. Approval after midnight keeps the requested
+  meal date. Retrying the same message returns the same meal.
 - `health_food_review` looks up components and handles estimates, corrections
   and deletion. Lookup never writes. For a requested reference-based estimate,
   the server resolves the components and derives the nutrients again; it does

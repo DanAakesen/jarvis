@@ -189,6 +189,9 @@ private final class JarvisRuntimeTestModel: ObservableObject {
                 append(JarvisChatRow(message))
                 recordReplyReceived()
                 return
+            case .continued(let message):
+                append(JarvisChatRow(message))
+                partial = ""
             case .interrupted(let message):
                 var row = JarvisChatRow(message)
                 row.interrupted = true
@@ -406,7 +409,7 @@ struct JarvisRuntimeTestSheet: View {
                     selectedTimestampID = selectedTimestampID == message.id ? nil : message.id
                 }
                 if message.interrupted {
-                    Text(copy(.turnSuperseded)).font(.caption).foregroundStyle(.secondary)
+                    Text(copy(.turnPartial)).font(.caption).foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

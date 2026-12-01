@@ -16,7 +16,7 @@ function setup() {
 }
 
 describe('daily Azure cost report', () => {
-  it('reads both scopes for yesterday in UTC and sends once from 09:00 Copenhagen across concurrent ticks', async () => {
+  it('reads month-to-date costs at both scopes and sends once from 09:00 Copenhagen across concurrent ticks', async () => {
     const t = setup();
     t.time.value = '2026-06-01T06:59:00Z';
     await t.report.tick();
@@ -27,23 +27,52 @@ describe('daily Azure cost report', () => {
     await t.report.tick();
     expect(t.fetcher).toHaveBeenCalledTimes(2);
     expect(t.fetcher.mock.calls[1]?.[0]).toContain('/subscriptions/sub/resourceGroups/rg-jarvis/');
-    expect(JSON.parse(String(t.fetcher.mock.calls[0]?.[1]?.body)).timePeriod).toEqual({
-      from: '2026-05-31T00:00:00Z', to: '2026-05-31T23:59:59Z',
-    });
+    for (const [, request] of t.fetcher.mock.calls) {
+      expect(JSON.parse(String(request?.body))).toMatchObject({
+        type: 'ActualCost', timePeriod: { from: '2026-06-01T00:00:00Z', to: '2026-06-01T07:00:00.000Z' },
+        dataset: { granularity: 'None', aggregation: { totalCost: { function: 'Sum' } } },
+      });
+    }
     expect(t.deliver).toHaveBeenCalledTimes(1);
     const report = t.deliver.mock.calls[0]![1];
     expect(report.text).toMatch(/Subscription: DKK\s24\.00\nrg-jarvis: DKK\s0\.00/u);
     const payload = replyNotificationPayload({
       sessionId: '1', messageId: '2', proactiveText: report.text, subscriptionSummary: report.subscriptionSummary,
     });
-    expect(JSON.parse(payload.toString()).aps.alert).toEqual({ title: 'Azure subscription', body: 'DKK 24.00 · 31 May' });
+    expect(JSON.parse(payload.toString()).aps.alert).toEqual({ title: 'Azure subscription', body: 'DKK 24.00 · June so far' });
+  });
+
+  it('includes earlier posted charges and revisions each day and starts fresh on December 1', async () => {
+    const t = setup();
+    async function run(at: string, expectedStart: string, total: number) {
+      t.time.value = at;
+      t.fetcher.mockResolvedValueOnce(response(total)).mockResolvedValueOnce(response(total / 2));
+      await t.report.tick();
+      for (const [, request] of t.fetcher.mock.calls.slice(-2)) {
+        expect(JSON.parse(String(request?.body)).timePeriod).toEqual({
+          from: expectedStart + 'T00:00:00Z', to: new Date(at).toISOString(),
+        });
+      }
+      const [reportDay, report] = t.deliver.mock.calls.at(-1)!;
+      expect(reportDay).toBe(at.slice(0, 10));
+      const money = (value: number) => 'DKK ' + value.toFixed(2);
+      const chat = report.text.replace(/\u00a0/gu, ' ');
+      expect(chat.split('\n').slice(1)).toEqual([
+        'Subscription: ' + money(total), 'rg-jarvis: ' + money(total / 2),
+      ]);
+      expect(report.subscriptionSummary.replace(/\u00a0/gu, ' ')).toContain(money(total));
+    }
+    await run('2026-11-29T08:00:00Z', '2026-11-01', 120);
+    await run('2026-11-30T08:00:00Z', '2026-11-01', 145);
+    await run('2026-12-01T08:00:00Z', '2026-12-01', 2);
+    expect(t.deliver).toHaveBeenCalledTimes(3);
   });
 
   it('distinguishes missing permission and unposted data from zero spend', async () => {
     const t = setup();
     t.fetcher.mockResolvedValueOnce(new Response(null, { status: 403 })).mockResolvedValueOnce(new Response(null, { status: 204 }));
     await t.report.tick();
-    expect(t.deliver.mock.calls[0]?.[1].subscriptionSummary).toBe('Billing access unavailable · 28 Nov');
+    expect(t.deliver.mock.calls[0]?.[1].subscriptionSummary).toBe('Billing access unavailable · November so far');
     expect(t.deliver.mock.calls[0]?.[1].text).toContain('No billing data posted yet');
   });
 
@@ -56,7 +85,7 @@ describe('daily Azure cost report', () => {
     t.fetcher.mockRejectedValueOnce(new Error('temporary'));
     t.deliver.mockRejectedValueOnce(new Error('unavailable'));
     await t.report.tick();
-    expect(t.deliver.mock.calls[0]?.[1].subscriptionSummary).toBe('Billing temporarily unavailable · 28 Nov');
+    expect(t.deliver.mock.calls[0]?.[1].subscriptionSummary).toBe('Billing temporarily unavailable · November so far');
     await t.report.tick();
     expect(t.deliver).toHaveBeenCalledTimes(2);
   });

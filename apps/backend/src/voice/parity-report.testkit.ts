@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { failureCopy } from '@jarvis/contracts';
-import { voiceChannelNote } from '../pi/prompt.js';
+import { chatSteeringNote, voiceChannelNote } from '../pi/prompt.js';
 import { messageRefs } from './parity-memory-store.testkit.js';
 import type { ChatTurn, ParityWorld, VoiceCall } from './parity-world.testkit.js';
 
@@ -74,6 +74,7 @@ export function describeInput(text: string | undefined, kind: 'turn' | 'follow_u
   const capability = raw.includes(capabilityMarker);
   const voiceNote = raw.includes(voiceChannelNote);
   let body = raw.replace(/jt-[A-Za-z0-9_-]{22}/gu, 'jt-<turn>');
+  body = body.replace(chatSteeringNote + '\n\n', '');
   if (voiceNote) body = body.replace(`${voiceChannelNote}\n\n`, '');
   body = body.replace(`${blocks.persona}\n\n${blocks.situation}\n\n`, '');
   if (capability) {

@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { SystemHealth, SystemHealthComponent, SystemStatusValue, WorkStatus } from '@jarvis/contracts';
 import { systemSmokeCheckIds } from '@jarvis/contracts';
+import { isRuntimeService } from '../system-status.js';
 import { JARVIS_REPOSITORY } from '../factory/project-context.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
 
@@ -93,9 +94,7 @@ export async function getSystemHealth(app: FastifyInstance, signal: AbortSignal,
     const status = statusValue(entry?.status);
     const detail = !entry ? 'No verified cached check is available.' :
       entry.details?.configured === false ? 'Component is not configured.' :
-      entry.details?.healthProbe === 'not_run' ? 'Runner health has not been probed.' :
-      entry.details?.runtimeProbe === 'not_run' ? 'No recent runtime check has completed.' :
-      entry.details?.runtimeProbe === 'stale' ? 'The last runtime check is stale.' :
+      entry.details?.reason === 'status_history_unavailable' ? 'Service status history could not be read or saved.' :
       entry.details?.reason === 'embedding_request_failed' ? 'The latest embedding request failed.' :
       entry.details?.deploymentAvailable === false ? 'Required model deployment is unavailable.' :
       entry.details?.catalogue === 'fallback' ? 'Model catalogue is using fallback configuration.' :
@@ -106,10 +105,11 @@ export async function getSystemHealth(app: FastifyInstance, signal: AbortSignal,
       id === 'last_error' && status !== 'ok' ? 'A recent HTTP server error was recorded.' :
       id === 'last_error' && typeof entry.details?.occurredAt === 'string'
         ? 'Only an older historical HTTP server error is recorded.' :
+      status === 'ok' && isRuntimeService(id) ? 'No service failure is reported.' :
       status === 'ok' ? 'Cached component check passed.' :
       status === 'down' ? 'Cached component check failed.' : 'Cached component check reports reduced availability.';
     add(id, status, detail, entry?.checkedAt, [],
-      entry?.details?.runtimeProbe === 'runtime' ? 15 * 60_000 : true);
+      !isRuntimeService(id));
   }
   for (const id of systemSmokeCheckIds) {
     const entry = snapshot?.smoke?.entries.find((item) => item.id === id);

@@ -18,6 +18,8 @@
 "insights.daysAgo" = "%d d ago";
 "insights.currencyUnit" = "DKK";
 "insights.usageRange7" = "7 d";
+"insights.usageRangeCurrentMonth" = "Current month";
+"insights.usageRangeLastMonth" = "Last month";
 "insights.usageRange30" = "30 d";
 "insights.usageRange90" = "90 d";
 "insights.usageRangeAll" = "All";
@@ -69,7 +71,7 @@
 "insights.statusFilterLabel" = "Filter";
 "insights.statusChecked" = "Checked %@";
 "insights.statusStale" = "Stale";
-"insights.statusOk" = "OK";
+"insights.statusOk" = "Working";
 "insights.statusDegraded" = "Degraded";
 "insights.statusDown" = "Failing";
 "insights.statusUnknown" = "Unknown";
@@ -79,10 +81,6 @@
 "insights.statusIssueCount" = "%d reported issues";
 "insights.statusCheckDetails" = "Check details";
 "insights.statusAwaitingResults" = "Awaiting check results";
-"insights.statusLastFailed" = "Last check failed";
-"insights.statusLastDegraded" = "Last check degraded";
-"insights.statusNoRecentResult" = "No recent result";
-"insights.statusNotChecked" = "Not checked yet";
 "insights.statusPartial" = "Showing the last known status";
 "insights.statusCheckDatabase" = "SQL database";
 "insights.statusCheckChat" = "Foundry chat";
@@ -100,9 +98,6 @@
 "insights.statusReasonNoDeployment" = "No deployment for this capability was found in the live model catalogue.";
 "insights.statusReasonDeploymentListed" = "A compatible deployment is listed, but this check did not run a model request.";
 "insights.statusReasonDeploymentUnconfirmed" = "The required model deployment could not be confirmed.";
-"insights.statusReasonRunnerNotProbed" = "The runner is configured and has no recorded check in this process.";
-"insights.statusReasonRuntimeStale" = "The last result is outside the 15-minute window.";
-"insights.statusReasonPiNotProbed" = "Jarvis is configured, but this capability has no recent result.";
 "insights.statusReasonPiFailed" = "The latest Jarvis request failed.";
 "insights.statusReasonEmbeddingFailed" = "The latest Foundry embedding request failed; vault coverage may be incomplete.";
 "insights.statusReasonPiBudgetExhausted" = "Jarvis couldn't handle the latest request because the monthly limit was reached.";
@@ -117,6 +112,7 @@
 "insights.statusReasonVaultSyncStale" = "The last successful sync is not fresh.";
 "insights.statusReasonVaultEmpty" = "The vault index has no content chunks.";
 "insights.statusReasonBridgeDisconnected" = "The PC bridge was disconnected.";
+"insights.statusReasonHistoryUnavailable" = "The service status record is unavailable.";
 "insights.statusReasonNotEstablished" = "This check does not establish runtime health.";
 "insights.statusReasonFailed" = "The check failed; no further reason was reported.";
 "insights.statusReasonDegraded" = "The check reports degraded status.";
@@ -323,7 +319,7 @@
 "insights.unconfirmedChecks" = "Unconfirmed";
 "insights.maintenance" = "Maintenance";
 "insights.spend" = "Spend";
-"insights.costBreakdown" = "Cost breakdown";
+"insights.cost" = "Cost";
 "insights.resources" = "Resources";
 "insights.factoryTasks" = "Factory tasks";
 "insights.findingsTitle" = "Findings";

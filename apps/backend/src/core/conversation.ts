@@ -221,9 +221,9 @@ interface ActiveChatTurn {
   phase: 'model' | 'tools' | 'finishing';
   consumedThrough: string;
   roundController: AbortController | null;
+  steeringWrites: Promise<void>;
+  readonly pendingFollowUps: ConversationSteeringMessage[];
 }
-
-const maxSteeringMessages = 100;
 
 function validId(value: string): boolean {
   return /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maxSqlBigInt;
@@ -710,6 +710,8 @@ return {
         phase: 'model',
         consumedThrough: '',
         roundController: null,
+        steeringWrites: Promise.resolve(),
+        pendingFollowUps: [],
       };
       activeTurns.set(sessionId, activeTurn);
       if (request.body.sharedScreenContext !== undefined) {
@@ -825,6 +827,7 @@ return {
             let agentIterator: AsyncIterator<ConversationAgentChunk> | undefined;
             let interrupted = false;
             let receiptFailure: PiGatewayError | undefined;
+            let activationFailure: Error | undefined;
             let invitationId: string | undefined;
             let foodResult: string | undefined;
             const invitations: string[] = [];
@@ -938,6 +941,8 @@ return {
               else if (error instanceof PiGatewayError && error.receipt) {
                 receiptFailure = error;
                 partial = error.receipt;
+              } else if (piRequested) {
+                activationFailure = error instanceof Error ? error : new Error('PI activation failed');
               } else throw error;
             } finally {
               unsubscribeInvitation();
@@ -946,43 +951,24 @@ return {
 
             if (controller.signal.aborted) break;
             activeTurn.phase = 'finishing';
-            const steeringMessages: readonly ConversationSteeringMessage[] = await store.getDanMessagesAfter({
-              sessionId,
-              after: activeTurn.consumedThrough,
-              limit: maxSteeringMessages,
-            });
-            if (steeringMessages.length > 0) {
-              const partialBlocks = app.chatBlocks.take(sessionId);
-              const partialMessage = partial.trim()
-                ? await store.addMessage({
-                  sessionId,
-                  role: 'jarvis',
-                  text: partial,
-                  model: null,
-                  interrupted: true,
-                  ...(partialBlocks.length > 0 ? { blocks: partialBlocks } : {}),
-                })
-                : null;
-              if (partialMessage) yield streamEvent('interrupted', { ...partialMessage, interrupted: true });
-              else yield streamEvent('superseded', { messageId: turnMessageId });
-              const latest = steeringMessages.at(-1)!;
-              activeTurn.consumedThrough = latest.id;
-              turnMessageId = latest.id;
-              turnText = latest.text;
-              isSteering = true;
-              activeTurn.roundController = null;
-              continue;
+            await activeTurn.steeringWrites;
+            if (controller.signal.aborted) break;
+            // Each owner message needs its own activation. Tools verify and deduplicate writes against that message ID.
+            const nextFollowUp = piRequested ? activeTurn.pendingFollowUps.shift() : (await store.getDanMessagesAfter({
+              sessionId, after: activeTurn.consumedThrough, limit: 1,
+            }))[0];
+            if (activationFailure) {
+              if (!nextFollowUp) throw activationFailure;
+              // Keep the failure in the transcript. Each admitted follow-up can still run independently.
+              request.log.warn({ code: activationFailure instanceof PiGatewayError ? activationFailure.code : 'pi_failed' }, 'conversation.reply_failed');
+              partial = activationFailure instanceof PiGatewayError ? activationFailure.userMessage : failureCopy.cut_off.chat;
+              interrupted = true;
             }
-
-            if (interrupted) {
-              throw new Error('Chat turn was interrupted without a steering message');
-            }
-            if (foodResult && !receiptFailure) {
+            if (foodResult && !receiptFailure && !activationFailure) {
               const presented = presentNutritionList(partial, foodResult);
               if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
               partial = presented;
             }
-            if (!partial.trim()) throw new EmptyReplyError();
             if (!isSteering && visualContext) {
               const metadata = { ...persistedVisualContext(visualContext),
                 ...(visualResult?.visualPath === 'caption' && visualResult.description
@@ -994,6 +980,32 @@ return {
                 sessionId, messageId: userMessage.id, visualContext: metadata,
               });
             }
+            if (nextFollowUp) {
+              activeTurn.phase = 'model';
+              const partialBlocks = app.chatBlocks.take(sessionId);
+              const partialMessage = partial.trim() || partialBlocks.length > 0
+                ? await store.addMessage({
+                  sessionId,
+                  role: 'jarvis',
+                  text: partial,
+                  model: piRequested ? 'pi' : null,
+                  interrupted,
+                  ...(partialBlocks.length > 0 ? { blocks: partialBlocks } : {}),
+                })
+                : null;
+              if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
+              activeTurn.consumedThrough = nextFollowUp.id;
+              turnMessageId = nextFollowUp.id;
+              turnText = nextFollowUp.text;
+              isSteering = true;
+              activeTurn.roundController = null;
+              continue;
+            }
+
+            if (interrupted) {
+              throw new Error('Chat turn was interrupted without a steering message');
+            }
+            if (!partial.trim()) throw new EmptyReplyError();
             const replyBlocks = app.chatBlocks.take(sessionId);
             if (app.replyNotificationsEnabled) {
               await app.awaitReplyNotificationApproval(turnMessageId);
@@ -1122,27 +1134,29 @@ return {
       const text = request.body.text.trim();
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
       const activeTurn = activeTurns.get(sessionId);
-      if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing') {
+      const target = request.headers['x-jarvis-turn-id'];
+      if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing' ||
+          (target !== undefined && target !== activeTurn.rootMessageId)) {
         return reply.code(409).send({ error: 'No active chat turn to steer' });
       }
-      const message = await store.addMessage({
-        sessionId,
-        role: 'dan',
-        text,
-        model: null,
+      // Register the write before yielding so a response finishing concurrently waits for admitted steering.
+      const write = activeTurn.steeringWrites.then(async () => {
+        const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null });
+        if (!saved) return null;
+        const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
+          saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),
+        );
+        if (!activeTurn.runtimeTest) {
+          if (!handled) activeTurn.pendingFollowUps.push(saved);
+        } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {
+          if (handled) activeTurn.consumedThrough = saved.id;
+          else if (activeTurn.phase === 'model') activeTurn.roundController?.abort();
+        }
+        return saved;
       });
+      activeTurn.steeringWrites = write.then(() => {}, () => {});
+      const message = await write;
       if (!message) return reply.code(404).send({ error: 'Active chat session not found' });
-      const foodReplyHandled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
-        message, approvalDeciderFor(request), AbortSignal.timeout(10_000),
-      );
-      if (activeTurns.get(sessionId) !== activeTurn || BigInt(message.id) <= BigInt(activeTurn.consumedThrough)) {
-        return reply.code(202).send(message);
-      }
-      if (foodReplyHandled) {
-        activeTurn.consumedThrough = message.id;
-        return reply.code(202).send(message);
-      }
-      if (activeTurn.phase === 'model') activeTurn.roundController?.abort();
       return reply.code(202).send(message);
     });
 

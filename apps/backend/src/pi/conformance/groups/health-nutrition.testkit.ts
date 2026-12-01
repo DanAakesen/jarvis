@@ -15,7 +15,7 @@ type Row = Record<string, unknown>;
 
 /** The methods the health tools call on the owner's nutrition store; the fake implements exactly these, with the production rules. */
 export type NutritionPort = Pick<NutritionStore, 'log' | 'correct' | 'remove' | 'intake' | 'history' | 'days' | 'feedback' | 'preferences' | 'disliked' | 'suggestions'
-  | 'favorite' | 'findFavorite' | 'lookupSaved' | 'favorites' | 'favoriteRecords' | 'savePlan' | 'plans' | 'planRecord' | 'findPlan' | 'removePlan'>;
+  | 'stageEstimate' | 'pendingEstimate' | 'resolveEstimate' | 'favorite' | 'findFavorite' | 'lookupSaved' | 'favorites' | 'favoriteRecords' | 'savePlan' | 'plans' | 'planRecord' | 'findPlan' | 'removePlan'>;
 
 const clone = <T>(value: T): T => structuredClone(value);
 const dateOf = (value: unknown) => value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10);
@@ -59,16 +59,43 @@ export class FakeNutrition implements NutritionPort {
 
   constructor(private readonly context: ConformanceContext, private readonly changes: HealthChangeSink, private readonly now: () => string = () => new Date().toISOString()) {}
 
-  private drafts = new Map<string, { messageId: string; proposedAt: Date; meal: MealInput }>();
+  private drafts = new Map<string, { messageId: string; proposedAt: Date; meal: MealInput;
+    decision: 'approve' | 'decline' | null; replyId: string | null }>();
 
   async stageEstimate(session: string, messageId: string, meal: MealInput) {
     const previous = this.drafts.get(session);
-    if (previous && BigInt(previous.messageId) > BigInt(messageId)) throw new ToolRefusal('A newer food estimate is already pending.');
-    if (previous?.messageId !== messageId) this.drafts.set(session, { messageId, proposedAt: new Date(this.now()), meal: clone(meal) });
+    if (previous && (BigInt(previous.messageId) > BigInt(messageId) || (previous.decision &&
+        (previous.messageId === messageId || BigInt(previous.replyId!) > BigInt(messageId))))) {
+      throw new ToolRefusal('A newer food proposal or decision exists.');
+    }
+    if (previous?.messageId !== messageId) this.drafts.set(session, {
+      messageId, proposedAt: new Date(this.now()), meal: clone(meal), decision: null, replyId: null,
+    });
     return clone(this.drafts.get(session)!.meal);
   }
 
-  async pendingEstimate(session: string) { return clone(this.drafts.get(session) ?? null); }
+  async pendingEstimate(session: string, replyId: string, signal: AbortSignal, includeDeclinedForRevision = false) {
+    signal.throwIfAborted();
+    const draft = this.drafts.get(session);
+    if (!draft) return null;
+    const mayRevise = includeDeclinedForRevision && draft.decision === 'decline' && BigInt(draft.replyId!) < BigInt(replyId);
+    return !draft.decision || draft.replyId === replyId || mayRevise ? clone(draft) : null;
+  }
+
+  async resolveEstimate(session: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal) {
+    signal.throwIfAborted();
+    const draft = this.drafts.get(session);
+    if (!draft || draft.messageId !== messageId || BigInt(replyId) <= BigInt(messageId) ||
+        (draft.decision && (draft.decision !== decision || draft.replyId !== replyId))) {
+      throw new ToolRefusal('The food estimate or owner reply has changed. Nothing new was saved.');
+    }
+    const row = decision === 'approve' ? this.logMeal(draft.meal, {
+      intent: 'log-intake', explicit: true, proposalRequired: true, estimateAccepted: true,
+    }, signal) : null;
+    draft.decision = decision;
+    draft.replyId = replyId;
+    return row;
+  }
 
   private published(source: 'daily.nutrition.meals' | 'daily.nutrition.favorites' | 'daily.nutrition.plans') {
     this.changes.publish({ owner: this.context.owner, sources: [source as never] });
@@ -114,6 +141,10 @@ export class FakeNutrition implements NutritionPort {
   // ---- Meals ---------------------------------------------------------------------------------------------------------------
 
   async log(input: MealInput, authority: IntakeAuthority, signal: AbortSignal): Promise<Row> {
+    return this.logMeal(input, authority, signal);
+  }
+
+  private logMeal(input: MealInput, authority: IntakeAuthority, signal: AbortSignal): Row {
     signal.throwIfAborted();
     writeMeal(input, this.now()); input = clone(input); authorizeIntake(input, authority);
     if (authority.favorite) {

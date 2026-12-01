@@ -228,6 +228,20 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
                 "line": tasks.count + 1, "heading": NSNull(), "version": String(repeating: "a", count: 64)]
             tasks.append(item)
             return try json(item.merging(["commit": String(repeating: "b", count: 40)]) { _, new in new })
+        case (.put, "/api/vault/tasks"):
+            guard let index = tasks.firstIndex(where: { ($0["path"] as? String) == (body["path"] as? String) && ($0["line"] as? Int) == (body["line"] as? Int) }),
+                  tasks[index]["version"] as? String == body["version"] as? String,
+                  tasks[index]["text"] as? String == body["text"] as? String else {
+                return try json(["error": "Synthetic task conflict"], status: 409)
+            }
+            tasks[index]["text"] = body["newText"]
+            tasks[index]["dueDate"] = body["due"]
+            tasks[index]["dueTime"] = body["time"]
+            tasks[index]["priority"] = body["priority"]
+            if let scope = body["scope"] { tasks[index]["scope"] = scope }
+            tasks[index]["version"] = tasks[index]["version"] as? String == String(repeating: "b", count: 64)
+                ? String(repeating: "c", count: 64) : String(repeating: "b", count: 64)
+            return try json(tasks[index].merging(["commit": String(repeating: "b", count: 40)]) { _, new in new })
         case (.patch, "/api/vault/tasks"):
             guard let index = tasks.firstIndex(where: { ($0["path"] as? String) == (body["path"] as? String) && ($0["line"] as? Int) == (body["line"] as? Int) }) else {
                 return try json(["error": "Synthetic task conflict"], status: 409)

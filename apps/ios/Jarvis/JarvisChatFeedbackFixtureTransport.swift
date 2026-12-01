@@ -37,6 +37,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         guard Self.isEnabled else { return try await base.send(request) }
+        if let artifact = JarvisChatBlockFixture.htmlArtifact(for: request.url) {
+            return try json(artifact)
+        }
         switch request.url.path {
         case "/api/conversation/attachments" where JarvisChatPhotoFixture.isEnabled:
             guard let body = request.body, let upload = JarvisChatPhotoFixture.upload(body) else {
@@ -72,10 +75,9 @@ actor JarvisChatFeedbackFixtureTransport: HTTPTransport {
             let body = try JSONSerialization.jsonObject(with: request.body!) as! [String: Any]
             let saved = message(id: "43", role: "dan", text: body["text"] as! String)
             history.append(saved)
-            var partial = message(id: "44", role: "jarvis", text: "I’m checking the last result.")
-            partial["interrupted"] = true
-            history.append(partial)
-            turn?.yield(event("interrupted", partial))
+            let result = message(id: "44", role: "jarvis", text: "I checked the last result.")
+            history.append(result)
+            turn?.yield(event("continued", result))
             return try json(saved, status: 202)
         default: return try await base.send(request)
         }

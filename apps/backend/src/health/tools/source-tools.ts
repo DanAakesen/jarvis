@@ -38,7 +38,7 @@ const continuationSchema = {
 };
 const shiftDate = (date: string, days: number) => new Date(Date.parse(date) + days * 86_400_000).toISOString().slice(0, 10);
 function historyScope(input: Input, now: number, source: HistoryContinuation['source']) {
-  const requestedPeriod = range(input, now, 3_652_059);
+  const requestedPeriod = range(input, now, 3_652_059, source === 'nutrition');
   let continuation: HistoryContinuation | undefined;
   if (input.continuation !== undefined) {
     const value = toolInput(input.continuation, ['source', 'startDate', 'endDate', 'windowStartDate', 'cursors']);
@@ -107,13 +107,13 @@ const inputDate = (value: unknown) => {
 const copenhagenToday = (now: number) => new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit',
 }).format(new Date(now));
-function range(input: Input, now: number, maximumDays: number) {
+function range(input: Input, now: number, maximumDays: number, allowFuture = false) {
   const today = copenhagenToday(now);
   const startDate = input.startDate === undefined ? new Date(Date.parse(`${today}T00:00:00Z`) - 29 * 86_400_000).toISOString().slice(0, 10) : inputDate(input.startDate);
   const endDate = input.endDate === undefined ? today : inputDate(input.endDate);
-  if ((input.startDate === undefined) !== (input.endDate === undefined) || startDate > endDate || endDate > today ||
+  if ((input.startDate === undefined) !== (input.endDate === undefined) || startDate > endDate || (!allowFuture && endDate > today) ||
       Date.parse(endDate) - Date.parse(startDate) > (maximumDays - 1) * 86_400_000) {
-    throw new ToolRefusal(`Use a valid inclusive Europe/Copenhagen range of at most ${maximumDays} days, ending no later than today.`);
+    throw new ToolRefusal(`Use a valid inclusive Europe/Copenhagen range of at most ${maximumDays} days.`);
   }
   return { startDate, endDate, timeZone: 'Europe/Copenhagen' as const };
 }
@@ -201,7 +201,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       };
     });
   const nutritionHistoryTool = readTool('health_nutrition_history',
-    'Read canonical named meals, exact occurrence/date, nutrients, provenance, revision and deletion state from the owner-scoped nutrition store. Traverse any valid non-future range in bounded keyset pages using coverage.continuation and the same explicit dates. Meal creation order and date filters remain unchanged. Health nutrient observations are not named meals.',
+    'Read canonical named meals, exact occurrence/date, nutrients, provenance, revision and deletion state from the owner-scoped nutrition store. Traverse any valid date range in bounded keyset pages using coverage.continuation and the same explicit dates. Meal creation order and date filters remain unchanged. Health nutrient observations are not named meals.',
     schema({ ...rangeProperties, limit: { type: 'integer', minimum: 1, maximum: 100 }, continuation: continuationSchema }), async (raw, request, signal) => {
       const input = toolInput(raw, ['startDate', 'endDate', 'limit', 'continuation']);
       const { requestedPeriod, period, cursors } = historyScope(input, now(), 'nutrition');
@@ -222,7 +222,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     'Analyze retained named-meal totals over at most 366 Europe/Copenhagen dates. Per-day, weekly and monthly series report only known nutrient values; unknown values stay null and partial totals are labelled lower bounds. Recovery dates are excluded. Not an estimate or a complete-source claim.',
     schema({ ...rangeProperties, granularity: { type: 'string', enum: ['auto', 'day', 'week', 'month'] } }), async (raw, request, signal) => {
       const input = toolInput(raw, ['startDate', 'endDate', 'granularity']);
-      const period = range(input, now(), 366);
+      const period = range(input, now(), 366, true);
       const granularity = input.granularity ?? 'auto';
       if (!['auto', 'day', 'week', 'month'].includes(String(granularity))) throw new ToolRefusal('Choose auto, day, week or month granularity.');
       const store = nutrition(request);

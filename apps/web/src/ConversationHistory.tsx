@@ -368,6 +368,8 @@ export function ConversationHistory({
   useEffect(() => { writeDraft(draft); }, [draft]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
   const turnController = useRef<AbortController | null>(null);
+  const steeringWrite = useRef(Promise.resolve());
+  const turnRoot = useRef<string | null>(null);
   const turnSession = useRef<ChatSession | null>(null);
 
   useEffect(() => () => { turnController.current?.abort(); }, []);
@@ -792,11 +794,18 @@ export function ConversationHistory({
     revealHistory();
     const queued: QueuedMessage = { id: ++nextQueueId.current, text, ...(files.length ? { attachments: files } : {}) };
     const activeSession = turnSession.current;
+    const rootId = turnRoot.current;
     // Steering carries text only, so a message with files waits in the queue instead.
     const visualRequest = cameraRequest || screenRequest || (screenShare?.sharing && isSharedBrowserRequest(text));
-    if (sending && !queueOnly && activeSession && files.length === 0 && !visualRequest) {
+    if (sending && !queueOnly && activeSession && rootId && files.length === 0 && !visualRequest) {
       setSteering(true);
-      void steerChatTurn(tokenProvider, config, activeSession, text).then((message) => {
+      const target = turnController.current;
+      steeringWrite.current = steeringWrite.current.then(async () => {
+        if (target !== turnController.current) {
+          setQueue((current) => [...current, queued]);
+          return;
+        }
+        const message = await steerChatTurn(tokenProvider, config, activeSession, text, rootId);
         setMessages((current) => mergeMessages(current, [asHistoryMessage(message)]));
       }).catch((reason: unknown) => {
         setSteering(false);
@@ -837,6 +846,7 @@ export function ConversationHistory({
     const queuedFiles = queued.attachments ?? [];
     const controller = new AbortController();
     turnController.current = controller;
+    turnRoot.current = queued.recovery?.messageId ?? null;
     turnSession.current = null;
     turnInFlight.current = true;
     setSending(true);
@@ -893,6 +903,7 @@ export function ConversationHistory({
         (message) => {
           userMessageSaved = true;
           messageId = message.id;
+          turnRoot.current = message.id;
           setActiveMessage(null);
           setMessages((current) => current.some(saved => saved.id === message.id) ? current
             : mergeMessages(current, [asHistoryMessage(message, queuedFiles)]));
@@ -907,13 +918,13 @@ export function ConversationHistory({
         contextForTurn,
         sharedContextForTurn,
         controller.signal,
-        (message) => {
+        (message, interrupted) => {
           partialReply = '';
           acknowledgment = '';
           setStreamedAcknowledgment('');
           setMessages((current) => mergeMessages(current, [{
             ...asHistoryMessage(message),
-            interrupted: true,
+            interrupted,
           }]));
           setStreamedText('');
           setSteering(false);
@@ -966,6 +977,7 @@ export function ConversationHistory({
 
     } finally {
       turnController.current = null;
+      turnRoot.current = null;
       turnSession.current = null;
       setActiveMessage(null);
       setFoodInvitation(null);

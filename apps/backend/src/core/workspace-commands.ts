@@ -15,7 +15,7 @@ import {
   type GeneratedView,
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
-import { archiveVoiceWindow, voiceWindowTurn } from './chat-blocks.js';
+import { archiveVoiceWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
 import { appleMapsGuidance, generatedViewValidationOptions } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isJarvisToolCall } from './tool-origin.js';
@@ -207,7 +207,7 @@ export class WorkspaceCommandBroker {
       record.archive ??= archiveVoiceWindow(turn, 'viewId' in command ? command.viewId : command.commandId, command.view)
         .catch(() => {
           delete record.archive;
-          throw new ToolFailure('Window displayed. Saving it in Chat could not be confirmed.', { outcomeUnknown: true });
+          throw new VoiceWindowArchiveFailure();
         });
       await record.archive;
     }

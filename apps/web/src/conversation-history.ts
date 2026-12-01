@@ -212,6 +212,7 @@ const preacceptChatMessages: ReadonlySet<string> = new Set([
   'Chat is unavailable until the Jarvis agent is configured', 'Conversation storage unavailable',
   'The selected test runtime is unavailable. No other runtime was used.', 'Test conversation storage is unavailable.',
   'Active chat session not found', 'Session is not a chat session', 'Message text cannot be empty',
+  'No active chat turn to steer',
   failureCopy.still_answering.chat, 'Too many recent replies. Try again shortly.',
   'Conversation attachments are unavailable.', 'One or more attachments are unavailable.',
   'This visual turn has already been received', 'Runtime tests require a new chat conversation.',
@@ -236,6 +237,7 @@ async function chatResponse(
   accept = 'application/json',
   onDeliveryUncertain?: () => void,
   signal?: AbortSignal,
+  turnId?: string,
 ): Promise<Response> {
   if (!config.backendUrl) throw new ChatTurnError('Chat unavailable. Try again.', undefined, 'not_accepted');
   let token: string;
@@ -253,6 +255,7 @@ async function chatResponse(
       headers: {
         Authorization: `${bearerScheme} ${token}`,
         Accept: accept,
+        ...(turnId ? { 'X-Jarvis-Turn-Id': turnId } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -379,7 +382,7 @@ export async function sendChatTurn(
   screenContext?: string,
   sharedScreenContext?: { screenDescription: string; sharedWindowTitle?: string },
   signal?: AbortSignal,
-  onInterrupted?: (message: ChatMessage) => void,
+  onIntermediateReply?: (message: ChatMessage, interrupted: boolean) => void,
   attachmentIds?: readonly string[],
   visualContext?: VisualTurnContext,
   onAcknowledgment?: (text: string) => void,
@@ -463,9 +466,9 @@ export async function sendChatTurn(
         onFoodInvitation?.(Date.parse(payload.expiresAt) > Date.now()
           ? { id: payload.id, summary: payload.summary, expiresAt: payload.expiresAt } : null);
       }
-    } else if (event.event === 'interrupted') {
+    } else if (event.event === 'continued' || event.event === 'interrupted') {
       if (!isChatMessage(payload, 'jarvis', session.id)) throw new Error(clientFailureCopy.unreadable_reply.chat);
-      onInterrupted?.(chatMessageResult(payload));
+      onIntermediateReply?.(chatMessageResult(payload), event.event === 'interrupted');
     } else if (event.event === 'done') {
       if (!isChatMessage(payload, 'jarvis', session.id)) throw new Error(clientFailureCopy.unreadable_reply.chat);
       assistantMessage = chatMessageResult(payload);
@@ -542,6 +545,7 @@ export async function steerChatTurn(
   config: PublicConfig,
   session: ChatSession,
   text: string,
+  turnId: string,
   signal?: AbortSignal,
 ): Promise<SteeringMessage> {
   const response = await chatResponse(
@@ -552,6 +556,7 @@ export async function steerChatTurn(
     'application/json',
     undefined,
     signal,
+    turnId,
   );
   let value: unknown;
   try { value = await response.json(); } catch {

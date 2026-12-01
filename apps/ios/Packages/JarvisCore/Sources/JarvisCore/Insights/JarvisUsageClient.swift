@@ -1,28 +1,31 @@
 import Foundation
 
 public enum JarvisUsagePeriod: String, CaseIterable, Identifiable, Sendable {
+    case currentMonth = "current_month"
+    case lastMonth = "last_month"
     case sevenDays = "7d"
     case thirtyDays = "30d"
     case ninetyDays = "90d"
     case all
 
-    public static let `default` = JarvisUsagePeriod.thirtyDays
+    public static let selectablePeriods: [Self] = [.currentMonth, .lastMonth, .all]
+    public static let `default` = JarvisUsagePeriod.currentMonth
 
     public var id: String { rawValue }
 
-    /// Days covered by a fixed range; `nil` for "all".
+    /// Days covered by a legacy rolling range.
     public var days: Int? {
         switch self {
         case .sevenDays: 7
         case .thirtyDays: 30
         case .ninetyDays: 90
-        case .all: nil
+        case .currentMonth, .lastMonth, .all: nil
         }
     }
 
     public var bucketKind: JarvisUsageBucketKind {
         switch self {
-        case .sevenDays, .thirtyDays: .day
+        case .currentMonth, .lastMonth, .sevenDays, .thirtyDays: .day
         case .ninetyDays: .week
         case .all: .month
         }
@@ -30,6 +33,8 @@ public enum JarvisUsagePeriod: String, CaseIterable, Identifiable, Sendable {
 
     public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
+        case .currentMonth: .usageRangeCurrentMonth
+        case .lastMonth: .usageRangeLastMonth
         case .sevenDays: .usageRange7
         case .thirtyDays: .usageRange30
         case .ninetyDays: .usageRange90
@@ -427,9 +432,9 @@ public struct JarvisUsageSummary: Equatable, Sendable {
         var ranges: [(String, String)] = []
         switch period.bucketKind {
         case .day, .week:
-            let fallback = calendar.date(byAdding: .day, value: -((period.days ?? 30) - 1), to: end) ?? end
-            // The backend uses a rolling interval; its first partial day/week still contributes to the total.
-            let first = report.from.flatMap(JarvisInsightsDates.parse) ?? fallback
+            let first = report.from.flatMap(JarvisInsightsDates.parse)
+                ?? period.days.flatMap { calendar.date(byAdding: .day, value: 1 - $0, to: end) }
+                ?? calendar.dateInterval(of: .month, for: end)?.start ?? end
             let unit: Calendar.Component = period.bucketKind == .day ? .day : .weekOfYear
             guard var cursor = calendar.dateInterval(of: unit, for: first)?.start,
                   let lastStart = calendar.dateInterval(of: unit, for: end)?.start else { return [] }
@@ -445,35 +450,37 @@ public struct JarvisUsageSummary: Equatable, Sendable {
                 ?? report.entries.compactMap { JarvisInsightsDates.parse($0.at) }.min() ?? end
             guard let firstMonth = calendar.dateInterval(of: .month, for: earliest)?.start,
                   let lastMonth = calendar.dateInterval(of: .month, for: end)?.start else { return [] }
-            let boundedStart = calendar.date(byAdding: .month, value: -(maximumBuckets - 1), to: lastMonth) ?? firstMonth
-            var cursor = max(firstMonth, boundedStart)
-            while cursor <= lastMonth, ranges.count < maximumBuckets {
+            var cursor = firstMonth
+            while cursor <= lastMonth {
                 guard let interval = calendar.dateInterval(of: .month, for: cursor),
                       let last = calendar.date(byAdding: .day, value: -1, to: interval.end) else { break }
-                // Coalesce older history into the first labelled range, preserving the chart/hero total.
-                let start = ranges.isEmpty ? firstMonth : interval.start
-                ranges.append((utcDayKey(start), utcDayKey(last)))
+                ranges.append((utcDayKey(interval.start), utcDayKey(last)))
                 cursor = interval.end
             }
         }
-        var values = [Double](repeating: 0, count: ranges.count)
-        func add(_ value: Double, on key: String) {
-            if let index = ranges.firstIndex(where: { key >= $0.0 && key <= $0.1 }) {
-                values[index] += value
-            }
-        }
+        var values: [String: Double] = [:]
         if let costTotals {
             for total in costTotals {
-                add(total.dkk, on: period == .all ? total.period + "-01" : total.period)
+                values[total.period, default: 0] += total.dkk
             }
         } else {
             for entry in report.entries {
                 guard let date = JarvisInsightsDates.parse(entry.at) else { continue }
-                add(measure(entry, usesCost: usesCost), on: utcDayKey(date))
+                let day = utcDayKey(date)
+                let key = period == .all ? String(day.prefix(7)) : day
+                values[key, default: 0] += measure(entry, usesCost: usesCost)
             }
         }
-        return ranges.enumerated().map {
-            JarvisUsageBucket(startKey: $1.0, endKey: $1.1, kind: period.bucketKind, value: values[$0])
+        return ranges.map { start, end in
+            let value: Double
+            switch period.bucketKind {
+            case .month: value = values[String(start.prefix(7))] ?? 0
+            case .day: value = values[start] ?? 0
+            case .week: value = values.reduce(0) { sum, entry in
+                sum + (entry.key >= start && entry.key <= end ? entry.value : 0)
+            }
+            }
+            return JarvisUsageBucket(startKey: start, endKey: end, kind: period.bucketKind, value: value)
         }
     }
 }

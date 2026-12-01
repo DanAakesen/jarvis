@@ -7,6 +7,9 @@ import { WorkspaceHtmlArtifactStore } from './workspace-html-artifact-store.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
+import { NutritionStore } from '../health/nutrition/store.js';
+import { prepareMeal } from '../health/nutrition/model.js';
+import { createStatusEvidenceStore } from './status-evidence-store.js';
 import { createPiStore } from './pi-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { createProactiveStore } from './proactive-store.js';
@@ -37,6 +40,82 @@ afterAll(async () => {
       DROP DATABASE [${database}]; END;`);
   }
   await administrator.close();
+});
+
+it('retains the newest service result across store instances and ignores a late older write', async () => {
+  const store = createStatusEvidenceStore(pool);
+  const old = '2026-01-01T10:00:00.000Z';
+  const latest = '2026-01-01T11:00:00.000Z';
+  await Promise.all([
+    store.write({ id: 'runner', status: 'ok', checkedAt: old }),
+    store.write({ id: 'runner', status: 'down', checkedAt: latest, details: { reason: 'research_runner_failed' } }),
+  ]);
+  const reader = createStatusEvidenceStore(pool);
+  expect((await reader.read()).find(row => row.id === 'runner')).toEqual({
+    id: 'runner', checkedAt: latest, status: 'down', details: { reason: 'research_runner_failed' },
+  });
+});
+
+it('atomically decides and replays only the exact pending food estimate for the later owner reply', async () => {
+  const conversations = createConversationStore(pool);
+  const owner = randomUUID();
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const reply = (text: string) => conversations.addMessage({ sessionId: session.id, role: 'dan', text, model: null });
+  const store = NutritionStore.forOwner(pool, owner);
+  const otherReplica = NutritionStore.forOwner(pool, owner);
+  const signal = new AbortController().signal;
+  const meal = (kcal: number) => prepareMeal({ id: randomUUID(), idempotencyKey: randomUUID(),
+    mealName: 'Soup', mealType: null, components: [], energyKcal: kcal, confidence: 'estimate',
+    captureMethod: 'text', provenance: { source: 'jarvis-proposed' } }, new Date().toISOString());
+  const first = meal(300);
+  const request = await reply('Log my soup');
+  await store.stageEstimate(session.id, request.id, first, signal);
+  const decline = await reply('No');
+  await store.resolveEstimate(session.id, request.id, decline.id, 'decline', signal);
+  const later = await reply('OK');
+  await expect(otherReplica.resolveEstimate(session.id, request.id, later.id, 'approve', signal)).rejects.toThrow();
+  expect(await store.pendingEstimate(session.id, later.id, signal)).toBeNull();
+  expect((await store.pendingEstimate(session.id, later.id, signal, true))?.decision).toBe('decline');
+  await expect(store.stageEstimate(session.id, request.id, first, signal)).rejects.toThrow();
+  expect(await store.intake(first.idempotencyKey, signal)).toBeNull();
+
+  const revised = meal(150);
+  const correction = await reply('Use half the portion');
+  await store.stageEstimate(session.id, correction.id, revised, signal);
+  const question = await reply('How much protein?');
+  const approval = await reply('Yes, log the half portion');
+  await expect(store.resolveEstimate(session.id, correction.id, question.id, 'approve', signal)).rejects.toThrow();
+  await expect(store.resolveEstimate(session.id, request.id, approval.id, 'approve', signal)).rejects.toThrow();
+  const receipts = await Promise.all([store, otherReplica].map(replica =>
+    replica.resolveEstimate(session.id, correction.id, approval.id, 'approve', signal)));
+  expect(receipts.map(row => row?.id)).toEqual([revised.id, revised.id]);
+  expect(await store.intake(revised.idempotencyKey, signal)).toMatchObject({ energy_kcal: 150, revision: '1' });
+});
+
+describe('persisted Inbox nudge keys', () => {
+  it('adopts the archived card once across concurrent reviews and preserves owner isolation', async () => {
+    const owner = createProactiveStore(pool, randomUUID());
+    const otherOwner = createProactiveStore(pool, randomUUID());
+    const key = 'inbox:11111111';
+    const legacy = {
+      dedupeKey: key + ':2026-11-10', title: 'Archived nudge', body: 'Weekend', category: 'suggestion' as const,
+      urgency: 'normal' as const, dueAt: null, runId: null, evidence: [],
+    };
+    const archived = await owner.items.upsertFinding(legacy);
+    await owner.items.applyFeedback(archived.id, 'dismiss');
+    await owner.items.upsertFinding({ ...legacy, dedupeKey: key + ':2026-11-11' });
+    const active = await otherOwner.items.upsertFinding(legacy);
+    const stable = { ...legacy, dedupeKey: key, adoptDatedInboxKey: true as const };
+
+    const reviews = await Promise.all([owner.items.upsertFinding(stable), owner.items.upsertFinding(stable)]);
+    for (const result of reviews) expect(result).toMatchObject({ id: archived.id, state: 'dismissed' });
+    const saved = await pool.request().input('id', sql.UniqueIdentifier, archived.id)
+      .query('SELECT dedupe_key FROM dbo.proactive_items WHERE id = @id');
+    expect(saved.recordset).toEqual([{ dedupe_key: key }]);
+    expect(await owner.items.list('all', 50, new Date())).toHaveLength(2);
+    expect(await owner.items.list('open', 50, new Date())).toEqual([]);
+    expect(await otherOwner.items.upsertFinding(stable)).toMatchObject({ id: active.id, state: 'new' });
+  });
 });
 
 describe('conversation blocks in the message store', () => {

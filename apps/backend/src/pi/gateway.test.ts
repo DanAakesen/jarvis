@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
 import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
+import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
 import { buildPiContext, buildPiEnvironment } from './context.js';
 import { failureCopy } from '@jarvis/contracts';
@@ -849,7 +850,7 @@ describe('PI gateway', () => {
     });
 
     it.each([false, true])('preserves the Maps answer after the stream fails (other work uncertain: %s)', async uncertain => {
-      const confirmation = 'Apple Maps found one match. See the attached map.';
+      const confirmation = confirmToolCall('apple_maps', 'ok', { matches: 1, nearest: true, cardDisplay: 'attached' });
       const { run, calls, registry } = setup([call => {
         const grant = registry.resolve(turnOf(call))!;
         grant.results.push({ tool: 'apple_maps', outcome: 'ok' });
@@ -1319,6 +1320,33 @@ describe('PI gateway', () => {
       await run('hi');
       expect(responsesOf(calls)).toHaveLength(1);
       expect(harnessCalls(logs)).toEqual([expect.objectContaining({ classification: 'native', rule: 'final_output' })]);
+    });
+
+    it('keeps tool output with the original activation and opens a fresh grant for each saved follow-up', async () => {
+      const boundTo: string[] = [];
+      const { gateway, registry, calls } = setup([
+        (call) => {
+          boundTo.push(registry.resolve(turnOf(call))!.messageId);
+          return sse(...functionCall('lookup', 'call_1', '{}'), completed(1, 0, 1));
+        },
+        () => sse(delta('I checked the map.'), completed(1, 0, 1)),
+        (call) => {
+          boundTo.push(registry.resolve(turnOf(call))!.messageId);
+          return sse(delta('Found the issue.'), completed(1, 0, 1));
+        },
+        (call) => {
+          boundTo.push(registry.resolve(turnOf(call))!.messageId);
+          return sse(delta('Logged.'), completed(1, 0, 1));
+        },
+      ]);
+      for (const [messageId, text] of [['42', 'Investigate Maps'], ['43', 'Find out'], ['44', 'Log the banana']] as const) {
+        await Array.fromAsync(gateway.stream({ sessionId: '7', messageId, text, steering: messageId !== '42' }, 'Bearer x', new AbortController().signal));
+      }
+      const responses = responsesOf(calls);
+      expect(responses).toHaveLength(4);
+      expect(new Set(responses.map(response => response.body!.conversation)).size).toBe(1);
+      expect(responses[1]!.body!.input).toEqual([expect.objectContaining({ type: 'function_call_output', call_id: 'call_1' })]);
+      expect(boundTo).toEqual(['42', '43', '44']);
     });
 
     it('answers a genuine client-owned function call with exactly one follow-up and bills each round once', async () => {

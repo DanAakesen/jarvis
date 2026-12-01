@@ -26,6 +26,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     @Environment(\.jarvisWorkspaceRuntime) private var runtime
     @Environment(\.openURL) private var openURL
     @State private var notice: String?
+    @State private var visualExpanded = false
 
     private var locale: Locale { language.locale }
 
@@ -110,6 +111,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                     previewImage: nil,
                     artifactVersion: block.artifactVersion,
                     isInlineChat: true,
+                    chatVisualExpanded: visualExpanded,
                     onAction: perform
                 )
             } else {
@@ -136,6 +138,14 @@ struct JarvisChatBlockView<Lead: View>: View {
         JarvisMenuButton(title: text(.blockActions), systemImage: "ellipsis",
                          identifier: "chat.block.menu.\(block.id)", showsBackground: false) {
             Section {
+                if case .view(.htmlApp) = block.content, runtime != nil {
+                    Button {
+                        visualExpanded.toggle()
+                    } label: {
+                        Label(text(visualExpanded ? .blockCollapseVisual : .blockExpandVisual),
+                              systemImage: visualExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    }
+                }
                 if dataTable != nil {
                     Button {
                         showsData.toggle()

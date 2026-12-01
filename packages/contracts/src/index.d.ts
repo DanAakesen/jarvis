@@ -580,7 +580,7 @@ export interface WebResearchResult {
 
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
-export type UsagePeriod = 'today' | '7d' | '30d' | '90d' | 'all';
+export type UsagePeriod = 'today' | '7d' | '30d' | '90d' | 'all' | 'current_month' | 'last_month';
 export type UsageSource = 'sandbox' | 'jarvis_model' | 'voice' | 'codex' | 'copilot';
 export type UsageMetric = 'minutes' | 'input_tokens' | 'output_tokens' | 'turns' | 'premium_requests' | 'screen_frames';
 

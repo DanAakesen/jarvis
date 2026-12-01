@@ -20,7 +20,7 @@ import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { defaultSettings, readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
-import { runCodexToolResult, type WebResearchClient } from './web-research.js';
+import { runCodexToolResult, type RunnerObservation, type WebResearchClient } from './web-research.js';
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
 
 declare module 'fastify' {
@@ -79,6 +79,7 @@ interface ResearchArtifactStore {
 }
 
 interface ResearchOptions {
+  onResult?: RunnerObservation;
   jobTimeoutMs?: number;
   invocationTimeoutMs?: number;
   pollIntervalMs?: number;
@@ -446,7 +447,7 @@ export function createHtmlResearchModule(
                   invocationTimeoutMs,
                   pollIntervalMs,
                   (value) => parseWebResearchResult(value),
-                  { reasoningEffort: researchSettings.reasoningEffort },
+                  { reasoningEffort: researchSettings.reasoningEffort, onResult: options.onResult },
                 );
                 search.status = 'complete';
                 search.answer = result.answer.slice(0, maxFindingLength);
@@ -478,7 +479,7 @@ export function createHtmlResearchModule(
               invocationTimeoutMs,
               pollIntervalMs,
               (value) => parseReport(value, reportSources),
-              { reasoningEffort: researchSettings.reasoningEffort },
+              { reasoningEffort: researchSettings.reasoningEffort, onResult: options.onResult },
             );
             const artifact = await artifacts.create(ownerId, result.title, result.html, sources(), jobSignal, tracker.jobId);
             if (!isHtmlArtifact(artifact)) throw new ToolFailure('The report failed artifact validation.');

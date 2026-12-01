@@ -2,8 +2,6 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private let tasksSymbol = "checklist"
-
 private func freshness(_ date: Date, stale: Bool, language: JarvisAppLanguage) -> String? {
     stale ? JarvisWidgetFormat.updated(date, language: language) : nil
 }
@@ -90,19 +88,19 @@ struct JarvisUpcomingWidgetView: View {
 
     private func layout(_ data: JarvisNotesWidgetData?, stale: Bool) -> some View {
         ViewThatFits(in: .vertical) {
-            if family != .systemSmall {
-                list(data, stale: stale, titleLines: 2).fixedSize(horizontal: false, vertical: true)
+            if family != .systemSmall, (data?.tasks.count ?? 0) > rowLimit {
+                list(data, stale: stale, limit: rowLimit + 1, titleLines: 2).fixedSize(horizontal: false, vertical: true)
             }
-            list(data, stale: stale, titleLines: 1)
+            list(data, stale: stale, limit: rowLimit, titleLines: 2).fixedSize(horizontal: false, vertical: true)
+            list(data, stale: stale, limit: rowLimit, titleLines: 1)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
-    private func list(_ data: JarvisNotesWidgetData?, stale: Bool, titleLines: Int) -> some View {
-        VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
-            JarvisWidgetHeader(symbol: tasksSymbol, title: JarvisWidgetCopy.upcoming.text(language: entry.language))
+    private func list(_ data: JarvisNotesWidgetData?, stale: Bool, limit: Int, titleLines: Int) -> some View {
+        VStack(alignment: .leading, spacing: family == .systemSmall ? 8 : 10) {
             if let data, !data.tasks.isEmpty {
-                ForEach(data.tasks.prefix(rowLimit)) { task in row(task, future: false, titleLines: titleLines) }
+                ForEach(data.tasks.prefix(limit)) { task in row(task, future: false, titleLines: titleLines) }
             } else {
                 Label {
                     Text(JarvisWidgetCopy.upToDate.text(language: entry.language)).font(.subheadline.weight(.semibold))

@@ -32,6 +32,27 @@ async function build(caller: string | null = OWNER) {
   return { app, store, outreach, item, record };
 }
 
+describe('finding dismissal', () => {
+  it('archives the selected item by ID and filters history before applying the page limit', async () => {
+    const { app, store, item } = await build();
+    try {
+      for (let i = 0; i < 55; i++) {
+        await store.items.upsertFinding({ dedupeKey: String(i), title: 'Separate item', body: 'Body',
+          category: 'status', urgency: 'normal', dueAt: null, evidence: [], runId: null });
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await app.inject({ method: 'POST', url: '/proactive/items/' + item.id + '/feedback', payload: { action: 'dismiss' } });
+        expect(result.json()).toMatchObject({ id: item.id, state: 'dismissed' });
+      }
+      const open = await app.inject({ method: 'GET', url: '/proactive/items?state=open&limit=100' });
+      expect(open.json().items).toHaveLength(55);
+      expect(open.json().items).not.toContainEqual(expect.objectContaining({ id: item.id }));
+      const earlier = await app.inject({ method: 'GET', url: '/proactive/items?state=earlier&limit=1' });
+      expect(earlier.json().items).toMatchObject([{ id: item.id, state: 'dismissed' }]);
+    } finally { await app.close(); }
+  });
+});
+
 describe('outreach thumbs', () => {
   it('persists and undoes fewer-like-this feedback independently of dismissing or rating the finding', async () => {
     const { app, store, item } = await build();

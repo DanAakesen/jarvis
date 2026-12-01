@@ -1,11 +1,19 @@
 import Foundation
 
-/// Simulator-only history for the native captures of conversational blocks: a forecast reply, then a reply
-/// with a temperature line and rain-probability bars. The values are synthetic and labelled as sample data.
+/// Simulator-only histories for native Chat block captures. Add --ui-test-chat-html to
+/// --screenshot-chat-fixture for a short preview, an overflowing preview and surrounding messages.
 enum JarvisChatBlockFixture {
     static var isEnabled: Bool {
 #if DEBUG && targetEnvironment(simulator)
-        ProcessInfo.processInfo.arguments.contains("--ui-test-chat-blocks")
+        ProcessInfo.processInfo.arguments.contains("--ui-test-chat-blocks") || htmlEnabled
+#else
+        false
+#endif
+    }
+
+    private static var htmlEnabled: Bool {
+#if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.arguments.contains("--ui-test-chat-html")
 #else
         false
 #endif
@@ -19,7 +27,18 @@ enum JarvisChatBlockFixture {
     }
 
     static var history: [[String: Any]] {
-        [
+        if htmlEnabled {
+            return [
+                message(id: "54", role: "dan", text: "Show me the sample packing checklist.", at: "2026-11-16T16:04:00Z"),
+                message(id: "55", role: "jarvis", text: "Here is the short checklist.", at: "2026-11-16T16:04:10Z",
+                        blocks: [HTMLPreview.short.block]),
+                message(id: "56", role: "dan", text: "Now show the full sample checklist.", at: "2026-11-16T16:05:00Z"),
+                message(id: "57", role: "jarvis", text: "Here are all 30 sample items.", at: "2026-11-16T16:05:10Z",
+                        blocks: [HTMLPreview.long.block]),
+                message(id: "58", role: "dan", text: "I can see the conversation after the checklist.", at: "2026-11-16T16:06:00Z"),
+            ]
+        }
+        return [
             message(id: "50", role: "dan", text: "Friday's forecast for Copenhagen?", at: "2026-11-16T16:01:50Z"),
             message(id: "51", role: "jarvis", text: "Here's the forecast for Copenhagen on Friday, 20 Nov.", at: "2026-11-16T16:02:00Z", blocks: [[
                 "version": 1, "id": "5d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c11", "type": "forecast",
@@ -44,6 +63,45 @@ enum JarvisChatBlockFixture {
                 ],
             ]]),
         ]
+    }
+
+    static func htmlArtifact(for url: URL) -> [String: Any]? {
+        guard htmlEnabled, let preview = HTMLPreview(rawValue: url.lastPathComponent),
+              url.path == "/api/factory/workspace-artifacts/html/\(preview.rawValue)" else { return nil }
+        return preview.artifact
+    }
+
+    private enum HTMLPreview: String {
+        case short = "354f5411-9127-4e8d-a3b6-46b4b3023ca1"
+        case long = "354f5411-9127-4e8d-a3b6-46b4b3023ca2"
+
+        var title: String { self == .short ? "Short sample checklist" : "Full sample checklist" }
+
+        var block: [String: Any] {
+            let view: [String: Any] = [
+                "version": 1, "renderer": "html-app", "title": title,
+                "source": ["id": "html_generation", "status": "complete"], "data": ["artifactId": rawValue],
+            ]
+            return [
+                "version": 1, "id": rawValue, "type": "voice-window", "title": title, "summary": title,
+                "source": JarvisChatBlockFixture.source, "artifactVersion": 1, "data": ["view": view],
+            ]
+        }
+
+        var artifact: [String: Any] {
+            let items = (1...(self == .short ? 1 : 30)).map { index in
+                "<label><input type='checkbox'> Sample item \(index)</label>"
+            }.joined()
+            let html = """
+            <!doctype html><html lang="en"><head><title>\(title)</title><style>
+            body {margin:0;padding:8px} h2 {margin:0} label {display:block;padding:12px 0}
+            </style></head><body><h2>\(title)</h2>\(items)</body></html>
+            """
+            return [
+                "id": rawValue, "kind": "html", "title": title, "html": html, "sources": [],
+                "createdAt": "2026-11-16T16:04:00.000Z", "pinned": false,
+            ]
+        }
     }
 
     private static func message(

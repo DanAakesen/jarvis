@@ -24,7 +24,7 @@ const estimateComponents = z.array(foodLookupComponentSchema.extend({
   grams: foodLookupGramsSchema.unwrap(),
 })).min(1).max(25);
 const food = z.object({
-  ...fields, energyKcal: fields.energyKcal.optional(), mealType: fields.mealType.default(null),
+  ...fields, mealDate: z.iso.date().optional(), energyKcal: fields.energyKcal.optional(), mealType: fields.mealType.default(null),
   components: fields.components.default([]), occurredAt: fields.occurredAt.optional(),
   proteinGrams: macro.default(null), carbohydratesGrams: macro.default(null), fatGrams: macro.default(null),
   fiberGrams: macro.default(null), referenceComponents: estimateComponents.optional(),

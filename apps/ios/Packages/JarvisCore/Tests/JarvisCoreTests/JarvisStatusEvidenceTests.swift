@@ -21,7 +21,7 @@ final class JarvisStatusEvidenceTests: XCTestCase {
         )
     }
 
-    func testStatusReasonsDistinguishUnavailableNeverProbedAndStaleRuntimeEvidence() {
+    func testStatusDistinguishesUnconfiguredIdleAndMissingLegacyResults() {
         let missing = JarvisStatusEntry(
             id: "foundry.chat", status: .down, checkedAt: "2026-11-19T02:00:00Z",
             details: ["configured": .bool(false), "reason": .string("active_engine_unconfigured")]
@@ -32,16 +32,17 @@ final class JarvisStatusEvidenceTests: XCTestCase {
             id: "foundry.voice", status: .unknown, checkedAt: "2026-11-19T02:00:00Z",
             details: ["configured": .bool(true), "runtimeProbe": .string("not_run")]
         )
-        XCTAssertEqual(JarvisStatusLogic.reason(for: never), .key(.statusReasonPiNotProbed))
+        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: never), .ok)
+        XCTAssertNil(JarvisStatusLogic.reason(for: never))
 
         let stale = JarvisStatusEntry(
             id: "foundry.embeddings", status: .unknown, checkedAt: "2026-11-19T01:00:00Z",
             details: ["configured": .bool(true), "runtimeProbe": .string("stale")]
         )
-        XCTAssertEqual(JarvisStatusLogic.reason(for: stale), .key(.statusReasonRuntimeStale))
+        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: stale), .unknown)
     }
 
-    func testRuntimeEvidenceAgesLocallyForRowsCountsAndFiltering() {
+    func testRuntimeSuccessRemainsWorkingAcrossInactivity() {
         let entry = JarvisStatusEntry(
             id: "foundry.chat", status: .ok, checkedAt: "2026-11-19T01:44:59Z",
             details: [
@@ -49,16 +50,13 @@ final class JarvisStatusEvidenceTests: XCTestCase {
                 "evidence": .string("runtime-turn"), "outcome": .string("ok"),
             ]
         )
-        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: entry, now: now), .unknown)
+        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: entry, now: now), .ok)
         XCTAssertEqual(JarvisStatusLogic.issueCount([entry], now: now), 0)
         XCTAssertEqual(
             JarvisStatusLogic.visible([entry], filter: .issues, now: now),
             []
         )
-        XCTAssertEqual(
-            JarvisStatusLogic.reason(for: entry, now: now),
-            .key(.statusReasonRuntimeStale)
-        )
+        XCTAssertNil(JarvisStatusLogic.reason(for: entry, now: now))
     }
 
     func testRuntimeRefusalAndEmbeddingFailureKeepTheirRealReason() {
@@ -89,7 +87,7 @@ final class JarvisStatusEvidenceTests: XCTestCase {
     func testOnlyReportedFailuresSurfaceAcrossIdleAndExpiredChecks() {
         let at = "2026-11-19T01:00:00Z"
         let idle = JarvisStatusEntry(id: "runner", status: .unknown, checkedAt: at,
-            details: ["healthProbe": .string("not_run")])
+            details: ["healthProbe": .string("not_run"), "configured": .bool(true)])
         let staleOK = JarvisStatusEntry(id: "foundry.voice", status: .unknown, checkedAt: at,
             details: ["runtimeProbe": .string("stale"), "lastRuntimeStatus": .string("ok")])
         let staleFailure = JarvisStatusEntry(id: "foundry.chat", status: .unknown, checkedAt: at,
@@ -98,9 +96,11 @@ final class JarvisStatusEvidenceTests: XCTestCase {
         let locallyAged = JarvisStatusEntry(id: "foundry.chat", status: .down, checkedAt: at,
             details: ["runtimeProbe": .string("runtime")])
         XCTAssertEqual(JarvisStatusLogic.reportedIssue(for: locallyAged, now: now), .down)
-        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: staleFailure, now: now), .unknown)
+        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: idle, now: now), .ok)
+        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: staleOK, now: now), .ok)
+        XCTAssertEqual(JarvisStatusLogic.displayStatus(for: staleFailure, now: now), .down)
         XCTAssertEqual(JarvisStatusLogic.visible([idle, staleOK, staleFailure, degraded], filter: .issues, now: now),
-                       [degraded, staleFailure])
+                       [staleFailure, degraded])
     }
 
     func testExpandedDetailUsesEvidenceNotTheRepeatedSubtitleReason() {

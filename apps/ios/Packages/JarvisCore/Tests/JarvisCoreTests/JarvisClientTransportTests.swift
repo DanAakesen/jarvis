@@ -146,6 +146,41 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(object["text"] as? String, "Pay rent")
     }
 
+    func testScopeEditPreservesTaskIdentityAndReopensWithSavedScope() async throws {
+        let path = "Personal/Review.md"
+        let task = VaultTask(id: String(repeating: "1", count: 64), text: "Review plan", done: false,
+                             dueDate: nil, dueTime: nil, dueAt: nil, priority: .normal, path: path,
+                             line: 4, heading: nil, version: String(repeating: "2", count: 64))
+        let confirmation: [String: Any] = ["id": task.id, "path": path, "line": 4, "done": false,
+                                          "version": String(repeating: "3", count: 64)]
+        let updated = confirmation.merging(["scope": "work", "text": task.text, "priority": "normal"]) { _, new in new }
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: updated)),
+            .response(jsonResponse(status: 200, body: ["items": [updated], "total": 1, "truncated": false,
+                                                      "today": "2026-12-01", "readAt": "2026-12-01T10:00:00Z"])),
+            .response(jsonResponse(status: 200, body: confirmation)),
+        ])
+        let client = JarvisNotesClient(client: try makeClient(transport: transport))
+        XCTAssertEqual(task.scope, .personal)
+        let saved = try await client.editTask(task, text: task.text, due: nil, time: nil, priority: .normal, scope: .work)
+        let list = try await client.tasks()
+        let reopened = try XCTUnwrap(list.items.first)
+        XCTAssertEqual(saved.scope, .work)
+        XCTAssertEqual(reopened.scope, .work)
+        XCTAssertEqual(reopened.path, path)
+        XCTAssertEqual(reopened.id, task.id)
+        do {
+            _ = try await client.editTask(reopened, text: task.text, due: nil, time: nil, priority: .normal, scope: .personal)
+            XCTFail("An older server did not confirm the requested scope")
+        } catch { XCTAssertEqual(error as? JarvisNotesClientError, .writeOutcomeUnknown) }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.put, .get, .put])
+        let first = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(requests[0].body)) as? [String: Any])
+        XCTAssertEqual(first["scope"] as? String, "work")
+        XCTAssertEqual(first["version"] as? String, task.version)
+        XCTAssertEqual(first["path"] as? String, path)
+    }
+
     func testNoteDeletionRejectsUnsafePathAndReportsConflict() async throws {
         let transport = FakeHTTPTransport([.response(jsonResponse(status: 409, body: ["error": "changed"]))])
         let client = JarvisNotesClient(client: try makeClient(transport: transport))

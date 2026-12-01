@@ -2,6 +2,7 @@ import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it } from 'vitest';
 import { failureCopy } from '@jarvis/contracts';
+import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
 import type { PiMessageRecord } from '../pi/store.js';
@@ -283,9 +284,17 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
     }, 90_000);
 
     it('S5 Nutrition: log a meal, ask for calories logged and left, then protein still needed', async () => {
+      const approval = 'That portion sounds about right. Put it in my food diary.';
+      const approvalPrompts: string[] = [];
       const { rows, chat, chatWorld, voiceWorld } = await runBoth({
         title: 'S5 Nutrition: "log 200 g chicken and rice", "calories logged and left", "protein still needed"',
-        ...sequence(['Log 200 grams of chicken and rice.', 'OK', 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
+        ...sequence(['Log 200 grams of chicken and rice.', approval, 'How many calories have I logged and how many are left today?', 'How much protein do I still need today?']),
+        setup(world) {
+          world.app.approvalInterpreter = createApprovalInterpreter({ model: async prompt => {
+            approvalPrompts.push(prompt.user);
+            return JSON.stringify({ verdict: 'approve', confidence: 1 });
+          } });
+        },
         script: [
           { steps: [
             { say: 'Logging that meal.' }, find('health food review log estimate'),
@@ -317,6 +326,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       });
       expect(chat.turns.map(turn => turn.kind)).toEqual(['reply', 'reply', 'reply', 'reply']);
       expect([chatWorld.daily.nutrition.meals.length, voiceWorld.daily.nutrition.meals.length]).toEqual([1, 1]);
+      expect(approvalPrompts).toHaveLength(2);
+      for (const prompt of approvalPrompts) {
+        expect(prompt).toContain(approval);
+        expect(prompt).toContain('Chicken and rice');
+      }
       expectParity(rows);
     }, 120_000);
   });
@@ -522,10 +536,14 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it.each(NOTE_LAGS_MS)('S12b the newest request wins: chat steering and a new voice delegation supersede the turn in flight (first note %i ms late)', async (lag) => {
+    it.each(NOTE_LAGS_MS)('S12b chat steering adds to the turn while a new voice delegation interrupts speech (first note %i ms late)', async (lag) => {
       const finalOnly = (why: string) => rule(why, ((chat: unknown[], voice: unknown[]) => voice.length === chat.length + 1 && isDeepStrictEqual(chat.at(-1), voice.at(-1))) as never);
+      const completedThenInterrupted = rule('chat completes the first provider response and voice interrupts it; both complete the follow-up',
+        (chat: { outcome: string }[], voice: { outcome: string }[]) =>
+          chat.length === 2 && voice.length === 2 && chat[0]!.outcome === 'ok' && voice[0]!.outcome === 'cancelled' &&
+          isDeepStrictEqual(chat[1], voice[1]));
       const { rows, chat, voice, chatWorld, voiceWorld } = await runBoth({
-        title: lagged('S12b Superseded turn (chat steer / second voice delegation)', lag),
+        title: lagged('S12b Additive chat steering and interrupted voice delegation', lag),
         world: firstNoteLate(lag),
         setup: prewarmed,
         script: world => [
@@ -536,6 +554,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           const started = await world.chat.start('What is on my calendar tomorrow?');
           await world.foundry.reached('first');
           expect(await world.chat.steer(started.sessionId, 'Actually, check Friday instead.')).toBe(202);
+          world.foundry.release('first');
           return [await started.ended];
         },
         async voice(world, voice) {
@@ -549,6 +568,14 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         },
         rules: {
           ...warmedBeforehand,
+          'Foundry: cancels sent': rule('only voice cancels the previous response', (chat, voice) => chat === 0 && voice === 1),
+          'grant: ended with the turn': rule('both grants close; only voice aborts its first grant', (chat, voice) =>
+            isDeepStrictEqual(chat, [0, [false, false]]) && isDeepStrictEqual(voice, [0, [true, false]])),
+          'ledger: turn rows': completedThenInterrupted,
+          'pi.turn logs: content': completedThenInterrupted,
+          'budget: usage records': rule('the first chat response reports usage; interrupted voice usage is estimated',
+            (chat: { inputTokens: number }[], voice: { inputTokens: number }[]) => chat.length === 2 && voice.length === 2 &&
+              chat[0]!.inputTokens === 11_000 && voice[0]!.inputTokens === 18_000 && isDeepStrictEqual(chat[1], voice[1])),
           'speech stored for turns that gave no answer': rule('the superseded turn keeps the progress note it spoke as a transcript; chat stores nothing for it',
             ((chat: string[], voice: string[]) => chat.length === 0 && voice.length === 1 && voice[0] === 'Checking your calendar.') as never),
           'what Dan gets: kind': finalOnly('chat steering continues one stream; voice runs the second delegation as its own turn, and the first says nothing'),
@@ -562,11 +589,13 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         extra: async (chatSide, voiceSide) => ({ 'turn reference replayed after the turn is refused': { chat: await stale(chatSide), voice: await stale(voiceSide) } }),
       });
       expect(chat.turns[0]?.reply).toBe('Friday is free.');
-      for (const observation of [chat, voice]) expect(observation.grants.map(grant => grant.aborted)).toEqual([true, false]);
+      expect(chat.grants.map(grant => grant.aborted)).toEqual([false, false]);
+      expect(voice.grants.map(grant => grant.aborted)).toEqual([true, false]);
       for (const world of [chatWorld, voiceWorld]) {
-        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(['cancelled', 'ok']);
-        expect(world.piTurnLogs().map(record => record.outcome)).toEqual(['cancelled', 'ok']);
-        expect(world.foundry.cancels).toHaveLength(1);
+        const outcomes = world === chatWorld ? ['ok', 'ok'] : ['cancelled', 'ok'];
+        expect(world.piStore.turns.filter(turn => turn.kind === 'chat').map(turn => turn.outcome)).toEqual(outcomes);
+        expect(world.piTurnLogs().map(record => record.outcome)).toEqual(outcomes);
+        expect(world.foundry.cancels).toHaveLength(world === chatWorld ? 0 : 1);
         expect(world.registrySize()).toBe(0);
         const owners = world.store.messages.filter(message => message.role === 'dan');
         expect(world.grantFacts().map(grant => grant.messageId)).toEqual(owners.map(message => message.id));

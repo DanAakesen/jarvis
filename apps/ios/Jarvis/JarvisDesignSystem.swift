@@ -143,6 +143,8 @@ enum JarvisDesignTokens {
     static let chatPlusMenuRowHeight: CGFloat = 44
     static let chatPlusMenuRadius: CGFloat = surfaceRadius
     static let chatLivePreviewHeight: CGFloat = 126
+    static let chatVisualPreviewMaxHeight: CGFloat = 280
+    static let chatVisualFadeDepth: CGFloat = 14
     static let chatGlassInset: CGFloat = 12
     static let chatGlassOpacity: CGFloat = 0.16
     static let chatBadgeInset: CGFloat = 6

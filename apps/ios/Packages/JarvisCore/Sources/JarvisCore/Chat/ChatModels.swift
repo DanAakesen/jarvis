@@ -87,6 +87,7 @@ public enum ChatEvent: Equatable, Sendable {
     case toolActivity(ChatToolActivity)
     case progress(ChatProgress)
     case foodInvitation(ChatFoodInvitation?)
+    case continued(ChatMessage)
     case interrupted(ChatMessage)
     case superseded(messageID: String)
     case done(ChatMessage)

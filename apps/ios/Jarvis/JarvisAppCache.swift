@@ -50,6 +50,12 @@ enum JarvisAppCache {
         }
     }
 
+    static func removeDeletedNote(path: String) async {
+        await invalidateAll(.notes)
+        await invalidateAll(.tasks)
+        await shared.setNotePinned(path: path, pinned: false)
+    }
+
     /// After a write that changed a cached list, drop that entry so the next open fetches it.
     static func invalidate(_ kind: JarvisRepositoryKind, scope: String = "") async {
         await bindIfNeeded()

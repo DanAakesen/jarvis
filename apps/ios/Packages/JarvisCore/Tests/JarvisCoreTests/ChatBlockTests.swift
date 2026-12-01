@@ -59,6 +59,46 @@ final class ChatBlockTests: XCTestCase {
         XCTAssertEqual(envelope.data.items.map(\.title), ["Passport"])
     }
 
+    private func mapsBlock(request: String? = nil, type: String = "view", status: String = "complete") throws -> ChatBlock {
+        let query = request.map { ",\"request\":\($0)" } ?? ""
+        return try decode(ChatBlock.self, """
+        {"version":1,"id":"7d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c13","type":"\(type)","title":"Apple Maps",
+         "source":{"label":"Apple Maps","issuedAt":"2026-11-16T16:02:00Z","status":"\(status)"},
+         "summary":"Open the map on your iPhone to see the result.",
+         "data":{"view":{"version":1,"title":"Apple Maps","renderer":"map","source":{"id":"now","status":"\(status)"},
+                         "data":{"lookupId":"5d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c11"\(query)}}}}
+        """)
+    }
+
+    func testNearestMapFromLiveLookupDecodesInChatAndSavedVoiceWindow() throws {
+        let request = #"{"query":"Netto","nearest":true}"#
+        let command = try decode(WorkspaceCommand.self, """
+        {"commandId":"5d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c11","operation":"apple-maps","target":"phone",
+         "query":"Netto","nearest":true}
+        """)
+        let lookup = try XCTUnwrap(AppleMapsRequest(command: command))
+        for (type, status) in [("view", "complete"), ("voice-window", "partial")] {
+            let block = try mapsBlock(request: request, type: type, status: status)
+            guard case .view(.map(let envelope)) = block.content else { return XCTFail("expected native map in \(type)") }
+            XCTAssertEqual(envelope.data.lookupId, command.commandId)
+            XCTAssertEqual(envelope.data.request, lookup)
+            let reopened = try JSONDecoder().decode(ChatBlock.self, from: JSONEncoder().encode(block))
+            XCTAssertEqual(reopened, block)
+        }
+    }
+
+    func testOtherMapSearchesAndHandleOnlySelectionsRemainReadable() throws {
+        for request: String? in [nil, #"{"query":"Netto","nearby":"name"}"#, #"{"query":"Museum","searchOnly":true}"#] {
+            guard case .view(.map) = try mapsBlock(request: request).content else { return XCTFail("expected native map") }
+        }
+        for request in [#"{"query":"Netto","nearest":true,"searchOnly":true}"#,
+                        #"{"query":"Netto","nearest":true,"nearby":"name"}"#,
+                        #"{"query":"Netto","nearest":"yes"}"#,
+                        #"{"query":"Netto","places":[]}"#] {
+            guard case .unsupported = try mapsBlock(request: request).content else { return XCTFail("expected invalid map") }
+        }
+    }
+
     func testUnknownTypeVersionAndBrokenDataStayReadable() throws {
         let unknown = try decode(ChatBlock.self, forecastJSON.replacingOccurrences(of: "\"type\":\"forecast\"", with: "\"type\":\"hologram\""))
         let newer = try decode(ChatBlock.self, forecastJSON.replacingOccurrences(of: "\"version\":1", with: "\"version\":2"))
