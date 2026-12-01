@@ -2,7 +2,7 @@ import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-regis
 import { activeHealthSession } from './context.js';
 import { approvalDeciderFor } from '../../core/approval-interpreter.js';
 import { prepareMeal, storedMeal, type MealInput } from '../nutrition/model.js';
-import { exactLabelIntent, favoriteIntent } from '../nutrition/intent.js';
+import { exactLabelIntent, favoriteIntent, mealOccurrence } from '../nutrition/intent.js';
 import { foodRecordRevision, foodReviewFingerprint, foodReviewInputSchema, foodReviewSchema, foodReviewSummary, nutritionSummary, hasFoodReview, reviewedCorrection } from '../nutrition/review.js';
 import type { FridaLookup } from '../nutrition/frida.js';
 import { healthResultByteLimit, type HealthFoodLookup } from '../query.js';
@@ -41,7 +41,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
   const pending = new Set<string>();
   return {
     name: 'health_food_review',
-    description: 'For unclear food quantities or portions from text, voice or photos, use log_estimate with mealName and estimated calories/macros or referenceComponents. A database lookup is optional. Give your best estimate and state the assumed portion. Show the returned estimate, ask if Dan wants to save it, and wait. On his later OK call confirm_estimate without supplying any numbers. If Dan adjusts a portion, propose the revised estimate first. For nutrition questions only, present results without logging. Never report saved before a committed receipt. For clear product labels or saved favourites use health_food immediately.',
+    description: 'For unclear food quantities or portions from text, voice or photos, use log_estimate with mealName and estimated calories/macros or referenceComponents. Use food.mealDate for any requested Copenhagen day and food.occurredAt for an explicit time. A database lookup is optional. Give your best estimate and state the assumed portion. Show the returned estimate, ask if Dan wants to save it, and wait. On his later OK call confirm_estimate without supplying any numbers. If Dan adjusts a portion, propose the revised estimate first. For nutrition questions only, present results without logging. Never report saved before a committed receipt. For clear product labels or saved favourites use health_food immediately.',
     inputSchema: foodReviewInputSchema,
     bodyLimit: 96 * 1024,
     sensitive: true,
@@ -122,7 +122,8 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       const requestTime = new Date(now()).toISOString();
       let after: MealInput | null;
       if (change.operation === 'log_estimate') {
-        const { referenceComponents, ...food } = change.food;
+        const { referenceComponents, mealDate, ...food } = change.food;
+        const occurredAt = mealOccurrence(source.text, source.at, mealDate, food.occurredAt);
         if (referenceComponents) {
           const fallback = { status: 'needs_estimate', intakeLogged: false,
             next: 'Use the available description and photos to estimate totals for the portion. Retry log_estimate with those numbers and ask Dan to confirm.' };
@@ -149,7 +150,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
             ...food, components: reviewComponents(reference), energyKcal: totals.energyKcal!,
             proteinGrams: totals.proteinGrams, carbohydratesGrams: totals.carbohydratesGrams,
             fatGrams: totals.fatGrams, fiberGrams: totals.fiberGrams,
-            occurredAt: food.occurredAt ?? source.at.toISOString(),
+            occurredAt,
             id: identity.id, idempotencyKey: key, confidence: 'estimate', captureMethod,
             provenance: { source: 'frida-estimate', independentlyVerified: false, reference: reference.reference,
               matchedSubtotals: reference.matchedSubtotals, unknowns: reference.unknowns, jarvisIntake: origin },
@@ -157,7 +158,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         } else {
           const energyKcal = food.energyKcal;
           if (typeof energyKcal !== 'number') throw new ToolRefusal('A calorie quantity or Frida-backed estimate is required.');
-          after = prepareMeal({ ...food, occurredAt: food.occurredAt ?? source.at.toISOString(),
+          after = prepareMeal({ ...food, occurredAt,
             energyKcal, id: identity.id, idempotencyKey: key, confidence: 'estimate', captureMethod,
             provenance: { source: 'jarvis-proposed', independentlyVerified: false, jarvisIntake: origin } }, requestTime);
         }

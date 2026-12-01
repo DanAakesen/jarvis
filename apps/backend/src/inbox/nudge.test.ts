@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { FoundryModelUsage } from '../core/usage.js';
 import type { FindingsStoredContext } from '../proactive/types.js';
-import type { FindingInput } from '../proactive/store.js';
+import { createMemoryProactiveStore, type FindingInput } from '../proactive/store.js';
 import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../vault/github-client.js';
 import { createInboxIndex, type InboxIndexRow, type InboxIndexStore } from './item-index.js';
 import { createInboxNudgePass } from './nudge.js';
@@ -279,12 +279,29 @@ describe('inbox nudge hook', () => {
     const hook = createInboxNudgeHook({ pass: () => ({ run }) as never, store: store as never, takeUsage: () => usage.splice(0), now: () => now });
     await hook(context);
     expect(run).toHaveBeenCalledOnce();
-    expect(findings).toMatchObject([{ dedupeKey: 'inbox:11111111:2026-11-15', category: 'suggestion', urgency: 'normal', runId: 'run-1' }]);
+    expect(findings).toMatchObject([{ dedupeKey: 'inbox:11111111', category: 'suggestion', urgency: 'normal', runId: 'run-1' }]);
     expect(context.findings[0]).toMatchObject({ modelGenerated: true, itemId: 'cccccccc-0000-4000-8000-000000000003', urgency: 'normal' });
     expect(context.findings).toHaveLength(2);
     expect(context.facts).toMatchObject([{ source: 'notes', kind: 'note' }]);
     expect(spend).toMatchObject([{ runId: 'e1', inputTokens: 12_000, outputTokens: 1_000 }]);
     expect((spend[0] as { estimatedDkk: number }).estimatedDkk).toBeGreaterThan(0);
+  });
+
+  it('reuses one card across review days and keeps a dismissed nudge out of the push candidates', async () => {
+    const store = createMemoryProactiveStore('owner');
+    const { context } = proactive();
+    let at = now;
+    const delivery = createProactiveNudgeDelivery(store, context, () => at);
+    const nudge = { id: '11111111', tier: 'medium' as const, title: 'Padel?', body: 'Weekend', why: 'why', itemTitle: 'Padel' };
+    const id = await delivery.deliver(nudge, signal);
+    expect(id).toBeTruthy();
+    at = new Date(at.getTime() + 3 * 86_400_000);
+    expect(await delivery.deliver({ ...nudge, title: 'Book padel?' }, signal)).toBe(id);
+    await store.items.applyFeedback(id!, 'dismiss');
+    const previous = context.findings.length;
+    expect(await delivery.deliver(nudge, signal)).toBeNull();
+    expect(context.findings).toHaveLength(previous);
+    expect(await store.items.list('open', 50, at)).toEqual([]);
   });
 
   it('delivers a low nudge as a card only: nothing joins the push candidates', async () => {

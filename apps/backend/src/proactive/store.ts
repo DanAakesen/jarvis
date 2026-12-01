@@ -92,7 +92,7 @@ export interface ProactiveSettingsStore {
   subscribePreferencesChanged(listener: () => void): () => void;
 }
 export interface ProactiveItemsStore {
-  list(state: 'new' | 'seen' | 'open' | 'all' | 'fewer', limit: number, now: Date): Promise<Item[]>;
+  list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
@@ -231,8 +231,9 @@ export function createMemoryProactiveStore(
           if (state === 'all') return true;
           if (state === 'fewer') return item.fewerLikeThis === true;
           if (state === 'new' || state === 'seen') return item.state === state;
-          return item.state === 'new' || item.state === 'seen' ||
+          const isOpen = item.state === 'new' || item.state === 'seen' ||
             (item.state === 'snoozed' && item.snoozedUntil !== null && Date.parse(item.snoozedUntil) <= now.getTime());
+          return state === 'earlier' ? !isOpen : isOpen;
         });
         return visible.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit).map(copyItem);
       },

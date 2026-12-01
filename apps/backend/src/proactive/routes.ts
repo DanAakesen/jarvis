@@ -369,7 +369,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       const limitValue = query.limit ?? '50';
       const limit = typeof limitValue === 'number' ? limitValue
         : typeof limitValue === 'string' && /^\d+$/u.test(limitValue) ? Number(limitValue) : Number.NaN;
-      if ((state !== 'open' && state !== 'all') || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      if ((state !== 'open' && state !== 'all' && state !== 'earlier') || !Number.isInteger(limit) || limit < 1 || limit > 100) {
         return reply.code(400).send({ error: 'invalid_request' });
       }
       const items: Item[] = await options.store.items.list(state, limit, options.now());

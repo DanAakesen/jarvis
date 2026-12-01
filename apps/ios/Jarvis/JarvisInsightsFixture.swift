@@ -76,7 +76,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         case (.get, "/usage"): return Self.response(200, usage(period: query["period"] ?? "30d"))
         case (.get, "/status"): return Self.response(200, Self.status())
         case (.get, "/proactive/status"): return Self.response(200, proactiveStatus())
-        case (.get, "/proactive/items"): return Self.response(200, ["items": items(all: query["state"] == "all")])
+        case (.get, "/proactive/items"): return Self.response(200, ["items": items(state: query["state"] ?? "open")])
         case (.get, "/proactive/runs"): return Self.response(200, ["runs": runs()])
         case (.post, "/proactive/runs"): return startRun()
         case (.get, "/proactive/settings"): return Self.response(200, settings())
@@ -261,10 +261,13 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         ]
     }
 
-    private func items(all: Bool) -> [[String: Any]] {
+    private func items(state: String) -> [[String: Any]] {
         if mode == .empty { return [] }
         let open = Set(["new", "seen"])
-        return (0..<Self.itemIDs.count).map(item).filter { all || open.contains($0["state"] as? String ?? "") }
+        return (0..<Self.itemIDs.count).map(item).filter {
+            let isOpen = open.contains($0["state"] as? String ?? "")
+            return state == "all" || (state == "earlier" ? !isOpen : isOpen)
+        }
     }
 
     private func budgetState() -> (spend: Double, state: String) {

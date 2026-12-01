@@ -20,17 +20,17 @@ Sidebar rows come from `JarvisDestination.sidebarItems`. Settings opens from the
 | **Software Factory** | Needs you, grouped pipeline, search and releases, with task detail, creation and Live Activities. | `JarvisFactoryArea`, `JarvisFactoryTaskDetailView`, `JarvisFactoryReleaseViews` |
 | **Usage** | Spend and source breakdown for the selected period, with expandable resources, linked Factory tasks and tool counts. Tap a chart bar for its UTC dates and cost. Factory turns count coding-agent work. | `JarvisUsageArea` |
 | **Status** | Reported service issues appear first. Check details holds healthy services and checks awaiting evidence. Maintenance contains the mirror and smoke reports from `GET /status`. | `JarvisStatusArea` |
-| **Proactive** | Findings with icon-only **Useful** and **Show me fewer like this** feedback, reviews and the shared suggestions switch. Edit scope, sources, limits, feeds, My preferences and the advanced routine inline. | `JarvisProactiveArea`, `JarvisProactiveInlineSettings` |
+| **Proactive** | Swipe left on an open finding to dismiss it. Findings with icon-only **Useful** and **Show me fewer like this** feedback, reviews and the shared suggestions switch. Edit scope, sources, limits, feeds, My preferences and the advanced routine inline. | `JarvisProactiveArea`, `JarvisProactiveInlineSettings` |
 | **Settings** | Appearance with shared iPhone and Watch accents, Gradient, Frost and Glass sliders, plus orb themes, shared Card glow and iPhone per-card colours, **Proactive suggestions**, Training and Nutrition targets, deployment and resource views, and sign-out. | `JarvisSettingsArea`, `JarvisSettingsEditorView` |
 | **Banking** | Listed in the sidebar but not navigable. Out of scope until Dan sets its approval rules ([PLAN decision F](PLAN.md#open-decisions-af)). | `JarvisDestination.banking` |
 
 Around the destinations: the opening screen (`JarvisOpeningView`, startup only), the lock and sign-in gate (`JarvisGateRootView`), the activity sheet, approval notifications and the shared task row (`JarvisTaskListRow`, used in Notes and Home).
 
-Home and Chat share the folding `JarvisComposerBar`.
+Home and Chat share the folding `JarvisComposerBar`. Sending moves attached photos into the outgoing message immediately. A failed upload keeps the attachments available for retry.
 
 ## Apple Watch
 
-The Watch dashboard opens Chat or an adaptive tile Menu in one tap, above the agenda, workouts, body fat, tasks and recent notes. **Chat** previews up to three lines of the draft; tapping Message or the draft opens the Watch text editor. Done returns the edited draft to Chat. Dictation replaces the composer with a full-width Stop button and appends the transcription to the draft. Send replaces the audio controls when the draft contains text. **Voice** has a focused call with Mute and End. Other destinations are **Tasks** (list, detail, edit, new), **Health**, **Workouts**, **Lifts** and lift capture, **Factory** and new task, **Agenda**, **Body Fat**, **Notes**, **Home** brief and **Nutrition**.
+The Watch dashboard opens Chat or an adaptive tile Menu in one tap, above the agenda, workouts, body fat, tasks and recent notes. **Chat** previews up to three lines of the draft; tapping Message or the draft opens native typing directly from the composer. Accepting an edit leaves the draft ready to send. Dictation replaces the composer with a full-width Stop button and appends the transcription to the draft. Send replaces the audio controls when the draft contains text. **Voice** has a focused call with Mute and End. Other destinations are **Tasks** (list, detail, edit, new), **Health**, **Workouts**, **Lifts** and lift capture, **Factory** and new task, **Agenda**, **Body Fat**, **Notes**, **Home** brief and **Nutrition**.
 
 ## Widgets and Live Activities
 

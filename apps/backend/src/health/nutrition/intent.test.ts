@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { exactLabelIntent, favoriteIntent } from './intent.js';
+import { exactLabelIntent, favoriteIntent, mealOccurrence } from './intent.js';
 
 function refusal(run: () => unknown): string {
   try { run(); } catch (error) { return (error as Error).message; }
@@ -18,6 +18,12 @@ describe('food intent', () => {
       mealName: 'Greek yoghurt', energyKcal: 105, proteinGrams: 1.3,
     });
     expect(refusal(() => favoriteIntent('I just had two eggs'))).toContain('health_food_review');
+  });
+
+  it('uses the owner’s local day even if a tool supplies the confirmation day', () => {
+    const submitted = new Date('2026-11-30T23:15:00Z');
+    expect(mealOccurrence('Please log this yesterday at 18:30', submitted, '2026-12-01', '2026-12-01T18:30:00+01:00'))
+      .toBe('2026-11-30T17:30:00.000Z');
   });
 
   it('sends an approximate amount to the review path', () => {

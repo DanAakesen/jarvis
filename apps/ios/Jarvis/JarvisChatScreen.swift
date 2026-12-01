@@ -538,7 +538,10 @@ struct JarvisChatScreen: View {
                             name: attachment.name,
                             size: JarvisDesignTokens.chatMessagePhotoSize,
                             language: appLanguage,
-                            loadData: { try await model.attachmentImageData(attachment) }
+                            loadData: {
+                                if let preview = row.message.previewData[attachment.id] { return preview }
+                                return try await model.attachmentImageData(attachment)
+                            }
                         )
                         .accessibilityIdentifier("chat.attachment.\(attachment.id)")
                     }

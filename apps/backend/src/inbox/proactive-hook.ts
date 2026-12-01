@@ -25,7 +25,7 @@ export function createProactiveNudgeDelivery(
     async deliver(nudge, signal) {
       signal.throwIfAborted();
       const at = now();
-      const dedupeKey = `inbox:${nudge.id}:${dayKey(at)}`;
+      const dedupeKey = `inbox:${nudge.id}`;
       const item = await store.items.upsertFinding({
         dedupeKey,
         title: nudge.title,
@@ -37,6 +37,7 @@ export function createProactiveNudgeDelivery(
         evidence: [{ source: 'notes', label: 'Inbox', observedAt: at.toISOString() }],
         runId: context.runId,
       });
+      if (item.state === 'dismissed' || (item.state === 'snoozed' && item.snoozedUntil && Date.parse(item.snoozedUntil) > at.getTime())) return null;
       if (nudge.tier !== 'low') {
         // Low is a card only. Medium and high join this run's findings ahead of the others, so the existing alert hook
         // (which runs after this one) sends them as the run's one insight push within the daily push cap.

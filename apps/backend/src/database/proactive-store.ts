@@ -321,6 +321,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
         const policy = applyItemPolicy(request, settings);
         const where = state === 'all' ? '' : state === 'fewer' ? 'AND fewer_at IS NOT NULL' : state === 'open'
           ? `AND (state IN (N'new', N'seen') OR (state = N'snoozed' AND snoozed_until <= @now))`
+          : state === 'earlier' ? `AND (state = N'dismissed' OR (state = N'snoozed' AND (snoozed_until IS NULL OR snoozed_until > @now)))`
           : 'AND state = @state';
         if (state === 'new' || state === 'seen') request.input('state', sql.NVarChar(16), state);
         const { recordset } = await request.query<ItemRow>(`SELECT TOP (@limit) ${itemSelect()}

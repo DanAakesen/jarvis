@@ -13,6 +13,7 @@ struct JarvisChatRow: Identifiable, Equatable {
     var interrupted: Bool
     var toolCalls: [ChatHistoryToolCall]
     let attachments: [ChatHistoryAttachment]
+    var previewData: [String: Data] = [:]
     /// Generated content that belongs to this reply; it is saved with the reply and never refetched.
     var blocks: [ChatBlock] = []
 
@@ -35,7 +36,7 @@ struct JarvisChatRow: Identifiable, Equatable {
         attachment.name == "Screen.jpg" || attachment.name == "Video.jpg"
     }
 
-    init(id: String, role: ConversationRole, text: String, at: String) {
+    init(id: String, role: ConversationRole, text: String, at: String, pending: [PendingChatAttachment] = []) {
         self.id = id
         sessionID = "local"
         channel = .chat
@@ -45,7 +46,10 @@ struct JarvisChatRow: Identifiable, Equatable {
         order = .init(id: id, at: at)
         interrupted = false
         toolCalls = []
-        attachments = []
+        attachments = pending.map {
+            ChatHistoryAttachment(id: $0.id.uuidString, name: $0.name, contentType: $0.contentType, size: $0.data.count)
+        }
+        previewData = Dictionary(uniqueKeysWithValues: pending.map { ($0.id.uuidString, $0.data) })
     }
 
     init(_ message: ChatMessage, attachments: [ChatHistoryAttachment] = []) {
@@ -473,6 +477,8 @@ final class JarvisChatModel: ObservableObject {
         toolActivities = []
         turnMessageIDs = []
         sentTurnAttachments = []
+        let submittedIDs = Set(attachments.map(\.id))
+        pendingAttachments.removeAll { submittedIDs.contains($0.id) }
         thinkingPhrase = ChatThinkingPhrase.phrase(
             forRequest: text,
             hasImage: visualFrame != nil || attachments.contains { $0.contentType.hasPrefix("image/") },
@@ -485,7 +491,8 @@ final class JarvisChatModel: ObservableObject {
             id: optimisticID,
             role: .dan,
             text: text,
-            at: ISO8601DateFormatter().string(from: Date())
+            at: ISO8601DateFormatter().string(from: Date()),
+            pending: attachments
         ))
         sendTask = Task {
             await sendTurn(text: text, attachments: attachments, visualFrame: visualFrame, draftRevision: draftRevision)
@@ -828,7 +835,7 @@ final class JarvisChatModel: ObservableObject {
                 attachmentIds: attachmentIDs,
                 visualContext: visualContext
             )
-            try await consume(events, submittedAttachments: draftRevision == nil ? [] : attachments)
+            try await consume(events, submittedAttachments: attachments)
             discardOptimisticMessage()
             discardSteeringPlaceholders()
             // The reply is already on screen from the stream, so a history refresh that fails now is not the turn failing.
@@ -882,8 +889,9 @@ final class JarvisChatModel: ObservableObject {
         acknowledgment = nil
         progressUpdates = []
         var failed = retry
-        if turnID == nil, let retry, let draftRevision,
+        if turnID == nil, let retry, let draftRevision, pendingAttachments.isEmpty,
            composerDraft.value.restore(retry.text, revision: draftRevision) {
+            pendingAttachments = retry.attachments
             failed?.restoredDraftRevision = draftRevision
         }
         switch ending {
@@ -962,18 +970,18 @@ final class JarvisChatModel: ObservableObject {
                 turnMessageIDs.insert(message.id)
                 if activeMessageID == nil {
                     activeMessageID = message.id
-                    if !submittedAttachments.isEmpty {
-                        let ids = Set(submittedAttachments.map(\.id))
-                        pendingAttachments.removeAll { ids.contains($0.id) }
-                        for id in ids { uploadedAttachmentIDs.removeValue(forKey: id) }
-                    }
+                    for attachment in submittedAttachments { uploadedAttachmentIDs.removeValue(forKey: attachment.id) }
                 }
                 sessionID = message.sessionId
                 discardOptimisticMessage()
                 let attachments = activeMessageID == message.id && !sentTurnAttachments.isEmpty
                     ? sentTurnAttachments
                     : messages.first(where: { $0.id == message.id })?.attachments ?? []
-                addOrReplace(JarvisChatRow(message, attachments: attachments))
+                var row = JarvisChatRow(message, attachments: attachments)
+                if activeMessageID == message.id {
+                    row.previewData = Dictionary(uniqueKeysWithValues: zip(attachments, submittedAttachments).map { ($0.0.id, $0.1.data) })
+                }
+                addOrReplace(row)
             case .delta(let text):
                 streamingText += text
             case .acknowledgment(let text):

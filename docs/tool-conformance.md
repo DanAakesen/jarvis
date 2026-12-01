@@ -43,7 +43,7 @@ and when this file no longer matches the registry.
 | 1 | `show_in_chat` | 13075 | 3735 | 13363 |
 | 2 | `workspace_command` | 12597 | 3422 | 13566 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1523 |
-| 4 | `health_food_review` | 824 | 824 | 994 |
+| 4 | `health_food_review` | 891 | 891 | 1085 |
 | 5 | `github_write` | 590 | 590 | 946 |
 | 6 | `health_show` | 498 | 498 | 1065 |
 | 7 | `health_saved_food` | 489 | 489 | 686 |
@@ -51,10 +51,10 @@ and when this file no longer matches the registry.
 | 9 | `health_nutrition_history` | 447 | 447 | 660 |
 | 10 | `message_dan` | 397 | 397 | 808 |
 | 11 | `health_query` | 391 | 391 | 1182 |
-| 12 | `github_read` | 337 | 337 | 657 |
-| 13 | `pc_browser_act` | 281 | 281 | 392 |
-| 14 | `update_project` | 270 | 270 | 311 |
-| 15 | `health_summary` | 268 | 268 | 460 |
+| 12 | `health_food` | 340 | 340 | 581 |
+| 13 | `github_read` | 337 | 337 | 657 |
+| 14 | `pc_browser_act` | 281 | 281 | 392 |
+| 15 | `update_project` | 270 | 270 | 311 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
 
@@ -122,8 +122,8 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 188 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (6 calls, 1 typed refusals or failures proven) | 204 |  |
-| `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (9 calls, 6 typed refusals or failures proven) | 164 |  |
-| `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 824 |  |
+| `health_food` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #1) | ok (9 calls, 1 typed refusals or failures proven) | 340 |  |
+| `health_food_review` | health | chat and voice | action | ok | "log two eggs and toast for breakfast" (en, #2) | ok (9 calls, 2 typed refusals or failures proven) | 891 |  |
 | `health_nutrition_history` | health | chat and voice | unclassified | ok | "what did I eat today" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 447 |  |
 | `health_nutrition_suggest` | health | chat and voice | unclassified | ok | "how many calories have I logged today" (en, #3) | ok (2 calls) | 47 |  |
 | `health_nutrition_targets` | health | chat and voice | unclassified | ok | "how much protein do I still need today" (en, #2) | ok (4 calls, 1 typed refusals or failures proven) | 167 |  |

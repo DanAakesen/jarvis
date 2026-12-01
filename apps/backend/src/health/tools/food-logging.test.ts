@@ -51,10 +51,43 @@ describe('owner food logging', () => {
     expect(changes.publish).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['chat', 'voice'] as const)('saves yesterday’s photographed label directly in %s across a month boundary', async channel => {
+    const { turn, exact, advance, changes } = setup(channel);
+    advance(12 * 60 * 60_000);
+    const request = turn('Please log this yesterday', [photo]);
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await exact.execute({ operation: 'log_exact', label, mealDate: retry ? '2026-12-01' : undefined }, request, signal)).toMatchObject({
+        status: 'committed', record: { meal_date: '2026-11-30', energy_kcal: 404, fat_grams: 1.4 },
+      });
+    }
+    expect(changes.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['Log det i går kl. 18.30', undefined, '2026-11-29', '2026-11-29T17:30:00.000Z'],
+    ['Log this for my birthday in July', '2020-07-14', '2020-07-14', '2020-07-14T10:00:00.000Z'],
+    ['Log this for 2027-01-03', undefined, '2027-01-03', '2027-01-03T11:00:00.000Z'],
+  ])('honours the requested day for %s', async (message, mealDate, day, instant) => {
+    const { turn, exact } = setup();
+    expect(await exact.execute({ operation: 'log_exact', label, mealDate }, turn(message!, [photo]), signal))
+      .toMatchObject({ status: 'committed', record: { meal_date: day, occurred_at: instant } });
+  });
+
+  it('keeps the original meal date when an estimate is approved the following day', async () => {
+    const { turn, estimate, advance, confirm, changes } = setup();
+    expect(await estimate(turn('Log my pasta yesterday'))).toMatchObject({
+      status: 'awaiting_confirmation', presentation: expect.stringContaining('2026-11-29'),
+    });
+    expect(changes.publish).not.toHaveBeenCalled();
+    advance(12 * 60 * 60_000);
+    expect(await confirm(turn('OK'))).toMatchObject({ status: 'committed', record: { meal_date: '2026-11-29' } });
+    expect(changes.publish).toHaveBeenCalledTimes(1);
+  });
+
   it('asks before saving a guessed serving even with a clear label', async () => {
     const { turn, exact, estimate, changes } = setup();
     const req = turn('Log roughly half this bottle', [photo]);
-    await expect(exact.execute({ operation: 'log_exact', label }, req, signal)).rejects.toThrow('estimated portion');
+    expect(await exact.execute({ operation: 'log_exact', label }, req, signal)).toMatchObject({ status: 'needs_estimate', intakeLogged: false });
     expect(await estimate(req, 202)).toMatchObject({ status: 'awaiting_confirmation', intakeLogged: false });
     expect(changes.publish).not.toHaveBeenCalled();
   });

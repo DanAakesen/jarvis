@@ -109,7 +109,6 @@ export function writeDefinition(input: FoodDefinition): void {
 }
 export function writeMeal(input: MealInput, requestTime: string): void {
   meal(input); writeDefinition(input); instant(requestTime);
-  if (Date.parse(input.occurredAt) > Date.parse(requestTime) + 5 * 60_000) throw new TypeError('Meal occurrence exceeds trusted time');
   if (input.mealDate !== copenhagenDate(input.occurredAt)) throw new TypeError('Meal date disagrees with Copenhagen occurrence');
 }
 export interface FavoriteInput {

@@ -1,10 +1,38 @@
+import { dayKey, localDateTimeInstant, shiftDate } from '../../proactive/time.js';
 import { ToolRefusal } from '../../core/tool-registry.js';
 import { normalizeSearchText, resolveNutrients, text, writeDefinition, type FoodDefinition, type Nutrients } from './model.js';
 
-const command = /^(?:(?:can|could|would)\s+you\s+|kan\s+du\s+)?(?:(?:please|venligst)\s+)?(?:logge|log|record|track|save|add|registrere|registrer|registr\u00e9r|gem|tilf\u00f8j)\s+(.+?)[.!?]?\s*$/iu;
+const command = /^(?:(?:I(?:['’]d like| want) (?:you )?to|please go ahead and|jeg vil gerne)\s+)?(?:(?:can|could|would)\s+you\s+|kan\s+du\s+)?(?:(?:please|venligst)\s+)?(?:logge|log|record|track|save|add|registrere|registrer|registr\u00e9r|gem|tilf\u00f8j)\s+(.+?)[.!?]?\s*$/iu;
 const uncertain = /\b(?:approx(?:imate(?:ly)?)?|about|roughly|estimate[ds]?|maybe|guess|omkring|cirka)\b/iu;
 export function describesEstimate(food: string): boolean { return uncertain.test(food); }
-const qualified = /\b(?:if|unless|when|provided|not|never|don['\u2019]t|instead|but|ikke|aldrig|hvis|men|yesterday|tomorrow|earlier|later|last|next|today|tonight|morgen|tidligere|senere)\b|\bi\s+g\u00e5r\b|\b\d{1,4}[-/]\d{1,2}\b|\b(?:at|kl)\s+\d/iu;
+const conditional = /\b(?:if|unless|hvis)\b|\b(?:never|don['’]t|do not|aldrig|ikke)\s+(?:log|save|record|track|add|gem|registrer)|\b(?:log|gem|registrer)\s+ikke\b/iu;
+const calendarDay = /\b(day before yesterday|day after tomorrow|i forgårs|i overmorgen|overmorgen|yesterday|today|tomorrow|i går|i dag|i morgen|igår|imorgen|\d{4}-\d{2}-\d{2})\b/iu;
+const clockTime = /\b(?:at|kl\.?)\s+([01]?\d|2[0-3])[:.]([0-5]\d)\b/iu;
+
+const relativeDays: Readonly<Record<string, number>> = {
+  'day before yesterday': -2, 'i forgårs': -2,
+  yesterday: -1, 'i går': -1, igår: -1,
+  today: 0, 'i dag': 0,
+  tomorrow: 1, 'i morgen': 1, imorgen: 1,
+  'day after tomorrow': 2, 'i overmorgen': 2, overmorgen: 2,
+};
+
+/** Interpret relative dates against the owner's Copenhagen day, even when confirmation arrives after midnight. */
+export function mealOccurrence(message: string, at: Date, mealDate?: string, occurredAt?: string): string {
+  const localDay = dayKey(at);
+  const dates = Array.from(message.matchAll(new RegExp(calendarDay, 'giu')), match => match[0].toLowerCase());
+  const word = dates.at(-1);
+  const offset = word ? relativeDays[word] : undefined;
+  const parsedDay = offset === undefined ? word : shiftDate(localDay, offset);
+  // When several dates are mentioned, the tool can identify which one refers to the meal.
+  const day = dates.length === 1 ? parsedDay : mealDate ?? parsedDay;
+  const time = clockTime.exec(message);
+  if (time) return localDateTimeInstant(day ?? localDay, time[1]!.padStart(2, '0') + ':' + time[2]).toISOString();
+  if (occurredAt && (!day || dayKey(new Date(occurredAt)) === day)) return occurredAt;
+  if (!day || day === localDay) return at.toISOString();
+  return localDateTimeInstant(day, '12:00').toISOString();
+}
+
 const quantity = '(\\d{1,5}(?:\\.\\d{1,2})?)';
 const macroNames: Readonly<Record<string, Exclude<keyof Nutrients, 'energyKcal'>>> = {
   protein: 'proteinGrams', carbs: 'carbohydratesGrams', carbohydrates: 'carbohydratesGrams',
@@ -17,13 +45,13 @@ const measuredMacro = new RegExp(`^${quantity}\\s*(?:g|grams?)\\s+(?:of\\s+)?(${
 
 export function requestedFood(message: string): string {
   text(message, 20_000);
-  const normalized = message.trim().replace(/[\r\n;]+/gu, ', ').replace(/^(?:(?:hey|hej)\s+)?jarvis[,:\s]+/iu, '').replace(/\s+(?:today|i dag)(?=[.!?]?\s*$)/iu, '');
-  if (/\?/.test(normalized.slice(0, -1))) {
-    throw new ToolRefusal('Use one food-log request. No intake was logged.');
+  const normalized = message.replace(calendarDay, '').replace(clockTime, '').trim().replace(/[\r\n;]+/gu, ', ').replace(/^(?:(?:hey|hej)\s+)?jarvis[,:\s]+/iu, '').replace(/\s+(?:for|on|til|den)\s*([.!?]?)$/iu, '$1').replace(/\s+/gu, ' ').trim();
+  // A request may follow the food description, e.g. “This was lunch. Please log it.”
+  const clauses = normalized.split(/[.!?]\\s+/u);
+  const food = clauses.map(clause => command.exec(clause)?.[1]?.trim()).find(Boolean);
+  if (!food || conditional.test(message.replace(/\b(?:if you can|if possible|hvis du kan)\b/giu, ''))) {
+    throw new ToolRefusal('Use health_food when Dan asks to log food. For a described meal with uncertain amounts use health_food_review to propose an estimate.');
   }
-  const food = command.exec(normalized)?.[1]?.trim();
-  if (!food) throw new ToolRefusal('health_food logs only a message that starts with log, record, logge or registrer (optionally after "can you", "please" or "kan du"), as in "Log banana: 105 kcal, protein 1 g" or "Log my favourite oatmeal". This message does not, so no intake was logged. To log a meal Dan described in other words, use health_food_review.');
-  if (qualified.test(food)) throw new ToolRefusal('Conditional, negated or time-qualified requests are not supported by this direct path. No intake was logged.');
   return food;
 }
 

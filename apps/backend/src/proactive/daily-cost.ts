@@ -14,17 +14,24 @@ interface QueryResult {
   properties?: { columns?: { name: string }[]; rows?: unknown[][]; nextLink?: string | null };
 }
 
-async function queryCost(scope: string, date: string, token: string, fetcher: typeof fetch, signal: AbortSignal) {
-  const response = await fetcher('https://management.azure.com' + scope +
+export function queryAzureActualCost(
+  scope: string, from: string, to: string, token: string, fetcher: typeof fetch, signal: AbortSignal,
+  granularity: 'None' | 'Daily' = 'None', filter?: Record<string, unknown>,
+) {
+  return fetcher('https://management.azure.com' + scope +
     '/providers/Microsoft.CostManagement/query?api-version=2025-03-01', {
     method: 'POST', redirect: 'error', signal,
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       type: 'ActualCost', timeframe: 'Custom',
-      timePeriod: { from: date + 'T00:00:00Z', to: date + 'T23:59:59Z' },
-      dataset: { granularity: 'None', aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } } },
+      timePeriod: { from, to },
+      dataset: { granularity, ...(filter && Object.keys(filter).length ? { filter } : {}), aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } } },
     }),
   });
+}
+
+async function queryCost(scope: string, date: string, token: string, fetcher: typeof fetch, signal: AbortSignal) {
+  const response = await queryAzureActualCost(scope, date + 'T00:00:00Z', date + 'T23:59:59Z', token, fetcher, signal);
   if (response.status === 401 || response.status === 403) return 'Billing access unavailable';
   if (response.status === 204) return 'No billing data posted yet';
   if (!response.ok) throw new Error('Billing query failed: ' + response.status);

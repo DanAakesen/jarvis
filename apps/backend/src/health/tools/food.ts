@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import type { ConversationAttachmentReference, ConversationMessage } from '../../core/conversation-store.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
-import { describesEstimate, exactLabelIntent, favoriteIntent, requestedFood } from '../nutrition/intent.js';
+import { describesEstimate, exactLabelIntent, favoriteIntent, mealOccurrence, requestedFood } from '../nutrition/intent.js';
 import { canonicalJson, prepareMeal, resolveNutrients, type FoodDefinition, type MealInput } from '../nutrition/model.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { resolveHealthOwner } from '../owner.js';
@@ -88,8 +88,9 @@ export function foodReceipt(row: Record<string, unknown>, key: string, sourceFin
       (origin as Record<string, unknown>).operation !== operation ||
       proposalFingerprint !== undefined && (origin as Record<string, unknown>).proposalFingerprint !== proposalFingerprint) throw new ToolRefusal('This message already logged a different intake, and one message logs one intake, so nothing new was logged. To change that intake, read it and correct it with health_food_review. A different meal needs a new message from Dan.');
   const quantity = (key: string): number | null => typeof row[key] === 'number' && Number.isFinite(row[key]) ? row[key] : null;
-  return { status: 'committed', record: projectNutritionRecord(row, 'history'),
-    presentation: `Logged nutrition:\n${nutritionSummary({ energyKcal: quantity('energy_kcal'),
+  const record = projectNutritionRecord(row, 'history');
+  return { status: 'committed', record,
+    presentation: `Logged nutrition (${record.meal_date}):\n${nutritionSummary({ energyKcal: quantity('energy_kcal'),
       proteinGrams: quantity('protein_grams'), fatGrams: quantity('fat_grams'),
       carbohydratesGrams: quantity('carbohydrates_grams'), fiberGrams: quantity('fiber_grams') })}` };
 }
@@ -97,7 +98,7 @@ export function foodReceipt(row: Record<string, unknown>, key: string, sourceFin
 export async function proposeFoodEstimate(store: Pick<NutritionStore, 'stageEstimate'>, source: ConversationMessage, meal: MealInput, signal: AbortSignal) {
   const draft = await store.stageEstimate(source.sessionId, source.id, meal, signal);
   return { status: 'awaiting_confirmation', intakeLogged: false, mealName: draft.mealName, components: draft.components,
-    presentation: `Estimated ${draft.mealName}\n${nutritionSummary(draft)}\nSave this estimate?` };
+    presentation: `Estimated ${draft.mealName} · ${draft.mealDate}\n${nutritionSummary(draft)}\nSave this estimate?` };
 }
 
 const grams = z.number().min(0).max(1000).nullable().optional();
@@ -107,12 +108,14 @@ const labelSchema = z.object({
 }).strict();
 const directFood = z.object({
   operation: z.enum(['log_exact', 'log_favorite']), label: labelSchema.optional(),
+  mealDate: z.iso.date().optional(), occurredAt: z.iso.datetime({ offset: true }).optional(),
+  favoriteName: z.string().trim().min(1).max(256).optional(),
 }).strict();
 
 export function healthFoodTool(nutrition: DirectNutrition, now: () => number = Date.now): JarvisTool {
   return {
     name: 'health_food',
-    description: 'When Dan asks to log food and the nutrition and consumed portion are clear, save immediately. For a photographed package, read all photos together and pass log_exact with label containing the product name and totals for the portion eaten. Omit unlisted nutrients. Do not ask Dan to retype numbers or confirm a clear label. A photo of the front and back is one product. For clearly stated text or voice quantities you can also pass label, or use log_exact alone for a simple list. Use log_favorite for a saved favourite. If a number or serving must be guessed, use health_food_review log_estimate and ask Dan to OK that estimate. A nutrition question alone does not request logging.',
+    description: 'When Dan asks to log food and the nutrition and consumed portion are clear, save immediately. For any requested calendar day pass mealDate (YYYY-MM-DD, Europe/Copenhagen), and occurredAt with offset for a stated time. Resolve dates relative to the owner message. For a saved favourite pass favoriteName without date words. For a photographed package, read all photos together and pass log_exact with label containing the product name and totals for the portion eaten. Omit unlisted nutrients. Do not ask Dan to retype numbers or confirm a clear label. A photo of the front and back is one product. For clearly stated text or voice quantities you can also pass label, or use log_exact alone for a simple list. Use log_favorite for a saved favourite. If a number or serving must be guessed, use health_food_review log_estimate and ask Dan to OK that estimate. A nutrition question alone does not request logging.',
     inputSchema: inlineJsonValueSchema(z.toJSONSchema(directFood, { target: 'draft-7', io: 'input', override: ({ zodSchema, jsonSchema }) => {
       if (zodSchema !== grams.unwrap()) return;
       delete jsonSchema.anyOf;
@@ -129,7 +132,8 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       const input = parsed.data;
       const source = await foodSourceMessage(request, signal);
       const { id: digest, key, sourceFingerprint, hasPhoto } = foodMessageIdentity(owner, source);
-      const name = input.operation === 'log_favorite' ? favoriteIntent(source.text) : null;
+      const name = input.operation === 'log_favorite' ? input.favoriteName ?? favoriteIntent(source.text) : null;
+      if (input.favoriteName) requestedFood(source.text);
       let exact: FoodDefinition | undefined;
       let photoSource = hasPhoto ? source : undefined;
       if (input.label) {
@@ -142,17 +146,24 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
           if (previous && sourceAttachments(previous).hasPhoto) photoSource = previous;
         }
         const { mealName, ...nutrients } = input.label;
-        if (describesEstimate(food)) throw new ToolRefusal('Propose the estimated portion with health_food_review and ask whether to save.');
+        if (describesEstimate(food)) return { status: 'needs_estimate', intakeLogged: false,
+          next: 'Estimate the requested portion with health_food_review log_estimate for the requested meal date, then ask Dan to confirm.' };
         if (!photoSource) {
           const numbers = new Set((food.match(/\d+(?:[.,]\d+)?/gu) ?? []).map(n => Number(n.replace(',', '.'))));
           if (Object.values(nutrients).some(value => value != null && !numbers.has(value))) {
-            throw new ToolRefusal('Propose these uncertain quantities with health_food_review and ask whether to save.');
+            return { status: 'needs_estimate', intakeLogged: false, next: 'Propose these quantities with health_food_review log_estimate and ask Dan to confirm.' };
           }
         }
         const { values, confidence, provenance } = resolveNutrients(nutrients, null, photoSource ? 'photo-label' : 'user-exact');
         exact = { mealName, mealType: null, components: [], ...values, confidence, provenance };
       } else if (input.operation === 'log_exact') {
-        exact = exactLabelIntent(source.text);
+        requestedFood(source.text);
+        try { exact = exactLabelIntent(source.text); }
+        catch (error) {
+          if (!(error instanceof ToolRefusal)) throw error;
+          return { status: 'needs_label_or_estimate', intakeLogged: false,
+            next: 'Use log_exact with the clear supplied label values, or propose the portion and nutrients with health_food_review log_estimate.' };
+        }
       }
       const store = nutrition(request);
       const existing = await store.intake(key, signal);
@@ -163,7 +174,8 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       if (exact) definition = exact;
       else {
         const match = await store.lookupSaved(name!, signal);
-        if (!match || match.source !== 'favorite') throw new ToolRefusal('No matching saved favourite. Use the supplied label or propose your best estimate with health_food_review.');
+        if (!match || match.source !== 'favorite') return { status: 'needs_label_or_estimate', intakeLogged: false,
+          next: 'No matching favourite. Use the supplied product label or propose your best estimate with health_food_review log_estimate.' };
         const row = match.row;
         definition = {
           mealName: row.meal_name as string, mealType: row.meal_type as string | null,
@@ -177,6 +189,7 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       }
       const intake = prepareMeal({
         ...definition, id: digest, idempotencyKey: key,
+        occurredAt: mealOccurrence(source.text, source.at, input.mealDate, input.occurredAt),
         captureMethod: photoSource ? session.channel === 'voice' ? 'mixed' : 'photo' : session.channel === 'voice' ? 'voice' : 'text',
         provenance: { ...definition.provenance, jarvisIntake: { sourceMessageId: source.id, sourceFingerprint, operation: input.operation, ...(photoSource ? { labelSourceMessageId: photoSource.id } : {}), ...(favorite ? { favoriteId: favorite.id } : {}) } },
       }, source.at.toISOString());
