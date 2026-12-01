@@ -12,6 +12,8 @@ struct JarvisMealLogRows: View {
     @State private var failure: JarvisHealthFailure?
     @State private var request = 0
 
+    private var copy: JarvisHealthCopy { JarvisHealthCopy(language: language) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(meals) { meal in
@@ -39,11 +41,13 @@ struct JarvisMealLogRows: View {
                 ProgressView().accessibilityLabel("Loading meals")
             } else if let failure {
                 Text(failure.title(language: language)).font(.footnote).foregroundStyle(.secondary)
-                if client != nil { Button("Try again", action: requestPage) }
+                if client != nil {
+                    JarvisLabelledButton(title: copy.text(.retry), action: requestPage)
+                }
             } else if meals.isEmpty {
                 Text("No meals logged in this period.").font(.subheadline).foregroundStyle(.secondary)
             } else if next != nil {
-                Button("Show older meals", action: requestPage)
+                JarvisLabelledButton(title: copy.text(.loadMore), action: requestPage)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

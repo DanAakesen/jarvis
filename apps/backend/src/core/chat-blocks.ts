@@ -107,15 +107,13 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
   } else if (!app.chatBlocks.add(sessionId, block)) {
     throw new ToolRefusal('The window could not be attached to this reply.');
   }
-  // Desktop clients display live windows. Target desktop explicitly so this cannot open a sheet on the phone.
-  if (command.target !== 'phone' && app.workspaceCommands.snapshot(app.ownerObjectId)?.device?.kind === 'desktop') {
-    try {
-      await app.workspaceCommands.execute(app.ownerObjectId, { ...command, target: 'desktop' }, signal);
-    } catch (error) {
-      if (command.operation === 'update' && error instanceof ToolRefusal) {
-        await app.workspaceCommands.execute(app.ownerObjectId,
-          { ...command, target: 'desktop', commandId: randomUUID(), operation: 'create' }, signal).catch(() => undefined);
-      }
+  // Browsers show generated content in the workspace; native Chat renders the saved inline block.
+  try {
+    await app.workspaceCommands.displayChatWindowInBrowser(app.ownerObjectId, command, signal);
+  } catch (error) {
+    if (command.operation === 'update' && error instanceof ToolRefusal) {
+      await app.workspaceCommands.displayChatWindowInBrowser(app.ownerObjectId,
+        { ...command, commandId: randomUUID(), operation: 'create' }, signal).catch(() => undefined);
     }
   }
   return { confirmation: 'Window attached to this chat reply. No additional display command is needed.' };

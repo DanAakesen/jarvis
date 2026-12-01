@@ -7,7 +7,7 @@ import { isChatBlock } from '@jarvis/contracts';
 import { createHtmlViewModule } from './html-view.js';
 import { createImageGenerationModule } from './image-generation.js';
 import type { BackendModule } from '../modules.js';
-import { ChatBlockBuffer, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
+import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
 import type { ConversationAgent } from './chat-agent.js';
 import type { ConversationMessage, ConversationStore } from './conversation-store.js';
@@ -138,6 +138,35 @@ describe('show_in_chat', () => {
 });
 
 describe('chat turn with blocks', () => {
+  it.each(['phone', 'tablet', 'desktop'] as const)('delivers an actionable window to the %s browser and persists its native preview', async kind => {
+    const view = { version: 1, title: 'Meal details', renderer: 'text', source: { id: 'now', status: 'complete' },
+      data: { format: 'plain', content: 'Lunch' } } as const;
+    const command = { commandId: randomUUID(), viewId: 'lunch', operation: 'create', view,
+      ...(kind === 'phone' ? { target: 'phone' as const } : {}) } as const;
+    const { app, turn } = setup(async function* (server) {
+      await deliverChatWindow(server, '7', command, new AbortController().signal);
+      yield 'Meal details';
+    });
+    const broker = app.workspaceCommands;
+    const received: string[] = [];
+    const browser = broker.connect(app.ownerObjectId, (event, data) => {
+      if (event === 'workspace-command') {
+        received.push(data.command.commandId);
+        queueMicrotask(() => broker.acknowledge(app.ownerObjectId, browser.sessionId, data.command.commandId, true));
+      }
+      return true;
+    }, true);
+    const nativeDelivery = vi.fn(() => true);
+    const native = broker.connect(app.ownerObjectId, nativeDelivery);
+    const layout = { windows: [], contextPanelOpen: false };
+    broker.updateSnapshot(app.ownerObjectId, browser.sessionId, { ...layout, device: { kind } });
+    broker.updateSnapshot(app.ownerObjectId, native.sessionId, { ...layout, device: { kind: 'phone', label: 'iPhone', appleMaps: true } });
+    const done = (await turn()).at(-1)!;
+    expect(done.data.blocks).toMatchObject([{ type: 'view', windowId: 'lunch', data: { view } }]);
+    expect(received).toEqual([command.commandId]);
+    expect(nativeDelivery).not.toHaveBeenCalled();
+  });
+
   it('saves an offline phone image preview without putting a signed link in history and renews its URL on reopen', async () => {
     const artifactId = randomUUID();
     const readUrl = vi.fn(async () => 'https://raw.githubusercontent.com/generated/image.png?sig=' + randomUUID());
