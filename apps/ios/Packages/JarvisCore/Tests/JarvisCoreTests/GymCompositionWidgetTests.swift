@@ -3,6 +3,57 @@ import XCTest
 @testable import JarvisCore
 
 final class GymCompositionWidgetTests: XCTestCase {
+    func testRollingActivityUsesLocalCalendarDaysAndAllWorkoutKinds() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let formatter = ISO8601DateFormatter()
+        func date(_ string: String) throws -> Date { try XCTUnwrap(formatter.date(from: string)) }
+        let now = try date("2026-10-30T06:00:00Z")
+        let first = try date("2026-10-23T22:00:00Z") // 24 Oct midnight, before the DST change
+        let today = calendar.startOfDay(for: now)
+        let workouts: [JarvisWidgetWorkout] = [
+            .init(date: first.addingTimeInterval(-1), kind: .run, calories: 900),
+            .init(date: first, kind: .other, calories: 100.4),
+            .init(date: try date("2026-10-26T17:00:00Z"), kind: .lift, calories: 150.4),
+            .init(date: now.addingTimeInterval(60), kind: .other, calories: 800)
+        ]
+        let data = JarvisWidgetBuilder.gym(now: now, calendar: calendar, dailySteps: [first: 500, today: 0],
+                                          workouts: workouts, stepGoal: 6000, liftTarget: 4, runTarget: 1)
+        let snapshot = JarvisWidgetSnapshot(gym: .init(status: .ok, value: data))
+        let entries = JarvisWidgetTimeline.plan(for: .snapshot(snapshot), topic: .gym, now: now, calendar: calendar).entries
+        let current = try XCTUnwrap(entries.first)
+        XCTAssertEqual(current.rollingActivity, .init(dailySteps: [500, nil, nil, nil, nil, nil, 0],
+                                                     workouts: 2, workoutKcal: 251))
+        XCTAssertNil(current.staleRollingActivityAt)
+        let midnight = try XCTUnwrap(entries.first { $0.date == calendar.dateInterval(of: .day, for: now)?.end })
+        XCTAssertEqual(midnight.rollingActivity, .init(dailySteps: [nil, nil, nil, nil, nil, 0, nil],
+                                                      workouts: 1, workoutKcal: 150))
+        XCTAssertEqual(midnight.staleRollingActivityAt, now)
+        XCTAssertNil(data.rollingActivity(at: try date("2026-11-06T06:00:00Z"), calendar: calendar))
+    }
+
+    func testRollingActivityKeepsMissingEnergyAndLegacyTotalsUnknown() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = Date(timeIntervalSince1970: 1_798_500_000)
+        let today = calendar.startOfDay(for: now)
+        let previous = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: today))
+        func gym(_ workouts: [JarvisWidgetWorkout]) -> JarvisGymWidgetData {
+            JarvisWidgetBuilder.gym(now: now, calendar: calendar, dailySteps: [previous: 4000], workouts: workouts,
+                                    stepGoal: 6000, liftTarget: 4, runTarget: 1)
+        }
+        let mixed = gym([.init(date: previous, kind: .other), .init(date: today, kind: .run, calories: 150)])
+        XCTAssertEqual(mixed.rollingActivity(at: now, calendar: calendar)?.workouts, 2)
+        XCTAssertNil(mixed.rollingActivity(at: now, calendar: calendar)?.workoutKcal)
+        XCTAssertEqual(gym([]).rollingActivity(at: now, calendar: calendar)?.workoutKcal, 0)
+
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(mixed)) as? [String: Any])
+        old.removeValue(forKey: "activityDays")
+        let decoded = try JSONDecoder().decode(JarvisGymWidgetData.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(decoded.rollingActivity(at: now, calendar: calendar),
+                       .init(dailySteps: [nil, nil, nil, nil, nil, 4000, nil], workouts: nil, workoutKcal: nil))
+    }
+
     func testClearingAWidgetSnapshotRemovesItsSavedData() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

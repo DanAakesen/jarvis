@@ -193,7 +193,7 @@ final class JarvisWidgetSnapshotPublisher {
         return .success(JarvisWidgetBuilder.notes(now: now, calendar: .current, tasks: list, notes: []))
     }
 
-    /// The daily footer counts all workouts. Weekly lift and run goals use their respective kinds.
+    /// The rolling footer counts all workout kinds. Weekly lift and run goals use their respective kinds.
     private static func workouts(since: Date) async throws -> [JarvisWidgetWorkout] {
         let store = HKHealthStore()
         return try await withCheckedThrowingContinuation { continuation in
