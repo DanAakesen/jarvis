@@ -6,6 +6,7 @@ import { defaultProactiveSettings } from '../proactive/store.js';
 import { createTodosSource } from '../proactive/sources/todos.js';
 import { VaultWriteConflictError } from './github-client.js';
 import { createVaultModule } from './index.js';
+import { applyPreferenceOperations, emptyNotesPreferences, type VaultPreferenceChange } from './notes-preferences.js';
 import { encodeTaskMetadata } from './task-metadata.js';
 
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
@@ -14,7 +15,8 @@ const headers = { authorization: ['Bearer', 'header.owner.signature'].join(' ') 
 function fixture(path: string, content: string) {
   const vault = createMemoryVault();
   vault.seed(path, content);
-  const onPreferenceChange = vi.fn(async () => {});
+  const preferences = emptyNotesPreferences();
+  const onPreferenceChange = vi.fn(async (change: VaultPreferenceChange) => { applyPreferenceOperations(preferences, [change]); });
   const app = buildApp(config, undefined, {
     modules: [createVaultModule({ onPreferenceChange, client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() } })],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
@@ -28,10 +30,40 @@ function fixture(path: string, content: string) {
     app.inject({ url: '/vault/tasks', method: 'PUT', headers, payload: {
       path, line: task.line, text: task.text, newText: task.text, version: task.version, ...fields,
     } });
-  return { app, vault, list, edit, onPreferenceChange };
+  return { app, vault, list, edit, onPreferenceChange, preferences };
 }
 
 describe('task scope edits', () => {
+  it('unpins completion and reopens without reviving either stored version', async () => {
+    const path = 'Tasks.md';
+    const { app, list, preferences, onPreferenceChange } = fixture(path, '# Personal\n- [ ] Call the dentist\n');
+    const toggle = (task: { line: number; text: string; version: string }, done: boolean) => app.inject({
+      method: 'PATCH', url: '/vault/tasks', headers, payload: { path, line: task.line, text: task.text, version: task.version, done },
+    });
+    try {
+      const [original] = await list();
+      const openKey = path + '#' + original.version;
+      preferences.pinnedTaskIds = ['another task', openKey];
+      const completed = await toggle(original, true);
+      expect(completed.statusCode).toBe(200);
+      expect(preferences.pinnedTaskIds).toEqual(['another task']);
+      const closed = completed.json();
+      const closedKey = path + '#' + closed.version;
+      expect(closedKey).not.toBe(openKey);
+      // An older device may already have left copies against either form of the line.
+      preferences.pinnedTaskIds.push(closedKey, openKey);
+      const reopened = await toggle(closed, false);
+      expect(reopened.statusCode).toBe(200);
+      expect(reopened.json().version).toBe(original.version);
+      expect(preferences.pinnedTaskIds).toEqual(['another task']);
+      expect(onPreferenceChange.mock.calls.every(([change]) => change.op === 'unpinTask')).toBe(true);
+      // Retrying reopen after a deliberate re-pin of the open task should keep the new choice.
+      preferences.pinnedTaskIds.push(openKey);
+      expect((await toggle(reopened.json(), false)).statusCode).toBe(200);
+      expect(preferences.pinnedTaskIds).toContain(openKey);
+    } finally { await app.close(); }
+  });
+
   it('switches both ways on the same line and preserves sibling tasks, raw Markdown, reminder and identity', async () => {
     const path = 'Personal/Projects/Review.md';
     const metadata = encodeTaskMetadata({ notes: 'Keep my note', timeZone: 'Europe/Copenhagen', dueAt: '2026-12-03T11:00:00.000Z' });

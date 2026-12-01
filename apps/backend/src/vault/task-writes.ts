@@ -316,7 +316,10 @@ export function createTaskWriter(options: TaskWriterOptions) {
           });
         if (change.status === 'mismatch') throw new TaskWriteError(409, changedMessage);
         if (change.status === 'refused') throw new TaskWriteError(400, 'That wording cannot be saved on this task line.');
-        if (change.status === 'unchanged') return persisted(current.content, path, input.line, null);
+        if (change.status === 'unchanged') {
+          if (complete && input.done) await options.onPreferenceChange?.({ op: 'unpinTask', id: path + '#' + input.version });
+          return persisted(current.content, path, input.line, null);
+        }
         checkSize(change.content);
         const result = persisted(change.content, path, input.line, null);
         try {
@@ -324,7 +327,15 @@ export function createTaskWriter(options: TaskWriterOptions) {
           const commit = await options.client.write(path, change.content,
             `jarvis: ${complete ? input.done ? 'complete' : 'reopen' : 'edit'} a task\n\nCo-authored-by: Jarvis`,
             current.sha, signal);
-          if (input.version !== result.version) await options.onPreferenceChange?.({ op: 'replaceTask', from: path + '#' + input.version, to: path + '#' + result.version });
+          const oldKey = path + '#' + input.version;
+          const newKey = path + '#' + result.version;
+          if (complete) {
+            await options.onPreferenceChange?.({ op: 'unpinTask', id: oldKey });
+            // Reopening can reproduce the original unchecked line hash, including pins left by older clients.
+            if (!input.done) await options.onPreferenceChange?.({ op: 'unpinTask', id: newKey });
+          } else if (oldKey !== newKey) {
+            await options.onPreferenceChange?.({ op: 'replaceTask', from: oldKey, to: newKey });
+          }
           saved(folder);
           return { ...result, commit };
         } catch (error) {
