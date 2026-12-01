@@ -284,6 +284,16 @@ struct JarvisTaskRing: View {
     }
 }
 
+extension View {
+    func jarvisPinnedNoteMenu(copy: JarvisNotesCopy, onUnpin: @escaping () -> Void,
+                              onDelete: @escaping () -> Void) -> some View {
+        contextMenu {
+            Button(action: onUnpin) { Label(copy.unpin, systemImage: "pin.slash") }
+            Button(role: .destructive, action: onDelete) { Label(copy[.delete], systemImage: "trash") }
+        }
+    }
+}
+
 /// A row with the approved swipe: short left swipe pins, long left swipe deletes. On a pinned row (`isPinned`) the
 /// swipe only unpins, however far it goes. Pin and Delete are also named accessibility actions, so nothing depends
 /// on the gesture. The owner confirms deletion; this row only asks.

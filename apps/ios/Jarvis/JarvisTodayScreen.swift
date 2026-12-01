@@ -51,7 +51,18 @@ struct JarvisTodayScreen: View {
     @State private var taskCompletionFailed = false
     @State private var taskCompletionError = ""
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var openingPin: String?
+    private enum PinAction: Equatable {
+        case open(String), delete(String)
+
+        var path: String {
+            switch self {
+            case .open(let path), .delete(let path): path
+            }
+        }
+    }
+    @State private var pinAction: PinAction?
+    @State private var pendingPinDeletion: VaultNote?
+    @State private var deletingPin: String?
     @State private var pinError: String?
     @State private var composerFocused = false
 
@@ -109,21 +120,24 @@ struct JarvisTodayScreen: View {
         } message: {
             Text(taskCompletionError)
         }
-        .onDisappear { dictation.stop(); openingPin = nil }
+        .onDisappear { dictation.stop(); pinAction = nil; pendingPinDeletion = nil }
         .task(id: scenePhase) {
             if scenePhase == .active { await model.refreshPinnedNotes() }
         }
-        .task(id: openingPin) {
-            guard let path = openingPin, let client = model.notesClient else { return }
+        .task(id: pinAction) {
+            guard let action = pinAction, let client = model.notesClient else { return }
             do {
-                let note = try await client.readNote(path: path)
-                guard !Task.isCancelled, openingPin == path else { return }
-                if sheet == nil { sheet = .pinnedNote(note) }
+                let note = try await client.readNote(path: action.path)
+                guard !Task.isCancelled, pinAction == action else { return }
+                switch action {
+                case .open: if sheet == nil { sheet = .pinnedNote(note) }
+                case .delete: pendingPinDeletion = note
+                }
             } catch {
-                guard !Task.isCancelled, openingPin == path else { return }
+                guard !Task.isCancelled, pinAction == action else { return }
                 pinError = JarvisNotesCopy(language: language).message(for: error)
             }
-            if openingPin == path { openingPin = nil }
+            if pinAction == action { pinAction = nil }
         }
         .task {
             await model.refresh()
@@ -162,24 +176,61 @@ struct JarvisTodayScreen: View {
                         let location = JarvisNoteTitle.location(path: path)
                         Button {
                             pinError = nil
-                            openingPin = path
+                            pinAction = .open(path)
                         } label: {
                             JarvisPinnedNoteTile(title: model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path),
                                                  location: location.isEmpty ? strings.vaultRoot : location,
-                                                 opening: openingPin == path)
+                                                 opening: pinAction?.path == path || deletingPin == path)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .jarvisDashboardSurface()
+                        .jarvisPinnedNoteMenu(copy: strings, onUnpin: {
+                            pinError = nil
+                            Task {
+                                await JarvisAppCache.shared.setNotePinned(path: path, pinned: false)
+                                await model.refreshPinnedNotes()
+                            }
+                        }, onDelete: {
+                            pinError = nil
+                            pinAction = .delete(path)
+                        })
+                        .disabled(deletingPin != nil || pinAction?.path == path)
                         .accessibilityIdentifier("today.pin." + path)
                     }
                 }
                 if let pinError { Text(pinError).font(.footnote).foregroundStyle(.secondary) }
             }
+            .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
+                get: { pendingPinDeletion != nil }, set: { if !$0 { pendingPinDeletion = nil } }
+            ), titleVisibility: .visible, presenting: pendingPinDeletion) { note in
+                Button(strings[.deleteNote], role: .destructive) { Task { await deletePin(note) } }
+                Button(strings.cancel, role: .cancel) {}
+            } message: { note in
+                Text(JarvisNoteTitle.title(content: note.content, path: note.path) + "\n" + strings[.deleteNoteMessage])
+            }
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 8, leading: JarvisDesignTokens.notesHorizontalInset,
                                       bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
+        }
+    }
+
+    private func deletePin(_ note: VaultNote) async {
+        guard let client = model.notesClient, deletingPin == nil else { return }
+        deletingPin = note.path
+        defer { deletingPin = nil }
+        let strings = JarvisNotesCopy(language: language)
+        do {
+            try await client.deleteNote(path: note.path, sha: note.sha)
+            await JarvisAppCache.removeDeletedNote(path: note.path)
+            successConfirmation = JarvisSuccessConfirmation(message: strings[.noteDeleted])
+            await model.refreshPinnedNotes()
+            await model.refreshTasks()
+        } catch JarvisNotesClientError.noteConflict {
+            pinError = strings[.deleteChanged]
+        } catch {
+            pinError = strings.message(for: error)
         }
     }
 

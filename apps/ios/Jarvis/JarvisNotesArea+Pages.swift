@@ -128,6 +128,11 @@ extension JarvisNotesArea {
         }
         .overlay(alignment: .bottom) { rowDivider(last) }
         .jarvisLazyRowSurface(first: first, last: last)
+        .contentShape(Rectangle())
+        .jarvisPinnedNoteMenu(copy: copy,
+            onUnpin: { Task { await setPinned(path, pinned: false) } },
+            onDelete: { Task { await requestDeleteNote(path: path, title: path) } })
+        .disabled(openingNotePaths.contains(path))
     }
 
     @ViewBuilder func noteRow(_ note: VaultNoteSummary, first: Bool, last: Bool, tile: Bool = false, grouped: Bool = false) -> some View {
@@ -178,8 +183,13 @@ extension JarvisNotesArea {
                 .overlay(alignment: .bottom) { rowDivider(last) }
             }
         }
-        if grouped { row }
-        else if tile { row.jarvisDashboardSurface() }
+        if tile {
+            row.jarvisDashboardSurface()
+                .jarvisPinnedNoteMenu(copy: copy,
+                    onUnpin: { Task { await setPinned(note.path, pinned: false) } },
+                    onDelete: { Task { await requestDeleteNote(path: note.path, title: note.title) } })
+                .disabled(openingNotePaths.contains(note.path))
+        } else if grouped { row }
         else { row.jarvisLazyRowSurface(first: first, last: last) }
     }
 

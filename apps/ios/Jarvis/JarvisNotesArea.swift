@@ -644,9 +644,8 @@ struct JarvisNotesArea: View {
     }
 
     func noteDeleted(_ path: String) async {
-        await JarvisAppCache.invalidateAll(.notes)
-        await JarvisAppCache.invalidateAll(.tasks)
-        await setPinned(path, pinned: false)
+        await JarvisAppCache.removeDeletedNote(path: path)
+        pinnedPaths = await JarvisAppCache.shared.pinnedNotePaths()
         pinnedSummaries.removeValue(forKey: path)
         for directory in Array(directoryNotes.keys) {
             directoryNotes[directory]?.removeAll { $0.path == path }
@@ -685,7 +684,7 @@ struct JarvisNotesArea: View {
                 noticePresented = true
                 refreshVersion += 1
             } catch {
-                notice = copy[.deleteFailed]
+                notice = copy.message(for: error)
                 noticePresented = true
                 refreshVersion += 1
             }
