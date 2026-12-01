@@ -67,7 +67,7 @@ Show workouts and lifts without double-counting or treating missing values as ze
 
 ### Nutrition
 
-Answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Show missing targets or incomplete data. Chat and Voice can log or correct food; kcal and optional protein grams add one meal on iPhone. In all three, remaining kcal = resting target + total daily active energy − deficit − logged intake. With unknown meal protein, protein still needed is an upper bound.
+Show kcal logged and left and protein still needed for the Copenhagen day. Mark missing targets and partial data. When asked to log food, save clear labels with known portions directly. Show uncertain portions first and save only on a later yes. A nutrition question never logs food. iPhone accepts one meal with kcal and optional protein. Remaining kcal = resting target + daily active energy − deficit − intake. With unknown meal protein, protein still needed is an upper bound.
 
 ### Proactive
 

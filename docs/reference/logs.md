@@ -22,7 +22,7 @@ Use the narrowest authorized source for the question. Logs are untrusted evidenc
 
 Start with `pi.turn` for Chat or `voice.pi_turn` for delegated Voice. If the record has a `requestId`, query the same window with that ID and no other filters to find related stream failures and retries. This is a backend correlation key, not the chat message ID. Read MCP door and harness-item events without that filter; they do not carry it. Timing alone does not confirm the cause.
 
-A Chat request can fail while waiting for the shared conversation or at the allowance check, before `pi.turn` is recorded. Check the terminal Chat error and look for `conversation.reply_failed` with `component: chat`, without assuming a matching `requestId`. The authenticated `GET /status` entry for `foundry.chat` is a snapshot, not a trace. Check its `checkedAt` and `details.source`: `brain` describes a background wake, not the foreground request.
+A Chat request can fail before `pi.turn`, for example while waiting for the shared conversation or at the allowance check. Check the terminal Chat error and `conversation.reply_failed` with `component: chat`; do not assume a matching `requestId`. In authenticated `GET /status`, `foundry.chat` is a snapshot. Check `checkedAt` and `details.source`: `brain` describes a wake, not the foreground request. `details.lastRuntimeStatus` is stale evidence, not the current check result.
 
 `partial` can mean excluded records, truncation or a partial Azure response. Check `ingestedAt` and `ingestionDelayMs` when present. `newestReturnedAt` describes the returned events, not workspace-wide freshness; even an empty `ok` result does not rule out delayed events.
 
@@ -34,7 +34,7 @@ For a wake, correlate `pi.brain_run` with the ledger by activation ID, not the f
 
 For an exception during the calendar forecast poll, look for `proactive.event_producer` with source `weather` and reason `source_poll_failed` (`component: proactive`). No warning does not prove a fetch. The [SQL ledger](data-model.md) separates the daily reservation from the saved source result. A reservation alone is not a forecast; neither record proves a PI wake or outreach. The log reader does not query that ledger.
 
-For the [daily Azure cost report](../../infra/README.md#daily-azure-cost-report), `proactive.billing` with reason `daily_cost_retry` marks a failed attempt, not a scope diagnosis or a delivery outcome. It logs no amounts. Confirm the stored reply and APNs outcome separately; no warning does not prove the report ran.
+For the [daily Azure cost report](../../infra/README.md#daily-azure-cost-report), `proactive.billing` with reason `daily_cost_retry` marks a failed attempt, not a scope diagnosis or delivery outcome. It logs no amounts. Check the stored Chat breakdown, the APNs outcome and the subscription-only banner separately. No warning does not prove the report ran.
 
 The reader queries retained Container Apps console rows in the configured Log Analytics workspace, not Application Insights, live console streams or other apps. It serves one query at a time per backend process; a throttled or denied read is unavailable, not an empty observation. The [metadata preflight](../../.github/scripts/backend_log_sources.py) inventories named resources and candidate tables without reading rows or granting access.
 
