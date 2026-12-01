@@ -113,6 +113,7 @@ describe('persisted Inbox nudge keys', () => {
       .query('SELECT dedupe_key FROM dbo.proactive_items WHERE id = @id');
     expect(saved.recordset).toEqual([{ dedupe_key: key }]);
     expect(await owner.items.list('all', 50, new Date())).toHaveLength(2);
+    expect(await owner.items.list('open', 50, new Date())).toEqual([]);
     expect(await otherOwner.items.upsertFinding(stable)).toMatchObject({ id: active.id, state: 'new' });
   });
 });

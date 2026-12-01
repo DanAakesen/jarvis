@@ -276,12 +276,15 @@ export function createMemoryProactiveStore(
           throw new Error('finding_not_allowed');
         }
         let existingKey = input.dedupeKey;
-        if (input.adoptDatedInboxKey && !findings.has(existingKey)) {
+        let datedKeys: string[] = [];
+        if (input.adoptDatedInboxKey) {
           const prefix = existingKey + ':';
-          const matches = [...findings.keys()].filter(key => key.startsWith(prefix) &&
+          datedKeys = [...findings.keys()].filter(key => key.startsWith(prefix) &&
             /^\d{4}-\d{2}-\d{2}$/u.test(key.slice(prefix.length))).sort().reverse();
-          existingKey = matches.find(key => items.get(findings.get(key)!)?.state === 'dismissed') ??
-            matches[0] ?? existingKey;
+          if (!findings.has(existingKey)) {
+            existingKey = datedKeys.find(key => items.get(findings.get(key)!)?.state === 'dismissed') ??
+              datedKeys[0] ?? existingKey;
+          }
         }
         const existingId = findings.get(existingKey);
         const existing = existingId ? items.get(existingId) : undefined;
@@ -318,6 +321,12 @@ export function createMemoryProactiveStore(
           }
         }
         items.set(item.id, item);
+        for (const key of datedKeys) {
+          const duplicate = items.get(findings.get(key)!);
+          if (duplicate && duplicate.id !== item.id && duplicate.state !== 'dismissed') {
+            items.set(duplicate.id, { ...duplicate, state: 'dismissed' });
+          }
+        }
         if (existingKey !== input.dedupeKey) findings.delete(existingKey);
         findings.set(input.dedupeKey, item.id);
         materials.set(item.id, material);

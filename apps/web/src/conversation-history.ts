@@ -236,6 +236,7 @@ async function chatResponse(
   accept = 'application/json',
   onDeliveryUncertain?: () => void,
   signal?: AbortSignal,
+  turnId?: string,
 ): Promise<Response> {
   if (!config.backendUrl) throw new ChatTurnError('Chat unavailable. Try again.', undefined, 'not_accepted');
   let token: string;
@@ -253,6 +254,7 @@ async function chatResponse(
       headers: {
         Authorization: `${bearerScheme} ${token}`,
         Accept: accept,
+        ...(turnId ? { 'X-Jarvis-Turn-Id': turnId } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -542,6 +544,7 @@ export async function steerChatTurn(
   config: PublicConfig,
   session: ChatSession,
   text: string,
+  turnId: string,
   signal?: AbortSignal,
 ): Promise<SteeringMessage> {
   const response = await chatResponse(
@@ -552,6 +555,7 @@ export async function steerChatTurn(
     'application/json',
     undefined,
     signal,
+    turnId,
   );
   let value: unknown;
   try { value = await response.json(); } catch {

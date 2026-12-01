@@ -321,6 +321,7 @@ describe('inbox nudge hook', () => {
     expect(await delivery.deliver(nudge, signal)).toBeNull();
     expect(await store.items.get(archived.id, false)).toMatchObject({ state: 'dismissed', title: 'Updated nudge' });
     expect(await store.items.list('all', 50, now)).toHaveLength(2);
+    expect(await store.items.list('open', 50, now)).toEqual([]);
     expect(context.findings).toHaveLength(1);
     expect(context.facts).toHaveLength(0);
     expect(await delivery.deliver({ ...nudge, id: '111111112222' }, signal)).toBeTruthy();

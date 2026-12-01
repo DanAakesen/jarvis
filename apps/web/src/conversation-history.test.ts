@@ -6,7 +6,7 @@ import { clientFailureCopy, failureCopy } from '@jarvis/contracts';
 vi.mock('./backend-request', () => ({ backendFetch: vi.fn(), awaitWithSignal: vi.fn() }));
 
 import { backendFetch } from './backend-request';
-import { ChatTurnError, sendChatTurn } from './conversation-history';
+import { ChatTurnError, sendChatTurn, steerChatTurn } from './conversation-history';
 
 const config = { tenantId: 't', webClientId: 'c', apiScope: 's', backendUrl: 'https://backend.example' };
 const session = { id: '7' };
@@ -28,6 +28,15 @@ async function send(...frames: string[]) {
 beforeEach(() => { vi.mocked(backendFetch).mockReset(); });
 
 describe('a chat turn on the web', () => {
+  it('targets the original turn when posting a follow-up', async () => {
+    const message = { id: '44', sessionId: '7', role: 'dan', text: 'follow-up', model: null, at: '2026-11-21T10:00:01.000Z' };
+    vi.mocked(backendFetch).mockResolvedValueOnce(Response.json(message, { status: 202 }));
+    await expect(steerChatTurn(async () => 'token', config, session, 'follow-up', '42')).resolves.toEqual(message);
+    expect(backendFetch).toHaveBeenCalledWith(expect.stringContaining('/sessions/7/steer'), expect.objectContaining({
+      headers: expect.objectContaining({ 'X-Jarvis-Turn-Id': '42' }),
+    }));
+  });
+
   it('displays the completed intermediate answer and waits for the follow-up answer', async () => {
     const onIntermediate = vi.fn();
     vi.mocked(backendFetch).mockResolvedValueOnce(stream(user, frame('continued', {
