@@ -3,29 +3,34 @@ import { describe, expect, it, vi } from 'vitest';
 import { FakeNutrition } from '../../pi/conformance/groups/health-nutrition.testkit.js';
 import { healthFoodTool } from './food.js';
 import { healthFoodReviewTool } from './food-review.js';
+import { createApprovalInterpreter, type ApprovalModelPort } from '../../core/approval-interpreter.js';
 
 const label = { mealName: 'Nutramino XL chocolate shake', energyKcal: 404, proteinGrams: 48, carbohydratesGrams: 48, fatGrams: 1.4 };
 const photo = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'label.jpg', contentType: 'image/jpeg', size: 4321 };
 const signal = new AbortController().signal;
 const owner = '11111111-1111-4111-8111-111111111111';
 
-function setup(channel: 'chat' | 'voice' = 'chat') {
+function setup(channel: 'chat' | 'voice' = 'chat', model?: ApprovalModelPort) {
   let clock = Date.parse('2026-11-30T12:00:00Z');
   const changes = { publish: vi.fn() };
   const nutrition = new FakeNutrition({ owner } as never, changes as never, () => new Date(clock).toISOString());
-  const messages: { id: string; at: Date; role: 'dan'; text: string; sessionId: string; attachments: typeof photo[] }[] = [];
+  const approvalInterpreter = createApprovalInterpreter(model ? { model } : {});
+  const messages: { id: string; at: Date; role: 'dan' | 'jarvis'; text: string; sessionId: string; attachments: typeof photo[] }[] = [];
+  function assistant(text: string) {
+    messages.push({ id: String(messages.length + 1), sessionId: '7', role: 'jarvis', text, at: new Date(++clock), attachments: [] });
+  }
   function turn(text: string, attachments: typeof photo[] = [], sessionId = '7') {
     clock += 1000;
     const message = { id: String(messages.length + 1), sessionId, text, role: 'dan' as const, at: new Date(clock), attachments };
     messages.push(message);
-    return { headers: { 'x-jarvis-message-id': message.id }, agentPrincipal: { kind: 'jarvis-agent' }, server: { ownerObjectId: owner,
+    return { headers: { 'x-jarvis-message-id': message.id }, agentPrincipal: { kind: 'jarvis-agent' }, server: { ownerObjectId: owner, approvalInterpreter,
       conversationStore: {
         getHistory: async ({ before, sessionId }: { before: string; sessionId?: string }) => ({
           messages: messages.filter(m => +m.id < +before && (!sessionId || m.sessionId === sessionId)),
         }),
         getSession: async (id: string) => ({ id, channel, endedAt: null }),
         getDanMessagesAfter: async ({ sessionId, after, limit }: { sessionId: string; after: string; limit: number }) =>
-          messages.filter(m => m.sessionId === sessionId && +m.id > +after).slice(0, limit),
+          messages.filter(m => m.role === 'dan' && m.sessionId === sessionId && +m.id > +after).slice(0, limit),
       },
     } } as unknown as FastifyRequest;
   }
@@ -35,10 +40,52 @@ function setup(channel: 'chat' | 'voice' = 'chat') {
     change: { operation: 'log_estimate', food: { mealName: 'Pasta', energyKcal } },
   }, request, signal);
   const confirm = (request: FastifyRequest) => review.execute({ change: { operation: 'confirm_estimate' } }, request, signal);
-  return { turn, exact, estimate, confirm, changes, advance: (ms: number) => { clock += ms; } };
+  return { turn, assistant, exact, estimate, confirm, changes, advance: (ms: number) => { clock += ms; } };
 }
 
 describe('owner food logging', () => {
+  it.each(['chat', 'voice'] as const)('uses the meaning of a free-form later approval in %s, including after a clarification', async channel => {
+    const reply = 'That portion and the numbers we discussed match what I ate. '.repeat(5) + 'Put that in my diary 👍';
+    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
+    const { turn, assistant, estimate, confirm, changes } = setup(channel, model);
+    await estimate(turn('Log my pasta yesterday'));
+    turn('Was that for one bowl?');
+    assistant('Yes, the estimate covers one bowl.');
+    expect(changes.publish).not.toHaveBeenCalled();
+    const request = turn(reply);
+    expect(await confirm(request)).toMatchObject({ status: 'committed', record: { meal_date: '2026-11-29', energy_kcal: 330 } });
+    const prompt = model.mock.lastCall?.[0].user;
+    expect(prompt).toContain(reply);
+    expect(prompt).toContain('330 kcal');
+    expect(prompt).toContain('Was that for one bowl?');
+    expect(await confirm(request)).toMatchObject({ status: 'committed' });
+    expect(changes.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves the estimate pending when a bare yes refers to an unrelated question', async () => {
+    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"neither","confidence":0.99}');
+    const { turn, assistant, estimate, confirm, changes } = setup('chat', model);
+    await estimate(turn('Log my pasta'));
+    turn('What about the weather?');
+    assistant('Would you like tomorrow’s forecast?');
+    expect(await confirm(turn('yes'))).toMatchObject({ status: 'needs_clarification', intakeLogged: false });
+    expect(model.mock.lastCall?.[0].user).toContain('Would you like tomorrow’s forecast?');
+    expect(changes.publish).not.toHaveBeenCalled();
+  });
+
+  it('can retry a natural reply after the interpreter was unavailable without saving during the outage', async () => {
+    const model = vi.fn<ApprovalModelPort>()
+      .mockRejectedValueOnce(new Error('interpreter unavailable'))
+      .mockResolvedValue('{"verdict":"approve","confidence":0.99}');
+    const { turn, estimate, confirm, changes } = setup('voice', model);
+    await estimate(turn('Log my pasta'));
+    expect(await confirm(turn('Før den bare ind i min maddagbog.'))).toMatchObject({
+      status: 'needs_clarification', intakeLogged: false,
+    });
+    expect(changes.publish).not.toHaveBeenCalled();
+    expect(await confirm(turn('Det er præcis den portion jeg spiste, skriv den ind.'))).toMatchObject({ status: 'committed' });
+    expect(changes.publish).toHaveBeenCalledTimes(1);
+  });
   it('logs a three-photo product once with the package totals and exact decimal fat', async () => {
     const { turn, exact, changes } = setup();
     const req = turn('Log this protein shake', [photo, { ...photo, id: photo.id.replace(/^a/u, 'b') }, { ...photo, id: photo.id.replace(/^a/u, 'c') }]);
@@ -125,7 +172,8 @@ describe('owner food logging', () => {
   });
 
   it('saves only the revised portion after approval and leaves a declined one unlogged', async () => {
-    const { turn, estimate, confirm, changes } = setup();
+    const model = vi.fn<ApprovalModelPort>().mockResolvedValue('{"verdict":"approve","confidence":0.99}');
+    const { turn, estimate, confirm, changes } = setup('chat', model);
     await estimate(turn('Log my pasta'), 600);
     const correction = turn('No');
     expect(await confirm(correction)).toMatchObject({ status: 'declined', intakeLogged: false });
