@@ -39,7 +39,7 @@ export interface FoundryModelUsage {
 export interface UsageStore {
   /** Total priced usage in [from, to), including active sandbox time in that interval. */
   totalCostDkk?(from: Date, to: Date): Promise<number>;
-  list(from: Date | null, to: Date, detailBy?: 'day' | 'month'): Promise<{
+  list(from: Date | null, to: Date, detailBy?: 'day' | 'month', todayAsOf?: Date): Promise<{
     entries: UsageEntry[];
     totalEntries: string;
     healthToolCounts?: HealthToolCount[];
@@ -50,7 +50,7 @@ export interface UsageStore {
   recordFoundryUsage?(usage: FoundryModelUsage): Promise<void>;
 }
 
-const periodDays: Record<UsagePeriod, number | null> = {
+const periodDays: Record<Exclude<UsagePeriod, 'current_month' | 'last_month'>, number | null> = {
   today: null,
   '7d': 7,
   '30d': 30,
@@ -98,6 +98,13 @@ const roleCoverage: UsageRoleCoverage[] = [
 ];
 
 function usageRange(period: UsagePeriod, to: Date): { from: Date | null; to: Date } {
+  if (period === 'current_month' || period === 'last_month') {
+    const year = to.getUTCFullYear();
+    const month = to.getUTCMonth();
+    const start = new Date(Date.UTC(year, month, 1));
+    if (period === 'current_month') return { from: start, to };
+    return { from: new Date(Date.UTC(year, month - 1, 1)), to: start };
+  }
   if (period === 'today') {
     return { from: new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate())), to };
   }
@@ -163,17 +170,17 @@ export async function registerUsageRoutes(app: FastifyInstance) {
     schema: {
       querystring: {
         type: 'object',
-        properties: { period: { type: 'string', enum: Object.keys(periodDays), default: '30d' } },
+        properties: { period: { type: 'string', enum: [...Object.keys(periodDays), 'current_month', 'last_month'], default: '30d' } },
         additionalProperties: false,
       },
     },
   }, async (request, reply) => {
     if (!app.usageStore) return reply.code(503).send({ error: 'Usage service unavailable' });
     const period = request.query.period ?? '30d';
-    const to = new Date();
-    const { from } = usageRange(period, to);
-    const report = await app.usageStore.list(from, to, period === 'all' ? 'month' : 'day');
-    const todayStart = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate()));
+    const now = new Date();
+    const { from, to } = usageRange(period, now);
+    const report = await app.usageStore.list(from, to, period === 'all' ? 'month' : 'day', now);
+    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const tomorrowStart = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
     let codexToolCallsToday: CodexToolUsageCount[] | null = null;
     if (app.toolCallStore?.listCodexToolCalls) {
@@ -187,10 +194,11 @@ export async function registerUsageRoutes(app: FastifyInstance) {
     const result = {
       period,
       from: from?.toISOString() ?? null,
-      to: to.toISOString(),
+      // SQL excludes the next month's midnight. Show the final included day in calendar reports.
+      to: (period === 'last_month' ? new Date(to.getTime() - 1) : to).toISOString(),
       ...usageReport,
       healthToolUsage: {
-        date: to.toISOString().slice(0, 10),
+        date: now.toISOString().slice(0, 10),
         tools: healthToolCounts,
       },
       healthCostTotals: report.healthCostTotals ?? [],
@@ -249,8 +257,7 @@ export const getUsageTool: JarvisTool = {
     const { period } = input as { period: UsagePeriod };
     const store = request.server.usageStore;
     if (!store) throw new ToolFailure('Usage data is currently unavailable.');
-    const to = new Date();
-    const { from } = usageRange(period, to);
+    const { from, to } = usageRange(period, new Date());
     const report = await store.list(from, to);
     const [total] = summarizeSpend(report.entries, () => 'all');
     return {
