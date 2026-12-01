@@ -184,6 +184,8 @@ import { WorkspaceItemsStore } from './database/workspace-items-store.js';
 import { createWorkspacePinsModule } from './core/workspace-pins.js';
 import { WorkspacePinStore } from './database/workspace-pin-store.js';
 import { createNotesFolderOrderModule } from './vault/folder-order.js';
+import { createNotesPreferencesModule } from './vault/notes-preferences.js';
+import { createNotesPreferencesStore } from './database/notes-preferences-store.js';
 import { createNotesFolderOrderStore } from './database/notes-folder-order-store.js';
 import { createWeatherModule } from './core/weather.js';
 import {
@@ -1302,6 +1304,7 @@ try {
     workspaces: workspacesModule,
     workspacePins: workspacePinsModule,
     notesFolderOrder: notesFolderOrderModule,
+    notesPreferences: database ? createNotesPreferencesModule(createNotesPreferencesStore(database.pool)) : undefined,
     screenVision: screenVisionModule,
     visionWatch: visionWatchModule,
     voiceRelay: voiceRelayModule,

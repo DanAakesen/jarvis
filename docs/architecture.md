@@ -170,6 +170,8 @@ Health uses SQL `daily`. Foreground Chat, Voice and Health on iPhone sync permit
 
 Home and Calendar read the primary Google Calendar through the owner-authenticated backend. Edits use Google event versions and publish a Home refresh after Google confirms the write. The Home brief expands short model citations back to original source references.
 
+The owner API stores Notes preferences and Chat draft revisions in SQL. Notes clients replay ordered operation batches. Chat draft writes compare revisions, and the message transaction conditionally clears the submitted draft.
+
 The owner API serves the shared Appearance profile at `GET /settings/appearance`. It reads only appearance keys and supports conditional GET. `PATCH /settings` saves individual changed fields in SQL. Existing iPhones can seed previously local icon, opening-screen and motion choices without overwriting values another client already saved. The iPhone caches the palette and finish in its App Group and sends them via WatchConnectivity application context. Watch caches both and uses the palette in complications. Per-card iPhone overrides change colour only.
 
 ## Proactive wake and Inbox review

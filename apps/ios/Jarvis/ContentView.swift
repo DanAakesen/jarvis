@@ -161,6 +161,13 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active, !fixtureMode, let notesClient else { return }
+            while !Task.isCancelled {
+                await JarvisSharedNotes.shared.refresh(notesClient)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
         .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
             guard scenePhase == .active, !fixtureMode, let healthClient,
                   [.chat, .voice, .health].contains(navigation.currentDestination) else { return }

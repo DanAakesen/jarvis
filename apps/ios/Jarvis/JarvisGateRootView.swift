@@ -370,6 +370,8 @@ private final class JarvisGateModel: ObservableObject {
             try await tokenStore?.delete()
             try provider?.signOut()
             JarvisNativeAppearance.shared.resetSession()
+            JarvisSharedChatDraft.clearAccount()
+            JarvisSharedNotes.shared.resetSession()
             await JarvisAppCache.clear()
             contentEpoch += 1
             signOutGeneration += 1

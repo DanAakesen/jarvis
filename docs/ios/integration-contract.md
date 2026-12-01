@@ -13,6 +13,8 @@ The backend endpoints the native iPhone app uses. Check the [shared client](../.
 
 ## 2. Chat (HTTP plus SSE)
 
+For cross-device composer reads, saves and send revisions, see [Shared Chat draft](#shared-chat-draft).
+
 1. `POST /conversation/sessions` with `{channel: "chat", language: "da" or "en"}` returns 201 and `{id, ...}`.
 2. `POST /conversation/sessions/:id/turns` with `{text (1 to 20000 characters), attachmentIds (up to 5), screenContext}` answers as a server-sent event stream.
 3. Stream events include `user`, `delta {text}`, `acknowledgment`, `food_invitation`, `continued`, `interrupted`, `done` and `error`. To steer, POST `{text}` to `/conversation/sessions/:sessionId/steer` with the original message ID in `X-Jarvis-Turn-Id`. A 202 returns the saved owner message. A 409 means that turn is no longer accepting messages. A `continued` event contains a saved assistant reply. If PI fails while a follow-up is queued, `interrupted` carries the saved failure message. Display either event and keep reading for the follow-up answer.
@@ -140,6 +142,32 @@ Native Settings uses the verified owner session and the shared settings routes.
 | List and delete routines | `GET /routines` returns `{routines}`. The web panel deletes through `DELETE /recipes/:id`, which returns 204. |
 | Read account and sign out | `GET /me` returns the validated owner display name. `DELETE /auth/session` revokes the current session; `DELETE /auth/sessions` revokes all sessions. The existing client removes the device's Keychain token only after the server confirms the revocation. |
 
+### Shared Chat draft
+
+The owner's everyday Chat has one text draft across iPhone and Windows, including before a transport session exists. Read `GET /conversation/draft` on opening Chat and refresh while visible. The initial result is `{"text":"","revision":0}`. Debounce typing and `PUT /conversation/draft` with `{"text":"draft text","expectedRevision":0}`. The response contains the authoritative text and revision. Preserve a local edit on 409 and use the returned draft to resolve the conflict. Empty text clears a draft. Attachments stay on the originating device until sent.
+
+On explicit Send or steering, include the integer `draftRevision` with the normal message request. Acceptance consumes that revision in the message transaction. A concurrent edit survives. An unrelated Voice or Watch message omits the field. Read the current draft again after acceptance before saving text typed while sending.
+
+### Shared Notes and Tasks preferences
+
+The owner's `GET /notes/preferences` returns ordered `pinnedNotePaths` and `pinnedTaskIds`, `recentVisits` (up to 50 distinct paths, most recently opened first), `noteSort` and `taskSort`. Record a visit when a note opens. Task pin IDs use the source path and task version joined by `#`. The manual folder order remains at `/notes/folder-order`.
+
+`PATCH /notes/preferences` returns the updated preferences. Each installation persists a UUID and a sequence starting at 1. Persist the batch before sending and replay it intact on uncertain delivery. A 409 and `expectedSequence` identify a gap. Reordering preserves pins added concurrently by another client.
+
+```json
+{"clientId":"b57bfe3a-9970-4194-ad39-9d0fac347aa8","sequence":1,"operations":[{"op":"pinNote","path":"Personal/Plan.md"},{"op":"noteSort","value":"title"}]}
+```
+
+| Operation | Fields |
+| --- | --- |
+| `pinNote`, `unpinNote`, `removeNote` | `path` |
+| `pinTask`, `unpinTask` | `id` |
+| `orderNotes`, `orderTasks` | `paths` or `ids` in display order |
+| `visit` | `path`, ISO timestamp `openedAt` |
+| `noteSort`, `taskSort` | `value`, one of updated/title/manual for Notes or due/priority for Tasks |
+| `renameNote`, `replaceTask` | `from`, `to` |
+| `initialize` | Existing `pinnedNotePaths`, `pinnedTaskIds`, `recentVisits` and optional sorting preferences. Merges surviving local choices during migration. |
+
 ### Shared Appearance on iPhone and Windows
 
 Use the authenticated owner's API base and existing Settings credentials. `GET /settings/appearance` returns the following.
@@ -235,4 +263,4 @@ The pages call `GET /usage?period=`, `GET /status`, `GET /proactive/status`, `GE
 
 Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
 
-During CarPlay Voice, the open iPhone Chat follows incoming transcript updates through row resizing. CarPlay reads the ordered iPhone note pins from account-scoped Application Support. Existing cached pins migrate on access. Missing summary metadata falls back to the note filename. The voice template receives a compact red handset and yellow microphone artwork. CarPlay manages the surrounding buttons.
+During CarPlay Voice, the open iPhone Chat follows incoming transcript updates through row resizing. CarPlay reads the shared note pins and recent visits through the iPhone. The phone imports previously local pins and caches the shared preferences offline. Missing summary metadata falls back to the note filename. The voice template receives a compact red handset and yellow microphone artwork. CarPlay manages the surrounding buttons.

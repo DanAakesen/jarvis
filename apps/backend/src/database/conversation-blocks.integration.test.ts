@@ -42,6 +42,41 @@ afterAll(async () => {
   await administrator.close();
 });
 
+it('synchronizes unsent chat drafts across replicas and consumes only the sent revision in the message transaction', async () => {
+  const owner = randomUUID();
+  const other = randomUUID();
+  const phone = createConversationStore(pool);
+  const desktop = createConversationStore(pool);
+  const initial = { text: '', revision: 0 };
+  expect(await phone.readDraft!(owner)).toEqual(initial);
+  const writes = await Promise.all(['desktop typing', 'phone typing'].map(text => desktop.writeDraft!(owner, text, 0)));
+  expect(writes.map(r => r.applied).sort()).toEqual([false, true]);
+  const current = writes.find(r => r.applied)!.draft;
+  expect(current.revision).toBe(1);
+  expect(await phone.readDraft!(owner)).toEqual(current);
+  expect(await phone.readDraft!(other)).toEqual(initial);
+  expect(await phone.writeDraft!(owner, current.text, 0)).toEqual({ applied: true, draft: current });
+  const next = await desktop.writeDraft!(owner, '  a newer change ✍️  ', 1);
+  expect(await phone.writeDraft!(owner, '', 1)).toEqual({ applied: false, draft: next.draft });
+  const session = await phone.createSession({ channel: 'chat', language: 'en' });
+  const send = { sessionId: session.id, role: 'dan', text: current.text, model: null } as const;
+  await phone.addMessage({ ...send, draft: { owner, revision: 1 } });
+  await phone.addMessage(send);
+  expect(await desktop.readDraft!(owner)).toEqual(next.draft);
+  await expect(phone.addMessage({ ...send, draft: { owner, revision: 2 }, attachmentIds: [randomUUID()],
+    attachmentOwnerObjectId: owner, attachmentRetentionDays: 7 })).rejects.toThrow();
+  expect(await phone.readDraft!(owner)).toEqual(next.draft);
+  await phone.addMessage({ ...send, text: next.draft.text.trim(), draft: { owner, revision: 2 } });
+  expect(await desktop.readDraft!(owner)).toEqual({ text: '', revision: 3 });
+  expect((await desktop.writeDraft!(owner, next.draft.text, 2)).applied).toBe(false);
+  await phone.addMessage({ ...send, draft: { owner: other, revision: 0 } });
+  expect((await desktop.writeDraft!(other, 'in flight before send', 0)).applied).toBe(false);
+  const clearedOwner = randomUUID();
+  expect(await phone.writeDraft!(clearedOwner, '', 0)).toEqual({ applied: true, draft: { text: '', revision: 1 } });
+  expect((await desktop.writeDraft!(clearedOwner, 'in flight before clear', 0)).applied).toBe(false);
+  expect((await phone.writeDraft!(clearedOwner, '', 0)).draft.revision).toBe(1);
+});
+
 it('retains the newest service result across store instances and ignores a late older write', async () => {
   const store = createStatusEvidenceStore(pool);
   const old = '2026-01-01T10:00:00.000Z';

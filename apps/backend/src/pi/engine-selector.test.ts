@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { createPiAuth, piMcpPath } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -213,11 +213,12 @@ describe('PI is the default engine on the chat turn', () => {
         if (!signal.aborted) yield 'Uncancelled fixture reply';
       } },
     });
-    const result = turn({ text: 'hi' });
+    const saved = vi.spyOn(app.conversationStore!, 'addMessage');
+    const result = turn({ text: 'hi', draftRevision: 2 });
     await entered.promise;
     expect((await app.inject({
       method: 'POST', url: '/conversation/sessions/7/steer',
-      headers: { authorization: 'Bearer a.b.c', 'x-jarvis-turn-id': '1' }, payload: { text: 'One more request' },
+      headers: { authorization: 'Bearer a.b.c', 'x-jarvis-turn-id': '1' }, payload: { text: 'One more request', draftRevision: 5 },
     })).statusCode).toBe(202);
     expect((await app.inject({
       method: 'POST', url: '/conversation/sessions/7/turns/1/cancel',
@@ -228,6 +229,7 @@ describe('PI is the default engine on the chat turn', () => {
     });
     expect(activated).toEqual(['hi']);
     expect(messages.map(message => message.text)).toEqual(['hi', 'One more request']);
+    expect(saved.mock.calls.map(([input]) => input.draft)).toEqual([2, 5].map(revision => ({ owner: config.auth.ownerObjectId, revision })));
   });
 
   it('does not report a service shutdown as a user stop', async () => {

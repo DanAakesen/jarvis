@@ -2,6 +2,7 @@ import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-s
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
+import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
@@ -409,6 +410,7 @@ return {
   id: 'conversation',
   tools: [conversationSearchTool, attachmentListTool, attachmentReadTool, showInChatTool],
   registerRoutes: async (app) => {
+    registerConversationDraftRoutes(app);
     registerManagedRuntimeRoutes(app);
     const runtimeTests = () => readRuntimeTests({
       storageAvailable: app.conversationStore !== null,
@@ -588,6 +590,7 @@ return {
         text: string;
         /** Older clients may explicitly name PI; normal chat never selects another engine. */
         engine?: 'pi';
+        draftRevision?: number;
         attachmentIds?: string[];
         screenContext?: string;
         visualContext?: VisualContext;
@@ -595,6 +598,7 @@ return {
       };
     }>('/conversation/sessions/:sessionId/turns', {
       preValidation: async (request, reply) => {
+        if (rejectCoercedDraftRevision(request, reply)) return reply;
         const body: unknown = request.body;
         if (typeof body !== 'object' || body === null || !Object.hasOwn(body, 'visualContext')) return;
         if (!normalizeVisualContext((body as Record<string, unknown>).visualContext)) {
@@ -608,6 +612,7 @@ return {
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             engine: { type: 'string', enum: ['pi'] },
+            draftRevision: draftRevisionSchema,
             attachmentIds: {
               type: 'array',
               minItems: 0,
@@ -667,6 +672,8 @@ return {
       const session = await store.getSession(sessionId);
       if (!session || session.endedAt !== null) return reply.code(404).send({ error: 'Active chat session not found' });
       if (session.channel !== 'chat') return reply.code(400).send({ error: 'Session is not a chat session' });
+      const owner = draftOwner(request);
+      if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       if (explicitEngine === 'pi' && session.runtimeTest) {
         return reply.code(400).send({ error: 'PI is the normal chat route; isolated runtime tests keep their selected runtime.' });
       }
@@ -730,7 +737,8 @@ return {
           role: 'dan',
           text,
           model: null,
-
+          ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
+            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
           ...(attachmentIds.length > 0 ? {
@@ -1112,14 +1120,16 @@ return {
 
     app.post<{
       Params: { sessionId: string };
-      Body: { text: string };
+      Body: { text: string; draftRevision?: number };
     }>('/conversation/sessions/:sessionId/steer', {
+      preValidation: async (request, reply) => rejectCoercedDraftRevision(request, reply),
       schema: {
         params: { type: 'object', properties: { sessionId: idSchema }, required: ['sessionId'], additionalProperties: false },
         body: {
           type: 'object',
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
+            draftRevision: draftRevisionSchema,
           },
           required: ['text'],
           additionalProperties: false,
@@ -1134,6 +1144,8 @@ return {
       const text = request.body.text.trim();
       if (!text) return reply.code(400).send({ error: 'Message text cannot be empty' });
       const activeTurn = activeTurns.get(sessionId);
+      const owner = draftOwner(request);
+      if (request.body.draftRevision !== undefined && !owner) return reply.code(403).send({ error: 'Only the owner can send a draft.' });
       const target = request.headers['x-jarvis-turn-id'];
       if (!activeTurn?.rootMessageId || activeTurn.phase === 'finishing' ||
           (target !== undefined && target !== activeTurn.rootMessageId)) {
@@ -1141,7 +1153,10 @@ return {
       }
       // Register the write before yielding so a response finishing concurrently waits for admitted steering.
       const write = activeTurn.steeringWrites.then(async () => {
-        const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null });
+        const saved = await store.addMessage({ sessionId, role: 'dan', text, model: null,
+          ...(owner && request.body.draftRevision !== undefined && !activeTurn.runtimeTest
+            ? { draft: { owner, revision: request.body.draftRevision } } : {}),
+        });
         if (!saved) return null;
         const handled = await app.ownerInteractions?.resolveFoodEstimateReply?.(
           saved, approvalDeciderFor(request), AbortSignal.timeout(10_000),

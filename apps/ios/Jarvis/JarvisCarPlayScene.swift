@@ -24,6 +24,8 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     private var lists: [Tab: CPListTemplate] = [:]
     private var previews: [String: [String]] = [:]
     private var previewLoad: Task<Void, Never>?
+    private var preferencePolling: Task<Void, Never>?
+    private var noteListLoad: Task<Void, Never>?
     private var voiceTemplate: CPVoiceControlTemplate?
     private let voice = VoiceScreenModel.shared
     private var client: JarvisNotesClient?
@@ -66,12 +68,14 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         interfaceController.setRootTemplate(root, animated: false) { [weak self] success, _ in
             if success { Task { @MainActor in
                 self?.refresh()
+                self?.pollPreferences()
                 self?.observePhoneVoice()
             } }
         }
     }
 
     func templateApplicationScene(_ scene: CPTemplateApplicationScene, didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+        preferencePolling?.cancel()
         NotificationCenter.default.removeObserver(self)
         voice.carPlayConnected = false
         carScene = nil
@@ -85,12 +89,26 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         if voiceTemplate == nil, controller?.rootTemplate === dashboard { refresh() }
+        pollPreferences()
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) { preferencePolling?.cancel() }
+
+    private func pollPreferences() {
+        preferencePolling?.cancel()
+        preferencePolling = Task { [weak self] in
+            while !Task.isCancelled {
+                if let client = self?.client { await JarvisSharedNotes.shared.refresh(client) }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
     }
 
     @objc nonisolated private func notePinsChanged() {
         Task { @MainActor [weak self] in
-            guard let self, !self.recent, self.voiceTemplate == nil else { return }
-            self.refresh()
+            guard let self, self.dashboard != nil else { return }
+            self.render()
+            if let client = self.client { self.refreshNoteRows(client) }
         }
     }
 
@@ -137,6 +155,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         accountGeneration = UUID()
         load?.cancel()
         load = nil
+        noteListLoad?.cancel()
         client = nil
         previewLoad?.cancel()
         previews.removeAll()
@@ -170,12 +189,11 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         let today = calendar.startOfDay(for: Date())
         let start = later ? calendar.date(byAdding: .day, value: 1, to: today)! : today
         let end = calendar.date(byAdding: .day, value: later ? 30 : 1, to: start)!
-        let showRecent = recent
+        refreshNoteRows(api)
         load = Task { [weak self] in
             guard let self else { return }
             async let agenda = api.calendarSource.page(from: start, to: end)
             async let open = api.tasks()
-            async let summaries = Self.noteSummaries(api, recent: showRecent)
             do {
                 let value = try await open
                 try Task.checkCancellation()
@@ -192,21 +210,31 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 try Task.checkCancellation()
             } catch { if Task.isCancelled { return }; calendarStatus = Self.errorText(error, for: "calendar") }
             render()
+        }
+    }
+
+    private func refreshNoteRows(_ api: JarvisNotesClient) {
+        noteListLoad?.cancel()
+        let showRecent = recent
+        noteListLoad = Task {
+            await JarvisSharedNotes.shared.prepare()
+            let shared = JarvisSharedNotes.shared.current
+            let paths = showRecent ? shared.recentVisits.map(\.path) : shared.pinnedNotePaths
             do {
-                let value = try await summaries
+                let value = try await Self.noteSummaries(api, paths: paths)
                 try Task.checkCancellation()
                 notes = value
                 noteStatus = nil
                 loadVisiblePreviews()
-            } catch { if Task.isCancelled { return }; noteStatus = Self.errorText(error, for: "notes") }
+            } catch {
+                if Task.isCancelled { return }
+                noteStatus = Self.errorText(error, for: "notes")
+            }
             render()
         }
     }
 
-    private static func noteSummaries(_ api: JarvisNotesClient, recent: Bool) async throws -> [VaultNoteSummary] {
-        if recent { return try await api.notes(recentFirst: true).notes }
-        await JarvisAppCache.bindIfNeeded()
-        let paths = await JarvisAppCache.shared.pinnedNotePaths()
+    private static func noteSummaries(_ api: JarvisNotesClient, paths: [String]) async throws -> [VaultNoteSummary] {
         guard !paths.isEmpty else { return [] }
         let summaries: [VaultNoteSummary]
         do {
@@ -287,8 +315,11 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         }
         if noteRows.isEmpty { noteRows = [row(recent ? "No recent notes" : "No pinned notes")] }
 
-        let open = groups.map { $0.overdue + $0.today + $0.upcoming + $0.noDate } ?? []
-        let filtered = open.filter { scope == $0.scope }
+        let preferences = JarvisSharedNotes.shared.current
+        let filtered = tasks.map {
+            JarvisNotesLogic.taskSections($0.items, today: $0.today, sort: preferences.taskSort,
+                scope: scope == .work ? .work : .personal, pinned: preferences.pinnedTaskIds).flatMap(\.tasks)
+        } ?? []
         var taskRows = filtered.prefix(taskLimit).map(taskRow)
         if filtered.count > taskLimit {
             taskRows.append(row("Show more tasks", "\(filtered.count - taskLimit) more") { [weak self] in
@@ -360,8 +391,13 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
     private var accountGeneration = UUID()
     private func toggleNote(_ note: VaultNoteSummary) {
         if expanded.removeValue(forKey: note.path) != nil { render(); return }
-        if let lines = previews[note.path] { expanded[note.path] = lines; render(); return }
         guard let client else { return }
+        if let lines = previews[note.path] {
+            expanded[note.path] = lines
+            render()
+            Task { await JarvisSharedNotes.shared.change(.visit(note.path), client: client) }
+            return
+        }
         let generation = accountGeneration
         Task {
             do {
@@ -370,6 +406,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 previews[note.path] = JarvisCarPlayPresentation.noteExcerpt(data.content)
                 expanded[note.path] = previews[note.path]
                 render()
+                await JarvisSharedNotes.shared.change(.visit(note.path), client: client)
             } catch {
                 if generation == accountGeneration { message(note.title, Self.errorText(error, for: "note")) }
             }
@@ -451,14 +488,18 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         let generation = accountGeneration
         Task {
             do {
-                if complete { _ = try await client.setTaskDone(task, done: true) }
+                if complete {
+                    _ = try await client.setTaskDone(task, done: true)
+                    await JarvisSharedNotes.shared.change(.init(.unpinTask, id: task.pinKey), client: client)
+                }
                 else {
                     let format = DateFormatter()
                     format.locale = Locale(identifier: "en_US_POSIX")
                     format.calendar = Calendar(identifier: .gregorian)
                     format.dateFormat = "yyyy-MM-dd"
                     guard let date = format.date(from: today), let next = format.calendar.date(byAdding: .day, value: 1, to: date) else { return }
-                    _ = try await client.editTask(task, text: task.text, due: format.string(from: next), time: task.dueTime, priority: task.priority)
+                    let write = try await client.editTask(task, text: task.text, due: format.string(from: next), time: task.dueTime, priority: task.priority)
+                    await JarvisSharedNotes.shared.change(.init(.replaceTask, from: task.pinKey, to: "\(write.path)#\(write.version)"), client: client)
                 }
                 guard generation == accountGeneration else { return }
                 await JarvisAppCache.invalidateAll(.tasks)

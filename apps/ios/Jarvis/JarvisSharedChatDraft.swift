@@ -1,0 +1,146 @@
+import Foundation
+import JarvisCore
+import Observation
+
+@MainActor @Observable final class JarvisSharedChatDraft {
+    private static let file = URL.applicationSupportDirectory.appending(path: "jarvis-chat-draft.json")
+    private static var accountGeneration = UUID()
+    private let generation = JarvisSharedChatDraft.accountGeneration
+    private let client: JarvisChatClient
+    private let editor: ChatComposerDraft
+    private var state = SharedChatDraftState()
+    @ObservationIgnored private var ready = false
+    @ObservationIgnored private var applying = false
+    @ObservationIgnored private var submissions = Set<UUID>()
+    @ObservationIgnored private var syncTask: Task<Void, Never>?
+    @ObservationIgnored private var debounce: Task<Void, Never>?
+
+    var conflict: SharedChatDraftSnapshot? { state.conflict }
+    struct Submission { let id: UUID; let mayClear: Bool }
+
+    init(client: JarvisChatClient, editor: ChatComposerDraft) {
+        self.client = client
+        self.editor = editor
+    }
+
+    static func clearAccount() {
+        accountGeneration = UUID()
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    private func start() {
+        guard !ready, generation == Self.accountGeneration else { return }
+        ready = true
+        if let data = try? Data(contentsOf: Self.file), let stored = try? JSONDecoder().decode(SharedChatDraftState.self, from: data) {
+            state = stored
+        }
+        if !editor.value.text.isEmpty { state.edit(editor.value.text) }
+        display()
+        editor.onEdit = { [weak self] text in
+            guard let self, !self.applying, self.generation == Self.accountGeneration else { return }
+            self.state.edit(text)
+            self.persist()
+            self.scheduleSave()
+        }
+    }
+
+    private func persist() {
+        guard generation == Self.accountGeneration, let data = try? JSONEncoder().encode(state) else { return }
+        try? FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: Self.file, options: [.atomic, .completeFileProtection])
+    }
+
+    private func display() {
+        guard generation == Self.accountGeneration, submissions.isEmpty, editor.value.text != state.text else { return }
+        applying = true
+        editor.value.replace(with: state.text)
+        applying = false
+    }
+
+    private func scheduleSave() {
+        debounce?.cancel()
+        debounce = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            await self?.sync()
+        }
+    }
+
+    func follow() async {
+        start()
+        while !Task.isCancelled, generation == Self.accountGeneration {
+            await sync()
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+        }
+    }
+
+    private func sync() async {
+        guard ready, generation == Self.accountGeneration, submissions.isEmpty else { return }
+        if let syncTask { await syncTask.value; return }
+        let task = Task { @MainActor in
+            defer { syncTask = nil }
+            do {
+                if let text = state.pending, state.conflict == nil, !state.awaitingClear {
+                    let result = try await client.saveDraft(text, expectedRevision: state.base.revision)
+                    guard generation == Self.accountGeneration else { return }
+                    if result.applied {
+                        state.acknowledgeWrite(result.draft, submitted: text)
+                    } else if submissions.isEmpty {
+                        state.observe(result.draft)
+                    }
+                } else {
+                    let remote = try await client.sharedDraft()
+                    guard generation == Self.accountGeneration, submissions.isEmpty else { return }
+                    state.observe(remote)
+                }
+                if submissions.isEmpty {
+                    persist()
+                    display()
+                    if state.pending != nil && state.conflict == nil { scheduleSave() }
+                }
+            } catch {
+                // Keep the protected local draft through network loss. Foreground refresh retries it.
+            }
+        }
+        syncTask = task
+        await task.value
+    }
+
+    func choose(useLocal: Bool) {
+        state.resolveConflict(useLocal: useLocal)
+        persist()
+        display()
+        scheduleSave()
+    }
+
+    func beginSubmission() -> Submission {
+        start()
+        let ticket = Submission(id: UUID(), mayClear: state.conflict == nil)
+        submissions.insert(ticket.id)
+        debounce?.cancel()
+        state.beginSubmission()
+        return ticket
+    }
+
+    func revision(for submission: Submission?) async -> Int? {
+        guard let submission, submission.mayClear else { return nil }
+        await syncTask?.value
+        guard generation == Self.accountGeneration, submissions.contains(submission.id) else { return nil }
+        if state.awaitingClear {
+            guard let remote = try? await client.sharedDraft(), generation == Self.accountGeneration,
+                  remote.text.isEmpty else { return nil }
+            state.observe(remote)
+        }
+        return state.base.revision
+    }
+
+    func finish(_ submission: Submission?, acceptedRevision: Int?) {
+        guard let submission, submissions.remove(submission.id) != nil, generation == Self.accountGeneration else { return }
+        if let acceptedRevision { state.acceptedSubmission(revision: acceptedRevision) }
+        if submissions.isEmpty {
+            // A new edit made during submission takes priority over the sent editor.
+            if !editor.value.text.isEmpty { state.edit(editor.value.text) }
+            persist()
+            scheduleSave()
+        }
+    }
+}

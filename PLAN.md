@@ -39,6 +39,7 @@ Device acceptance for the feedback since build 150 is tracked below.
 | Home Screen widget titles and spacing | Check the small, medium and large layouts. Body trends should start with Weight, Factory with counts and Upcoming with a task or its empty state. Check long task titles and stale readings. |
 | Generated HTML visuals in Chat | From a saved Voice result, swipe vertically inside the compact preview to scroll Chat. Expand from the ellipsis, scroll the visual and collapse it again. Check both edge fades and the slider. |
 | Status header and service checks | Check one chart segment per service. Idle Foundry services and a configured idle runner should show as working. Verify a recorded failure stays visible until recovery. |
+| Cross-device continuity | Verify bidirectional pin and recents changes, Notes sort, and a draft started on one device and sent on the other. Exercise simultaneous drafts before device acceptance. |
 | Shared Appearance | Connect the Windows Appearance editor to the owner API. Test edits on both devices, an offline iPhone edit and an existing alternate icon during upgrade. |
 | Apple Maps in Chat and Voice | Build 157 feedback confirms the map appeared but the returned store was distant. Verify the precise origin and local-first search against Apple Maps on iPhone, a supplied starting address, and the live answer to “Where am I?” in both Chat and Voice. |
 | Usage calendar periods | Check daily bars for this month and last month, monthly bars for All, and totals by source, project and agent. |

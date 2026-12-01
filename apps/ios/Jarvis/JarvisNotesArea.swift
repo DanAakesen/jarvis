@@ -16,7 +16,7 @@ enum JarvisNotesSheet: Identifiable {
     case newFolder
     case task(VaultTask)
     case folderScope
-    case reorderPins
+    case reorderPins, reorderTaskPins
     case reorderFolders
     case graphList
 
@@ -28,6 +28,7 @@ enum JarvisNotesSheet: Identifiable {
         case let .task(task): "task-\(task.id)"
         case .folderScope: "folderScope"
         case .reorderPins: "reorderPins"
+        case .reorderTaskPins: "reorderTaskPins"
         case .reorderFolders: "reorderFolders"
         case .graphList: "graphList"
         }
@@ -63,8 +64,9 @@ struct JarvisNotesArea: View {
     @State var selectedFolder = ""
     @State var searchText = ""
     @State var searchScope: JarvisNotesSearchScope = .all
-    @AppStorage("jarvis.notes.sort") var noteSort: JarvisNoteSort = .updated
-    @State var taskSort: JarvisTaskSort = .due
+    var preferences: JarvisSharedNotes { .shared }
+    var noteSort: JarvisNoteSort { preferences.current.noteSort }
+    var taskSort: JarvisTaskSort { preferences.current.taskSort }
     @State var taskScope: JarvisTaskScopeFilter = .all
     @State var refreshVersion = 0
     @State var tree: VaultNoteTree?
@@ -74,9 +76,9 @@ struct JarvisNotesArea: View {
     @State var pendingFolderOrderSaves = 0
     @State var folderOrderSaveFailed = false
     @State var folderOrderStale = false
-    @State var pinnedPaths: [String] = []
+    var pinnedPaths: [String] { preferences.current.pinnedNotePaths }
     @State var pinnedSummaries: [String: VaultNoteSummary] = [:]
-    @State var pinnedTaskIDs: [String] = []
+    var pinnedTaskIDs: [String] { preferences.current.pinnedTaskIds }
     @State var directoryNotes: [String: [VaultNoteSummary]] = [:]
     @State var directoryHasMore: [String: Bool] = [:]
     @State var directoryLoading = Set<String>()
@@ -135,6 +137,10 @@ struct JarvisNotesArea: View {
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task(id: "\(selectedTab.rawValue)-\(refreshVersion)") {
             await loadSelectedTab(force: refreshVersion > 0)
+        }
+        .task(id: Set(pinnedPaths)) {
+            guard selectedTab == .notes, let client else { return }
+            await loadSection(.pins, client: client, force: true, request: loadRequest, tab: .notes)
         }
         .task(id: searchKey) {
             await search()
@@ -220,14 +226,14 @@ struct JarvisNotesArea: View {
             case .reorderPins:
                 JarvisReorderSheet(
                     title: copy[.reorderPins], identifierPrefix: "pins", copy: copy, items: pinnedItems,
-                    onChanged: { order in
-                        let ordered = Set(order)
-                        let paths = order + pinnedPaths.filter { !ordered.contains($0) }
-                        pinnedPaths = paths
-                        Task { await JarvisAppCache.shared.setPinnedNotePaths(paths) }
-                    },
+                    onChanged: { order in Task { await preferences.change(.init(.orderNotes, paths: order), client: client) } },
                     onClose: { sheet = nil }
                 )
+            case .reorderTaskPins:
+                JarvisReorderSheet(title: copy[.reorderPins], identifierPrefix: "taskPins", copy: copy,
+                    items: taskPinItems,
+                    onChanged: { order in Task { await preferences.change(.init(.orderTasks, ids: order), client: client) } },
+                    onClose: { sheet = nil })
             case .reorderFolders:
                 JarvisReorderSheet(
                     title: copy[.reorderFolders], identifierPrefix: "folders", copy: copy, items: folderItems,
@@ -294,8 +300,8 @@ struct JarvisNotesArea: View {
         }
         await JarvisAppCache.bindIfNeeded()
         guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
-        pinnedPaths = await JarvisAppCache.shared.pinnedNotePaths()
-        pinnedTaskIDs = await JarvisAppCache.shared.pinnedTaskIDs()
+        await preferences.prepare()
+        if force { await preferences.refresh(client) }
         guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
         loadError = nil
         loadRetryUnavailable = false
@@ -426,7 +432,7 @@ struct JarvisNotesArea: View {
         guard let client else { return }
         let parent = selectedFolder
         folderOrder.set(paths, in: parent)
-        noteSort = .manual
+        Task { await preferences.change(.init(.noteSort, value: JarvisNoteSort.manual.rawValue), client: client) }
         folderOrderRevision += 1
         pendingFolderOrderSaves += 1
         let previous = folderOrderSave
@@ -620,9 +626,7 @@ struct JarvisNotesArea: View {
     }
 
     func setPinned(_ path: String, pinned: Bool) async {
-        await JarvisAppCache.shared.setNotePinned(path: path, pinned: pinned)
-        pinnedPaths = await JarvisAppCache.shared.pinnedNotePaths()
-        if pinned { refreshVersion += 1 }
+        await preferences.change(.init(pinned ? .pinNote : .unpinNote, path: path), client: client)
     }
 
     /// Replace the visible snapshots after a direct read; later server refreshes can overwrite them.
@@ -639,13 +643,11 @@ struct JarvisNotesArea: View {
     }
 
     func setTaskPinned(_ id: String, pinned: Bool) async {
-        await JarvisAppCache.shared.setTaskPinned(id: id, pinned: pinned)
-        pinnedTaskIDs = await JarvisAppCache.shared.pinnedTaskIDs()
+        await preferences.change(.init(pinned ? .pinTask : .unpinTask, id: id), client: client)
     }
 
     func noteDeleted(_ path: String) async {
-        await JarvisAppCache.removeDeletedNote(path: path)
-        pinnedPaths = await JarvisAppCache.shared.pinnedNotePaths()
+        await JarvisAppCache.removeDeletedNote(path: path, client: client)
         pinnedSummaries.removeValue(forKey: path)
         for directory in Array(directoryNotes.keys) {
             directoryNotes[directory]?.removeAll { $0.path == path }
@@ -716,6 +718,7 @@ struct JarvisNotesArea: View {
         defer { _ = pendingTaskIDs.remove(task.id) }
         do {
             _ = try await client.setTaskDone(task, done: true)
+            await preferences.change(.init(.unpinTask, id: task.pinKey), client: client)
             successConfirmation = JarvisSuccessConfirmation(message: copy.completed)
             await JarvisAppCache.invalidateAll(.tasks)
             refreshVersion += 1

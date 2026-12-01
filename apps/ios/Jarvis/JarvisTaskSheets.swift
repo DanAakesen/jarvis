@@ -341,8 +341,9 @@ struct JarvisTaskDetailSheet: View {
         error = nil
         defer { saving = false }
         do {
-            _ = try await client.editTask(task, text: editedTitle, due: due, time: time, priority: priority,
+            let write = try await client.editTask(task, text: editedTitle, due: due, time: time, priority: priority,
                                           scope: scope == task.scope ? nil : scope)
+            await JarvisSharedNotes.shared.change(.init(.replaceTask, from: task.pinKey, to: "\(write.path)#\(write.version)"), client: client)
             await JarvisAppCache.invalidateAll(.tasks)
             onChanged()
             onClose()
@@ -368,6 +369,7 @@ struct JarvisTaskDetailSheet: View {
         defer { completing = false }
         do {
             let write = try await client.setTaskDone(task, done: !task.done)
+            await JarvisSharedNotes.shared.change(.init(.unpinTask, id: task.pinKey), client: client)
             task = VaultTask(
                 id: task.id, text: task.text, done: write.done, dueDate: task.dueDate, dueTime: task.dueTime,
                 dueAt: task.dueAt, priority: task.priority, path: task.path, line: task.line, heading: task.heading,
@@ -388,6 +390,7 @@ struct JarvisTaskDetailSheet: View {
         defer { deleting = false }
         do {
             try await client.deleteTask(task)
+            await JarvisSharedNotes.shared.change(.init(.unpinTask, id: task.pinKey), client: client)
             await JarvisAppCache.invalidateAll(.tasks)
             onChanged()
             onClose()

@@ -121,8 +121,8 @@ struct JarvisTodayScreen: View {
             Text(taskCompletionError)
         }
         .onDisappear { dictation.stop(); pinAction = nil; pendingPinDeletion = nil }
-        .task(id: scenePhase) {
-            if scenePhase == .active { await model.refreshPinnedNotes() }
+        .task(id: JarvisSharedNotes.shared.current.pinnedNotePaths) {
+            await model.refreshPinnedNotes()
         }
         .task(id: pinAction) {
             guard let action = pinAction, let client = model.notesClient else { return }
@@ -188,7 +188,7 @@ struct JarvisTodayScreen: View {
                         .jarvisPinnedNoteMenu(copy: strings, onUnpin: {
                             pinError = nil
                             Task {
-                                await JarvisAppCache.shared.setNotePinned(path: path, pinned: false)
+                                await JarvisSharedNotes.shared.change(.init(.unpinNote, path: path), client: model.notesClient)
                                 await model.refreshPinnedNotes()
                             }
                         }, onDelete: {
@@ -223,7 +223,7 @@ struct JarvisTodayScreen: View {
         let strings = JarvisNotesCopy(language: language)
         do {
             try await client.deleteNote(path: note.path, sha: note.sha)
-            await JarvisAppCache.removeDeletedNote(path: note.path)
+            await JarvisAppCache.removeDeletedNote(path: note.path, client: model.notesClient)
             successConfirmation = JarvisSuccessConfirmation(message: strings[.noteDeleted])
             await model.refreshPinnedNotes()
             await model.refreshTasks()

@@ -65,7 +65,8 @@ final class JarvisTodayModel: ObservableObject {
         let request = UUID()
         pinRequest = request
         await JarvisAppCache.bindIfNeeded()
-        let paths = await JarvisAppCache.shared.pinnedNotePaths()
+        await JarvisSharedNotes.shared.prepare()
+        let paths = JarvisSharedNotes.shared.current.pinnedNotePaths
         guard pinRequest == request, !Task.isCancelled else { return }
         let changed = Set(paths) != Set(pinnedNotePaths)
         pinnedNotePaths = paths
@@ -204,6 +205,7 @@ final class JarvisTodayModel: ObservableObject {
         guard let client = dependencies.notes else { throw JarvisTodayFailure.unavailable }
         do {
             _ = try await client.setTaskDone(task, done: true)
+            await JarvisSharedNotes.shared.change(.init(.unpinTask, id: task.pinKey), client: client)
         } catch {
             // A conflict or uncertain write needs fresh versions before another attempt.
             await JarvisAppCache.invalidateAll(.tasks)

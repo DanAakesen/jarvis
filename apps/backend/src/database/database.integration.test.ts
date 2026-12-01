@@ -9,6 +9,7 @@ import { MEMORY_EMBEDDING_DIMENSIONS } from '../core/memory-embeddings.js';
 import { createInboxIndexStore } from './inbox-index-store.js';
 import { createInboxOpsStore } from './inbox-ops-store.js';
 import { createPiStore } from './pi-store.js';
+import { createNotesPreferencesStore } from './notes-preferences-store.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { parsePiSituationState } from '../pi/situation.js';
@@ -1315,6 +1316,28 @@ describe('real SQL Server migration contract', () => {
       expect((await pool.request().query("SELECT OBJECT_ID(N'dbo.pi_turn', N'U') AS id")).recordset).toEqual([{ id: null }]);
     });
   });
+  it('persists isolated Notes preferences across replicas, concurrent first writes and replay', async () => {
+    const schema = await readFile(new URL('../../../../db/migrations/0111_notes_preferences.sql', import.meta.url), 'utf8');
+    const down = await readFile(new URL('../../../../db/migrations/down/0111_notes_preferences.sql', import.meta.url), 'utf8');
+    await pool.request().batch(schema);
+    try {
+      const owner = randomUUID();
+      const phone = randomUUID();
+      const desktop = randomUUID();
+      const first = createNotesPreferencesStore(pool);
+      const second = createNotesPreferencesStore(pool);
+      const add = { clientId: phone, sequence: 1, operations: [{ op: 'pinNote' as const, path: 'Phone.md' }] };
+      await Promise.all([
+        first.apply(owner, add),
+        second.apply(owner, { clientId: desktop, sequence: 1, operations: [{ op: 'pinNote', path: 'Desktop.md' }] }),
+      ]);
+      expect((await first.read(owner)).pinnedNotePaths.sort()).toEqual(['Desktop.md', 'Phone.md']);
+      await second.apply(owner, { clientId: desktop, sequence: 2, operations: [{ op: 'unpinNote', path: 'Phone.md' }] });
+      expect((await createNotesPreferencesStore(pool).apply(owner, add)).pinnedNotePaths).toEqual(['Desktop.md']);
+      expect((await first.read(randomUUID())).pinnedNotePaths).toEqual([]);
+    } finally { await pool.request().batch(down); }
+  });
+
   describe('manual folder order', () => {
     it('keeps one ordered list per owner and parent, replaces it whole and rejects broken rows', async () => {
       const schema = await readFile(new URL('../../../../db/migrations/0089_notes_folder_order.sql', import.meta.url), 'utf8');

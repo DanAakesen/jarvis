@@ -50,10 +50,10 @@ enum JarvisAppCache {
         }
     }
 
-    static func removeDeletedNote(path: String) async {
+    static func removeDeletedNote(path: String, client: JarvisNotesClient?) async {
         await invalidateAll(.notes)
         await invalidateAll(.tasks)
-        await shared.setNotePinned(path: path, pinned: false)
+        await JarvisSharedNotes.shared.change(.init(.removeNote, path: path), client: client)
     }
 
     /// After a write that changed a cached list, drop that entry so the next open fetches it.

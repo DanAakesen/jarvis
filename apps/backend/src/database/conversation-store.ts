@@ -4,6 +4,7 @@ import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
+import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
 import type {
   ConversationChannel,
   ConversationHistoryMessage,
@@ -144,18 +145,18 @@ interface HistoryAttachmentRow extends ConversationAttachmentReference {
   message_id: string;
 }
 
-async function addMessageWithAttachments(
+async function addComposerMessage(
   pool: sql.ConnectionPool,
   input: Parameters<ConversationStore['addMessage']>[0],
 ): Promise<ConversationMessage | null> {
   const ids = input.attachmentIds ?? [];
-  if (input.role !== 'dan' || ids.length > 5 ||
+  if (input.role !== 'dan' || (ids.length > 0 && (ids.length > 5 ||
       new Set(ids).size !== ids.length ||
       ids.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id)) ||
       !input.attachmentOwnerObjectId ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(input.attachmentOwnerObjectId) ||
       !Number.isInteger(input.attachmentRetentionDays) ||
-      input.attachmentRetentionDays! < 1 || input.attachmentRetentionDays! > 90) {
+      input.attachmentRetentionDays! < 1 || input.attachmentRetentionDays! > 90))) {
     throw new InvalidConversationAttachmentsError();
   }
   const transaction = new sql.Transaction(pool);
@@ -188,22 +189,25 @@ async function addMessageWithAttachments(
       await transaction.commit();
       return null;
     }
-    const attachRequest = transaction.request()
-      .input('messageId', sql.BigInt, BigInt(row.id))
-      .input('owner', sql.UniqueIdentifier, input.attachmentOwnerObjectId)
-      .input('retentionDays', sql.Int, input.attachmentRetentionDays);
-    ids.forEach((id, index) => attachRequest.input(`id${index}`, sql.VarChar(36), id));
-    const linked = await attachRequest.query<{ id: string }>(`UPDATE dbo.conversation_attachments WITH (UPDLOCK, HOLDLOCK)
-      SET message_id = @messageId, expires_at = DATEADD(day, @retentionDays, SYSUTCDATETIME())
-      OUTPUT INSERTED.id
-      WHERE owner_object_id = @owner AND message_id IS NULL
-        AND status IN (N'ready', N'failed') AND expires_at > SYSUTCDATETIME()
-        AND id IN (${ids.map((_, index) => `@id${index}`).join(', ')});`);
-    if (linked.recordset.length !== ids.length) throw new InvalidConversationAttachmentsError();
+    if (ids.length > 0) {
+      const attachRequest = transaction.request()
+        .input('messageId', sql.BigInt, BigInt(row.id))
+        .input('owner', sql.UniqueIdentifier, input.attachmentOwnerObjectId)
+        .input('retentionDays', sql.Int, input.attachmentRetentionDays);
+      ids.forEach((id, index) => attachRequest.input(`id${index}`, sql.VarChar(36), id));
+      const linked = await attachRequest.query<{ id: string }>(`UPDATE dbo.conversation_attachments WITH (UPDLOCK, HOLDLOCK)
+        SET message_id = @messageId, expires_at = DATEADD(day, @retentionDays, SYSUTCDATETIME())
+        OUTPUT INSERTED.id
+        WHERE owner_object_id = @owner AND message_id IS NULL
+          AND status IN (N'ready', N'failed') AND expires_at > SYSUTCDATETIME()
+          AND id IN (${ids.map((_, index) => `@id${index}`).join(', ')});`);
+      if (linked.recordset.length !== ids.length) throw new InvalidConversationAttachmentsError();
+    }
+    if (input.draft) await consumeDraft(transaction, input.draft);
     await transaction.commit();
     return messageFromRow(row);
   } catch (error) {
-    try { await transaction.rollback(); } catch { /* Preserve the original attachment error. */ }
+    try { await transaction.rollback(); } catch { /* Preserve the original message error. */ }
     throw error;
   }
 }
@@ -476,8 +480,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
     saveVoiceWindow: (owner, turnId, sourceItemId, block) => saveWindow('voice', owner, turnId, sourceItemId, block),
     saveChatWindow: (owner, turnId, sourceItemId, block) => saveWindow('chat', owner, turnId, sourceItemId, block),
 
+    readDraft: owner => readDraft(pool, owner),
+    writeDraft: (owner, text, revision) => writeDraft(pool, owner, text, revision),
     async addMessage(input) {
-      if (input.attachmentIds?.length) return addMessageWithAttachments(pool, input);
+      if (input.attachmentIds?.length || input.draft) return addComposerMessage(pool, input);
       if (input.replyNotification) return addMessageWithReplyNotification(pool, input);
       const request = pool.request()
         .input('sessionId', sql.BigInt, BigInt(input.sessionId))

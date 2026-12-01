@@ -105,6 +105,10 @@ final class JarvisChatModel: ObservableObject {
     private(set) var renderedRows: [RenderedChatRow] = []
     private(set) var latestHistoryRevision = 0
     let composerDraft = ChatComposerDraft()
+    private(set) lazy var sharedDraft: JarvisSharedChatDraft? = {
+        guard !fixtureMode, let client else { return nil }
+        return JarvisSharedChatDraft(client: client, editor: composerDraft)
+    }()
     @Published var pendingAttachments: [PendingChatAttachment] = []
     @Published var isLoading = true
     @Published private(set) var isReadyForHandoff = false
@@ -439,27 +443,32 @@ final class JarvisChatModel: ObservableObject {
             steer()
             return
         }
+        let submission = sharedDraft?.beginSubmission()
         let text = composerDraft.value.consume()
-        startTurn(text: text, attachments: pendingAttachments, visualFrame: visualFrame, draftRevision: composerDraft.value.revision)
+        startTurn(text: text, attachments: pendingAttachments, visualFrame: visualFrame,
+                  draftRevision: composerDraft.value.revision, submission: submission)
     }
 
     /// Retry consumes the restored text, but leaves a different draft alone.
     func retryFailedTurn() {
         guard let turn = failedTurn, !isSending else { return }
         var draftRevision: UUID?
+        var submission: JarvisSharedChatDraft.Submission?
         if let restoredDraftRevision = turn.restoredDraftRevision,
            composerDraft.value.revision == restoredDraftRevision, composerDraft.value.text == turn.text {
+            submission = sharedDraft?.beginSubmission()
             _ = composerDraft.value.consume()
             draftRevision = composerDraft.value.revision
         }
-        startTurn(text: turn.text, attachments: turn.attachments, visualFrame: turn.visualFrame, draftRevision: draftRevision)
+        startTurn(text: turn.text, attachments: turn.attachments, visualFrame: turn.visualFrame, draftRevision: draftRevision, submission: submission)
     }
 
     private func startTurn(
         text: String,
         attachments: [PendingChatAttachment],
         visualFrame: PendingVisualFrame?,
-        draftRevision: UUID?
+        draftRevision: UUID?,
+        submission: JarvisSharedChatDraft.Submission? = nil
     ) {
         replyTarget = nil
         replyTargetMessageID = nil
@@ -502,7 +511,7 @@ final class JarvisChatModel: ObservableObject {
             return nil
         }
         sendTask = Task {
-            await sendTurn(text: text, attachments: attachments, visualFrame: visualFrame, draftRevision: draftRevision)
+            await sendTurn(text: text, attachments: attachments, visualFrame: visualFrame, draftRevision: draftRevision, submission: submission)
         }
     }
 
@@ -512,6 +521,7 @@ final class JarvisChatModel: ObservableObject {
             actionError = JarvisChatLocalization.string(.followUpUnavailable, language: appLanguage)
             return
         }
+        let submission = sharedDraft?.beginSubmission()
         let text = composerDraft.value.consume()
         let followUpID = "local-\(UUID().uuidString)"
         addOrReplace(JarvisChatRow(
@@ -523,11 +533,15 @@ final class JarvisChatModel: ObservableObject {
         let knownRoot = activeMessageID
         steeringWrite = Task {
             await previous?.value
+            var transferred = false
+            defer { if !transferred { sharedDraft?.finish(submission, acceptedRevision: nil) } }
             do {
                 let rootID: String?
                 if let knownRoot { rootID = knownRoot } else { rootID = await accepted?.value }
                 guard let rootID, let sessionID else { throw JarvisChatClientError.streamEnded }
-                if activeMessageID == rootID, let saved = try await client.steerTurn(sessionId: sessionID, text: text, turnId: rootID) {
+                let revision = await sharedDraft?.revision(for: submission)
+                if activeMessageID == rootID, let saved = try await client.steerTurn(sessionId: sessionID, text: text, turnId: rootID, draftRevision: revision) {
+                    sharedDraft?.finish(submission, acceptedRevision: revision)
                     turnMessageIDs.insert(saved.id)
                     removeMessages(ids: [followUpID])
                     addOrReplace(JarvisChatRow(saved))
@@ -538,7 +552,8 @@ final class JarvisChatModel: ObservableObject {
                 await originalTurn?.value
                 if self.sessionID == sessionID && !isSending {
                     removeMessages(ids: [followUpID])
-                    startTurn(text: text, attachments: [], visualFrame: nil, draftRevision: nil)
+                    transferred = true
+                    startTurn(text: text, attachments: [], visualFrame: nil, draftRevision: nil, submission: submission)
                     await sendTask?.value
                     return
                 }
@@ -807,9 +822,11 @@ final class JarvisChatModel: ObservableObject {
         text: String,
         attachments: [PendingChatAttachment],
         visualFrame: PendingVisualFrame?,
-        draftRevision: UUID?
+        draftRevision: UUID?,
+        submission: JarvisSharedChatDraft.Submission?
     ) async {
         defer {
+            sharedDraft?.finish(submission, acceptedRevision: nil)
             sentTurnAttachments = []
             finishObservingTurn()
         }
@@ -851,13 +868,17 @@ final class JarvisChatModel: ObservableObject {
                     sessionId: sessionID, source: visualFrame.source, jpeg: visualFrame.jpeg, question: text
                 )
             }
+            let revision = await sharedDraft?.revision(for: submission)
             let events = try await client.sendTurn(
                 sessionId: sessionID,
                 text: text,
                 attachmentIds: attachmentIDs,
-                visualContext: visualContext
+                visualContext: visualContext,
+                draftRevision: revision
             )
-            try await consume(events, submittedAttachments: attachments)
+            try await consume(events, submittedAttachments: attachments) {
+                self.sharedDraft?.finish(submission, acceptedRevision: revision)
+            }
             discardOptimisticMessage()
             // The reply is already on screen from the stream, so a history refresh that fails now is not the turn failing.
             await refreshHistory(.afterTurn)
@@ -973,13 +994,15 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
-    private func consume(_ events: AsyncThrowingStream<ChatEvent, any Error>, submittedAttachments: [PendingChatAttachment] = []) async throws {
+    private func consume(_ events: AsyncThrowingStream<ChatEvent, any Error>, submittedAttachments: [PendingChatAttachment] = [],
+                         onAccepted: (() -> Void)? = nil) async throws {
         for try await event in events {
             try Task.checkCancellation()
             switch event {
             case .connectionState(let state):
                 isReconnecting = state == .reconnecting
             case .user(let message):
+                onAccepted?()
                 if turnStartedAt == nil { turnStartedAt = ChatWorkProgress.startDate(message.at) ?? Date() }
                 turnMessageIDs.insert(message.id)
                 if activeMessageID == nil {

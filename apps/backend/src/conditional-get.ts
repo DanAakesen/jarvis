@@ -11,6 +11,7 @@ export const cacheableGetRoutes: ReadonlySet<string> = new Set([
   '/usage',
   '/notes',
   '/notes/tree',
+  '/notes/preferences',
   '/vault/tasks',
   '/factory/projects',
   '/factory/board',

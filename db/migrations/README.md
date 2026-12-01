@@ -160,3 +160,5 @@ Roll back the dependent backend before running it.
 `0109_service_status_evidence.sql` stores the latest conclusive service result for Foundry Chat, Voice, embeddings and the agent runner. Earlier revisions can ignore the table. Reverting drops those saved observations.
 
 `0110_nutrition_estimate_decisions.sql` binds each resolved estimate to its deciding owner reply and preserves the exact approval on retry. Its reverse migration refuses to reopen resolved drafts.
+
+`0112_conversation_drafts.sql` stores the owner's unsent Chat text and its edit revision. Rollback requires the draft to be empty.
