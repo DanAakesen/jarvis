@@ -9,7 +9,7 @@ import { validateHtmlApp } from './html-artifact-validation.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
-import { chatReplySession, deliverChatWindow } from './chat-blocks.js';
+import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
 import { offlineWeatherPlace } from './weather-places.js';
 
 const requestTimeoutMs = 8_000;
@@ -647,7 +647,7 @@ export function createWeatherModule(
           artifactId: artifact.id,
           ...report,
           confirmation: deliveryError === undefined
-            ? sessionId ? 'Weather report attached to this reply.' : 'Weather report opened in the workspace.'
+            ? sessionId || isCarPlayVisualTurn() ? 'Weather report attached to this reply.' : 'Weather report opened in the workspace.'
             : 'Weather report saved, but workspace delivery was not confirmed. Open it from Background work.',
         };
       } catch (error) {

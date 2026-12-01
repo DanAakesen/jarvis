@@ -10,7 +10,7 @@ import {
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
 import { validateHtmlApp } from './html-artifact-validation.js';
 import { isJarvisToolCall } from './tool-origin.js';
-import { chatReplySession, deliverChatWindow } from './chat-blocks.js';
+import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const maxHtmlCharacters = 512 * 1024;
@@ -126,7 +126,7 @@ function createHtmlViewTool(
       }
       const ownerId = request.server.ownerObjectId;
       const sessionId = await chatReplySession(request);
-      if (!sessionId && !request.server.workspaceCommands.isConnected(ownerId)) {
+      if (!sessionId && !isCarPlayVisualTurn() && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before creating an HTML app.');
       }
       const artifact = await artifacts.create(
@@ -157,9 +157,10 @@ function createHtmlViewTool(
       try {
         await request.server.workspaceCommands.execute(ownerId, command, signal);
       } catch {
-        throw new ToolFailure(`HTML app ${artifact.id} was saved, but the active workspace could not display it.`, { outcomeUnknown: true });
+        const reason = isCarPlayVisualTurn() ? 'saving its Chat visual could not be confirmed' : 'the active workspace could not display it';
+        throw new ToolFailure(`HTML app ${artifact.id} was saved, but ${reason}.`, { outcomeUnknown: true });
       }
-      return { artifactId: artifact.id, confirmation: 'HTML app opened in the sandboxed workspace.' };
+      return { artifactId: artifact.id, confirmation: isCarPlayVisualTurn() ? 'HTML app saved in Chat.' : 'HTML app opened in the sandboxed workspace.' };
     },
   };
 }
@@ -216,7 +217,7 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
       }
       const ownerId = request.server.ownerObjectId;
       const sessionId = await chatReplySession(request);
-      if (!sessionId && !request.server.workspaceCommands.isConnected(ownerId)) {
+      if (!sessionId && !isCarPlayVisualTurn() && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before updating an HTML app.');
       }
       let artifact;
@@ -247,11 +248,12 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
           opened = true;
         }
       } catch {
-        throw new ToolFailure(`HTML app ${artifact.id} version ${artifact.version} was saved, but the existing workspace window could not be updated. Read it before retrying.`, { outcomeUnknown: true });
+        const reason = isCarPlayVisualTurn() ? 'updating its Chat visual could not be confirmed' : 'the existing workspace window could not be updated';
+        throw new ToolFailure(`HTML app ${artifact.id} version ${artifact.version} was saved, but ${reason}. Read it before retrying.`, { outcomeUnknown: true });
       }
       return {
         artifactId: artifact.id, version: artifact.version,
-        confirmation: opened ? 'HTML app updated and opened in the workspace, because no window showed it.' : 'HTML app updated in the existing workspace window.',
+        confirmation: isCarPlayVisualTurn() ? 'HTML app updated in Chat.' : opened ? 'HTML app updated and opened in the workspace, because no window showed it.' : 'HTML app updated in the existing workspace window.',
       };
     },
   };

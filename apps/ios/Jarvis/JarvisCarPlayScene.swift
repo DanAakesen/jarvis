@@ -523,38 +523,46 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         controller?.presentTemplate(CPActionSheetTemplate(title: title, message: detail, actions: [close]), animated: true) { _, _ in }
     }
 
-    /// Padding is part of the submitted image so the handset and microphone have comparable visual weight.
-    private func voiceControlIcon(_ name: String, color: UIColor, bounds: CGSize) -> UIImage {
-        let canvas = CGSize(width: 32, height: 32)
+    /// CarPlay scales the whole image slot. Keep breathing room around the symbol and leave the button target to CarPlay.
+    private func voiceControlIcon(_ name: String, tint: Color, width: CGFloat = 15) -> UIImage {
+        let canvas = CPButtonMaximumImageSize
         let format = UIGraphicsImageRendererFormat()
         format.scale = max(1, controller?.carTraitCollection.displayScale ?? 2)
-        let symbol = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(weight: .semibold))!
-            .withTintColor(color, renderingMode: .alwaysOriginal)
-        let scale = min(bounds.width / symbol.size.width, bounds.height / symbol.size.height)
+        let symbol = UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(weight: .medium))!
+        let scale = min(width / symbol.size.width, 16 / symbol.size.height)
         let size = CGSize(width: symbol.size.width * scale, height: symbol.size.height * scale)
-        return UIGraphicsImageRenderer(size: canvas, format: format).image { _ in
-            symbol.draw(in: CGRect(x: (canvas.width - size.width) / 2, y: (canvas.height - size.height) / 2,
-                                   width: size.width, height: size.height))
-        }.withRenderingMode(.alwaysOriginal)
+        let rect = CGRect(x: (canvas.width - size.width) / 2, y: (canvas.height - size.height) / 2,
+                          width: size.width, height: size.height)
+        let asset = UIImageAsset()
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            let traits = UITraitCollection(traitsFrom: [.init(userInterfaceStyle: style), .init(displayScale: format.scale)])
+            let color = UIColor(tint).resolvedColor(with: traits)
+            let image = UIGraphicsImageRenderer(size: canvas, format: format).image { _ in
+                symbol.withTintColor(color, renderingMode: .alwaysOriginal).draw(in: rect)
+            }
+            asset.register(image.withRenderingMode(.alwaysOriginal), with: traits)
+        }
+        return asset.image(with: controller?.carTraitCollection ?? .current)
     }
 
     private func startVoice(startIfIdle: Bool = true) {
         guard let controller, voiceTemplate == nil, controller.presentedTemplate == nil, !JarvisComposition.accountAccessSuspended else { return }
         let generation = UUID()
         voiceGeneration = generation
-        let end = CPButton(image: voiceControlIcon("phone.down.fill", color: .systemRed, bounds: CGSize(width: 20, height: 12))) { [weak self] _ in self?.endVoice() }
+        let accent = JarvisDesignTokens.primaryAccent
+        let end = CPButton(image: voiceControlIcon("phone.down", tint: Color.primary.mix(with: Color(uiColor: .systemRed), by: 0.6), width: 18)) { [weak self] _ in self?.endVoice() }
         end.title = "End"
-        let mute = CPButton(image: voiceControlIcon("mic.slash.fill", color: .systemYellow, bounds: CGSize(width: 19, height: 20))) { [weak self] _ in
+        let mute = CPButton(image: voiceControlIcon("mic", tint: Color.primary.mix(with: accent, by: 0.65))) { [weak self] _ in
             guard let self, voice.canUseControls else { return }
             Task { try? await self.voice.performLiveActivityCommand(.setMuted(true)) }
         }
         mute.title = "Mute"
-        let unmute = CPButton(image: voiceControlIcon("mic.fill", color: .systemYellow, bounds: CGSize(width: 19, height: 20))) { [weak self] _ in
+        let unmute = CPButton(image: voiceControlIcon("mic.slash", tint: accent)) { [weak self] _ in
             guard let self, voice.canUseControls else { return }
             Task { try? await self.voice.performLiveActivityCommand(.setMuted(false)) }
         }
         unmute.title = "Unmute"
-        let retry = CPButton(image: UIImage(systemName: "arrow.clockwise")!) { [weak self] _ in
+        let retry = CPButton(image: voiceControlIcon("arrow.clockwise", tint: .primary)) { [weak self] _ in
             guard let self, self.voiceGeneration == generation else { return }
             Task {
                 if self.voice.connectionPresentationState == .lost { await self.voice.retryNow() }
@@ -613,7 +621,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                     guard startIfIdle else { self.endVoice(); return }
                     _ = self.voice.consumeReturnToChatRequest()
                     self.trackVoice(generation, starting: true)
-                    await self.voice.performStart()
+                    await self.voice.performStart(fromCarPlay: true)
                 } else { self.trackVoice(generation) }
             }
         }

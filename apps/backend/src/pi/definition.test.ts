@@ -30,6 +30,17 @@ describe('PI definition', () => {
 describe('PI instructions', () => {
   const instructions = readFileSync(new URL('../../../../agents/pi/instructions.md', import.meta.url), 'utf8');
 
+  it('seeds the live voice front end to delegate display requests and repeat visuals', () => {
+    const voice = JSON.parse(readFileSync(new URL('../../../../agents/pi/voice-definition.json', import.meta.url), 'utf8')) as {
+      delegation: { type: string }; instructionsFile: string;
+    };
+    expect(voice.delegation.type).toBe('client');
+    const seed = readFileSync(new URL('../../../../agents/pi/' + voice.instructionsFile, import.meta.url), 'utf8');
+    expect(seed).toContain('delegate requests to show, draw or make an on-screen visual');
+    expect(seed).toContain('Delegate follow-ups such as “one more”');
+    expect(seed).toContain('in words calls for a spoken description');
+  });
+
   it('send the capability overview through discovery, not the smoke-only operation', () => {
     expect(instructions).not.toContain('list_capabilities');
     expect(instructions).toContain('capability overview');

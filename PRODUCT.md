@@ -85,7 +85,7 @@ Say why a signal needs attention now and open the exact message with its evidenc
 
 ### CarPlay
 
-Start hands-free Voice from any native Schedule, Notes or Tasks tab. Use the phone's authenticated session for audio, the primary calendar, Vault notes and open tasks. The car shows call controls; send visuals to iPhone and mention them only after the phone confirms delivery. Verify audio and reconnection on a head unit.
+Start hands-free Voice from any native Schedule, Notes or Tasks tab. Use the phone's authenticated session for audio, the primary calendar, Vault notes and open tasks. The car shows call controls. A request to show a visual creates a result in iPhone Chat. The phone stays on the transcript until Dan chooses Expand. Confirm that a visual was added only after the transcript save succeeds. Verify audio and reconnection on a head unit.
 
 ### Watch
 

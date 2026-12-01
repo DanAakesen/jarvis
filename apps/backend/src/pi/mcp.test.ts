@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
+import type { ConversationStore } from '../core/conversation-store.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
@@ -162,36 +163,67 @@ describe('PI MCP server', () => {
     ]);
   });
 
-  it('sends a CarPlay visual to the phone and succeeds only on its acknowledgement', async () => {
-    const { app, registry, tool } = setup();
+  it('saves CarPlay visuals in Chat, including after disconnect, and confirms only a successful save', async () => {
+    const repoSearch: JarvisTool = {
+      ...probe, name: 'repo_search',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
+      execute: async () => ({ repository: 'owner/test', results: [{ path: 'example.ts', line: 1, snippet: 'const x = 1;' }] }),
+    };
+    const { app, registry, tool } = setup([], { tools: [repoSearch] });
     const owner = config.auth.ownerObjectId;
     const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: live(),
       activation: { id: '00000000-0000-4000-8000-000000000001', type: 'voice', source: 'carplay', slotKey: null,
         stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
-    const saveVoiceWindow = vi.fn(async () => true);
+    const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(true);
     Object.defineProperty(app, 'conversationStore', { configurable: true, value: { saveVoiceWindow } });
     const broker = app.workspaceCommands;
-    let accept = false;
-    const phone = broker.connect(owner, (event, data) => {
-      if (event === 'workspace-command') queueMicrotask(() => broker.acknowledge(owner, phone.sessionId, data.command.commandId, accept));
+    const phoneSend = vi.fn(() => true);
+    const phone = broker.connect(owner, phoneSend);
+    const desktopSend = vi.fn(() => true);
+    const desktop = broker.connect(owner, (event, data) => {
+      if (event === 'workspace-command') {
+        desktopSend();
+        queueMicrotask(() => broker.acknowledge(owner, desktop.sessionId, data.command.commandId, true));
+      }
       return true;
     });
-    const desktopSend = vi.fn(() => true);
-    const desktop = broker.connect(owner, desktopSend);
     const snapshot = { windows: [], contextPanelOpen: false };
     broker.updateSnapshot(owner, phone.sessionId, { ...snapshot, device: { kind: 'phone' } });
     broker.updateSnapshot(owner, desktop.sessionId, { ...snapshot, device: { kind: 'desktop' } });
     await tool('find_tools', { turn: grant.turn, query: 'workspace_command' });
-    const create = (commandId: string) => tool('call_tool', { turn: grant.turn, name: 'workspace_command', arguments: {
-      commandId, operation: 'create', target: 'active', viewId: 'weather', view: {
+    const create = (commandId: string, target: 'active' | 'all' = 'active') => tool('call_tool', { turn: grant.turn, name: 'workspace_command', arguments: {
+      commandId, operation: 'create', target, viewId: 'weather', view: {
         version: 1, title: 'Forecast', renderer: 'text', source: { id: 'now', status: 'complete' }, data: { format: 'plain', content: 'Rain at noon.' },
       },
     } });
-    expect((await create('weather-1')).body?.outcome).toBe('refused');
-    accept = true;
-    expect((await create('weather-2')).body).toMatchObject({ outcome: 'ok', result: { type: 'generated-view' } });
-    expect(saveVoiceWindow).toHaveBeenCalledTimes(1);
-    expect(desktopSend.mock.calls).toHaveLength(0);
+    saveVoiceWindow.mockResolvedValueOnce(false);
+    expect((await create('weather-1')).body).toMatchObject({ outcome: 'error' });
+    expect((await create('weather-2')).body).toMatchObject({
+      outcome: 'ok', result: { type: 'generated-view', confirmation: 'Visual saved in Chat.' },
+    });
+    expect(phoneSend).not.toHaveBeenCalled();
+    expect(desktopSend).not.toHaveBeenCalled();
+    expect((await create('broadcast', 'all')).body).toMatchObject({ outcome: 'ok', result: {
+      confirmation: 'Visual saved in Chat. A desktop workspace also confirmed display.',
+    } });
+    expect(desktopSend).toHaveBeenCalledTimes(1);
+    expect(phoneSend).not.toHaveBeenCalled();
+    desktop.close();
+    expect((await create('without-desktop', 'all')).body).toMatchObject({ outcome: 'ok', result: {
+      confirmation: 'Visual saved in Chat. Display on a desktop was not confirmed.',
+    } });
+    expect(phoneSend).not.toHaveBeenCalled();
+    phone.close();
+    expect((await create('weather-3')).body).toMatchObject({ outcome: 'ok' });
+    expect(saveVoiceWindow).toHaveBeenCalledTimes(5);
+    const [ownerId, turnId, key, block] = vi.mocked(saveVoiceWindow).mock.calls.at(-1)!;
+    expect([ownerId, turnId, block]).toMatchObject([owner, '42', { type: 'voice-window', data: { view: { title: 'Forecast' } } }]);
+    expect(key).toBe(vi.mocked(saveVoiceWindow).mock.calls[1]?.[2]);
+    await tool('find_tools', { turn: grant.turn, query: 'repo_search' });
+    const automatic = await tool('call_tool', { turn: grant.turn, name: 'repo_search', arguments: { query: 'example' } });
+    expect(automatic.body).toMatchObject({ outcome: 'ok' });
+    await vi.waitFor(() => expect(saveVoiceWindow).toHaveBeenCalledTimes(6));
+    expect(saveVoiceWindow.mock.calls[5]![2]).not.toBe(key);
   });
 
   it('refuses a live forecast to a background turn even if weather is enabled', async () => {

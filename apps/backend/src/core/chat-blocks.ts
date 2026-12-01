@@ -63,7 +63,11 @@ export function finalizeChatBlock(input: ChatBlockInput, now = new Date()): Chat
 }
 
 // Detached tool jobs inherit the turn that started them, including when another call has since opened.
-export const voiceWindowTurn = new AsyncLocalStorage<{ app: FastifyInstance; turnId: string }>();
+export const voiceWindowTurn = new AsyncLocalStorage<{ app: FastifyInstance; turnId: string; carPlay: boolean }>();
+
+export function isCarPlayVisualTurn(): boolean {
+  return voiceWindowTurn.getStore()?.carPlay === true;
+}
 
 export async function chatWindowTurn(request: FastifyRequest) {
   if (voiceWindowTurn.getStore() || request.headers?.['x-jarvis-pi-channel'] === 'voice') return null;
@@ -132,7 +136,7 @@ export async function archiveVoiceWindow(
     version: 1, type: 'voice-window', id: randomUUID(), title, summary: title,
     source: { label: 'Voice', issuedAt: new Date().toISOString() }, data: savedWindowData(viewId, view),
   });
-  if (!saved) throw new VoiceWindowArchiveFailure();
+  if (!saved) throw new ToolFailure('Saving the visual in Chat could not be confirmed.', { outcomeUnknown: true });
   app.nowEventHub.publish({ type: 'refresh' });
 }
 

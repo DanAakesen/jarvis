@@ -1,7 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { WorkspaceHtmlArtifactNotFound } from '../database/workspace-html-artifact-store.js';
+import type { ConversationStore } from './conversation-store.js';
+import { voiceWindowTurn } from './chat-blocks.js';
 import { createHtmlViewModule } from './html-view.js';
 import { coreModule } from './index.js';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
@@ -40,11 +42,13 @@ const tab = broker.connect(owner, (...[event, data]) => {
   return true;
 });
 
+const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(true);
 const app = buildApp(config, undefined, {
   modules: [coreModule, createHtmlViewModule(store as never)],
   auth: async () => ({ kind: 'jarvis-agent', objectId: 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef', tenantId: config.auth.tenantId }),
   toolCallStore: { record: async () => {} },
   workspaceCommands: broker,
+  conversationStore: { saveVoiceWindow, getMessageSessionId: async () => null } as unknown as ConversationStore,
 });
 
 beforeAll(async () => { await app.ready(); });
@@ -53,6 +57,7 @@ beforeEach(() => {
   version = 1;
   applies = () => true;
   sent.length = 0;
+  saveVoiceWindow.mockClear();
 });
 
 /** One call to an HTML view tool through the real dispatcher, as Jarvis makes it. */
@@ -63,6 +68,25 @@ async function callTool(name: string, payload: Record<string, unknown>) {
   });
   return response.json() as { outcome: string; result: Record<string, unknown>; confirmation: string };
 }
+
+it('stores CarPlay HTML creation and edits on the same expandable transcript row without a connected workspace', async () => {
+  const connected = vi.spyOn(broker, 'isConnected').mockReturnValue(false);
+  try {
+    await voiceWindowTurn.run({ app, turnId: '101', carPlay: true }, async () => {
+      const created = await callTool('create_html_view', { title: 'Report', html: page('first'), sources: [] });
+      expect(created).toMatchObject({ outcome: 'ok', result: { artifactId, confirmation: 'HTML app saved in Chat.' } });
+      const updated = await callTool('update_html_view', { artifactId, html: page('second') });
+      expect(updated).toMatchObject({ outcome: 'ok', result: { artifactId, version: 2, confirmation: 'HTML app updated in Chat.' } });
+    });
+    expect(saveVoiceWindow).toHaveBeenCalledTimes(2);
+    const [create, update] = saveVoiceWindow.mock.calls;
+    expect(create).toMatchObject([owner, '101', expect.any(String), {
+      type: 'voice-window', data: { view: { renderer: 'html-app', data: { artifactId } } },
+    }]);
+    expect(update![2]).toBe(create![2]);
+    expect(sent).toEqual([]);
+  } finally { connected.mockRestore(); }
+});
 
 describe('read_html_view by window id', () => {
   it.each(['html', 'research'])('finds the saved artifact behind a %s window the broker has not seen', async (prefix) => {

@@ -53,6 +53,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var captureReadinessTask: Task<Void, Never>?
     private var screenShareMonitorTask: Task<Void, Never>?
     var carPlayConnected = false
+    private var startedFromCarPlay = false
     private var sessionClient: VoiceSessionClient?
     private var httpClient: JarvisClient?
     private var voiceSessionID: String?
@@ -188,11 +189,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     var isPreview: Bool { screenshotState != nil }
 
-    func start() async {
-        await Task { @MainActor in await self.performStart() }.value
+    func start(fromCarPlay: Bool = false) async {
+        await Task { @MainActor in await self.performStart(fromCarPlay: fromCarPlay) }.value
     }
 
-    func performStart() async {
+    func performStart(fromCarPlay: Bool = false) async {
 #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
             guard sessionClient == nil else { return }
@@ -219,6 +220,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             return
         }
         guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil else { return }
+        startedFromCarPlay = fromCarPlay
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -319,7 +321,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     func retryIfNeeded() async {
         guard connectionPresentationState != .lost,
               microphoneDenied || voiceState == .failed else { return }
-        await start()
+        await start(fromCarPlay: startedFromCarPlay)
     }
 
     func retryNow() async {
@@ -340,7 +342,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard sessionGeneration == retryGeneration,
               connectionPresentationState == .retrying else { return }
         isStarting = false
-        await start()
+        await start(fromCarPlay: startedFromCarPlay)
     }
 
     func openSettings() {
@@ -786,7 +788,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     guard !self.isMuted, !self.mapSpeech.suppressMicrophone, self.canSendAudio else { continue }
                     guard let client = self.sessionClient else { continue }
                     do {
-                        try await client.sendAudio(pcm16, carPlay: self.carPlayConnected)
+                        try await client.sendAudio(pcm16, carPlay: self.startedFromCarPlay)
                     } catch {
                         guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                         // A reconnect can overlap this send; its existing recovery owns that case.
