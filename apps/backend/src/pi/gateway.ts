@@ -8,7 +8,7 @@ import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT }
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
 import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
-import { carPlayVoiceNote, formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
+import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
 import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
 import { azureToolPrefix } from './remote-mcp.js';
 import {
@@ -1045,18 +1045,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each
    * response's own usage for a turn that fails part-way.
    */
-  async function* respond(
-    conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn,
-    steering?: Pick<PiTurnInput, 'earlierFollowUps' | 'takeFollowUps'>,
-  ): AsyncGenerator<PiEvent> {
-    const ownerMessage = (content: string) => ({ role: 'user', content });
-    const followUpMessage = (text: string) => ownerMessage(turn ? formatTurn({
-      turn: turn.grant.turn, now: now(), timeZone: options.timeZone, text,
-    }) : text);
-    let next: readonly unknown[] = [
-      ...(steering?.earlierFollowUps ?? []).map(followUpMessage), ownerMessage(input),
-      ...((await steering?.takeFollowUps?.()) ?? []).map(followUpMessage),
-    ];
+  async function* respond(conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn): AsyncGenerator<PiEvent> {
+    let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
     const resolved = new Set<string>();
     const total = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
@@ -1112,7 +1102,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         }
       }
       answered += replies.length;
-      next = [...replies, ...((await steering?.takeFollowUps?.()) ?? []).map(followUpMessage)];
+      next = replies;
       yield { kind: 'round_start', round: round + 1, answered };
     }
   }
@@ -1221,6 +1211,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const timedOut = () => deadline.reason instanceof DOMException && deadline.reason.name === 'TimeoutError';
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
     const notes: string[] = channel === 'voice' ? [carPlay ? carPlayVoiceNote : voiceChannelNote] : [];
+    if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
       const description = input.visualContext.description;
       if (!description) throw new PiGatewayError('pi_unsupported', 'cannot_see_frame', { detail: 'no_visual_description' });
@@ -1310,7 +1301,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       let segment = '';
       let boundaries = 0;
       let retainedReply = false;
-      for await (const event of respond(conversationId, text, deadline, turn, input)) {
+      for await (const event of respond(conversationId, text, deadline, turn)) {
         spend.note(event);
         // The model has the message once the provider answers, so the overview is not sent again on the next turn.
         if (overviewSent) { noteSent = overviewSent; overviewSent = undefined; }

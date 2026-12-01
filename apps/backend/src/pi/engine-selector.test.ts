@@ -254,10 +254,10 @@ describe('PI is the default engine on the chat turn', () => {
   it('keeps the original result and delivers both follow-ups in order on the original turn', async () => {
     const entered = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
-    const inputs: string[][] = [];
+    const inputs: { messageId: string; text: string }[] = [];
     const { app, turn, messages } = setup({
       piAgent: { stream: async function* (input, _authorization, signal) {
-        inputs.push([...(input.earlierFollowUps ?? []), input.text]);
+        inputs.push({ messageId: input.messageId, text: input.text });
         if (!input.steering) {
           entered.resolve();
           await finish.promise;
@@ -265,7 +265,7 @@ describe('PI is the default engine on the chat turn', () => {
           yield 'I checked the map.';
         } else {
           expect(input.turnId).toBe('1');
-          yield 'Here is what happened.';
+          yield 'Answer to ' + input.text;
         }
       } },
     });
@@ -279,10 +279,13 @@ describe('PI is the default engine on the chat turn', () => {
     }
     finish.resolve();
     const { events } = await result;
-    expect(inputs).toEqual([['Find the Maps problem'], ['Find out', 'Include the iPhone result']]);
-    expect(events.map(event => event.name)).toEqual(['user', 'delta', 'continued', 'delta', 'done']);
-    expect(events.at(-1)?.data).toMatchObject({ text: 'Here is what happened.', replyToTurnId: '1' });
-    expect(messages.map(message => message.text)).toEqual([...inputs.flat(), 'I checked the map.', 'Here is what happened.']);
+    expect(inputs).toEqual(messages.filter(m => m.role === 'dan').map(m => ({ messageId: m.id, text: m.text })));
+    expect(inputs.map(m => m.text)).toEqual(['Find the Maps problem', 'Find out', 'Include the iPhone result']);
+    expect(events.map(event => event.name)).toEqual(['user', 'delta', 'continued', 'delta', 'continued', 'delta', 'done']);
+    expect(events.at(-1)?.data).toMatchObject({ text: 'Answer to Include the iPhone result', replyToTurnId: '1' });
+    expect(messages.filter(m => m.role === 'jarvis').map(m => m.text)).toEqual([
+      'I checked the map.', 'Answer to Find out', 'Answer to Include the iPhone result',
+    ]);
   });
 
   it('waits for an accepted follow-up write when the original reply finishes at the same time', async () => {

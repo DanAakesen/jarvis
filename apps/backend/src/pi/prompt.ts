@@ -9,6 +9,8 @@ export function formatLocalTime(now: Date, timeZone: string): string {
   return `${now.toLocaleString('sv-SE', { timeZone, hour12: false }).slice(0, 16)} ${timeZone}`;
 }
 
+export const chatSteeringNote = '[Chat follow-up to the active request. Apply this addition or correction in context and carry forward completed work.]';
+
 export interface PiTurnText {
   /** Sent with the first turn of a conversation and again when it changes. */
   readonly context?: string | undefined;

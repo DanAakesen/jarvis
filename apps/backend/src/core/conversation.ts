@@ -225,8 +225,6 @@ interface ActiveChatTurn {
   readonly pendingFollowUps: ConversationSteeringMessage[];
 }
 
-const maxSteeringMessages = 100;
-
 function validId(value: string): boolean {
   return /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maxSqlBigInt;
 }
@@ -815,11 +813,6 @@ return {
           let turnMessageId = userMessage.id;
           let turnText = text;
           let isSteering = false;
-          let earlierFollowUps: readonly string[] = [];
-          const takeFollowUps = async () => {
-            await activeTurn.steeringWrites;
-            return activeTurn.pendingFollowUps.splice(0, maxSteeringMessages);
-          };
           let firstTurnTokenLogged = false;
           while (!controller.signal.aborted) {
             let partial = '';
@@ -870,10 +863,7 @@ return {
                 text: turnText,
                 ...(proactiveContext ? { proactiveContext } : {}),
                 turnId: activeTurn.rootMessageId,
-                ...(piRequested ? {
-                  sessionId, earlierFollowUps,
-                  takeFollowUps: async () => (await takeFollowUps()).map(message => message.text),
-                } : {}),
+                ...(piRequested ? { sessionId } : {}),
                 onAgentPhaseTimings: (timings) => {
                   const replyTimings: AgentPhaseTimings = {};
                   for (const phase of CHAT_AGENT_PHASES) {
@@ -958,11 +948,11 @@ return {
 
             if (controller.signal.aborted) break;
             activeTurn.phase = 'finishing';
-            const steeringMessages = piRequested ? await takeFollowUps() : await store.getDanMessagesAfter({
-              sessionId,
-              after: activeTurn.consumedThrough,
-              limit: 1,
-            });
+            await activeTurn.steeringWrites;
+            // Each owner message needs its own activation. Tools verify and deduplicate writes against that message ID.
+            const nextFollowUp = piRequested ? activeTurn.pendingFollowUps.shift() : (await store.getDanMessagesAfter({
+              sessionId, after: activeTurn.consumedThrough, limit: 1,
+            }))[0];
             if (foodResult && !receiptFailure) {
               const presented = presentNutritionList(partial, foodResult);
               if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
@@ -979,7 +969,7 @@ return {
                 sessionId, messageId: userMessage.id, visualContext: metadata,
               });
             }
-            if (steeringMessages.length > 0) {
+            if (nextFollowUp) {
               activeTurn.phase = 'model';
               const partialBlocks = app.chatBlocks.take(sessionId);
               const partialMessage = partial.trim() || partialBlocks.length > 0
@@ -993,11 +983,9 @@ return {
                 })
                 : null;
               if (partialMessage) yield streamEvent(interrupted ? 'interrupted' : 'continued', partialMessage);
-              earlierFollowUps = steeringMessages.slice(0, -1).map(message => message.text);
-              const latest = steeringMessages.at(-1)!;
-              activeTurn.consumedThrough = latest.id;
-              turnMessageId = latest.id;
-              turnText = latest.text;
+              activeTurn.consumedThrough = nextFollowUp.id;
+              turnMessageId = nextFollowUp.id;
+              turnText = nextFollowUp.text;
               isSteering = true;
               activeTurn.roundController = null;
               continue;
