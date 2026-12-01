@@ -80,7 +80,7 @@ Without a pin, the [provisioner](../.github/scripts/provision_pi_agent.py) reads
 
 ## Chat and Voice
 
-- **One owner conversation for foreground PI.** Chat and delegated Voice share the persisted PI conversation (`dbo.pi_conversation`) and the gateway's FIFO claim; each turn gets its own tool grant. Waiting counts against the turn deadline (180 seconds by default; 90 for the Voice leg). Warm-up skips a busy turn. On a Foundry 404 before any reply text, the gateway tries to drop the provider binding so the next turn can create a conversation. It does not replay the failed turn or delete saved Chat history. Proactive wakes use separate conversations.
+- **One foreground PI conversation.** Chat and delegated Voice share `dbo.pi_conversation` and the gateway's FIFO claim, with a separate grant per turn. Waiting counts against the deadline (180 seconds by default; 90 for Voice). A Foundry 404 before any text can clear the provider binding for the next turn without replaying work or deleting Chat history. Wakes use separate conversations.
 - **Chat.** Store the owner message, add [agent context](agent-context.md#agent-context) and stream text, tools and the terminal result. iPhone can follow an active turn or reconcile its committed reply without resending. App history, Foundry history and [logs](reference/logs.md) are separate.
 - **Voice.** GPT-Live answers directly or delegates. After 1.5 seconds of quiet (at most 3 seconds), the audio-only relay stores the whole request and starts PI once, ignoring the delegation offset. It relays PI commentary. Near-silent PCM cannot start a response group or clear a pending lookup. New delegation, session end or timeout can stop PI; backchannels cannot. Chat history upserts delivered windows by ID without live actions.
 - **CarPlay Voice.** The relay marks the turn's surface, so PI uses the CarPlay prompt and the MCP door routes implicit visual targets to iPhone. Only the phone's confirmed workspace receipt supports announcing the visual.
@@ -166,7 +166,7 @@ An iPhone edit and folder move use the original blob SHA and one Vault commit. T
 
 ### Daily integration boundary (P12-01)
 
-Health uses SQL `daily`. Foreground Chat, Voice and Health on iPhone sync permitted daily active energy. Nutrition uses one Copenhagen-day meal ledger and one eligible energy total, not both phone and exporter readings. Training counts workout energy separately and retains energy coverage in monthly totals. Body All pages measurements by occupied metric/year ranges. Home logs lifts to the Vault; Training can edit SQL and Vault lifts, and `gym_lifts` reads both. See the [data model](reference/data-model.md) and [Health module](../apps/backend/src/health/README.md).
+Health uses SQL `daily`. Foreground Chat, Voice and Health on iPhone sync permitted active energy. Nutrition uses one Copenhagen-day meal ledger and one eligible energy total, not both phone and exporter data. Clear-label logging uses an owner-message receipt; an estimate stays in SQL as a proposal until a later reply confirms the stored values. Training counts workout energy separately and retains coverage. Body All pages by metric and year. Home logs lifts to the Vault; Training edits SQL and Vault lifts, and `gym_lifts` reads both. See the [data model](reference/data-model.md).
 
 Home and Calendar read the primary Google Calendar through the owner-authenticated backend. Edits use Google event versions and publish a Home refresh after Google confirms the write. The Home brief expands short model citations back to original source references.
 
@@ -200,9 +200,9 @@ flowchart LR
 - PI owns the 07:00 and 18:00 Copenhagen slots and Check now. At the daily turn cap, pending events wait until Copenhagen midnight. An event-covered slot can run its Inbox review once even at the cap, without a second PI wake. No brain configured means no slots claimed.
 - Background Calendar reads the next 48 hours; Travel queries its own days 3–7 window. Continuations keep the original Google query. Each background window reads at most two pages and 50 returned events.
 
-The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) queries posted actual charges from the first UTC billing day of the current month through report time and uses the reply outbox, not a PI wake. Chat delivery deduplicates by Copenhagen report day; group costs are included in subscription costs, not added to them.
+The [daily Azure cost report](../infra/README.md#daily-azure-cost-report) queries posted actual charges from the first UTC billing day of the current month through report time and uses the reply outbox, not a PI wake. The push contains only the subscription summary; Chat has the full breakdown. Chat delivery deduplicates by Copenhagen report day; group costs are included in subscription costs, not added to them.
 
-The six-hour review checks modeled usage since Copenhagen midnight. It queues one cost alert per local day when spend reaches both 15 DKK and three times the average daily spend over the previous seven complete local days. Each total uses ledger entries from its own time window.
+The six-hour spike review compares ledger totals for today and the previous seven complete Copenhagen days. It can queue one cost alert per local day when both thresholds are met.
 
 ## Reply push and reminders
 
@@ -241,7 +241,7 @@ flowchart LR
 
 - [Bicep](../infra/README.md) owns Azure resources. The backend uses managed identity and clients use Entra; credentials stay server-side.
 - [CI](../.github/workflows/ci.yml) qualifies the exact PR head. [Deploy](../.github/workflows/deploy.yml) verifies the merged tree, reuses compatible inputs and records [release evidence](../.github/scripts/release_state.py).
-- Readiness verifies PI provisioning and the applied revision, not live conversations. [TestFlight](../.github/workflows/ios-testflight.yml) signs the dispatch SHA and checks Apple availability, not device acceptance. See the [release procedure](agent-context.md#testflight-build).
+- Readiness verifies provisioning and the applied revision, not live conversations. [TestFlight](agent-context.md#testflight-build) separates signing and Apple availability from device acceptance.
 
 <a name="sandbox-credentials"></a>
 

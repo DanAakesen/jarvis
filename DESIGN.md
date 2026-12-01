@@ -13,7 +13,7 @@ Use the shared orb and network. Chat, Voice and startup can be more active; othe
 ## Chat
 
 - **Composer.** Home and Chat share one resting row. Focus puts the editor above the controls; dismissing the keyboard folds it back to one line. Keep the dictation waveform visible and skip the transition with Reduce Motion.
-- **Turn first.** Show submitted photos in the outgoing bubble while they upload. Keep draft edits off the transcript layout path. Resume the active or saved reply without resending. Follow Chat or Voice only at the end; otherwise show **Jump to latest**. Queue one typed turn during Voice.
+- **Turn first.** Show submitted photos in the outgoing bubble while they upload. Keep draft edits off the transcript layout path. Resume the active or saved reply without resending. Normally follow only at the end; otherwise show **Jump to latest**. During CarPlay Voice, foreground Chat follows the live transcript as rows grow. Queue one typed turn during Voice.
 - **Truthful status.** Show current Voice activity, not lingering Speaking. Name the known step; a slow stream isn't an error and a tap isn't proof of success. Share failure copy across channels; distinguish failed tools, interrupted replies and uncertain writes.
 - **Tool tree.** Use an icon, action label and inline disclosure. While running, trace the outline and shimmer the label; don't pulse the icon. Any running child takes precedence, then failure, then refusal; show success only when all succeed. Status works without colour or motion. Omit counts and filler.
 - **Result blocks.** Keep results in the scrolling message and history, not a sheet. Place results directly on the conversation background. Maps and HTML omit the host title. In Chat, an HTML visual starts as a compact interactive preview with softly fading edges. A vertical swipe scrolls the conversation. Expand the visual from its ellipsis to scroll its contents in place. Use a borderless ellipsis beside the reply or tool activity when available. Show date, place and units with the result; put actions, source and issue time in its upper-right menu. Charts use one scale per unit, gaps for missing data, View data and Copy data. Keep a text alternative and leave ordinary prose unboxed.
@@ -65,7 +65,7 @@ Circular complications draw their symbols and task count on a clear background. 
 
 ## CarPlay
 
-Use native Schedule, Notes and Tasks tabs, each with the shared Voice orb and two filters. Show time and place in Schedule, expand pinned notes in place, and open Tasks on Work with overdue first. Animate the orb for actual call state; show a still pose with Reduce Motion. Speak the answer in the car and mention an iPhone visual only after delivery is confirmed. End returns to the selected tab. Apple owns system chrome. The neural backdrop requires Swift 6.4 or later and iOS 27 or later.
+Use native Schedule, Notes and Tasks tabs, each with the shared Voice orb and two filters. Show time and place in Schedule, expand pinned notes in iPhone pin order, and open Tasks on Work with overdue first. Animate the orb for actual call state; show a still pose with Reduce Motion. Use a compact red handset and yellow microphone for End and Mute. Speak the answer aloud; mention an iPhone visual only after delivery is confirmed. End returns to the selected tab. Apple owns system chrome. The neural backdrop requires Swift 6.4 or later and iOS 27 or later.
 
 ## Acceptance
 
