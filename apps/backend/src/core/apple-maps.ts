@@ -20,7 +20,7 @@ async function present(data: AppleMapsViewData, receipt: AppleMapsReceipt, voice
   const view: GeneratedView = { version: 1, renderer: 'map', title, data, source: { id: 'now', status } };
   if (voice) {
     await app.workspaceCommands.execute(app.ownerObjectId, {
-      operation: 'create', target: 'phone', commandId: randomUUID(), viewId: data.lookupId, view,
+      operation: 'create', target: 'phone', commandId: randomUUID(), viewId: `map-${data.lookupId}`, view,
     }, signal);
     return { presentation: 'Map shown on the phone.', cardDisplay: 'displayed' };
   }

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { isNowSseEvent } from '@jarvis/contracts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
@@ -19,7 +20,8 @@ type Json = Record<string, any>;
 function setup(channel: 'chat' | 'voice' = 'chat') {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
-  const store = { getMessageSessionId: async () => '7', getSession: async () => ({ channel }) } as unknown as ConversationStore;
+  const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(false);
+  const store = { saveVoiceWindow, getMessageSessionId: async () => '7', getSession: async () => ({ channel }) } as unknown as ConversationStore;
   const app = buildApp(config, undefined, {
     modules: [coreModule, createConversationModule(),
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250 }) }],
@@ -46,7 +48,7 @@ function setup(channel: 'chat' | 'voice' = 'chat') {
     const text = json.result?.content?.[0]?.text as string | undefined;
     return text?.startsWith('{') ? JSON.parse(text) as Json : json;
   };
-  return { app, registry, tool };
+  return { app, registry, tool, saveVoiceWindow };
 }
 
 const forecast = {
@@ -106,7 +108,7 @@ describe('show_in_chat through the PI door', () => {
 
 describe('Apple Maps through the shared PI door', () => {
   it.each(['chat', 'voice'] as const)('shows the phone lookup in %s and returns only the receipt', async channel => {
-    const { app, registry, tool } = setup(channel);
+    const { app, registry, tool, saveVoiceWindow } = setup(channel);
     const owner = config.auth.ownerObjectId;
     const activation = { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1,
       stateHash: null, policyRevision: '1', staleSources: 0, disabledSources: [] } as const;
@@ -117,6 +119,7 @@ describe('Apple Maps through the shared PI door', () => {
       method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload,
     });
     const phone = app.workspaceCommands.connect(owner, (event, data) => {
+      if (!isNowSseEvent({ event, data })) return false;
       if (event === 'workspace-command') {
         const { command } = data;
         commands.push(command);
@@ -151,7 +154,9 @@ describe('Apple Maps through the shared PI door', () => {
     const expectedData = { lookupId: commands[0]!.commandId, request: query };
     const blocks = app.chatBlocks.take('7');
     if (channel === 'voice') {
-      expect(commands[1]).toMatchObject({ operation: 'create', target: 'phone', view: { renderer: 'map', data: expectedData } });
+      expect(result.result.cardDisplay).toBe('displayed_archive_unconfirmed');
+      expect(commands[1]).toMatchObject({ operation: 'create', target: 'phone',
+        viewId: 'map-' + expectedData.lookupId, view: { renderer: 'map', data: expectedData } });
       expect(blocks).toEqual([]);
     } else {
       expect(blocks).toMatchObject([{ type: 'view', data: { view: { renderer: 'map', data: expectedData } } }]);
@@ -180,6 +185,7 @@ describe('Apple Maps through the shared PI door', () => {
     searchReceipt = { matches: 1 };
     const unranked = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
     expect(unranked).toMatchObject({ outcome: 'refused' });
+    saveVoiceWindow.mockResolvedValue(true);
     searchReceipt = { matches: 1, nearest: true };
     const nearest = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
     expect(nearest).toMatchObject({ outcome: 'ok', result: searchReceipt });
@@ -188,9 +194,12 @@ describe('Apple Maps through the shared PI door', () => {
       expect(nearest.confirmation).toBe('Apple Maps identified the closest match it returned. A map card is attached to this reply.');
       expect(app.chatBlocks.take('7')).toMatchObject([{ summary: 'Apple Maps identified the closest match it returned.' }]);
     } else {
-      // This fixture acknowledges the phone window but has no Chat archive.
-      expect(nearest.result.cardDisplay).toBe('displayed_archive_unconfirmed');
-      expect(nearest.confirmation).toBe('Apple Maps identified the closest match it returned. The map opened on your iPhone. Saving it in Chat could not be confirmed.');
+      expect(nearest.result.cardDisplay).toBe('displayed');
+      expect(nearest.confirmation).toBe('Apple Maps identified the closest match it returned. See the map on your iPhone.');
+      const map = commands.at(-1)!.view;
+      expect(map.data).toMatchObject({ lookupId: commands.at(-2)!.commandId, request: nearestQuery });
+      expect(saveVoiceWindow).toHaveBeenLastCalledWith(owner, '42', expect.any(String),
+        expect.objectContaining({ type: 'voice-window', data: { view: map } }));
     }
 
     searchReceipt = { matches: 0, reason: 'no_matches', nearbyRadiusMeters: 10_000 };

@@ -36,7 +36,7 @@ Device acceptance for the feedback since build 150 is tracked below.
 | Home Screen widget titles and spacing | Check the small, medium and large layouts. Body trends should start with Weight, Factory with counts and Upcoming with a task or its empty state. Check long task titles and stale readings. |
 | Generated HTML visuals in Chat | From a saved Voice result, swipe vertically inside the compact preview to scroll Chat. Expand from the ellipsis, scroll the visual and collapse it again. Check both edge fades and the slider. |
 | Status header and service checks | Check one chart segment per service. Idle Foundry services and a configured idle runner should show as working. Verify a recorded failure stays visible until recovery. |
-| Apple Maps in Chat | Ask for the nearest Netto. Check the iPhone map, distances, directions and reported display status. |
+| Apple Maps in Chat and Voice | Build 155 device feedback: Voice completed a lookup without opening its map. The backend fix gives each Voice map a letter-prefixed window ID. Verify the nearest Netto opens during Voice, is saved in Chat, and shows its distance and Directions. |
 | Usage calendar periods | Check daily bars for this month and last month, monthly bars for All, and totals by source, project and agent. |
 | Chat steering | Send a request and two follow-ups while it is running. Check that Jarvis addresses all three in order, preserves completed work and shows the replies after reopening Chat. |
 | Task scope | Dan confirmed the other inline task edits in build 150. Verify switching a task between Personal and Work, then reopening and filtering for it. |
