@@ -1,0 +1,81 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
+import { expect, it, vi } from 'vitest';
+import type { ChatBlock, HealthQueryResult } from '@jarvis/contracts';
+import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
+import { healthShowTool } from '../health/tools/show.js';
+import { createFoundryStub, createOpenMeteoStub } from '../pi/conformance/groups/workspace-services.testkit.js';
+import { InMemoryHtmlArtifacts, InMemoryWorkspaceItems } from '../pi/conformance/groups/workspace-stores.testkit.js';
+import { createHtmlResearchModule } from './research.js';
+import { createWeatherModule } from './weather.js';
+import { ChatBlockBuffer } from './chat-blocks.js';
+
+it('attaches requested Health and weather reports to the typed reply while the phone is disconnected', async () => {
+  const owner = randomUUID();
+  const chatBlocks = new ChatBlockBuffer();
+  const execute = vi.fn();
+  const tracker = { jobId: randomUUID(), progress: vi.fn(), done: vi.fn(), setResultDelivery: vi.fn(async () => {}), fail: vi.fn(async () => {}) };
+  const request = { headers: { 'x-jarvis-message-id': '42' }, principal: { objectId: owner }, log: { info: vi.fn() },
+    server: { ownerObjectId: owner, jarvisTools: { list: () => [] }, chatBlocks, backgroundJobs: { start: async () => tracker },
+      workspaceCommands: { snapshot: () => null, isConnected: () => false, execute },
+      conversationStore: { getMessageSessionId: async () => '7', getSession: async () => ({ channel: 'chat' }) },
+    },
+  } as unknown as FastifyRequest;
+  const period = { startDate: '2026-11-20', endDate: '2026-11-22', timeZone: 'Europe/Copenhagen' } as const;
+  const signal = new AbortController().signal;
+  const result: HealthQueryResult = {
+    source: 'daily.health.sleep', period, status: 'empty', units: {}, items: [], revision: 'example',
+    provenance: { store: 'daily-sql', detail: 'retained-record', calculations: 'existing-read-model', consistency: 'independent-committed-reads' },
+    freshness: { observedAt: new Date().toISOString(), sourceProcessedCommittedAt: null, latestReturnedRecordUpdatedAt: null, staleness: 'unknown' },
+    coverage: { returned: 0, hasMore: false, next: null, sourceCompleteness: 'unknown' },
+  };
+  const health = healthShowTool({ query: async () => result });
+  const receipt = await health.execute({ source: result.source, startDate: period.startDate, endDate: period.endDate }, request, signal);
+  expect(receipt).toMatchObject({ view: { operation: 'attached' } });
+  const artifacts = new InMemoryHtmlArtifacts();
+  const weather = createWeatherModule(artifacts, createOpenMeteoStub().fetch, new InMemoryWorkspaceItems(artifacts));
+  const forecast = await weather.tools[0]!.execute({ location: 'Copenhagen', report: true }, request, signal);
+  expect(forecast).toMatchObject({ confirmation: 'Weather report attached to this reply.' });
+  const report = await artifacts.read((forecast as { artifactId: string }).artifactId, owner, signal);
+  expect(report.html).toContain('<h1 data-jarvis-standalone-title>Weather forecast</h1>');
+  expect(report.html).toContain('var(--jarvis-text, CanvasText)');
+  expect(report.html).toContain('feels like 5.1°C');
+  expect(report.html).toContain('Humidity 82% · Wind 14.2 km/h · Precipitation 0 mm');
+  expect(report.html).toContain('Day-by-day forecast');
+  expect(report.html).toContain('Weather data by Open-Meteo');
+  expect(chatBlocks.take('7')).toMatchObject([{ type: 'view' }, { type: 'view', artifactVersion: 1, data: { view: { renderer: 'html-app' } } }]);
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it('updates the originating chat window after a new turn starts and the phone is disconnected', async () => {
+  const owner = randomUUID();
+  const { client } = createFoundryStub();
+  const artifacts = new InMemoryHtmlArtifacts();
+  const items = new InMemoryWorkspaceItems(artifacts) as unknown as WorkspaceItemsStore;
+  const research = createHtmlResearchModule(() => client, 'test-model', artifacts, { pollIntervalMs: 1 }, items);
+  const execute = vi.fn();
+  const setResultDelivery = vi.fn(async () => {});
+  const saveChatWindow = vi.fn<(owner: string, turn: string, key: string, block: ChatBlock) => Promise<boolean>>().mockResolvedValue(true);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tracker = { jobId: randomUUID(), progress: () => gate, done: vi.fn(), fail: vi.fn(), setResultDelivery };
+  const headers = { 'x-jarvis-message-id': '42' };
+  const request = {
+    headers, principal: { objectId: owner }, server: {
+      ownerObjectId: owner, jarvisTools: { list: () => [] },
+      workspaceCommands: { snapshot: () => null, execute },
+      conversationStore: { getMessageSessionId: async () => '7', getSession: async () => ({ channel: 'chat' }), saveChatWindow },
+      backgroundJobs: { start: async () => tracker }, nowEventHub: { publish: vi.fn() },
+    },
+  } as unknown as FastifyRequest;
+  await research.tools![0]!.execute({ topic: 'European batteries', title: 'Findings', depth: 'quick' }, request, new AbortController().signal);
+  expect(saveChatWindow).toHaveBeenCalledTimes(1);
+  headers['x-jarvis-message-id'] = '43';
+  release();
+  await vi.waitFor(() => expect(setResultDelivery).toHaveBeenCalledWith('delivered'));
+  const writes = saveChatWindow.mock.calls;
+  expect(writes.length).toBeGreaterThan(2);
+  expect(writes.every(([id, turn, key]) => id === owner && turn === '42' && key === writes[0]![2])).toBe(true);
+  expect(writes.at(-1)![3]).toMatchObject({ type: 'view', artifactVersion: 1, data: { view: { renderer: 'html-app' } } });
+  expect(execute).not.toHaveBeenCalled();
+});
