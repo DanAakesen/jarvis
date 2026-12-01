@@ -212,7 +212,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
 | `task_recipes` | core | chat and voice | unclassified | ok | "Routines contain no entered text" (derived, #2) | ok (3 calls) | 69 |  |
 | `task_routines` | core | chat and voice | unclassified | ok | "delete my routine" (en, #1) | ok (3 calls) | 69 |  |
-| `update_html_view` | workspace | chat and voice | action | ok | "When Dan refers to an existing HTML report or app, edit it with updat…" (derived, #1) | ok | 149 |  |
+| `update_html_view` | workspace | chat and voice | action | ok | "Edit a saved HTML visual after reading it with read_html_view" (derived, #2) | ok | 149 |  |
 | `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 270 |  |
 | `update_settings` | core | chat and voice | action | ok | "change my settings" (en, #1) | ok (4 calls) | 33 |  |
 | `vault_delete` | notes | chat and voice | action | ok | "delete my old shopping note" (en, #1) | ok | 34 |  |

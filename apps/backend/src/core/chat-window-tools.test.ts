@@ -10,14 +10,16 @@ import { createHtmlResearchModule } from './research.js';
 import { createWeatherModule } from './weather.js';
 import { ChatBlockBuffer } from './chat-blocks.js';
 
-it('attaches requested Health and weather reports to the typed reply while the phone is disconnected', async () => {
+it.each(['disconnected Chat', 'desktop Chat', 'Voice'] as const)('delivers Health and weather reports to %s', async mode => {
   const owner = randomUUID();
   const chatBlocks = new ChatBlockBuffer();
-  const execute = vi.fn();
+  const execute = vi.fn(async (_owner: string, command: { operation: string; target?: string }) => command.operation);
   const tracker = { jobId: randomUUID(), progress: vi.fn(), done: vi.fn(), setResultDelivery: vi.fn(async () => {}), fail: vi.fn(async () => {}) };
-  const request = { headers: { 'x-jarvis-message-id': '42' }, principal: { objectId: owner }, log: { info: vi.fn() },
+  const voice = mode === 'Voice';
+  const request = { headers: { 'x-jarvis-message-id': '42', 'x-jarvis-pi-channel': voice ? 'voice' : 'chat' }, principal: { objectId: owner }, log: { info: vi.fn() },
     server: { ownerObjectId: owner, jarvisTools: { list: () => [] }, chatBlocks, backgroundJobs: { start: async () => tracker },
-      workspaceCommands: { snapshot: () => null, isConnected: () => false, execute },
+      workspaceCommands: { snapshot: () => mode === 'desktop Chat' ? { device: { kind: 'desktop' } } : null,
+        isConnected: () => mode !== 'disconnected Chat', execute },
       conversationStore: { getMessageSessionId: async () => '7', getSession: async () => ({ channel: 'chat' }) },
     },
   } as unknown as FastifyRequest;
@@ -31,11 +33,11 @@ it('attaches requested Health and weather reports to the typed reply while the p
   };
   const health = healthShowTool({ query: async () => result });
   const receipt = await health.execute({ source: result.source, startDate: period.startDate, endDate: period.endDate }, request, signal);
-  expect(receipt).toMatchObject({ view: { operation: 'attached' } });
+  expect(receipt).toMatchObject({ view: { operation: voice ? 'refreshed' : 'attached' } });
   const artifacts = new InMemoryHtmlArtifacts();
   const weather = createWeatherModule(artifacts, createOpenMeteoStub().fetch, new InMemoryWorkspaceItems(artifacts));
   const forecast = await weather.tools[0]!.execute({ location: 'Copenhagen', report: true }, request, signal);
-  expect(forecast).toMatchObject({ confirmation: 'Weather report attached to this reply.' });
+  expect(forecast).toMatchObject({ confirmation: voice ? 'Weather report opened in the workspace.' : 'Weather report attached to this reply.' });
   const report = await artifacts.read((forecast as { artifactId: string }).artifactId, owner, signal);
   expect(report.html).toContain('<h1 data-jarvis-standalone-title>Weather forecast</h1>');
   expect(report.html).toContain('var(--jarvis-text, CanvasText)');
@@ -43,8 +45,11 @@ it('attaches requested Health and weather reports to the typed reply while the p
   expect(report.html).toContain('Humidity 82% · Wind 14.2 km/h · Precipitation 0 mm');
   expect(report.html).toContain('Day-by-day forecast');
   expect(report.html).toContain('Weather data by Open-Meteo');
-  expect(chatBlocks.take('7')).toMatchObject([{ type: 'view' }, { type: 'view', artifactVersion: 1, data: { view: { renderer: 'html-app' } } }]);
-  expect(execute).not.toHaveBeenCalled();
+  expect(chatBlocks.take('7')).toMatchObject(voice ? [] : [{ type: 'view' }, { type: 'view', artifactVersion: 1, data: { view: { renderer: 'html-app' } } }]);
+  const commands = execute.mock.calls.map(([, command]) => [command.operation, command.target]);
+  if (voice) expect(commands).toEqual([['update', undefined], ['show', undefined], ['create', undefined], ['update', undefined]]);
+  else if (mode === 'desktop Chat') expect(commands).toEqual([['update', 'desktop'], ['update', 'desktop']]);
+  else expect(commands).toEqual([]);
 });
 
 it('updates the originating chat window after a new turn starts and the phone is disconnected', async () => {

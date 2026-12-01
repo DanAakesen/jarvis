@@ -240,10 +240,10 @@ export const workspaceGroup: GroupFactory = (context) => {
       { label: 'adds the hourly values on request', arguments: { location: 'Aarhus', days: 2, hourly: true, report: false }, check: (result) => {
         expect((result as { hourly: { times: string[] } }).hourly.times).toHaveLength(48);
       } },
-      { label: 'saves and opens a report in the workspace', arguments: { location: 'Copenhagen', days: 3 }, check: (result) => {
+      { label: 'attaches a saved report to Chat and mirrors it to the desktop workspace', arguments: { location: 'Copenhagen', days: 3 }, check: (result) => {
         const report = result as { artifactId: string; jobId: string; confirmation: string };
         expect(report.artifactId).toMatch(uuid);
-        expect(report.confirmation).toBe('Weather report opened in the workspace.');
+        expect(report.confirmation).toBe('Weather report attached to this reply.');
         expect(shown.html({ artifactId: report.artifactId })).toMatchObject({ artifactId: report.artifactId });
         expect(openMeteo.blocked, 'weather reached a host other than Open-Meteo').toEqual([]);
       } },
