@@ -1,3 +1,4 @@
+import { taskFolderScope } from '../vault/task-metadata.js';
 import { createHash } from 'node:crypto';
 import type { PushStore } from '../database/push-store.js';
 import type { createGitHubVaultClient } from '../vault/github-client.js';
@@ -78,8 +79,7 @@ function ownerReminderFinding(
     title: reminderTitle(task.text),
     body: 'Owner-requested reminder for a task.',
     category: 'todo',
-    suggestionScope: task.path.startsWith('Personal/') ? 'personal'
-      : task.path.startsWith('Work/') ? 'work' : 'unknown',
+    suggestionScope: task.scopeOverride ?? taskFolderScope(task.path) ?? 'unknown',
     ownerRequested: true,
     urgency: 'normal',
     dueAt: schedule.fireAt.toISOString(),
@@ -223,7 +223,7 @@ export function createReminderTicker(options: {
       verifiedKeys = new Map(todos.filter((todo) => !todo.done && todo.highPriority && todo.dueHasTime &&
         typeof todo.dueAt === 'string' && Number.isFinite(Date.parse(todo.dueAt)))
         .map((todo) => [reminderKey(todo.text, new Date(todo.dueAt!).toISOString(), todo.remindAtDue), {
-          scope: todo.path.startsWith('Personal/') ? 'personal' : todo.path.startsWith('Work/') ? 'work' : 'unknown',
+          scope: todo.scopeOverride ?? taskFolderScope(todo.path) ?? 'unknown',
           taskIdentity: todo.taskIdentity,
           ownerRequested: todo.remindAtDue === true,
         }]));

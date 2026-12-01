@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ToolRefusal } from '../core/tool-registry.js';
 import { parseTodosWithContext } from '../proactive/todo-file.js';
-import { encodeTaskMetadata, taskLocalParts, validTaskTimeZone } from './task-metadata.js';
+import { encodeTaskMetadata, inheritedTaskScope, type TaskScope, taskLocalParts, validTaskTimeZone } from './task-metadata.js';
 import {
   MAX_VAULT_FILE_BYTES,
   VaultWriteConflictError,
@@ -31,6 +31,7 @@ export interface TaskCompleteInput {
 export type TaskDeleteInput = Omit<TaskCompleteInput, 'done'>;
 
 export interface TaskEditInput extends Omit<TaskCompleteInput, 'done'> {
+  scope?: TaskScope;
   newText: string;
   due?: string | null;
   time?: string | null;
@@ -93,6 +94,7 @@ export const taskEditSchema = {
   properties: {
     ...identityProperties,
     newText: textSchema,
+    scope: { type: 'string', enum: ['personal', 'work'] },
     due: { type: ['string', 'null'], format: 'date' },
     time: { type: ['string', 'null'], pattern: timePattern },
     priority: { type: 'string', enum: ['high', 'medium', 'normal'] },
@@ -159,8 +161,9 @@ export function validateTaskDeleteInput(value: unknown): value is TaskDeleteInpu
 }
 
 export function validateTaskEditInput(value: unknown): value is TaskEditInput {
-  return record(value) && onlyKeys(value, ['path', 'line', 'text', 'version', 'newText', 'due', 'time', 'priority', 'remindAtDue', 'notes', 'timeZone']) &&
+  return record(value) && onlyKeys(value, ['path', 'line', 'text', 'version', 'newText', 'scope', 'due', 'time', 'priority', 'remindAtDue', 'notes', 'timeZone']) &&
     validIdentity(value) && boundedText(value.newText, 400) &&
+    (value.scope === undefined || value.scope === 'personal' || value.scope === 'work') &&
     (!('due' in value) || value.due === null || validTaskDate(value.due)) &&
     (!('time' in value) || value.time === null || validTaskTime(value.time)) &&
     validMetadata(value) &&
@@ -206,7 +209,7 @@ export interface TaskWriterOptions {
   removeTaskLine: (content: string, path: string, line: number, text: string, version: string) => RemoveChange;
   setTaskText: (
     content: string, path: string, line: number, text: string, version: string,
-    edit: { newText: string; due?: string | null | undefined; time?: string | null | undefined; priority?: 'high' | 'medium' | 'normal' | undefined; remindAtDue?: boolean | undefined; notes?: string | undefined; timeZone?: string | undefined },
+    edit: { newText: string; scope?: TaskScope | undefined; due?: string | null | undefined; time?: string | null | undefined; priority?: 'high' | 'medium' | 'normal' | undefined; remindAtDue?: boolean | undefined; notes?: string | undefined; timeZone?: string | undefined },
   ) => TextChange;
   appendVaultTask: (existing: string | null, taskLine: string) => { content: string; line: number } | null;
   vaultTaskId: (path: string, line: number) => string;
@@ -227,6 +230,7 @@ export interface TaskWriteResult {
   priority: 'high' | 'medium' | 'normal';
   version: string;
   commit: string | null;
+  scope?: TaskScope;
   remindAtDue: boolean;
   notes?: string;
   timeZone?: string;
@@ -242,6 +246,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
     return {
       id: options.vaultTaskId(path, line), path, line,
       text: options.shouldRedact(task.text) ? '[redacted]' : task.text,
+      scope: task.scopeOverride ?? inheritedTaskScope(path, task.heading),
       done: task.done, dueDate: task.dueDate, dueTime: task.dueTime, dueAt: task.dueAt,
       priority: task.priorityLevel, version: task.version, commit, remindAtDue: task.remindAtDue === true,
       ...(task.notes === undefined ? {} : { notes: options.shouldRedact(task.notes) ? '[redacted]' : task.notes }),
@@ -295,7 +300,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
       const path = options.validateWritePath(input.path);
       folder = options.loggedFolder(path);
       if (!options.inTaskScope(path)) throw new TaskWriteError(400, 'That note does not hold vault tasks.');
-      const newText = complete ? undefined : cleanText(input.newText);
+      const newText = complete || input.newText === input.text ? input.text : cleanText(input.newText);
       if (!complete && input.notes && options.shouldRedact(input.notes)) throw new TaskWriteError(400, 'Secrets and credentials can never be saved to the vault.');
       for (let attempt = 0; attempt < 2; attempt += 1) {
         signal.throwIfAborted();
@@ -304,7 +309,7 @@ export function createTaskWriter(options: TaskWriterOptions) {
         const change = complete
           ? options.setTaskDone(current.content, path, input.line, input.text, input.version, input.done)
           : options.setTaskText(current.content, path, input.line, input.text, input.version, {
-            newText: newText!, due: input.due, time: input.time, priority: input.priority, remindAtDue: input.remindAtDue,
+            newText, scope: input.scope, due: input.due, time: input.time, priority: input.priority, remindAtDue: input.remindAtDue,
             notes: input.notes, timeZone: input.timeZone,
           });
         if (change.status === 'mismatch') throw new TaskWriteError(409, changedMessage);

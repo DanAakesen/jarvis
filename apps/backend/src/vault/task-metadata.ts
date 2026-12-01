@@ -1,10 +1,39 @@
+export type TaskScope = 'work' | 'personal';
+
+export function taskFolderScope(path: string): TaskScope | undefined {
+  if (path.startsWith('Work/')) return 'work';
+  if (path.startsWith('Personal/')) return 'personal';
+  return undefined;
+}
+
+export function inheritedTaskScope(path: string, heading: string | null): TaskScope {
+  return taskFolderScope(path) ?? (/^\s*work\b/iu.test(heading ?? '') ? 'work' : 'personal');
+}
+
 export interface TaskMetadata {
+  scope?: TaskScope | undefined;
   notes?: string | undefined;
   timeZone?: string | undefined;
   dueAt?: string | undefined;
 }
 
 export const taskMetadataComment = /<!-- jarvis-task:([A-Za-z0-9_-]{1,16000}) -->/gu;
+
+/** Preserve markdown spacing, plugin markers and trailing Obsidian block IDs on a scope-only edit. */
+export function setTaskScopeMetadata(raw: string, scope: TaskScope | undefined): string | null {
+  const comments = [...raw.matchAll(taskMetadataComment)];
+  if (comments.length > 1) return null;
+  const comment = comments[0];
+  const current = readTaskMetadata(raw);
+  if (comment && Object.keys(current).length === 0) return null;
+  const metadata = encodeTaskMetadata({ ...current, scope });
+  if (comment) {
+    const start = !metadata && raw[comment.index - 1] === ' ' ? comment.index - 1 : comment.index;
+    return raw.slice(0, start) + metadata + raw.slice(comment.index + comment[0].length);
+  }
+  const suffix = /(?:\s+\^[\w-]+)?\s*$/u.exec(raw)!;
+  return raw.slice(0, suffix.index) + ' ' + metadata + suffix[0];
+}
 
 export function validTaskTimeZone(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > 100 || !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/u.test(value)) return false;
@@ -48,7 +77,8 @@ export function readTaskMetadata(raw: string): TaskMetadata {
     const value: unknown = JSON.parse(Buffer.from(match[1]!, 'base64url').toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
     const metadata = value as Record<string, unknown>;
-    if (Object.keys(metadata).some((key) => !['notes', 'timeZone', 'dueAt'].includes(key)) ||
+    if (Object.keys(metadata).some((key) => !['notes', 'timeZone', 'dueAt', 'scope'].includes(key)) ||
+        (metadata.scope !== undefined && metadata.scope !== 'personal' && metadata.scope !== 'work') ||
         (metadata.notes !== undefined && (typeof metadata.notes !== 'string' || metadata.notes.length > 4000)) ||
         (metadata.timeZone !== undefined && !validTaskTimeZone(metadata.timeZone)) ||
         (metadata.dueAt !== undefined && (typeof metadata.dueAt !== 'string' || !Number.isFinite(Date.parse(metadata.dueAt))))) return {};

@@ -108,9 +108,9 @@ The native interface uses English. Voice language is configured separately.
 | Create a note | `POST /notes` with `{path, content}` returns `path`, `commit` and `url`. |
 | Create an empty folder | `POST /notes/folders` with `{path}` returns the confirmed `path` and `commit`. A safe visible path is required; an existing directory/file returns 409. |
 | Save, move or delete a note | `PUT /notes/note` saves content against its SHA. An optional `destination` moves the same filename in one commit. An occupied destination returns 422, a stale SHA returns 409. `DELETE /notes/note` requires the path, SHA and owner confirmation. |
-| Load task groups or search tasks | `GET /vault/tasks?state=open|all`, optionally with `q=TEXT`. The response includes task due dates/times, priority, source path/line/version and the backend's `today`. Personal/Work scope is inferred from the source path, as in the web client. |
+| Load task groups or search tasks | `GET /vault/tasks?state=open|all`, optionally with `q=TEXT`. The response includes task due dates/times, priority, source path/line/version and the backend's `today`. The response includes the effective task scope. Older lists inherit scope from the source folder or a Work heading in a root task file. |
 | Complete or reopen a task | `PATCH /vault/tasks` with the exact source `path`, `line`, `text`, `version` and `done`. A stale version returns `409`; refresh before another write. |
-| Edit task text, due date/time or priority | `PUT /vault/tasks` with the exact source identity/version plus `newText`, `due`, `time` and `priority`. |
+| Edit task text, due date/time, priority or scope | `PUT /vault/tasks` with the exact source identity/version plus `newText` and optional fields. Sending `scope` as `personal` or `work` changes the checkbox line in place. Omitting scope preserves it. A scope change keeps the source note, line and task ID. |
 | Create a task | `POST /vault/tasks` with `{text, scope: "personal"|"work", due?, time?, priority?: "normal"|"medium"|"high"}`. Omission preserves the existing normal-priority behavior. |
 | Load the graph | `GET /knowledge/graph` returns the graph nodes and edges. |
 | Search note graph nodes | `GET /knowledge/search?q=TEXT` returns matching graph `nodeId`s and snippets. Load the graph first so results can be resolved to note paths. |

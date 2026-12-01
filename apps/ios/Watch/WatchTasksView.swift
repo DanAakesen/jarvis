@@ -274,7 +274,7 @@ struct WatchTaskDetailView: View {
             saved(VaultTask(id: task.id, text: task.text, done: true,
                 dueDate: task.dueDate, dueTime: task.dueTime, dueAt: task.dueAt,
                 priority: task.priority, path: task.path, line: task.line, heading: task.heading,
-                version: write.version, notes: task.notes, timeZone: task.timeZone, remindAtDue: task.remindAtDue))
+                version: write.version, notes: task.notes, timeZone: task.timeZone, remindAtDue: task.remindAtDue, scope: task.scope))
             dismiss()
         } catch {
             failure = WatchTaskPresentation.failure(error)
@@ -685,7 +685,7 @@ struct WatchPersonalTaskEditor: View {
                 dueDate: value.dueDate, dueTime: value.dueTime, dueAt: value.dueAt,
                 priority: value.priority, path: value.path, line: value.line,
                 heading: value.heading ?? source?.heading, version: value.version,
-                notes: value.notes, timeZone: value.timeZone, remindAtDue: value.remindAtDue)
+                notes: value.notes, timeZone: value.timeZone, remindAtDue: value.remindAtDue, scope: value.scope)
             if isFixture {
                 submissions.finish()
             } else {

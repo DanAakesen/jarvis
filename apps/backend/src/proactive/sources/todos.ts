@@ -1,3 +1,4 @@
+import { taskFolderScope } from '../../vault/task-metadata.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
 import { VaultFileTooLargeError } from '../../vault/github-client.js';
 import type { ProactiveSource, SourceContext, SourceResult } from '../types.js';
@@ -64,13 +65,13 @@ export function createTodosSource(vaultClient?: VaultReader, includeOrdinary = f
             const identity = `vault-task:${todo.taskIdentity ?? createHash('sha256').update(JSON.stringify([
               todo.path, normaliseFactText(todo.text),
             ])).digest('hex')}`;
+            const projectRelated = /(?:^|\/)projects?(?:\/|$)/iu.test(todo.path);
+            const taskScope = todo.scopeOverride ?? (projectRelated ? undefined : taskFolderScope(todo.path));
             return {
             ref: identity,
             identity,
-            ...(/^(?:Personal|Work)\//u.test(todo.path) && !/(?:^|\/)projects?(?:\/|$)/iu.test(todo.path)
-              ? { taskScope: todo.path.startsWith('Personal/') ? 'personal' as const : 'work' as const }
-              : {}),
-            ...(/(?:^|\/)projects?(?:\/|$)/iu.test(todo.path) ? { projectRelated: true } : {}),
+            ...(taskScope ? { taskScope } : {}),
+            ...(projectRelated ? { projectRelated: true } : {}),
             kind: todo.highPriority ? 'todo' as const : 'commitment' as const,
             label: 'Todo list',
             text: todo.text,

@@ -13,6 +13,7 @@ export type VaultTaskFailureReason =
   | 'read_failed';
 
 export interface VaultTask {
+  scope?: 'personal' | 'work';
   id: string;
   text: string;
   done: boolean;
@@ -67,11 +68,13 @@ function task(value: unknown): VaultTask | null {
       (item.dueTime !== null && (typeof item.dueTime !== 'string' || !/^\d{2}:\d{2}$/u.test(item.dueTime))) ||
       (item.dueAt !== null && !isDateTime(item.dueAt)) ||
       (item.priority !== 'high' && item.priority !== 'medium' && item.priority !== 'normal') ||
+      (item.scope !== undefined && item.scope !== 'personal' && item.scope !== 'work') ||
       typeof item.path !== 'string' || item.path.length < 1 || item.path.length > 180 ||
       !Number.isSafeInteger(item.line) || Number(item.line) < 1 ||
       (item.heading !== null && (typeof item.heading !== 'string' || item.heading.length > 300)) ||
       typeof item.version !== 'string' || !/^[0-9a-f]{64}$/u.test(item.version)) return null;
   return {
+    ...(item.scope === undefined ? {} : { scope: item.scope }),
     id: item.id,
     text: item.text,
     done: item.done,

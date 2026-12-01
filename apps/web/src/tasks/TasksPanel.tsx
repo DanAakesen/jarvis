@@ -45,8 +45,9 @@ const scopes: ReadonlyArray<{ id: Scope; label: string }> = [
   { id: 'work', label: 'Work' },
 ];
 
-/** A task is Work when it lives under Work/, or (in the root task file) under a Work heading; everything else is Personal. */
+/** Older task lists inherit their scope from the note folder or root heading. */
 function isWork(task: VaultTask): boolean {
+  if (task.scope) return task.scope === 'work';
   const root = task.path.split('/')[0] ?? '';
   if (/^work$/iu.test(root)) return true;
   if (/^personal$/iu.test(root)) return false;
