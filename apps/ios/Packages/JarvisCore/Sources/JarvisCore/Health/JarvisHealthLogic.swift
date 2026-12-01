@@ -153,6 +153,21 @@ public enum JarvisHealthLogic {
             .replacingOccurrences(of: "strenght", with: "strength")
     }
 
+    /// Metric history can arrive in separate pages and under multiple source names.
+    public static func measurementsNewestFirst(_ rows: [[String: JSONValue]]) -> [[String: JSONValue]] {
+        rows.map { row in
+            let key: String
+            if case .string(let raw) = row["metric_date"] {
+                key = day(raw) ?? ""
+            } else {
+                key = ""
+            }
+            return (day: key, row: row)
+        }
+        .sorted { $0.day > $1.day }
+        .map(\.row)
+    }
+
     /// Date-only API fields are already local days. Timestamp fallbacks use the backend's Copenhagen day.
     public static func day(_ value: String?) -> String? {
         guard let value else { return nil }

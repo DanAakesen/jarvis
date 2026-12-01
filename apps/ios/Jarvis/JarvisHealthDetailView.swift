@@ -354,11 +354,12 @@ struct JarvisHealthDetailView: View {
                     items = try await client.queryAll(query).items
                 }
                 guard ownsLoad(requestID, context: context) else { return }
-                selectedMetricReading = JarvisBodyTrend(rows: items, period: period).selectionID(
+                let newestFirst = JarvisHealthLogic.measurementsNewestFirst(items)
+                selectedMetricReading = JarvisBodyTrend(rows: newestFirst, period: period).selectionID(
                     retaining: selectedMetricReading,
                     from: JarvisBodyTrend(rows: data?.items ?? [], period: period)
                 )
-                data = JarvisHealthDetailData(items: items, itemsLoaded: true)
+                data = JarvisHealthDetailData(items: newestFirst, itemsLoaded: true)
             }
         } catch is CancellationError {
             return

@@ -27,10 +27,11 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | --- | --- |
 | Long-press a pinned note on Home or Notes | Check Unpin and Delete from both screens. |
 | Watch typing and dictation | Tap Message once to type. Stop dictation, edit the draft, then send from Chat. |
-| Repeated Proactive findings | The live backlog was archived. Verify swipe and × dismiss the same finding and a refresh keeps it dismissed. |
+| Repeated Proactive findings | The live backlog was archived. Verify swipe and × dismiss the same finding, including when a previously archived Inbox nudge recurs on a later day after upgrading. |
 | False monthly Azure budget alert | Verify the deployed alert uses charges from the named month and fires once at the threshold. |
 | Photos linger in the iPhone composer | Check the photos appear in the outgoing bubble immediately, including on a slow upload. |
 | Dated food logging in Chat and Voice | Check a clear label saves once on the requested day. Approving an estimate later must preserve that day. |
+| Body metric measurements | Check newest-first history in Weight, Lean mass and Body fat, including All across years. The chart reads from oldest to newest. |
 
 Use TestFlight 150 for the outstanding device checks below. Verify continuous iPhone transcript scrolling during CarPlay Voice, pin changes while connected, and call icon size and color on the head unit. For the next build, send a clear label with “Please log this yesterday”. Check that the photos leave the composer immediately and the ledger contains one meal on the requested date. Confirm an estimate after midnight and check its original meal date.
 
