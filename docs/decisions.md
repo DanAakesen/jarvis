@@ -4,34 +4,34 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 ## Standing rules
 
-Windows Chat uses a separate embedded browser session. A tab-specific request follows the tab that originated it across focus changes. Switching to another desktop or browser profile requires a separate request.
-
 | Date and source | Rule |
 | --- | --- |
-| 2026-12-01 — CarPlay Voice visuals | An ordinary request to show a visual uses the workspace. From CarPlay it appears inline in iPhone Chat with manual expansion. Small adaptive call symbols leave the native touch targets intact. |
-| 2026-12-01 — Phone and Windows continuity | Share the everyday Chat text draft, ordered note and task pins, recent note opens and sorting. Manual folder ordering already uses the Notes API. |
-| 2026-12-01 — Shared Appearance | Store all existing iPhone Appearance choices in the owner profile. Windows reads the same preset catalogue, defaults and overrides and writes changes through the same settings API. |
-| 2026-12-01 - Medium Gym widget | Show Daily steps below Body fat and give workout count and workout active kcal a shared rolling seven-day period. Body trend lines span the first through last measured date in the 30-day window, preserving the intervals between readings. Weight, Body fat and workout kcal use the primary theme color. Lean mass, Daily steps and workouts use secondary. |
-| 2026-12-01 - Generated windows on iPhone | Native Chat keeps a compact preview with Expand and Close. Jarvis lays out the content on a transparent page so the window is framed once. Web Chat opens generated windows in the browser workspace on phones, tablets and desktops. |
-| 2026-12-01 - Daily Azure cost report | Show posted month-to-date subscription spend each morning and the rg-jarvis share in Chat. Reset both periods on the first of each month. |
-| 2026-12-01 - Service status | Treat configured Foundry services and the runner as working between uses. Only a conclusive result can clear a reported runtime failure. |
-| 2026-11-25 — Dan’s Voice layout | Keep the iPhone orb fixed behind captions and generated windows. Window selection belongs to one call; its results remain in Chat. |
-| 2026-11-25 — Dan’s orb themes | Orange, Red, Teal and Violet pair an iPhone icon with its primary accent. Display mode (System, Light or Dark) is independent on iPhone and web. Card glow follows Primary, Secondary or a custom colour across all dashboard cards. |
-| 2026-11-24 — Dan’s Appearance decision | Every app-owned native card and control inherits one configurable glass finish. Per-card overrides change colour only. See the [material ownership rule](ui/style-guide.md#3-glass-and-surfaces). |
-| 2026-12-01 — Apple Maps and current location | Use on-device MapKit for Chat and Voice. Keep map data temporarily on iPhone, save the owner’s lookup and hand navigation to Apple Maps. Maps uses the precise phone fix and checks the 10 km area before widening an explicit nearest search. Direct location questions can return a street address or coordinates to Chat and Voice. Passive context stays coarse. A supplied origin works with location permission denied. [Apple’s Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/). |
-| 2026-11-22 — Dan, [#2009](https://github.com/DanAakesen/jarvis/issues/2009) | Jarvis may administer Foundry instructions, versions, activation, models and deployments at Dan’s request. Preserve the protected backend tool contract. |
-| 2026-11-21 — Dan, recorded in [#2011](https://github.com/DanAakesen/jarvis/issues/2011) and [#2012](https://github.com/DanAakesen/jarvis/issues/2012) | Do not add PI approvals, confirmations or guardrails except for DELETE actions. Prefer model judgement; use deterministic logic for exact results. Keep banking outside that ruling until Dan decides its policy. |
-| 2026-11-22 — PI migration direction reaffirmed, [cutover checklist](pi/cutover.md) | Build and test the replacement, then delete the old path in an explicit final phase. No fallback, dual path or shim. A deliberate short break is acceptable if called out. |
-| 2026-11-22 — Dan's owner handoff; [cost and safety](agent-context.md#cost-and-safety) | No paid or live tests, including `measure_pi`, provider/model smoke, Foundry probes and benchmarks, without approval of the exact command. Ask before adding cost. |
-| 2026-11-22 — Dan's owner handoff; [merge procedure](agent-context.md#merge-and-release-procedure) and [CI](../.github/workflows/ci.yml) | Keep related work in fewer, larger issues and PRs. Open only review-ready PRs, not placeholders. Require independent exact-head review and green exact-head CI. High findings block; Mediums become fixes or tracked follow-ups. |
-| 2026-11-22 — Dan's owner handoff | Work locally. Cloud sandboxes are billed; do not open one unless Dan approves. Workers use `gpt-6.2-sol` at the highest reasoning effort. |
-| 2026-11-22 — Dan's owner handoff | Consult Astra on real decisions. `CopilotAndCodex.md`, Astra's advice file, exists only on Dan's machine. Never commit it. |
-| 2026-11-22 — Dan's owner handoff | Do not ask Dan to test before the build lands or retest a fix in flight. Once shipped, name the build and give exact checks in daily-core order. |
-| 2026-11-22 — Dan's owner handoff | Answer first, keep replies very short and put a legend on diagrams. |
+| 2026-11-22 — [Factory and release rules](agent-context.md#merge-and-release-procedure) | Fewer, review-ready PRs. Independent review and green CI for the exact head; fix High findings and fix or track Mediums. Test on device only after delivery, naming the build and daily-core checks in order. |
+| 2026-11-22 — [Cost rules](agent-context.md#cost-and-safety) | Work locally. Get approval for costs and the exact command for paid or live tests. Workers use `gpt-6.2-sol` at highest reasoning. |
+| 2026-11-22 — [#2009](https://github.com/DanAakesen/jarvis/issues/2009) | At the owner's request, Jarvis may administer Foundry. Preserve the protected tool contract. |
+| 2026-11-22 — [Cutover](pi/cutover.md) | Build and test the replacement, then explicitly delete the old path. No fallback or shim. Call out any deliberate cutover gap. |
+| 2026-11-22 — Dan | Use Astra for real decisions; never commit `CopilotAndCodex.md`. Answer first, keep replies short, and put a legend on diagrams. |
+| 2026-11-21 — [#2011](https://github.com/DanAakesen/jarvis/issues/2011), [#2012](https://github.com/DanAakesen/jarvis/issues/2012) | Prefer model judgement and deterministic checks for exact results. No new PI approvals, confirmations or guardrails except for DELETE. Banking is outside this rule. |
 
 ## Decisions of the last 14 days
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
+
+### 2026-12-02 · Route Windows actions to their origin
+
+The embedded browser has its own session. Bind a Chat or Voice request to the app and tab that originated it. Focus changes do not redirect it. Switching desktops or browser profiles requires a separate request. [#2146](https://github.com/DanAakesen/jarvis/pull/2146).
+
+### 2026-12-01 · Share owner state; keep Maps private
+
+Share the text draft, ordered pins, recents, note/task sorting and Appearance through the owner API. MapKit keeps resolved results on iPhone. Use the precise fix or a supplied start address; widen only explicit nearest searches. Direct location can include a street address, but passive context stays coarse. [#2143](https://github.com/DanAakesen/jarvis/pull/2143).
+
+### 2026-12-01 · Keep results in Chat
+
+CarPlay visuals go inline on iPhone, never replacing the live transcript. Compact native windows use one frame and manual expansion; web opens them in its workspace. Keep native call targets even with smaller symbols. [#2144](https://github.com/DanAakesen/jarvis/pull/2144).
+
+### 2026-12-01 · Gym, cost and Status evidence
+
+Medium Gym uses real dates for 30-day trends, seven daily step bars and a seven-day workout/energy footer. Primary marks weight, body fat and energy; secondary marks lean mass, steps and workouts. Report posted month-to-date costs, with the resource-group share in Chat. Configured services stay working between uses; only conclusive evidence clears a failure.
 
 ### 2026-11-30 · Separate clear food labels from estimates
 
@@ -60,6 +60,10 @@ Lead Factory with decisions, Usage with spend, Status with checks and Proactive 
 ### 26 November 2026 — CarPlay shares the phone's authenticated call
 
 Use native templates for the dashboard and active call; reuse the phone's signed-in data clients and Voice session, not a second assistant. [#2104](https://github.com/DanAakesen/jarvis/pull/2104).
+
+### 25 November 2026 — Voice and Appearance
+
+Fix the iPhone orb behind captions and per-call windows. Orb themes pair icon and primary accent; display mode stays independent. From 24 November, app-owned cards and controls use [one shared glass finish](ui/style-guide.md#3-glass-and-surfaces); per-card overrides change colour only.
 
 ### 24 November 2026 — iPhone dashboard and editor
 
