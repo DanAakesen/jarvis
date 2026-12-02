@@ -40,6 +40,14 @@ function readBridge(){
         const body=find('.search-panel[data-origin="Health"] textarea')?.value;
         return !!body&&!!results.note?.sha&&results.note.content.replaceAll("\r\n","\n").endsWith(body);
       }
+      case "trainingForm":{
+        const form=find(".health-capture");
+        if(!form||!results.workouts||!results.lifts)return false;
+        const options=[...form.querySelectorAll("select option")].map(e=>e.value);
+        const labels=[...form.querySelectorAll(".lift-recent button")].map(e=>e.textContent);
+        return !!form.querySelector("[name=time]")&&results.workouts.every(w=>options.includes(w.id))&&
+          results.lifts.every(l=>labels.includes(l.exerciseName));
+      }
       case "location":{
         const card=find('[data-settings-category="Location"] .insight-card');
         return !!results.location&&!!card&&card.innerText.includes(results.location.city||"Unavailable");
@@ -57,7 +65,8 @@ function readBridge(){
       return r;
     }
     if(channel==="widget:full-app")return true;
-    if(channel!=="owner:workspace"||!["notes","note","history","draft","calendar","settings"].includes(op))throw Error("Read-only check");
+    if(channel!=="owner:workspace"||!["notes","note","history","draft","calendar","settings","workoutLog","healthQuery"].includes(op))throw Error("Read-only check");
+    if(op==="healthQuery"&&!(input.source==="daily.health.lifts"&&input.lastPerExercise===true&&input.limit===5))throw Error("Unexpected query");
     if(op==="notes")input={...input,directory:"Personal/Health/Gym log"};
     if(op==="note"&&!input.path.startsWith("Personal/Health/Gym log/"))throw Error("Unexpected path");
     const delayHistory=held&&op==="history"&&!input.before;
@@ -71,6 +80,8 @@ function readBridge(){
     if(op==="note"&&r.path===input.path)results.note=r;
     if(op==="notes"&&!input.offset)results.empty=!r.notes.length;
     if(op==="history"&&!input.before&&r.messages.length)results.message=String(r.messages.at(-1).id);
+    if(op==="workoutLog")results.workouts=r.items;
+    if(op==="healthQuery")results.lifts=r.items;
     if(op==="draft")results.draft=r.text;
     if(op==="settings")results.location=r.settings.location;
     if(op==="calendar")results.calendar=r.events.map(e=>e.subject);
@@ -112,9 +123,12 @@ async function inspect(collapsed){
     await press("Close details");
     healthNote=healthNote&&!!row()&&!document.querySelector(".search-panel");
   }
+  await press("Log lift");
+  const trainingForm=await check("trainingForm");
+  await press("Close entry");
   await press("Settings");await press("Location");
   const location=await check("location");
-  return {appearance,widgetChat,draft,catchUp,desktopChat,calendar,healthNote,location};
+  return {appearance,widgetChat,draft,catchUp,desktopChat,calendar,healthNote,trainingForm,location};
 }
 
 const temp=mkdtempSync(join(tmpdir(),"jarvis-read-check-"));

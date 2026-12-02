@@ -20,6 +20,17 @@
 .health-chart button i { display:block;width:min(78%,72px);border-radius:8px 8px 1px 1px;background:linear-gradient(to top,color-mix(in srgb,var(--secondary) 20%,var(--surface)),color-mix(in srgb,var(--secondary) 70%,var(--surface)));transform-origin:bottom;transition:opacity 180ms ease-out; }
 .health-chart button[aria-pressed=true] i { background:linear-gradient(to top,color-mix(in srgb,var(--amber) 32%,var(--surface)),var(--amber)); }
 .health-chart small { display:block;margin-top:5px; }
+.health-capture {container-type:inline-size;}
+.health-capture fieldset:has([name=exercise]) {grid-template-columns:repeat(3,minmax(0,1fr));min-width:0;}
+.health-capture fieldset:has([name=exercise]) label {min-width:0;}
+.health-capture fieldset:has([name=exercise]):not(:has(select)) label:has([name=exercise]) {grid-column:span 2;}
+.health-capture fieldset:has([name=exercise]):not(:has([name=time])) label:has([name=exercise]) {grid-column:1/-1;}
+@container(max-width:770px){
+  .health-capture fieldset:has([name=exercise]) label:is(:has(select),:has([name=time]),:has([name=exercise])){grid-column:1/-1!important;}
+}
+.lift-recent {grid-column:1/-1; display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px;}
+.lift-recent small {color:var(--muted)}
+.lift-recent button {max-width:100%; overflow-wrap:anywhere;}
 .health-capture header { justify-content:space-between; }
 .health-capture fieldset { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:12px;margin:12px 0;border:0;padding:0; }
 .health-capture label { display:grid;gap:5px;font-size:13px; }

@@ -60,8 +60,8 @@ export function sampleCapture(kind:Capture,body:Record<string,string|number>) {
   }
   if(kind==="workout"){
     if(!fixtureWorkouts.some(w=>w.id===id))fixtureWorkouts.unshift({id,sessionType:String(body.sessionType),startedAt:String(body.startedAt),title:body.title as string|undefined,durationMinutes:body.durationMinutes as number|undefined,note:body.note as string|undefined,vault:"synced"});
-  } else if(!fixtureLifts.some(l=>l.id===id))fixtureLifts.unshift({id,exerciseName:String(body.exerciseName),performedAt:new Date().toISOString(),weightKg:Number(body.weightKg),reps:Number(body.reps),sets:Number(body.sets)});
-  return {entry:{id,vault:"synced"}};
+  } else if(!fixtureLifts.some(l=>l.id===id))fixtureLifts.unshift({id,exerciseName:String(body.exerciseName),performedAt:String(body.performedAt),weightKg:Number(body.weightKg),reps:Number(body.reps),sets:Number(body.sets)});
+  return {entry:{...(kind==="workout"?fixtureWorkouts:fixtureLifts).find(e=>e.id===id),workoutId:body.workoutId,id,vault:"synced"}};
 }
 
 export function sampleChange(entry:Lift|Workout,patch:Record<string,unknown>|null){
@@ -70,7 +70,7 @@ export function sampleChange(entry:Lift|Workout,patch:Record<string,unknown>|nul
   if(index<0)throw new Error("Entry no longer exists.");
   if(patch)Object.assign(items[index],patch);
   else items.splice(index,1);
-  return {entry:{id:entry.id}};
+  return {entry:{...entry,...patch,deletedAt:patch?null:new Date().toISOString()}};
 }
 
 export type Period = "Day"|"Week"|"Month"|"All";

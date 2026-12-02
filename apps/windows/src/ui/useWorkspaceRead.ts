@@ -4,7 +4,7 @@ type State<T> = { key: string; data?: T; loading: boolean; error?: string };
 
 // A refresh may retain the last snapshot for this owner and query only.
 export function useWorkspaceRead<T>(
-  account: string | null, operation: string, parameters: Record<string, string>, preview: () => T,
+  account: string | null, operation: string, parameters: Record<string, string|number|boolean>, preview: () => T,
   validate: (value: T) => boolean
 ) {
   const serialized = JSON.stringify(parameters);

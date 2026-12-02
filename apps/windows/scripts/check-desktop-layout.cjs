@@ -141,6 +141,20 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
    });
    assert(result?.overlap&&result.clear,name+' '+JSON.stringify(result));
    if(name==="Health"){
+     await click("Log lift");await delay(350);
+     await click("Front squat");
+     assert(await run(()=>{
+       const f=document.querySelector(".health-capture");
+       const select=f.querySelector("select");
+       select.value="sample-workout";select.dispatchEvent(new Event("change",{bubbles:true}));
+       return f.elements.weight.value==="50"&&f.elements.reps.value==="8"&&f.elements.sets.value==="3";
+     }));
+     await delay(220);
+     assert(await run(()=>Date.now()-new Date(document.querySelector(".health-capture [name=time]").value)>23*3600000));
+     if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'lift.png',(await wc.capturePage()).toPNG());
+     await click("Save lift");await delay(360);
+     assert(await run(()=>document.querySelector(".health-receipt")?.textContent.includes("Lift logged")));
+     console.log("Repeat, workout link and lift receipt passed.");
      await click("Sleep");await delay(320);await click("All");await delay(420);
      await run(()=>{
        document.querySelector('.chart-goals').closest("details").open=true;

@@ -114,7 +114,7 @@ export function DesktopOverview({ records,pane,page, library, chat, reduced, nav
             <IconButton label="Log workout" onClick={()=>{setSaved("");setEntry("workout");}}><PersonSimpleRun size={20}/></IconButton>
             <IconButton label="Log lift" onClick={()=>{setSaved("");setEntry("lift");}}><Barbell size={20}/></IconButton></div>
         </div>}
-      {!search&&entry&&<HealthCapture key={entry} kind={entry} onClose={()=>setEntry(undefined)} onSaved={message=>{setEntry(undefined);setSaved(message);}}/>}
+      {!search&&entry&&<HealthCapture account={account} key={entry} kind={entry} onClose={()=>setEntry(undefined)} onSaved={message=>{setEntry(undefined);setSaved(message);}}/>}
       {!search&&saved&&<p role="status">{saved}</p>}
       {!search && <TodayBrief key={saved} account={account} today={today} openCalendar={openCalendar} reduced={reduced}/>}
       {!search&&<HomeActivity key={today+saved} today={today} account={account} open={openHealth}/>}

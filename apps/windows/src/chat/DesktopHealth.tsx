@@ -166,7 +166,7 @@ export function DesktopHealth({account,notes,open,initial}:{initial?:HealthRoute
   return <div className="insights-page health-page"><div className="health-toolbar"><div role="group" aria-label="Health metrics">
     {(Object.keys(metrics) as Metric[]).map(key=>{const Icon=icons[key];return <Button key={key} variant="quiet" aria-pressed={key===metric} onClick={()=>setMetric(key)}><Icon size={18}/>{metrics[key].label}</Button>;})}<Button variant="quiet" aria-pressed={metric==="body"} onClick={()=>setMetric("body")}><Scales size={18}/>Body</Button></div>
     <div role="group" aria-label="Log health entry">{(["meal","workout","lift"] as const).map(kind=><Button variant="quiet" key={kind} aria-pressed={capture===kind} onClick={()=>{setReceipt("");setCapture(kind);}}><Plus size={14}/>Log {kind}</Button>)}</div></div>
-    {capture&&<HealthCapture key={capture} kind={capture} onClose={()=>setCapture(null)} onSaved={msg=>{setCapture(null);setReceipt(msg);setMetric(capture==="meal"?"nutrition":"training");setVersion(n=>n+1);}}/>}
+    {capture&&<HealthCapture account={account} key={capture} kind={capture} onClose={()=>setCapture(null)} onSaved={msg=>{setCapture(null);setReceipt(msg);setMetric(capture==="meal"?"nutrition":"training");setVersion(n=>n+1);}}/>}
     {receipt&&<div role="status" className="health-receipt"><Check size={17}/>{receipt}</div>}
     {metric!=="body"&&<div className="reading-periods" role="group" aria-label={metrics[metric].label+" period"}>
       {(["Day","Week","Month","All"] as const).map(period=><Button key={period} variant="quiet" aria-pressed={range.period===period} onClick={()=>select({...range,period})}>{period}</Button>)}

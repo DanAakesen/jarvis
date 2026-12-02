@@ -4,6 +4,14 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+The signed-in lift form matched the structured workout and last-per-exercise
+responses, including the empty-list case. The packaged sample repeated a
+lift, selected a workout and inherited its date, then saved. Run
+`node scripts/check-training-contract.mjs` to test Windows requests against
+the backend parsers and receipt presenters. No production save or device
+round trip was performed. Shortcuts use structured history only. iPhone
+gym notes remain separately editable.
+
 The packaged collapsed-widget check withheld two existing messages, then
 released them while Chat was closed. The bubble opened and focused the matching
 server ID. Both rows appeared once. Add `JARVIS_LIVE_ORB=1` to the live read
