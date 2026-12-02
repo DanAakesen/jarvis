@@ -63,25 +63,13 @@ Chat and Voice use `manage_foundry_agent` to copy the serving definition when ed
 
 Seed text applies only at creation. Preserve **KEEP THIS BLOCK** in the live main agent: it defines the turn-reference contract. Do not paste voice text into `jarvis-pi` or change Active during Deploy, which rechecks the serving version before writing and pinning.
 
-```mermaid
-flowchart LR
-    PORTAL["Portal or Jarvis: edit and activate a version"] --> ACTIVE["Serving version"]
-    ACTIVE --> DEPLOY["Deploy reads the version"]
-    DEPLOY -->|PI code changed| VERSION["Carry forward text, verify, pin"]
-    DEPLOY -->|PI unchanged| NONE["No write"]
-    DEPLOY -->|existing Voice| VERIFY["Verify only"]
-    VERSION --> ACTIVE
-    LEG["Legend: boxes are steps; arrow labels select a path"]
-```
-
 Without a pin, the [provisioner](../.github/scripts/provision_pi_agent.py) reads the latest version.
 
 <a name="voice"></a>
 
 ## Chat and Voice
 
-- **Windows turn routing.** An owner-authenticated Windows feed registers its runtime UUID and panel capabilities. Chat and Voice attach their originating surface and tab to the stored message for its active turn. The server runs the configured Decision provider and checks receipts and fresh observations from the originating Electron tab. The [wire contract](ios/integration-contract.md#windows-turns-and-embedded-tabs) covers connection renewal and explicit tab sharing.
-
+- **Windows turn routing.** Bind the authenticated app and tab to the owner message in memory, including steering. Server-side Decision checks a fresh observation in that tab; focus changes do not reroute Windows commands. The Windows client is maintained separately; see the [wire contract](ios/integration-contract.md#windows-turns-and-embedded-tabs).
 - **One foreground PI conversation.** Chat and delegated Voice share `dbo.pi_conversation` and the gateway's FIFO claim, with a separate grant per turn. Waiting counts against the deadline (180 seconds by default; 90 for Voice). A Foundry 404 before any text can clear the provider binding for the next turn without replaying work or deleting Chat history. Wakes use separate conversations.
 - **Chat.** Store the owner message, add [agent context](agent-context.md#agent-context) and stream text, tools and the terminal result. iPhone can follow an active turn or reconcile its committed reply without resending. App history, Foundry history and [logs](reference/logs.md) are separate.
 - **Voice.** GPT-Live answers directly or delegates. After 1.5 seconds of quiet (at most 3 seconds), the audio-only relay stores the whole request and starts PI once, ignoring the delegation offset. It relays PI commentary. Near-silent PCM cannot start a response group or clear a pending lookup. New delegation, session end or timeout can stop PI; backchannels cannot. Chat history upserts delivered windows by ID without live actions.
@@ -109,18 +97,6 @@ sequenceDiagram
 
 ## Tools, retries and failure copy
 
-```mermaid
-flowchart LR
-    TURN["Current owner turn and grant"] --> FIND["find_tools: search name or intent"]
-    FIND --> CALL["call_tool: exact name and arguments"]
-    CALL --> REPLAY{"Matching local action replay with trusted call ID?"}
-    REPLAY -->|yes| PRIOR["Return prior result"]
-    REPLAY -->|no| DISPATCH["Shared dispatcher or remote bridge"]
-    DISPATCH --> RECEIPT["Outcome and tool evidence"]
-    PRIOR --> RECEIPT
-    LEG["Legend: diamond = replay check; arrows = request flow"]
-```
-
 1. PI passes the **current** turn reference to `find_tools` and `call_tool`. Use an exact name returned by search; `otherMatches` are callable. Prefer aliases over new MCP entry points. GitHub and Azure bridges load on named searches with a bounded wait; the first search can ask PI to try again.
 2. The door calls the normal `/tools/:name` route for Jarvis tools using the owner message bound to this turn. GitHub file reads carry the embedded source text and its resource URI. A download receipt alone points PI to `repo_read` for line ranges on the project's default branch. Read results above 24,000 serialized characters get a bounded preview, except `list_capabilities`; paging/status fields and receipts stay intact. Do not truncate action results.
 3. **Replay ledger.** Within a live turn, a known local action with the same trusted `_meta` call ID, tool and arguments may reuse the earlier successful or uncertain result. This also covers a duplicate arriving while the first attempt runs. A different call ID is a separate request. Missing or reused-for-different-work IDs disable replay recognition; JSON-RPC IDs are not used. Reads, unclassified calls and remote bridge calls are not replay-suppressed here. `pi.mcp_tool` records the evidence; do not treat the in-memory ledger as durable exactly-once delivery.
@@ -145,9 +121,9 @@ Foundry, not the backend, runs the harness's native shell and sub-agent work.
 
 **Limits.** Foundry owns compaction and shares quota across rounds. A denial can precede the MCP door; compare `pi.stream_failed` and `pi.mcp_tool`. Live replay IDs are unverified.
 
-`get_current_location` requests a fresh fix from the foreground iPhone for direct Chat and Voice questions. Core Location supplies the coordinates, horizontal accuracy and observation time. On-device reverse geocoding can add a street address. `get_settings` (`location`) reads the separately sampled coarse location and reported permission. iPhone checks on foreground entry and every five minutes while active on any page. Successful writes are hourly at most unless permission changes.
+`get_current_location` asks the foreground iPhone for a fresh fix and optional street address. `get_settings` (`location`) reads coarse location and permission, not the precise fix. iPhone samples on foreground entry and every five active minutes; writes are hourly at most unless permission changes.
 
-Apple Maps requests use the signed-in iPhone workspace connection. MapKit searches and routes on the phone. The native card and local spoken estimate use a temporary result. For nearby searches the iPhone checks matching businesses and distance, then returns the count and checked radius to PI. An explicit nearest search checks named matches within 10 km, then 50 km, then a wider region if needed. MapKit searches and routes from the unrounded phone fix or the supplied starting address. Its receipt identifies which origin was used. Resolved destinations, routes and GPS coordinates stay on the phone for Maps lookups. Conversation history keeps the lookup request and handle so the owner can request a fresh estimate. [Apple Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
+MapKit runs on the signed-in iPhone using its precise fix or a supplied address. Nearest searches check 10 km, then 50 km, then wider if needed. PI gets a receipt, not the routes, resolved destinations or coordinates. The card and spoken estimate use the temporary result; history retains the request and handle for refresh. See the [workspace contract](ios/integration-contract.md#5-app-control-workspace-commands) and [Apple Maps terms, Attachment 6](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/).
 
 ## Memory and Vault Knowledge
 
@@ -170,11 +146,11 @@ An iPhone edit and folder move use the original blob SHA and one Vault commit. T
 
 Health uses SQL `daily`. Foreground Chat, Voice and Health on iPhone sync permitted active energy. Nutrition uses one Copenhagen-day meal ledger and one eligible energy total, not both phone and exporter data. Clear-label logging uses an owner-message receipt; an estimate stays in SQL as a proposal until a later reply confirms the stored values. Training counts workout energy separately and retains coverage. Body All pages by metric and year. Home logs lifts to the Vault; Training edits SQL and Vault lifts, and `gym_lifts` reads both. See the [data model](reference/data-model.md).
 
-Home and Calendar read the primary Google Calendar through the owner-authenticated backend. Edits use Google event versions and publish a Home refresh after Google confirms the write. The Home brief expands short model citations back to original source references.
+The [owner Calendar API](ios/integration-contract.md#calendar) uses Google event versions and refreshes Home after confirmed edits. The Home brief expands citations to their source references.
 
-The owner API stores Notes preferences and Chat draft revisions in SQL. Notes clients replay ordered operation batches. Chat draft writes compare revisions, and the message transaction conditionally clears the submitted draft.
+SQL owns [Notes preferences](ios/integration-contract.md#shared-notes-and-tasks-preferences) and [draft revisions](ios/integration-contract.md#shared-chat-draft). Notes clients replay ordered batches. The message transaction clears only the submitted draft revision.
 
-The owner API serves the shared Appearance profile at `GET /settings/appearance`. It reads only appearance keys and supports conditional GET. `PATCH /settings` saves individual changed fields in SQL. Existing iPhones can seed previously local icon, opening-screen and motion choices without overwriting values another client already saved. The iPhone caches the palette and finish in its App Group and sends them via WatchConnectivity application context. Watch caches both and uses the palette in complications. Per-card iPhone overrides change colour only.
+The [owner Appearance profile](ios/integration-contract.md#shared-appearance-on-iphone-and-windows) uses conditional reads and per-field saves. iPhone seeds previously local choices only where missing, caches the finish in its App Group and sends it to Watch via application context.
 
 ## Proactive wake and Inbox review
 
