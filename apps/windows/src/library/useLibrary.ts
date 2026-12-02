@@ -268,7 +268,7 @@ export function useLibrary(account: string | null) {
     else setPrefs(prev=>({...prev,recentVisits:[{path:id,openedAt},...prev.recentVisits.filter(v=>v.path!==id)].slice(0,50)}));
   }
   async function openNote(id:string){
-    setConflict(null);
+    setError("");setConflict(null);
     if(!api){localNotes.open(id);visit(id);return;}
     const attempt=++opening.current;
     if(localNotes.edits.has(id)){
@@ -278,6 +278,7 @@ export function useLibrary(account: string | null) {
     try{
       const data=await api.workspace<{path:string;content:string;sha:string}>("note",{path:id});
       if(attempt!==opening.current)return;
+      if(data.path!==id||typeof data.content!=="string"||!data.sha)throw Error("The note version could not be verified.");
       const parts=openMarkdown(data.content,id);
       const note:Note={id:data.path,title:parts.title,body:parts.body,folder:id.split("/").slice(0,-1).join("/"),pinned:notePins.includes(id),parts,sha:data.sha};
       localNotes.setItems(list=>list.some(n=>n.id===id)?list.map(n=>n.id===id?note:n):[note,...list]);
@@ -389,6 +390,16 @@ export function useLibrary(account: string | null) {
     !api&&task.remindAtDue&&(!task.due||!task.time||task.priority!=="High")?{...task,remindAtDue:false}:task
   )};
   const [folder, setFolder] = useState("");
+  const [branches,setBranches]=useState<Set<string>>(new Set());
+  useEffect(()=>{setBranches(new Set());setFolder("");},[account]);
+  useEffect(()=>{
+    if(!folder)return;
+    setBranches(previous=>{
+      const expanded=new Set(previous);
+      for(let path=folder;path;path=path.split("/").slice(0,-1).join("/"))expanded.add(path);
+      return expanded;
+    });
+  },[folder]);
   const [scope, setScope] = useState<Scope>("All");
   const [noteHistory, setNoteHistory] = useState<
     { folder: string; query: string; draft: Note | null; existing: boolean }[]
@@ -490,10 +501,10 @@ export function useLibrary(account: string | null) {
     );
   }
   return {
-    account,remote,error,loading,saving,refresh,directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,error,loading,saving,revision,refresh,directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
-    folder,
+    folder,branches,setBranches,
     setFolder,
     scope,
     setScope,

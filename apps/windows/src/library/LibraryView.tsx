@@ -4,7 +4,6 @@ import { useNoteSearch } from "./useNoteSearch";
 import { LibraryOrganize, RemoveRecord } from "./LibraryActions";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import {
-  ArrowLeft,
   CalendarBlank,
   CaretRight,
   CheckCircle,
@@ -192,25 +191,6 @@ function RecordFields({
     </form>
   );
 }
-function Heading({
-  title,
-  back,
-  backLabel,
-}: {
-  title: string;
-  back: () => void;
-  backLabel: string;
-}) {
-  return (
-    <div className="library-heading">
-      <IconButton label={backLabel} onClick={back}>
-        <ArrowLeft size={18} />
-      </IconButton>
-      <h2 className="library-title">{title}</h2>
-    </div>
-  );
-}
-
 function DesktopRecord({ kind, children, create }: { kind: "note" | "task"; children: ReactNode; create: () => void }) {
   const Icon = kind === "note" ? FileText : CheckCircle;
   return <section className="desktop-record" aria-label={kind === "note" ? "Note detail" : "Task detail"}>
@@ -219,14 +199,17 @@ function DesktopRecord({ kind, children, create }: { kind: "note" | "task"; chil
     </div>}
   </section>;
 }
-export function NotesView({ library, full = false }: { library: Library; full?: boolean }) {
+export function NotesView({ library, full = false, detail }: { library: Library; full?: boolean; detail?:()=>void }) {
   const { notes, folder, setFolder, newNote } = library;
   const { draft, anchor, query } = notes;
-  const indexed = useNoteSearch(library.account, query);
-  function folderTo(path: string) {
-    notes.close();
-    setFolder(path);
-    notes.setQuery("");
+  const indexed = useNoteSearch(library.account, detail?"":query, library.revision);
+  const fromPin=useRef("");
+  function toggle(path:string) {
+    const expanded=new Set(library.branches);
+    if(expanded.delete(path)){
+      if(folder===path||folder.startsWith(path+"/"))setFolder(parent(path));
+    }else{expanded.add(path);setFolder(path);}
+    library.setBranches(expanded);
   }
   function fields(note: Note, existing: boolean) {
     const lift = readLift(note);
@@ -242,7 +225,7 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
         existing={existing}
         changeTitle={(title) => notes.change({ ...note, title })}
         finishTitle={notes.finishTitle}
-        close={existing ? library.backFromNote : notes.discard}
+        close={existing ? detail??library.backFromNote : notes.discard}
         create={() => {
           setFolder(note.folder);
           notes.create();
@@ -292,41 +275,54 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
       </RecordFields>
     );
   }
+  if (detail) return draft ? fields(draft, !!anchor) : null;
   if (!full && draft && !anchor) return fields(draft, false);
   const search = query.trim().toLowerCase();
-  const inFolder = notes.rows.filter(
-    (n) => !folder || n.folder === folder || n.folder.startsWith(folder + "/"),
-  );
-  const pinned = inFolder.filter((n) => n.pinned);
-  pinned.sort((a,b)=>library.prefs.pinnedNotePaths.indexOf(a.id)-library.prefs.pinnedNotePaths.indexOf(b.id));
-  const displayed = search
-    ? library.remote ? indexed.rows.filter(n => !folder || n.folder === folder || n.folder.startsWith(folder + "/")).map(n => ({...n,pinned:library.prefs.pinnedNotePaths.includes(n.id)})) : inFolder.filter((n) =>
-        [n.title, n.body, n.folder].some((v) =>
-          v.toLowerCase().includes(search),
-        ),
-      )
-    : notes.rows.filter((n) => n.folder === folder && !n.pinned);
-  if(library.prefs.noteSort==="title") displayed.sort((a,b)=>a.title.localeCompare(b.title));
-  const childFolders = library.directories.filter(
-    (f) => f.split("/").slice(0, -1).join("/") === folder,
-  );
-  const ranks=new Map((library.orders[folder]??[]).map((id,i)=>[id,i]));
-  childFolders.sort((a,b)=>(ranks.get(a)??Infinity)-(ranks.get(b)??Infinity)||a.localeCompare(b));
-  function noteRow(note: Note) {
-    if (!full && draft && note.id === anchor?.id) return fields(draft, true);
+  const parent=(path:string)=>path.split("/").slice(0,-1).join("/");
+  const pinned=notes.rows.filter(n=>n.pinned).sort((a,b)=>library.prefs.pinnedNotePaths.indexOf(a.id)-library.prefs.pinnedNotePaths.indexOf(b.id));
+  const displayed=search
+    ?library.remote?indexed.rows.map(n=>({...n,pinned:library.prefs.pinnedNotePaths.includes(n.id)}))
+      :notes.rows.filter(n=>[n.title,n.body,n.folder].some(v=>v.toLowerCase().includes(search)))
+    :[...notes.rows];
+  if(library.prefs.noteSort==="title")displayed.sort((a,b)=>a.title.localeCompare(b.title));
+  const dirs=new Set<string>();
+  for(const directory of [...library.directories,...notes.rows.map(n=>n.folder)]){
+    for(let path=directory;path&&!dirs.has(path);path=parent(path))dirs.add(path);
+  }
+  const children=new Map<string,string[]>(),files=new Map<string,Note[]>();
+  for(const path of dirs){
+    const key=parent(path);
+    if(!children.has(key))children.set(key,[]);
+    children.get(key)!.push(path);
+  }
+  for(const [key,rows] of children){
+    const ranks=new Map((library.orders[key]??[]).map((id,i)=>[id,i]));
+    rows.sort((a,b)=>(ranks.get(a)??Infinity)-(ranks.get(b)??Infinity)||a.localeCompare(b));
+  }
+  for(const note of displayed){
+    if(!files.has(note.folder))files.set(note.folder,[]);
+    files.get(note.folder)!.push(note);
+  }
+  function visible(path:string):boolean{
+    return !path||library.branches.has(path)&&visible(parent(path));
+  }
+  const pinnedEditor=!search&&anchor&&pinned.some(n=>n.id===anchor.id)&&
+    (fromPin.current===anchor.id||!visible(anchor.folder));
+  function noteRow(note:Note,pin=false) {
+    if(!full&&draft&&note.id===anchor?.id&&pin===!!pinnedEditor)return fields(draft,true);
     return (
       <Button
         variant="row"
         key={note.id}
         data-record-id={note.id}
         aria-expanded={note.id === anchor?.id}
-        onClick={() => notes.open(note.id)}
+        onClick={() => {fromPin.current=pin?note.id:"";if(!pin)setFolder(note.folder);void notes.open(note.id);}}
         aria-label={`Open note: ${note.title}`}
       >
         <FileText size={19} />
         <span className="library-row-text">
           <strong>{note.title}</strong>
-          {(note.pinned || search) && <small>{folderName(note.folder)}</small>}
+          {(pin || search) && <small>{folderName(note.folder)}</small>}
         </span>
         {note.pinned && (
           <PushPin className="trailing-pin" size={15} weight="fill" />
@@ -334,16 +330,22 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
       </Button>
     );
   }
-  const listTools=<>
-      {full&&<LibraryOrganize library={library} kind="note" folders={childFolders}/>}
-      {folder && (
-        <Heading
-          title={folderName(folder)}
-          backLabel="Parent folder"
-          back={() => folderTo(folder.split("/").slice(0, -1).join("/"))}
-        />
-      )}
-  </>;
+  function branch(path:string,depth=0):ReactNode{
+    const folders=children.get(path)??[],records=files.get(path)??[];
+    return <div className="vault-branch" data-nested={depth>0&&depth<6}>
+      {folders.map(f=><div key={f}>
+        <Button variant="row" className="vault-folder" aria-expanded={library.branches.has(f)}
+          aria-label={"Folder: "+f} title={f} data-current={folder===f} onClick={()=>toggle(f)}>
+          <CaretRight size={13}/><FolderSimple size={18}/>
+          <span className="library-row-text">{f.split("/").at(-1)}</span>
+        </Button>
+        {library.branches.has(f)&&branch(f,depth+1)}
+      </div>)}
+      {records.map(n=>noteRow(n))}
+      {path&&!folders.length&&!records.length&&<small>Empty folder</small>}
+    </div>;
+  }
+  const listTools=full&&<LibraryOrganize library={library} kind="note" folders={children.get(folder)??[]}/>;
   return (
     <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
     <div className="library-view">
@@ -356,30 +358,17 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
               setFolder(e.anchor?.folder??e.draft.folder);notes.setQuery("");void notes.open(e.draft.id);
             }}>{e.draft.title||"Untitled note"}</Button>)}
         </Group>}
-        {!full&&draft&&anchor&&![...(search?[]:pinned),...displayed].some(n=>n.id===anchor.id)&&fields(draft,true)}
-        {!search && !!pinned.length && (
-          <Group title="Pinned">{pinned.map(noteRow)}</Group>
-        )}
-        {!search && !!childFolders.length && (
-          <Group title="Folders">
-            {childFolders.map((f) => (
-              <Button variant="row" key={f} onClick={() => folderTo(f)}>
-                <FolderSimple size={19} />
-                <span className="library-row-text">{f.split("/").at(-1)}</span>
-                <CaretRight size={14} />
-              </Button>
-            ))}
-          </Group>
-        )}
-        {!!displayed.length && (
-          <Group title={search ? "Search results" : "Notes"}>
-            {displayed.map(noteRow)}
-          </Group>
-        )}
+        {!full&&draft&&anchor&&!pinnedEditor&&!displayed.some(n=>n.id===anchor.id&&(search||visible(n.folder)))&&fields(draft,true)}
+        {!search&&!!pinned.length&&<Group title="Pinned">{pinned.map(n=>noteRow(n,true))}</Group>}
+        {!search&&<section className="vault-tree" aria-label="Vault folders and notes">
+          <Button variant="quiet" aria-label="Select Vault root" onClick={()=>setFolder("")}>Vault</Button>
+          {branch("")}
+        </section>}
+        {!!search&&!!displayed.length&&<Group title="Search results">{displayed.map(n=>noteRow(n))}</Group>}
         {search && indexed.error && <p role="alert">{indexed.error} <Button variant="quiet" onClick={indexed.retry}>Retry search</Button></p>}
         {indexed.pending && <p className="library-empty" role="status">Searching notes…</p>}
         {!indexed.pending && !indexed.error && !displayed.length &&
-          (search || (!childFolders.length && !pinned.length)) && (
+          (search || (!dirs.size && !pinned.length)) && (
             <p className="library-empty">
               {search ? "No matching notes." : "No notes in this folder yet."}
             </p>
@@ -389,7 +378,6 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
         label="Search notes"
         query={query}
         onChange={(value) => {
-          notes.close();
           notes.setQuery(value);
         }}
         createLabel="New note"
@@ -421,8 +409,10 @@ function groupOf(task: Task, today: string) {
 export function TasksView({
   library,
   showSource,
+  detail,
   full = false,
 }: {
+  detail?:()=>void;
   full?: boolean;
   library: Library;
   showSource: (id: string) => void;
@@ -445,7 +435,7 @@ export function TasksView({
         existing={existing}
         changeTitle={(title) => tasks.change({ ...task, title })}
         finishTitle={tasks.finishTitle}
-        close={existing?tasks.close:tasks.discard}
+        close={existing?detail??tasks.close:tasks.discard}
         create={() => {
           if (scope !== "All") setScope(taskScope(task));
           tasks.create();
@@ -544,6 +534,7 @@ export function TasksView({
       </RecordFields>
     );
   }
+  if (detail) return draft ? fields(draft, !!anchor) : null;
   if (!full && draft && !anchor) return fields(draft, false);
   const needle = query.trim().toLowerCase();
   const filtered = tasks.rows

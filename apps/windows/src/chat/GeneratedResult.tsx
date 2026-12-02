@@ -1,3 +1,4 @@
+import {ImageViewer} from "./ImageViewer";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ResultChart } from "./ResultChart";
 import { OpenPanelLink } from "../ui/OpenPanelLink";
@@ -10,6 +11,7 @@ import type { ResultWindow } from "./useWorkspaceDisplay";
 type NoteAction=(path:string,directory:string)=>void;
 type Asset={id:string;url?:string;error?:string;loaded:boolean};
 export function HostedAsset({id,source,kind,title}:{id:string;source:string;kind:"html"|"image"|"saved-image"|"attachment";title:string}) {
+  const [attempt,retry]=useState(0);
   const [asset,setAsset]=useState<Asset>({id:source,loaded:false});
   useEffect(()=>{
     let current=true,url="";
@@ -20,16 +22,16 @@ export function HostedAsset({id,source,kind,title}:{id:string;source:string;kind
         url=receipt.url;
         if(!current){void api.releaseArtifact(url).catch(()=>{});return;}
         setAsset({id:source,url,loaded:false});
-      }).catch(e=>{if(current)setAsset({id:source,error:e instanceof Error?e.message:"Artifact unavailable.",loaded:false});});
+      }).catch(()=>{if(current)setAsset({id:source,error:"Could not open this "+(kind==="html"?"document":"image")+".",loaded:false});});
     }else if(kind==="image")setAsset({id:source,url:"./orb-orange.png",loaded:false});
     else setAsset({id:source,url:"./sample-report.html",loaded:false});
     return ()=>{current=false;if(api&&url)void api.releaseArtifact(url).catch(()=>{});};
-  },[source,kind]);
+  },[source,kind,attempt]);
   const ready=asset.id===source&&asset.loaded;
   const fail=()=>setAsset(a=>({...a,error:"This artifact could not be displayed."}));
   const loaded=()=>setAsset(a=>({...a,loaded:true}));
-  return <section data-result-id={id} data-render-status={asset.error?"error":ready?"ready":"loading"}>{asset.error?<p role="alert">{asset.error}</p>:<>
-    {!ready&&<p role="status">Opening {kind==="html"?"document":"image"}…</p>}{asset.url&&(kind==="html"?<iframe title={title} src={asset.url} sandbox="allow-scripts" referrerPolicy="no-referrer" onLoad={loaded} onError={fail}/>:<img alt={title} src={asset.url} onLoad={loaded} onError={fail}/>)}</>}</section>;
+  return <section data-result-id={id} data-render-status={asset.error?"error":ready?"ready":"loading"}>{asset.error?<><p role="alert">{asset.error}</p><Button variant="quiet" onClick={()=>retry(n=>n+1)}>Try again</Button></>:<>
+    {!ready&&<p role="status">Opening {kind==="html"?"document":"image"}…</p>}{asset.url&&(kind==="html"?<iframe title={title} src={asset.url} sandbox="allow-scripts" referrerPolicy="no-referrer" onLoad={loaded} onError={fail}/>:<ImageViewer key={asset.url} title={title} url={asset.url} loaded={loaded} fail={fail}/>)}</>}</section>;
 }
 function MapResult({data}:{data:Extract<GeneratedView,{renderer:"map"}>["data"]}){
   const open=useContext(OpenPanelLink);

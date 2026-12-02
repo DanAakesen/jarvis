@@ -21,7 +21,7 @@ export async function collectNotes(readPage: ReadPage, active: () => boolean) {
 }
 
 type Results = { account: string; query: string; rows: Note[]; error: string };
-export function useNoteSearch(account: string | null, text: string) {
+export function useNoteSearch(account: string | null, text: string, revision=0) {
   const query = text.trim();
   const api = window.jarvisWindow;
   const [results, setResults] = useState<Results | null>(null);
@@ -38,7 +38,7 @@ export function useNoteSearch(account: string | null, text: string) {
       }
     }, 220);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [api, account, query, attempt]);
+  }, [api, account, query, attempt, revision]);
   const current = results?.account === account && results?.query === query ? results : null;
   return { rows: current?.rows ?? [], pending: Boolean(api && account && query && !current), error: current?.error, retry: () => { setResults(null); retry(n => n + 1); } };
 }

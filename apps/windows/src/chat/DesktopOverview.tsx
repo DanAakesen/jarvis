@@ -44,7 +44,7 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
   useEffect(()=>{setDetail(undefined);hide(false);},[query,folder,account]);
   const today = localDate();
   const search = page === "search";
-  const indexed = useNoteSearch(account, search ? query : "");
+  const indexed = useNoteSearch(account, search ? query : "", library.revision);
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   function matches(...fields: string[]) {
     const text = fields.join(" ").toLocaleLowerCase();
@@ -82,14 +82,15 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
   const host=document.querySelector<HTMLElement>(".desktop-columns");
   function showNote(note:Note,parent?:Detail){
     hide(false);
-    setDetail({kind:"Note",note,parent,visited:()=>library.visit(note.id),open:()=>openNote(note)});
+    library.notes.close();void library.notes.open(note.id);
+    setDetail({kind:"Note",note,parent,open:()=>openNote(note)});
   }
   function noteAt(path:string,directory:string,parent?:Detail){
     showNote(library.notes.items.find(n=>n.id===path)??{id:path,folder:directory,title:path.split("/").at(-1)??path,body:"",pinned:false},parent);
   }
   function showTask(task:Task){
-    const selected:Detail={kind:"Task",task,open:()=>openTask(task),
-      source:task.noteId?()=>noteAt(task.noteId,task.noteId.split("/").slice(0,-1).join("/"),selected):undefined};
+    library.tasks.open(task.id);
+    const selected:Detail={kind:"Task",task,open:()=>openTask(task)};
     setDetail(selected);
   }
   const rows=(!search||query)?<div className={search?"search-matches":"home-records"} key={search?query:"home"}><div className="overview-columns" data-search={search}>
@@ -122,7 +123,7 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
         onNote={noteAt}/>}
       {search&&hidden&&query&&<Button className="show-search-results" variant="quiet" onClick={()=>hide(false)}>Show results<ArrowUpRight size={15}/></Button>}
       {search?(host&&!hidden&&(query||detail)?
-        <SearchPane pane={pane??{width,setWidth}} reduced={reduced} host={host} detail={detail}
+        <SearchPane library={library} source={id=>noteAt(id,id.split("/").slice(0,-1).join("/"),detail?.kind==="Task"?detail:undefined)} pane={pane??{width,setWidth}} reduced={reduced} host={host} detail={detail}
           back={()=>setDetail(detail?.kind==="Note"?detail.parent:undefined)} close={()=>{hide(true);setDetail(undefined);}}>
           {query&&rows}
         </SearchPane>:!host&&query?rows:null):rows}

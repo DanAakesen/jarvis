@@ -60,7 +60,17 @@
 .full-chat-main .search-space[data-pane=true][data-query=true] .graph-summary {max-width:calc(100% - 116px);}
 .full-chat-main .search-space[data-pane=true][data-query=true] .note-neighbours {right:0;bottom:84px;}
 .show-search-results {position:absolute;bottom:76px;right:8px;z-index:2;}
-.desktop-columns:has(.search-panel) {position:relative;}
+.desktop-columns:has(.search-panel) {position:relative;container-name:search-layout;}
+.desktop-columns>.chat-side-panel.search-panel,
+.search-panel .inline-record {background:none;border:0;box-shadow:none;}
+.search-panel .inline-record {padding:0;}
+.search-detail {container-type:inline-size;}
+@container(max-width:340px) {
+  .search-detail .editor-pair {grid-template-columns:minmax(0,1fr);}
+}
+@container search-layout (max-width:620px) {
+  .desktop-columns:has(.search-panel) .graph-page {visibility:hidden;}
+}
 .desktop-columns>.search-flight {z-index:7;}
 .search-panel .pane-list,.search-panel .search-detail {flex:1;min-height:0;overflow:auto;padding:16px clamp(14px,2vw,28px) 30px;scrollbar-width:thin;}
 .search-panel .overview-columns {display:flex;flex-direction:column;gap:16px;align-items:stretch;}

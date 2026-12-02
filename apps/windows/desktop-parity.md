@@ -80,7 +80,12 @@ clearance and visible displacement of a striped backdrop through the composer.
 A separate read-only run used the signed-in Windows service and Search page.
 All 17 note matches mapped to nodes and rendered. A matching live note opened
 in the right pane. Search shares the panel width and resizer with Chat, and
-opens notes, task details and message context without navigating away.
+opens the shared inline Notes and Tasks editors and read-only message context.
+The packaged check changes sample titles and reopens them from results. It
+expands independent nested folders and verifies that collapsing a branch keeps
+the desktop editor open. Notes search covers the vault. The selected folder
+sets the creation destination. Markdown preview is optional. A production
+read verified the matching path, content and version required by the editor.
 Graph nodes open by click or Enter. A source note returns to its task before
 the result list. An isolated backend confirmed that only a successfully
 displayed note adds a shared visit. Draft and history reads
@@ -118,7 +123,10 @@ activity alerts, coalesced to the newest item after the initial snapshot.
 Outstanding production checks include cross-device writes and conflicts, remote
 notification activation, simultaneous browser clients, hosted tool execution,
 a real spoken call, physical dictation, camera, screen sharing and attachment
-retrieval. Automatic review blocked the live browser test because it would
+upload and non-image retrieval. A signed-in read reopened one saved chat
+image twice, decoded it in memory and verified its byte length. With Vite,
+`npx electron scripts/check-image-viewer.cjs` verifies retry, zoom, fit and
+release with a sample image. Automatic review blocked the live browser test because it would
 persist a test turn in the owner's conversation and could incur a service charge.
 
 The local x64 build is unsigned. Notifications require a running app. Windows

@@ -59,10 +59,25 @@ void app.whenReady().then(async()=>{
  ]){
    await run(s=>document.querySelector('.search-panel '+s).click(),selector);
    await delay(280);
-   assert(await run(s=>document.querySelector('.search-detail')?.innerText.includes(s),match),selector);
+   assert(await run(s=>document.querySelector('.search-detail')?.innerText.includes(s)||document.querySelector('.search-detail .record-name')?.value===s,match),selector);
+   if(match!=='release'){
+     assert(await run(()=>getComputedStyle(document.querySelector('.search-panel')).backgroundColor==='rgba(0, 0, 0, 0)'));
+     if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+(match==='Priority'?'task':'note')+'.png',(await wc.capturePage()).toPNG());
+     const title=await run(()=>document.querySelector('.search-detail .record-name').value);
+     const typeTitle=value=>{
+       const el=document.querySelector('.search-detail .record-name');
+       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value);
+       el.dispatchEvent(new Event('input',{bubbles:true}));
+     };
+     await run(typeTitle,title+' updated');await delay(150);
+     await click('Back to results');await delay(200);
+     await run(s=>document.querySelector('.search-panel '+s).click(),selector);await delay(240);
+     assert.equal(await run(()=>document.querySelector('.search-detail .record-name').value),title+' updated');
+     await run(typeTitle,title);await delay(150);
+   }
    if(match==='Priority'){
-     await click('Read source note');await delay(250);
-     assert(await run(()=>document.querySelector('.search-detail').innerText.includes('Release review')));
+     await click('Open source note');await delay(250);
+     assert(await run(()=>document.querySelector('.search-detail .record-name').value==='Release review'));
      await click('Back to task');await delay(220);
      assert(await run(()=>document.querySelector('.search-detail').innerText.includes('Priority')));
    }
@@ -76,7 +91,7 @@ void app.whenReady().then(async()=>{
  await delay(180);
  await run(()=>document.querySelector('.graph-stage canvas').dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true})));
  await delay(300);
- assert(await run(()=>!!document.querySelector('.search-detail h2')));
+ assert(await run(()=>!!document.querySelector('.search-detail .record-name')));
  await click('Back to results');
  await click('Hide search results');await delay(200);
  await click('Show results');await delay(300);
@@ -121,6 +136,23 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
      return {overlap:top<header.bottom,clear:top+parseFloat(getComputedStyle(scroller).paddingTop)>=header.bottom-1};
    });
    assert(result?.overlap&&result.clear,name+' '+JSON.stringify(result));
+   if(name==="Notes"){
+     for(const path of ["Work","Work/Projects","Personal","Personal/Home"]){
+       const label="Folder: "+path;
+       if(!await run(s=>document.querySelector('[aria-label="'+s+'"]')?.ariaExpanded==="true",label))await click(label);
+     }
+     await run(()=>document.querySelector('.vault-tree [aria-label="Open note: Release review"]').click());
+     await delay(320);
+     assert(await run(()=>!!document.querySelector('.desktop-record .body-field textarea')&&
+       !!document.querySelector('.vault-tree [aria-label="Open note: Moving checklist"]')));
+     if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'tree.png',(await wc.capturePage()).toPNG());
+     await click('Folder: Work');await delay(200);
+     assert(await run(()=>!document.querySelector('.vault-tree [aria-label="Folder: Work/Projects"]')&&
+       document.querySelector('.desktop-record .record-name').value==='Release review'));
+     await click('Folder: Work');await delay(240);
+     assert(await run(()=>!!document.querySelector('.vault-tree [aria-label="Open note: Release review"]')));
+     console.log('Nested folders, independent branches and persistent inline editor passed.');
+   }
  }
  await click('Factory');await delay(500);
  assert(await run(()=>document.querySelector('.factory-lane').dataset.stage==='backlog'));
