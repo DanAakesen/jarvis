@@ -30,6 +30,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     const tab=tabs.get(id);if(!tab)return;
     awaitingView.get(id)?.(false);
     tab.shareLife?.abort();
+    if(tab.grant)send({id,shared:false});
     tabs.delete(id);hide(tab);if(!tab.view.webContents.isDestroyed())tab.view.webContents.close();
   }
   function reset(){
@@ -97,9 +98,9 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     if(action==="close"){close(id);return;}
     let tab=tabs.get(id);
     if(action==="hide"){if(tab)hide(tab);return;}
-    if(!allowed())throw Error("Open desktop Chat to browse.");
+    if(!allowed()&&!(action==="share"&&value===false))throw Error("Open desktop Chat to browse.");
     if(action==="share"){
-      if(!tab?.attached || typeof value!=="boolean")throw Error("Open this tab to share it.");
+      if(!tab || value&&!tab.attached || typeof value!=="boolean")throw Error("Open this tab to share it.");
       tab.shareLife?.abort();
       tab.shareLife=value?new AbortController():null;
       tab.grant=value ? randomUUID() : null;

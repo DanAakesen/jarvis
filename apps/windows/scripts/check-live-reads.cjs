@@ -36,8 +36,9 @@ function readBridge(){
       case "draft":return typeof results.draft==="string"&&find('.chat-composer textarea')?.value===results.draft;
       case "calendar":return Array.isArray(results.calendar)&&!!find(".calendar-grid")&&!find(".desktop-calendar [role=alert]")&&
         (!results.calendar.length||[...document.querySelectorAll(".calendar-day span")].some(e=>results.calendar.includes(e.textContent)));
+      case "treeNote":
       case "note":{
-        const body=find('.search-panel[data-origin="Health"] textarea')?.value;
+        const body=find(key==="treeNote"?'.desktop-record .body-field textarea':'.search-panel[data-origin="Health"] textarea')?.value;
         return !!body&&!!results.note?.sha&&results.note.content.replaceAll("\r\n","\n").endsWith(body);
       }
       case "trainingTargets":
@@ -121,6 +122,16 @@ async function inspect(collapsed){
   const catchUp=window.resumeHistory()&&await check("caughtUp");
   await press("Expand to full app");await press("Chat");
   const desktopChat=await check("chat");
+  await press("Notes");
+  for (const path of ["Personal","Personal/Health","Personal/Health/Gym log"]) {
+    const folder=()=>document.querySelector('.vault-tree [aria-label="Folder: '+path+'"]');
+    if (!await wait(folder)) throw Error("Missing nested folder");
+    if (folder().ariaExpanded!=="true") folder().click();
+  }
+  const file=()=>document.querySelector('.vault-tree [aria-label="Folder: Personal/Health/Gym log"] + .vault-branch > button[data-record-id]');
+  if (!await wait(file)) throw Error("Missing nested note");
+  file().click();
+  const treeNote=await check("treeNote");
   await press("Calendar");
   const calendar=await check("calendar");
   await press("Health");
@@ -139,7 +150,7 @@ async function inspect(collapsed){
   const location=await check("location");
   await press("Training targets");const trainingTargets=await check("trainingTargets");
   await press("Nutrition targets");const nutritionTargets=await check("nutritionTargets");
-  return {appearance,widgetChat,draft,catchUp,desktopChat,calendar,healthNote,trainingForm,location,trainingTargets,nutritionTargets};
+  return {appearance,widgetChat,draft,catchUp,desktopChat,treeNote,calendar,healthNote,trainingForm,location,trainingTargets,nutritionTargets};
 }
 
 const temp=mkdtempSync(join(tmpdir(),"jarvis-read-check-"));

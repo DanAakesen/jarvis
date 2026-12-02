@@ -191,6 +191,10 @@ export function ChatView({
               )}
             </div>
             {results}
+            {chat.sharedTab&&<div className="voice-sharing">
+              <span title={chat.sharedTab.title}>Sharing · {chat.sharedTab.title}</span>
+              <Button variant="quiet" onClick={chat.stopSharing}>Stop sharing</Button>
+            </div>}
             <div className="voice-controls">
               <IconButton
                 autoFocus

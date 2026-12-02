@@ -39,11 +39,14 @@ void app.whenReady().then(async()=>{
      receive(type,extra={}){this.dispatchEvent(new MessageEvent("message",{data:JSON.stringify({type,...extra})}));}
      audio(){return this.frames.filter(f=>f.type==="jarvis.voice.input_audio.append");}
    }
+   let panelEvent;
    const origin={surface:"widget",clientId:"sample"};
    const transport=createVoiceTransport({origin:"https://jarvis.invalid",owner:async()=>({token:"fixture"}),
      origins:{resolveOrigin:async o=>o},emit:e=>emit?.(e),connect:()=>{const s=new Socket();sockets.push(s);return s;}});
    window.jarvisWindow={
-     prepareMicrophone:async()=>{},onMediaStop:()=>()=>{},
+     prepareMicrophone:async()=>({id:"sample-tab",title:"Forecast"}),onMediaStop:()=>()=>{},
+     onPanelBrowser:cb=>{panelEvent=cb;return ()=>{};},
+     panelBrowser:async(id,action,value)=>{check(id==="sample-tab"&&action==="share"&&value===false,"wrong tab");panelEvent({id,shared:false});},
      onVoiceEvent:fn=>{emit=fn;return()=>{emit=null}},
      startVoice:()=>transport.start(origin),stopVoice:async()=>transport.stop(),voiceFrame:transport.send
    };
@@ -58,6 +61,10 @@ void app.whenReady().then(async()=>{
    const a=sockets[0];a.receive("jarvis.session.ready");
    await wait(()=>a.audio().some(f=>/[^A=]/.test(f.audio)));
    check(a.audio()[0].windowsOrigin.surface==="widget","origin missing");
+   await wait(()=>voice.sharedTab?.title==="Forecast");
+   panelEvent({id:"other",title:"Wrong page"});
+   voice.stopSharing();await wait(()=>!voice.sharedTab);
+   check(state.voice&&!ended,"unsharing ended the call");
    voice.mute(true);const count=a.audio().length;
    await new Promise(r=>setTimeout(r,350));
    check(!track.enabled&&a.audio().length===count&&voice.levels().input===0,"mute");

@@ -24,7 +24,7 @@ interface Window {
     onDictationEvent:(cb:(event:{id:string;type:string;text:string})=>void)=>()=>void;
     prepareCamera:()=>Promise<void>;
     onMediaStop:(cb:()=>void)=>()=>void;
-    prepareMicrophone:()=>Promise<void>;
+    prepareMicrophone:()=>Promise<{id:string;title:string}|null>;
     startVoice:()=>Promise<void>;
     stopVoice:()=>Promise<void>;
     voiceFrame:(frame:Record<string,unknown>)=>void;

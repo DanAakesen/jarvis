@@ -1,12 +1,13 @@
 // The session credential and WebSocket stay in main. Only voice frames reach the renderer.
 export function createVoiceTransport({ origin, owner, emit, origins, connect=(url,protocols)=>new WebSocket(url,protocols) }) {
   let socket=null, epoch=0, ready=false, ending=false, timer, reconnectTimer, attempts=0, running=false;
-  let captured,wireOrigin,muted=false;
+  let captured,wireOrigin,grant,muted=false;
   const url=new URL("/voice",origin);
   if(url.protocol!=="https:")throw new Error("Voice requires a secure Jarvis server.");
   url.protocol="wss:";
   const notify=(type,extra={})=>emit({type,...extra});
   function reset(){
+    captured=wireOrigin=grant=undefined;
     ++epoch;running=false;ending=false;ready=false;
     clearTimeout(timer);clearTimeout(reconnectTimer);
     const previous=socket;socket=null;
@@ -20,6 +21,7 @@ export function createVoiceTransport({ origin, owner, emit, origins, connect=(ur
     const originForConnection=await origins?.resolveOrigin(captured);
     if(id!==epoch||!running)return;
     if(!value)throw new Error("Sign in to start voice.");
+    grant=origins?.voiceTabGrant?.(captured);
     wireOrigin=originForConnection;
     const ws=connect(url.href,["jarvis.voice.v2","jarvis.auth."+value.token]);
     socket=ws;
@@ -55,8 +57,8 @@ export function createVoiceTransport({ origin, owner, emit, origins, connect=(ur
   }
   async function start(originAtClick){
     if(running)throw new Error("Voice is already open.");
-    captured=originAtClick;
-    reset();running=true;attempts=0;muted=false;
+    origins?.confirmShare?.(originAtClick);
+    reset();captured=originAtClick;running=true;attempts=0;muted=false;
     const id=epoch;
     try{await open(id);}catch(error){if(epoch===id)reset();throw error;}
   }
@@ -65,7 +67,7 @@ export function createVoiceTransport({ origin, owner, emit, origins, connect=(ur
     const type=event.type;
     if(type==="jarvis.voice.input_audio.append"){
       if(muted||typeof event.audio!=="string" || event.audio.length>96000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(event.audio) || socket.bufferedAmount>192000)return;
-      socket.send(JSON.stringify({type,audio:event.audio,...(wireOrigin?{windowsOrigin:wireOrigin}:{})}));
+      socket.send(JSON.stringify({type,audio:event.audio,...(wireOrigin?{windowsOrigin:wireOrigin,...(grant?{windowsTabGrant:grant}:{})}:{})}));
       wireOrigin=undefined;
     }else if(type==="jarvis.voice.playback.completed"){
       if(typeof event.responseId!=="string" || !/^[A-Za-z0-9_-]{1,128}$/.test(event.responseId) || typeof event.audible!=="boolean")return;

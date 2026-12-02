@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { browserAudio, type VoiceAudio } from "./voice-audio";
 
 type Callbacks={patch:(values:Record<string,unknown>)=>void;status:(s:string)=>void;error:(s:string)=>void;ended:()=>void};
@@ -7,9 +7,19 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
   const sink=useRef(callbacks);sink.current=callbacks;
   const active=useRef<Run|null>(null);
   const api=window.jarvisWindow;
+  const [sharedTab,setSharedTab]=useState<{id:string;title:string}|null>(null);
+  useEffect(()=>api?.onPanelBrowser?.(e=>setSharedTab(tab=>{
+    if(!tab||tab.id!==e.id)return tab;
+    if(e.closed||e.shared===false)return null;
+    return e.title&&e.title!==tab.title?{...tab,title:e.title}:tab;
+  })),[api]);
+  function stopSharing(){
+    if(!sharedTab||!api)return;
+    void api.panelBrowser(sharedTab.id,"share",false).catch(()=>sink.current.error("Could not stop sharing. End the call to disconnect."));
+  }
   function release(run:Run){
     if(active.current!==run)return;
-    active.current=null;run.off();run.audio.dispose();
+    setSharedTab(null);active.current=null;run.off();run.audio.dispose();
   }
   function stop(){
     const run=active.current;
@@ -83,8 +93,9 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
       }
     });
     try{
-      await Promise.all([api.prepareMicrophone(),run.audio.prepare()]);
+      const [tab]=await Promise.all([api.prepareMicrophone(),run.audio.prepare()]);
       if(active.current!==run)return;
+      setSharedTab(tab??null);
       await run.audio.requestMicrophone();
       if(active.current!==run)return;
       status("Connecting to Jarvis…");run.opened=true;
@@ -101,5 +112,5 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
     const audio=active.current?.audio;
     return {input:audio?.inputLevel()??0,playback:audio?.playbackLevel()??0};
   }
-  return {start,stop,mute,levels};
+  return {start,stop,mute,levels,sharedTab,stopSharing};
 }

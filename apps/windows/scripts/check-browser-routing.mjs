@@ -18,7 +18,7 @@ async function check(){
     server:{middlewareMode:true,watch:null,hmr:false},optimizeDeps:{noDiscovery:true,include:[]}});
   const load=p=>vite.ssrLoadModule("/src/core/"+p+".ts");
   const {WorkspaceCommandBroker}=await load("workspace-commands");
-  const {windowsTurn}=await load("windows-origin");
+  const {windowsTurn,withVoiceTab,sharedVoiceTab}=await load("windows-origin");
   const {createBrowserAgent}=await load("browser-agent");
   const broker=new WorkspaceCommandBroker(),owner="fixture",lease=crypto.randomUUID();
   const ids=[0,1].map(()=>"web-"+crypto.randomUUID());
@@ -45,7 +45,7 @@ async function check(){
         const send=(name,data)=>{controller.enqueue(new TextEncoder().encode("event: "+name+"\ndata: "+JSON.stringify(data)+"\n\n"));return true;};
         const close=broker.windowsBrowser.connect(owner,client.sessionId,frame=>send(frame.kind==="cancel"?"windows-browser-cancel":"windows-browser",frame));
         disconnect=()=>{close();client.close();controller.close();};
-        send("workspace-ready",{sessionId:client.sessionId,windowsTurnOrigin:true});
+        send("workspace-ready",{sessionId:client.sessionId,windowsTurnOrigin:true,windowsVoiceTab:true});
       }}));
     }
     if(path==="/now/workspace/state"){
@@ -92,7 +92,13 @@ async function check(){
   await voice.start(captured);
   socket.dispatchEvent(new MessageEvent("message",{data:JSON.stringify({type:"jarvis.session.ready"})}));
   voice.send({type:"jarvis.voice.input_audio.append",audio:"AAAA"});
-  assert.deepEqual(socket.frame.windowsOrigin,fresh);voice.reset();
+  assert.deepEqual(socket.frame.windowsOrigin,fresh);
+  assert.equal(socket.frame.windowsTabGrant,captured.share.windowsTab.grant);
+  const voiceOrigin=withVoiceTab(broker.resolveWindowsOrigin(owner,fresh),socket.frame.windowsTabGrant);
+  assert.equal(sharedVoiceTab(voiceOrigin).windowsTab.id,ids[0]);
+  voice.send({type:"jarvis.voice.input_audio.append",audio:"AAAA"});
+  assert.equal(socket.frame.windowsTabGrant,undefined);
+  voice.reset();
 
   const signal=new AbortController().signal;
   const granted={...origin,grant:captured.share.windowsTab.grant};
@@ -111,6 +117,12 @@ async function check(){
   const result=await windowsTurn.run(origin,()=>agent.runSharedTask({goal:"Open forecast",screenDescription:"Shared tab"},request,signal));
   assert.equal(result.status,"completed");
   assert(verified&&reached());
+  assert.equal(tabs[1].getURL(),"https://example.org/page1");
+  await call(owner,ids[0],"navigate","https://example.org/page0");
+  verified=false;
+  const spoken=await windowsTurn.run(voiceOrigin,()=>agent.runSharedTask(
+    {goal:"Open forecast",screenDescription:"Shared tab"},{...request,sharedScreenContext:sharedVoiceTab(voiceOrigin)},signal));
+  assert.equal(spoken.status,"completed");assert(verified&&reached());
   assert.equal(tabs[1].getURL(),"https://example.org/page1");
   const pending=panel.runDecision({kind:"inspect",tabId:ids[0],grant:granted.grant,expiresAt:Date.now()+5000},signal);
   const rejected=assert.rejects(pending);

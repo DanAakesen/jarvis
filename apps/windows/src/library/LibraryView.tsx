@@ -10,7 +10,7 @@ import {
   Circle,
   FileText,
   Flag,
-  FolderSimple,
+  FolderSimple, FolderOpen,
   CaretUp,
   ArrowUpRight,
   PushPin,
@@ -25,6 +25,34 @@ import {
   type Task,
 } from "./useLibrary";
 import "./library.css";
+
+function navigateVault(event: React.KeyboardEvent<HTMLElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const row = event.target;
+  if (!(row instanceof HTMLButtonElement) || !row.matches(".vault-folder, [data-record-id]")) return;
+  const rows = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button.vault-folder, button[data-record-id]"));
+  const index = rows.indexOf(row);
+  const folder = row.matches(".vault-folder");
+  const open = row.ariaExpanded === "true";
+  switch (event.key) {
+    case "ArrowDown": rows[index+1]?.focus(); break;
+    case "ArrowUp": rows[index-1]?.focus(); break;
+    case "Home": rows[0]?.focus(); break;
+    case "End": rows.at(-1)?.focus(); break;
+    case "ArrowRight":
+      if (folder && !open) row.click();
+      else if (folder && row.nextElementSibling?.contains(rows[index+1] ?? null)) rows[index+1]?.focus();
+      break;
+    case "ArrowLeft": {
+      const parent = row.closest(".vault-branch")?.previousElementSibling;
+      if (folder && open) row.click();
+      else if (parent instanceof HTMLButtonElement && parent.matches(".vault-folder")) parent.focus();
+      break;
+    }
+    default: return;
+  }
+  event.preventDefault();
+}
 
 const folderName = (folder: string) =>
   folder ? folder.split("/").join(" / ") : "Vault";
@@ -336,7 +364,7 @@ export function NotesView({ library, full = false, detail }: { library: Library;
       {folders.map(f=><div key={f}>
         <Button variant="row" className="vault-folder" aria-expanded={library.branches.has(f)}
           aria-label={"Folder: "+f} title={f} data-current={folder===f} onClick={()=>toggle(f)}>
-          <CaretRight size={13}/><FolderSimple size={18}/>
+          <CaretRight size={13}/>{library.branches.has(f)?<FolderOpen size={18}/>:<FolderSimple size={18}/>}
           <span className="library-row-text">{f.split("/").at(-1)}</span>
         </Button>
         {library.branches.has(f)&&branch(f,depth+1)}
@@ -360,7 +388,7 @@ export function NotesView({ library, full = false, detail }: { library: Library;
         </Group>}
         {!full&&draft&&anchor&&!pinnedEditor&&!displayed.some(n=>n.id===anchor.id&&(search||visible(n.folder)))&&fields(draft,true)}
         {!search&&!!pinned.length&&<Group title="Pinned">{pinned.map(n=>noteRow(n,true))}</Group>}
-        {!search&&<section className="vault-tree" aria-label="Vault folders and notes">
+        {!search&&<section className="vault-tree" onKeyDown={navigateVault} aria-label="Vault folders and notes">
           <Button variant="quiet" aria-label="Select Vault root" onClick={()=>setFolder("")}>Vault</Button>
           {library.loading&&<small role="status">Updating notes…</small>}
           {branch("")}

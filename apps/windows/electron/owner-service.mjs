@@ -146,8 +146,10 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   handle("prepare-microphone",async()=>{
     const captured=feed.captureOrigin();
     if(!await current())throw new Error("Sign in to use voice.");
+    feed.voiceTabGrant(captured);
     voiceIntent={captured};
     micUntil=Date.now()+15000;
+    return captured.share?{id:captured.tabId,title:captured.share.sharedWindowTitle}:null;
   });
   handle("voice-start",async()=>{
     const intent=voiceIntent;voiceIntent=undefined;

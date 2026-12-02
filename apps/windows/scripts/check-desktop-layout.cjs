@@ -220,7 +220,17 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
      await click('Folder: Work');await delay(200);
      assert(await run(()=>!document.querySelector('.vault-tree [aria-label="Folder: Work/Projects"]')&&
        document.querySelector('.desktop-record .record-name').value==='Release review'));
-     await click('Folder: Work');await delay(240);
+     await run(()=>{
+       const folder=document.querySelector('[aria-label="Folder: Work"]');
+       folder.focus();
+       folder.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
+     });await delay(240);
+     for(const [key,label] of [["ArrowRight","Folder: Work/Projects"],["ArrowLeft","Folder: Work/Projects"],["ArrowLeft","Folder: Work"]]){
+       await run(key=>document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key,bubbles:true})),key);
+       await delay(80);
+       assert.equal(await run(()=>document.activeElement.getAttribute("aria-label")),label);
+     }
+     await click("Folder: Work/Projects");await delay(200);
      assert(await run(()=>!!document.querySelector('.vault-tree [aria-label="Open note: Release review"]')));
      const original=await run(()=>document.querySelector(".desktop-record .body-field textarea").value);
      const edit=async value=>run(text=>{

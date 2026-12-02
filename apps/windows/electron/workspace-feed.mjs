@@ -43,8 +43,8 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab) {
         if(connection!==c)break;
         if(name==="workspace-ready"){
           if(!uuid.test(data?.sessionId))throw Error("Invalid workspace connection.");
-          invalidate(c);c.session=data.sessionId;c.aware=data.windowsTurnOrigin===true;c.host=typeof data.trustedBlobHost==="string"&&/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(data.trustedBlobHost)?data.trustedBlobHost:undefined;
-          c.backoff=1000;ready=true;emit({type:"ready",trustedBlobHost:c.host,windowsTurnOrigin:c.aware});
+          invalidate(c);c.voiceTab=data.windowsVoiceTab===true;c.session=data.sessionId;c.aware=data.windowsTurnOrigin===true;c.host=typeof data.trustedBlobHost==="string"&&/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(data.trustedBlobHost)?data.trustedBlobHost:undefined;
+          c.backoff=1000;ready=true;emit({type:"ready",trustedBlobHost:c.host,windowsTurnOrigin:c.aware,windowsVoiceTab:c.voiceTab});
         }else if(name==="windows-browser"&&c.session&&c.aware){
           void browserOperation(c,data).catch(()=>{});
         }else if(name==="windows-browser-cancel"){
@@ -107,6 +107,12 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab) {
       if(!context)throw Error("Windows is reconnecting. Try again when the workspace is ready.");
       const share=context.tabId?sharedTab?.(context.tabId):undefined;
       return {lease:c.lease,...context,...(share?{share}:{})};
+    },
+    voiceTabGrant(captured){
+      if(!captured?.share)return undefined;
+      if(connection?.lease!==captured.lease||!connection.voiceTab)
+        throw Error("Voice sharing is unavailable. Stop sharing this tab to start a regular call.");
+      return captured.share.windowsTab.grant;
     },
     confirmShare(captured){
       if(!captured?.share)return;
