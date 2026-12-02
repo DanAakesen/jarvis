@@ -23,7 +23,7 @@ import { registerWorkspaceCommandRoutes, workspaceCommandTool } from './workspac
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
 import { findChatReflexReplay } from './reflex.js';
-import { windowsOriginForMessage, windowsTurn } from './windows-origin.js';
+import { sharedVoiceTab, windowsOriginForMessage, windowsTurn } from './windows-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
@@ -243,7 +243,9 @@ export const coreModule: BackendModule = {
           request.jarvisMemorySourceMessageId = messageId;
         }
         // The page Dan shares with a chat message belongs to the PI turn for that message, never to anything a caller sends.
-        const sharedScreen = request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined;
+        const windowsOrigin = request.jarvisPi === 'turn' && validMessageId ? windowsOriginForMessage(app.ownerObjectId, messageId!) : undefined;
+        const sharedScreen = sharedVoiceTab(windowsOrigin) ??
+          (request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined);
         if (sharedScreen) {
           request.requireSharedScreenContext = true;
           request.sharedScreenContext = sharedScreen;
@@ -285,7 +287,6 @@ export const coreModule: BackendModule = {
         reply.raw.once('close', abortOnClose);
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
-        const windowsOrigin = request.jarvisPi === 'turn' && validMessageId ? windowsOriginForMessage(app.ownerObjectId, messageId!) : undefined;
         const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
           messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
           carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat'));

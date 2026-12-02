@@ -1,4 +1,4 @@
-import type { WindowsTurnOrigin } from '../core/windows-origin.js';
+import { withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
@@ -211,6 +211,7 @@ function registerVoiceRoute(
     let sessionId: string | undefined;
     let carPlay = false;
     let windowsOrigin: WindowsTurnOrigin | undefined;
+    let receivedAudio = false;
     let microphoneActive = false;
     let microphoneMuted = true;
     let piBusy = false;
@@ -1182,8 +1183,15 @@ function registerVoiceRoute(
           closeSession(1008, 'Invalid voice audio');
           return;
         }
+        if (event.windowsTabGrant !== undefined && (receivedAudio || event.windowsOrigin === undefined)) {
+          closeSession(1008, 'Invalid Windows tab context'); return;
+        }
+        receivedAudio = true;
         if (event.windowsOrigin !== undefined && !windowsOrigin) {
-          windowsOrigin = app.workspaceCommands.resolveWindowsOrigin(request.principal!.objectId, event.windowsOrigin);
+          windowsOrigin = withVoiceTab(
+            app.workspaceCommands.resolveWindowsOrigin(request.principal!.objectId, event.windowsOrigin),
+            event.windowsTabGrant,
+          );
           if (!windowsOrigin) { closeSession(1008, 'Windows workspace connection changed'); return; }
         }
         carPlay = !windowsOrigin && event.surface === 'carplay';
