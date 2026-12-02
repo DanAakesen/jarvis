@@ -220,15 +220,17 @@ else {
       });
       const alerts=new Map();
       ipcMain.on("app:notify",(event,kind,id)=>{
-        if(!owns(event)||!["reply","approval","activity","clear"].includes(kind))return;
+        if(!owns(event)||!["reply","approval","activity","reminder","clear"].includes(kind))return;
         if(kind==="clear"){for(const toast of alerts.values())toast.close();alerts.clear();return;}
-        if(typeof id!=="string"||!id||id.length>256||!Notification.isSupported()||win.isFocused())return;
-        alerts.get(kind)?.close();
-        const toast=new Notification({title:"Jarvis",body:kind==="reply"?"New reply":kind==="activity"?"New activity":"A request needs your approval",silent:true,icon:resolve(root,"public/jarvis.ico")});
-        alerts.set(kind,toast);
+        if(typeof id!=="string"||!id||id.length>256||!Notification.isSupported()||(kind!=="reminder"&&win.isFocused()))return;
+        const key=kind==="reminder"?kind+":"+id:kind;
+        if(alerts.size>=64){const oldest=alerts.keys().next().value;alerts.get(oldest)?.close();alerts.delete(oldest);}
+        alerts.get(key)?.close();
+        const toast=new Notification({title:"Jarvis",body:kind==="reminder"?"Task reminder":kind==="reply"?"New reply":kind==="activity"?"New activity":"A request needs your approval",silent:true,icon:resolve(root,"public/jarvis.ico")});
+        alerts.set(key,toast);
         toast.once("click",()=>{
-          if(win.isDestroyed()||alerts.get(kind)!==toast)return;
-          alerts.delete(kind);
+          if(win.isDestroyed()||alerts.get(key)!==toast)return;
+          alerts.delete(key);
           if(win.isMinimized())win.restore();
           setInteractive(true);win.show();win.focus();
           win.webContents.send("app:notification-open",{kind,id});

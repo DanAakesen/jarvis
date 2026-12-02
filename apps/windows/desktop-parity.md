@@ -64,6 +64,15 @@ exercised lift creation from Home, correction, removal, calendar drag and save,
 graph zoom and reset, and a period-preserving Home drill-down. Native browser
 checks used two local test pages.
 
+With Windows notifications enabled, the running client checks open findings
+every 30 seconds, backing off on failure. It alerts once per new task
+reminder ID from the current run, up to one hour old. Activation reads
+the exact occurrence. Discuss in Chat selects its server context without
+submitting text. The feed has no stable Vault task ID. With Vite running,
+`npx electron scripts/check-reminder.cjs` simulates this path. A signed-in
+production read returned an empty open list. Device delivery, timing and
+hosted context selection are still unverified.
+
 The local Vault integration created and reloaded an exact-time reminder with
 task notes. Lowering priority removed the reminder and kept the notes.
 The task editor shows the recorded time zone when present. Actual reminder

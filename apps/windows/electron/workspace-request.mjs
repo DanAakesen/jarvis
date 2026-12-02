@@ -92,6 +92,11 @@ export function workspaceRequest(operation, input={}) {
       if(!uuid.test(input.id))throw Error("Invalid job.");
       return {method:"POST",path:"/jobs/"+input.id+(operation==="cancelJob"?"/cancel":"/dismiss")};
     case "findings":return {method:"GET",path:query("/proactive/items",{state:input.state,limit:100},["state","limit"])};
+    case "finding":
+    case "discussFinding":
+      if(typeof input.id!=="string"||!uuid.test(input.id))throw Error("Invalid suggestion ID.");
+      return operation==="finding"?{method:"GET",path:"/proactive/items/"+input.id}:
+        {method:"POST",path:"/proactive/items/"+input.id+"/conversation"};
     case "findingFeedback":
       if(!uuid.test(input.id)||!["seen","useful","wrong","dismiss","snooze","fewer","undo_fewer"].includes(input.action))throw Error("Invalid feedback.");
       return {method:"POST",path:"/proactive/items/"+input.id+"/feedback",body:{action:input.action,...(input.action==="snooze"?{snoozeUntil:input.snoozeUntil}:{})}};

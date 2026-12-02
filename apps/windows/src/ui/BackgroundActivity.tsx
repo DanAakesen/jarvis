@@ -4,6 +4,7 @@ import { Clock, Plus, ThumbsDown, ThumbsUp, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 
+import {reminder} from "../../shared/reminders.mjs";
 type Finding={
   id:string;title:string;body:string;dueAt:string|null;suggestionScope:string;
   feedback:string|null;fewerLikeThis?:boolean;state:string;createdAt:string;todoAdded:boolean;
@@ -16,7 +17,31 @@ const jobs=()=>({jobs:[] as BackgroundJob[]});
 const validFindings=(data:ReturnType<typeof findings>)=>Array.isArray(data?.items);
 const validJobs=(data:ReturnType<typeof jobs>)=>Array.isArray(data?.jobs);
 
-export function Suggestions({account,create}:{account:string|null;create:(item:TaskSuggestion)=>void}){
+function Discuss({id,open}:{id:string;open:()=>void}){
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  async function select(){
+    setBusy(true);setError("");
+    try{
+      await window.jarvisWindow?.workspace("discussFinding",{id});
+      open();
+    }catch{setError("Could not select this item for Chat. Try again.");}
+    finally{setBusy(false);}
+  }
+  return <>{error&&<p role="alert">{error}</p>}<Button variant="quiet" disabled={busy} onClick={()=>void select()}>Discuss in Chat</Button></>;
+}
+const noReminder=():Finding=>{throw Error("Reminder unavailable.");};
+const validReminder=(item:Finding)=>reminder(item)&&typeof item.title==="string";
+export function Reminder({account,id,discuss}:{account:string|null;id:string;discuss:()=>void}){
+  const report=useWorkspaceRead(account,"finding",{id},noReminder,validReminder);
+  const item=report.data;
+  if(report.error)return <p role="alert">Could not open this reminder. <Button variant="quiet" onClick={report.refresh}>Retry</Button></p>;
+  if(!item)return <p role="status">Opening reminder…</p>;
+  if(item.id!==id||!["seen","new"].includes(item.state))return <p role="status">This reminder is no longer active.</p>;
+  return <article data-selected="true"><small>{new Date(item.dueAt!).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"})}</small>
+    <p><strong>{item.title}</strong></p><p>{item.body}</p><footer><Discuss id={item.id} open={discuss}/></footer></article>;
+}
+export function Suggestions({account,create,discuss}:{account:string|null;create:(item:TaskSuggestion)=>void;discuss:()=>void}){
   const [previous,setPrevious]=useState(false);
   const report=useWorkspaceRead(account,"findings",{state:previous?"earlier":"open"},findings,validFindings);
   const [busy,setBusy]=useState(false);
@@ -38,16 +63,18 @@ export function Suggestions({account,create}:{account:string|null;create:(item:T
     {report.data?.items.map(item=><article key={item.id}>
       <details onToggle={e=>{if(e.currentTarget.open&&item.state==="new")void feedback(item.id,"seen");}}>
         <summary>{item.title}</summary>
+        {reminder(item)&&<small>Task reminder · {new Date(item.dueAt!).toLocaleString()}</small>}
         <p>{item.body}</p>
         {item.evidence.map((v,i)=><p key={i}><small>{v.source}</small> · {v.label}</p>)}
         <small>{new Date(item.createdAt).toLocaleString()}</small>
+        <div><Discuss id={item.id} open={discuss}/></div>
         <footer>
           <IconButton label="Useful" aria-pressed={item.feedback==="useful"} disabled={busy} onClick={()=>void feedback(item.id,"useful")}><ThumbsUp size={16}/></IconButton>
           <IconButton label="Incorrect" aria-pressed={item.feedback==="wrong"} disabled={busy} onClick={()=>void feedback(item.id,"wrong")}><ThumbsDown size={16}/></IconButton>
           <Button variant="quiet" disabled={busy} onClick={()=>void feedback(item.id,item.fewerLikeThis?"undo_fewer":"fewer")}>{item.fewerLikeThis?"Undo fewer":"Fewer like this"}</Button>
         </footer>
         <footer>
-          {!item.todoAdded&&<Button variant="quiet" onClick={()=>create(item)}><Plus size={15}/>Task</Button>}
+          {!reminder(item)&&!item.todoAdded&&<Button variant="quiet" onClick={()=>create(item)}><Plus size={15}/>Task</Button>}
           {!previous&&<>
             <Button variant="quiet" disabled={busy} onClick={()=>void feedback(item.id,"snooze")}><Clock size={15}/>Tomorrow</Button>
             <IconButton label="Dismiss suggestion" disabled={busy} onClick={()=>void feedback(item.id,"dismiss")}><X size={16}/></IconButton>

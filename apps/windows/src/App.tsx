@@ -593,7 +593,7 @@ export function App() {
     library.suggestTask(item.title,item.dueAt,scope);
     openDestination("tasks");
     return true;
-  },()=>openDestination("factory"));
+  },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();},device.notifications);
   const panelTabs = usePanelTabs(workspace, account);
   const last=chat.state.messages.at(-1);
   const replyId=last?.role==="assistant"&&!last.historical&&last.id!=="streaming"?last.id:null;
@@ -621,9 +621,9 @@ export function App() {
   },[account,device.notifications,attention.data]);
   useEffect(()=>window.jarvisWindow?.onNotificationOpen(({kind,id})=>{
     if(!account)return;
-    if(kind==="activity"){
+    if(kind==="activity"||kind==="reminder"){
       if(!fullApp)openChat();
-      attention.setTarget("activity:"+id);return;
+      attention.setTarget(kind+":"+id);return;
     }
     if(fullApp)openDestination("chat");else openChat();
     if(kind==="approval")attention.setTarget(id);

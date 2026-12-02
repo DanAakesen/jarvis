@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowClockwise, ArrowUpRight, Bell, Check, X } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowUpRight, CaretLeft, Bell, Check, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
-import { Jobs, Suggestions, type TaskSuggestion } from "./BackgroundActivity";
+import {trackReminders} from "../../shared/reminders.mjs";
+import { Jobs, Reminder, Suggestions, type TaskSuggestion } from "./BackgroundActivity";
 import {resolveFactory,type FactoryLocation} from "../chat/factory-navigation";
 import type {Project} from "../chat/factory-data";
 import "./activity.css";
@@ -16,8 +17,27 @@ const sample:Feed={confirmations:[],running:[{id:"31",title:"Restore keyboard fo
 const preview=()=>({...sample});
 const valid=(s:Feed)=>Array.isArray(s?.confirmations)&&Array.isArray(s.running)&&Array.isArray(s.items);
 
-export function useActivity(account:string|null,focus:(id:string)=>boolean,create:(item:TaskSuggestion)=>boolean,navigate:()=>void){
+export function useActivity(account:string|null,focus:(id:string)=>boolean,create:(item:TaskSuggestion)=>boolean,navigate:()=>void,chat:()=>void,notifications:boolean){
   const feed=useWorkspaceRead(account,"activity",{},preview,valid);
+  useEffect(()=>{
+    const api=window.jarvisWindow;
+    if(!account||!notifications||!api)return;
+    const track=trackReminders();
+    let active=true,busy=false,timer=0,delay=30000;
+    async function poll(){
+      if(!active||busy||!api)return;
+      busy=true;clearTimeout(timer);
+      try{
+        const {items}=await api.workspace<{items:unknown[]}>("findings",{state:"open"});
+        if(active)for(const id of track(items))api.notify("reminder",id);
+        delay=30000;
+      }catch{delay=Math.min(delay*2,300000);}
+      finally{busy=false;if(active)timer=window.setTimeout(poll,delay);}
+    }
+    void poll();
+    window.addEventListener("online",poll);
+    return ()=>{active=false;clearTimeout(timer);window.removeEventListener("online",poll);};
+  },[account,notifications]);
   const refresh=useRef(feed.refresh);
   refresh.current=feed.refresh;
   useEffect(()=>{
@@ -40,7 +60,7 @@ export function useActivity(account:string|null,focus:(id:string)=>boolean,creat
   const [target,setTarget]=useState<string|null>(null);
   const [factory,setFactory]=useState<FactoryLocation>();
   useEffect(()=>{setTarget(null);setFactory(undefined);},[account]);
-  return {...feed,pending,account,focus,create,target,setTarget,factory,setFactory,navigate};
+  return {...feed,pending,account,focus,create,target,setTarget,factory,setFactory,navigate,chat};
 }
 
 export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity>;widget?:boolean}){
@@ -69,6 +89,11 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
     return ()=>observer.disconnect();
   },[open,widget]);
   const itemTarget=feed.target?.startsWith("activity:")?feed.target.slice(9):null;
+  const reminderId=feed.target?.startsWith("reminder:")?feed.target.slice(9):null;
+  const discuss=()=>{
+    if(!dialog.current?.open)return;
+    dialog.current.close();feed.setTarget(null);feed.chat();
+  };
   const intent=useRef(0);
   async function task(id:string){
     if(busy)return;
@@ -141,7 +166,7 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
   useEffect(()=>{
     if(open&&found)dialog.current?.querySelector('[data-selected=true]')?.scrollIntoView({block:"nearest"});
   },[open,found,itemTarget]);
-  const missing=!feed.loading&&feed.data&&feed.target&&(itemTarget
+  const missing=!reminderId&&!feed.loading&&feed.data&&feed.target&&(itemTarget
     ? !feed.data.items.some(i=>i.id===itemTarget)
     : !feed.pending.some(c=>c.id===feed.target));
   if(widget&&!feed.pending.length&&!open&&!feed.target)return null;
@@ -152,8 +177,10 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
       onKeyDown={e=>{if(e.key==="Escape")e.stopPropagation();}}
       onClick={e=>{if(e.target===dialog.current)dialog.current?.close();}}>
       {open&&<div>
-        <header><h2>Activity</h2><IconButton label="Refresh activity" onClick={()=>{feed.refresh();setVersion(n=>n+1);}}><ArrowClockwise size={17}/></IconButton>
+        <header>{reminderId&&<IconButton label="Back to activity" onClick={()=>feed.setTarget(null)}><CaretLeft size={17}/></IconButton>}
+          <h2>{reminderId?"Task reminder":"Activity"}</h2><IconButton label="Refresh activity" onClick={()=>{feed.refresh();setVersion(n=>n+1);}}><ArrowClockwise size={17}/></IconButton>
           <IconButton label="Close activity" onClick={()=>dialog.current?.close()}><X size={17}/></IconButton></header>
+        {reminderId?<Reminder key={reminderId+":"+version} account={feed.account} id={reminderId} discuss={discuss}/>:<>
         {missing&&!feed.error&&<p role="status">This item expired or was resolved on another device.</p>}
         {(error||feed.error)&&<p role="alert">{error||feed.error}</p>}
         {[...feed.pending].sort((a,b)=>Number(b.id===feed.target)-Number(a.id===feed.target)).map(c=><article key={c.id}><small>Needs approval · expires {new Date(c.expiresAt).toLocaleTimeString()}</small>
@@ -165,7 +192,7 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
           {["Recent","Jobs","Suggestions"].map(name=><Button key={name} aria-pressed={tab===name} variant="quiet" onClick={()=>{setTab(name);setError("");}}>{name}</Button>)}
         </nav>}
         {tab==="Jobs"&&<Jobs key={version} account={feed.account} open={id=>{if(!feed.focus(id))return false;dialog.current?.close();return true;}}/>}
-        {tab==="Suggestions"&&<Suggestions key={version} account={feed.account} create={item=>{
+        {tab==="Suggestions"&&<Suggestions discuss={discuss} key={version} account={feed.account} create={item=>{
           if(feed.create(item))dialog.current?.close();else setError("Finish the current task draft before adding another.");
         }}/>}
         {tab==="Recent"&&feed.data?.running.map(task=><article key={task.id}><small>Working</small>{openTask(task.id,task.title)}<small>{task.activity}</small></article>)}
@@ -181,6 +208,7 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
           </div>}
         </section>)}
         {tab==="Recent"&&!feed.pending.length&&!feed.data?.items.length&&!feed.data?.running.length&&!feed.error&&<p role="status">{feed.loading?"Checking activity…":"All caught up"}</p>}
+        </>}
       </div>}
     </dialog>
   </>;

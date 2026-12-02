@@ -71,8 +71,8 @@ interface Window {
     contextMenu: () => void;
     onPlacement: (callback: (placement: Placement) => void) => () => void;
     onDismiss: (callback: () => void) => () => void;
-    notify:(kind:"reply"|"approval"|"activity"|"clear",id?:string)=>void;
-    onNotificationOpen:(cb:(event:{kind:"reply"|"approval"|"activity";id:string})=>void)=>()=>void;
+    notify:(kind:"reply"|"approval"|"activity"|"reminder"|"clear",id?:string)=>void;
+    onNotificationOpen:(cb:(event:{kind:"reply"|"approval"|"activity"|"reminder";id:string})=>void)=>()=>void;
     onReveal: (callback: () => void) => () => void;
   };
 }
