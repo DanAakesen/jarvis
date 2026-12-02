@@ -1,3 +1,4 @@
+import { readLift, liftError } from "./gym-note";
 import { useEffect, useRef, useState } from "react";
 
 import { collectNotes } from "./useNoteSearch";
@@ -294,6 +295,8 @@ export function useLibrary(account: string | null) {
   function saveNote(){
     if(!api){localNotes.create();return;}
     const note=localNotes.draft;if(!note?.title.trim())return;
+    const lift=readLift(note);
+    if(lift&&liftError(lift.values))return;
     const run=generation.current;
     void write(async()=>{
       const attempt=opening.current;

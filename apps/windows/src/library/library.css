@@ -231,3 +231,20 @@
 .library-organizer details {margin-top:8px;}.library-organizer summary,.library-conflict summary{cursor:pointer;}
 .library-order {margin:4px 0;padding:0;list-style:none;}.library-order li {display:flex;align-items:center;gap:5px;}.library-order li span {flex:1;overflow-wrap:anywhere;}
 .record-delete-confirm {font-size:12px;}.library-conflict {border-inline-start:2px solid var(--amber);padding-inline-start:10px;}.library-conflict pre {white-space:pre-wrap;max-height:140px;overflow:auto;}
+
+.lift-inputs { display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:8px; }
+.lift-inputs label, .lift-inputs input { min-width:0; }
+.lift-inputs input { font-variant-numeric:tabular-nums; }
+.lift-source summary {
+  display:flex; align-items:center; gap:10px; cursor:pointer; padding:6px 3px;
+  list-style:none; font-size:13px;
+}
+.lift-source summary::before {
+  content:""; width:6px; height:6px;
+  border-right:1.5px solid currentColor; border-top:1.5px solid currentColor;
+  transform:rotate(45deg); transition:transform 180ms ease-out;
+}
+.lift-source[open] summary::before { transform:rotate(135deg); }
+@media (prefers-reduced-motion:reduce) {
+  .lift-source summary::before { transition:none; }
+}

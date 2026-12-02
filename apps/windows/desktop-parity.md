@@ -39,7 +39,10 @@ The embedded browser executor supports reading, following links, scrolling and
 waiting. Maps can open through Apple Maps on the web. Hardware-specific Apple
 services remain on their devices. The Voice relay rejects screen and camera
 context. Windows training entries use the structured service and its Vault
-mirror. Individual iPhone gym notes open in Notes. The remaining table is the
+mirror. Individual iPhone gym notes open in Notes. A single lift has inline
+exercise, weight, reps and sets fields plus the full Markdown note. An isolated
+Vault test verified a decimal-comma edit and unchanged surrounding bytes.
+Session-only and multi-lift files keep the standard editor. The remaining table is the
 target for full cross-device acceptance.
 
 ### Full desktop inventory

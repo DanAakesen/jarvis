@@ -1,3 +1,4 @@
+import { readLift, liftError } from "./gym-note";
 import { NoteBody } from "./NoteBody";
 import { useNoteSearch } from "./useNoteSearch";
 import { LibraryOrganize, RemoveRecord } from "./LibraryActions";
@@ -228,6 +229,9 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
     notes.setQuery("");
   }
   function fields(note: Note, existing: boolean) {
+    const lift = readLift(note);
+    const problem = lift && liftError(lift.values);
+    const bodyEditor = <NoteBody note={note} existing={existing} notes={notes.items} onChange={body=>notes.change({...note,body})} onOpen={library.openSource}/>;
     return (
       <RecordFields
         key={note.id}
@@ -267,7 +271,24 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
             </option>
           ))}
         </SelectField>
-        <NoteBody note={note} existing={existing} notes={notes.items} onChange={body=>notes.change({...note,body})} onOpen={library.openSource}/>
+        {lift ? <>
+          <label>Exercise
+            <input className="ui-field" maxLength={80} value={lift.values.exercise}
+              onChange={e=>notes.change({...note,body:lift.change("exercise",e.currentTarget.value)})}/>
+          </label>
+          <div className="lift-inputs">
+            {(["weight","reps","sets"] as const).map(field=><label key={field}>
+              {{weight:"Weight (kg)",reps:"Reps",sets:"Sets"}[field]}
+              <input className="ui-field" value={lift.values[field]} inputMode={field==="weight"?"decimal":"numeric"}
+                onChange={e=>{
+                  const value=e.currentTarget.value.replace(",",".");
+                  if (/^[0-9.]*$/.test(value)) notes.change({...note,body:lift.change(field,value)});
+                }}/>
+            </label>)}
+          </div>
+          {problem&&<small role="status">{problem}</small>}
+          <details className="lift-source"><summary>Full note</summary>{bodyEditor}</details>
+        </> : bodyEditor}
       </RecordFields>
     );
   }

@@ -135,7 +135,7 @@ function TrainingLog({account,onSaved}:{account:string|null;onSaved:(message:str
     {[...(lifts.data?.items??[]),...extra].map(l=><TrainingEntry key={l.id} item={l} onSaved={onSaved}/>)}
     {lifts.data&&!lifts.data.items.length&&<p>No lifts logged.</p>}{cursor!=null&&<Button disabled={busy} onClick={()=>void more()}>Earlier lifts</Button>}</section></>;
 }
-const mobileLog = /^Personal\/Health\/Gym log\/(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})-(.+)\.md$/i;
+import { mobileLog } from "../library/gym-note";
 function GymNotes({notes,open}:{notes:Note[];open:(path:string,directory:string)=>void}) {
   const [limit,setLimit]=useState(16);
   const logs=notes.filter(n=>mobileLog.test(n.id)).sort((a,b)=>b.id.localeCompare(a.id));
