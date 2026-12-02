@@ -106,6 +106,7 @@ export function ChatView({
     if(!row)return;
     setFirstId(state.messages[start]?.id??null);
     setFollow(false);
+    row.focus({preventScroll:true});
     row.scrollIntoView({block:"center"});
     if(!reduced)row.animate([{opacity:0.5},{opacity:1}],{duration:350});
     clearTarget(null);
@@ -125,7 +126,7 @@ export function ChatView({
     if(messages.current)messages.current.scrollTop=messages.current.scrollHeight;
   };
   useEffect(() => {
-    if (!state.voice && state.input === "typing")
+    if (!replyTarget && !state.voice && state.input === "typing")
       composer.current?.focus({ preventScroll: true });
   }, [state.voice, state.input]);
   const startVoice = () => {
@@ -284,7 +285,7 @@ export function ChatView({
               ) : (
                 state.messages.slice(start).map(
                   (message: ActivityMessage) => (
-                    <div className={"chat-turn turn-"+message.role} data-message={message.id} key={message.id}>
+                    <div className={"chat-turn turn-"+message.role} tabIndex={-1} data-message={message.id} key={message.id}>
                     <motion.div
                       className={`chat-message is-${message.role}`}
                       key={message.id}

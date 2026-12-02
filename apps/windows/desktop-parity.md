@@ -4,6 +4,15 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+The packaged collapsed-widget check withheld two existing messages, then
+released them while Chat was closed. The bubble opened and focused the matching
+server ID. Both rows appeared once. Add `JARVIS_LIVE_ORB=1` to the live read
+check when the newest two records include a reply. No new turn is sent.
+With Vite running, `npx electron scripts/check-orb-replies.cjs` checks a
+target beyond the recent eight and five-second dismissal. Notification unit
+tests check private wording, click routing and clearing with a fake Windows
+notification adapter. Actual OS delivery still needs a device check.
+
 Chat can copy the original reply, generated text or code. Tables and chart
 data copy as tab-separated rows with unrounded numbers and blank missing
 values. The width check intercepts a sample reply copy event and checks

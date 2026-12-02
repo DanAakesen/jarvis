@@ -45,6 +45,7 @@ import { Button, IconButton } from "./ui/Controls";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
 import { useLibrary } from "./library/useLibrary";
+import { latestReplyId } from "../shared/chat.mjs";
 import { OrbReply } from "./chat/OrbReply";
 import { usePreviewChat } from "./chat/usePreviewChat";
 import "./chat/chat.css";
@@ -594,8 +595,8 @@ export function App() {
     return true;
   },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();},device.notifications);
   const panelTabs = usePanelTabs(workspace, account);
-  const last=chat.state.messages.at(-1);
-  const replyId=last?.role==="assistant"&&!last.historical&&last.id!=="streaming"?last.id:null;
+  const replyId=latestReplyId(chat.state.messages);
+  const previousReply=useRef<string|null>(null);
   const [replyTarget,setReplyTarget]=useState<string|null>(null);
   useEffect(()=>setReplyTarget(null),[account]);
   const seenActivity=useRef<string|null>(null);
@@ -603,8 +604,10 @@ export function App() {
   useEffect(()=>{
     const api=window.jarvisWindow;
     if(!api)return;
+    const previous=previousReply.current;
+    previousReply.current=replyId;
     if(!device.notifications||!account){api.notify("clear");return;}
-    if(replyId)api.notify("reply",replyId);
+    if(replyId&&previous!==replyId)api.notify("reply",replyId);
   },[replyId,device.notifications,account]);
   useEffect(()=>{
     if(account&&device.notifications&&approvalId)window.jarvisWindow?.notify("approval",approvalId);
@@ -1030,7 +1033,7 @@ export function App() {
                   chat={chat}
                   reduced={reduced}
                   layout={reply}
-                  onOpen={openChat}
+                  onOpen={id=>{setReplyTarget(id??null);openChat();}}
                 />
               )}
             </AnimatePresence>

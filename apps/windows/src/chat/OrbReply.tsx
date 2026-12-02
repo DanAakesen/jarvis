@@ -20,7 +20,7 @@ export function OrbReply({
     above: boolean;
   };
   reduced: boolean;
-  onOpen: () => void;
+  onOpen: (id?:string) => void;
 }) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -112,13 +112,13 @@ export function OrbReply({
             >
               <button
                 className="orb-reply-row"
-                onClick={onOpen}
+                onClick={()=>onOpen(row.kind==="reply"&&row.id!=="streaming"?row.id:undefined)}
                 title="Open the full reply in Chat"
               >
                 {row.kind === "status" ? (
                   <Activity chat={chat} />
                 ) : (
-                  <span className="orb-reply-text">{row.text}</span>
+                  <span className="orb-reply-text">{row.text||"Open result in Chat"}</span>
                 )}
               </button>
             </motion.li>
@@ -130,7 +130,7 @@ export function OrbReply({
           <Activity chat={chat} />
         ) : (
           <>
-            <Button variant="quiet" onClick={onOpen}>
+            <Button variant="quiet" onClick={()=>onOpen()}>
               Open chat
               <ArrowUpRight size={14} />
             </Button>

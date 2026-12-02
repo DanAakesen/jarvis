@@ -1,3 +1,4 @@
+import { registerNotifications } from "./notifications.mjs";
 import { guardExit } from "./exit-guard.mjs";
 import { registerPanelBrowser } from "./panel-browser.mjs";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
@@ -220,25 +221,7 @@ else {
         if(!owns(event)||!url)throw new Error("Unsupported link.");
         await shell.openExternal(url);
       });
-      const alerts=new Map();
-      ipcMain.on("app:notify",(event,kind,id)=>{
-        if(!owns(event)||!["reply","approval","activity","reminder","clear"].includes(kind))return;
-        if(kind==="clear"){for(const toast of alerts.values())toast.close();alerts.clear();return;}
-        if(typeof id!=="string"||!id||id.length>256||!Notification.isSupported()||(kind!=="reminder"&&win.isFocused()))return;
-        const key=kind==="reminder"?kind+":"+id:kind;
-        if(alerts.size>=64){const oldest=alerts.keys().next().value;alerts.get(oldest)?.close();alerts.delete(oldest);}
-        alerts.get(key)?.close();
-        const toast=new Notification({title:"Jarvis",body:kind==="reminder"?"Task reminder":kind==="reply"?"New reply":kind==="activity"?"New activity":"A request needs your approval",silent:true,icon:resolve(root,"public/jarvis.ico")});
-        alerts.set(key,toast);
-        toast.once("click",()=>{
-          if(win.isDestroyed()||alerts.get(key)!==toast)return;
-          alerts.delete(key);
-          if(win.isMinimized())win.restore();
-          setInteractive(true);win.show();win.focus();
-          win.webContents.send("app:notification-open",{kind,id});
-        });
-        toast.show();
-      });
+      registerNotifications({ipcMain,Notification,win,owns,setInteractive,icon:resolve(root,"public/jarvis.ico")});
       const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,ipcMain,WebContentsView,session});
       const artifacts=createArtifactStore();
       protocol.handle("jarvis-artifact",request=>artifacts.serve(request));

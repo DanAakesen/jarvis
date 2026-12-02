@@ -28,6 +28,7 @@ function readBridge(){
         root.dataset.theme===(p.theme==="system"?(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"):p.theme) &&
         root.style.getPropertyValue("--amber")===p.accent && root.style.getPropertyValue("--secondary")===p["accent-secondary"];
       case "chat":return !!results.message&&[...document.querySelectorAll("[data-message]")].some(e=>e.dataset.message===results.message);
+      case "orbTarget":return !!results.reply&&document.activeElement.dataset.message===results.reply;
       case "caughtUp":{
         const shown=[...document.querySelectorAll("[data-message]")].map(e=>e.dataset.message);
         return hidden.length===2&&hidden.every(id=>shown.filter(s=>s===id).length===1);
@@ -63,7 +64,9 @@ function readBridge(){
     const probe=delayHistory&&input.limit===1;
     const r=await real.invoke(channel,op,probe?{...input,limit:3}:input);
     if(delayHistory&&held&&r.messages.length>=3){
-      hidden=r.messages.splice(-2).map(m=>String(m.id));
+      const delayed=r.messages.splice(-2);
+      hidden=delayed.map(m=>String(m.id));
+      results.reply=delayed.filter(m=>m.role==="jarvis").at(-1)?.id;
     }else if(probe)r.messages=r.messages.slice(-1);
     if(op==="note"&&r.path===input.path)results.note=r;
     if(op==="notes"&&!input.offset)results.empty=!r.notes.length;
@@ -76,7 +79,7 @@ function readBridge(){
   return {contextBridge,ipcRenderer};
 }
 
-async function inspect(){
+async function inspect(collapsed){
   const pause=()=>new Promise(r=>setTimeout(r,100));
   const wait=async test=>{for(let i=0;i<240;i++){if(test())return true;await pause();}return false;};
   async function press(label){
@@ -88,6 +91,13 @@ async function inspect(){
   const check=key=>wait(()=>window.verified(key));
   await press("Open Chat");
   const [appearance,widgetChat,draft]=await Promise.all(["appearance","chat","draft"].map(check));
+  if(collapsed){
+    await press("Close Jarvis");
+    const released=window.resumeHistory();
+    const bubble=await wait(()=>document.querySelector(".orb-reply-row"));
+    if(bubble)[...document.querySelectorAll(".orb-reply-row")].at(-1).click();
+    return {released,bubble,focused:bubble&&await check("orbTarget"),catchUp:bubble&&await check("caughtUp")};
+  }
   const catchUp=window.resumeHistory()&&await check("caughtUp");
   await press("Expand to full app");await press("Chat");
   const desktopChat=await check("chat");
@@ -126,6 +136,6 @@ app.whenReady().then(async()=>{
   wc.on("will-navigate",e=>e.preventDefault());
   registerOwnerService({userData,owns:e=>e.sender===wc&&e.senderFrame===wc.mainFrame,send(){},resetPanel(){},artifacts:{clear(){}}});
   await w.loadFile(join(__dirname,"../release/Jarvis-win32-x64/resources/app.asar/dist/index.html"));
-  const result=await wc.executeJavaScript("("+inspect.toString()+")()");
+  const result=await wc.executeJavaScript("("+inspect.toString()+")("+(process.env.JARVIS_LIVE_ORB==="1")+")");
   console.log(result);finish(Object.values(result).every(v=>v===true)?0:1);
 }).catch(()=>{console.error("Unable to complete signed-in read check.");finish(1);});

@@ -1,12 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  latestReplyId,
   initialChat,
   sampleConversation,
   previewReply,
   chatTransition as step,
   visibleReplyRows,
 } from "../shared/chat.mjs";
+
+test("catch-up notifies a reply even when the next question is already persisted",()=>{
+  const row=(id,role)=>({id,role,text:"sample",historical:true,at:"2026-12-02T09:00:00Z"});
+  const first=step(initialChat,{type:"native-history",messages:[row("1","assistant")]});
+  assert.equal(latestReplyId(first.messages),null);
+  const batch={type:"native-history",sync:true,messages:[row("2","assistant"),row("3","user")]};
+  const next=step(first,batch);
+  assert.equal(latestReplyId(next.messages),"2");
+  assert.equal(step(next,batch).request,1);
+  const dismissed=step(next,{type:"dismiss-reply"});
+  const event={type:"native-message",message:{...row("4","assistant"),historical:false}};
+  const fresh=step(dismissed,event);
+  assert.equal(fresh.request,2);
+  assert.equal(step(fresh,event).request,2);
+  assert.equal(latestReplyId([...fresh.messages,{role:"assistant",id:"streaming"}]),"4");
+});
 
 test("a replayed request retains its files and position before an incoming steer",()=>{
   const root={id:"3",role:"user",text:"Read",at:"2026-12-02T08:00:00Z"};

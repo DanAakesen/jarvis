@@ -31,6 +31,13 @@ export const sampleConversation = {
 };
 export const isBusy = (phase) =>
   ["thinking", "working", "speaking"].includes(phase);
+export function latestReplyId(messages) {
+  for(let i=messages.length-1;i>=0;i--){
+    const m=messages[i];
+    if(m.role==="assistant"&&!m.historical&&m.id!=="streaming")return m.id;
+  }
+  return null;
+}
 export function visibleReplyRows(state) {
   const replies = state.messages
     .filter((message) => message.role === "assistant" && !message.historical)
@@ -87,7 +94,9 @@ export function chatTransition(state, event) {
       // or hydrated attachments and receipts on the same row.
       const clean=chatTransition(state,{type:"native-clear-partial"});
       const merged=chatTransition(clean,{type:"native-history",messages:[message],sync:false});
-      return {...merged,...(event.continuing?{phase:"thinking"}:message.role==="user"?{phase:"thinking",request:state.request+1}:{phase:"idle"})};
+      const fresh=message.role==="assistant"&&!isBusy(state.phase)&&
+        !state.messages.some(m=>m.id===message.id&&!m.historical);
+      return {...merged,request:state.request+Number(fresh),...(event.continuing?{phase:"thinking"}:message.role==="user"?{phase:"thinking",request:state.request+1}:{phase:"idle"})};
     }
     case "native-delta": {
       const prior=state.messages.find(m=>m.id==="streaming");
