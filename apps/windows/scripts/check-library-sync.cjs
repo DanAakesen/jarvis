@@ -1,0 +1,75 @@
+const {app,BrowserWindow}=require('electron');
+const {mkdtempSync}=require('node:fs');
+const {tmpdir}=require('node:os');
+const {join}=require('node:path');
+app.setPath('userData',mkdtempSync(join(tmpdir(),'jarvis-stage-check-')));
+app.disableHardwareAcceleration();
+const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},45000);
+void app.whenReady().then(async()=>{
+ const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
+ const wc=win.webContents;
+ wc.setFrameRate(30);
+ await win.loadURL("http://127.0.0.1:5178/");
+ await wc.executeJavaScript(`(async()=>{
+   const dep=name=>performance.getEntriesByType('resource').find(r=>r.name.includes('/deps/'+name+'.js'))?.name;
+   const {default:React}=await import(dep('react'));
+   const {default:dom}=await import(dep('react-dom_client'));
+   const {useLibrary}=await import("/src/library/useLibrary.ts");
+   const check=(value,message)=>{if(!value)throw Error(message);};
+   const wait=async predicate=>{
+     for(let i=0;i<100;i++){if(predicate())return;await new Promise(r=>setTimeout(r,20));}
+     throw Error("Timeout: "+predicate);
+   };
+   const prefs={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
+   let l,releasePage,releaseNote,mode="wrong",version="a",body="# Test\\nBefore",visits=[];
+   const task={id:"T",path:"A.md",line:4,text:"Plan",priority:"normal",version:"1",done:false};
+   window.jarvisWindow={
+     onChatEvent:()=>()=>{},onVoiceEvent:()=>()=>{},
+     async workspace(op,input){
+       switch(op){
+         case "notes":
+           if(input.offset&&!releasePage)await new Promise(resolve=>releasePage=resolve);
+           return {notes:[{directory:"",title:"Test",path:input.offset?"B.md":"A.md"}],hasMore:!input.offset};
+         case "note":
+           if(input.path==="B.md")await new Promise(resolve=>releaseNote=resolve);
+           return {path:input.path,content:body,sha:version};
+         case "saveNote":
+           check(input.sha===version,"stale write");
+           if(mode==="wrong")return {path:"B.md",commit:"bad"};
+           version="b";body=input.content;
+           return {path:input.path,commit:"verified"};
+         case "noteTree":return {directories:[]};
+         case "tasks":return {items:[task]};
+         case "completeTask":throw Error("HTTP 409");
+         case "folderOrder":return {orders:[]};
+         case "preferenceOperations":visits.push(input.operations[0].path);return prefs;
+         case "preferences":return prefs;
+         default:throw Error(op);
+       }
+     }
+   };
+   function Test(){l=useLibrary("sample");return null;}
+   const root=dom.createRoot(document.createElement("div"));
+   root.render(React.createElement(Test));
+   await wait(()=>releasePage&&l.notes.items.length===1);
+   check(l.loading,"first page arrived too late");
+   releasePage();await wait(()=>!l.loading&&l.notes.items.length===2);
+   const slow=l.notes.open("B.md");
+   await l.notes.open("A.md");await wait(()=>l.notes.draft?.id==="A.md");
+   l.notes.change({...l.notes.draft,body:"After"});
+   releaseNote();await slow;await wait(()=>l.notes.draft.body==="After");
+   check(!visits.includes("B.md"),"stale visit");
+   l.saveNote();await wait(()=>l.error.includes("verified"));
+   check(l.notes.edits.has("A.md"),"wrong receipt cleared draft");
+   mode="ok";l.saveNote();await wait(()=>l.notes.anchor?.sha==="b"&&!l.saving);
+   check(!l.notes.edits.size&&l.notes.draft.body==="After","save mismatch");
+   const late=l.notes.open("B.md");l.notes.close();releaseNote();await late;
+   await wait(()=>!l.notes.draft);
+   const rev=l.revision;l.toggleTask("T");
+   await wait(()=>l.revision>rev&&!l.loading);
+   check(l.error.includes("another device"),"refresh erased conflict");
+   root.unmount();
+ })()`);
+ console.log('Progressive index, out-of-order opens, close, receipt validation and conflict retention passed.');
+ clearTimeout(deadline);app.exit(0);
+}).catch(e=>{console.error(e);app.exit(1)});

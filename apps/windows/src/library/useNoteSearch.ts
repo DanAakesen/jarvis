@@ -5,7 +5,7 @@ type Summary = { path: string; title: string; directory: string };
 type NotePage = { notes: Summary[]; hasMore: boolean };
 type ReadPage = (offset: number) => Promise<NotePage>;
 
-export async function collectNotes(readPage: ReadPage, active: () => boolean) {
+export async function collectNotes(readPage: ReadPage, active: () => boolean, firstPage?: (notes:Note[])=>void) {
   const notes: Note[] = [];
   for (let offset = 0; active();) {
     const page = await readPage(offset);
@@ -15,6 +15,7 @@ export async function collectNotes(readPage: ReadPage, active: () => boolean) {
     }
     if (!page.hasMore) break;
     if (!page.notes.length) throw new Error("The note index returned an empty intermediate page.");
+    if(offset===0)firstPage?.([...notes]);
     offset += page.notes.length;
   }
   return notes;

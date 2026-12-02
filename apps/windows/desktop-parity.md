@@ -84,7 +84,12 @@ opens the shared inline Notes and Tasks editors and read-only message context.
 The packaged check changes sample titles and reopens them from results. It
 expands independent nested folders and verifies that collapsing a branch keeps
 the desktop editor open. Notes search covers the vault. The selected folder
-sets the creation destination. Markdown preview is optional. A production
+sets the creation destination. Markdown preview is optional. Signed-in reads
+at 50 and 100 notes per page confirmed unique paths and matching directories
+through the final page. The first index page is usable while the rest loads.
+With Vite running, `npx electron scripts/check-library-sync.cjs` simulates
+out-of-order reads, editor closure, an incorrect save path, a verified save
+and a task conflict during refresh. A production
 read verified the matching path, content and version required by the editor.
 Graph nodes open by click or Enter. A source note returns to its task before
 the result list. An isolated backend confirmed that only a successfully

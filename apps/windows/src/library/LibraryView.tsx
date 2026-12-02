@@ -342,7 +342,7 @@ export function NotesView({ library, full = false, detail }: { library: Library;
         {library.branches.has(f)&&branch(f,depth+1)}
       </div>)}
       {records.map(n=>noteRow(n))}
-      {path&&!folders.length&&!records.length&&<small>Empty folder</small>}
+      {path&&!folders.length&&!records.length&&<small>{library.loading?"Loading notes…":library.error?"Notes unavailable":"Empty folder"}</small>}
     </div>;
   }
   const listTools=full&&<LibraryOrganize library={library} kind="note" folders={children.get(folder)??[]}/>;
@@ -362,12 +362,13 @@ export function NotesView({ library, full = false, detail }: { library: Library;
         {!search&&!!pinned.length&&<Group title="Pinned">{pinned.map(n=>noteRow(n,true))}</Group>}
         {!search&&<section className="vault-tree" aria-label="Vault folders and notes">
           <Button variant="quiet" aria-label="Select Vault root" onClick={()=>setFolder("")}>Vault</Button>
+          {library.loading&&<small role="status">Updating notes…</small>}
           {branch("")}
         </section>}
         {!!search&&!!displayed.length&&<Group title="Search results">{displayed.map(n=>noteRow(n))}</Group>}
         {search && indexed.error && <p role="alert">{indexed.error} <Button variant="quiet" onClick={indexed.retry}>Retry search</Button></p>}
         {indexed.pending && <p className="library-empty" role="status">Searching notes…</p>}
-        {!indexed.pending && !indexed.error && !displayed.length &&
+        {!library.loading && !library.error && !indexed.pending && !indexed.error && !displayed.length &&
           (search || (!dirs.size && !pinned.length)) && (
             <p className="library-empty">
               {search ? "No matching notes." : "No notes in this folder yet."}
