@@ -43,6 +43,12 @@ void app.whenReady().then(async()=>{
            return {path:input.path,commit:"verified"};
          case "noteTree":return {directories:[]};
          case "tasks":return {items:[task]};
+         case "saveTask":{
+           check(input.version===task.version,"stale task version");
+           if(mode==="wrong")return {...task,id:"other"};
+           Object.assign(task,{text:input.newText,scope:input.scope,version:String(Number(task.version)+1)});
+           return {...task};
+         }
          case "completeTask":throw Error("HTTP 409");
          case "folderOrder":return {orders:[]};
          case "preferenceOperations":visits.push(input.operations[0].path);return prefs;
@@ -64,8 +70,10 @@ void app.whenReady().then(async()=>{
    check(!visits.includes("B.md"),"stale visit");
    l.saveNote();await wait(()=>l.error.includes("verified"));
    check(l.notes.edits.has("A.md"),"wrong receipt cleared draft");
+   l.notes.setQuery("Test");
    mode="ok";l.saveNote();await wait(()=>l.notes.anchor?.sha==="b"&&!l.saving);
    check(!l.notes.edits.size&&l.notes.draft.body==="After","save mismatch");
+   check(l.notes.query==="Test","note save cleared search");
    const late=l.notes.open("B.md");l.notes.close();releaseNote();await late;
    await wait(()=>!l.notes.draft);
    const rev=l.revision;l.toggleTask("T");
@@ -85,6 +93,14 @@ void app.whenReady().then(async()=>{
    check(l.notes.anchor.sha==="b"&&l.tasks.anchor.version==="1","lost original versions");
    l.notes.discard();l.tasks.discard();
    await wait(()=>!recovery.notes.length&&!recovery.tasks.length);
+   l.tasks.open("T");await wait(()=>l.tasks.draft?.id==="T");
+   l.tasks.setQuery("Plan");
+   l.tasks.change({...l.tasks.draft,title:"Plan again"});
+   await wait(()=>l.tasks.draft.title==="Plan again");
+   mode="wrong";l.saveTask();await wait(()=>l.error.includes("verified")&&!l.saving);
+   check(l.tasks.edits.has("T"),"incorrect task receipt discarded edit");
+   mode="ok";l.saveTask();await wait(()=>l.tasks.anchor?.version==="2"&&!l.saving);
+   check(l.tasks.draft.title==="Plan again"&&l.tasks.query==="Plan"&&!l.tasks.edits.size,"task save left editor");
    next.unmount();
  })()`);
  console.log('Progressive index, out-of-order opens, close, receipt validation and conflict retention passed.');

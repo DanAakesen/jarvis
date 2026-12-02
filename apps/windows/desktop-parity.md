@@ -4,6 +4,15 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+Saving an existing task keeps its editor open with the returned version.
+Saving a note preserves the Notes search query. The library fixture rejects
+a mismatched task ID without dropping the edit. Run
+`node scripts/check-vault-contract.mjs <backend-folder>` with backend
+dependencies installed. The Windows request builder passed the Fastify
+routes from f69767da1 with an in-memory Vault, including stale writes,
+task scope, date, time, notes, completion, reopening and deletion. The
+older 2b2613b5b backend lacks task scope in the receipt.
+
 Both Health target pages matched the live values and input bounds. The
 Settings conflict fixture checks refresh, remount, an external edit, an
 explicit clear and retry of only the unconfirmed field. Drafts stay in

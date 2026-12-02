@@ -193,6 +193,7 @@ function useCollection<T extends { id: string; title: string }>(
 type Preferences={pinnedNotePaths:string[];pinnedTaskIds:string[];recentVisits:{path:string;openedAt:string}[];noteSort:"updated"|"title"|"manual";taskSort:"due"|"priority"};
 const defaultPreferences:Preferences={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
 type Summary = {path:string;title:string;directory:string};
+function fromTask(t:RemoteTask):Task{return {id:t.id,title:t.text,notes:t.notes,timeZone:t.timeZone,remindAtDue:t.remindAtDue,done:t.done,noteId:t.path,line:t.line,version:t.version,scope:t.scope==="work"||(!t.scope&&/^Work\//i.test(t.path))?"Work":"Personal",due:t.dueDate||"",time:t.dueTime||"",priority:t.priority.charAt(0).toUpperCase()+t.priority.slice(1)};}
 type RemoteTask = Pick<Task,"notes"|"timeZone"|"remindAtDue"> & {id:string;text:string;done:boolean;path:string;line:number;version:string;scope?:"personal"|"work";dueDate?:string;dueTime?:string;priority:string};
 export function useLibrary(account: string | null) {
   const api=window.jarvisWindow;
@@ -258,7 +259,7 @@ export function useLibrary(account: string | null) {
         if(active) localNotes.setItems(records);
       };
       const results=await Promise.allSettled([loadNotes(),get<{directories:string[]}>("noteTree").then(x=>{if(active)setDirectories(x.directories);}),
-        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{if(active)localTasks.setItems(x.items.map(t=>({id:t.id,title:t.text,notes:t.notes,timeZone:t.timeZone,remindAtDue:t.remindAtDue,done:t.done,noteId:t.path,line:t.line,version:t.version,scope:t.scope==="work"||(!t.scope&&/^Work\//i.test(t.path))?"Work":"Personal",due:t.dueDate||"",time:t.dueTime||"",priority:t.priority.charAt(0).toUpperCase()+t.priority.slice(1)})));}),
+        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{if(active)localTasks.setItems(x.items.map(fromTask));}),
         get<{orders:{parent:string;folders:string[]}[]}>("folderOrder").then(result=>{if(active)setOrders(Object.fromEntries(result.orders.map(o=>[o.parent,o.folders])));}),
         get<Preferences>("preferences").then(x=>{if(active)setPrefs(x);})]);
       if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));}
@@ -327,7 +328,7 @@ export function useLibrary(account: string | null) {
       localNotes.edits.delete(note.id);
       refresh();
       if(localNotes.selected()===note.id&&(!requestedNote.current||requestedNote.current===note.id)){
-        localNotes.close();localNotes.setQuery("");await openNote(receipt.path);
+        localNotes.close();await openNote(receipt.path);
       }
     });
   }
@@ -382,11 +383,23 @@ export function useLibrary(account: string | null) {
         ...(!previous&&task.timeZone?{timeZone:task.timeZone}:{})
       };
       const body=identity?{...identity,...common,newText:task.title.trim()}:{text:task.title.trim(),scope:common.scope,priority:common.priority,...(task.due?{due:task.due}:{}),...(task.time?{time:task.time}:{})};
-      const receipt=await api.workspace<{id:string;version:string}>(previous?"saveTask":"createTask",{...body,...metadata});
+      const receipt=await api.workspace<RemoteTask>(previous?"saveTask":"createTask",{...body,...metadata});
       if(run!==generation.current)return;
-      if(!receipt.id||!receipt.version)throw new Error("No task receipt was returned. Refresh to check the task.");
+      if(!receipt.id||!receipt.version||!receipt.path||!Number.isInteger(receipt.line)||
+        previous&&(receipt.path!==previous.noteId||receipt.line!==previous.line||receipt.id!==previous.id)||
+        receipt.text!==task.title.trim()&&receipt.text!=="[redacted]"||
+        receipt.priority!==common.priority||receipt.scope!==common.scope||
+        (receipt.dueDate||null)!==common.due||(receipt.dueTime||null)!==common.time||
+        metadata.notes!==undefined&&(receipt.notes??"").trim()!==metadata.notes.trim()||
+        metadata.timeZone!==undefined&&receipt.timeZone!==metadata.timeZone||
+        !!receipt.remindAtDue!==exact||receipt.done!==(previous?.done??false)){
+        refresh();
+        throw new Error("The task save could not be verified. Check the list before retrying. Your edits are still here.");
+      }
+      const saved=fromTask(receipt);
       localTasks.edits.delete(task.id);
-      if(localTasks.selected()===task.id)localTasks.close();
+      localTasks.setItems(items=>items.some(t=>t.id===saved.id)?items.map(t=>t.id===saved.id?saved:t):[saved,...items]);
+      if(localTasks.selected()===task.id)localTasks.show(saved,true);
       refresh();
     });
   }

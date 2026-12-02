@@ -24,7 +24,7 @@ function Content({detail,library,source,back}:EditorProps & {detail:Detail}){
   const matches=!!id&&draft?.id===id;
   useEffect(()=>{
     if(matches)opened.current=true;
-    // Task saves change their versioned ID. Never edit a different selection.
+    // A move or a new record can change identity. Never edit a different selection.
     else if(opened.current&&!library.saving)back();
   },[matches,library.saving,back]);
   if(detail.kind==="Conversation")return <Context key={detail.hit.messageId} hit={detail.hit}/>;
