@@ -13,7 +13,10 @@ The conversation and composer share a fluid width capped at 1440 px.
 
 Additional signed-in reads verified the current and previous UTC month
 boundaries, entry dates and one linked Factory task and project. Usage defaults
-to this month. Truncated reports label totals as covering returned entries.
+to this month. The chart and headline use daily cost aggregates, or monthly
+aggregates for All time. Both reconciled with production monthly totals within
+0.01 DKK across all six ranges. Truncated reports identify partial detail
+breakdowns and label partial totals if aggregates are unavailable.
 The desktop layout check exercises both months and opens a synthetic linked task.
 
 Opening performance was compared with build E59263410D using 100 synthetic
