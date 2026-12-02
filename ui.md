@@ -42,6 +42,10 @@ Widgets and Live Activities are glanceable summaries and routes back into the re
 
 `apps/web` is the browser surface: a centred Jarvis stage for Chat and Voice, plus **Notes**, **Software Factory** (kanban, tasks, releases), **Usage**, **Status** and **Settings**. **Health** and **Proactive** are feature-gated. With push on but Proactive off, the Proactive item route opens only test items. `/daily` redirects to Health, `/knowledge` to Notes and `/tasks` to the task list in Notes.
 
+## Windows integration
+
+The separately maintained Windows client routes desktop, widget and embedded-browser turns to Jarvis. Voice can use a tab explicitly shared at call start. See the [backend contract](docs/ios/integration-contract.md#windows-turns-and-embedded-tabs).
+
 ## CarPlay
 
 `JarvisCarPlayScene` shows Schedule (Today or Later), Notes (Pinned or Recent) and Tasks (Work or Personal), each with a Voice shortcut. Schedule pairs Calendar events and due tasks; an event can offer a call to a number in its location or tracking in a Live Activity. Tasks can be completed or moved to tomorrow. The car shows call controls. Foreground iPhone Chat follows the live transcript. CarPlay-generated visuals appear inline in iPhone Chat with manual expansion. See [dashboard behaviour](DESIGN.md#carplay) and [Apple capabilities](docs/ios/apple-capabilities.md).

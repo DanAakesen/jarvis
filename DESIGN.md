@@ -22,7 +22,7 @@ Apple Maps shows a native map and verified local results or an explicit no match
 
 ## Voice
 
-Keep one Voice screen without provider or speech settings. Show the real connection, capture, work and playback states. Speaking follows current playback, not mute or a prior reply. Preserve caption order on reconnect. GPT-Live is audio-only: stop unsupported visual capture and explain why.
+Keep one Voice screen without provider or speech settings. Show the real connection, capture, work and playback states. Speaking follows playback, not mute or a prior reply. Preserve caption order on reconnect. GPT-Live is audio-only. An explicitly shared Windows tab belongs to PI, not the audio provider. Stop unsupported visual capture and explain why.
 
 **iPhone Voice.** Fix the orb behind captions and windows. Centre the 24 pt state below it if the full target fits; otherwise place it at the top. Listening is steady; Thinking shimmers and Speaking faster. Reduce Motion keeps text steady. Swipe passive content sideways to page; sliders and horizontal scrollers own their drags. Scroll the title with the full chart. Resize by grip or vertical swipe; swipe down from the top to collapse. **×** dismisses and **+ → Windows** reopens. Spoken previous, next and close use the same per-call selection. New calls start empty; results stay in Chat. Keep Mute, Speaker and End reachable. Speaker switches between speakerphone and the system route. Swipe down on status to minimise. Centre captions above controls or the result card; longer captions scroll independently. Live Activity actions use primary accent; state uses secondary.
 
