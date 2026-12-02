@@ -135,6 +135,18 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
  await click('Open Factory task Restore keyboard focus');await delay(730);
  assert(await run(()=>!!document.querySelector('[data-factory-task="31"]')));
  console.log('Activity opened both linked and running tasks.');
+ await click('Usage');await delay(450);
+ assert(await run(()=>document.querySelector('.insight-controls [aria-pressed=true]').textContent==='This month'));
+ await click('Last month');await delay(450);
+ assert(await run(()=>{
+   const d=new Date();
+   return document.querySelectorAll('.usage-bars button').length===new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),0)).getUTCDate();
+ }));
+ if(process.env.JARVIS_USAGE_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_USAGE_PREVIEW,(await wc.capturePage()).toPNG());
+ await run(()=>document.querySelector('.insights-page details summary').click());await delay(180);
+ await run(()=>document.querySelector('.insights-page details button').click());await delay(700);
+ assert(await run(()=>!!document.querySelector('[data-factory-task="31"]')));
+ console.log('Monthly Usage and linked task passed.');
  console.log('Home overlap, single/double caption toggle, graph motion, Backlog passed.');
  clearTimeout(deadline);app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

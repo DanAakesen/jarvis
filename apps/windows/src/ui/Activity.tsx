@@ -4,8 +4,8 @@ import { Button, IconButton } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 import {trackReminders} from "../../shared/reminders.mjs";
 import { Jobs, Reminder, Suggestions, type TaskSuggestion } from "./BackgroundActivity";
-import {resolveFactory,type FactoryLocation} from "../chat/factory-navigation";
-import type {Project} from "../chat/factory-data";
+import {type FactoryLocation} from "../chat/factory-navigation";
+import {resolveTask} from "../chat/resolve-task";
 import "./activity.css";
 
 type Feed={
@@ -100,12 +100,7 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
     const ticket=++intent.current;
     setBusy(true);setError("");
     try{
-      const api=window.jarvisWindow;
-      const sample=api?null:await import("../chat/factory-data");
-      const projects=api?await api.workspace<Project[]>("factoryProjects",{}):sample!.sampleProjects();
-      const projectId=await resolveFactory({taskId:id},projects,
-        async id=>api?api.workspace("factoryTask",{id,eventLimit:"1"}):sample!.sampleDetail(id),
-        async()=>{throw Error("Missing task ID.");});
+      const projectId=await resolveTask(id);
       if(ticket!==intent.current||!dialog.current?.open)return;
       if(document.querySelector('[data-factory-project][data-creating="yes"]'))throw Error("Finish the current Factory request first.");
       dialog.current.close();

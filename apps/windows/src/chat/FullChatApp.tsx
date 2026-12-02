@@ -93,7 +93,7 @@ export default function FullChatApp({
 
       case "factory": return <DesktopFactory key={account??"preview"} account={account} incoming={attention.factory} consume={attention.setFactory}/>;
       case "health": return <DesktopHealth initial={healthRoute} key={account??"preview"} account={account} notes={library.notes.items} open={openGraphNote}/>;
-      case "usage": return <DesktopUsage account={account}/>;
+      case "usage": return <DesktopUsage key={account??"preview"} account={account} openTask={location=>{attention.setFactory(location);attention.navigate();}}/>;
       case "status": return <DesktopStatus account={account}/>;
       case "calendar": return <DesktopCalendar account={account} library={library} openTask={id=>{library.setScope("All");library.tasks.setQuery("");library.tasks.open(id);openDestination("tasks");}}/>;
       case "knowledge":
