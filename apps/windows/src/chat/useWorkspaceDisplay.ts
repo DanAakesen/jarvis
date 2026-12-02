@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { GeneratedView, WorkspaceCommand, WorkspaceSnapshot } from "@jarvis/contracts";
+import type { GeneratedView, WorkspaceCommand, WorkspaceSettingsSection, WorkspaceSnapshot } from "@jarvis/contracts";
 import type { Destination } from "./DesktopNavigation";
 
 export type ResultWindow={id:string;view:GeneratedView;minimised:boolean;pinned:boolean};
@@ -15,8 +15,17 @@ export type PanelController={
 type Surface = Destination | "widget";
 type Route=(id:Destination)=>void;
 
+const categories: Partial<Record<WorkspaceSettingsSection,string>> = {
+  jarvis:"Models", personality:"Instructions", voice:"Voice", memory:"Memory",
+  projects:"Project defaults", routines:"Routines", credentials:"Account",
+};
+function settingsSection(): WorkspaceSettingsSection | undefined {
+  const group = document.querySelector<HTMLElement>("[data-settings-category]")?.dataset.settingsCategory;
+  return (Object.keys(categories) as WorkspaceSettingsSection[]).find(key=>categories[key]===group);
+}
+
 function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Destination|undefined {
-  if(command.page==="settings")return command.section==="appearance"?"appearance":command.section?undefined:"settings";
+  if(command.page==="settings")return command.section==="appearance"?"appearance":command.section&&!categories[command.section]?undefined:"settings";
   if(command.page==="factory")return !command.taskId&&!command.issueNumber?"factory":undefined;
   const routes:Partial<Record<typeof command.page,Destination>>={daily:"calendar",health:"health",usage:"usage",status:"status",home:"home",notes:"notes",knowledge:"knowledge"};
   return routes[command.page];
@@ -25,7 +34,7 @@ function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Dest
 function snapshot(display:Display,page:Surface,panel:PanelController|null):WorkspaceSnapshot {
   const aliases:Record<string,string>={widget:"home",appearance:"settings",calendar:"daily",chat:"home",tasks:"notes",search:"notes"};
   return {device:{kind:"desktop",label:"Jarvis Windows"},contextPanelOpen:page==="chat"&&display.panelOpen,
-    view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="appearance"?{section:"appearance" as const}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
+    view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
     windows:[...display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned,front:page==="chat"&&display.panelOpen&&panel?.active===w.id&&!w.minimised})),...(panel?.windows??[]).map(w=>({...w,front:page==="chat"&&display.panelOpen&&panel?.active===w.viewId}))].slice(0,32)};
 }
 export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route) {
@@ -125,6 +134,7 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
           default:throw Error("This workspace action is unavailable on Windows.");
         }
         if(expectedView||expectedBrowser||expectedPage||expectedPanel!==undefined){
+          const category = cmd.operation==="navigate" && cmd.page==="settings" && cmd.section ? categories[cmd.section] : undefined;
           let visible=false;
           while(valid()){
             if(expectedBrowser){visible=!!document.querySelector('[data-visible-tab="'+CSS.escape(expectedBrowser)+'"]')?.getClientRects().length;}
@@ -136,7 +146,11 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
               const matchesPage=!expectedPage||document.querySelector(".desktop-page-content")?.getAttribute("data-destination")===expectedPage;
               const panel=document.getElementById("chat-side-panel");
               const layout=panel?.querySelector(".context-tiles")?.getAttribute("data-layout");
-              visible=matchesPage&&(expectedPanel===undefined||Boolean(panel?.getClientRects().length)===expectedPanel)&&(expectedLayout===undefined||(expectedLayout?layout==="columns":layout==="single"));
+              const settings = category && document.querySelector<HTMLElement>("[data-settings-category]");
+              const matchesGroup = !category || !!settings && settings.dataset.settingsCategory === category && !settings.dataset.filtered;
+              if(matchesPage && settings && !matchesGroup)
+                window.dispatchEvent(new CustomEvent("jarvis-settings-category",{detail:category}));
+              visible=matchesPage&&matchesGroup&&(expectedPanel===undefined||Boolean(panel?.getClientRects().length)===expectedPanel)&&(expectedLayout===undefined||(expectedLayout?layout==="columns":layout==="single"));
             }
             if(visible)break;
             await new Promise(resolve=>setTimeout(resolve,35));
@@ -162,6 +176,11 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
     return ()=>{alive=false;ready=false;channel.current=null;unsubscribe();void api.disconnectWorkspace(lease).catch(()=>{});};
   },[account,change]);
   useEffect(()=>{channel.current?.publish();},[display,page]);
+  useEffect(()=>{
+    const report=()=>{void channel.current?.publish();};
+    window.addEventListener("jarvis-settings-visible",report);
+    return ()=>window.removeEventListener("jarvis-settings-visible",report);
+  },[]);
   return {display,status,openView,focus,close,panel,showBrowser:()=>{change({...current.current,panelOpen:true});latest.current.navigate("chat");},publishPanel:()=>channel.current?.publish(),setPanel:(open:boolean)=>change({...current.current,panelOpen:open})};
 }
 export type WorkspaceDisplay=ReturnType<typeof useWorkspaceDisplay>;

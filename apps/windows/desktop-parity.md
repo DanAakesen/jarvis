@@ -17,6 +17,10 @@ conflicts across two simulated clients. Unsaved note and task edits survive
 navigation in memory until sign-out or exit. Live writes across devices remain
 unverified.
 
+With Vite on port 5178, run `npx electron scripts/check-settings-navigation.cjs`
+to exercise seven settings destinations and an unsupported command. This test
+uses a local command stream and checks the visible category and reported view.
+
 In isolated Electron runs, synthetic audio passed capture, mute, resume and
 playback. A simulated camera opened and stopped in the widget. Sample records
 exercised lift creation from Home, correction, removal, calendar drag and save,

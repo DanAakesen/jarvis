@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ArrowClockwise, ArrowUpRight, MagnifyingGlass } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
@@ -29,9 +29,18 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
   const account=controller.account?.name??null;
   const remote=useWorkspaceRead(account,"settings",{},previewReport,valid);
   const [group,setGroup]=useState("Instructions"),[query,setQuery]=useState("");
+  useEffect(()=>{
+    const open=(event:Event)=>{
+      setQuery("");
+      setGroup((event as CustomEvent<string>).detail);
+    };
+    window.addEventListener("jarvis-settings-category",open);
+    return ()=>window.removeEventListener("jarvis-settings-category",open);
+  },[]);
   const [edits,setEdits]=useState<Record<string,Scalar>>({}),[error,setError]=useState(""),[busy,setBusy]=useState(false);
   const [receipt,setReceipt]=useState<SettingsReport|null>(null);
   const source=receipt??remote.data;
+  useEffect(()=>{window.dispatchEvent(new Event("jarvis-settings-visible"));},[group,query,!!source]);
   if(window.jarvisWindow&&!account)return <AccountAccess controller={controller}/>;
   if(!source)return <div role="status">{remote.error??"Loading settings…"}{remote.error&&<Button onClick={remote.refresh}>Retry</Button>}</div>;
   const report=source, groups=fieldsFor(report), search=query.trim().toLocaleLowerCase();
@@ -84,7 +93,7 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
   }
   return <div className="settings-layout"><aside><label className="overview-search"><MagnifyingGlass size={16}/><input aria-label="Find a setting" placeholder="Find a setting" type="search" value={query} onChange={e=>setQuery(e.target.value)}/></label>
     <nav aria-label="Settings categories">{nav.map(name=><Button variant="quiet" key={name} aria-current={visible===name?"page":undefined} onClick={()=>name==="Appearance"?openAppearance():setGroup(name)}>{name}</Button>)}</nav></aside>
-    <div className="settings-content"><div className="settings-title"><h2>{visible??"No matching settings"}</h2>{!["Windows","Model deployments","Proactive","Saved memories","Routines"].includes(visible)&&<IconButton label="Refresh settings" disabled={busy||!!dirty} onClick={()=>{setReceipt(null);remote.refresh();}}><ArrowClockwise size={18}/></IconButton>}</div>
+    <div key={visible} className="settings-content" data-settings-category={visible??""} data-filtered={search?"yes":undefined}><div className="settings-title"><h2>{visible??"No matching settings"}</h2>{!["Windows","Model deployments","Proactive","Saved memories","Routines"].includes(visible)&&<IconButton label="Refresh settings" disabled={busy||!!dirty} onClick={()=>{setReceipt(null);remote.refresh();}}><ArrowClockwise size={18}/></IconButton>}</div>
       {(remote.error||error)&&<p role="alert">{error||remote.error}</p>}
       {visible==="Windows"?<WindowsSettings/>:visible==="Model deployments"?<ModelDeployments account={account}/>:visible==="Saved memories"||visible==="Routines"?<SavedKnowledge key={account+visible} account={account} isRoutine={visible==="Routines"}/>:visible==="Proactive"?<ProactiveSettings key={account} account={account}/>:visible==="Appearance"?<Button onClick={openAppearance}>Open Appearance<ArrowUpRight size={14}/></Button>:health.includes(visible)?<HealthTargets key={visible} account={account} training={visible===health[0]}/>:visible==="Account"?<section className="insight-card"><h3>{account??"Preview account"}</h3>{report.credentials.map(c=><div className="insight-pair" key={c.name}><span>{c.name}<small>{c.expiresAt?"Expires "+new Date(c.expiresAt).toLocaleString():""}</small></span><strong>{c.status}</strong>{account&&c.name==="codex-login"&&<Button disabled={busy} onClick={()=>void renew()}>Renew</Button>}</div>)}{account&&<DeviceAccess controller={controller}/>}</section>
       :<form onSubmit={save}><fieldset className="settings-fields" disabled={busy}>{visibleFields.map(fieldControl)}</fieldset>
