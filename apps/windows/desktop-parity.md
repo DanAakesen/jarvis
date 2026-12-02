@@ -2,6 +2,35 @@
 
 This inventory describes the target. See [PLAN](../../PLAN.md) for verified progress.
 
+### Acceptance on 2 December 2026
+
+The signed-in portable bundle read the live owner session, Appearance, Notes
+preferences, draft, conversation search and surrounding history. Navigation
+covered three widget tabs and twelve desktop destinations. The server negotiated
+Windows turn origins. Health queries checked response shapes, including workout
+heart-rate minutes.
+
+In isolated Electron runs, synthetic audio passed capture, mute, resume and
+playback. A simulated camera opened and stopped in the widget. Sample records
+exercised lift creation from Home, correction, removal, calendar drag and save,
+graph zoom and reset, and a period-preserving Home drill-down. Native browser
+checks used two local test pages.
+
+Outstanding production checks include cross-device writes and conflicts, remote
+notification activation, simultaneous browser clients, hosted tool execution,
+a real spoken call, physical dictation, camera, screen sharing and attachment
+retrieval. Automatic review blocked the live browser test because it would
+persist a test turn in the owner's conversation and could incur a service charge.
+
+The local x64 build is unsigned. Notifications require a running app. Windows
+uses installed speech languages and a separate in-memory browsing session.
+The embedded browser executor supports reading, following links, scrolling and
+waiting. Maps can open through Apple Maps on the web. Hardware-specific Apple
+services remain on their devices. The Voice relay rejects screen and camera
+context. Windows training entries use the structured service and its Vault
+mirror. Individual iPhone gym notes open in Notes. The remaining table is the
+target for full cross-device acceptance.
+
 ### Full desktop inventory
 
 Each row includes all ways to enter that workflow. Actions in the same row must resolve to the same underlying record. Use the iPhone’s actual client and the backend handler to settle payloads; the published integration contract is a guide. In particular, backend code and the Swift client include task deletion, the paged meal log and source-specific lift handling. Route examples below are relative to the configured API base.

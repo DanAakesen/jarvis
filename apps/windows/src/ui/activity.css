@@ -6,6 +6,10 @@
 .attention-sheet::backdrop {background:transparent}
 .attention-sheet>div {padding:14px 18px}
 .attention-sheet header,.attention-sheet footer {display:flex;align-items:center;gap:8px}
+.attention-sheet .attention-tabs {display:flex;gap:6px;margin:4px 0 12px}
+.attention-sheet [aria-pressed=true] {color:var(--amber)}
+.attention-sheet summary {cursor:pointer}
+.attention-sheet progress {display:block;accent-color:var(--amber);width:100%;height:4px;margin:10px 0}
 .attention-sheet h2 {margin:0 auto 0 0;font-size:19px;font-weight:600}
 .attention-sheet article {padding:14px 0;border-top:1px solid var(--control-line)}
 .attention-sheet article>button {float:right}

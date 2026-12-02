@@ -36,6 +36,7 @@ import { DockAttachment } from "./DockAttachment";
 import { WidgetActionIcon } from "./WidgetActionIcon";
 import { WidgetResizeHandles } from "./WidgetResizeHandles";
 import { validWidgetSize } from "../shared/resize.mjs";
+import { useDevicePreferences } from "./ui/device-preferences";
 import { AccountAccess } from "./ui/AccountAccess";
 import { Activity, useActivity } from "./ui/Activity";
 import { ChatView } from "./chat/ChatView";
@@ -160,12 +161,14 @@ export function App() {
     height: window.innerHeight,
   });
   const [forceReduced, setForceReduced] = useState(false);
-  const [solid, setSolid] = useState(false);
+  const [previewSolid, setSolid] = useState(false);
+  const device=useDevicePreferences();
+  const solid=previewSolid||device.solid;
   const systemReduced = useSyncExternalStore(
     subscribeReducedMotion,
     readReducedMotion,
   );
-  const reduced = forceReduced || Boolean(systemReduced);
+  const reduced = forceReduced || device.reduceMotion || Boolean(systemReduced);
   const rawWidth = useMotionValue(64);
   const surfaceHeight = useMotionValue(64);
   const surfaceY = useMotionValue(0);
@@ -579,8 +582,36 @@ export function App() {
   }
   const account = appearance.account?.name ?? null;
   const workspace = useWorkspaceDisplay(account, fullApp ? desktopPage ?? section : "widget", openDestination);
-  const attention = useActivity(account);
+  const attention = useActivity(account, workspace.focus, item=>{
+    const {draft,anchor}=library.tasks;
+    if(library.saving||draft&&(!anchor||JSON.stringify(anchor)!==JSON.stringify(draft)))return false;
+    const scope=item.suggestionScope==="work"?"Work":"Personal";
+    library.setScope(scope);
+    library.suggestTask(item.title,item.dueAt,scope);
+    openDestination("tasks");
+    return true;
+  });
   const panelTabs = usePanelTabs(workspace, account);
+  const last=chat.state.messages.at(-1);
+  const replyId=last?.role==="assistant"&&!last.historical&&last.id!=="streaming"?last.id:null;
+  const [replyTarget,setReplyTarget]=useState<string|null>(null);
+  useEffect(()=>setReplyTarget(null),[account]);
+  const approvalId=attention.pending.at(-1)?.id;
+  useEffect(()=>{
+    const api=window.jarvisWindow;
+    if(!api)return;
+    if(!device.notifications||!account){api.notify("clear");return;}
+    if(replyId)api.notify("reply",replyId);
+  },[replyId,device.notifications,account]);
+  useEffect(()=>{
+    if(account&&device.notifications&&approvalId)window.jarvisWindow?.notify("approval",approvalId);
+  },[approvalId,device.notifications,account]);
+  useEffect(()=>window.jarvisWindow?.onNotificationOpen(({kind,id})=>{
+    if(!account)return;
+    if(fullApp)openDestination("chat");else openChat();
+    if(kind==="approval")attention.setTarget(id);
+    else setReplyTarget(id);
+  }),[account,fullApp,section]);
   function renderSection(full: boolean) {
     if(native && !appearance.account) return <AccountAccess controller={appearance}/>;
     if (section === "notes") return <NotesView library={library} full={full} />;
@@ -595,7 +626,9 @@ export function App() {
           }}
         />
       );
-    return <ChatView chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
+    return <ChatView replyTarget={replyTarget} clearTarget={setReplyTarget} account={account} openResult={workspace.openView}
+      onNote={(path,directory)=>{library.setFolder(directory);void library.notes.open(path);select("notes");}}
+      chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
   }
   return (
     <div className={native ? "app native" : "app preview"}>

@@ -101,4 +101,4 @@ Use the table for active numbered work. `Complete` means task delivery, not phys
 
 ## Windows app
 
-The Windows branch implements the live widget and desktop. The [parity inventory](apps/windows/desktop-parity.md) tracks the iPhone scope. Windows sign-in survived a restart. Production reads and navigation passed on 2 December. Backend release `0b81f3ed2` negotiated Windows origin. Remaining acceptance includes real writes across devices, hosted browser decisions, Voice, capture and packaged Windows behavior. Cold notifications and iPhone-only hardware integrations remain open.
+The Windows branch implements the live widget and desktop. The [parity inventory](apps/windows/desktop-parity.md) tracks the iPhone scope. Windows sign-in survived a restart. Production reads and navigation passed on 2 December. Backend release `0b81f3ed2` negotiated Windows origin. The portable package passed signed-in read checks and simulated media tests. Remaining acceptance includes real cross-device writes, hosted decisions, spoken Voice, physical capture and notification delivery. Cold notifications and iPhone-only hardware integrations remain open.

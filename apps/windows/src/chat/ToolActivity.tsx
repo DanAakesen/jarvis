@@ -4,7 +4,7 @@ import "./tool-activity.css";
 
 type Outcome = "ok"|"refused"|"error";
 export type ToolCall = {id:string;tool:string;outcome?:Outcome;messageId?:string};
-export type ActivityMessage = {id:string;role:string;text:string;historical?:boolean;sessionId?:string;channel?:string;interrupted?:boolean;attachments?:{id:string;name:string;size:number}[];toolCalls?:ToolCall[]};
+export type ActivityMessage = {blocks?:unknown[];id:string;role:string;text:string;historical?:boolean;sessionId?:string;channel?:string;interrupted?:boolean;attachments?:{id:string;name:string;size:number}[];toolCalls?:ToolCall[]};
 type Group = {calls:ToolCall[];active:boolean};
 const outcomes = new Set(["ok","refused","error"]);
 

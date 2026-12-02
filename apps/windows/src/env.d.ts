@@ -18,7 +18,8 @@ type Placement = {
 };
 interface Window {
   jarvisWindow?: {
-    startDictation:(id:string)=>Promise<void>;
+    dictationLanguages:()=>Promise<string[]>;
+    startDictation:(id:string,language?:string)=>Promise<void>;
     stopDictation:(id:string,accept:boolean)=>Promise<void>;
     onDictationEvent:(cb:(event:{id:string;type:string;text:string})=>void)=>()=>void;
     prepareCamera:()=>Promise<void>;
@@ -31,7 +32,8 @@ interface Window {
     panelBrowser:(id:string,action:"share"|"register"|"navigate"|"back"|"forward"|"reload"|"bounds"|"hide"|"close",value?:unknown)=>Promise<void>;
     onPanelBrowser:(cb:(event:{id:string;openUrl?:string;closed?:boolean;shared?:boolean;popup?:string;focused?:boolean;url?:string;title?:string;back?:boolean;forward?:boolean;loading?:boolean;error?:string})=>void)=>()=>void;
     openWebLink:(url:string)=>Promise<void>;
-    prepareArtifact:(kind:"html"|"image",id:string)=>Promise<{url:string;title?:string}>;
+    downloadAttachment:(id:string,name:string,size:number)=>Promise<boolean>;
+    prepareArtifact:(kind:"html"|"image"|"saved-image"|"attachment",id:string)=>Promise<{url:string;title?:string}>;
     releaseArtifact:(url:string)=>Promise<void>;
     connectWorkspace:(lease:string)=>Promise<void>;
     disconnectWorkspace:(lease:string)=>Promise<void>;
@@ -40,7 +42,9 @@ interface Window {
     onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"board"|"now"|"job";command?:import("@jarvis/contracts").WorkspaceCommand;id?:string;expiresAt?:number;trustedBlobHost?:string})=>void)=>()=>void;
     workspace: <T>(operation:string,input?:Record<string,unknown>)=>Promise<T>;
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;
-    sendChat:(text:string,revision?:number,attachmentIds?:string[])=>Promise<void>;
+    listDisplays:()=>Promise<{id:string;name:string}[]>;
+    chooseDisplay:(id:string)=>Promise<void>;
+    sendChat:(text:string,revision?:number,attachmentIds?:string[],visual?:{source:"camera"|"screen";frame:string})=>Promise<void>;
     resumeChat:()=>Promise<boolean>;
     stopChat:()=>Promise<void>;
     steerChat:(text:string,revision?:number)=>Promise<{id:string;text:string}>;
@@ -66,6 +70,8 @@ interface Window {
     contextMenu: () => void;
     onPlacement: (callback: (placement: Placement) => void) => () => void;
     onDismiss: (callback: () => void) => () => void;
+    notify:(kind:"reply"|"approval"|"clear",id?:string)=>void;
+    onNotificationOpen:(cb:(event:{kind:"reply"|"approval";id:string})=>void)=>()=>void;
     onReveal: (callback: () => void) => () => void;
   };
 }

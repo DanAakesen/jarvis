@@ -25,7 +25,11 @@
 .health-capture label { display:grid;gap:5px;font-size:13px; }
 .health-capture input,.health-capture select { min-width:0;width:100%; }
 .health-receipt { font-size:13px; }
-.health-readings { max-height:310px;overflow:auto; }
+.health-readings:not(:has(details[open])) { max-height:310px;overflow:auto; }
+.health-readings .inline-chart {margin:10px auto 0;max-width:680px;}
+.health-readings .insight-pair {padding-block:6px;}
+.health-grid .service-row summary > strong {margin-left:auto;white-space:nowrap;}
+.health-grid .service-row summary small {display:block;}
 .health-trend[data-metric=training] {background-color:var(--surface-training,var(--surface));}
 .health-trend[data-metric=steps] {background-color:var(--surface-steps,var(--surface));}
 .health-trend[data-metric=sleep] {background-color:var(--surface-sleep,var(--surface));}
@@ -40,3 +44,9 @@ html[data-theme=light] .health-toolbar [aria-pressed=true]>svg { color:color-mix
 .body-trend svg.trend-plot { display:block;width:100%;height:100px;margin:12px 0;color:var(--secondary); }
 .body-trend .health-period { margin-top:14px; }
 .body-trend .health-readings { margin-top:12px; }
+
+.reading-periods,.reading-controls {display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.reading-periods {margin-bottom:14px;}
+.reading-periods [aria-pressed=true] {color:var(--amber);}
+.reading-controls h2 {font-size:15px;}
+.health-readings .service-row small {display:block;color:var(--muted);}

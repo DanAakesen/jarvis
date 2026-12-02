@@ -7,10 +7,14 @@
 .graph-list button {background:transparent;color:inherit;border:0;text-align:left;cursor:pointer;font:inherit;}
 .graph-page small,.graph-summary {color:var(--muted);font-size:12px;}
 .graph-summary svg {color:var(--amber);}
-.graph-stage {height:clamp(210px,35vh,410px);overflow:hidden;background:radial-gradient(ellipse at 48% 55%,color-mix(in srgb,var(--secondary,#52dcfa) 8%,transparent),transparent 64%),var(--surface);}
-.graph-stage svg {width:100%;height:100%;}.graph-stage line {stroke:color-mix(in srgb,var(--secondary,#52dcfa) 50%,transparent);stroke-width:1;}
-.graph-node {cursor:pointer;}.graph-node circle {fill:var(--secondary,#52dcfa);stroke:var(--surface);stroke-width:2;}.graph-node[data-current=true] circle {fill:var(--amber);}
-.graph-node text {fill:var(--text);font-size:12px;paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round;}
+.graph-stage {position:relative;height:clamp(285px,52vh,650px);overflow:hidden;background:radial-gradient(ellipse at 48% 55%,color-mix(in srgb,var(--secondary) 9%,transparent),transparent 70%),var(--surface);}
+.graph-stage canvas {width:100%;height:100%;display:block;touch-action:none;cursor:grab;}
+.graph-controls {position:absolute;bottom:10px;right:12px;display:flex;align-items:center;background:var(--surface);border-radius:18px;}
+.graph-hint {position:absolute;bottom:15px;left:16px;pointer-events:none;}
+.note-neighbours {display:flex;gap:6px;align-items:center;overflow:auto;white-space:nowrap;padding-bottom:8px;}
+.note-neighbours button {flex:none;}
+.graph-stage {container-type:inline-size;}
+@container (width < 400px) {.graph-hint {display:none;}}
 .graph-summary {justify-content:space-between;margin:9px 0;}.graph-list button>span {flex:1;display:grid;gap:3px;}.graph-list button:hover>svg {color:var(--amber);}
 .ws-document {padding:clamp(14px,2vw,28px);overflow:auto;}.ws-document table {border-collapse:collapse;min-width:50%;}.ws-document :is(td,th) {padding:7px 12px;text-align:left;border-bottom:1px solid var(--control-line);}
 .ws-document pre {overflow:auto;white-space:pre-wrap;}.ws-document iframe {width:100%;height:clamp(250px,52vh,720px);border:0;background:var(--surface-raised);}

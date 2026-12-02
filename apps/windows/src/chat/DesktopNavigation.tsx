@@ -61,7 +61,7 @@ export function DesktopNavigation({current,onOpen,onReturn,reduced}:{current:Des
   }
   function link({id,label,Icon}:Link) {
     const active=current===id || id==="settings" && current==="appearance";
-    const name=id==="search"?"Search notes and tasks":label;
+    const name=id==="search"?"Search notes, tasks and conversation":label;
     return <Button key={id} variant="quiet" className="nav-destination" aria-label={name} aria-current={active?"page":undefined}
       aria-keyshortcuts={id==="search"?"Control+k":undefined} data-tone={["calendar","tasks","status","health"].includes(id)?"secondary":"primary"}
       onMouseEnter={e=>showHint(e.currentTarget,name)} onMouseLeave={()=>setHint(null)}

@@ -367,7 +367,8 @@ export function useLibrary(account: string | null) {
       ? "Work"
       : "Personal";
   }
-  function newTask() {
+  function newTask(){suggestTask("",null,scope);}
+  function suggestTask(title:string,dueAt:string|null,scope:Scope) {
     const source = notes.items.find((note) =>
       scope === "Work"
         ? note.folder.startsWith("Work")
@@ -376,10 +377,10 @@ export function useLibrary(account: string | null) {
     tasks.show(
       {
         id: crypto.randomUUID(),
-        title: "",
+        title:title.slice(0,400),
         noteId: (source ?? notes.items[0])?.id ?? "",
         ...(remote?{scope:scope==="Work"?"Work" as const:"Personal" as const}:{}),
-        due: localDate(),
+        due:dueAt?dueAt.slice(0,10):localDate(),
         time: "",
         priority: "Normal",
         done: false,
@@ -419,7 +420,7 @@ export function useLibrary(account: string | null) {
     scope,
     setScope,
     newNote,
-    newTask,
+    newTask,suggestTask,
     taskScope,
     toggleTask, togglePreviewNotePin, pinTask, taskPinned, taskPinId,
     openSource,

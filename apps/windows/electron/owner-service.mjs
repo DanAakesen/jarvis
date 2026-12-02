@@ -1,12 +1,12 @@
 import { isHtmlArtifact } from "@jarvis/contracts";
 import { workspaceFeed } from "./workspace-feed.mjs";
-import { attachmentForm, validAttachmentId } from "../shared/attachments.mjs";
-import { createDictation } from "./dictation.mjs";
+import { attachmentForm, attachmentType, validAttachmentId } from "../shared/attachments.mjs";
+import { createDictation, dictationLanguages } from "./dictation.mjs";
 import { createVoiceTransport } from "./voice-transport.mjs";
 import { createChatTransport } from "./chat-transport.mjs";
 import { preferenceOutbox } from "./preference-outbox.mjs";
 import { workspaceRequest } from "./workspace-request.mjs";
-import { ipcMain, safeStorage } from "electron";
+import { desktopCapturer, dialog, ipcMain, safeStorage } from "electron";
 import { authorizeOwner } from "./owner-authorization.mjs";
 import { retryableSignIn } from "./sign-in-browser.mjs";
 import { readFile, writeFile, rename, rm } from "node:fs/promises";
@@ -106,13 +106,35 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     return transition;
   }
   const dictation=createDictation(event=>send("owner:dictation-event",event));
-  handle("dictation-start",async id=>{
+  handle("dictation-languages",dictationLanguages);
+  handle("dictation-start",async (id,language)=>{
     if(!await current())throw new Error("Sign in to use dictation.");
-    dictation.start(id);
+    dictation.start(id,language);
   });
   handle("dictation-stop",dictation.stop);
   const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab);
   const voice=createVoiceTransport({origin,owner:current,origins:feed,emit:event=>send("owner:voice-event",event)});
+  let choices=[], selectedDisplay, displayUntil=0, selectionEpoch=0;
+  handle("display-list",async()=>{
+    selectedDisplay=undefined;choices=[];displayUntil=0;
+    const epoch=++selectionEpoch;
+    if(!await current())throw new Error("Sign in before sharing.");
+    const sources=await desktopCapturer.getSources({types:["window","screen"],thumbnailSize:{width:0,height:0}});
+    if(epoch!==selectionEpoch)return [];
+    choices=sources.filter(s=>s.name.trim());
+    displayUntil=Date.now()+120000;
+    return choices.map(({id,name})=>({id,name}));
+  });
+  handle("display-select",id=>{
+    const source=choices.find(s=>s.id===id);
+    if(!source||Date.now()>=displayUntil)throw Error("Choose a window again.");
+    selectedDisplay=source;choices=[];displayUntil=Date.now()+10000;
+  });
+  function takeDisplay(){
+    const display=Date.now()<displayUntil?selectedDisplay:undefined;
+    selectedDisplay=undefined;
+    return display;
+  }
   handle("prepare-camera",async()=>{
     if(!await current())throw new Error("Sign in to use the camera.");
     cameraUntil=Date.now()+15000;
@@ -144,6 +166,22 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       if(start!==await current())throw Error("The account changed.");
       return {url:artifacts.html(doc.html),title:doc.title};
     }
+    if(kind==="attachment"){
+      const image=await artifacts.loadImage(await attachmentLink(id));
+      if(start!==await current())throw Error("The account changed.");
+      return {url:artifacts.image(image.bytes,image.type)};
+    }
+    if(kind==="saved-image"){
+      if(typeof id!=="string"||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id))throw Error("Invalid image reference.");
+      const descriptor=await (await ownerRequest("GET","/factory/workspace-artifacts/images/"+id)).json();
+      const url=new URL(descriptor.url);
+      if(url.protocol!=="https:"||url.username||url.password||url.port||
+        !/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(url.hostname)||url.hostname!==descriptor.trustedBlobHost)
+        throw Error("Image host is unavailable.");
+      const image=await artifacts.loadImage(url.href);
+      if(start!==await current())throw Error("The account changed.");
+      return {url:artifacts.image(image.bytes,image.type)};
+    }
     if(kind==="image"&&feed.permitsImage(id)){
       const image=await artifacts.loadImage(id);
       if(start!==await current())throw Error("The account changed.");
@@ -153,6 +191,35 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   });
   handle("release-artifact",url=>artifacts.release(url));
   const chat=createChatTransport(ownerRequest,event=>send("owner:chat-event",event),feed);
+  async function attachmentLink(id){
+    if(!validAttachmentId(id))throw Error("Invalid attachment.");
+    const descriptor=await (await ownerRequest("GET","/conversation/attachments/"+id+"/url")).json();
+    const url=new URL(descriptor.url);
+    if(url.protocol!=="https:"||url.username||url.password||url.port||
+      !/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(url.hostname))throw Error("Attachment host unavailable.");
+    return url.href;
+  }
+  handle("download-attachment",async (id,name,size)=>{
+    const start=await current();
+    if(!start||!validAttachmentId(id))throw Error("Sign in to download this attachment.");
+    attachmentType(name,size);
+    const defaultPath=name.replace(/[<>:"|?*]/g,"_");
+    const result=await dialog.showSaveDialog({title:"Save attachment",defaultPath});
+    if(result.canceled||!result.filePath)return false;
+    if(start!==await current())throw Error("The account changed.");
+    const response=await fetch(await attachmentLink(id),{redirect:"error",credentials:"omit",signal:AbortSignal.timeout(60000)});
+    if(!response.ok){await response.body?.cancel();throw Error("Attachment unavailable.");}
+    const chunks=[];
+    let length=0;
+    for await(const bytes of response.body){
+      length+=bytes.length;
+      if(length>size)throw Error("Attachment size changed.");
+      chunks.push(bytes);
+    }
+    if(length!==size||start!==await current())throw Error("The attachment could not be verified.");
+    await writeFile(result.filePath,Buffer.concat(chunks));
+    return true;
+  });
   handle("upload-attachment",async (name,bytes)=>{
     const form=attachmentForm(name,bytes);
     const response=await ownerRequest("POST","/conversation/attachments",form);
@@ -161,7 +228,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     return {id:receipt.id,name:receipt.name,size:receipt.size};
   });
   function stopMedia(){
-    cameraUntil=micUntil=0;
+    cameraUntil=micUntil=displayUntil=0;
+    ++selectionEpoch;choices=[];selectedDisplay=undefined;
     voiceIntent=undefined;
     dictation.close();
     voice.reset();
@@ -221,5 +289,5 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
   });
-  return {stopMedia,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,close:clearDevices};
+  return {stopMedia,takeDisplay,canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,close:clearDevices};
 }

@@ -9,6 +9,7 @@ export const initialChat = {
   input: "typing",
   transcript: "",
   voice: false,
+  speaker: "user",
   muted: false,
   dismissed: -1,
 };

@@ -44,3 +44,9 @@
 @container (max-width:760px) { .factory-board { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @container (max-width:490px) { .factory-board { grid-template-columns:minmax(0,1fr); } }
 .full-chat-app[data-reduced=true] :is(.factory-view,.factory-form,.factory-detail) {animation:none;}
+
+.factory-external {display:flex;align-items:center;gap:5px;}
+.factory-external small {margin-right:auto;}
+.factory-external button {min-height:25px;font-size:12px;padding:2px 4px;}
+.factory-releases code,.factory-releases summary {overflow-wrap:anywhere;}
+.factory-releases details {border-bottom:1px solid var(--control-line);padding-block:10px;}

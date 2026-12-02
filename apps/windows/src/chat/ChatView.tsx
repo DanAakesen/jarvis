@@ -1,7 +1,8 @@
+import { SentAttachment } from "./SentAttachment";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatResultSlot } from "./ChatResultSlot";
 import { ToolActivity, placeTools, type ActivityMessage } from "./ToolActivity";
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUp, ArrowDown,
@@ -16,6 +17,8 @@ import { ChatOrbStage } from "../orb/ChatOrbStage";
 import type { PreviewChat } from "./usePreviewChat";
 import { ChatComposer } from "./ChatComposer";
 import { Button, IconButton } from "../ui/Controls";
+import type { GeneratedView } from "@jarvis/contracts";
+const InlineResults=lazy(()=>import("./InlineResults"));
 
 export function Activity({ chat }: { chat: PreviewChat }) {
   return (
@@ -36,18 +39,30 @@ export function ChatView({
   chat,
   reduced,
   full = false,
-  backgroundMotion,
+  backgroundMotion, openResult, onNote, account, replyTarget, clearTarget,
 }: {
   chat: PreviewChat;
   reduced: boolean;
   full?: boolean;
   backgroundMotion: boolean;
+  replyTarget:string|null;
+  clearTarget:(id:null)=>void;
+  openResult:(id:string,view:GeneratedView)=>void;
+  onNote:(path:string,directory:string)=>void;
+  account:string|null;
 }) {
   const { state, dispatch, busy } = chat;
   const results=useContext(ChatResultSlot);
   const placement=placeTools(state.messages,chat.tools,busy);
   const messages = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const transcript=useRef<HTMLDivElement>(null);
+  const followVoice=useRef(true);
+  useLayoutEffect(()=>{followVoice.current=true;},[state.speaker,state.voice]);
+  useLayoutEffect(()=>{
+    const view=transcript.current;
+    if(view&&followVoice.current)view.scrollTop=view.scrollHeight;
+  },[state.voice,state.speaker,state.transcript]);
   const lastAssistant = [...state.messages]
     .reverse()
     .find((message: { role: string }) => message.role === "assistant");
@@ -70,6 +85,25 @@ export function ChatView({
       element.scrollTop=element.scrollHeight;
     }
   },[state.messages,state.phase,state.voice,chat.tools,follow]);
+  useLayoutEffect(()=>{
+    const element=messages.current;
+    if(!element||!replyTarget||state.voice)return;
+    const row=element.querySelector<HTMLElement>('[data-message="'+CSS.escape(replyTarget)+'"]');
+    if(!row)return;
+    setFollow(false);
+    row.scrollIntoView({block:"center"});
+    if(!reduced)row.animate([{opacity:0.5},{opacity:1}],{duration:350});
+    clearTarget(null);
+  },[replyTarget,state.messages,state.voice,clearTarget,reduced]);
+  useLayoutEffect(()=>{
+    const element=messages.current;
+    if(!element||!follow||state.voice||replyTarget)return;
+    const resize=new ResizeObserver(()=>{element.scrollTop=element.scrollHeight;});
+    resize.observe(element);
+    const newest=element.querySelectorAll(".chat-turn");
+    if(newest.length)resize.observe(newest[newest.length-1]);
+    return ()=>resize.disconnect();
+  },[follow,state.voice,replyTarget,state.messages.at(-1)?.id]);
   const latest=()=>{
     anchor.current=null;
     setFollow(true);
@@ -115,15 +149,21 @@ export function ChatView({
             <div className="voice-orb-space" aria-hidden="true"/>
             <Activity chat={chat} />
             <div
+              ref={transcript}
+              onScroll={e=>{
+                const view=e.currentTarget;
+                followVoice.current=view.scrollHeight-view.scrollTop-view.clientHeight<36;
+              }}
               className="voice-transcript"
               role="log"
               aria-label="Voice transcript"
               aria-live="polite"
             >
               {state.input === "voice" ? (
-                <p>
-                  {state.transcript || "A little room to think out loud."}
-                  <span className="transcript-caret" />
+                <p className={state.speaker==="assistant"?"voice-reply":undefined}>
+                  <span className="sr-only">{state.speaker==="assistant"?"Jarvis":"You"} </span>
+                  {state.transcript || (state.muted?"Microphone muted":"Speak when you’re ready.")}
+                  {state.speaker!=="assistant"&&!state.muted&&<span className="transcript-caret" />}
                 </p>
               ) : state.phase === "speaking" || (!busy && lastAssistant) ? (
                 <p className="voice-reply">{lastAssistant?.text}</p>
@@ -223,7 +263,7 @@ export function ChatView({
               ) : (
                 state.messages.map(
                   (message: ActivityMessage) => (
-                    <div className={"chat-turn turn-"+message.role} key={message.id}>
+                    <div className={"chat-turn turn-"+message.role} data-message={message.id} key={message.id}>
                     <motion.div
                       className={`chat-message is-${message.role}`}
                       key={message.id}
@@ -237,7 +277,7 @@ export function ChatView({
                           : chat.live ? "Jarvis" : "Jarvis, sample reply"}
                         :{" "}
                       </span>
-                      {!!message.attachments?.length&&<div className="sent-files">{message.attachments.map(f=><span key={f.id}>{f.name} · {Math.ceil(f.size/1024)} KB</span>)}</div>}
+                      {!!message.attachments?.length&&<div className="sent-files">{message.attachments.map(f=><SentAttachment file={f} key={f.id}/>)}</div>}
                       {message.historical && !chat.live ? (
                         <>
                           <strong>{message.text.split("\n\n")[0]}</strong>
@@ -249,6 +289,7 @@ export function ChatView({
                         message.role==="assistant"?<MarkdownText source={message.text}/>:<p>{message.text}</p>
                       )}
                     </motion.div>
+                      {Array.isArray(message.blocks)&&message.blocks.length>0&&<Suspense fallback={null}><InlineResults blocks={message.blocks} open={openResult} onNote={onNote} account={account}/></Suspense>}
                       {placement.has(message.id)&&<ToolActivity group={placement.get(message.id)!}/>}
                     </div>
                   ),

@@ -17,6 +17,7 @@ import {
   Image,
   File,
 } from "@phosphor-icons/react";
+import { useVisualFeed } from "./useVisualFeed";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../ui/Controls";
@@ -40,6 +41,7 @@ export function ChatComposer({
 }) {
   const { state, dispatch, busy } = chat;
   const [more, setMore] = useState(false);
+  const visual=useVisualFeed();
   const [camera,setCamera]=useState(false);
   const picker=useRef<HTMLInputElement>(null);
   function pick(photos:boolean){
@@ -102,7 +104,15 @@ export function ChatComposer({
   }, [more]);
   const send = () => {
     if ((busy && !chat.live) || !text.trim()) return;
-    dispatch({ type: "send", text });
+    if(visual.starting)return;
+    try{
+      const frame=visual.sample();
+      visual.setError("");
+      dispatch({type:"send",text,visual:frame});
+    }catch(error){
+      visual.setError(error instanceof Error?error.message:"Preview unavailable.");
+      return;
+    }
     onSend?.();
   };
   if(camera)return <CameraCapture onClose={()=>setCamera(false)} onPhoto={file=>chat.attachments.add([file])}/>;
@@ -152,6 +162,7 @@ export function ChatComposer({
           }
         }}
       />
+      {visual.controls}
       <input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]));event.currentTarget.value="";}}/>
       {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send">{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
       {chat.attachments.error&&<p role="alert">{chat.attachments.error}</p>}
@@ -194,6 +205,7 @@ export function ChatComposer({
                   { label: "Photos", Icon: Image },
                   { label: "Camera", Icon: Camera },
                   { label: "Files", Icon: File },
+                  ...visual.actions,
                 ].map(({ label, Icon }) => (
                   <Button
                     variant="quiet"
@@ -201,7 +213,13 @@ export function ChatComposer({
                     type="button"
                     role="menuitem"
                     disabled={chat.attachments.items.length>=5 || chat.attachments.uploading}
-                    onClick={()=>{if(label==="Camera"){setMore(false);setCamera(true);}else pick(label==="Photos");}}
+                    onClick={()=>{
+                      setMore(false);
+                      const action=visual.actions.find(a=>a.label===label);
+                      if(action)void action.run();
+                      else if(label==="Camera"){visual.stop();setCamera(true);}
+                      else pick(label==="Photos");
+                    }}
                   >
                     <Icon size={18} />
                     {label}

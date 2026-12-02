@@ -6,6 +6,7 @@ import type { AppearanceController } from "./useAppearance";
 import { fieldsFor, getPath, optionsFor, settingsPatch, type Field, type ObjectTree, type Scalar, type SettingsReport } from "./settings-fields";
 import { AccountAccess, DeviceAccess } from "./AccountAccess";
 import { ModelDeployments } from "./ModelDeployments";
+import { WindowsSettings } from "./WindowsSettings";
 import { SavedKnowledge } from "./SavedKnowledge";
 import { ProactiveSettings } from "./ProactiveSettings";
 import { HealthTargets } from "./HealthTargets";
@@ -34,7 +35,7 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
   if(window.jarvisWindow&&!account)return <AccountAccess controller={controller}/>;
   if(!source)return <div role="status">{remote.error??"Loading settings…"}{remote.error&&<Button onClick={remote.refresh}>Retry</Button>}</div>;
   const report=source, groups=fieldsFor(report), search=query.trim().toLocaleLowerCase();
-  const health=["Training targets","Nutrition targets"], extras=["Model deployments","Saved memories","Routines","Proactive",...health,"Account","Appearance"];
+  const health=["Training targets","Nutrition targets"], extras=["Windows","Model deployments","Saved memories","Routines","Proactive",...health,"Account","Appearance"];
   const matches=(f:Field)=>f.label.toLowerCase().includes(search);
   const nav=[...Object.keys(groups),...extras].filter(name=>name.toLowerCase().includes(search)||groups[name]?.some(matches));
   const visible=search?nav.includes(group)?group:nav[0]:group;
@@ -83,9 +84,9 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
   }
   return <div className="settings-layout"><aside><label className="overview-search"><MagnifyingGlass size={16}/><input aria-label="Find a setting" placeholder="Find a setting" type="search" value={query} onChange={e=>setQuery(e.target.value)}/></label>
     <nav aria-label="Settings categories">{nav.map(name=><Button variant="quiet" key={name} aria-current={visible===name?"page":undefined} onClick={()=>name==="Appearance"?openAppearance():setGroup(name)}>{name}</Button>)}</nav></aside>
-    <div className="settings-content"><div className="settings-title"><h2>{visible??"No matching settings"}</h2>{!["Model deployments","Proactive","Saved memories","Routines"].includes(visible)&&<IconButton label="Refresh settings" disabled={busy||!!dirty} onClick={()=>{setReceipt(null);remote.refresh();}}><ArrowClockwise size={18}/></IconButton>}</div>
+    <div className="settings-content"><div className="settings-title"><h2>{visible??"No matching settings"}</h2>{!["Windows","Model deployments","Proactive","Saved memories","Routines"].includes(visible)&&<IconButton label="Refresh settings" disabled={busy||!!dirty} onClick={()=>{setReceipt(null);remote.refresh();}}><ArrowClockwise size={18}/></IconButton>}</div>
       {(remote.error||error)&&<p role="alert">{error||remote.error}</p>}
-      {visible==="Model deployments"?<ModelDeployments account={account}/>:visible==="Saved memories"||visible==="Routines"?<SavedKnowledge key={account+visible} account={account} isRoutine={visible==="Routines"}/>:visible==="Proactive"?<ProactiveSettings key={account} account={account}/>:visible==="Appearance"?<Button onClick={openAppearance}>Open Appearance<ArrowUpRight size={14}/></Button>:health.includes(visible)?<HealthTargets key={visible} account={account} training={visible===health[0]}/>:visible==="Account"?<section className="insight-card"><h3>{account??"Preview account"}</h3>{report.credentials.map(c=><div className="insight-pair" key={c.name}><span>{c.name}<small>{c.expiresAt?"Expires "+new Date(c.expiresAt).toLocaleString():""}</small></span><strong>{c.status}</strong>{account&&c.name==="codex-login"&&<Button disabled={busy} onClick={()=>void renew()}>Renew</Button>}</div>)}{account&&<DeviceAccess controller={controller}/>}</section>
+      {visible==="Windows"?<WindowsSettings/>:visible==="Model deployments"?<ModelDeployments account={account}/>:visible==="Saved memories"||visible==="Routines"?<SavedKnowledge key={account+visible} account={account} isRoutine={visible==="Routines"}/>:visible==="Proactive"?<ProactiveSettings key={account} account={account}/>:visible==="Appearance"?<Button onClick={openAppearance}>Open Appearance<ArrowUpRight size={14}/></Button>:health.includes(visible)?<HealthTargets key={visible} account={account} training={visible===health[0]}/>:visible==="Account"?<section className="insight-card"><h3>{account??"Preview account"}</h3>{report.credentials.map(c=><div className="insight-pair" key={c.name}><span>{c.name}<small>{c.expiresAt?"Expires "+new Date(c.expiresAt).toLocaleString():""}</small></span><strong>{c.status}</strong>{account&&c.name==="codex-login"&&<Button disabled={busy} onClick={()=>void renew()}>Renew</Button>}</div>)}{account&&<DeviceAccess controller={controller}/>}</section>
       :<form onSubmit={save}><fieldset className="settings-fields" disabled={busy}>{visibleFields.map(fieldControl)}</fieldset>
         {!!dirty&&<div className="settings-save"><span>{dirty} unsaved {dirty===1?"change":"changes"}</span><Button disabled={busy} onClick={()=>setEdits({})}>Discard</Button><Button disabled={busy} type="submit" variant="primary">{busy?"Saving…":"Save changes"}</Button></div>}
       </form>}

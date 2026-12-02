@@ -13,6 +13,7 @@ import {
   Menu,
   globalShortcut,
   powerMonitor,
+  Notification,
   protocol,
   dialog,
 } from "electron";
@@ -215,6 +216,23 @@ else {
         if(!owns(event)||!url)throw new Error("Unsupported link.");
         await shell.openExternal(url);
       });
+      const alerts=new Map();
+      ipcMain.on("app:notify",(event,kind,id)=>{
+        if(!owns(event)||!["reply","approval","clear"].includes(kind))return;
+        if(kind==="clear"){for(const toast of alerts.values())toast.close();alerts.clear();return;}
+        if(typeof id!=="string"||!id||id.length>256||!Notification.isSupported()||win.isFocused())return;
+        alerts.get(kind)?.close();
+        const toast=new Notification({title:"Jarvis",body:kind==="reply"?"New reply":"A request needs your approval",silent:true,icon:resolve(root,"public/jarvis.ico")});
+        alerts.set(kind,toast);
+        toast.once("click",()=>{
+          if(win.isDestroyed()||alerts.get(kind)!==toast)return;
+          alerts.delete(kind);
+          if(win.isMinimized())win.restore();
+          setInteractive(true);win.show();win.focus();
+          win.webContents.send("app:notification-open",{kind,id});
+        });
+        toast.show();
+      });
       const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,ipcMain,WebContentsView,session});
       const artifacts=createArtifactStore();
       protocol.handle("jarvis-artifact",request=>artifacts.serve(request));
@@ -387,16 +405,23 @@ else {
       const ownsMedia=(contents,permission,details)=>
         contents===win.webContents && permission==="media" && details.isMainFrame===true &&
         details.requestingUrl===win.webContents.getURL();
+      win.webContents.session.setDisplayMediaRequestHandler((request,done)=>{
+        if(request.frame!==win.webContents.mainFrame||!request.videoRequested||request.audioRequested)return done({});
+        const video=ownerService.takeDisplay();
+        done(video?{video}:{});
+      });
+      const allowedDisplay=(contents,permission,details)=>
+        permission==="display-capture"&&contents===win.webContents&&details.isMainFrame===true&&ownerService.canShare();
       const allowedMedia=type=>type==="video"?ownerService.canUseCamera():type==="audio"&&ownerService.canUseMicrophone();
       for(const event of ["lock-screen","suspend"]){
         powerMonitor.on(event,ownerService.stopMedia);
         win.once("closed",()=>powerMonitor.off(event,ownerService.stopMedia));
       }
       win.webContents.session.setPermissionRequestHandler((contents,permission,callback,details)=>{
-        callback(ownsMedia(contents,permission,details) && details.mediaTypes?.length===1 && allowedMedia(details.mediaTypes[0]));
+        callback(allowedDisplay(contents,permission,details)||ownsMedia(contents,permission,details) && details.mediaTypes?.length===1 && allowedMedia(details.mediaTypes[0]));
       });
       win.webContents.session.setPermissionCheckHandler((contents,permission,_origin,details)=>
-        ownsMedia(contents,permission,details) && allowedMedia(details.mediaType));
+        allowedDisplay(contents,permission,details)||ownsMedia(contents,permission,details) && allowedMedia(details.mediaType));
       win.webContents.on("render-process-gone",ownerService.close);
       win.once("closed",ownerService.close);
       win.webContents.session.webRequest.onBeforeRequest(

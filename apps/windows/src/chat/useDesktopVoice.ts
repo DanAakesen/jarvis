@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { browserAudio, type VoiceAudio } from "./voice-audio";
 
 type Callbacks={patch:(values:Record<string,unknown>)=>void;status:(s:string)=>void;error:(s:string)=>void;ended:()=>void};
-type Run={audio:VoiceAudio;off:()=>void;muted:boolean;ready:boolean;id:string;response:string;input:string;finished:boolean;played:boolean;acked:boolean;opened:boolean};
+type Run={audio:VoiceAudio;off:()=>void;muted:boolean;ready:boolean;id:string;response:string;input:string;inputId?:string;speaker?:"user"|"assistant";finished:boolean;played:boolean;acked:boolean;opened:boolean};
 export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
   const sink=useRef(callbacks);sink.current=callbacks;
   const active=useRef<Run|null>(null);
@@ -38,7 +38,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
       api!.voiceFrame({type:"jarvis.voice.playback.completed",responseId:run.id,audible:run.played});
       patch({phase:"idle"});status(run.muted?"Microphone muted":"Listening");
     }
-    sink.current.error("");patch({voice:true,input:"voice",phase:"idle",muted:false,transcript:""});status("Opening microphone…");
+    sink.current.error("");patch({voice:true,input:"voice",phase:"idle",muted:false,transcript:"",speaker:"user"});status("Opening microphone…");
     run.audio.setPlaybackStartedHandler(()=>{run.played=true;patch({phase:"speaking"});status("Speaking");});
     run.audio.setPlaybackEndedHandler(playbackDone);
     run.audio.setInputEndedHandler(()=>fail("The microphone disconnected. Reconnect it and start voice again."));
@@ -52,16 +52,24 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
           }).catch(()=>fail("Could not open the microphone."));
           break;
         case "jarvis.voice.input_transcript.delta":
-          if(typeof e.delta==="string"){run.input+=e.delta;patch({transcript:run.input});}break;
+          if(typeof e.delta==="string"){
+            if(typeof e.itemId==="string"&&e.itemId!==run.inputId){
+              run.inputId=e.itemId;run.input="";
+            }
+            run.input+=e.delta;run.speaker="user";
+            patch({transcript:run.input,speaker:"user"});
+          }break;
         case "jarvis.voice.input_transcript.completed":
-          if(typeof e.transcript==="string")patch({transcript:e.transcript});run.input="";break;
+          if(run.inputId&&e.itemId&&run.inputId!==e.itemId)break;
+          if(typeof e.transcript==="string"&&run.speaker!=="assistant")patch({transcript:e.transcript,speaker:"user"});
+          run.input="";run.inputId=undefined;break;
         case "jarvis.voice.activity":
           if(e.state==="thinking"){patch({phase:"thinking"});status("Thinking");}
           else if(e.state==="listening"&&!run.audio.hasPlayback()){patch({phase:"idle"});status(run.muted?"Microphone muted":"Listening");}break;
         case "jarvis.voice.response.started":
           run.id=String(e.responseId??"");run.response="";run.finished=false;run.played=false;run.acked=false;break;
         case "jarvis.voice.output_transcript.delta":
-          if(typeof e.delta==="string"&&(!e.responseId||e.responseId===run.id)){run.response+=e.delta;patch({transcript:run.response});}break;
+          if(typeof e.delta==="string"&&(!e.responseId||e.responseId===run.id)){run.response+=e.delta;run.speaker="assistant";patch({transcript:run.response,speaker:"assistant"});}break;
         case "jarvis.voice.audio.delta":
           if(run.id && e.responseId===run.id && typeof e.delta==="string")run.audio.play(e.delta);break;
         case "jarvis.voice.response.cancelled":
@@ -69,7 +77,7 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
         case "jarvis.voice.response.completed":
           if(e.responseId===run.id){run.finished=true;playbackDone();}break;
         case "reconnecting":
-          run.ready=false;run.audio.detachInput();run.audio.stopPlayback();status("Reconnecting…");break;
+          run.ready=false;run.input="";run.inputId=undefined;run.speaker=undefined;run.audio.detachInput();run.audio.stopPlayback();status("Reconnecting…");break;
         case "failed":fail(String(e.message??"Voice connection failed."));break;
         case "ended":run.opened=false;stop();break;
       }

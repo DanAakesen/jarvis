@@ -25,7 +25,9 @@ internal static class Dictation {
                 foreach (var r in installed) Console.WriteLine(r.Culture.Name);
                 return installed.Count > 0 ? 0 : 2;
             }
-            var recognizer = installed.FirstOrDefault(r => r.Culture.Equals(CultureInfo.CurrentUICulture)) ?? installed.FirstOrDefault();
+            var recognizer = args.Length == 1
+                ? installed.FirstOrDefault(r => r.Culture.Name.Equals(args[0], StringComparison.OrdinalIgnoreCase))
+                : installed.FirstOrDefault(r => r.Culture.Equals(CultureInfo.CurrentUICulture)) ?? installed.FirstOrDefault();
             if (recognizer == null) throw new InvalidOperationException("Install a Windows speech language in Settings to use dictation.");
             using (var engine = new SpeechRecognitionEngine(recognizer))
             using (var ended = new ManualResetEvent(false)) {

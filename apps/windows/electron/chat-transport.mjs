@@ -37,7 +37,7 @@ export function createChatTransport(request, emit, origins){
     }catch{if(active===turn)emit({name:"disconnected",data:{error:"The response stream was interrupted."}});}
     finally{if(active===turn)active=null;}
   }
-  async function submit(text, revision, attachmentIds) {
+  async function submit(text, revision, attachmentIds, visual) {
     if(typeof text!=="string"||!text.trim()||text.length>20000)throw new Error("Enter a message of up to 20,000 characters.");
     if(attachmentIds!==undefined && (!Array.isArray(attachmentIds)||attachmentIds.length>5||!attachmentIds.every(validAttachmentId)||new Set(attachmentIds).size!==attachmentIds.length))throw new Error("Invalid attachments for this message.");
     if(active||opening)throw new Error("Jarvis is already responding.");
@@ -52,7 +52,24 @@ export function createChatTransport(request, emit, origins){
       }
       const windowsOrigin=await origins?.resolveOrigin(captured);
       if(start!==generation)return;
-      const payload={text,engine:"pi",...(windowsOrigin?{windowsOrigin}:{}),...(captured?.share?{sharedScreenContext:captured.share}:{}),...(Number.isInteger(revision)?{draftRevision:revision}:{}),...(attachmentIds?.length?{attachmentIds}:{})};
+      let visualContext;
+      if(visual!==undefined){
+        if(!["camera","screen"].includes(visual?.source)||typeof visual.frame!=="string"||
+          visual.frame.length>1400000||!/^\/9j\/[A-Za-z0-9+/]+={0,2}$/.test(visual.frame)){
+          throw Error("Invalid visual frame. Check the preview and try again.");
+        }
+        const turnId=crypto.randomUUID();
+        const result=await (await request("POST","/screen/frames",{
+          sessionId,frame:visual.frame,mode:"handle",turnId,
+        })).json();
+        if(start!==generation)return;
+        if(result.turnId!==turnId||typeof result.frameId!=="string"||
+          !/^[A-Za-z0-9_-]{1,128}$/.test(result.frameId)||!Number.isFinite(Date.parse(result.capturedAt))){
+          throw Error("Jarvis could not confirm this frame.");
+        }
+        visualContext={source:visual.source,turnId,frameId:result.frameId,capturedAt:result.capturedAt};
+      }
+      const payload={text,...(visualContext?{visualContext}:{}),engine:"pi",...(windowsOrigin?{windowsOrigin}:{}),...(captured?.share?{sharedScreenContext:captured.share}:{}),...(Number.isInteger(revision)?{draftRevision:revision}:{}),...(attachmentIds?.length?{attachmentIds}:{})};
       const response=await request("POST",base()+"/turns",payload,{Accept:"text/event-stream"},[],true);
       if(start!==generation){await response.body?.cancel();return;}
       active={messageId:null};void pump(response,active);

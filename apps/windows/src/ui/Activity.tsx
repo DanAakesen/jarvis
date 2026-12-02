@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowClockwise, Bell, Check, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
+import { Jobs, Suggestions, type TaskSuggestion } from "./BackgroundActivity";
 import "./activity.css";
 
 type Feed={
@@ -13,7 +14,7 @@ const sample:Feed={confirmations:[],running:[],items:[{id:"1",category:"release"
 const preview=()=>({...sample});
 const valid=(s:Feed)=>Array.isArray(s?.confirmations)&&Array.isArray(s.running)&&Array.isArray(s.items);
 
-export function useActivity(account:string|null){
+export function useActivity(account:string|null,focus:(id:string)=>boolean,create:(item:TaskSuggestion)=>boolean){
   const feed=useWorkspaceRead(account,"activity",{},preview,valid);
   const refresh=useRef(feed.refresh);
   refresh.current=feed.refresh;
@@ -34,11 +35,15 @@ export function useActivity(account:string|null){
     const timer=window.setTimeout(()=>refresh.current(),Math.max(10,expires-Date.now()+25));
     return ()=>clearTimeout(timer);
   },[expires]);
-  return {...feed,pending};
+  const [target,setTarget]=useState<string|null>(null);
+  useEffect(()=>setTarget(null),[account]);
+  return {...feed,pending,account,focus,create,target,setTarget};
 }
 
 export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity>;widget?:boolean}){
   const dialog=useRef<HTMLDialogElement>(null);
+  const [tab,setTab]=useState("Recent");
+  const [version,setVersion]=useState(0);
   const [open,setOpen]=useState(false);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState("");
@@ -72,29 +77,41 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
       setError(message.includes("404")?"This request is no longer available.":message);
     }finally{feed.refresh();setBusy(false);}
   }
-  const show=()=>{setError("");setOpen(true);feed.refresh();};
-  if(widget&&!feed.pending.length&&!open)return null;
+  const show=()=>{setTab("Recent");setError("");setOpen(true);feed.refresh();};
+  useEffect(()=>{
+    if(!feed.target)return;
+    show();
+    if(!feed.pending.some(c=>c.id===feed.target))setError("This request has expired or was resolved on another device.");
+  },[feed.target]);
+  if(widget&&!feed.pending.length&&!open&&!feed.target)return null;
   return <>
     {widget?<Button variant="quiet" className="widget-attention" onClick={show}><Bell size={15}/>Review request</Button>
       :<IconButton label="Activity" aria-haspopup="dialog" className="activity-trigger" data-attention={feed.pending.length>0} onClick={show}><Bell size={19}/></IconButton>}
-    <dialog className="attention-sheet" ref={dialog} aria-label="Activity" onClose={()=>setOpen(false)}
+    <dialog className="attention-sheet" ref={dialog} aria-label="Activity" onClose={()=>{setOpen(false);feed.setTarget(null);}}
       onKeyDown={e=>{if(e.key==="Escape")e.stopPropagation();}}
       onClick={e=>{if(e.target===dialog.current)dialog.current?.close();}}>
       {open&&<div>
-        <header><h2>Activity</h2><IconButton label="Refresh activity" onClick={feed.refresh}><ArrowClockwise size={17}/></IconButton>
+        <header><h2>Activity</h2><IconButton label="Refresh activity" onClick={()=>{feed.refresh();setVersion(n=>n+1);}}><ArrowClockwise size={17}/></IconButton>
           <IconButton label="Close activity" onClick={()=>dialog.current?.close()}><X size={17}/></IconButton></header>
         {(error||feed.error)&&<p role="alert">{error||feed.error}</p>}
-        {feed.pending.map(c=><article key={c.id}><small>Needs approval · expires {new Date(c.expiresAt).toLocaleTimeString()}</small>
+        {[...feed.pending].sort((a,b)=>Number(b.id===feed.target)-Number(a.id===feed.target)).map(c=><article key={c.id}><small>Needs approval · expires {new Date(c.expiresAt).toLocaleTimeString()}</small>
           <p>{c.summary}</p><footer>
             <Button disabled={busy||feed.loading} onClick={()=>void act(c.id,"reject")}>Decline</Button>
             <Button variant="primary" disabled={busy||feed.loading} onClick={()=>void act(c.id,"approve")}><Check size={15}/>Approve</Button>
           </footer></article>)}
-        {feed.data?.running.map(task=><article key={task.id}><small>Working</small><p>{task.title}</p><small>{task.activity}</small></article>)}
-        {feed.data?.items.map(item=><article key={item.id}>
+        {!widget&&<nav className="attention-tabs" aria-label="Activity sections">
+          {["Recent","Jobs","Suggestions"].map(name=><Button key={name} aria-pressed={tab===name} variant="quiet" onClick={()=>{setTab(name);setError("");}}>{name}</Button>)}
+        </nav>}
+        {tab==="Jobs"&&<Jobs key={version} account={feed.account} open={id=>{if(!feed.focus(id))return false;dialog.current?.close();return true;}}/>}
+        {tab==="Suggestions"&&<Suggestions key={version} account={feed.account} create={item=>{
+          if(feed.create(item))dialog.current?.close();else setError("Finish the current task draft before adding another.");
+        }}/>}
+        {tab==="Recent"&&feed.data?.running.map(task=><article key={task.id}><small>Working</small><p>{task.title}</p><small>{task.activity}</small></article>)}
+        {tab==="Recent"&&feed.data?.items.map(item=><article key={item.id}>
           <IconButton label="Dismiss activity" disabled={busy||feed.loading} onClick={()=>void act(item.id)}><X size={16}/></IconButton>
           <small>{item.category} · {new Date(item.at).toLocaleString()}</small><p>{item.title}</p>
         </article>)}
-        {!feed.pending.length&&!feed.data?.items.length&&!feed.data?.running.length&&!feed.error&&<p role="status">{feed.loading?"Checking activity…":"All caught up"}</p>}
+        {tab==="Recent"&&!feed.pending.length&&!feed.data?.items.length&&!feed.data?.running.length&&!feed.error&&<p role="status">{feed.loading?"Checking activity…":"All caught up"}</p>}
       </div>}
     </dialog>
   </>;

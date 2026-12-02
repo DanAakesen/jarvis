@@ -132,10 +132,11 @@ opaque labels and icons. Solid glass removes transparency.
 Corner clearance keeps the taper inside the monitor work area. See
 [motion rationale](design/motion.md) for sources and tuning.
 
-A yellow border around a screen/window can be Windows' screen-capture indicator
-from external test tools. This widget has no screen-capture API or permission.
-Prefer browser-rendered screenshots for UI checks; a screenshot of the renderer
-is sufficient for this surface and avoids starting desktop capture.
+In Chat, choose **+ → Share window or screen**, select the source and press
+**Preview**. Alternatively choose **Live camera**. The preview stays local
+until Send samples one frame for the current turn. **Stop sharing** releases
+the stream. Windows can display its capture indicator during a preview.
+Use renderer screenshots and simulated devices for automated checks.
 
 The attachment retracts once the row expands, leaving a closed floating frame. Thin orange border fronts travel from both sides of the orb and meet opposite the header (at the top for bottom docking), then fade completely. Opening or changing views replays this finite cue; reduced motion skips it. The selected option uses label weight without a filled tile. Collapsing in Orb only mode restores the resting attachment; Mini bar retains its floating header at the dock.
 

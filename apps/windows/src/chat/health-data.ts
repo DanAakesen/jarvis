@@ -17,7 +17,7 @@ export type Workout = {id:string; startedAt:string; sessionType:string; title?:s
 export type Lift = {id:string; performedAt:string; exerciseName:string; weightKg:number; reps:number; sets:number; vault?:string};
 export type MealPage = {items:Meal[];next?:{occurredAt:string;id:string}|null};
 export type QueryPage<T> = {items:T[];coverage:{hasMore:boolean;next?:unknown};status:string};
-export type Budget={localDate:string;kcal:{restingKcal:number|null;activeKcal:number|null;deficitKcal:number|null;eatenKcal:number|null;allowanceKcal:number|null;remainingKcal:number|null}};
+export type Budget={localDate:string;protein?:{state:"ready"|"partial"|"unknown";targetGrams:number|null;remainingGrams:number|null;unknownProteinMeals:number};kcal:{restingKcal:number|null;activeKcal:number|null;deficitKcal:number|null;eatenKcal:number|null;allowanceKcal:number|null;remainingKcal:number|null}};
 export const number=(v:number)=>v.toLocaleString(undefined,{maximumFractionDigits:1});
 export function localDate(d:Date) {
   return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
@@ -63,3 +63,17 @@ export function sampleCapture(kind:Capture,body:Record<string,string|number>) {
   } else if(!fixtureLifts.some(l=>l.id===id))fixtureLifts.unshift({id,exerciseName:String(body.exerciseName),performedAt:new Date().toISOString(),weightKg:Number(body.weightKg),reps:Number(body.reps),sets:Number(body.sets)});
   return {entry:{id,vault:"synced"}};
 }
+
+export function sampleChange(entry:Lift|Workout,patch:Record<string,unknown>|null){
+  const items = "sessionType" in entry ? fixtureWorkouts : fixtureLifts;
+  const index=items.findIndex(item=>item.id===entry.id);
+  if(index<0)throw new Error("Entry no longer exists.");
+  if(patch)Object.assign(items[index],patch);
+  else items.splice(index,1);
+  return {entry:{id:entry.id}};
+}
+
+export type Period = "Day"|"Week"|"Month"|"All";
+export type Row=Record<string,string|number|null>;
+export const sources={training:"daily.health.workouts",steps:"daily.health.metrics",sleep:"daily.health.sleep",nutrition:"daily.nutrition.days"};
+export const dayKey={training:"workout_date",steps:"metric_date",sleep:"sleep_date",nutrition:"meal_date"};

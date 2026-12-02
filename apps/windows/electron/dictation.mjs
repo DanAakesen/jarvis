@@ -1,16 +1,27 @@
-import {spawn} from "node:child_process";
+import {spawn,execFile} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
-export function createDictation(emit,launch=()=>spawn(fileURLToPath(new URL("../dist/native/Jarvis.Dictation.exe",import.meta.url)).replace(/\.asar([\\/])/,".asar.unpacked$1"),[],{windowsHide:true,stdio:["pipe","pipe","ignore"]})) {
+const executable=fileURLToPath(new URL("../dist/native/Jarvis.Dictation.exe",import.meta.url)).replace(/\.asar([\\/])/,".asar.unpacked$1");
+const languageCode=/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i;
+export function dictationLanguages(){
+  return new Promise((resolve,reject)=>{
+    execFile(executable,["--check"],{windowsHide:true,timeout:8000},(error,stdout)=>{
+      if(error&&error.code!==2){reject(Error("Could not load Windows speech languages."));return;}
+      resolve([...new Set(stdout.trim().split(/\s+/).filter(value=>languageCode.test(value)))]);
+    });
+  });
+}
+export function createDictation(emit,launch=language=>spawn(executable,language?[language]:[],{windowsHide:true,stdio:["pipe","pipe","ignore"]})) {
   let active;
   function close(){
     if(!active)return;
     const run=active;active=null;clearTimeout(run.timer);run.lines.close();run.child.kill();
   }
-  function start(id){
+  function start(id,language=""){
+    if(language&&(typeof language!=="string"||!languageCode.test(language)))throw Error("Invalid speech language.");
     if(typeof id!=="string"||!/^[a-f0-9-]{36}$/i.test(id))throw new Error("Invalid dictation request.");
     if(active)throw new Error("Dictation is already running.");
-    const child=launch(),lines=createInterface({input:child.stdout});
+    const child=launch(language),lines=createInterface({input:child.stdout});
     const run={id,child,lines,timer:null,finished:false};active=run;
     const notify=(type,text="")=>{if(active===run)emit({id,type,text});};
     function failed(message){notify("error",message);if(active===run)close();}

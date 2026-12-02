@@ -11,6 +11,7 @@ import type { JarvisOrbState } from "../orb/shared/voice-presentation";
 import { localDate, type Task } from "../library/useLibrary";
 
 import { mergeActivity, type ToolCall } from "./ToolActivity";
+import { devicePreferences } from "../ui/device-preferences";
 import { useDesktopVoice } from "./useDesktopVoice";
 import { useAttachments } from "./useAttachments";
 import { useSharedDraft } from "./useSharedDraft";
@@ -115,7 +116,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     patch:(patch)=>reduce({type:"native-patch",patch}),
     status:setActivity, error:setError, ended:()=>{void history();}
   });
-  const sendLive=async(text:string,steer=false)=>{
+  const sendLive=async(text:string,steer=false,visual?:{source:"screen"|"camera";frame:string})=>{
     if(!api||!owner||sending.current)return;
     const generation=owner;
     sending.current=true;setError("");
@@ -123,6 +124,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       const saved=await shared.flush();
       if(activeOwner.current!==generation)return;
       const revision=saved?.text===text?saved.revision:undefined;
+      if(steer&&visual)throw Error("Wait for this reply to finish or stop sharing before steering.");
       if(steer&&attachments.items.length)throw new Error("Send attachments after the active reply finishes.");
       if(steer){
         const row=await api.steerChat(text,revision);
@@ -133,7 +135,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         if(activeOwner.current!==generation)return;
         attachmentBatch.current=batch.map(item=>item.key);
         pending.current=text;reduce({type:"native-patch",patch:{phase:"thinking"}});
-        await api.sendChat(text,revision,batch.map(item=>item.id));
+        await api.sendChat(text,revision,batch.map(item=>item.id),visual);
       }
     }catch(e){if(activeOwner.current===generation){setError(e instanceof Error?e.message:"Could not send this message.");if(!steer)reduce({type:"native-patch",patch:{phase:"idle"}});pending.current=null;}}
     finally{sending.current=false;}
@@ -146,7 +148,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       return;
     }
     if(event.type==="draft"){shared.edit(String(event.text??""));return;}
-    if(event.type==="send"){void sendLive(String(event.text??state.draft),isBusy(state.phase));return;}
+    if(event.type==="send"){void sendLive(String(event.text??state.draft),isBusy(state.phase),event.visual as Parameters<typeof sendLive>[2]);return;}
     if(event.type==="stop"){void api.stopChat().catch(e=>setError(e.message));return;}
     if(event.type==="retry"){void api.resumeChat().then(found=>{if(!found)void history();}).catch(e=>setError(e.message));return;}
     if(event.type==="voice"){if(event.active)void voice.start();else voice.stop();return;}
@@ -156,7 +158,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(dictation.current||!owner||state.voice)return;
       const id=crypto.randomUUID();dictation.current=id;finishingDictation.current=false;
       setError("");reduce(event);
-      void api.startDictation(id).catch(e=>{if(dictation.current===id){dictation.current=null;reduce({type:"cancel-capture"});setError(e.message);}});return;
+      void api.startDictation(id,devicePreferences().language).catch(e=>{if(dictation.current===id){dictation.current=null;reduce({type:"cancel-capture"});setError(e.message);}});return;
     }
     if(dictation.current&&(event.type==="finish-dictation"||event.type==="cancel-capture")){
       const accept=event.type==="finish-dictation",id=dictation.current;

@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { ArrowClockwise, CaretLeft, CaretRight, GitBranch, GitPullRequest, MagnifyingGlass, Plus } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowUpRight, CaretLeft, CaretRight, GitBranch, GitPullRequest, MagnifyingGlass, Plus } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "../ui/Controls";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { columns, sampleBoard, sampleJobs, sampleProjects, sampleReleases, states, titleCase } from "./factory-data";
@@ -16,6 +16,18 @@ const formatDate=(s:string)=>new Date(s).toLocaleDateString(undefined,{month:"sh
 
 import { FactoryReadStatus, useFactoryRefresh } from "./FactoryReadStatus";
 
+function GitHubLink({repo,kind,id}:{repo:string;kind:"issues"|"pull"|"commit";id:number|string}) {
+  const [failed,setFailed]=useState(false);
+  const api=window.jarvisWindow;
+  if(!api||!/^[-\w.]+\/[-\w.]+$/.test(repo)||!/^[a-f0-9]+$/i.test(String(id)))return null;
+  const label=kind==="issues"?"Issue":kind==="pull"?"PR":"Commit";
+  return <><Button variant="quiet" aria-label={"Open "+label+" "+id+" on GitHub"} onClick={()=>{
+    setFailed(false);
+    void api.openWebLink("https://github.com/"+repo+"/"+kind+"/"+id).catch(()=>setFailed(true));
+  }}>{label}<ArrowUpRight size={14}/></Button>
+  {failed&&<small role="alert">Could not open GitHub.</small>}</>;
+}
+
 function BoardView({account,project,onOpen}:ProjectProps) {
   const [query,setQuery]=useState("");
   const valid=useCallback((board:Board)=>board?.project?.id===project.id&&Array.isArray(board.columns)&&board.columns.every(c=>Array.isArray(c.cards)&&c.cards.every(card=>card.issue?.title&&Array.isArray(card.issue.blockedBy))),[project.id]);
@@ -29,7 +41,9 @@ function BoardView({account,project,onOpen}:ProjectProps) {
       const all=read.data!.columns.find(c=>c.id===id)?.cards??[];
       const cards=all.filter(c=>!search||c.issue.title.toLowerCase().includes(search)||String(c.issue.number)===search.replace(/^#/,""));
       return <section className="factory-lane factory-material" key={id} data-stage={id}><h3><i/>{name}<small>{cards.length}</small></h3>
-        {cards.map(({issue,pr,task})=><article key={issue.number} className="factory-ticket"><small>#{issue.number}</small>
+        {cards.map(({issue,pr,task})=><article key={issue.number} className="factory-ticket"><div className="factory-external"><small>#{issue.number}</small>
+            <GitHubLink repo={project.repo} kind="issues" id={issue.number}/>
+            {pr&&<GitHubLink repo={project.repo} kind="pull" id={pr.number}/>}</div>
           {task?<button className="factory-link" onClick={()=>onOpen(task.id)}>{issue.title}<CaretRight size={14}/></button>:<strong>{issue.title}</strong>}
           <div className="factory-meta">{task&&<span>{titleCase(task.agent)}</span>}{pr&&<span><GitPullRequest size={14}/> {pr.draft?"Draft ":""}PR {pr.number} · {pr.checks}</span>}{issue.labels.map(l=><span key={l}>{l}</span>)}</div>
           {issue.blockedBy.length>0&&<small>Blocked by {issue.blockedBy.map(n=>"#"+n).join(", ")}</small>}</article>)}
@@ -56,9 +70,28 @@ function ReleaseView({account,project,onOpen}:ProjectProps) {
     <section className="factory-material"><h3>Releases</h3>{!v.releases.length&&<p>No releases yet.</p>}{v.releases.map(r=><details key={r.id}><summary><strong>{r.version}</strong> · {titleCase(r.status)}</summary><p>{r.sha.slice(0,8)} · {formatDate(r.createdAt)}</p>
       {v.deployments.filter(d=>d.releaseId===r.id).map(d=><p key={d.id}>{d.environment} · {d.status}</p>)}
       {v.workflowRuns.filter(w=>w.releaseId===r.id).map(w=><p key={w.id}>{w.workflow} · {w.conclusion||w.status}</p>)}</details>)}</section>
-    <section className="factory-material"><h3>Pull requests</h3>{!v.pullRequests.length&&<p>No pull requests.</p>}{v.pullRequests.map(pr=><div key={pr.id}><strong>#{pr.number} · {pr.branch}</strong><p>{pr.state} · {pr.checks} {pr.taskId&&<Button variant="quiet" onClick={()=>onOpen(pr.taskId!)}>View task</Button>}</p></div>)}</section>
-    <section className="factory-material"><h3>Workflow runs</h3>{v.workflowRuns.map(w=><p key={w.id}>{w.workflow} · {w.conclusion||w.status}</p>)}{!v.workflowRuns.length&&<p>No runs yet.</p>}</section>
-    <section className="factory-material"><h3>Commits</h3>{v.graph?.commits.map(c=><p key={c.sha}><code>{c.sha.slice(0,7)}</code> {c.message}</p>)}{!v.graph?.commits.length&&<p>No commit history available.</p>}{v.graph?.truncated&&<small>Showing the latest commits.</small>}</section>
+    <section className="factory-material"><h3>Pull requests</h3>{!v.pullRequests.length&&<p>No pull requests.</p>}{v.pullRequests.map(pr=><div key={pr.id}><strong>#{pr.number} · {pr.branch}</strong><p>{pr.state} · {pr.checks} <GitHubLink repo={project.repo} kind="pull" id={pr.number}/> {pr.taskId&&<Button variant="quiet" onClick={()=>onOpen(pr.taskId!)}>View task</Button>}</p></div>)}</section>
+    <section className="factory-material"><h3>Workflow runs</h3>{v.workflowRuns.map(w=><details key={w.id}>
+      <summary>{w.workflow} · {w.conclusion||w.status}</summary>
+      <p><code>{w.headSha}</code></p>
+      {w.startedAt&&<p>Started {new Date(w.startedAt).toLocaleString()}</p>}
+      {w.completedAt&&<p>Finished {new Date(w.completedAt).toLocaleString()}</p>}
+      {w.pullRequestNumber&&<GitHubLink repo={project.repo} kind="pull" id={w.pullRequestNumber}/>}
+      {w.taskId&&<Button variant="quiet" onClick={()=>onOpen(w.taskId!)}>View task</Button>}
+    </details>)}{!v.workflowRuns.length&&<p>No runs yet.</p>}</section>
+    <section className="factory-material"><h3>Commits</h3>{v.graph?.commits.map(c=><details key={c.sha}>
+      <summary><code>{c.sha.slice(0,7)}</code> {c.message.split("\n")[0]}</summary>
+      <p>{c.author} · {new Date(c.committedAt).toLocaleString()}</p>
+      <p><code>{c.sha}</code> <GitHubLink repo={project.repo} kind="commit" id={c.sha}/></p>
+      {c.message.includes("\n")&&<p className="factory-request">{c.message.slice(c.message.indexOf("\n")).trim()}</p>}
+      {!!c.parents?.length&&<p>Parents · {c.parents.map(p=>p.slice(0,7)).join(" · ")}</p>}
+      {v.releases.filter(r=>r.sha===c.sha).map(r=><p key={r.id}>Release {r.version} · {titleCase(r.status)}</p>)}
+      {v.pullRequests.filter(p=>p.headSha===c.sha).map(pr=><p key={pr.id}>
+        #{pr.number} · {pr.state} · {pr.checks}
+        {pr.taskId&&<Button variant="quiet" onClick={()=>onOpen(pr.taskId!)}>View task</Button>}
+      </p>)}
+      {v.workflowRuns.filter(w=>w.headSha===c.sha).map(w=><p key={w.id}>{w.workflow} · {w.conclusion||w.status}</p>)}
+    </details>)}{!v.graph?.commits.length&&<p>No commit history available.</p>}{v.graph?.truncated&&<small>Showing the latest commits.</small>}</section>
   </div>}</>;
 }
 

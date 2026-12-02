@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Button, SelectField } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 
@@ -25,6 +25,39 @@ const valid=(s:Preferences)=>!!s?.revision&&Array.isArray(s.sources)&&Array.isAr
 const validStatus=(s:Status)=>Number.isFinite(s?.budget?.estimatedSpendDkk);
 const names:Record<string,string>={todos:"Tasks",todo:"Tasks",clash:"Schedule conflicts",prep:"Preparation",x:"X",factory:"Software Factory"};
 const label=(id:string)=>names[id]??id[0].toUpperCase()+id.slice(1);
+
+type Run={id:string;startedAt:string;status:string;findingCount:number;reason?:string};
+const demoRuns=()=>({runs:[] as Run[]});
+const validRuns=(v:ReturnType<typeof demoRuns>)=>Array.isArray(v?.runs);
+function RecentChecks({account,paused}:{account:string|null;paused:boolean}){
+  const page=useWorkspaceRead(account,"proactiveRuns",{},demoRuns,validRuns);
+  const [busy,setBusy]=useState(false);
+  const [notice,setNotice]=useState("");
+  const running=page.data?.runs.some(r=>r.status==="running");
+  useEffect(()=>{
+    if(!running)return;
+    const timer=setInterval(page.refresh,10000);
+    return ()=>clearInterval(timer);
+  },[running]);
+  async function check(){
+    setBusy(true);
+    try{
+      await window.jarvisWindow!.workspace("runProactive");
+      setNotice("Check requested.");
+    }catch(e){
+      const message=e instanceof Error?e.message:"Could not start the check.";
+      setNotice(message.includes("429")?"Check limit reached. Try again later.":message);
+    }finally{page.refresh();setBusy(false);}
+  }
+  return <details className="settings-disclosure"><summary>Recent checks</summary>
+    {account&&<Button disabled={paused||busy||running} onClick={()=>void check()}>Check now</Button>}
+    {(notice||page.error)&&<p role="status">{page.error||notice}</p>}
+    {page.data?.runs.map(r=><div className="insight-pair" key={r.id}>
+      <span>{new Date(r.startedAt).toLocaleString()}<small>{r.reason??r.findingCount+" findings"}</small></span>
+      <strong>{r.status==="done"?"Completed":label(r.status)}</strong>
+    </div>)}
+  </details>;
+}
 
 export function ProactiveSettings({account}:{account:string|null}) {
   const remote=useWorkspaceRead(account,"proactiveSettings",{},preview,valid);
@@ -74,6 +107,7 @@ export function ProactiveSettings({account}:{account:string|null}) {
         {live.nextSlotAt&&<span>Next check · {new Date(live.nextSlotAt).toLocaleString()}</span>}</div>
       <div className="insight-pair"><span>Estimated this month</span><span>{live.budget.estimatedSpendDkk.toFixed(2)} / {live.budget.monthlyLimitDkk} DKK</span></div>
     </section>}
+    <RecentChecks account={account} paused={base.paused}/>
     {(remote.error||status.error)&&<p role="alert">{remote.error||status.error}</p>}
     <fieldset className="settings-fields" disabled={busy}>
       <label className="settings-toggle">Pause proactive checks<input type="checkbox" checked={values.paused} onChange={e=>change({paused:e.target.checked})}/></label>

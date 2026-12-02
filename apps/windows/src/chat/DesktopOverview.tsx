@@ -1,8 +1,12 @@
+import { HomeActivity,type HealthRoute } from "./HomeActivity";
 import { useNoteSearch } from "../library/useNoteSearch";
+import { HealthCapture } from "./HealthCapture";
+import "./desktop-health.css";
+import { ConversationSearch } from "./ConversationSearch";
 import { TodayBrief } from "./TodayBrief";
 import { useRef, useState } from "react";
 import { motion } from "motion/react";
-import { ArrowUpRight, CheckCircle, Circle, FileText, MagnifyingGlass, NotePencil, Plus } from "@phosphor-icons/react";
+import { Barbell, PersonSimpleRun, ArrowUpRight, CheckCircle, Circle, FileText, MagnifyingGlass, NotePencil, Plus } from "@phosphor-icons/react";
 import { Button, IconButton } from "../ui/Controls";
 import { ChatComposer } from "./ChatComposer";
 import type { PreviewChat } from "./usePreviewChat";
@@ -15,11 +19,14 @@ type Props = {
   chat: PreviewChat;
   reduced: boolean;
   account: string | null;
+  openHealth:(route:HealthRoute)=>void;
   openCalendar: () => void;
   navigate: (section: "chat" | "tasks" | "notes") => void;
 };
 
-export function DesktopOverview({ page, library, chat, reduced, navigate, account, openCalendar }: Props) {
+export function DesktopOverview({ page, library, chat, reduced, navigate, account, openHealth, openCalendar }: Props) {
+  const [entry,setEntry]=useState<"lift"|"workout">();
+  const [saved,setSaved]=useState("");
   const [query, setQuery] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const today = localDate();
@@ -56,11 +63,17 @@ export function DesktopOverview({ page, library, chat, reduced, navigate, accoun
   return <motion.div className="desktop-overview" initial={reduced ? false : { opacity: 0, y: 9 }}
     animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.2, ease: "easeOut" }}>
     <div className="overview-scroll">
-      {search ? <label className="overview-search"><MagnifyingGlass size={20} /><input autoFocus type="search" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search notes and tasks" placeholder="Search notes and tasks" /></label> :
+      {search ? <label className="overview-search"><MagnifyingGlass size={20} /><input autoFocus type="search" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search notes, tasks and conversation" maxLength={500} placeholder="Search notes, tasks and conversation" /></label> :
         <div className="overview-date"><time dateTime={today}>{new Intl.DateTimeFormat(undefined,{weekday:"long",month:"long",day:"numeric"}).format(new Date())}</time>
-          <div className="overview-actions"><Button onClick={() => start("notes")}><NotePencil size={17}/>New note</Button><Button onClick={() => start("tasks")}><Plus size={17}/>New task</Button></div>
+          <div className="overview-actions"><Button onClick={() => start("notes")}><NotePencil size={17}/>New note</Button><Button onClick={() => start("tasks")}><Plus size={17}/>New task</Button>
+            <IconButton label="Log workout" onClick={()=>{setSaved("");setEntry("workout");}}><PersonSimpleRun size={20}/></IconButton>
+            <IconButton label="Log lift" onClick={()=>{setSaved("");setEntry("lift");}}><Barbell size={20}/></IconButton></div>
         </div>}
-      {!search && <TodayBrief account={account} today={today} openCalendar={openCalendar} reduced={reduced}/>}
+      {!search&&entry&&<HealthCapture key={entry} kind={entry} onClose={()=>setEntry(undefined)} onSaved={message=>{setEntry(undefined);setSaved(message);}}/>}
+      {!search&&saved&&<p role="status">{saved}</p>}
+      {!search && <TodayBrief key={saved} account={account} today={today} openCalendar={openCalendar} reduced={reduced}/>}
+      {!search&&<HomeActivity key={today+saved} today={today} account={account} open={openHealth}/>}
+      {search&&<ConversationSearch query={query} account={account} chat={chat}/>}
       <div className="overview-columns">
         <section><h2>{search ? "Tasks" : "Due by today"}</h2>
           {tasks.length ? tasks.map(t => <div key={t.id} className="overview-task">

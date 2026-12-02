@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { devicePreferences } from "../ui/device-preferences";
 import { Camera, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "../ui/Controls";
 
@@ -26,7 +27,7 @@ export function CameraCapture({onClose,onPhoto}:{onClose:()=>void;onPhoto:(file:
     async function start(){
       await window.jarvisWindow?.prepareCamera();
       if(cancelled)return;
-      stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{width:{ideal:1920},height:{ideal:1080}}});
+      stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{...(devicePreferences().camera?{deviceId:{exact:devicePreferences().camera}}:{}),width:{ideal:1920},height:{ideal:1080}}});
       if(cancelled||!video.current){stop();return;}
       video.current.srcObject=stream;
       stream.getVideoTracks()[0].onended=end;

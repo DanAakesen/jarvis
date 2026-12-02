@@ -1,7 +1,7 @@
 // Renderer callers name a domain action. Paths, HTTP verbs and auth headers belong to main.
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const simpleReads = new Map([
-  ["proactiveSettings","/proactive/settings"],["proactiveStatus","/proactive/status"],
+  ["jobs","/jobs"],["proactiveRuns","/proactive/runs"],["proactiveSettings","/proactive/settings"],["proactiveStatus","/proactive/status"],
   ["draft","/conversation/draft"],["preferences","/notes/preferences"],
   ["noteTree","/notes/tree"],["folderOrder","/notes/folder-order"],
   ["graph","/knowledge/graph"],["homeBrief","/home/brief"],["activity","/now"],
@@ -75,11 +75,27 @@ export function workspaceRequest(operation, input={}) {
       return {method:"POST",path:"/health/"+resource,body:input};
     }
     case "editLift":
-    case "removeLift": {
+    case "removeLift":
+    case "editWorkout":
+    case "removeWorkout": {
       const {id,...body}=input;
-      if (!uuid.test(id)) throw new Error("Invalid lift.");
-      return {method:operation==="editLift"?"PATCH":"DELETE",path:"/health/lifts/"+id,...(operation==="editLift"?{body}:{})};
+      if (!uuid.test(id)) throw new Error("Invalid training entry.");
+      const lift=operation.endsWith("Lift");
+      const path="/health/"+(lift?"lifts/":"workouts/")+id;
+      if(operation.startsWith("remove"))return {method:"DELETE",path};
+      const keys=lift?["exerciseName","weightKg","sets","reps"]:["sessionType","title","durationMinutes","note"];
+      if(!Object.keys(body).length||Object.keys(body).some(k=>!keys.includes(k)))throw new Error("Invalid training update.");
+      return {method:"PATCH",path,body};
     }
+    case "cancelJob":
+    case "dismissJob":
+      if(!uuid.test(input.id))throw Error("Invalid job.");
+      return {method:"POST",path:"/jobs/"+input.id+(operation==="cancelJob"?"/cancel":"/dismiss")};
+    case "findings":return {method:"GET",path:query("/proactive/items",{state:input.state,limit:100},["state","limit"])};
+    case "findingFeedback":
+      if(!uuid.test(input.id)||!["seen","useful","wrong","dismiss","snooze","fewer","undo_fewer"].includes(input.action))throw Error("Invalid feedback.");
+      return {method:"POST",path:"/proactive/items/"+input.id+"/feedback",body:{action:input.action,...(input.action==="snooze"?{snoozeUntil:input.snoozeUntil}:{})}};
+    case "runProactive":return {method:"POST",path:"/proactive/runs"};
     case "renewCodex":return {method:"POST",path:"/settings/credentials/codex-login/renew"};
     case "createDeployment":{
       const {model,version,sku,capacity}=input;
@@ -124,6 +140,7 @@ export function workspaceRequest(operation, input={}) {
     case "notes": return {method:"GET",path:query("/notes",input,["directory","query","offset","limit","sort"])};
     case "note": return {method:"GET",path:query("/notes/note",input,["path"])};
     case "tasks": return {method:"GET",path:query("/vault/tasks",input,["q","state"])};
+    case "conversationSearch": return {method:"GET",path:query("/conversation/search",input,["q","source","from","limit"])};
     case "history": return {method:"GET",path:query("/conversation/history",input,["before","limit","sourceMessageId"])};
     case "calendar": return {method:"GET",path:query("/calendar/events",input,["from","to"])};
     case "usage": return {method:"GET",path:query("/usage",input,["period"])};

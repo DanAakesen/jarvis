@@ -1,3 +1,4 @@
+import type { HealthRoute } from "./HomeActivity";
 import { AccountAccess } from "../ui/AccountAccess";
 import { Activity, type useActivity } from "../ui/Activity";
 import "./desktop-overview.css";
@@ -52,6 +53,8 @@ export default function FullChatApp({
   onReturn: () => void;
   children: ReactNode;
 }) {
+  const [healthRoute,setHealthRoute]=useState<HealthRoute>();
+  useEffect(()=>{if(desktopPage!=="health")setHealthRoute(undefined);},[desktopPage]);
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -80,12 +83,12 @@ export default function FullChatApp({
       case "appearance": return <AppearanceView controller={appearance}/>;
       case "knowledge": return <DesktopGraph key={account??"preview"} account={account} onNote={openGraphNote}/>;
       case "factory": return <DesktopFactory key={account??"preview"} account={account}/>;
-      case "health": return <DesktopHealth key={account??"preview"} account={account}/>;
+      case "health": return <DesktopHealth initial={healthRoute} key={account??"preview"} account={account} notes={library.notes.items} open={openGraphNote}/>;
       case "usage": return <DesktopUsage account={account}/>;
       case "status": return <DesktopStatus account={account}/>;
       case "calendar": return <DesktopCalendar account={account} library={library} openTask={id=>{library.setScope("All");library.tasks.setQuery("");library.tasks.open(id);openDestination("tasks");}}/>;
       case "search":
-      case "home": return <DesktopOverview account={account} openCalendar={()=>openDestination("calendar")} page={desktopPage} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
+      case "home": return <DesktopOverview openHealth={route=>{setHealthRoute(route);openDestination("health");}} account={account} openCalendar={()=>openDestination("calendar")} page={desktopPage} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
     }
   }
   return (

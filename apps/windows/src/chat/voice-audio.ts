@@ -1,4 +1,5 @@
 // Uses the same 24 kHz PCM capture and queued playback as the Jarvis web client.
+import { devicePreferences } from "../ui/device-preferences";
 const SAMPLE_RATE = 24000;
 export interface VoiceAudio {
   /** Creates or resumes browser audio; call synchronously from the user's start gesture. */
@@ -86,6 +87,12 @@ export function browserAudio(): VoiceAudio {
     async prepare() {
       context ??= new AudioContext();
       await context.resume();
+      const output=devicePreferences().speaker;
+      if(output){
+        const sink=context as AudioContext & {setSinkId?:(id:string)=>Promise<void>};
+        if(!sink.setSinkId)throw Error("This audio device cannot be selected. Choose Windows default.");
+        await sink.setSinkId(output);
+      }
     },
     async requestMicrophone() {
       if (stream?.getAudioTracks().some((track) => track.readyState === 'live')) return;
@@ -93,7 +100,8 @@ export function browserAudio(): VoiceAudio {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new DOMException('Microphone capture is unavailable in this browser.', 'NotSupportedError');
       }
-      const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const input=devicePreferences().microphone;
+      const audioStream = await navigator.mediaDevices.getUserMedia({ audio:input?{deviceId:{exact:input}}:true });
       if (generation !== inputGeneration) {
         // Voice ended while the permission prompt was open: discard the late grant immediately.
         for (const track of audioStream.getTracks()) track.stop();
