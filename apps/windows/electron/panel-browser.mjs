@@ -29,6 +29,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
   function close(id){
     const tab=tabs.get(id);if(!tab)return;
     awaitingView.get(id)?.(false);
+    tab.shareLife?.abort();
     tabs.delete(id);hide(tab);if(!tab.view.webContents.isDestroyed())tab.view.webContents.close();
   }
   function reset(){
@@ -58,6 +59,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     if (!/^web-[a-f0-9-]{36}$/i.test(id) || Date.now() >= command.expiresAt || signal.aborted) throw Error("The browser operation expired.");
     let tab=tabs.get(id);
     if(command.grant && tab?.grant!==command.grant)throw Error("Sharing ended for this tab.");
+    if(command.grant)signal=AbortSignal.any([signal,tab.shareLife.signal]);
     if(command.kind==="open") {
       const url=externalWebUrl(command.url);
       if(!url)throw Error("Invalid browser address.");
@@ -81,10 +83,14 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
       }
       if(!tab || !allowed() || signal.aborted || Date.now()>=command.expiresAt)throw Error("The originating tab is unavailable.");
       await tab.view.webContents.loadURL(url);
+      signal.throwIfAborted();
       return {tabId:id};
     }
     if(!tab || !allowed())throw Error("The originating tab is unavailable.");
-    return inspectOrFollow(id,tab.view.webContents,command,signal);
+    const result=await inspectOrFollow(id,tab.view.webContents,command,signal);
+    signal.throwIfAborted();
+    if(tabs.get(id)!==tab||!allowed())throw Error("The originating tab is unavailable.");
+    return result;
   }
   ipcMain.handle("panel:browser",async(event,id,action,value)=>{
     if(!owns(event)||typeof id!=="string"||!/^web-[a-f0-9-]{36}$/i.test(id))throw Error("Invalid browser tab.");
@@ -94,6 +100,8 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     if(!allowed())throw Error("Open desktop Chat to browse.");
     if(action==="share"){
       if(!tab?.attached || typeof value!=="boolean")throw Error("Open this tab to share it.");
+      tab.shareLife?.abort();
+      tab.shareLife=value?new AbortController():null;
       tab.grant=value ? randomUUID() : null;
       send({id,shared:!!tab.grant});return;
     }
@@ -116,9 +124,10 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     else if(action==="forward"&&c.navigationHistory.canGoForward())c.navigationHistory.goForward();
     else if(action==="reload"){tab.error="";c.reload();}
   });
-  function sharedContext(id){
+  function sharedContext(id,expectedGrant){
     const tab=tabs.get(id);
-    if(!tab?.grant||!tab.attached||!allowed())return undefined;
+    if(!tab?.grant||!allowed())return undefined;
+    if(expectedGrant?expectedGrant!==tab.grant:!tab.attached)return undefined;
     const contents=tab.view.webContents;
     const url=externalWebUrl(contents.getURL());
     if(!url)return undefined;

@@ -75,6 +75,7 @@ export function createChatTransport(request, emit, origins){
         }
         visualContext={source:visual.source,turnId,frameId:result.frameId,capturedAt:result.capturedAt};
       }
+      origins?.confirmShare?.(captured);
       const payload={text,...(visualContext?{visualContext}:{}),engine:"pi",...(windowsOrigin?{windowsOrigin}:{}),...(captured?.share?{sharedScreenContext:captured.share}:{}),...(Number.isInteger(revision)?{draftRevision:revision}:{}),...(attachmentIds?.length?{attachmentIds}:{})};
       const response=await request("POST",base()+"/turns",payload,{Accept:"text/event-stream"},[],true);
       if(start!==generation){await response.body?.cancel();return;}

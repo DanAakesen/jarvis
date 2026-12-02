@@ -4,6 +4,17 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+Set `JARVIS_BACKEND_SOURCE` to the Windows backend source folder with
+dependencies installed and run `npx electron scripts/check-browser-routing.mjs`.
+The check used f69767da1, the Windows event feed, the backend broker and
+Decision loop, two real Electron tabs with identical titles, synthetic HTTPS
+pages and an additional web client. It intercepted Chat submission, switched
+tabs, reconnected and confirmed the initial tab on the first Voice frame.
+The original shared tab followed the link and the second tab stayed put.
+Revocation discarded an in-flight inspection and invalidated the captured
+grant even after sharing resumed. A simulated provider and audio socket
+were used. The deployed Voice contract carries tab origin only.
+
 Map cards keep the last 32 edited searches and routes in memory for the
 active owner. The desktop opens a separate tab and the widget opens an
 external link. Driving and walking require an explicit origin. Arrival

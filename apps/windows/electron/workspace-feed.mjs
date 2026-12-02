@@ -108,6 +108,12 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab) {
       const share=context.tabId?sharedTab?.(context.tabId):undefined;
       return {lease:c.lease,...context,...(share?{share}:{})};
     },
+    confirmShare(captured){
+      if(!captured?.share)return;
+      const grant=captured.share.windowsTab.grant;
+      if(connection?.lease!==captured.lease||sharedTab?.(captured.tabId,grant)?.windowsTab.grant!==grant)
+        throw Error("Sharing ended before this message was sent. Check the selected tab and try again.");
+    },
     async resolveOrigin(captured){
       if(!captured)return undefined;
       const c=connection;
