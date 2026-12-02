@@ -32,7 +32,7 @@ The Watch dashboard opens Chat or an adaptive tile Menu in one tap, above the ag
 
 ## Widgets and Live Activities
 
-- **iPhone Home screen** ([bundle](apps/ios/Widgets/JarvisWidgets.swift)): Gym (small Steps and Workouts; medium 30-day body trends, seven daily step bars and a seven-day workout count/active kcal footer; large weekly training), Software Factory, Upcoming and Home. Upcoming shows today's open tasks, then the first later task. Sign-out or launch without a session clears the snapshot, including during a refresh.
+- **iPhone Home screen** ([bundle](apps/ios/Widgets/JarvisWidgets.swift)): Gym (small Steps and Workouts; medium 30-day body trends, seven daily step bars and seven-day totals for workouts and workout kcal; large weekly training), Software Factory, Upcoming and Home. Upcoming shows today's open tasks, then the first later task. Sign-out or launch without a session clears the snapshot, including during a refresh.
 - **Live Activities:** Software Factory task, Voice call and a CarPlay-tracked calendar event.
 - **Watch complications** ([bundle](apps/ios/WatchWidgets/JarvisWatchWidgets.swift)): rectangular Daily steps, Nutrition, Home, Tasks and Body Fat; circular Tasks Today, Dictate, Protein left, Voice Session and Log lift. Protein left shows progress toward the daily goal, displays remaining grams in the ring and opens Nutrition when tapped. Dictate opens Chat for capture into a draft; it does not send a message.
 
