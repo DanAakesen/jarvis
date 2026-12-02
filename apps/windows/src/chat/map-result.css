@@ -1,0 +1,8 @@
+.map-result {display:grid;gap:10px;min-width:0;}
+.map-result>div {display:flex;gap:6px;flex-wrap:wrap;}
+.map-result .ui-quiet {padding:4px 7px;gap:6px;min-height:30px;font-size:13px;}
+.map-result .ui-quiet[aria-pressed=true],.map-result>button:enabled {color:var(--amber);}
+.map-result>button {justify-self:start;}
+.map-result>label {display:grid;align-items:center;grid-template-columns:40px minmax(0,1fr);font-size:13px;color:var(--muted);}
+.map-result input {min-width:0;width:100%;}
+.map-result small {color:var(--muted);line-height:1.5;}

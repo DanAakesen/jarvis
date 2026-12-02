@@ -98,7 +98,8 @@ export default function FullChatApp({
   links.current={panelTabs,workspace};
   const openLink=useCallback((url:string)=>{
     const {panelTabs,workspace}=links.current;
-    if(panelTabs.newTab(url))workspace.setPanel(true);
+    if(!panelTabs.newTab(url))return false;
+    workspace.setPanel(true);return true;
   },[]);
   function pageContent(){
     if(!desktopPage && section==="chat") {

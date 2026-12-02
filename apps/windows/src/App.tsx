@@ -1,3 +1,4 @@
+import {MapDrafts} from "./ui/MapDrafts";
 import { useAppearance, useTheme } from "./ui/useAppearance";
 import {
   useCallback,
@@ -650,6 +651,7 @@ export function App() {
       chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
   }
   return (
+    <MapDrafts owner={appearance.account?.name??null}>
     <div className={native ? "app native" : "app preview"}>
       {!native && (
         <header className="preview-header">
@@ -1129,5 +1131,6 @@ export function App() {
         </footer>
       )}
     </div>
+    </MapDrafts>
   );
 }

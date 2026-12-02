@@ -4,6 +4,18 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+Map cards keep the last 32 edited searches and routes in memory for the
+active owner. The desktop opens a separate tab and the widget opens an
+external link. Driving and walking require an explicit origin. Arrival
+and buffer are shown in the card only. iPhone lookup IDs, precise location,
+radius and nearest-place ordering are not portable. A web search is a
+fresh lookup. With Vite running, `npx electron scripts/check-map-result.cjs`
+checks widget-to-desktop edits. The separate public
+`npx electron scripts/check-maps-web.mjs` opened Times Square to Central
+Park in a real panel tab and verified the landmarks, walking controls
+and ETA. It uses English page labels. See
+[Apple Maps URLs](https://developer.apple.com/documentation/mapkit/unified-map-urls).
+
 Saving an existing task keeps its editor open with the returned version.
 Saving a note preserves the Notes search query. The library fixture rejects
 a mismatched task ID without dropping the edit. Run

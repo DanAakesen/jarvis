@@ -1,2 +1,2 @@
 import { createContext } from "react";
-export const OpenPanelLink=createContext<((url:string)=>void)|null>(null);
+export const OpenPanelLink=createContext<((url:string)=>boolean)|null>(null);
