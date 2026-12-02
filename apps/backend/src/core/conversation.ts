@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { RecoverableChat } from './recoverable-chat.js';
 import { draftOwner, draftRevisionSchema, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsTurn, windowsOriginSchema, type WindowsOriginInput } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
 import { chatBlockLimits, type ConversationSearchPage } from '@jarvis/contracts';
@@ -590,11 +591,12 @@ return {
         text: string;
         /** Older clients may explicitly name PI; normal chat never selects another engine. */
         engine?: 'pi';
+        windowsOrigin?: WindowsOriginInput;
         draftRevision?: number;
         attachmentIds?: string[];
         screenContext?: string;
         visualContext?: VisualContext;
-        sharedScreenContext?: { screenDescription: string; sharedWindowTitle?: string };
+        sharedScreenContext?: { screenDescription: string; sharedWindowTitle?: string; windowsTab?: { id: string; grant: string } };
       };
     }>('/conversation/sessions/:sessionId/turns', {
       preValidation: async (request, reply) => {
@@ -612,6 +614,7 @@ return {
           properties: {
             text: { type: 'string', minLength: 1, maxLength: 20_000 },
             engine: { type: 'string', enum: ['pi'] },
+            windowsOrigin: windowsOriginSchema,
             draftRevision: draftRevisionSchema,
             attachmentIds: {
               type: 'array',
@@ -627,6 +630,9 @@ return {
               properties: {
                 screenDescription: { type: 'string', minLength: 1, maxLength: 5_000 },
                 sharedWindowTitle: { type: 'string', minLength: 1, maxLength: 300 },
+                windowsTab: { type: 'object', additionalProperties: false, required: ['id','grant'], properties: {
+                  id: { type: 'string', maxLength: 40 }, grant: { type: 'string', format: 'uuid' },
+                } },
               },
               required: ['screenDescription'],
               additionalProperties: false,
@@ -641,6 +647,11 @@ return {
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const explicitEngine = request.body.engine;
+      const origin = request.body.windowsOrigin && request.principal
+        ? app.workspaceCommands.resolveWindowsOrigin(request.principal.objectId, request.body.windowsOrigin) : undefined;
+      const sharedTab = request.body.sharedScreenContext?.windowsTab;
+      if (sharedTab && (!origin?.tabId || origin.tabId !== sharedTab.id)) return reply.code(409).send({ error: 'The shared Jarvis tab changed' });
+      if (request.body.windowsOrigin && !origin) return reply.code(409).send({error:'Windows workspace connection changed'});
       if (!store) return reply.code(503).send({ error: 'Conversation storage unavailable' });
       const { sessionId } = request.params;
       if (!validId(sessionId)) return reply.code(400).send({ error: 'Invalid conversation session ID' });
@@ -806,17 +817,18 @@ return {
         publishActivity('thinking');
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
+        const windowsMessages = new Set<string>();
         try {
           const classifier = request.requireSharedScreenContext ? undefined : app.reflexClassifier;
           const finishReflex = classifier ? registerChatReflex(userMessage.id) : undefined;
           if (classifier && finishReflex) {
-            void runChatReflex(
+            void windowsTurn.run(origin, () => runChatReflex(
               request,
               classifier,
               text,
               userMessage.id,
               controller.signal,
-            ).then(finishReflex, () => finishReflex(null));
+            )).then(finishReflex, () => finishReflex(null));
           }
           let turnMessageId = userMessage.id;
           let turnText = text;
@@ -860,6 +872,10 @@ return {
             try {
               const proactiveContext = session.runtimeTest ? undefined
                 : await app.proactiveConversationContext?.read(request.principal!.objectId);
+              if (origin && piRequested) {
+                bindWindowsTurn(turnMessageId, origin);
+                windowsMessages.add(turnMessageId);
+              }
               if (piRequested && request.sharedScreenContext) {
                 // The PI agent calls its tools in requests of their own; they find the shared page by this message.
                 rememberSharedScreen(turnMessageId, request.sharedScreenContext);
@@ -867,6 +883,7 @@ return {
               }
               agentIterator = agent.stream({
                 messageId: turnMessageId,
+                ...(origin ? { windowsSurface: origin.surface } : {}),
                 requestId: request.id,
                 agentSessionId,
                 text: turnText,
@@ -1098,6 +1115,7 @@ return {
           activeTurn.roundController = null;
           app.chatBlocks.discard(sessionId);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
+          for (const id of windowsMessages) releaseWindowsTurn(id);
           if (activeTurns.get(sessionId) === activeTurn) activeTurns.delete(sessionId);
           if (!activityFinished) publishActivity(controller.signal.aborted ? 'interrupted' : 'ended');
         }

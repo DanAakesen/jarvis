@@ -6,6 +6,7 @@
 export interface SharedScreenContext {
   readonly screenDescription: string;
   readonly sharedWindowTitle?: string;
+  readonly windowsTab?: { id: string; grant: string };
 }
 
 const lifetimeMs = 10 * 60_000;

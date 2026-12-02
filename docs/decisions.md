@@ -4,6 +4,8 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 ## Standing rules
 
+Windows Chat uses a separate embedded browser session. A tab-specific request follows the tab that originated it across focus changes. Switching to another desktop or browser profile requires a separate request.
+
 | Date and source | Rule |
 | --- | --- |
 | 2026-12-01 — CarPlay Voice visuals | An ordinary request to show a visual uses the workspace. From CarPlay it appears inline in iPhone Chat with manual expansion. Small adaptive call symbols leave the native touch targets intact. |

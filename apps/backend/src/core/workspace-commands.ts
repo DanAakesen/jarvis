@@ -1,3 +1,5 @@
+import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserRequest } from './windows-browser.js';
+import { isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
 import {
@@ -41,6 +43,7 @@ interface WorkspaceConnection {
   readonly sessionId: string;
   readonly send: WorkspaceEventSender;
   readonly browser: boolean;
+  readonly windowsClientId?: string;
   snapshot?: WorkspaceSnapshot;
   snapshotAt?: number;
 }
@@ -176,21 +179,48 @@ export class WorkspaceCommandBroker {
   /** One-shot consumers. Command replay records must never retain the owner's coordinates or address. */
   private readonly locationReplies = new Map<string, (receipt: CurrentLocationReceipt) => void>();
   private snapshotClock = 0;
+  readonly windowsBrowser = new WindowsBrowserChannel();
+
+  requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal) {
+    const connection = this.originatingConnection(origin);
+    if (!connection?.snapshot || (origin.tabId && request.tabId !== origin.tabId)) {
+      throw new ToolRefusal('The originating Windows browser tab is unavailable.');
+    }
+    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant);
+  }
 
   isConnected(ownerId: string): boolean {
     return (this.connections.get(ownerId)?.size ?? 0) > 0;
   }
 
-  updateSnapshot(ownerId: string, sessionId: string, snapshot: WorkspaceSnapshot): boolean {
+  updateSnapshot(ownerId: string, sessionId: string, snapshot: WorkspaceSnapshot, windowsClientId?: string): boolean {
     const connection = this.connections.get(ownerId)?.get(sessionId);
     if (!connection) return false;
+    if (windowsClientId && (!isWindowsClientId(windowsClientId) || snapshot.device?.kind !== 'desktop' || connection.browser)) return false;
+    if (windowsClientId !== connection.windowsClientId) return false;
     connection.snapshot = snapshot;
     connection.snapshotAt = ++this.snapshotClock;
     return true;
   }
 
+  resolveWindowsOrigin(ownerId: string, value: unknown): WindowsTurnOrigin | undefined {
+    if (!isWindowsOriginInput(value)) return undefined;
+    const client = this.connections.get(ownerId)?.get(value.sessionId);
+    if (!client?.windowsClientId || !client.snapshot) return undefined;
+    if ([...(this.connections.get(ownerId)?.values() ?? [])].some(other => other !== client && other.windowsClientId === client.windowsClientId)) return undefined;
+    if (value.tabId && !client.snapshot.windows.some(w => w.viewId === value.tabId && w.state !== 'minimised')) return undefined;
+    return { clientId: client.windowsClientId, ownerId, surface: value.surface, ...(value.tabId ? {tabId:value.tabId} : {}) };
+  }
+
+  private originatingConnection(origin: WindowsTurnOrigin) {
+    const matches = [...(this.connections.get(origin.ownerId)?.values() ?? [])].filter(c => c.windowsClientId === origin.clientId);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   /** The most recently reported tab layout, which is the tab Dan is most likely looking at. */
   snapshot(ownerId: string): WorkspaceSnapshot | undefined {
+    const origin = windowsTurn.getStore();
+    if (origin && origin.ownerId === ownerId) return this.originatingConnection(origin)?.snapshot;
     return this.latestConnection(this.connections.get(ownerId)?.values() ?? [])?.snapshot;
   }
 
@@ -198,6 +228,8 @@ export class WorkspaceCommandBroker {
     const connections = [...(this.connections.get(ownerId)?.values() ?? [])];
     if (!connections.length) return undefined;
     const kinds = [...new Set(connections.map((connection) => connection.snapshot?.device?.kind ?? 'unknown device'))];
+    const origin = windowsTurn.getStore();
+    if (origin?.ownerId === ownerId) return `${kinds.join(' and ')} connected; active commands target the originating Windows ${origin.surface}`;
     const active = this.latestConnection(connections)?.snapshot?.device?.kind ?? 'unknown device';
     return `${kinds.join(' and ')} connected; commands go to the ${active}`;
   }
@@ -230,14 +262,14 @@ export class WorkspaceCommandBroker {
     return undefined;
   }
 
-  connect(ownerId: string, send: WorkspaceEventSender, browser = false): { sessionId: string; close: () => void } {
+  connect(ownerId: string, send: WorkspaceEventSender, browser = false, windowsClientId?: string): { sessionId: string; close: () => void } {
     const sessionId = randomUUID();
     let ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections) {
       ownerConnections = new Map();
       this.connections.set(ownerId, ownerConnections);
     }
-    ownerConnections.set(sessionId, { sessionId, send, browser });
+    ownerConnections.set(sessionId, { sessionId, send, browser, ...(windowsClientId ? { windowsClientId } : {}) });
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
   }
 
@@ -294,7 +326,8 @@ export class WorkspaceCommandBroker {
 
   async displayChatWindowInBrowser(ownerId: string, command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>,
     signal: AbortSignal): Promise<void> {
-    await this.dispatch(ownerId, command, signal, 'browsers');
+    const origin = windowsTurn.getStore();
+    await this.dispatch(ownerId, command, signal, origin?.ownerId === ownerId ? 'desktops' : 'browsers');
   }
 
   private async dispatch(ownerId: string, command: WorkspaceCommand, signal: AbortSignal, recipientsOnly?: 'browsers' | 'desktops'): Promise<AppleMapsReceipt | undefined> {
@@ -312,7 +345,8 @@ export class WorkspaceCommandBroker {
       ownerRecords = new Map();
       this.records.set(ownerId, ownerRecords);
     }
-    const digest = fingerprint(command);
+    const origin = windowsTurn.getStore();
+    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : command);
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
       if (existing.fingerprint !== digest) throw new ToolRefusal('This command ID was already used for a different workspace operation.');
@@ -329,7 +363,12 @@ export class WorkspaceCommandBroker {
     }
     const needsNearest = command.operation === 'apple-maps' && 'nearest' in command && command.nearest === true;
     const needsNearby = command.operation === 'apple-maps' && 'nearby' in command && command.nearby !== undefined;
+    const bound = origin?.ownerId === ownerId && (target === 'active' || target === 'desktop') &&
+      command.operation !== 'current-location' && command.operation !== 'apple-maps' ? origin : undefined;
+    const originating = bound ? this.originatingConnection(bound) : undefined;
+    if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
     const candidates = [...ownerConnections.values()].filter((connection) => {
+      if (originating && connection !== originating) return false;
       if (command.operation === 'current-location') {
         return !connection.browser && connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.preciseLocation === true;
       }
@@ -532,6 +571,7 @@ export class WorkspaceCommandBroker {
 }
 
 export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
+  registerWindowsBrowserReceipt(app);
   app.post<{ Body: WorkspaceSnapshot & { sessionId: string } }>('/now/workspace/state', {
     schema: {
       body: {
@@ -583,7 +623,9 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
     if (!isWorkspaceSnapshot(snapshot)) {
       return reply.code(400).send({ error: 'Invalid workspace snapshot' });
     }
-    if (!app.workspaceCommands.updateSnapshot(request.principal.objectId, sessionId, snapshot)) {
+    const clientId = request.headers['x-jarvis-windows-client'];
+    if (clientId !== undefined && !isWindowsClientId(clientId)) return reply.code(400).send({error:'Invalid Windows client ID'});
+    if (!app.workspaceCommands.updateSnapshot(request.principal.objectId, sessionId, snapshot, clientId)) {
       return reply.code(409).send({ error: 'Workspace connection is stale' });
     }
     return reply.code(204).send();

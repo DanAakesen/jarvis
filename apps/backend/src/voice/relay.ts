@@ -1,3 +1,4 @@
+import type { WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
 import WebSocket, { type RawData } from 'ws';
@@ -42,6 +43,7 @@ type ActivityReason =
 interface InputGroup {
   readonly id: string;
   readonly carPlay: boolean;
+  readonly windowsOrigin?: WindowsTurnOrigin;
   text: string;
   lastDeltaAt: number;
   quietSent: boolean;
@@ -208,6 +210,7 @@ function registerVoiceRoute(
     let providerReady = false;
     let sessionId: string | undefined;
     let carPlay = false;
+    let windowsOrigin: WindowsTurnOrigin | undefined;
     let microphoneActive = false;
     let microphoneMuted = true;
     let piBusy = false;
@@ -540,6 +543,7 @@ function registerVoiceRoute(
       }
       const group: InputGroup = {
         carPlay,
+        ...(windowsOrigin ? { windowsOrigin } : {}),
         id: `input_${randomUUID().replaceAll('-', '')}`,
         text: '',
         lastDeltaAt: performance.now(),
@@ -704,6 +708,7 @@ function registerVoiceRoute(
         sessionId: message.sessionId,
         delegationId,
         ...(group.carPlay ? { voiceSurface: 'carplay' as const } : {}),
+        ...(group.windowsOrigin ? { windowsOrigin: group.windowsOrigin } : {}),
         ...(turnProactiveContext ? { proactiveContext: turnProactiveContext } : {}),
         startedAt: performance.now(),
       });
@@ -1177,7 +1182,11 @@ function registerVoiceRoute(
           closeSession(1008, 'Invalid voice audio');
           return;
         }
-        carPlay = event.surface === 'carplay';
+        if (event.windowsOrigin !== undefined && !windowsOrigin) {
+          windowsOrigin = app.workspaceCommands.resolveWindowsOrigin(request.principal!.objectId, event.windowsOrigin);
+          if (!windowsOrigin) { closeSession(1008, 'Windows workspace connection changed'); return; }
+        }
+        carPlay = !windowsOrigin && event.surface === 'carplay';
         const providerEvent = { type: 'session.input_audio.append', audio: event.audio };
         if (providerReady) sendUpstream(providerEvent);
         else queueProviderEvent(providerEvent, Buffer.byteLength(event.audio, 'base64'));

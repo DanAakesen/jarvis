@@ -80,6 +80,8 @@ Without a pin, the [provisioner](../.github/scripts/provision_pi_agent.py) reads
 
 ## Chat and Voice
 
+- **Windows turn routing.** An owner-authenticated Windows feed registers its runtime UUID and panel capabilities. Chat and Voice attach their originating surface and tab to the stored message for its active turn. The server runs the configured Decision provider and checks receipts and fresh observations from the originating Electron tab. The [wire contract](ios/integration-contract.md#windows-turns-and-embedded-tabs) covers connection renewal and explicit tab sharing.
+
 - **One foreground PI conversation.** Chat and delegated Voice share `dbo.pi_conversation` and the gateway's FIFO claim, with a separate grant per turn. Waiting counts against the deadline (180 seconds by default; 90 for Voice). A Foundry 404 before any text can clear the provider binding for the next turn without replaying work or deleting Chat history. Wakes use separate conversations.
 - **Chat.** Store the owner message, add [agent context](agent-context.md#agent-context) and stream text, tools and the terminal result. iPhone can follow an active turn or reconcile its committed reply without resending. App history, Foundry history and [logs](reference/logs.md) are separate.
 - **Voice.** GPT-Live answers directly or delegates. After 1.5 seconds of quiet (at most 3 seconds), the audio-only relay stores the whole request and starts PI once, ignoring the delegation offset. It relays PI commentary. Near-silent PCM cannot start a response group or clear a pending lookup. New delegation, session end or timeout can stop PI; backchannels cannot. Chat history upserts delivered windows by ID without live actions.
