@@ -1,0 +1,46 @@
+.factory-page { container-type:inline-size; overflow:auto; min-width:0; min-height:0; padding:2px 6px 22px; scrollbar-width:thin; }
+.factory-page :is(h2,h3,p) { overflow-wrap:anywhere; }
+.factory-mast,.factory-mast>div,.factory-tools,.factory-tabs,.factory-meta { display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
+.factory-mast { justify-content:space-between; margin-block-end:12px; }
+.factory-mast>div { color:var(--muted); font-size:14px; }
+.factory-mast>div svg,.factory-back svg { color:var(--amber); }
+.factory-tabs { gap:16px; border-bottom:1px solid var(--control-line); margin-bottom:16px; }
+.factory-tabs .ui-button { padding:8px 0 11px; position:relative; border:0; border-radius:0; background:transparent; color:var(--muted); }
+.factory-tabs .ui-button[aria-pressed=true] { color:var(--ink,var(--text)); }
+.factory-tabs .ui-button::after { content:""; position:absolute; bottom:-1px; left:0; right:0; height:2px; background:var(--amber); transform:scaleX(0); transition:transform 180ms ease-out; }
+.factory-tabs .ui-button[aria-pressed=true]::after { transform:scaleX(1); }
+.factory-tools { margin:8px 0 16px; }
+.factory-tools .ui-search { width:min(340px,100%); }
+.factory-tools>label:not(.ui-search),.factory-mast>label { display:grid; gap:4px; font-size:12px; color:var(--muted); }
+.factory-tools>label .ui-select { min-width:140px; }
+.factory-board,.factory-releases { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr)); gap:14px; align-items:start; }
+.factory-lane,.factory-releases>section,.factory-detail,.factory-form,.factory-list { border:1px solid var(--control-line); border-radius:16px; background:var(--surface-card,var(--surface)); }
+.factory-lane { padding:14px; min-height:126px; }
+.factory-lane h3 { font-weight:600; font-size:14px; margin:0 0 13px; display:flex; align-items:center; gap:8px; }
+.factory-lane i { width:7px; height:7px; border-radius:50%; background:var(--muted); }.factory-lane[data-stage=needs_dan] i {background:var(--amber);}
+.factory-lane[data-stage=in_progress] i {background:var(--secondary,#79aeff);}
+.factory-lane[data-stage=in_review] i {background:#ae93d0;}.factory-lane[data-stage=done] i {background:#69b59d;}
+.factory-lane h3 small { margin-left:auto; font-variant-numeric:tabular-nums; }
+.factory-page small,.factory-lane>p,.factory-meta,.factory-detail dt { color:var(--muted); font-size:12px; }
+.factory-ticket { display:grid; gap:7px; border-top:1px solid var(--control-line); padding:12px 1px 5px; }
+.factory-ticket strong,.factory-link,.factory-job strong { font-size:15px; font-weight:560; text-align:left; }
+.factory-link,.factory-job { background:transparent; color:inherit; border:0; padding:0; cursor:pointer; font:inherit; }
+.factory-link { font-weight:580; text-align:left; }.factory-link svg { vertical-align:middle; margin-left:3px; color:var(--muted); transition:transform 160ms ease; }.factory-link:hover svg { transform:translateX(2px); color:var(--amber); }
+.factory-meta { gap:8px; }.factory-meta span { display:inline-flex; align-items:center; gap:4px; }
+.factory-job { width:100%; display:flex; align-items:center; gap:12px; padding:15px; text-align:left; }.factory-job>span:first-child { flex:1; display:grid; gap:4px; }.factory-job+.factory-job { border-top:1px solid var(--control-line); }.factory-job>span:nth-child(2) {color:var(--muted);font-size:13px;}
+.factory-job:hover strong,.factory-link:hover,.factory-back { color:var(--amber); }.factory-list>p {padding:0 16px;}
+.factory-detail,.factory-form,.factory-releases>section { padding:clamp(16px,2vw,26px); }.factory-detail,.factory-form { max-width:790px; margin-top:12px; }
+.factory-detail h2,.factory-form h2 {margin:8px 0 18px;font-size:clamp(20px,3vw,30px);letter-spacing:-.03em;}
+.factory-detail dl>div {display:flex;gap:12px;align-items:baseline;}.factory-detail dd {margin:0;}.factory-request {white-space:pre-wrap;}
+.factory-detail ol { padding-left:19px; }.factory-detail li {padding:5px 0;}.factory-detail li small {display:block;margin-top:3px;}
+.factory-page summary { cursor:pointer; }.factory-releases :is(h3,p){margin:0 0 10px;}.factory-releases details { margin:10px 0;}
+.factory-form fieldset,.factory-fields,.factory-form label,.factory-detail label { display:grid; gap:7px; }
+.factory-form fieldset {border:0;padding:0;margin:0;gap:15px;}.factory-fields {margin:12px 0;gap:12px;}.factory-form fieldset>.ui-button {justify-self:start;}.factory-page textarea {resize:vertical;}
+@media (prefers-reduced-motion:no-preference) { .factory-view,.factory-detail,.factory-form {animation:factory-in 200ms cubic-bezier(.2,.8,.2,1) both;} @keyframes factory-in {from {opacity:0;transform:translateY(4px);}to {opacity:1;transform:none;}} }
+
+.factory-tools>.ui-search { flex:0 1 340px; }
+.factory-board { grid-template-columns:repeat(3,minmax(0,1fr)); }
+@container (min-width:1390px) { .factory-board { grid-template-columns:repeat(6,minmax(0,1fr)); } }
+@container (max-width:760px) { .factory-board { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@container (max-width:490px) { .factory-board { grid-template-columns:minmax(0,1fr); } }
+.full-chat-app[data-reduced=true] :is(.factory-view,.factory-form,.factory-detail) {animation:none;}

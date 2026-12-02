@@ -19,6 +19,8 @@ on their file paths.
 - **Motion has a job.** It shows what Jarvis is doing, and it stops when nobody is watching.
 - **One source per look.** Change a shared token or component, never a screen.
 
+Windows refinement (owner, 17 November 2026): charcoal title bar, sidebar and menus with restrained blue-grey widget/composer glass; retain the full Chat blue-black base and the shared orange/orb accents. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. The web/iOS values below remain their platform references.
+
 ## 2. Colour
 
 Dark is the primary look. Every role has a light twin. Source for web values: `apps/web/src/styles.css`

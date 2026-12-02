@@ -1,0 +1,16 @@
+.activity-trigger {position:relative}
+[data-attention=true]::after {content:"";position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;background:var(--amber);box-shadow:0 0 9px var(--amber)}
+.widget-attention {align-self:center;flex:none;color:var(--amber)}
+.attention-sheet {position:fixed;inset:auto;margin:0;padding:0;box-sizing:border-box;color:var(--text);background:linear-gradient(125deg,var(--material-wash),transparent 60%),color-mix(in srgb,var(--surface-activity,var(--surface-solid)) 96%,transparent);border:1px solid var(--control-line);border-radius:19px;box-shadow:0 16px 42px #0004;backdrop-filter:blur(24px);pointer-events:auto;text-align:left}
+.attention-sheet[open] {animation:attention-in .23s cubic-bezier(.16,1,.3,1)}
+.attention-sheet::backdrop {background:transparent}
+.attention-sheet>div {padding:14px 18px}
+.attention-sheet header,.attention-sheet footer {display:flex;align-items:center;gap:8px}
+.attention-sheet h2 {margin:0 auto 0 0;font-size:19px;font-weight:600}
+.attention-sheet article {padding:14px 0;border-top:1px solid var(--control-line)}
+.attention-sheet article>button {float:right}
+.attention-sheet small {color:var(--muted);font-size:12px;text-transform:capitalize}
+.attention-sheet p {margin:6px 0;font-size:14px;line-height:1.5;overflow-wrap:anywhere;white-space:pre-wrap}
+.attention-sheet footer {margin-top:10px;justify-content:flex-end}
+@keyframes attention-in {from{opacity:0;transform:translateY(-7px) scale(.985)}}
+@media(prefers-reduced-motion:reduce){.attention-sheet[open]{animation:none}}

@@ -1,0 +1,16 @@
+.chat-turn { display:flex;flex-direction:column;align-items:flex-start;max-width:100%; }
+.chat-turn.turn-user .chat-message { align-self:flex-end; }
+.tool-activity { color:var(--muted);font-size:12px;margin:4px 0 8px;align-self:stretch; }
+.tool-summary,.tool-line { display:flex;align-items:center;gap:7px;min-height:27px;line-height:1.35; }
+.tool-summary { border:0;background:transparent;color:inherit;padding:2px 0;font:inherit; }
+.tool-summary svg,.tool-chevron { width:14px;height:14px; }
+.tool-chevron { transition:transform 180ms var(--ease-icon); }
+.tool-summary[aria-expanded=true]>.tool-chevron,.tool-list details[open]>summary>.tool-chevron { transform:rotate(90deg); }
+.tool-list { margin:3px 0 0 7px;border-left:1px solid var(--control-line);padding-left:12px; }
+.tool-list summary { cursor:pointer;list-style:none; }
+.tool-list details>.tool-line:not(summary) { padding-left:20px; }
+.tool-activity small { color:var(--muted);font-variant-numeric:tabular-nums; }
+.tool-running { color:var(--amber);animation:tool-spin 1.15s linear infinite; }
+@keyframes tool-spin { to { transform:rotate(360deg); } }
+@media(prefers-reduced-motion:reduce){.tool-running{animation:none;}.tool-chevron{transition:none;}}
+[data-reduced=true] .tool-running {animation:none;}

@@ -1,0 +1,65 @@
+export const metrics = {
+  training: {label:"Training", unit:"sessions"},
+  steps: {label:"Steps", unit:"steps"},
+  sleep: {label:"Sleep", unit:"h"},
+  nutrition: {label:"Nutrition", unit:"kcal"},
+} as const;
+export type Metric = keyof typeof metrics;
+export type Capture = "meal" | "workout" | "lift";
+export const sessions: Record<string,string> = {
+  chest_triceps_core:"Chest, triceps and core", back_biceps_core:"Back, biceps and core",
+  arms_shoulders:"Arms and shoulders", legs_core:"Legs and core", cardio:"Cardio", other:"Other",
+};
+export type Month = {month:string; days:number; total:number; activeKcal?:number|null; measuredWorkouts?:number};
+export type HealthHistory = {months:Month[]};
+export type Meal = {id:string; name:string; occurredAt:string; kcal:number|null; protein?:number|null; carbs?:number|null; fat?:number|null};
+export type Workout = {id:string; startedAt:string; sessionType:string; title?:string; durationMinutes?:number; note?:string; vault?:string};
+export type Lift = {id:string; performedAt:string; exerciseName:string; weightKg:number; reps:number; sets:number; vault?:string};
+export type MealPage = {items:Meal[];next?:{occurredAt:string;id:string}|null};
+export type QueryPage<T> = {items:T[];coverage:{hasMore:boolean;next?:unknown};status:string};
+export type Budget={localDate:string;kcal:{restingKcal:number|null;activeKcal:number|null;deficitKcal:number|null;eatenKcal:number|null;allowanceKcal:number|null;remainingKcal:number|null}};
+export const number=(v:number)=>v.toLocaleString(undefined,{maximumFractionDigits:1});
+export function localDate(d:Date) {
+  return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+}
+export const localTime=(iso:string)=>new Date(iso).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+export function monthName(month:string, short=false) {
+  return new Date(month+"-01T12:00:00").toLocaleDateString(undefined,{month:short?"short":"long",...(short?{}:{year:"numeric"})});
+}
+export function monthReport(value:HealthHistory) {
+  return Array.isArray(value?.months) && value.months.every(m=>/^\d{4}-(0[1-9]|1[012])$/.test(m.month)&&Number.isInteger(m.days)&&m.days>0&&Number.isFinite(m.total));
+}
+export const quantity=(metric:Metric,m:Month)=>metric==="training"?m.total:m.total/m.days;
+export const listReport=(value:{items:unknown[]})=>Array.isArray(value?.items);
+export const budgetReport=(v:Budget)=>!!v?.kcal&&typeof v.localDate==="string";
+export const since=(days:number)=>{const d=new Date();d.setDate(d.getDate()-days);return d.toISOString();};
+const today=new Date();
+const fixtureMeals:Meal[]=[{id:"sample-meal",name:"Lunch",occurredAt:since(0),kcal:520,protein:29}];
+const fixtureWorkouts:Workout[]=[{id:"sample-workout",sessionType:"legs_core",startedAt:since(1),durationMinutes:50,vault:"synced"}];
+const fixtureLifts:Lift[]=[{id:"sample-lift",exerciseName:"Front squat",performedAt:since(1),weightKg:50,reps:8,sets:3}];
+export const sampleMeals=():MealPage=>({items:[...fixtureMeals],next:null});
+export const sampleWorkouts=()=>({items:[...fixtureWorkouts]});
+export const sampleLifts=():QueryPage<Lift>=>({items:[...fixtureLifts],coverage:{hasMore:false},status:"ok"});
+export function sampleHistory(metric:Metric):HealthHistory {
+  const values={training:[10,13,9,15,12,8],steps:[6840,7902,8410,7130,8960,7690],sleep:[7.1,7.3,6.8,7.4,7.1,7.6],nutrition:[2030,2140,1980,2070,2100,2015]};
+  return {months:values[metric].map((value,index)=>{
+    const date=new Date(today.getFullYear(),today.getMonth()-5+index,1);
+    const days=index===5?today.getDate():24;
+    return {month:localDate(date).slice(0,7),days,total:metric==="training"?value:value*days};
+  })};
+}
+export function sampleBudget():Budget {
+  const eaten=fixtureMeals.filter(m=>localDate(new Date(m.occurredAt))===localDate(today)).reduce((sum,m)=>sum+(m.kcal??0),0);
+  return {localDate:localDate(today),kcal:{restingKcal:1900,activeKcal:410,deficitKcal:200,eatenKcal:eaten,allowanceKcal:2110,remainingKcal:2110-eaten}};
+}
+export function sampleCapture(kind:Capture,body:Record<string,string|number>) {
+  const id=String(body.idempotencyKey);
+  if(kind==="meal"){
+    if(!fixtureMeals.some(m=>m.id===id))fixtureMeals.unshift({id,name:"Manual meal",occurredAt:String(body.occurredAt),kcal:Number(body.energyKcal),protein:body.proteinGrams===undefined?null:Number(body.proteinGrams)});
+    return {idempotencyKey:id,energyKcal:body.energyKcal,proteinGrams:body.proteinGrams};
+  }
+  if(kind==="workout"){
+    if(!fixtureWorkouts.some(w=>w.id===id))fixtureWorkouts.unshift({id,sessionType:String(body.sessionType),startedAt:String(body.startedAt),title:body.title as string|undefined,durationMinutes:body.durationMinutes as number|undefined,note:body.note as string|undefined,vault:"synced"});
+  } else if(!fixtureLifts.some(l=>l.id===id))fixtureLifts.unshift({id,exerciseName:String(body.exerciseName),performedAt:new Date().toISOString(),weightKg:Number(body.weightKg),reps:Number(body.reps),sets:Number(body.sets)});
+  return {entry:{id,vault:"synced"}};
+}

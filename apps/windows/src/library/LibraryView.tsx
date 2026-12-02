@@ -1,0 +1,613 @@
+import { NoteBody } from "./NoteBody";
+import { useNoteSearch } from "./useNoteSearch";
+import { LibraryOrganize, RemoveRecord } from "./LibraryActions";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import {
+  ArrowLeft,
+  CalendarBlank,
+  CaretRight,
+  CheckCircle,
+  Circle,
+  FileText,
+  Flag,
+  FolderSimple,
+  CaretUp,
+  ArrowUpRight,
+  PushPin,
+} from "@phosphor-icons/react";
+import { Button, IconButton, SearchDock, SelectField } from "../ui/Controls";
+import {
+  formatDate,
+  localDate,
+  type Library,
+  type Note,
+  type Scope,
+  type Task,
+} from "./useLibrary";
+import "./library.css";
+
+const folderName = (folder: string) =>
+  folder ? folder.split("/").join(" / ") : "Vault";
+
+function Group({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="library-group">
+      <h2>{title}</h2>
+      <div className="library-rows">{children}</div>
+    </section>
+  );
+}
+
+function RecordFields({
+  kind,
+  record,
+  existing,
+  changeTitle,
+  finishTitle,
+  close,
+  create,
+  actions,
+  save,
+  saving,
+  children,
+}: {
+  kind: "note" | "task";
+  record: Note | Task;
+  existing: boolean;
+  changeTitle: (value: string) => void;
+  finishTitle: (previous: string) => void;
+  close: () => void;
+  create: () => void;
+  actions?: ReactNode;
+  save?: () => void;
+  saving?: boolean;
+  children: ReactNode;
+}) {
+  const title = useRef<HTMLInputElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const titleBeforeTyping = useRef(record.title);
+  useLayoutEffect(() => {
+    title.current?.focus({ preventScroll: true });
+    if (existing) {
+      const row = form.current;
+      const list = row?.closest(".library-scroll");
+      if (row && list) {
+        const bounds = row.getBoundingClientRect();
+        const viewport = list.getBoundingClientRect();
+        if (bounds.top < viewport.top || bounds.height > list.clientHeight) {
+          list.scrollTop += bounds.top - viewport.top - 4;
+        } else if (bounds.bottom > viewport.bottom) {
+          list.scrollTop += bounds.bottom - viewport.bottom + 4;
+        }
+      }
+    }
+  }, [existing, record.id]);
+  function finish() {
+    if (!existing) {
+      if (record.title.trim()) create();
+      return;
+    }
+    if(save){save();return;}
+    finishTitle(titleBeforeTyping.current);
+    const view = form.current?.closest(".library-view");
+    close();
+    requestAnimationFrame(() => {
+      if (!view?.isConnected || document.activeElement !== document.body)
+        return;
+      const trigger = view.querySelector<HTMLElement>(
+        `[data-record-id="${CSS.escape(record.id)}"]`,
+      );
+      (
+        trigger ?? view.querySelector<HTMLElement>('input[type="search"]')
+      )?.focus();
+    });
+  }
+  const label = kind === "note" ? "Note title" : "Task title";
+  return (
+    <form
+      ref={form}
+      className={existing ? "inline-record" : "library-view"}
+      aria-label={existing ? record.title || label : `New ${kind}`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        finish();
+      }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (
+          event.key === "Enter" &&
+          (event.ctrlKey || event.metaKey || event.target === title.current)
+        ) {
+          event.preventDefault();
+          finish();
+        } else if (
+          existing &&
+          event.key === "Escape" &&
+          (event.target === title.current ||
+            event.target instanceof HTMLTextAreaElement)
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          finish();
+        }
+      }}
+    >
+      {!existing && <h2 className="library-title">New {kind}</h2>}
+      <div
+        className={
+          existing
+            ? "editor-fields inline-fields"
+            : "library-scroll editor-fields"
+        }
+      >
+        <div className="record-heading">
+          <label className="record-title">
+            <span className={existing ? "sr-only" : undefined}>{label}</span>
+            <input
+              ref={title}
+              className={
+                existing ? "ui-field ui-field-inline record-name" : "ui-field"
+              }
+              value={record.title}
+              required
+              maxLength={kind === "note" ? 180 : 400}
+              placeholder={kind === "note" ? "Note title" : "What needs doing?"}
+              onChange={(e) => changeTitle(e.target.value)}
+              onFocus={(e) => {
+                titleBeforeTyping.current = e.currentTarget.value;
+              }}
+              onBlur={() => finishTitle(titleBeforeTyping.current)}
+            />
+          </label>
+          {existing && (
+            <>
+              {actions}
+              <IconButton
+                label={`Collapse ${kind}`}
+                aria-expanded="true"
+                onClick={finish}
+              >
+                <CaretUp size={17} />
+              </IconButton>
+            </>
+          )}
+        </div>
+        {children}
+      </div>
+      {existing && save && <div className="library-actions"><Button type="submit" variant="primary" disabled={saving}>{saving ? "Saving…" : "Save changes"}</Button></div>}
+      {!existing && (
+        <div className="library-actions">
+          <Button onClick={close}>Cancel</Button>
+          <Button
+            variant="primary"
+            type="submit"
+            disabled={saving || !record.title.trim()}
+          >
+            Save
+          </Button>
+        </div>
+      )}
+    </form>
+  );
+}
+function Heading({
+  title,
+  back,
+  backLabel,
+}: {
+  title: string;
+  back: () => void;
+  backLabel: string;
+}) {
+  return (
+    <div className="library-heading">
+      <IconButton label={backLabel} onClick={back}>
+        <ArrowLeft size={18} />
+      </IconButton>
+      <h2 className="library-title">{title}</h2>
+    </div>
+  );
+}
+
+function DesktopRecord({ kind, children, create }: { kind: "note" | "task"; children: ReactNode; create: () => void }) {
+  const Icon = kind === "note" ? FileText : CheckCircle;
+  return <section className="desktop-record" aria-label={kind === "note" ? "Note detail" : "Task detail"}>
+    {children || <div className="desktop-record-empty"><Icon size={34} weight="light" />
+      <h2>Select a {kind}</h2><Button variant="quiet" onClick={create}>Create a {kind}</Button>
+    </div>}
+  </section>;
+}
+export function NotesView({ library, full = false }: { library: Library; full?: boolean }) {
+  const { notes, folder, setFolder, newNote } = library;
+  const { draft, anchor, query } = notes;
+  const indexed = useNoteSearch(library.account, query);
+  function folderTo(path: string) {
+    notes.close();
+    setFolder(path);
+    notes.setQuery("");
+  }
+  function fields(note: Note, existing: boolean) {
+    return (
+      <RecordFields
+        key={note.id}
+        kind="note"
+        saving={library.saving}
+        save={existing && library.remote && (note.title!==anchor?.title || note.body!==anchor?.body || note.folder!==anchor?.folder) ? library.saveNote : undefined}
+        record={note}
+        existing={existing}
+        changeTitle={(title) => notes.change({ ...note, title })}
+        finishTitle={notes.finishTitle}
+        close={existing ? library.backFromNote : notes.close}
+        create={() => {
+          setFolder(note.folder);
+          notes.create();
+        }}
+        actions={<>
+          <RemoveRecord kind="note" title={note.title} library={library}/>
+          <IconButton
+            label={(library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned) ? "Unpin note" : "Pin note"}
+            aria-pressed={library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned}
+            onClick={() => library.remote ? void library.preference({op:library.prefs.pinnedNotePaths.includes(note.id)?"unpinNote":"pinNote",path:note.id}) : library.togglePreviewNotePin(note)}
+          >
+            <PushPin size={16} weight={(library.remote ? library.prefs.pinnedNotePaths.includes(note.id) : note.pinned) ? "fill" : "regular"} />
+          </IconButton></>
+        }
+      >
+        {library.noteConflict&&<div className="library-conflict" role="alert"><p>{library.noteConflict.message}</p><details><summary>Current server copy</summary><pre>{library.noteConflict.content??"The note is unavailable."}</pre></details><Button variant="quiet" onClick={library.stageConflictCopy}>Keep my edits as a new note</Button></div>}
+        <SelectField
+          label="Folder"
+          value={note.folder}
+          onChange={folder => notes.change({ ...note, folder })}
+        >
+          {["", ...library.directories].map((f) => (
+            <option key={f} value={f}>
+              {folderName(f)}
+            </option>
+          ))}
+        </SelectField>
+        <NoteBody note={note} existing={existing} notes={notes.items} onChange={body=>notes.change({...note,body})} onOpen={library.openSource}/>
+      </RecordFields>
+    );
+  }
+  if (!full && draft && !anchor) return fields(draft, false);
+  const search = query.trim().toLowerCase();
+  const inFolder = notes.rows.filter(
+    (n) => !folder || n.folder === folder || n.folder.startsWith(folder + "/"),
+  );
+  const pinned = inFolder.filter((n) => n.pinned);
+  pinned.sort((a,b)=>library.prefs.pinnedNotePaths.indexOf(a.id)-library.prefs.pinnedNotePaths.indexOf(b.id));
+  const displayed = search
+    ? library.remote ? indexed.rows.filter(n => !folder || n.folder === folder || n.folder.startsWith(folder + "/")).map(n => ({...n,pinned:library.prefs.pinnedNotePaths.includes(n.id)})) : inFolder.filter((n) =>
+        [n.title, n.body, n.folder].some((v) =>
+          v.toLowerCase().includes(search),
+        ),
+      )
+    : notes.rows.filter((n) => n.folder === folder && !n.pinned);
+  if(library.prefs.noteSort==="title") displayed.sort((a,b)=>a.title.localeCompare(b.title));
+  const childFolders = library.directories.filter(
+    (f) => f.split("/").slice(0, -1).join("/") === folder,
+  );
+  const ranks=new Map((library.orders[folder]??[]).map((id,i)=>[id,i]));
+  childFolders.sort((a,b)=>(ranks.get(a)??Infinity)-(ranks.get(b)??Infinity)||a.localeCompare(b));
+  function noteRow(note: Note) {
+    if (!full && draft && note.id === anchor?.id) return fields(draft, true);
+    return (
+      <Button
+        variant="row"
+        key={note.id}
+        data-record-id={note.id}
+        aria-expanded={note.id === anchor?.id}
+        onClick={() => notes.open(note.id)}
+        aria-label={`Open note: ${note.title}`}
+      >
+        <FileText size={19} />
+        <span className="library-row-text">
+          <strong>{note.title}</strong>
+          {(note.pinned || search) && <small>{folderName(note.folder)}</small>}
+        </span>
+        {note.pinned && (
+          <PushPin className="trailing-pin" size={15} weight="fill" />
+        )}
+      </Button>
+    );
+  }
+  return (
+    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
+    <div className="library-view">
+      {full&&<LibraryOrganize library={library} kind="note" folders={childFolders}/>}
+      {folder && (
+        <Heading
+          title={folderName(folder)}
+          backLabel="Parent folder"
+          back={() => folderTo(folder.split("/").slice(0, -1).join("/"))}
+        />
+      )}
+      <div className="library-scroll">
+        {!search && !!pinned.length && (
+          <Group title="Pinned">{pinned.map(noteRow)}</Group>
+        )}
+        {!search && !!childFolders.length && (
+          <Group title="Folders">
+            {childFolders.map((f) => (
+              <Button variant="row" key={f} onClick={() => folderTo(f)}>
+                <FolderSimple size={19} />
+                <span className="library-row-text">{f.split("/").at(-1)}</span>
+                <CaretRight size={14} />
+              </Button>
+            ))}
+          </Group>
+        )}
+        {!!displayed.length && (
+          <Group title={search ? "Search results" : "Notes"}>
+            {displayed.map(noteRow)}
+          </Group>
+        )}
+        {search && indexed.error && <p role="alert">{indexed.error} <Button variant="quiet" onClick={indexed.retry}>Retry search</Button></p>}
+        {indexed.pending && <p className="library-empty" role="status">Searching notes…</p>}
+        {!indexed.pending && !indexed.error && !displayed.length &&
+          (search || (!childFolders.length && !pinned.length)) && (
+            <p className="library-empty">
+              {search ? "No matching notes." : "No notes in this folder yet."}
+            </p>
+          )}
+      </div>
+      <SearchDock
+        label="Search notes"
+        query={query}
+        onChange={(value) => {
+          notes.close();
+          notes.setQuery(value);
+        }}
+        createLabel="New note"
+        onCreate={newNote}
+      />
+    </div>
+    {full && <DesktopRecord kind="note" create={newNote}>{draft && fields(draft, !!anchor)}</DesktopRecord>}
+    </div>
+  );
+}
+
+const groupNames = [
+  "Overdue",
+  "Today",
+  "Upcoming",
+  "No date",
+  "Completed",
+] as const;
+function groupOf(task: Task, today: string) {
+  if (task.done) return "Completed";
+  if (!task.due) return "No date";
+  return task.due === today
+    ? "Today"
+    : task.due < today
+      ? "Overdue"
+      : "Upcoming";
+}
+
+export function TasksView({
+  library,
+  showSource,
+  full = false,
+}: {
+  full?: boolean;
+  library: Library;
+  showSource: (id: string) => void;
+}) {
+  const { tasks, notes, scope, setScope, taskScope, toggleTask, newTask } =
+    library;
+  const { anchor, draft, query } = tasks;
+  const today = localDate();
+  const sourceName = (id: string) =>
+    notes.items.find((n) => n.id === id)?.title ?? "Vault";
+  function fields(task: Task, existing: boolean) {
+    return (
+      <RecordFields
+        key={task.id}
+        kind="task"
+        saving={library.saving}
+        save={existing && library.remote && JSON.stringify(task)!==JSON.stringify(anchor) ? library.saveTask : undefined}
+        record={task}
+        existing={existing}
+        changeTitle={(title) => tasks.change({ ...task, title })}
+        finishTitle={tasks.finishTitle}
+        close={tasks.close}
+        create={() => {
+          if (scope !== "All") setScope(taskScope(task));
+          tasks.create();
+        }}
+        actions={<>
+          <RemoveRecord kind="task" title={task.title} library={library}/>
+          {existing&&!task.done&&<IconButton label={library.taskPinned(task)?"Unpin task":"Pin task"} aria-pressed={library.taskPinned(task)} onClick={()=>library.pinTask(task)}><PushPin size={16} weight={library.taskPinned(task)?"fill":"regular"}/></IconButton>}
+          <IconButton
+            variant="ring"
+            label={task.done ? "Reopen task" : "Complete task"}
+            onClick={() => library.remote ? library.toggleTask(task.id) : tasks.change({ ...task, done: !task.done })}
+          >
+            {task.done ? <CheckCircle size={21} /> : <Circle size={21} />}
+          </IconButton>
+        </>}
+      >
+        <div className="source-field">
+          {library.remote ? <SelectField label="Scope" value={task.scope??"Personal"} onChange={value=>tasks.change({...task,scope:value as "Work"|"Personal"})}><option>Personal</option><option>Work</option></SelectField> : <SelectField
+            label="Source note"
+            value={task.noteId}
+            onChange={noteId => tasks.change({ ...task, noteId })}
+          >
+            {notes.items.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.title}
+              </option>
+            ))}
+          </SelectField>}
+          {existing && (
+            <IconButton
+              label="Open source note"
+              onClick={() => showSource(task.noteId)}
+            >
+              <ArrowUpRight size={18} />
+            </IconButton>
+          )}
+        </div>
+        <div className="editor-pair">
+          <label>
+            Due date
+            <input
+              className="ui-field"
+              type="date"
+              value={task.due}
+              onChange={(e) =>
+                tasks.change({
+                  ...task,
+                  due: e.target.value,
+                  time: e.target.value ? task.time : "",
+                })
+              }
+            />
+          </label>
+          <label>
+            Time
+            <input
+              className="ui-field"
+              type="time"
+              value={task.time}
+              disabled={!task.due}
+              title={task.due ? undefined : "Choose a due date first"}
+              onChange={(e) => tasks.change({ ...task, time: e.target.value })}
+            />
+          </label>
+        </div>
+        <div className="editor-pair">
+          <SelectField
+            label="Priority"
+            value={task.priority}
+            onChange={priority => tasks.change({ ...task, priority })}
+          >
+            {["Normal", "Medium", "High"].map((p) => (
+              <option key={p}>{p}</option>
+            ))}
+          </SelectField>
+          {existing && (
+            <div className="task-scope">
+              <span>Scope</span>
+              {taskScope(task)}
+            </div>
+          )}
+        </div>
+      </RecordFields>
+    );
+  }
+  if (!full && draft && !anchor) return fields(draft, false);
+  const needle = query.trim().toLowerCase();
+  const filtered = tasks.rows
+    .filter(
+      (t) =>
+        (scope === "All" || taskScope(t) === scope) &&
+        [t.title, sourceName(t.noteId)].some((s) =>
+          s.toLowerCase().includes(needle),
+        ),
+    )
+    .sort((a, b) => a.due.localeCompare(b.due) || a.time.localeCompare(b.time));
+  if(library.prefs.taskSort==="priority"){
+    const ranks:Record<string,number>={High:0,Medium:1,Normal:2};
+    filtered.sort((a,b)=>ranks[a.priority]-ranks[b.priority]);
+  }
+  return (
+    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
+    <div className="library-view">
+      {full&&<LibraryOrganize library={library} kind="task"/>}
+      <div className="library-filters" role="group" aria-label="Task scope">
+        {(["All", "Work", "Personal"] as Scope[]).map((s) => (
+          <Button
+            variant="pill"
+            key={s}
+            aria-pressed={scope === s}
+            onClick={() => {
+              tasks.close();
+              setScope(s);
+            }}
+          >
+            {s}
+          </Button>
+        ))}
+      </div>
+      <div className="library-scroll">
+        {(["Pinned", ...groupNames] as const).map((name) => {
+          const rows = filtered.filter(t => library.taskPinned(t) ? name==="Pinned" : groupOf(t,today)===name);
+          if(name==="Pinned")rows.sort((a,b)=>library.prefs.pinnedTaskIds.indexOf(library.taskPinId(a))-library.prefs.pinnedTaskIds.indexOf(library.taskPinId(b)));
+          if (!rows.length) return null;
+          return (
+            <Group key={name} title={name}>
+              {rows.map((t) =>
+                !full && draft && t.id === anchor?.id ? (
+                  fields(draft, true)
+                ) : (
+                  <div className="task-row" key={t.id} data-done={t.done}>
+                    <IconButton
+                      variant="ring"
+                      label={`${t.done ? "Reopen" : "Complete"} task: ${t.title}`}
+                      onClick={() => toggleTask(t.id)}
+                    >
+                      {t.done ? (
+                        <CheckCircle size={21} />
+                      ) : (
+                        <Circle size={21} />
+                      )}
+                    </IconButton>
+                    <Button
+                      variant="quiet"
+                      className="task-open"
+                      data-record-id={t.id}
+                      aria-expanded={t.id === anchor?.id}
+                      aria-label={`Open task: ${t.title}`}
+                      onClick={() => tasks.open(t.id)}
+                    >
+                      <span className="library-row-text">
+                        <strong>{t.title}</strong>
+                        <small>
+                          <FileText size={13} />
+                          {sourceName(t.noteId)}
+                        </small>
+                      </span>
+                      <span className="task-meta">
+                        {t.priority !== "Normal" && (
+                          <span>
+                            <Flag size={13} />
+                            {t.priority}
+                          </span>
+                        )}
+                        {t.due !== today && t.due && (
+                          <span>
+                            <CalendarBlank size={13} />
+                            {formatDate(t.due)}
+                          </span>
+                        )}
+                        {t.time && <span>{t.time}</span>}
+                      </span>
+                    </Button>
+                  </div>
+                ),
+              )}
+            </Group>
+          );
+        })}
+        {!filtered.length && (
+          <p className="library-empty">
+            {needle ? "No matching tasks." : "No tasks in this view."}
+          </p>
+        )}
+      </div>
+      <SearchDock
+        label="Search tasks"
+        query={query}
+        onChange={(value) => {
+          tasks.close();
+          tasks.setQuery(value);
+        }}
+        createLabel="New task"
+        onCreate={newTask}
+      />
+    </div>
+    {full && <DesktopRecord kind="task" create={newTask}>{draft && fields(draft, !!anchor)}</DesktopRecord>}
+    </div>
+  );
+}

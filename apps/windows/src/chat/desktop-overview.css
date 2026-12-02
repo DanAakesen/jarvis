@@ -1,0 +1,28 @@
+.desktop-overview { display:flex; flex:1; flex-direction:column; min-height:0; gap:20px; }
+.overview-scroll { flex:1; overflow:auto; padding:4px 4px 16px; }
+.overview-date { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px; padding:12px 0 24px; }
+.overview-date time { font-size:clamp(20px,2.4vw,36px); font-weight:550; letter-spacing:-.04em; }
+.overview-actions { display:flex; gap:8px; }
+.overview-columns { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); gap:clamp(18px,3vw,48px); align-items:start; }
+.overview-columns section h2 { font-size:16px; font-weight:600; margin:12px 0; }
+.overview-columns section p { color:var(--muted); font-size:14px; }
+.overview-columns .ui-row { width:100%; min-width:0; margin-bottom:5px; }
+.overview-task { display:flex; align-items:center; gap:4px; }
+.overview-task .ui-row { flex:1; }
+.overview-search { display:flex; align-items:center; gap:12px; padding:12px 16px; border:1px solid var(--control-line); border-radius:12px; margin-bottom:22px; color:var(--muted); }
+.overview-search:focus-within { outline:2px solid var(--amber); }
+.overview-search input { font:inherit; width:100%; color:var(--text); background:transparent; border:0; outline:0; }
+.desktop-overview>.chat-composer { align-self:center; width:min(100%,760px); }
+
+.today-lead { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(210px,1fr); gap:16px; margin:0 0 20px; }
+.today-card { min-width:0; border:1px solid var(--control-line); border-radius:17px; padding:clamp(16px,2vw,28px); background:var(--surface-card,var(--surface)); }
+.today-brief { background:radial-gradient(ellipse at 0 0,color-mix(in srgb,var(--card-glow,var(--amber)) calc(5% + var(--finish-gradient,.5)*14%),transparent),transparent 82%),var(--surface-next,var(--surface)); }
+.today-schedule { background:var(--surface-schedule,var(--surface)); }
+.today-lead h2 { font-size:14px; margin:0; display:flex; gap:9px; align-items:center; }
+.today-lead h2 svg { color:var(--amber); }
+.today-brief p { margin:16px 0 0; font-size:clamp(17px,1.55vw,24px); line-height:1.45; letter-spacing:-.02em; }
+.today-brief small,.today-schedule small { display:block; color:var(--muted); font-size:12px; margin-top:10px; }
+.today-schedule header { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.schedule-entry { display:grid; grid-template-columns:5em 1fr; gap:12px; align-items:baseline; margin:12px 0 0; font-size:14px; }
+.schedule-entry time { color:var(--muted); font-variant-numeric:tabular-nums; }
+@media(max-width:850px) { .today-lead { grid-template-columns:1fr; } }

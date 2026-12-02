@@ -1,0 +1,20 @@
+.graph-page { min-width:0;min-height:0;overflow:auto;padding:2px 6px 18px; }
+.graph-tools,.graph-summary {display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;}
+.graph-tools>.ui-search {flex:0 1 320px;}.graph-tools>label:not(.ui-search) {display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px;}
+.graph-page h2 {font-size:18px;margin:12px 0;}
+.graph-stage,.ws-document {border:1px solid var(--material-edge);border-radius:16px;background:linear-gradient(145deg,var(--material-wash),transparent 65%),var(--surface-card,var(--surface));box-shadow:inset 0 1px var(--material-highlight);}
+.graph-list button {display:flex;width:100%;align-items:center;gap:10px;padding:13px 15px;}.graph-list button+button {border-top:1px solid var(--control-line);}
+.graph-list button {background:transparent;color:inherit;border:0;text-align:left;cursor:pointer;font:inherit;}
+.graph-page small,.graph-summary {color:var(--muted);font-size:12px;}
+.graph-summary svg {color:var(--amber);}
+.graph-stage {height:clamp(210px,35vh,410px);overflow:hidden;background:radial-gradient(ellipse at 48% 55%,color-mix(in srgb,var(--secondary,#52dcfa) 8%,transparent),transparent 64%),var(--surface);}
+.graph-stage svg {width:100%;height:100%;}.graph-stage line {stroke:color-mix(in srgb,var(--secondary,#52dcfa) 50%,transparent);stroke-width:1;}
+.graph-node {cursor:pointer;}.graph-node circle {fill:var(--secondary,#52dcfa);stroke:var(--surface);stroke-width:2;}.graph-node[data-current=true] circle {fill:var(--amber);}
+.graph-node text {fill:var(--text);font-size:12px;paint-order:stroke;stroke:var(--surface);stroke-width:3px;stroke-linejoin:round;}
+.graph-summary {justify-content:space-between;margin:9px 0;}.graph-list button>span {flex:1;display:grid;gap:3px;}.graph-list button:hover>svg {color:var(--amber);}
+.ws-document {padding:clamp(14px,2vw,28px);overflow:auto;}.ws-document table {border-collapse:collapse;min-width:50%;}.ws-document :is(td,th) {padding:7px 12px;text-align:left;border-bottom:1px solid var(--control-line);}
+.ws-document pre {overflow:auto;white-space:pre-wrap;}.ws-document iframe {width:100%;height:clamp(250px,52vh,720px);border:0;background:var(--surface-raised);}
+.ws-document img {max-width:100%;max-height:65vh;object-fit:contain;}.ws-document figure {margin:0 0 12px;}.ws-document svg.result-chart {max-width:680px;width:100%;height:220px;}.ws-document details {margin:12px 0;}.ws-document summary {cursor:pointer;}
+
+
+.context-tile .ws-document h2 {margin-top:0;font-size:1.04rem;}

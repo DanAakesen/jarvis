@@ -13201,3 +13201,102 @@ The owner approved raising the resource group monthly budget from 300 to 600 DKK
 - Decision: Jarvis uses only the new vault paths: `Personal/Task inbox.md`, `Work/Task inbox.md` and `Personal/Health/Gym log/`. The `gym-log` frontmatter type is kept. There is no dual support, no layout detection and no compatibility shim; a first draft of this change that accepted both layouts was dropped.
 - The vault mirror excludes the new `_agent-activity` segment. The existing `_agent-log` rule stays until vault PR #5 has merged (the vault still has that folder until then) and is removed afterwards. `General/Archive/Agent activity log/` is not excluded: its 19 historical logs are tracked and excluding them would make the mirror treat them as deleted.
 - Rollout: this merges and the backend deploys, then the vault clean-up PRs merge in the same cutover. A short window in which the vault and Jarvis disagree about paths is accepted.
+## Windows app scope and widget selection — 15 November 2026
+
+The owner chose one Electron Windows app in `apps/windows/`, with an always-on-top edge widget first and the complete web/iOS-equivalent experience as the longer-term scope. Initial work is UI only in an isolated worktree with a standalone package and lockfile.
+
+Confirmed visual choice: round-one option 4 for rest; option 1's hover fan with three orange connecting lines, orange icons and complete orange button outlines, dark glass fills and white labels. Actions pop out of the orb on hover and open dedicated views on click. Five revised continuations are [proposals](../apps/windows/design/concepts/2026-11-15-round-2/README.md), not selected layouts or verified motion.
+
+## Windows hover fan superseded — 15 November 2026
+
+The owner rejected the prior orange connecting lines and outlined hover buttons as unrefined. The earlier acceptance is superseded. Explore a horizontal row from the orb that stays as the header when Notes, Tasks or Chat opens, scales to more options, and works at every screen edge. Only hover-to-click is in the current design scope. [Five alternatives](../apps/windows/design/concepts/2026-11-15-round-3-hover-click/README.md) remain proposals; exact layout, overflow and bottom-edge movement have not been selected or verified.
+
+## 2026-11-15 — Windows Seamless Fold selection and implementation scope
+
+**Confirmed by owner:** select round-three option 1, keeping the row edges wrapping around the orb. Build only rest, hover, click and their transitions now; implement the actual windows later. Preserve the earlier Edge Pocket rest selection. The radial hover fan and orange connector/outline exception remain superseded.
+
+**Implemented for review:** one standalone Electron app in apps/windows, with an inward horizontal row that persists as the empty shell header. Bottom-edge opening lifts the header/orb to remain above the body within the work area. Geometry, animation and window management are local; full-app parity remains future scope. The bottom lift is an implementation interpretation of the selected board, awaiting owner acceptance.
+
+**Evidence:** production build, 54 state/geometry tests and shared-orb byte checks pass; browser and native keyboard observations are recorded in apps/windows/design-qa.md. Native pointer/mixed-DPI acceptance is still pending. This supersedes earlier records saying no runtime had been created; it does not authorize integration or actual view content.
+
+### 2026-11-15 — Continuous Windows edge attachment
+
+Confirmed: the orb's outer rim must connect directly to the attachment, with a smooth taper into the screen edge rather than detached or perpendicular-ended geometry. Implemented as one continuous outline around the resting orb and its shoulders, rotated across all edges. Existing hover/click scope and shared orb artwork remain unchanged.
+
+Reported incident: a yellow screen border outlived the widget and cleared after a PC restart. Code inspection found no screen-capture path. Prior Windows.Graphics.Capture testing is the likely source; this is an inference rather than a reproduced diagnosis. Follow-up checks used isolated browser rendering without desktop capture.
+
+### 2026-11-15 — Persistent attachment during Windows hover
+
+Confirmed by owner: retain the edge attachment while the row flows out of the orb; replace the uniform-feeling reveal with expressive acceleration and settling. Implemented for review: one shared attachment/row surface, fixed orb position, an interruptible spring with modest overshoot, and a brief stagger of options. Exact spring tuning is an implementation choice awaiting owner review. Scope remains the UI-only interaction shell. Sources and renderer measurements are recorded in apps/windows/design/motion.md.
+
+Owner follow-up: reveal each row element individually rather than as an almost simultaneous group. The implemented sequence runs from the orb outward with distinct onset times; keyboard focus and reduced motion bypass delays. The attached surface and row spring are retained.
+
+Owner follow-up: each navigation option needs richer hover feedback than a background fill. Icon animation or a drawn label underline were suggested alternatives. Implemented for review: per-action icon feedback with label lift and pressed response, retaining the existing sequential entrance and attached surface. The particular pencil/check/dot treatments are implementation choices awaiting owner review; no service behavior is implied by the illustrative icon motion.
+
+### 2026-11-16 — Windows glass and rail silhouette
+
+Confirmed by owner: add visible transparency and change the rounded protruding silhouette. Implemented for review: a thinner rail, flatter rounded-rectangle free end, shallower connected shoulders and quieter rim/shadow. Alpha is applied to the glass surface only; the shared orb, sequential reveal and per-option feedback remain. Exact opacity and contour tuning are implementation choices awaiting owner review.
+
+### 2026-11-16 — Recessed orb, aligned header and automatic Chat
+
+Confirmed by owner: increase transparency again; smooth the attachment-to-row join; leave about two thirds of the orb visible at rest and bring it to the previous position on hover. A subsequent correction requires the row to match the rim's maximum height, giving straight horizontal edges into the orb. This supersedes the thin-rail choice above.
+
+Confirmed: clicking the orb opens/closes the widget, and each fresh row reveal automatically opens Chat with an unfolding transition from the row. Implemented with a cancellable default-opening stage; explicit section choice, More and dismissal take priority. Exact spring/material values, the 32px retraction and 620ms sequencing are implementation choices for review. Chat remains an empty UI preview shell.
+
+### 2026-11-16 — Centered Windows orb on every edge
+
+Confirmed by owner: the orb belongs in the center of the header, splitting options on either side, on all four edges. This supersedes the temporary top/bottom layout with the row separate from the orb and the earlier end-mounted side orb. Keep the revealed widget visible until an explicit dismissal; outside interaction must not collapse it. The owner clarified that Chat needs a border animation. Implemented for review: Notes/Tasks left, Chat/More right; bottom Chat expands upward, other panels downward; a neutral outline draws once and settles. Exact spring timing and stroke treatment remain implementation choices. UI-only preview scope is unchanged.
+
+Owner preference: use the official Remotion skill for authored motion graphics/video work. Interactive widget behavior continues to use Motion/CSS; no Remotion runtime or exported video is required by this preference.
+
+### 2026-11-16 — Detached frame with two orange border fronts
+
+Confirmed by owner: remove Chat's reintroduced background; draw the border around the entire widget in orange; run it out from both sides of the orb to meet at the bottom; detach the expanded widget so the border closes behind the orb. Bottom docking mirrors the meeting point to the top to preserve the upward panel. This supersedes the earlier persistent expanded attachment, neutral inner outline and selected tile. Rest remains attached. Actual view content is still deferred.
+
+### 2026-11-16 — Windows Orb only and Mini bar modes
+
+Confirmed by owner: add a Mini mode to the three-dot settings that always shows just the header, alongside Orb only; both snap to the screen edges. Implemented for review: Mini disables automatic Chat, retains the bar during dragging and dismissal, and allows explicit view selection to open the existing preview shells. Local preference persistence, radio-menu presentation and return-to-bar behavior are implementation choices. No actual view content or service integration is added.
+
+### 2026-11-16 — Windows Chat UI and standard window chrome
+
+Confirmed by owner: proceed with typing, dictation, voice and expansion into the full app, still UI only. Allow Jarvis replies while collapsed to Orb only, using dark transparent bubbles, yellow text and shimmer for thinking/working states. Preserve the open view when dragging. Move minimize/expand into the shared header, remove the explanatory Chat footer, and give the full view normal Windows title-bar controls and menus, following the supplied reference.
+
+Implemented for review: local sample replies and transcripts; editable dictation; one shared orb moving into the voice panel; work-area-aware bubbles; the same BrowserWindow and conversation state in full mode. Native full mode is resizable, with normal z-order, while the widget remains always on top. Bottom-edge bubbles open upward. These details are implementation choices; full-app parity and live integration are not implied.
+
+### 2026-11-16 — Shared composer, icon feedback and transient perimeter
+
+Confirmed by owner: match the supplied iOS composer in widget and full view, and replace Voice with Send as text is entered. Keep composer buttons backgroundless on hover; animate their icons like the header controls. Use the orb as the app icon. Make the orange border very thin and temporary, appearing on opening or changing widget views. This supersedes the persistent orange-frame decision above.
+
+Implemented: shared composer geometry and Voice/Send/Stop slot; existing header motion tokens; finite icon feedback and static reduced-motion equivalent; a 0.65px perimeter trace that fades to zero over 1.5 seconds. Existing web orb icon assets are copied into the standalone app. Integration scope is unchanged.
+
+### 2026-11-16 — Remember Windows dock placement
+
+Confirmed by owner: reopen at the last widget location. Save the selected monitor, dock edge and relative position after docking and on close, and restore them before the native window appears. If the monitor is disconnected, preserve the edge/ratio on the primary display and clamp to its work area. This remembers placement only; it does not persist conversations or restore the full-app session.
+
+Owner also confirmed that header icon controls must use the same transparent, animated-icon feedback as the composer. This includes the full-view minimize/maximize/close controls; no hover tile is used.
+
+### 2026-11-16 — Readable user bubbles and edge-to-edge full app
+
+Confirmed by owner: replace the hard-to-see orange-tinted user bubble with an orange outline and a moderately translucent neutral background. Remove the full app's outside border/inset and support ordinary title-bar maximize/restore. Implemented in the shared Chat CSS; native full mode explicitly enables maximizing and excludes widget click-through behavior. Native drag regions retain Windows caption handling; only the browser uses a JavaScript double-click fallback.
+
+### 2026-11-16 — Compact collapsed reply history
+
+Confirmed by owner: replace the large orb reply card with individual reply rows; bound the count and space, and let new messages push older ones upward. Implementation choice: three two-line rows, limited to the existing 210px layout budget. Pending feedback moves into the controls when previous replies exist. Removing a preview does not remove conversation history. No backend behavior is added.
+
+### 2026-11-16 — Lighter Chat glass and resizable widget
+
+Confirmed by owner: the Chat/composer and user-message backgrounds are too dark; lighten them to fit the widget and support dragging its border to resize. Implemented for review: a shared neutral translucent fill with the existing orange message outline; free-edge/corner resizing with immediate pointer tracking, symmetric top/bottom widths and a stable side header. Minimum size, keyboard steps and local size persistence are implementation choices. This changes the UI and native window shell only; live services remain disconnected.
+
+### 2026-11-17 — Brief collapsed reply previews
+
+Confirmed by owner: reply bubbles should appear briefly and disappear automatically, leaving replies available in Chat. Implementation choice: five seconds after completion/appearance, paused by hover or keyboard focus, followed by a short fade. Keep active work visible until it finishes and allow new turns to show previews. No conversation data is deleted.
+
+### 2026-11-17 — Mixed Windows palette and reliable caption toggle
+
+Confirmed: use Codex-like charcoal with the blue full-app background the owner likes, rather than removing blue everywhere. Preserve the orb, orange accents and translucent glass. Also confirmed: title-bar double-click must toggle the same window exactly like the maximize/restore button. Native inspection reproduced unreliable maximized reporting/restoration on the transparent window; explicit bounds/state and a caption-message hook now serve both actions. An isolated Electron check verified work-area maximize, exact previous-size restore, caption icon updates and retained draft through repeated cycles. Physical mouse double-click and multi-monitor acceptance remain distinct from that programmatic Windows-message check.
+
+On 17 November 2026 the owner requested less transparency where desktop text showed through expanded Chat. Apply the stronger fill to the shared expanded widget surface.
+
+19 November 2026 — Build the three approved Windows widget views with local sample data. Use one control system for action buttons, pills, rows, fields and search docks. Orb activation opens the widget. Pointer hover and keyboard focus alone leave it docked.
+
+19 November 2026 — The owner requested inline editing for Windows Notes and Tasks and removal of the separate Edit actions. An expanded row contains the editable fields.

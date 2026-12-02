@@ -2853,3 +2853,49 @@ Every Watch free-text field, including exercise name and chat draft, supports ty
 ## Watch steps complication — 10 November 2026
 
 The owner approved the amber vertical-stem steps design (second concept in the final steps exploration). The rectangular complication shows only a large daily step count and a full-width cumulative steps chart with a dashed goal reference. Remove the target text, time labels, calorie footer and weekly workout column. Small complications stay unchanged. Weekly workout concepts are deferred, not approved for implementation.
+
+## Windows app UI scope — 15 November 2026
+
+The Windows app uses Electron and ultimately provides the complete web/iOS experience. Its first window is an always-on-top orb widget that snaps to any screen edge across laptop, standard, ultrawide and multiple-monitor setups. Hover reveals equally prominent Notes, Tasks and Chat; clicking opens dedicated quick-view/create experiences. Chat includes editable dictation and a separate expanded-orb voice view with live transcript. Expanding to the full app preserves current context. Initial implementation is UI only with explicit mock data and simulated voice/chat states; service integration is deferred.
+
+### Windows implementation slice — 15 November 2026
+
+The owner selected Seamless Fold and narrowed immediate implementation to the resting orb, hover navigation, click transitions and related animation. Notes, Tasks and Chat open labelled empty shells solely to review their opening and switching behavior; their actual windows and workflows come later. The eventual Windows parity requirement remains, but does not authorize content or service integration in this slice.
+
+The Windows orb and its edge attachment must read as one connected surface, with no detached bracket, gap or square-ended connection. The attachment tapers smoothly into each screen edge and stays connected as the hover row emerges. The reveal should have expressive acceleration and settling, with a reduced-motion equivalent.
+
+16 November refinements: about two thirds of the resting orb is visible at the edge; hover brings it into view. Clicking the orb opens or closes the widget. Each fresh row reveal automatically opens Chat from the persistent navigation row, unless another choice or dismissal takes priority. The current slice still opens only labelled preview shells, without Chat transport or actual view content.
+
+The orb sits in the center of the header on every edge, with options split on either side. Top/bottom docks spread around the centered orb after bringing it forward. Bottom Chat opens upward, with a finite border-drawing animation. Revealed UI persists across pointer exit, outside clicks and switching apps, until explicit dismissal such as clicking the orb again.
+
+Expanded Windows UI detaches from the edge, closing the outer frame behind the centered orb. Its orange border reveals in two directions from the orb and meets opposite the header. The attachment returns when collapsing to rest. The Chat option has no selected tile background.
+
+The three-dot settings menu offers two display modes: **Orb only**, with the existing resting orb and automatic Chat reveal, and **Mini bar**, with the header always visible and no automatic content panel. Both retain four-edge snapping. In Mini bar, explicit view selection can open a preview shell; dismissal returns to the header. The mode choice is retained locally across launches. Actual view content and service integration remain deferred.
+
+### Windows Chat UI slice — 16 November 2026
+
+The owner has now authorized the Chat view: typing, editable dictation, an expanded-orb voice view with a live transcript, and expansion into the full-app shell while preserving the conversation and draft. This remains a local UI preview; replies, dictation and voice are simulated, with no microphone, audio playback or service connection. Notes and Tasks remain empty preview shells.
+
+While the widget is collapsed to Orb only, Jarvis can show thinking/working feedback and replies in dark translucent bubbles with yellow text. Busy text has a shimmer, with a static reduced-motion equivalent. Bubbles open below the orb when space allows and above it at the bottom edge. They can be opened in Chat, stopped or dismissed. Dragging repositions the widget without closing its current view or losing state.
+
+Minimize and expand belong in the widget header, not the Chat body; remove the explanatory Chat footer. The full app has a draggable Windows title bar, minimize/maximize/restore/close controls, and File, Edit, View and Help menus. Other full-app areas and all live connections remain deferred.
+
+The Windows composer must preserve the iOS control order in both widget and full view: plus at the left, dictation followed by Voice at the right. Typing replaces Voice with Send in the same position. Composer hover feedback animates the icons without background tiles. Use the orb as the app icon. The orange widget perimeter is a thin, temporary opening/view-change cue, not a persistent frame.
+
+Windows placement follow-up: the native app restores the last saved monitor, edge and relative dock position before showing its window. A disconnected monitor falls back to an available work area. Header icon controls follow the same backgroundless hover treatment as the composer.
+
+Windows user messages use an orange outline with a moderately transparent dark neutral background, never an orange fill. The full app fills its window without an outside border, and title-bar double-click toggles maximize/restore as on Windows.
+
+Collapsed orb replies are individual rows rather than one enclosing card. Show a bounded recent history within the existing space, adding new messages at the bottom and pushing older previews up. The current UI limit is three two-line previews; full message history remains in Chat.
+
+Windows Chat's composer and user bubbles should use lighter neutral glass that matches the surrounding widget. Keep the user-message orange outline without an orange fill. The expanded widget supports border dragging to resize while retaining its dock, open view, conversation and draft.
+
+Collapsed reply previews disappear automatically after a few seconds. Full replies remain available when Chat opens. The implemented reading window is five seconds after work finishes or completed previews appear, paused while hovered or keyboard-focused; each new turn can show previews again.
+
+Windows uses a mix of charcoal chrome and blue-grey glass, retaining the full Chat's blue background and existing orange/orb identity. Double-clicking its full-app title bar must perform the same maximize/restore toggle as the square caption button, preserve the prior window size and conversation, and update that icon.
+
+## Windows widget quick capture — 19 November 2026
+
+Clicking the resting orb opens Chat. Keyboard activation and the existing show shortcut are supported. Notes and Tasks provide one-click creation from their lists, searchable sample records and editing. The widget and full view share the active session, including unfinished drafts. All data and speech are simulated locally.
+
+Existing Windows notes and tasks are directly editable inside their list rows. Edits apply immediately to the local session. Creating a new record still uses explicit Save and Cancel.

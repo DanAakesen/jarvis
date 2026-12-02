@@ -1,0 +1,57 @@
+const { contextBridge, ipcRenderer } = require("electron");
+const subscribe = (channel, callback) => {
+  const listener = (_event, value) => callback(value);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+};
+contextBridge.exposeInMainWorld("jarvisWindow", {
+  panelBrowser: (id,action,value)=>ipcRenderer.invoke("panel:browser",id,action,value),
+  onPanelBrowser: callback=>subscribe("panel:state",callback),
+  openWebLink: url=>ipcRenderer.invoke("app:open-web-link",url),
+  startDictation: id=>ipcRenderer.invoke("owner:dictation-start",id),
+  stopDictation: (id,accept)=>ipcRenderer.invoke("owner:dictation-stop",id,accept),
+  onDictationEvent: cb=>subscribe("owner:dictation-event",cb),
+  prepareCamera: () => ipcRenderer.invoke("owner:prepare-camera"),
+  onMediaStop: cb=>subscribe("owner:media-stop",cb),
+  prepareMicrophone: () => ipcRenderer.invoke("owner:prepare-microphone"),
+  startVoice: () => ipcRenderer.invoke("owner:voice-start"),
+  stopVoice: () => ipcRenderer.invoke("owner:voice-stop"),
+  voiceFrame: frame => ipcRenderer.send("owner:voice-frame",frame),
+  onVoiceEvent: callback => subscribe("owner:voice-event",callback),
+  prepareArtifact:(kind,id)=>ipcRenderer.invoke("owner:prepare-artifact",kind,id),
+  releaseArtifact:url=>ipcRenderer.invoke("owner:release-artifact",url),
+  connectWorkspace: lease=>ipcRenderer.invoke("owner:workspace-connect",lease),
+  disconnectWorkspace: lease=>ipcRenderer.invoke("owner:workspace-disconnect",lease),
+  publishWorkspace: (lease,snapshot,surface)=>ipcRenderer.invoke("owner:workspace-snapshot",lease,snapshot,surface),
+  acknowledgeWorkspace: (lease,id,applied,reason)=>ipcRenderer.invoke("owner:workspace-receipt",lease,id,applied,reason),
+  onWorkspaceEvent: cb=>subscribe("owner:workspace-event",cb),
+  workspace: (operation, input) => ipcRenderer.invoke("owner:workspace", operation, input),
+  uploadAttachment: (name,bytes)=>ipcRenderer.invoke("owner:upload-attachment",name,bytes),
+  sendChat: (text,revision,attachmentIds) => ipcRenderer.invoke("owner:chat-send",text,revision,attachmentIds),
+  resumeChat: () => ipcRenderer.invoke("owner:chat-resume"),
+  stopChat: () => ipcRenderer.invoke("owner:chat-stop"),
+  steerChat: (text,revision) => ipcRenderer.invoke("owner:chat-steer",text,revision),
+  onChatEvent: callback => subscribe("owner:chat-event", callback),
+  onAuthStage: callback=>subscribe("owner:auth-stage",callback),
+  account: () => ipcRenderer.invoke("owner:account"),
+  signIn: () => ipcRenderer.invoke("owner:sign-in"),
+  signOut: all => ipcRenderer.invoke("owner:sign-out",all===true),
+  appearance: (etag) => ipcRenderer.invoke("owner:appearance", etag),
+  saveAppearance: (changes) => ipcRenderer.invoke("owner:save-appearance", changes),
+  getPlacement: () => ipcRenderer.invoke("widget:placement"),
+  setFullApp: (value) => ipcRenderer.invoke("widget:full-app", value),
+  windowAction: (action) => ipcRenderer.invoke("app:window-action", action),
+  appMenu: (name) => ipcRenderer.send("app:menu", name),
+  onMaximized: (callback) => subscribe("app:maximized", callback),
+  onReturnToWidget: (callback) => subscribe("app:return-to-widget", callback),
+  setInteractive: (value) =>
+    ipcRenderer.send("widget:interactive", value === true),
+  beginDrag: () => ipcRenderer.send("widget:drag-start"),
+  endDrag: () => ipcRenderer.send("widget:drag-end"),
+  resizeWidget: (size, active) =>
+    ipcRenderer.send("widget:resize", size, active),
+  contextMenu: () => ipcRenderer.send("widget:menu"),
+  onPlacement: (callback) => subscribe("widget:placement-changed", callback),
+  onDismiss: (callback) => subscribe("widget:dismiss", callback),
+  onReveal: (callback) => subscribe("widget:reveal", callback),
+});
