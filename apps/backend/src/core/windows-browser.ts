@@ -1,0 +1,81 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import type { BrowserActionInput } from './browser-agent.js';
+
+export type WindowsBrowserRequest =
+  | { kind: 'open'; tabId: string; url: string; create: boolean }
+  | { kind: 'inspect'; tabId: string }
+  | { kind: 'act'; tabId: string; input: BrowserActionInput };
+export type WindowsBrowserFrame = WindowsBrowserRequest & { id: string; expiresAt: number; grant?: string };
+type Sender = (frame: WindowsBrowserFrame | { id: string; kind: 'cancel' }) => boolean;
+type Pending = { owner: string; session: string; tabId: string; settle: (success: boolean, value?: unknown) => void };
+
+/** DOM results stay in memory only for the authenticated call awaiting this receipt. */
+export class WindowsBrowserChannel {
+  private readonly connections = new Map<string, { owner: string; send: Sender }>();
+  private readonly pending = new Map<string, Pending>();
+
+  connect(owner: string, session: string, send: Sender): () => void {
+    this.connections.set(session, { owner, send });
+    return () => {
+      this.connections.delete(session);
+      for (const call of this.pending.values()) if (call.session === session) call.settle(false);
+    };
+  }
+
+  async request(owner: string, session: string, request: WindowsBrowserRequest, signal: AbortSignal, grant?: string): Promise<unknown> {
+    signal.throwIfAborted();
+    const connection = this.connections.get(session);
+    if (connection?.owner !== owner) throw new ToolRefusal('The originating Windows browser is disconnected.');
+    if (this.pending.size >= 16) throw new ToolRefusal('The Windows browser is busy.');
+    const id = randomUUID();
+    const expiresAt = Date.now() + 10_000;
+    return new Promise((resolve, reject) => {
+      const stop = () => {
+        if (!this.pending.has(id)) return;
+        settle(false);
+        try { connection.send({ id, kind: 'cancel' }); } catch { /* The disconnected client also drops its pending work. */ }
+      };
+      const timer = setTimeout(stop, expiresAt - Date.now());
+      const settle = (success: boolean, value?: unknown) => {
+        if (!this.pending.delete(id)) return;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        if (success) resolve(value);
+        else reject(new ToolFailure('The Windows browser did not confirm the requested operation.'));
+      };
+      this.pending.set(id, { owner, session, tabId: request.tabId, settle });
+      signal.addEventListener('abort', stop, { once: true });
+      try {
+        if (!connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) })) stop();
+      } catch { stop(); }
+    });
+  }
+
+  receipt(owner: string, session: string, id: string, tabId: string, success: boolean, value: unknown): boolean {
+    const call = this.pending.get(id);
+    if (!call || call.owner !== owner || call.session !== session || call.tabId !== tabId) return false;
+    call.settle(success, value);
+    return true;
+  }
+}
+
+export function registerWindowsBrowserReceipt(app: FastifyInstance) {
+  type Receipt = { sessionId: string; tabId: string; success: boolean; result?: unknown };
+  app.post<{ Params: { id: string }; Body: Receipt }>('/now/windows/browser/:id/receipt', {
+    bodyLimit: 160 * 1024,
+    schema: {
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', format: 'uuid' } } },
+      body: { type: 'object', additionalProperties: false, required: ['sessionId', 'tabId', 'success'],
+        properties: { sessionId: { type: 'string', format: 'uuid' }, tabId: { type: 'string', pattern: '^web-[a-fA-F0-9-]{36}$' },
+          success: { type: 'boolean' }, result: {} } },
+    },
+  }, async (request, reply) => {
+    const owner = request.principal?.objectId;
+    if (!owner || owner.toLowerCase() !== app.ownerObjectId.toLowerCase()) return reply.code(403).send();
+    const { sessionId, tabId, success, result } = request.body;
+    const accepted = app.workspaceCommands.windowsBrowser.receipt(owner, sessionId, request.params.id, tabId, success, result);
+    return reply.code(accepted ? 204 : 409).send();
+  });
+}

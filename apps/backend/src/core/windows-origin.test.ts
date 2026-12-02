@@ -1,0 +1,83 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import { WorkspaceCommandBroker } from './workspace-commands.js';
+import { bindWindowsTurn, releaseWindowsTurn, windowsOriginForMessage, windowsTurn } from './windows-origin.js';
+
+function setup() {
+  const broker = new WorkspaceCommandBroker();
+  const clientId = randomUUID();
+  const tabIds = [`web-${randomUUID()}`, `web-${randomUUID()}`];
+  const snapshot = {
+    device: { kind: 'desktop' as const }, contextPanelOpen: true,
+    windows: tabIds.map(viewId => ({ viewId, title: 'Same title' })),
+  };
+  const receive = vi.fn(() => true);
+  function connect() {
+    const client = broker.connect('owner', receive, false, clientId);
+    expect(broker.updateSnapshot('owner', client.sessionId, snapshot, clientId)).toBe(true);
+    return client;
+  }
+  const client = connect();
+  const webReceive = vi.fn(() => true);
+  const web = broker.connect('owner', webReceive, true);
+  broker.updateSnapshot('owner', web.sessionId, { ...snapshot, windows: [] });
+  return { broker, client, clientId, web, webReceive, receive, connect, snapshot, tabIds };
+}
+
+describe('Windows turn routing', () => {
+  it('pins the originating app and tab across focus changes, additional desktop clients and reconnect', async () => {
+    const { broker, client, clientId, web, webReceive, receive, connect, snapshot, tabIds } = setup();
+    const origin = broker.resolveWindowsOrigin('owner', { sessionId: client.sessionId, surface: 'browser', tabId: tabIds[0] })!;
+    expect(origin.tabId).toBe(tabIds[0]);
+    const update = { ...snapshot, windows: snapshot.windows.map(w => ({ ...w, front: w.viewId === tabIds[1] })) };
+    broker.updateSnapshot('owner', client.sessionId, update, clientId);
+    broker.updateSnapshot('owner', web.sessionId, { ...snapshot, windows: [] });
+    const signal = new AbortController().signal;
+    const command = { commandId: randomUUID(), operation: 'layout' as const, arrangement: 'tiled' as const };
+    await windowsTurn.run(origin, async () => {
+      expect(broker.snapshot('owner')).toEqual(update);
+      const pending = broker.execute('owner', command, signal);
+      expect(broker.acknowledge('owner', web.sessionId, command.commandId, true).status).toBe('stale');
+      expect(broker.acknowledge('owner', client.sessionId, command.commandId, true).status).toBe('accepted');
+      await pending;
+      client.close();
+      expect(broker.snapshot('owner')).toBeUndefined();
+      const next = { ...command, commandId: randomUUID() };
+      await expect(broker.execute('owner', next, signal)).rejects.toThrow(/disconnected/);
+      const replacement = connect();
+      const retry = broker.execute('owner', next, signal);
+      broker.acknowledge('owner', replacement.sessionId, next.commandId, true);
+      await retry;
+      expect(receive).toHaveBeenCalledTimes(2);
+      expect(webReceive).not.toHaveBeenCalled();
+    });
+    broker.dispose();
+  });
+
+  it('requires an authenticated lease and an open tab, and identifies widget and desktop separately', () => {
+    const { broker, client, clientId, web, snapshot, tabIds } = setup();
+    for (const surface of ['desktop', 'widget'] as const) {
+      expect(broker.resolveWindowsOrigin('owner', { sessionId: client.sessionId, surface })?.surface).toBe(surface);
+    }
+    const input = { sessionId: client.sessionId, surface: 'browser', tabId: tabIds[1] };
+    expect(broker.resolveWindowsOrigin('other', input)).toBeUndefined();
+    expect(broker.resolveWindowsOrigin('owner', { ...input, sessionId: web.sessionId })).toBeUndefined();
+    expect(broker.updateSnapshot('owner', web.sessionId, snapshot, clientId)).toBe(false);
+    expect(broker.updateSnapshot('owner', client.sessionId, snapshot, randomUUID())).toBe(false);
+    expect(broker.resolveWindowsOrigin('owner', { ...input, surface: 'widget' })).toBeUndefined();
+    broker.updateSnapshot('owner', client.sessionId, { ...snapshot, windows: [] }, clientId);
+    expect(broker.resolveWindowsOrigin('owner', input)).toBeUndefined();
+    broker.dispose();
+  });
+
+  it('keeps message bindings owner-scoped for steering and removes them after completion', () => {
+    const origin = { ownerId: 'owner', clientId: randomUUID(), surface: 'widget' as const };
+    const id = randomUUID();
+    bindWindowsTurn(id, origin);
+    try {
+      expect(windowsOriginForMessage('owner', id)).toEqual(origin);
+      expect(windowsOriginForMessage('other', id)).toBeUndefined();
+    } finally { releaseWindowsTurn(id); }
+    expect(windowsOriginForMessage('owner', id)).toBeUndefined();
+  });
+});

@@ -23,6 +23,7 @@ import { registerWorkspaceCommandRoutes, workspaceCommandTool } from './workspac
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
 import { findChatReflexReplay } from './reflex.js';
+import { windowsOriginForMessage, windowsTurn } from './windows-origin.js';
 import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
@@ -284,9 +285,10 @@ export const coreModule: BackendModule = {
         reply.raw.once('close', abortOnClose);
         const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
           request.headers['x-jarvis-voice-surface'] === 'carplay';
-        const presentation = smoke || brain ? undefined : startWorkPresentation(tool.name, request.body, request, activityId,
+        const windowsOrigin = request.jarvisPi === 'turn' && validMessageId ? windowsOriginForMessage(app.ownerObjectId, messageId!) : undefined;
+        const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
           messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-          carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat');
+          carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat'));
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         try {
@@ -304,7 +306,7 @@ export const coreModule: BackendModule = {
           const run = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId
             ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, execute) : execute;
           result = validMessageId
-            ? await withConfirmationTurn(messageId!, run)
+            ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
             : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};

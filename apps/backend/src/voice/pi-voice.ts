@@ -1,3 +1,4 @@
+import { bindWindowsTurn, releaseWindowsTurn, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from '../pi/errors.js';
@@ -22,6 +23,7 @@ export interface PiVoiceTurn {
   readonly delegationId?: string;
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
+  readonly windowsOrigin?: WindowsTurnOrigin;
   /** `performance.now()` when the final transcript arrived, so the log can say how long Dan waited. */
   readonly startedAt: number;
 }
@@ -83,6 +85,7 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       for await (const chunk of options.agent.stream({
         messageId: turn.messageId, requestId, sessionId: turn.sessionId, text: turn.text, channel: 'voice', deadlineAt,
         ...(turn.voiceSurface ? { voiceSurface: turn.voiceSurface } : {}),
+        ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
         ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
         onTurnDeadline(text) {
           if (timeoutSpoken || options.signal.aborted || controller.signal.aborted) return;
@@ -131,7 +134,9 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       current = controller;
       running += 1;
       options.busy(true);
+      if (turn.windowsOrigin) bindWindowsTurn(turn.messageId, turn.windowsOrigin);
       void run(turn, controller).catch(() => undefined).finally(() => {
+        if (turn.windowsOrigin) releaseWindowsTurn(turn.messageId);
         running -= 1;
         if (current === controller) current = undefined;
         if (running === 0) options.busy(false);
