@@ -4,6 +4,7 @@ import { attachmentForm, attachmentType, validAttachmentId } from "../shared/att
 import { createDictation, dictationLanguages } from "./dictation.mjs";
 import { createVoiceTransport } from "./voice-transport.mjs";
 import { createChatTransport } from "./chat-transport.mjs";
+import {libraryRecovery} from "./library-recovery.mjs";
 import { preferenceOutbox } from "./preference-outbox.mjs";
 import { workspaceRequest } from "./workspace-request.mjs";
 import { desktopCapturer, dialog, ipcMain, safeStorage } from "electron";
@@ -53,7 +54,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       if (response.status === 401 && session?.token === token) {
         session = null;
         clearDevices();
-        await rm(file, {force:true});
+        await Promise.all([rm(file,{force:true}),recovery.clear()]);
       }
       throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : "Jarvis returned HTTP " + response.status + ".");
     }
@@ -105,6 +106,9 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     transition = action().finally(() => {transition = undefined;});
     return transition;
   }
+  const recovery=libraryRecovery(userData,safeStorage,current);
+  handle("load-library-drafts",()=>recovery.load());
+  handle("store-library-drafts",(lease,data)=>recovery.store(lease,data));
   const dictation=createDictation(event=>send("owner:dictation-event",event));
   handle("dictation-languages",dictationLanguages);
   handle("dictation-start",async (id,language)=>{
@@ -248,8 +252,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   handle("sign-out", all => serialized(async () => {
     await ownerRequest("DELETE", all===true?"/auth/sessions":"/auth/session");
     clearDevices();
-    await rm(file,{force:true});
     session = null;
+    await Promise.all([rm(file,{force:true}),recovery.clear()]);
   }));
   const queueFile=join(userData,"owner-note-preferences.dat");
   const preferences=preferenceOutbox({

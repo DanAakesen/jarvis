@@ -40,6 +40,8 @@ interface Window {
     publishWorkspace:(lease:string,snapshot:import("@jarvis/contracts").WorkspaceSnapshot,surface:"widget"|"desktop")=>Promise<void>;
     acknowledgeWorkspace:(lease:string,id:string,applied:boolean,reason?:string)=>Promise<void>;
     onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"board"|"now"|"job"|"conversation";started?:boolean;command?:import("@jarvis/contracts").WorkspaceCommand;id?:string;expiresAt?:number;trustedBlobHost?:string})=>void)=>()=>void;
+    loadLibraryDrafts:()=>Promise<{lease:string;data:import("./library/useRecovery").Drafts}>;
+    storeLibraryDrafts:(lease:string,data:import("./library/useRecovery").Drafts)=>Promise<void>;
     workspace: <T>(operation:string,input?:Record<string,unknown>)=>Promise<T>;
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;
     listDisplays:()=>Promise<{id:string;name:string}[]>;

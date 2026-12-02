@@ -44,6 +44,7 @@ function readBridge(){
     }
   });
   const ipcRenderer={on(){},removeListener(){},send(){},async invoke(channel,op,input){
+    if(channel==="owner:load-library-drafts")return {lease:"test",data:{format:1,notes:[],tasks:[]}};
     if(channel==="owner:account")return real.invoke(channel);
     if(channel==="owner:appearance"){
       const r=await real.invoke(channel,op);

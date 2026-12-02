@@ -1,3 +1,4 @@
+import {useRecovery} from "./useRecovery";
 import { readLift, liftError } from "./gym-note";
 import { useEffect, useRef, useState } from "react";
 
@@ -198,6 +199,7 @@ export function useLibrary(account: string | null) {
   const remote=Boolean(api);
   const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote);
   const localTasks = useCollection<Task>(remote ? [] : sampleTasks,remote);
+  const recoveryError=useRecovery(account,localNotes,localTasks);
   const [orders,setOrders]=useState<Record<string,string[]>>({});
   const [noteConflict,setConflict]=useState<{id:string;path:string;sha:string|null;content:string|null;message:string}|null>(null);
   const [directories,setDirectories]=useState<string[]>(remote?[]:folders);
@@ -504,7 +506,7 @@ export function useLibrary(account: string | null) {
     );
   }
   return {
-    account,remote,error:error||loadError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,

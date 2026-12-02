@@ -23,7 +23,10 @@ void app.whenReady().then(async()=>{
    const prefs={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
    let l,releasePage,releaseNote,mode="wrong",version="a",body="# Test\\nBefore",visits=[];
    const task={id:"T",path:"A.md",line:4,text:"Plan",priority:"normal",version:"1",done:false};
+   let recovery={format:1,notes:[],tasks:[]};
    window.jarvisWindow={
+     loadLibraryDrafts:async()=>({lease:"fixture",data:structuredClone(recovery)}),
+     storeLibraryDrafts:async(_,data)=>{recovery=structuredClone(data);},
      onChatEvent:()=>()=>{},onVoiceEvent:()=>()=>{},
      async workspace(op,input){
        switch(op){
@@ -68,7 +71,21 @@ void app.whenReady().then(async()=>{
    const rev=l.revision;l.toggleTask("T");
    await wait(()=>l.revision>rev&&!l.loading);
    check(l.error.includes("another device"),"refresh erased conflict");
-   root.unmount();
+   await l.notes.open("A.md");await wait(()=>l.notes.anchor?.sha==="b");
+   l.notes.change({...l.notes.draft,body:"Local note"});
+   l.tasks.open("T");await wait(()=>l.tasks.draft?.id==="T");
+   l.tasks.change({...l.tasks.draft,title:"Local task"});
+   await wait(()=>recovery.notes.length&&recovery.tasks.length);
+   root.unmount();l=null;
+   const next=dom.createRoot(document.createElement("div"));
+   next.render(React.createElement(Test));
+   await wait(()=>l?.notes.edits.size&&l?.tasks.edits.size);
+   await l.notes.open("A.md");l.tasks.open("T");
+   await wait(()=>l.notes.draft?.body==="Local note"&&l.tasks.draft?.title==="Local task");
+   check(l.notes.anchor.sha==="b"&&l.tasks.anchor.version==="1","lost original versions");
+   l.notes.discard();l.tasks.discard();
+   await wait(()=>!recovery.notes.length&&!recovery.tasks.length);
+   next.unmount();
  })()`);
  console.log('Progressive index, out-of-order opens, close, receipt validation and conflict retention passed.');
  clearTimeout(deadline);app.exit(0);

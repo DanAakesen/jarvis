@@ -67,10 +67,19 @@ The packaged widget passed sample creation and inline editing for notes and task
 and a sample Chat exchange. Isolated backend tests covered conflicting edits,
 pinned note moves, task completion and reopening, preference retries, and draft
 conflicts across two simulated clients. Unsaved note and task edits survive
-navigation in memory until sign-out or exit. Settings and Appearance drafts
-also stay in memory when changing pages. Normal close warns about pending
+navigation. Windows also keeps an encrypted, session-bound local copy with
+original versions. On restart these edits appear under Unsaved changes and
+are never submitted automatically. Saves and discards remove the corresponding
+copy. Sign-out and detected session expiry clear recovery data. This is
+best-effort recovery with a 300 ms typing delay and a 16 MiB limit. A crash
+before the write completes or before a new Windows profile initializes its
+encryption key can lose recent changes. Confirm uncertain submissions before
+retrying. Settings and Appearance drafts stay in memory when changing pages. Normal close warns about pending
 library writes, unsaved library or settings edits, unsynced Chat text and
-unsent attachments. This is not crash recovery. With Vite on port 5178,
+unsent attachments. Run `npx electron scripts/check-recovery.cjs` to
+verify encrypted synthetic records in a separate Electron process, session
+isolation and removal. The library sync test remounts the editor and checks
+both recovered versions and explicit discard. With Vite on port 5178,
 `npx electron scripts/check-exit-guard.mjs` checks staying, leaving and
 a clean exit using real window events and simulated dialog choices.
 Live writes across devices remain

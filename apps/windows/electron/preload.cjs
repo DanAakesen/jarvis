@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   publishWorkspace: (lease,snapshot,surface)=>ipcRenderer.invoke("owner:workspace-snapshot",lease,snapshot,surface),
   acknowledgeWorkspace: (lease,id,applied,reason)=>ipcRenderer.invoke("owner:workspace-receipt",lease,id,applied,reason),
   onWorkspaceEvent: cb=>subscribe("owner:workspace-event",cb),
+  loadLibraryDrafts:()=>ipcRenderer.invoke("owner:load-library-drafts"),
+  storeLibraryDrafts:(lease,data)=>ipcRenderer.invoke("owner:store-library-drafts",lease,data),
   workspace: (operation, input) => ipcRenderer.invoke("owner:workspace", operation, input),
   uploadAttachment: (name,bytes)=>ipcRenderer.invoke("owner:upload-attachment",name,bytes),
   downloadAttachment:(id,name,size)=>ipcRenderer.invoke("owner:download-attachment",id,name,size),
