@@ -1,7 +1,9 @@
+import { isPiCall } from '../core/pi-authority.js';
 import type { FastifyRequest } from 'fastify';
 import type { BackendModule } from '../modules.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { attachedOwnerMessageId, readAttachedOwnerMessage } from '../core/owner-message.js';
 import type { ProactiveStore } from './store.js';
 import { createItemFeedbackCapability } from './feedback-tool.js';
 import { findingCategories, type Item } from './types.js';
@@ -173,15 +175,12 @@ async function currentOwnerMessage(request: FastifyRequest, ownerObjectId: strin
     }
     return { text: direct.text, id: direct.id, sessionId: direct.sessionId };
   }
-  const id = request.jarvisMemorySourceMessageId ?? request.headers['x-jarvis-message-id'];
-  if (!request.agentPrincipal || typeof id !== 'string' || !/^[1-9]\d{0,18}$/u.test(id) ||
-      BigInt(id) > 9_223_372_036_854_775_807n || !request.server.conversationStore) {
+  const id = attachedOwnerMessageId(request);
+  if (!request.agentPrincipal || !id || !request.server.conversationStore) {
     throw new ToolRefusal('A direct, current owner request is required to change proactive preferences.');
   }
-  const page = await request.server.conversationStore.getHistory({ limit: 1 });
-  signal.throwIfAborted();
-  const message = page.messages[0];
-  if (!message || message.id !== id || message.role !== 'dan') {
+  const message = await readAttachedOwnerMessage(request, signal);
+  if (!message || message.id !== id) {
     throw new ToolRefusal('The current owner request could not be verified. Nothing was changed.');
   }
   const session = await request.server.conversationStore.getSession(message.sessionId);
@@ -232,8 +231,10 @@ function preferencesTool(store: ProactiveStore, ownerObjectId: string): JarvisTo
         }
       }
 
-      const message = await currentOwnerMessage(request, ownerObjectId, signal);
-      const intent = await resolveProactivePreferenceIntent(
+      // The PI agent decides the change itself; for the older chat path the server matches it to Dan's own words.
+      const pi = isPiCall(request);
+      const message = pi ? { text: '' } as Awaited<ReturnType<typeof currentOwnerMessage>> : await currentOwnerMessage(request, ownerObjectId, signal);
+      const intent = pi ? input.intent : await resolveProactivePreferenceIntent(
         message.text,
         [input.intent],
         approvalDeciderFor(request),
@@ -262,9 +263,11 @@ function preferencesTool(store: ProactiveStore, ownerObjectId: string): JarvisTo
         throw new ToolFailure('Proactive preferences could not be saved. Nothing was confirmed.');
       }
       if (signal.aborted) throw new ToolRefusal('The request was cancelled. Nothing was changed.');
-      const current = await currentOwnerMessage(request, ownerObjectId, signal);
-      if (current.text !== message.text || current.id !== message.id || current.sessionId !== message.sessionId) {
-        throw new ToolRefusal('The current owner request changed. Nothing was changed.');
+      if (!pi) {
+        const current = await currentOwnerMessage(request, ownerObjectId, signal);
+        if (current.text !== message.text || current.id !== message.id || current.sessionId !== message.sessionId) {
+          throw new ToolRefusal('The current owner request changed. Nothing was changed.');
+        }
       }
       signal.throwIfAborted();
       try {

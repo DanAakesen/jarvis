@@ -1,5 +1,44 @@
 import type { ZodType } from 'zod';
 
+export declare const appearanceSurfaceKeys: readonly ['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda'];
+export type AppearanceAppIcon = 'orange' | 'red' | 'teal' | 'violet';
+export declare const appearanceOrbPresets: readonly { readonly id: AppearanceAppIcon; readonly label: string; readonly primary: string }[];
+export declare const appearanceDefaults: Readonly<{
+  theme: 'light'; accent: '#FFB45C'; 'accent-secondary': '#52DCFA'; 'card-glow': 'primary';
+  'card-glow-color': '#FFB45C'; gradient: 50; frost: 20; glass: 65;
+  'app-icon': 'orange'; 'opening-screen': true; 'background-motion': true;
+  background: 'living-aurora'; glow: 1; motion: 'full'; radius: 18; density: 'comfortable';
+}>;
+
+export type AppearanceSurfaceKey = typeof appearanceSurfaceKeys[number];
+export type AppearancePreferences = {
+  theme: 'light' | 'dark' | 'system';
+  'app-icon'?: AppearanceAppIcon;
+  'opening-screen'?: boolean;
+  'background-motion'?: boolean;
+  accent?: string;
+  'accent-secondary'?: string;
+  'card-glow'?: 'primary' | 'secondary' | 'custom';
+  'card-glow-color'?: string;
+  'surface-tint'?: string;
+  background?: 'living-aurora' | 'daylight-studio';
+  glow?: number;
+  motion?: 'full' | 'calm' | 'reduced';
+  radius?: number;
+  density?: 'compact' | 'comfortable';
+  gradient?: number;
+  frost?: number;
+  glass?: number;
+} & Partial<Record<AppearanceSurfaceKey, string>>;
+export interface AppearanceSnapshot {
+  appearance: AppearancePreferences;
+  effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint'>> & Record<AppearanceSurfaceKey | 'surface-tint', string | null>;
+  options: {
+    orbPresets: typeof appearanceOrbPresets;
+    fields: Record<keyof AppearancePreferences, { type: string | readonly string[]; enum?: readonly string[]; minimum?: number; maximum?: number; pattern?: string; maxLength?: number }>;
+  };
+}
+
 export interface VaultMirrorStatus {
   runId: string;
   startedAt: string;
@@ -18,6 +57,17 @@ export interface VaultMirrorStatus {
   credentialMatches: number;
   pendingWriteBack: number;
   consecutiveFailures: number;
+  changedOnGitHub?: number;
+  changedOnObsidian?: number;
+  deletedOnGitHub?: number;
+  deletedOnObsidian?: number;
+  deferredOnGitHub?: number;
+  deferredOnObsidian?: number;
+  guardReasons?: (
+    | 'invalid-input' | 'max-changed-G' | 'max-changed-O' | 'max-deletes-G'
+    | 'max-deletes-O' | 'base-deletion-ratio' | 'empty-side' | 'missing-base-O'
+    | 'missing-base-G'
+  )[];
   lastSuccessAt: string | null;
   conflictPaths: string[];
 }
@@ -25,6 +75,17 @@ export const vaultMirrorStatusSchema: ZodType<VaultMirrorStatus>;
 export interface VaultMirrorStatusView {
   state: 'not-set-up' | 'healthy' | 'stale' | 'needs-attention' | 'failed' | 'read-error';
   lastSuccessAt: string | null;
+  lastRunAt?: string;
+  outcome?: VaultMirrorStatus['outcome'];
+  guardReasons?: VaultMirrorStatus['guardReasons'];
+  changedOnGitHub?: number;
+  changedOnObsidian?: number;
+  deletedOnGitHub?: number;
+  deletedOnObsidian?: number;
+  deferredOnGitHub?: number;
+  deferredOnObsidian?: number;
+  readReason?: 'backend-not-configured' | 'status-missing' | 'access-denied' | 'timed-out'
+    | 'invalid' | 'unavailable';
   writeBack?: VaultMirrorStatus['writeBack'];
   reason?: VaultMirrorStatus['reason'];
   counts?: Pick<VaultMirrorStatus, 'approved' | 'pushed' | 'writtenBack' | 'deleted' | 'conflicts'
@@ -118,11 +179,11 @@ export interface PresenceState {
 export const presenceUpdateSchema: Readonly<Record<string, unknown>>;
 export const presenceStateSchema: Readonly<Record<string, unknown>>;
 export function isPresenceState(value: unknown): value is PresenceState;
-export const modelRoles: readonly ['chat', 'vision', 'research', 'voice', 'transcription', 'embedding', 'codex', 'copilot'];
+export const modelRoles: readonly ['chat', 'vision', 'research', 'voice', 'embedding', 'codex', 'copilot'];
 export type ModelRole = typeof modelRoles[number];
 export const reasoningEfforts: readonly ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 export type ReasoningEffort = typeof reasoningEfforts[number];
-export const modelCapabilities: readonly ['chat', 'responses', 'realtime', 'transcription', 'embeddings', 'image'];
+export const modelCapabilities: readonly ['chat', 'responses', 'realtime', 'embeddings', 'image'];
 export type ModelCapability = typeof modelCapabilities[number];
 export const clipboardTextMaxBytes: 20480;
 export interface ClipboardReadResult {
@@ -134,19 +195,6 @@ export interface ClipboardWriteResult {
 export function isClipboardText(value: unknown): value is string;
 export function isClipboardReadResult(value: unknown): value is ClipboardReadResult;
 export function isClipboardWriteResult(value: unknown): value is ClipboardWriteResult;
-export interface VoiceTuningSettings {
-  bargeInEnabled: boolean;
-  maxSpokenReplyTokens: number;
-}
-export const voiceTuningSettingsBounds: Readonly<{
-  maxSpokenReplyTokens: Readonly<{ minimum: 1; maximum: 4096 }>;
-}>;
-export const voiceTuningSettingsSchema: Readonly<{
-  type: 'object';
-  minProperties: 1;
-  additionalProperties: false;
-  properties: Readonly<Record<keyof VoiceTuningSettings, Readonly<Record<string, unknown>>>>;
-}>;
 export const researchDepths: readonly ['quick', 'standard', 'deep'];
 export type ResearchDepth = typeof researchDepths[number];
 export interface ResearchSettings {
@@ -175,6 +223,8 @@ export interface HomeLocationSettings {
   city: string;
   latitude: number | null;
   longitude: number | null;
+  observedAt: string | null;
+  permission: 'unknown' | 'not_determined' | 'granted' | 'denied' | 'restricted';
 }
 export const homeLocationSettingsSchema: Readonly<{
   type: 'object';
@@ -241,7 +291,7 @@ export interface ModelCatalogue {
 export function isModelCatalogue(value: unknown): value is ModelCatalogue;
 export const generatedViewRenderers: readonly [
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
-  'knowledge-graph', 'code',
+  'knowledge-graph', 'code', 'map',
 ];
 export const htmlArtifactByteLimit: 524288;
 export const generatedViewActionTypes: readonly ['open-route', 'open-link', 'call-tool', 'window'];
@@ -350,7 +400,19 @@ interface GeneratedViewBase {
   actions?: GeneratedViewAction[];
 }
 
+export interface AppleMapsSearch {
+  query: string; origin?: string; searchOnly?: boolean; nearest?: boolean; mode?: 'driving' | 'walking'; arriveBy?: string; bufferMinutes?: number;
+  nearby?: 'name' | 'category';
+}
+export type AppleMapsQuery = AppleMapsSearch | { lookupId: string; ordinal: number };
+export interface AppleMapsViewData { lookupId: string; request?: AppleMapsSearch }
+export const appleMapsQuerySchema: Readonly<Record<string, unknown>>;
+export const appleMapsViewSchema: Readonly<Record<string, unknown>>;
+export function isAppleMapsQuery(value: unknown): value is AppleMapsQuery;
+export function isAppleMapsView(value: unknown): value is AppleMapsViewData;
+
 export type GeneratedView =
+  | (GeneratedViewBase & { renderer: 'map'; data: AppleMapsViewData })
   | (GeneratedViewBase & {
     renderer: 'table';
     data: { columns: string[]; rows: (string | number | boolean | null)[][] };
@@ -455,6 +517,10 @@ export interface WorkspaceSnapshotWindow {
 export type WorkspaceDeviceKind = 'desktop' | 'phone' | 'tablet';
 export type WorkspaceCommandTarget = 'active' | 'desktop' | 'phone' | 'all';
 export interface WorkspaceDevice {
+  preciseLocation?: true;
+  appleMaps?: true;
+  appleMapsNearby?: true;
+  appleMapsNearest?: true;
   kind: WorkspaceDeviceKind;
   label?: string;
 }
@@ -521,9 +587,12 @@ export type WorkspaceSettingsSection = typeof workspaceSettingsSections[number];
 
 /** `target` is optional on every operation and addresses a device kind; the broker routes it (P9-61). */
 export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
+  | { commandId: string; operation: 'current-location'; target: 'phone' }
+  | (AppleMapsQuery & { commandId: string; operation: 'apple-maps'; target: 'phone'; speakResult?: boolean })
   | { commandId: string; operation: 'navigate'; page: 'settings'; section?: WorkspaceSettingsSection }
   | { commandId: string; operation: 'navigate'; page: 'factory'; taskId?: string; issueNumber?: number }
   | { commandId: string; operation: 'navigate'; page: Exclude<WorkspaceNavigationPage, 'settings' | 'factory'> }
+  | { commandId: string; operation: 'voice-window'; target?: 'phone'; action: 'previous' | 'next' | 'close' }
   | { commandId: string; operation: 'conversation'; action: 'show' | 'hide' }
   | { commandId: string; operation: 'session'; action: 'voice'; value: 'end' }
   | { commandId: string; operation: 'session'; action: 'camera'; value: 'front' | 'rear' | 'off' }
@@ -552,7 +621,7 @@ export interface WebResearchResult {
 
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
-export type UsagePeriod = 'today' | '7d' | '30d' | '90d' | 'all';
+export type UsagePeriod = 'today' | '7d' | '30d' | '90d' | 'all' | 'current_month' | 'last_month';
 export type UsageSource = 'sandbox' | 'jarvis_model' | 'voice' | 'codex' | 'copilot';
 export type UsageMetric = 'minutes' | 'input_tokens' | 'output_tokens' | 'turns' | 'premium_requests' | 'screen_frames';
 
@@ -690,6 +759,76 @@ export function isGeneratedView(
   value: unknown,
   options?: { trustedBlobHost?: string; registeredTools?: readonly string[] },
 ): value is GeneratedView;
+export const chatBlockVersion: 1;
+export const chatBlockTypes: readonly ['forecast', 'chart', 'view', 'voice-window'];
+export const chatBlockForecastSymbols: readonly [
+  'clear', 'partly-cloudy', 'cloudy', 'fog', 'drizzle', 'rain', 'snow', 'thunder', 'wind',
+];
+export const chatBlockChartKinds: readonly ['line', 'bar', 'area'];
+export const chatBlockViewRenderers: readonly [
+  'text', 'list', 'table', 'detail', 'timeline', 'task-card', 'status', 'image', 'map',
+];
+export const chatBlockLimits: Readonly<{
+  blocksPerMessage: number; bytes: number; panels: number; seriesPerPanel: number; pointsPerSeries: number;
+}>;
+export type ChatBlockForecastSymbol = typeof chatBlockForecastSymbols[number];
+export interface ChatBlockSource {
+  /** Where the data came from, for example a weather provider. */
+  label: string;
+  url?: string;
+  /** When the content was issued (RFC 3339). The server stamps it when a submitted block omits it. */
+  issuedAt: string;
+  status?: 'complete' | 'partial';
+  reason?: string;
+}
+export interface ChatBlockChartPoint { x: number | string; y: number | null }
+export interface ChatBlockChartSeries { name: string; points: ChatBlockChartPoint[] }
+/** One panel has one unit and one value scale; units are never mixed on a scale. */
+export interface ChatBlockChartPanel {
+  title: string;
+  unit: string;
+  kind: 'line' | 'bar' | 'area';
+  series: ChatBlockChartSeries[];
+}
+export interface ChatBlockForecastData {
+  place: string;
+  /** Calendar date, YYYY-MM-DD, in the place's own time zone. */
+  date: string;
+  conditions: string;
+  symbol: ChatBlockForecastSymbol;
+  highC?: number;
+  lowC?: number;
+  rainChancePercent?: number;
+}
+interface ChatBlockBase {
+  version: 1;
+  id: string;
+  title: string;
+  source: ChatBlockSource;
+  /** Text alternative that states what the block shows. */
+  summary: string;
+}
+export type ChatBlock =
+  | (ChatBlockBase & { type: 'forecast'; data: ChatBlockForecastData })
+  | (ChatBlockBase & { type: 'chart'; data: { xLabel: string; panels: ChatBlockChartPanel[] } })
+  | (ChatBlockBase & { type: 'view'; windowId?: string; artifactVersion?: number; data: { view: GeneratedView } })
+  | (ChatBlockBase & { type: 'view'; windowId: string; artifactVersion?: never; data: { imageArtifactId: string } })
+  | (ChatBlockBase & { type: 'voice-window'; artifactVersion?: number; data: { view: GeneratedView } | { imageArtifactId: string } });
+/** What a model submits: no id, and the issue time is optional. */
+export type ChatBlockInput = ChatBlock extends infer Block
+  ? Block extends Exclude<ChatBlock, { type: 'voice-window' } | { data: { imageArtifactId: string } }>
+    ? Omit<Block, 'id' | 'source' | 'windowId' | 'artifactVersion'> & { source: Omit<ChatBlockSource, 'issuedAt'> & { issuedAt?: string } }
+    : never
+  : never;
+export const chatBlockInputSchema: Readonly<Record<string, unknown>>;
+export function isChatBlock(
+  value: unknown,
+  options?: { stored?: true; trustedBlobHost?: string; registeredTools?: readonly string[] },
+): value is ChatBlock;
+export function isChatBlock(
+  value: unknown,
+  options: { stored: false; trustedBlobHost?: string; registeredTools?: readonly string[] },
+): value is ChatBlockInput;
 export const workspaceCommandSchema: Readonly<Record<string, unknown>>;
 export const webResearchResultSchema: Readonly<Record<string, unknown>>;
 export function isWebResearchResult(value: unknown): value is WebResearchResult;
@@ -961,3 +1100,14 @@ export type IssueAttachmentInput = {
   publish?: 'description' | 'public';
 };
 export const issueAttachmentFields: Readonly<Record<'attachmentIds' | 'publish', object>>;
+
+/** The plain words Dan reads (`chat`) and hears (`voice`) for each way a turn fails: the same sentence for both. See `failure-copy.js`. */
+export type FailureKind =
+  | 'not_set_up' | 'allowance_used' | 'sign_in_failed' | 'agent_missing' | 'service_busy' | 'service_problem'
+  | 'unreachable' | 'no_answer_in_time' | 'no_conversation' | 'no_reply_stream' | 'cut_off' | 'cut_off_clean' | 'reply_not_written'
+  | 'took_too_long' | 'took_too_long_clean' | 'still_answering' | 'cannot_see_frame' | 'no_reply' | 'stopped'
+  | 'reply_too_long' | 'did_not_catch' | 'research_failed';
+export const failureCopy: Readonly<Record<FailureKind, Readonly<{ chat: string; voice: string }>>>;
+/** The words the web client itself uses when it cannot finish a turn; the server never sends these. */
+export type ClientFailureKind = 'lost_connection' | 'lost_track' | 'unreadable_reply' | 'not_sent' | 'not_saved';
+export const clientFailureCopy: Readonly<Record<ClientFailureKind, Readonly<{ chat: string }>>>;

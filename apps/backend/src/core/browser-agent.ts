@@ -1,9 +1,10 @@
+import { windowsTurn } from './windows-origin.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import type { BackendModule } from '../modules.js';
 import { FOUNDRY_SCOPE } from '../foundry/client.js';
-import { normalizeFoundryProjectEndpoint } from '../voice/relay.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
 import { defaultSettings, readSettings } from './settings.js';
 import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
@@ -41,6 +42,7 @@ declare module 'fastify' {
     sharedScreenContext?: {
       readonly screenDescription: string;
       readonly sharedWindowTitle?: string;
+      readonly windowsTab?: { id: string; grant: string };
     };
   }
 }
@@ -114,6 +116,7 @@ export interface BrowserTextModel {
 type BrowserVisionSettings = Pick<RoleModelSettings, 'model' | 'reasoningEffort'>;
 
 export interface BrowserExecutor {
+  selectTab?(input: BrowserClauseInput, signal: AbortSignal): Promise<BrowserTab>;
   openUrl(url: string, signal: AbortSignal): Promise<void>;
   listTabs(signal: AbortSignal): Promise<readonly BrowserTab[]>;
   snapshot(tabId: string, signal: AbortSignal): Promise<BrowserSnapshot>;
@@ -257,8 +260,10 @@ function safeUrl(value: string): string | undefined {
   }
 }
 
+const secretPattern = /\b(?:pass(?:word|phrase|code)s?|one[- ]time (?:code|password)|verification code|security code|otp|(?:credit|debit)[ -]card(?: number)?|card(?: number)?|cvv|cvc)\b/iu;
+
 function secretRequest(goal: string): boolean {
-  return /\b(?:pass(?:word|phrase|code)s?|one[- ]time (?:code|password)|verification code|security code|otp|(?:credit|debit)[ -]card(?: number)?|card(?: number)?|cvv|cvc)\b/iu.test(goal);
+  return secretPattern.test(goal);
 }
 
 function oneTimeCode(value: string): boolean {
@@ -571,8 +576,11 @@ export function createJevBrowserPlanner(
 
   return {
     async decide(input, signal) {
-      if (!input.goal.trim() || input.goal.length > maxGoalLength || signal.aborted ||
-          secretRequest(input.goal)) return null;
+      if (!input.goal.trim() || input.goal.length > maxGoalLength || signal.aborted) return null;
+      const secret = secretPattern.exec(input.goal)?.[0];
+      if (secret) {
+        throw new ToolRefusal(`The goal mentions "${secret}", and I do not work with passwords, payment cards or one-time codes, so I stopped before acting on the page.`);
+      }
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(jevTimeoutMs)]);
       let decision: DecisionTarget | undefined;
       try {
@@ -738,6 +746,38 @@ function validateTabs(value: unknown): value is { tabs: BrowserTab[]; nextOffset
 }
 
 function browserExecutor(request: FastifyRequest): BrowserExecutor {
+  const origin = windowsTurn.getStore();
+  if (origin) {
+    const broker = request.server.workspaceCommands;
+    const snapshot = async (tabId: string, signal: AbortSignal) => {
+      const result = await broker.requestWindowsBrowser(origin, { kind: 'inspect', tabId }, signal);
+      if (!validateSnapshot(result, tabId) || !safeUrl(result.url)) throw new ToolFailure('The Windows tab did not return a readable page.');
+      return result;
+    };
+    return {
+      async selectTab(input, signal) {
+        if (input.tabId && origin.tabId && input.tabId !== origin.tabId) throw new ToolRefusal('This turn belongs to a different Windows tab.');
+        const creating = !origin.tabId && !input.tabId && !!input.url;
+        const tabId = origin.tabId ?? input.tabId ?? (creating ? 'web-' + randomUUID() : undefined);
+        if (!tabId || !/^web-[a-f0-9-]{36}$/iu.test(tabId)) throw new ToolRefusal('Open a tab in the Jarvis panel or provide a web address.');
+        if (input.url) {
+          const url = safeUrl(input.url);
+          if (!url) throw new ToolRefusal('Choose an HTTP or HTTPS address.');
+          const opened = await broker.requestWindowsBrowser(origin, { kind: 'open', tabId, url, create: creating }, signal);
+          if (!isRecord(opened) || opened.tabId !== tabId) throw new ToolFailure('The Windows tab did not confirm navigation.');
+        }
+        const page = await snapshot(tabId, signal);
+        return { id: tabId, title: page.title, url: page.url, focused: true };
+      },
+      openUrl: async () => { throw new ToolRefusal('Windows navigation requires an originating tab.'); },
+      listTabs: async () => { throw new ToolRefusal('Share an identified Jarvis browser tab to use this action.'); },
+      snapshot,
+      async act(input, signal) {
+        const result = await broker.requestWindowsBrowser(origin, { kind: 'act', tabId: input.tabId, input }, signal);
+        if (!isRecord(result) || result.acted !== true || result.action !== input.action) throw new ToolFailure('The Windows tab did not confirm this action.');
+      },
+    };
+  }
   async function invoke(name: string, input: unknown, signal: AbortSignal): Promise<unknown> {
     const tool = request.server.jarvisTools.get(name);
     if (!tool) throw new ToolRefusal('The Chrome browser executor is unavailable.');
@@ -750,7 +790,7 @@ function browserExecutor(request: FastifyRequest): BrowserExecutor {
       if (!safe) throw new ToolRefusal('Only valid HTTP or HTTPS browser URLs can be opened.');
       const result = await invoke('pc_open', { target: 'url', value: safe }, signal);
       if (isRecord(result) && typeof result.note === 'string') {
-        throw new ToolRefusal(result.note);
+        throw new ToolRefusal('The page was opened, but the Jarvis Chrome extension is not connected, so I cannot read or control it.');
       }
     },
     async listTabs(signal) {
@@ -816,6 +856,7 @@ async function chooseTab(
   input: BrowserClauseInput,
   signal: AbortSignal,
 ): Promise<BrowserTab> {
+  if (executor.selectTab) return executor.selectTab(input, signal);
   if (input.url !== undefined) await executor.openUrl(input.url, signal);
   const tabs = await executor.listTabs(signal);
   if (input.tabId !== undefined) {
@@ -840,7 +881,7 @@ async function chooseTab(
   const focused = tabs.filter(({ focused }) => focused);
   if (focused.length === 1) return focused[0]!;
   if (tabs.length === 1) return tabs[0]!;
-  throw new ToolRefusal('Choose the Chrome tab to use.');
+  throw new ToolRefusal('Chrome has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.');
 }
 
 const genericTabWords = new Set([
@@ -1260,7 +1301,7 @@ export function createBrowserAgent(
     let tab: BrowserTab | undefined;
     const previousActions: string[] = [];
     const recipe: RunRecipe = { initialized: false, key: undefined, drifted: false };
-    let last = { step: 0, action: 'starting', detail: 'Connecting to Dan’s Chrome.' };
+    let last = { step: 0, action: 'starting', detail: windowsTurn.getStore() ? 'Connecting to the Jarvis browser tab.' : 'Connecting to Dan’s Chrome.' };
     try {
       if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for browser actions.');
       if (!request.server.workspaceCommands) throw new ToolRefusal('The live workspace is unavailable to show browser progress.');
@@ -1343,6 +1384,15 @@ export function createBrowserAgent(
     }
     validateSharedTask(task);
     if (!authorizedDan(request)) throw new ToolRefusal('A verified Dan session is required for browser actions.');
+    const origin = windowsTurn.getStore();
+    if (origin) {
+      const grant = request.sharedScreenContext?.windowsTab;
+      if (!request.requireSharedScreenContext || !grant || !origin.tabId || grant.id !== origin.tabId) {
+        throw new ToolRefusal('Share the originating Jarvis browser tab with this turn first.');
+      }
+      request.announceBrowserProgress?.();
+      return windowsTurn.run({ ...origin, grant: grant.grant }, () => runTask({ goal: task.goal, tabId: grant.id }, request, signal, vision));
+    }
     const userTitle = task.tabTitle && userMentionedTabTitle(request, task.tabTitle)
       ? task.tabTitle
       : undefined;
@@ -1387,7 +1437,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
     tools: [
       {
         name: 'browser_do',
-        description: 'Use Jev for website navigation and bounded tasks in Dan’s Chrome, opening requested URLs in a foreground tab. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Use Jev for website navigation and bounded tasks in Dan’s Chrome, opening requested URLs in a foreground tab. Use only fresh, observed elements; requested actions execute without another confirmation. Stops on unsafe input, low confidence, time or step limits.',
         inputSchema: {
           type: 'object',
           properties: {

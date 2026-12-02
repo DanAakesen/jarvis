@@ -6,6 +6,7 @@
 # RESOURCE_GROUP and INFRA_DEPLOYMENT. IDs come from the committed bootstrap
 # output; the Foundry timestamp from infra/main.parameters.json.
 set -euo pipefail
+umask 077
 
 outputs="$1"
 image="${2:-}"
@@ -23,12 +24,16 @@ if ! jq -e 'length > 0 and all(.[]; test("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:
 fi
 budget_parameters=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/jarvis-budget-parameters.XXXXXX")
 chmod 600 "$budget_parameters"
-trap 'rm -f "$budget_parameters"; if [[ -n "${RUNNER_TEMP:-}" ]]; then rm -f "$RUNNER_TEMP/backend-log-probe.params.json"; fi' EXIT
+trap 'rm -f "$budget_parameters"; if [[ -n "${RUNNER_TEMP:-}" ]]; then
+  rm -f "$RUNNER_TEMP/backend-log-probe.params.json"; fi
+  for private_file in "${pi_backends:-}" "${pi_secrets:-}" "${pi_parameters:-}"; do
+    [[ -z "$private_file" ]] || rm -f "$private_file"
+  done' EXIT
 jq -n --argjson emails "$budget_emails" \
   '{parameters: {budgetContactEmails: {value: $emails}}}' >"$budget_parameters"
 
 backend_apps=$(az containerapp list --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" \
-  --query "[?starts_with(name, 'ca-jarvis-backend-')].{name:name,image:properties.template.containers[0].image,nativePush:properties.template.containers[0].env[?name=='JARVIS_APPROVAL_NOTIFICATIONS_ENABLED'],sandboxes:properties.template.containers[0].env[?starts_with(name, 'JARVIS_FACTORY_SANDBOX_')],copilot:properties.template.containers[0].env[?name=='FOUNDRY_COPILOT_AGENT_NAME' || name=='FOUNDRY_COPILOT_AGENT_VERSION' || name=='FOUNDRY_COPILOT_DEFINITION_SHA256' || name=='FOUNDRY_COPILOT_POLICY_COMPATIBILITY']}" \
+  --query "[?starts_with(name, 'ca-jarvis-backend-')].{name:name,image:properties.template.containers[0].image,nativePush:properties.template.containers[0].env[?name=='JARVIS_APPROVAL_NOTIFICATIONS_ENABLED'],sandboxes:properties.template.containers[0].env[?starts_with(name, 'JARVIS_FACTORY_SANDBOX_')],copilot:properties.template.containers[0].env[?name=='FOUNDRY_COPILOT_AGENT_NAME' || name=='FOUNDRY_COPILOT_AGENT_VERSION' || name=='FOUNDRY_COPILOT_DEFINITION_SHA256' || name=='FOUNDRY_COPILOT_POLICY_COMPATIBILITY'],pi:properties.template.containers[0].env[?starts_with(name, 'JARVIS_PI_')]}" \
   --output json --only-show-errors)
 if ! jq -e 'type == "array" and length <= 1 and all(.[]; type == "object")' <<<"$backend_apps" >/dev/null; then
   echo "::error::Unable to identify one existing backend configuration."
@@ -83,26 +88,53 @@ native_push_enabled=$(jq -er '.[0].nativePush // [] | if length == 0 then "false
   else error("Invalid native push configuration") end' <<<"$backend_apps")
 parameters+=(nativePushEnabled="$native_push_enabled")
 
+pi_backends="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/jarvis-pi-backends.json"
+pi_secrets="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/jarvis-pi-secrets.json"
+pi_parameters="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/jarvis-pi-backend-parameters.json"
+printf '%s' "$backend_apps" >"$pi_backends"
+chmod 600 "$pi_backends"
+backend_name=$(jq -r '.[0].name // ""' <<<"$backend_apps")
+if [[ -n "$backend_name" ]]; then
+  az containerapp secret list --name "$backend_name" --resource-group "$RESOURCE_GROUP" \
+    --subscription "$SUBSCRIPTION_ID" --show-values --output json --only-show-errors >"$pi_secrets"
+else
+  printf '[]' >"$pi_secrets"
+fi
+chmod 600 "$pi_secrets"
+python .github/scripts/pi_backend_configuration.py \
+  --backends "$pi_backends" --secrets "$pi_secrets" \
+  --agent-name "$(jq -er .agentName agents/pi/definition.json)" \
+  --output "$pi_parameters"
+parameters+=("@$pi_parameters")
+if ! existing_azure_client=$(jq -r '.[0].pi // [] | map(select(.name == "JARVIS_PI_AZURE_MCP_CLIENT_ID")) | .[0].value // ""' <<<"$backend_apps"); then
+  echo "::error::Existing PI Azure MCP configuration is invalid."
+  exit 1
+fi
+if [[ -z "${JARVIS_AZURE_MCP_CLIENT_ID:-}" && -n "$existing_azure_client" ]]; then
+  JARVIS_AZURE_MCP_CLIENT_ID="$existing_azure_client"
+fi
+
 
 if [[ -f "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/backend-log-preflight.private.json" ]]; then
   python .github/scripts/backend_log_probe_parameters.py
   parameters+=("@${RUNNER_TEMP}/backend-log-probe.params.json")
 fi
 vault_mirror_requested="${JARVIS_VAULT_MIRROR_ENABLED:-false}"
-vault_mirror_configuration_valid=true
+vault_mirror_required_failure() {
+  echo "::error title=Vault mirror::$1"
+  exit 1
+}
 if [[ -n "${GITHUB_APP_ID:-}" ]]; then
   if [[ "$GITHUB_APP_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
     parameters+=(githubAppId="$GITHUB_APP_ID")
   elif [[ "$vault_mirror_requested" == true ]]; then
-    echo "::warning title=Vault mirror::The GitHub App ID is invalid; keeping the mirror disabled and omitting the optional ID."
-    vault_mirror_configuration_valid=false
+    vault_mirror_required_failure "The GitHub App ID is invalid; fix the repository variable before deploying."
   else
     echo "::error::GITHUB_APP_ID must be a positive decimal identifier"
     exit 1
   fi
 elif [[ "$vault_mirror_requested" == true ]]; then
-  echo "::warning title=Vault mirror::The GitHub App ID is missing; keeping the mirror disabled."
-  vault_mirror_configuration_valid=false
+  vault_mirror_required_failure "The GitHub App ID is missing; set it before deploying."
 fi
 if [[ -n "${JARVIS_PC_BRIDGE_CLIENT_ID:-}" ]]; then
   [[ "$JARVIS_PC_BRIDGE_CLIENT_ID" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || {
@@ -143,37 +175,28 @@ fi
 vault_mirror_enabled="$vault_mirror_requested"
 vault_mirror_image=""
 if [[ "$vault_mirror_enabled" != true && "$vault_mirror_enabled" != false ]]; then
-  echo "::notice title=Vault mirror::JARVIS_VAULT_MIRROR_ENABLED is not true or false; keeping the mirror disabled."
-  vault_mirror_enabled=false
+  vault_mirror_required_failure "JARVIS_VAULT_MIRROR_ENABLED must be exactly true or false."
 fi
 
 vault_mirror_write_back="${JARVIS_VAULT_MIRROR_WRITE_BACK:-dry-run}"
 vault_mirror_max_changed="${JARVIS_VAULT_MIRROR_MAX_CHANGED:-25}"
 vault_mirror_max_deletes="${JARVIS_VAULT_MIRROR_MAX_DELETES:-3}"
-if [[ "$vault_mirror_enabled" == true && "$vault_mirror_configuration_valid" == true ]] &&
+if [[ "$vault_mirror_enabled" == true ]] &&
   { [[ "$vault_mirror_write_back" != dry-run && "$vault_mirror_write_back" != on ]] ||
     [[ ! "$vault_mirror_max_changed" =~ ^[1-9][0-9]{0,2}$ ]] ||
     (( vault_mirror_max_changed > 100 )) ||
     [[ ! "$vault_mirror_max_deletes" =~ ^(0|[1-9][0-9]?)$ ]] ||
     (( vault_mirror_max_deletes > 10 )); }; then
-  echo "::warning title=Vault mirror::The write-back mode or change caps are invalid; keeping the mirror disabled."
-  vault_mirror_configuration_valid=false
-fi
-
-if [[ "$vault_mirror_enabled" == true && "$vault_mirror_configuration_valid" != true ]]; then
-  vault_mirror_enabled=false
+  vault_mirror_required_failure "The write-back mode or change caps are invalid; fix the repository variables before deploying."
 fi
 
 if [[ "$vault_mirror_enabled" == true ]]; then
   if [[ ! -f apps/vault-mirror/Dockerfile ]]; then
-    echo "::notice title=Vault mirror::apps/vault-mirror/Dockerfile is absent; skipping the image build and keeping the mirror disabled."
-    vault_mirror_enabled=false
+    vault_mirror_required_failure "apps/vault-mirror/Dockerfile is absent."
   elif [[ ! "${GITHUB_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
-    echo "::notice title=Vault mirror::GITHUB_SHA is unavailable; skipping the image build and keeping the mirror disabled."
-    vault_mirror_enabled=false
+    vault_mirror_required_failure "GITHUB_SHA is unavailable."
   elif [[ ! "${GITHUB_APP_ID:-}" =~ ^[1-9][0-9]{0,19}$ ]]; then
-    echo "::notice title=Vault mirror::JARVIS_GITHUB_APP_ID is unavailable; keeping the mirror disabled."
-    vault_mirror_enabled=false
+    vault_mirror_required_failure "JARVIS_GITHUB_APP_ID is unavailable."
   else
     registry_outputs=$(az deployment group show --name "$INFRA_DEPLOYMENT" --resource-group "$RESOURCE_GROUP" \
       --subscription "$SUBSCRIPTION_ID" \
@@ -182,8 +205,7 @@ if [[ "$vault_mirror_enabled" == true ]]; then
     registry=$(jq -r '.name // ""' <<<"$registry_outputs")
     registry_host=$(jq -r '.host // ""' <<<"$registry_outputs")
     if [[ -z "$registry" || -z "$registry_host" ]]; then
-      echo "::notice title=Vault mirror::The existing registry outputs are unavailable; keeping the mirror disabled."
-      vault_mirror_enabled=false
+      vault_mirror_required_failure "The existing registry outputs are unavailable."
     elif az acr login --name "$registry" --subscription "$SUBSCRIPTION_ID" --only-show-errors &&
       docker build --platform linux/amd64 --tag "$registry_host/jarvis-vault-mirror:$GITHUB_SHA" \
         --file apps/vault-mirror/Dockerfile . &&
@@ -194,12 +216,10 @@ if [[ "$vault_mirror_enabled" == true ]]; then
       if [[ "$vault_mirror_digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
         vault_mirror_image="$registry_host/jarvis-vault-mirror@$vault_mirror_digest"
       else
-        echo "::notice title=Vault mirror::The built image digest is unavailable; keeping the mirror disabled."
-        vault_mirror_enabled=false
+        vault_mirror_required_failure "The built image digest is unavailable."
       fi
     else
-      echo "::warning title=Vault mirror::The image build failed; continuing the infrastructure deployment with the mirror disabled."
-      vault_mirror_enabled=false
+      vault_mirror_required_failure "The image build or push failed; no partial infrastructure deployment was attempted."
     fi
   fi
 fi

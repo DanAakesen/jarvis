@@ -69,7 +69,7 @@ struct JarvisTaskRowContent: View {
     private var overdue: Bool { task.dueDate.map { $0 < today } ?? false }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 4) {
+        HStack(alignment: .center, spacing: 4) {
             JarvisTaskRing(
                 title: task.done ? copy.completed : copy.complete, isDone: task.done, isBusy: isBusy,
                 identifier: "notes.task.ring.\(task.id)", action: task.done ? nil : onComplete
@@ -98,7 +98,7 @@ struct JarvisTaskRowContent: View {
             }
             .padding(.vertical, 10)
             if isPinned {
-                Image(systemName: "pin.fill").foregroundStyle(.secondary).padding(.top, 14).accessibilityHidden(true)
+                Image(systemName: "pin.fill").foregroundStyle(.secondary).accessibilityHidden(true)
             }
         }
         .padding(.leading, 4)
@@ -138,7 +138,17 @@ struct JarvisTaskDetailSheet: View {
     @State private var completing = false
     @State private var deleting = false
     @State private var error: String?
-    @State private var editing = false
+    @State private var title: String
+    @State private var due: String?
+    @State private var time: String?
+    @State private var priority: VaultTask.Priority
+    @State private var scope: VaultTaskScope
+    @State private var scopeExpanded = false
+    @State private var saving = false
+    @State private var needsReload = false
+    @State private var discardPresented = false
+    @State private var scheduleExpanded = false
+    @FocusState private var titleFocused: Bool
     @State private var deletePresented = false
 
     init(
@@ -152,34 +162,61 @@ struct JarvisTaskDetailSheet: View {
         self.onChanged = onChanged
         self.onClose = onClose
         _task = State(initialValue: task)
+        _title = State(initialValue: JarvisTaskTitle.plain(task.text))
+        _due = State(initialValue: task.dueDate)
+        _time = State(initialValue: task.dueTime)
+        _priority = State(initialValue: task.priority)
+        _scope = State(initialValue: task.scope)
     }
 
-    private var busy: Bool { completing || deleting }
+    private var busy: Bool { completing || deleting || saving }
+    private var editable: Bool { client != nil && !task.done && !needsReload }
+    private var editedTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == JarvisTaskTitle.plain(task.text) ? task.text : trimmed
+    }
+    private var dirty: Bool { editedTitle != task.text || due != task.dueDate || time != task.dueTime || priority != task.priority || scope != task.scope }
+    private var validTitle: Bool { (1...400).contains(title.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
             HStack {
                 Text(copy[.taskTitle]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                JarvisMenuButton(title: copy[.more], systemImage: "ellipsis", identifier: "task.more", isDisabled: busy || client == nil) {
+                JarvisMenuButton(title: copy[.more], systemImage: "ellipsis", identifier: "task.more", isDisabled: busy || dirty || needsReload || client == nil) {
                     Button(role: .destructive) { deletePresented = true } label: {
                         Label(copy[.deleteTask], systemImage: "trash")
                     }
                 }
-                JarvisSheetCloseButton(title: copy[.close], isDisabled: busy, action: onClose)
+                JarvisSheetCloseButton(title: copy[.close], isDisabled: busy) {
+                    if dirty { discardPresented = true } else { onClose() }
+                }
+                if dirty {
+                    JarvisSheetConfirmButton(title: copy.save, isWorking: saving, isDisabled: busy || !editable || !validTitle) {
+                        Task { await saveChanges() }
+                    }
+                }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
                     HStack(alignment: .top, spacing: 4) {
                         JarvisTaskRing(
                             title: task.done ? copy[.reopen] : copy.complete, isDone: task.done, isBusy: completing,
-                            isDisabled: client == nil || deleting, diameter: 30, identifier: "task.ring"
+                            isDisabled: client == nil || busy || dirty || needsReload, diameter: 30, identifier: "task.ring"
                         ) { Task { await toggleDone() } }
-                        Text(JarvisTaskTitle.formatted(task.text))
-                            .font(.title2)
-                            .padding(.top, 6)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("task.title")
+                        Group {
+                            if editable {
+                                TextField(copy.titleField, text: $title, axis: .vertical)
+                                    .focused($titleFocused)
+                                    .disabled(busy)
+                            } else {
+                                Text(needsReload ? title : JarvisTaskTitle.plain(task.text))
+                            }
+                        }
+                        .font(.title2)
+                        .padding(.top, 6)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("task.title")
                     }
                     if let error {
                         Text(error).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("task.error")
@@ -187,65 +224,140 @@ struct JarvisTaskDetailSheet: View {
                     JarvisRowGroup {
                         JarvisDetailRow(
                             title: copy[.sourceNote],
-                            subtitle: [JarvisTaskFormat.sourceName(task), JarvisNoteTitle.location(path: task.path)]
+                            subtitle: [JarvisTaskFormat.sourceName(task), task.path.contains("/") ? JarvisNoteTitle.location(path: task.path) : (task.heading ?? "")]
                                 .filter { !$0.isEmpty }.joined(separator: "\n"),
-                            systemImage: "doc.text", identifier: "task.source",
+                            systemImage: "doc.text", identifier: "task.source", isDisabled: busy || dirty,
                             action: onOpenSource.map { open in { open(task.path) } }
                         )
                         Divider().padding(.leading, JarvisPageHeaderMetrics.rowInset)
                         JarvisDetailRow(
                             title: copy.dueDate,
-                            value: JarvisTaskFormat.due(date: task.dueDate, time: task.dueTime, today: today, language: copy.language) ?? copy.noDate,
-                            systemImage: "calendar", identifier: "task.due"
+                            value: JarvisTaskFormat.due(date: due, time: time, today: today, language: copy.language) ?? copy.noDate,
+                            systemImage: "calendar", identifier: "task.due", isDisabled: busy,
+                            action: editable ? { titleFocused = false; scheduleExpanded.toggle() } : nil
                         )
+                        if scheduleExpanded && editable { scheduleFields.disabled(busy) }
+                        Divider().padding(.leading, JarvisPageHeaderMetrics.rowInset)
+                        if editable {
+                            Menu {
+                                ForEach([VaultTask.Priority.normal, .medium, .high], id: \.rawValue) { value in
+                                    Button { priority = value } label: {
+                                        if priority == value { Label(JarvisTaskFormat.priority(value, copy: copy), systemImage: "checkmark") }
+                                        else { Text(JarvisTaskFormat.priority(value, copy: copy)) }
+                                    }
+                                }
+                            } label: { priorityRow }
+                            .buttonStyle(.plain)
+                            .disabled(busy)
+                        } else { priorityRow }
                         Divider().padding(.leading, JarvisPageHeaderMetrics.rowInset)
                         JarvisDetailRow(
-                            title: copy.priority, value: JarvisTaskFormat.priority(task.priority, copy: copy),
-                            systemImage: "flag", identifier: "task.priority"
+                            title: copy.scope, value: JarvisTaskFormat.scope(scope, copy: copy),
+                            systemImage: "folder", identifier: "task.scope", isDisabled: busy,
+                            action: editable ? { titleFocused = false; scopeExpanded.toggle() } : nil
                         )
-                        Divider().padding(.leading, JarvisPageHeaderMetrics.rowInset)
-                        JarvisDetailRow(
-                            title: copy.scope, value: JarvisTaskFormat.scope(task.scope, copy: copy),
-                            systemImage: "folder", identifier: "task.scope"
-                        )
+                        if scopeExpanded && editable {
+                            ForEach([VaultTaskScope.personal, .work], id: \.rawValue) { value in
+                                Divider().padding(.leading, JarvisPageHeaderMetrics.rowInset)
+                                JarvisChoiceRow(
+                                    title: JarvisTaskFormat.scope(value, copy: copy),
+                                    systemImage: value == .work ? "briefcase" : "person",
+                                    isSelected: scope == value, identifier: "task.scope.\(value.rawValue)"
+                                ) {
+                                    scope = value
+                                    scopeExpanded = false
+                                }
+                                .disabled(busy)
+                            }
+                        }
                     }
                     if let notes = task.notes, !notes.isEmpty {
                         Text(notes)
                             .font(.body)
                             .padding(JarvisDesignTokens.notesSectionSpacing)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+                            .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
                             .accessibilityIdentifier("task.notes")
                     }
                 }
             }
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
-                JarvisLabelledButton(title: copy[.close], identifier: "task.close", isDisabled: busy, isFullWidth: true, action: onClose)
-                JarvisLabelledButton(
-                    title: copy.edit, identifier: "task.edit", isDisabled: busy || client == nil || task.done,
-                    isFullWidth: true, isEmphasised: true
-                ) { editing = true }
-            }
+
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .interactiveDismissDisabled(busy)
+        .interactiveDismissDisabled(busy || dirty)
         .accessibilityIdentifier("task.detail")
-        .sheet(isPresented: $editing) {
-            if let client {
-                JarvisTaskEditorSheet(client: client, copy: copy, mode: .edit(task)) {
-                    onChanged()
-                    onClose()
-                }
-            }
+        .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
+            Button(copy.discard, role: .destructive, action: onClose)
+            Button(copy[.keepEditing], role: .cancel) {}
         }
         .confirmationDialog(copy[.deleteTaskTitle], isPresented: $deletePresented, titleVisibility: .visible) {
             Button(copy[.deleteTask], role: .destructive) { Task { await delete() } }
             Button(copy.cancel, role: .cancel) {}
         } message: {
             Text(copy[.deleteTaskMessage])
+        }
+    }
+
+    private var priorityRow: some View {
+        JarvisDetailRow(title: copy.priority, value: JarvisTaskFormat.priority(priority, copy: copy),
+                        systemImage: "flag", identifier: "task.priority")
+    }
+
+    private var scheduleFields: some View {
+        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+            Toggle(copy.dueDate, isOn: Binding(get: { due != nil }, set: { enabled in
+                due = enabled ? (due ?? todayDate) : nil
+                if !enabled { time = nil }
+            }))
+            if due != nil {
+                DatePicker(copy.dueDate, selection: Binding(
+                    get: { JarvisTaskFormat.date(due) ?? Date() }, set: { due = JarvisTaskFormat.dateString($0) }
+                ), displayedComponents: .date)
+                Toggle(copy[.time], isOn: Binding(get: { time != nil }, set: {
+                    time = $0 ? JarvisTaskFormat.timeString(Date()) : nil
+                }))
+                if time != nil {
+                    DatePicker(copy.dueTime, selection: Binding(
+                        get: { JarvisTaskFormat.time(time) ?? Date() }, set: { time = JarvisTaskFormat.timeString($0) }
+                    ), displayedComponents: .hourAndMinute)
+                    if priority == .high { Text(copy[.reminderAutoHint]).font(.footnote).foregroundStyle(.secondary) }
+                }
+            }
+        }
+        .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
+        .padding(.bottom, JarvisDesignTokens.rowSpacing)
+    }
+
+    private var todayDate: String { today.isEmpty ? JarvisTaskFormat.dateString(Date()) : today }
+
+    @MainActor
+    private func saveChanges() async {
+        guard let client, editable, dirty, validTitle, !busy else { return }
+        titleFocused = false
+        saving = true
+        error = nil
+        defer { saving = false }
+        do {
+            let write = try await client.editTask(task, text: editedTitle, due: due, time: time, priority: priority,
+                                          scope: scope == task.scope ? nil : scope)
+            await JarvisSharedNotes.shared.change(.init(.replaceTask, from: task.pinKey, to: "\(write.path)#\(write.version)"), client: client)
+            await JarvisAppCache.invalidateAll(.tasks)
+            onChanged()
+            onClose()
+        } catch {
+            if let issue = error as? JarvisNotesClientError {
+                switch issue {
+                case .taskConflict: needsReload = true; self.error = copy.taskChanged
+                case .writeOutcomeUnknown: needsReload = true; self.error = copy.unknownWrite
+                default: self.error = Self.message(error, copy: copy, fallback: copy[.saveFailed])
+                }
+                if needsReload { await JarvisAppCache.invalidateAll(.tasks); onChanged() }
+            } else {
+                self.error = Self.message(error, copy: copy, fallback: copy[.saveFailed])
+            }
         }
     }
 
@@ -257,10 +369,11 @@ struct JarvisTaskDetailSheet: View {
         defer { completing = false }
         do {
             let write = try await client.setTaskDone(task, done: !task.done)
+            await JarvisSharedNotes.shared.change(.init(.unpinTask, id: task.pinKey), client: client)
             task = VaultTask(
                 id: task.id, text: task.text, done: write.done, dueDate: task.dueDate, dueTime: task.dueTime,
                 dueAt: task.dueAt, priority: task.priority, path: task.path, line: task.line, heading: task.heading,
-                version: write.version, notes: task.notes, timeZone: task.timeZone, remindAtDue: task.remindAtDue
+                version: write.version, notes: task.notes, timeZone: task.timeZone, remindAtDue: task.remindAtDue, scope: task.scope
             )
             await JarvisAppCache.invalidateAll(.tasks)
             onChanged()
@@ -277,6 +390,7 @@ struct JarvisTaskDetailSheet: View {
         defer { deleting = false }
         do {
             try await client.deleteTask(task)
+            await JarvisSharedNotes.shared.change(.init(.unpinTask, id: task.pinKey), client: client)
             await JarvisAppCache.invalidateAll(.tasks)
             onChanged()
             onClose()
@@ -304,21 +418,14 @@ struct JarvisTaskDetailSheet: View {
     }
 }
 
-/// New task and Edit task share this editor: a focused title, the scope or source, and compact date and priority
-/// controls whose sheets return to the same draft.
+/// New-task composer. Existing tasks edit directly on their detail sheet.
 struct JarvisTaskEditorSheet: View {
-    enum Mode: Equatable {
-        case create(scope: VaultTaskScope)
-        case edit(VaultTask)
-    }
-
     private enum Problem: Equatable {
         case changed, unknown, failed(String)
     }
 
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
-    let mode: Mode
     let onSaved: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -336,59 +443,32 @@ struct JarvisTaskEditorSheet: View {
     @State private var optionsOpen = false
     @State private var discardPresented = false
 
-    init(client: JarvisNotesClient, copy: JarvisNotesCopy, mode: Mode, onSaved: @escaping () -> Void) {
+    init(client: JarvisNotesClient, copy: JarvisNotesCopy, scope: VaultTaskScope, onSaved: @escaping () -> Void) {
         self.client = client
         self.copy = copy
-        self.mode = mode
         self.onSaved = onSaved
-        switch mode {
-        case let .create(scope):
-            _title = State(initialValue: "")
-            _scope = State(initialValue: scope)
-            _priority = State(initialValue: .normal)
-            _dueDateEnabled = State(initialValue: false)
-            _dueTimeEnabled = State(initialValue: false)
-            _dueDate = State(initialValue: Date())
-            _dueTime = State(initialValue: Date())
-        case let .edit(task):
-            _title = State(initialValue: JarvisTaskTitle.plain(task.text))
-            _scope = State(initialValue: task.scope)
-            _priority = State(initialValue: task.priority)
-            _dueDateEnabled = State(initialValue: task.dueDate != nil)
-            _dueTimeEnabled = State(initialValue: task.dueTime != nil)
-            _dueDate = State(initialValue: JarvisTaskFormat.date(task.dueDate) ?? Date())
-            _dueTime = State(initialValue: JarvisTaskFormat.time(task.dueTime) ?? Date())
-        }
-    }
-
-    private var existing: VaultTask? {
-        if case let .edit(task) = mode { return task }
-        return nil
+        _title = State(initialValue: "")
+        _scope = State(initialValue: scope)
+        _priority = State(initialValue: .normal)
+        _dueDateEnabled = State(initialValue: false)
+        _dueTimeEnabled = State(initialValue: false)
+        _dueDate = State(initialValue: Date())
+        _dueTime = State(initialValue: Date())
     }
 
     private var trimmed: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var minimumLength: Int { existing == nil ? 2 : 1 }
-    private var validTitle: Bool { (minimumLength...400).contains(trimmed.unicodeScalars.count) }
-
-    private var editedTitle: String {
-        guard let existing else { return trimmed }
-        let original = JarvisTaskTitle.plain(existing.text)
-        return title == original || trimmed == original ? existing.text : trimmed
-    }
+    private var validTitle: Bool { (2...400).contains(trimmed.unicodeScalars.count) }
 
     private var editedDue: String? { dueDateEnabled ? JarvisTaskFormat.dateString(dueDate) : nil }
     private var editedTime: String? { dueDateEnabled && dueTimeEnabled ? JarvisTaskFormat.timeString(dueTime) : nil }
 
     private var isDirty: Bool {
-        guard let existing else { return !trimmed.isEmpty || dueDateEnabled || priority != .normal }
-        return editedTitle != existing.text || editedDue != existing.dueDate
-            || editedTime != existing.dueTime || priority != existing.priority
+        !trimmed.isEmpty || dueDateEnabled || priority != .normal
     }
 
     private var blockedReason: String? {
         if problem == .changed || problem == .unknown { return copy.taskChanged }
         if !validTitle { return copy[.saveNeedsTitle] }
-        if existing != nil, !isDirty { return copy[.saveNothingChanged] }
         return nil
     }
 
@@ -401,7 +481,7 @@ struct JarvisTaskEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
             HStack {
-                Text(existing == nil ? copy.newTask : copy[.editTask]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                Text(copy.newTask).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving) { cancel() }
             }
@@ -412,26 +492,13 @@ struct JarvisTaskEditorSheet: View {
                 .submitLabel(.done)
                 .disabled(saving)
                 .padding(JarvisDesignTokens.notesSectionSpacing)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+                .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
                 .accessibilityIdentifier("taskeditor.title")
             JarvisRowGroup {
-                if let existing {
-                    JarvisDetailRow(
-                        title: JarvisTaskFormat.sourceName(existing),
-                        subtitle: JarvisNoteTitle.location(path: existing.path), systemImage: "doc.text",
-                        identifier: "taskeditor.source"
-                    )
-                    Divider().padding(.leading, JarvisPageHeaderMetrics.rowInset)
-                    JarvisDetailRow(
-                        title: copy.scope, value: JarvisTaskFormat.scope(scope, copy: copy), systemImage: "folder",
-                        identifier: "taskeditor.scope"
-                    )
-                } else {
-                    JarvisDetailRow(
-                        title: copy.scope, value: JarvisTaskFormat.scope(scope, copy: copy), systemImage: "folder",
-                        identifier: "taskeditor.scope", isDisabled: saving, action: { optionsOpen = true }
-                    )
-                }
+                JarvisDetailRow(
+                    title: copy.scope, value: JarvisTaskFormat.scope(scope, copy: copy), systemImage: "folder",
+                    identifier: "taskeditor.scope", isDisabled: saving, action: { optionsOpen = true }
+                )
             }
             HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
                 JarvisLabelledButton(
@@ -472,7 +539,7 @@ struct JarvisTaskEditorSheet: View {
         }
         .sheet(isPresented: $optionsOpen) {
             JarvisTaskOptionsSheet(
-                copy: copy, scopeEditable: existing == nil, scope: $scope, priority: $priority, onDone: { optionsOpen = false }
+                copy: copy, scope: $scope, priority: $priority, onDone: { optionsOpen = false }
             )
         }
         .task {
@@ -514,11 +581,7 @@ struct JarvisTaskEditorSheet: View {
         titleFocused = false
         defer { saving = false }
         do {
-            if let existing {
-                _ = try await client.editTask(existing, text: editedTitle, due: editedDue, time: editedTime, priority: priority)
-            } else {
-                _ = try await client.createTask(text: editedTitle, scope: scope, due: editedDue, time: editedTime, priority: priority)
-            }
+            _ = try await client.createTask(text: trimmed, scope: scope, due: editedDue, time: editedTime, priority: priority)
             await JarvisAppCache.invalidateAll(.tasks)
             onSaved()
             dismiss()
@@ -600,10 +663,9 @@ struct JarvisTaskScheduleSheet: View {
     }
 }
 
-/// Task options: scope (explicit for a new task, set by the source note for an existing one) and priority by name.
+/// Scope and priority options for a new task.
 struct JarvisTaskOptionsSheet: View {
     let copy: JarvisNotesCopy
-    let scopeEditable: Bool
     @Binding var scope: VaultTaskScope
     @Binding var priority: VaultTask.Priority
     let onDone: () -> Void
@@ -618,17 +680,14 @@ struct JarvisTaskOptionsSheet: View {
             Text(copy.scope).font(.headline).accessibilityAddTraits(.isHeader)
             JarvisRowGroup {
                 JarvisChoiceRow(
-                    title: copy.work, systemImage: "briefcase", isSelected: scope == .work, isDisabled: !scopeEditable,
+                    title: copy.work, systemImage: "briefcase", isSelected: scope == .work,
                     identifier: "options.scope.work"
                 ) { scope = .work }
                 Divider().padding(.leading, JarvisPageHeaderMetrics.rowInset)
                 JarvisChoiceRow(
-                    title: copy.personal, systemImage: "person", isSelected: scope == .personal, isDisabled: !scopeEditable,
+                    title: copy.personal, systemImage: "person", isSelected: scope == .personal,
                     identifier: "options.scope.personal"
                 ) { scope = .personal }
-            }
-            if !scopeEditable {
-                Text(copy[.scopeFromSource]).font(.footnote).foregroundStyle(.secondary)
             }
             Text(copy.priority).font(.headline).accessibilityAddTraits(.isHeader)
             JarvisRowGroup {

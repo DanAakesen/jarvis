@@ -53,10 +53,11 @@ Failure or cancellation rolls back the transaction; startup does not listen.
 Never edit, remove or reorder a migration that has been applied. Correct it with
 a new numbered migration. Never manually edit the ledger. Back up before a
 production data change and describe compatibility/restore handling in its PR.
-Startup applies forward SQL only; it never performs automatic production down
-migrations. CI proves every down script against SQL Server. A production revert
-needs a backup and Dan's approval first, and the backend revision that expects
-the reverted schema must not be running.
+Startup applies forward SQL only. Offline tests check that each reverse batch
+exists and can be read. SQL Server CI exercises forward migrations and database
+contracts, not every rollback. A production revert needs a backup and Dan's
+approval first, and the backend revision that expects the reverted schema must
+not be running.
 
 `setup/*.sql` contains idempotent, non-ledger setup batches that run after the
 numbered migrations commit. For example, P7-13's `setup/0016_long_term_memory.sql`
@@ -124,3 +125,40 @@ so could allow duplicate creation. No existing task dates or reminder policies
 are migrated.
 
 `0080_proactive_events.sql` adds the event queue and the outreach ledger for the event-driven proactive path (#1858). `proactive_events` holds one row per event (free-text source, kind and summary, JSON detail, unique per owner and dedupe key, lease and retry columns, free-text outcome, the model batch that handled it). `proactive_event_batches` records every model call before it is made, so the daily limit counts failed calls too. `proactive_outreach` holds each outreach with its tier (`low`, `medium`, `high`), the model's reasoning, delivery results and the owner's thumbs rating. Apply before the compatible backend; the backend does nothing with the tables until events arrive. The down batch refuses rollback while outreach rows exist, because they carry the owner's feedback; the queue can be dropped.
+
+`0097_pi_proactive_integrity.sql` makes the PI queue carry stable active identities, material-version hashes and `not_before_at` times for source-linked follow-ups. It also retains owner-scoped outgoing PI message text, evidence references and pending follow-up IDs alongside the existing session/message IDs, so later Chat or Voice turns can recover what Dan is answering. The down batch refuses to discard populated identities, scheduled follow-ups or delivery context.
+
+`0098_pi_situation_followup_outbox.sql` persists each relevant follow-up desired-state change in the same transaction as the situational revision. The existing event consumer reconciles only the exact current revision, in order, so a failed or superseded queue write cannot leave committed state without a durable retry. Its down batch refuses to drop pending outbox work.
+
+`0099_pi_review_integrity.sql` makes queue invalidations explicitly reopenable with a fresh event generation, persists source-disable epochs, records provider-observed and live-lookup reference authority, and reserves policy revision plus worst-case proactive cost on the event batch. The actual spend reconciles that reservation in the same transaction as the spend ledger. Its down batch refuses to discard reference-authority receipts.
+
+`0100_pi_observation_generations.sql` separates source verification time from original occurrence time and converts authority into explicit active/stale generations. Disabling a source retains and marks its active receipt stale; a newer verification inserts the next active generation instead of overwriting the invalidated receipt. Source status, authority, state and follow-up outbox can therefore share an exact verified generation. Its down batch refuses to collapse retained history.
+
+`0101_pi_pending_lookup_authority.sql` keeps independent live-lookup receipts pending (`activated_at IS NULL`) until the exact material/verification tuple is consumed by an atomic situation commit. Active authority remains unique and only the commit can retire its predecessor.
+
+`0102_owner_reminder_delivery_outbox.sql` keeps `owner_reminder_schedules` as
+the owner request and adds one durable APNs outbox row per reminder occurrence
+and immutable native registration reference. It also adds retry/diagnostic
+summary fields, recipient-state terminalization to the shared registration
+delete trigger and a stable no-duplicate uniqueness key. The matching down batch
+refuses to discard delivery evidence or newer schedule state.
+
+`0103_vault_note_metadata.sql` keeps one listing row per indexed note, even if
+it has no searchable body. It seeds existing paths, blob SHAs and dates from
+the chunk index. Once the index is ready, sync fills missing titles in bounded
+newest-first batches and the owner summary route can fill titles by exact path.
+Lists use readable filenames until the title is filled.
+The down batch drops only the derived metadata, not the vault or search chunks.
+Roll back the dependent backend before running it.
+
+`0104_voice_window_message_size.sql` allows one archived Voice window up to the generated-view size limit. Rollback preserves existing windows and refuses if any exceed the earlier limit.
+
+`0105_proactive_brain_instructions.sql` stores an optional owner override for the background procedure.
+
+`0108_nutrition_estimate_drafts.sql` keeps one proposed food estimate per owner and conversation. Confirming it uses the stored portion and nutrients. Rolling back removes pending proposals only.
+
+`0109_service_status_evidence.sql` stores the latest conclusive service result for Foundry Chat, Voice, embeddings and the agent runner. Earlier revisions can ignore the table. Reverting drops those saved observations.
+
+`0110_nutrition_estimate_decisions.sql` binds each resolved estimate to its deciding owner reply and preserves the exact approval on retry. Its reverse migration refuses to reopen resolved drafts.
+
+`0112_conversation_drafts.sql` stores the owner's unsent Chat text and its edit revision. Rollback requires the draft to be empty.

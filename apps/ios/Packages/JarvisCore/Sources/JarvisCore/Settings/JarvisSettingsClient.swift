@@ -1,5 +1,11 @@
 import Foundation
 
+public enum JarvisSurfaceSettings {
+    public static let roles = ["page", "card", "control", "selected", "field"]
+    public static let cards = ["next", "activity", "schedule", "training", "steps", "sleep", "nutrition", "calendar", "agenda"]
+    public static let keys = (roles + cards).map { "surface-" + $0 }
+}
+
 public indirect enum JarvisSettingsValue: Codable, Equatable, Sendable {
     case object([String: JarvisSettingsValue])
     case array([JarvisSettingsValue])
@@ -200,11 +206,6 @@ public struct JarvisHealthUploadCredential: Codable, Equatable, Sendable {
     public let expiresAt: String?
 }
 
-public struct JarvisProactiveSettings: Codable, Equatable, Sendable {
-    public let paused: Bool
-    public let revision: String
-}
-
 public struct JarvisMemoryItem: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let kind: String
@@ -266,6 +267,56 @@ public struct JarvisMemoryPage: Codable, Equatable, Sendable {
     public let limit: Int
     public let offset: Int
     public let hasMore: Bool
+    public let rawCount: Int
+    public let nextOffset: Int
+
+    public init(
+        items: [JarvisMemoryItem],
+        count: Int,
+        limit: Int,
+        offset: Int,
+        hasMore: Bool,
+        rawCount: Int? = nil,
+        nextOffset: Int? = nil
+    ) {
+        let rawCount = rawCount ?? count
+        self.items = items
+        self.count = count
+        self.limit = limit
+        self.offset = offset
+        self.hasMore = hasMore
+        self.rawCount = rawCount
+        self.nextOffset = nextOffset ?? offset + rawCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case items, count, limit, offset, hasMore, rawCount, nextOffset
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let count = try container.decode(Int.self, forKey: .count)
+        let offset = try container.decode(Int.self, forKey: .offset)
+        let rawCount = try container.decodeIfPresent(Int.self, forKey: .rawCount) ?? count
+        items = try container.decode([JarvisMemoryItem].self, forKey: .items)
+        self.count = count
+        limit = try container.decode(Int.self, forKey: .limit)
+        self.offset = offset
+        hasMore = try container.decode(Bool.self, forKey: .hasMore)
+        self.rawCount = rawCount
+        nextOffset = try container.decodeIfPresent(Int.self, forKey: .nextOffset) ?? offset + rawCount
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(items, forKey: .items)
+        try container.encode(count, forKey: .count)
+        try container.encode(limit, forKey: .limit)
+        try container.encode(offset, forKey: .offset)
+        try container.encode(hasMore, forKey: .hasMore)
+        try container.encode(rawCount, forKey: .rawCount)
+        try container.encode(nextOffset, forKey: .nextOffset)
+    }
 }
 
 public struct JarvisRoutine: Codable, Equatable, Sendable, Identifiable {
@@ -286,6 +337,9 @@ public enum JarvisSettingsClientError: Error, Equatable, Sendable {
     case notOwner
     case unavailable
     case offline
+    case timedOut
+    case emptyResponse
+    case webPageResponse
     case notFound
     case conflict
     case invalidRequest
@@ -316,6 +370,29 @@ public struct JarvisSettingsClient: Sendable {
         } catch {
             throw Self.map(error)
         }
+    }
+
+    public func fetchAppearance(validator: String?) async throws -> JarvisFetchResult<JarvisAppearanceConfiguration> {
+        do {
+            return try await client.conditionalGet(path: ["settings", "appearance"], validator: validator) {
+                guard let value = try? JSONDecoder().decode(JarvisAppearanceConfiguration.self, from: $0.body) else {
+                    throw JarvisSettingsClientError.invalidResponse
+                }
+                return value
+            }
+        } catch let error as JarvisSettingsClientError { throw error }
+          catch { throw Self.map(error) }
+    }
+
+    /// The server initializes each legacy field only if no device has saved it yet.
+    public func initializeAppearance(_ values: [String: JarvisSettingsValue]) async throws -> JarvisSettingsResponse {
+        let keys: Set<String> = ["app-icon", "opening-screen", "background-motion"]
+        guard !values.isEmpty, Set(values.keys).isSubset(of: keys) else {
+            throw JarvisSettingsClientError.invalidRequest
+        }
+        try JarvisSettingsLogic.validateSettingsPatch(.init(areas: ["appearance": values]))
+        let body = try JSONEncoder().encode(["initializeAppearance": values])
+        return try await send(.patch, path: ["settings"], body: body)
     }
 
     public func saveSettings(_ patch: JarvisSettingsPatch) async throws -> JarvisSettingsResponse {
@@ -393,16 +470,6 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["health", "upload-credential"], idempotent: true)
     }
 
-    public func loadProactiveSettings() async throws -> JarvisProactiveSettings {
-        try await send(.get, path: ["proactive", "settings"], idempotent: true)
-    }
-
-    public func saveProactivePaused(_ paused: Bool, expectedRevision: String) async throws -> JarvisProactiveSettings {
-        guard JarvisSettingsLogic.validRevision(expectedRevision) else { throw JarvisSettingsClientError.invalidRequest }
-        let body = try JSONEncoder().encode(ProactivePatch(paused: paused, expectedRevision: expectedRevision))
-        return try await send(.patch, path: ["proactive", "settings"], body: body)
-    }
-
     public func loadMemory(query: String = "", offset: Int = 0, limit: Int = JarvisSettingsLogic.memoryPageSize) async throws -> JarvisMemoryPage {
         guard JarvisSettingsLogic.validMemoryPage(offset: offset, limit: limit),
               query.utf8.count <= JarvisSettingsLogic.maximumMemoryQueryBytes else {
@@ -417,21 +484,24 @@ public struct JarvisSettingsClient: Sendable {
         let page: JarvisMemoryPage = try await send(
             .get, path: ["memory"], queryItems: items, idempotent: true
         )
+        let visibleItems = page.items.filter { $0.kind == "memory" }
         guard page.count == page.items.count, page.items.count <= limit,
               page.limit == limit, page.offset == offset,
-              page.items.allSatisfy({
-                  ($0.kind == "memory" || $0.kind == "vault_note") &&
-                      JarvisSettingsLogic.validMemoryID($0.id) && $0.text.utf8.count <= 20_000
+              page.rawCount == page.count, page.nextOffset == offset + page.rawCount,
+              (!page.hasMore || page.nextOffset > offset),
+              visibleItems.allSatisfy({
+                  JarvisSettingsLogic.validMemoryID($0.id) && $0.text.utf8.count <= 20_000
               }) else {
             throw JarvisSettingsClientError.invalidResponse
         }
-        let visibleItems = page.items.filter { $0.kind == "memory" }
         return JarvisMemoryPage(
             items: visibleItems,
             count: visibleItems.count,
             limit: page.limit,
             offset: page.offset,
-            hasMore: page.hasMore
+            hasMore: page.hasMore,
+            rawCount: page.rawCount,
+            nextOffset: page.nextOffset
         )
     }
 
@@ -502,6 +572,10 @@ public struct JarvisSettingsClient: Sendable {
         do {
             return try JSONDecoder().decode(Response.self, from: response.body)
         } catch {
+            if response.body.isEmpty { throw JarvisSettingsClientError.emptyResponse }
+            if response.header("Content-Type")?.lowercased().hasPrefix("text/html") == true {
+                throw JarvisSettingsClientError.webPageResponse
+            }
             throw JarvisSettingsClientError.invalidResponse
         }
     }
@@ -541,7 +615,8 @@ public struct JarvisSettingsClient: Sendable {
         case .signInRequired: return .signInRequired
         case .notOwner: return .notOwner
         case .serviceUnavailable: return .unavailable
-        case .networkFailure, .timedOut: return .offline
+        case .networkFailure: return .offline
+        case .timedOut: return .timedOut
         case .httpStatus(404): return .notFound
         case .httpStatus(409): return .conflict
         case .httpStatus(let status): return .httpStatus(status)
@@ -597,11 +672,6 @@ private struct TargetPatch: Encodable {
     }
 }
 
-private struct ProactivePatch: Encodable {
-    let paused: Bool
-    let expectedRevision: String
-}
-
 private struct MemoryPatch: Encodable {
     let text: String
 }
@@ -611,6 +681,7 @@ private struct RoutineResponse: Decodable {
 }
 
 public enum JarvisSettingsLogic {
+    public static let memoryCacheVersion = 2
     public static let memoryPageSize = 50
     public static let maximumMemoryOffset = 10_000
     public static let maximumMemoryQueryBytes = 200
@@ -650,6 +721,11 @@ public enum JarvisSettingsLogic {
                 }
             } else {
                 for (key, newValue) in editedValues where oldValues[key] != newValue {
+                    if area == "appearance", (["accent", "accent-secondary", "card-glow-color"] + JarvisSurfaceSettings.keys).contains(key),
+                       oldValues[key] == nil, newValue == .null { continue }
+                    if area == "appearance", oldValues[key] == nil,
+                       let control = JarvisMaterialControl(rawValue: key), newValue.integerValue == control.defaultPercent { continue }
+                    if area == "appearance", key == "card-glow", oldValues[key] == nil, newValue == .string("primary") { continue }
                     areas[area, default: [:]][key] = newValue
                 }
             }
@@ -688,7 +764,7 @@ public enum JarvisSettingsLogic {
 
     public static func validateSettingsPatch(_ patch: JarvisSettingsPatch) throws {
         guard !patch.areas.isEmpty else { throw JarvisSettingsClientError.invalidRequest }
-        let roles: Set<String> = ["chat", "vision", "research", "voice", "transcription", "embedding", "codex", "copilot"]
+        let roles: Set<String> = ["chat", "vision", "research", "voice", "embedding", "codex", "copilot"]
         let reasoning: [String] = ["none", "minimal", "low", "medium", "high", "xhigh"]
         for (area, fields) in patch.areas {
             guard !fields.isEmpty else { throw JarvisSettingsClientError.invalidRequest }
@@ -713,8 +789,20 @@ public enum JarvisSettingsLogic {
             for (key, value) in fields {
                 let valid: Bool
                 switch (area, key) {
+                case ("appearance", _) where JarvisMaterialControl(rawValue: key) != nil:
+                    valid = value.integerValue.map { (0...100).contains($0) } == true
+                case ("appearance", "app-icon"):
+                    valid = value.stringValue.map { ["orange", "red", "teal", "violet"].contains($0) } == true
+                case ("appearance", "opening-screen"), ("appearance", "background-motion"):
+                    valid = value.booleanValue != nil
+                case ("appearance", "card-glow"):
+                    valid = value.stringValue.flatMap(JarvisCardGlow.init(rawValue:)) != nil
                 case ("appearance", "theme"):
                     valid = validSettingsFieldValue(value, options: ["light", "dark", "system"])
+                case ("appearance", _) where (["accent", "accent-secondary", "card-glow-color"] + JarvisSurfaceSettings.keys).contains(key):
+                    valid = value == .null || value.stringValue.map {
+                        $0.utf8.count == 7 && matches($0, pattern: #"^#[a-fA-F0-9]{6}$"#)
+                    } == true
                 case ("personality", "tone"):
                     valid = validSettingsFieldValue(value, options: ["british_butler", "warm", "direct", "playful"])
                 case ("personality", "responseStyle"):
@@ -730,14 +818,15 @@ public enum JarvisSettingsLogic {
                     } else { valid = false }
                 case ("presentation", "showWork"):
                     valid = validSettingsFieldValue(value)
+                case ("voice", "minimizeWindowsOnVoiceStart"):
+                    valid = validSettingsFieldValue(value)
                 case ("decisions", "provider"):
                     valid = validSettingsFieldValue(value, options: ["jev", "microsoft"])
                 case ("jarvis", "reasoning"):
                     valid = validSettingsFieldValue(value, options: reasoning)
                 case ("codex", "reasoning"):
                     valid = validSettingsFieldValue(value, options: ["default"] + reasoning)
-                case ("jarvis", "model"), ("codex", "model"), ("copilot", "model"),
-                     ("voice", "speechToTextModel"):
+                case ("jarvis", "model"), ("codex", "model"), ("copilot", "model"):
                     valid = validSettingsFieldValue(value, maximumLength: 128, allowEmpty: false)
                 case ("location", "city"):
                     valid = validSettingsFieldValue(value, maximumLength: 100) &&
@@ -746,6 +835,10 @@ public enum JarvisSettingsLogic {
                     valid = value == .null || validSettingsFieldValue(value, numericBounds: -90...90)
                 case ("location", "longitude"):
                     valid = value == .null || validSettingsFieldValue(value, numericBounds: -180...180)
+                case ("location", "permission"):
+                    valid = validSettingsFieldValue(value, options: ["unknown", "not_determined", "granted", "denied", "restricted"])
+                case ("location", "observedAt"):
+                    valid = value == .null || value.stringValue.map { $0.utf8.count <= 40 && validISO8601Date($0) } == true
                 case ("research", "depth"):
                     valid = validSettingsFieldValue(value, options: ["quick", "standard", "deep"])
                 case ("homeBrief", "maxVisibleLines"), ("research", "maxSources"),
@@ -828,11 +921,13 @@ public enum JarvisSettingsLogic {
         (0...maximumMemoryOffset).contains(offset) && (1...memoryPageSize).contains(limit)
     }
 
+    public static func memoryCacheScope(queryDigest: String, offset: Int) -> String {
+        "memory:v\(memoryCacheVersion):\(queryDigest):\(offset)"
+    }
+
     public static func validMemoryID(_ id: String) -> Bool {
-        if matches(id, pattern: #"^[1-9][0-9]{0,18}$"#) {
-            return Int64(id).map { $0 > 0 } ?? false
-        }
-        return matches(id, pattern: #"^vault_[A-Za-z0-9_-]{1,256}$"#)
+        matches(id, pattern: #"^[1-9][0-9]{0,18}$"#) &&
+            Int64(id).map { $0 > 0 } == true
     }
 
     public static func validMemoryText(_ text: String) -> Bool {
@@ -843,10 +938,6 @@ public enum JarvisSettingsLogic {
 
     public static func validRoutineID(_ id: String) -> Bool {
         matches(id, pattern: #"^[a-f0-9]{64}$"#)
-    }
-
-    public static func validRevision(_ revision: String) -> Bool {
-        matches(revision, pattern: #"^[a-f0-9]{64}$"#)
     }
 
     public static func numericBounds(area: String, key: String) -> ClosedRange<Double>? {

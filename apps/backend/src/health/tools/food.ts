@@ -1,33 +1,50 @@
+import { inlineJsonValueSchema } from '../nutrition/inline-schema.js';
 import { nutritionSummary } from '../nutrition/review.js';
+import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import type { ConversationAttachmentReference, ConversationMessage } from '../../core/conversation-store.js';
+import { approvalDeciderFor } from '../../core/approval-interpreter.js';
+import { dayKey } from '../../proactive/time.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
-import { exactLabelIntent, favoriteIntent } from '../nutrition/intent.js';
-import { canonicalJson, prepareMeal, type FoodDefinition } from '../nutrition/model.js';
+import { describesEstimate, exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
+import { canonicalJson, prepareMeal, resolveNutrients, type FoodDefinition, type MealInput } from '../nutrition/model.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { resolveHealthOwner } from '../owner.js';
 import { favoriteFingerprint, projectNutritionRecord } from '../records.js';
-import { activeHealthSession as activeFoodSession, currentHealthMessage } from './context.js';
-export { activeHealthSession as activeFoodSession } from './context.js';
+import { activeHealthSession, currentHealthMessage } from './context.js';
+import { readOwnerMessageById } from '../../core/owner-message.js';
+export function activeFoodSession(request: FastifyRequest, source: ConversationMessage, signal: AbortSignal, clock: number) {
+  return activeHealthSession(request, source, signal, clock, true);
+}
 
-type DirectNutrition = (request: FastifyRequest) => Pick<NutritionStore, 'intake' | 'lookupSaved' | 'log'>;
-export type InternalNutrition = (request: FastifyRequest) => Pick<NutritionStore, 'intake' | 'lookupSaved' | 'log' | 'correct' | 'remove'>;
+type DirectNutrition = (request: FastifyRequest) => Pick<NutritionStore, 'intake' | 'lookupSaved' | 'log' | 'stageEstimate'>;
+export type InternalNutrition = (request: FastifyRequest) => Pick<NutritionStore, 'intake' | 'lookupSaved' | 'log' | 'correct' | 'remove' | 'stageEstimate' | 'pendingEstimate' | 'resolveEstimate'>;
 type FoodSourceMessage = ConversationMessage & { readonly attachments?: readonly ConversationAttachmentReference[] };
 
 export async function foodSourceMessage(request: FastifyRequest, signal: AbortSignal): Promise<FoodSourceMessage> {
   const source = await currentHealthMessage(request, signal) as FoodSourceMessage;
-  if (request.agentPrincipal) return source;
+  if (request.agentPrincipal && !request.jarvisConversationMessage) return source;
   const store = request.server.conversationStore;
-  const page = store?.getHistory ? await store.getHistory({ limit: 1 }) : undefined;
-  signal.throwIfAborted();
-  const persisted = page?.messages[0];
+  const persisted = store ? await readOwnerMessageById(store, source.id, signal) : undefined;
   if (persisted && persisted.id === source.id && persisted.sessionId === source.sessionId &&
       persisted.role === 'dan' && persisted.text === source.text && persisted.at instanceof Date &&
       persisted.at.getTime() === source.at.getTime()) return persisted;
   if (!Object.hasOwn(source, 'attachments')) return source;
   return { id: source.id, sessionId: source.sessionId, role: source.role, text: source.text, model: source.model,
     at: source.at, ...(source.metadata ? { metadata: source.metadata } : {}) };
+}
+
+/** Interpret only the verified owner's words. Supplied food details describe the candidate, never its authority. */
+export function ownerRequestedFood(request: FastifyRequest, source: ConversationMessage, candidate: object, signal: AbortSignal) {
+  return approvalDeciderFor(request)({
+    family: 'food', intent: 'food_request', reply: source.text, sessionId: source.sessionId, messageId: source.id,
+    summary: JSON.stringify({ ownerMessageDay: dayKey(source.at), ownerMessageTime: source.at.toISOString(), ...candidate }),
+  }, signal).then(verdict => verdict === 'approve');
+}
+
+export function foodRequestRefusal(): ToolRefusal {
+  return new ToolRefusal('The owner message does not establish a request to log this food. Answer nutrition questions without creating an intake or estimate.');
 }
 
 function validSourceAttachment(attachment: ConversationAttachmentReference): boolean {
@@ -74,7 +91,7 @@ export function foodMessageIdentity(owner: string, source: ConversationMessage) 
 
 export function foodReceipt(row: Record<string, unknown>, key: string, sourceFingerprint: string, operation: string, proposalFingerprint?: string) {
   if (!row || typeof row.id !== 'string' || row.idempotency_key !== key || !/^[1-9]\d*$/u.test(String(row.revision ?? ''))) {
-    throw new ToolFailure('The intake may have committed, but its receipt is unavailable. Retry this same message; do not create a new intake.');
+    throw new ToolFailure('The intake may have committed, but its receipt is unavailable. Retry this same message; do not create a new intake.', { outcomeUnknown: true });
   }
   if (row.deleted_at !== null) throw new ToolRefusal('This message previously logged an intake that was deleted. It was not recreated.');
   const provenance: unknown = typeof row.nutrient_provenance_json === 'string' ? JSON.parse(row.nutrient_provenance_json) : null;
@@ -83,47 +100,131 @@ export function foodReceipt(row: Record<string, unknown>, key: string, sourceFin
   if (!origin || typeof origin !== 'object' || Array.isArray(origin) ||
       (origin as Record<string, unknown>).sourceFingerprint !== sourceFingerprint ||
       (origin as Record<string, unknown>).operation !== operation ||
-      proposalFingerprint !== undefined && (origin as Record<string, unknown>).proposalFingerprint !== proposalFingerprint) throw new ToolRefusal('This message has a different committed intake. Read it before correcting it; no new intake was logged.');
+      proposalFingerprint !== undefined && (origin as Record<string, unknown>).proposalFingerprint !== proposalFingerprint) throw new ToolRefusal('This message already logged a different intake, and one message logs one intake, so nothing new was logged. To change that intake, read it and correct it with health_food_review. A different meal needs a new message from Dan.');
   const quantity = (key: string): number | null => typeof row[key] === 'number' && Number.isFinite(row[key]) ? row[key] : null;
-  return { status: 'committed', record: projectNutritionRecord(row, 'history'),
-    presentation: `Logged nutrition:\n${nutritionSummary({ energyKcal: quantity('energy_kcal'),
+  const record = projectNutritionRecord(row, 'history');
+  return { status: 'committed', record,
+    presentation: `Logged nutrition (${record.meal_date}):\n${nutritionSummary({ energyKcal: quantity('energy_kcal'),
       proteinGrams: quantity('protein_grams'), fatGrams: quantity('fat_grams'),
       carbohydratesGrams: quantity('carbohydrates_grams'), fiberGrams: quantity('fiber_grams') })}` };
 }
 
+export async function proposeFoodEstimate(store: Pick<NutritionStore, 'stageEstimate'>, source: ConversationMessage, meal: MealInput, signal: AbortSignal) {
+  const draft = await store.stageEstimate(source.sessionId, source.id, meal, signal);
+  return { status: 'awaiting_confirmation', intakeLogged: false, mealName: draft.mealName, components: draft.components,
+    presentation: `Estimated ${draft.mealName} · ${draft.mealDate}\n${nutritionSummary(draft)}\nSave this estimate?` };
+}
+
+const grams = z.number().min(0).max(1000).nullable().optional();
+const labelSchema = z.object({
+  mealName: z.string().trim().min(1).max(2000), energyKcal: z.number().min(0).max(10000),
+  proteinGrams: grams, carbohydratesGrams: grams, fatGrams: grams, fiberGrams: grams,
+}).strict();
+const directFood = z.object({
+  operation: z.enum(['log_exact', 'log_favorite']), label: labelSchema.optional(),
+  mealDate: z.iso.date().optional(), occurredAt: z.iso.datetime({ offset: true }).optional(),
+  favoriteName: z.string().trim().min(1).max(256).optional(),
+}).strict();
+
 export function healthFoodTool(nutrition: DirectNutrition, now: () => number = Date.now): JarvisTool {
   return {
     name: 'health_food',
-    description: 'Log intake only from the current verified Dan message. log_favorite derives the saved name/alias from an explicit "Log [my] [favourite] NAME" request; quantities come only from that owned favourite. log_exact derives all values from an explicit label such as "Log yoghurt: 200 kcal, protein 10 g, carbs 20 g". Supply only the operation: no food name, nutrients, IDs, dates or confirmation flags. No extra approval for these direct explicit requests. Natural requests such as “can you log” and a trailing “today” are supported. Route new photo/portion estimates to health_food_review. Conditional requests and unsupported dates are not inferred. Repeating the same message cannot create another intake. Active browser chat/browser voice on desktop or mobile are supported; a mobile browser is NOT a telephone call. Telephone calls and Health export are unsupported.',
-    inputSchema: {
-      type: 'object',
-      properties: { operation: { type: 'string', enum: ['log_exact', 'log_favorite'] } },
-      required: ['operation'], additionalProperties: false,
-    },
+    description: 'Log food immediately when Dan requests it and the nutrition and consumed portion are clear. Pass mealDate for the requested Copenhagen calendar day (YYYY-MM-DD) and occurredAt with an offset for a stated time. Resolve relative dates from his original request. For log_exact, read all package photos together and pass label with the product name and totals for the portion eaten. Front and back show one product. Omit unlisted nutrients. For clear text or voice quantities, pass label or use log_exact alone for a simple list. For log_favorite, pass the saved favoriteName without date words. If the portion or a required value needs estimating, use health_food_review log_estimate and wait for Dan to agree. A nutrition question alone calls for an answer.',
+    inputSchema: inlineJsonValueSchema(z.toJSONSchema(directFood, { target: 'draft-7', io: 'input', override: ({ zodSchema, jsonSchema }) => {
+      if (zodSchema !== grams.unwrap()) return;
+      delete jsonSchema.anyOf;
+      Object.assign(jsonSchema, { type: ['number', 'null'], minimum: 0, maximum: 1000 });
+    } })),
     sensitive: true,
     denyOnPhone: true,
     execute: async (raw, request, signal) => {
       const owner = resolveHealthOwner(request);
       if (request.healthConnectorPrincipal) throw new ToolRefusal('Use the separate nutrition connector boundary for external clients.');
       signal.throwIfAborted();
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ToolRefusal('Invalid food-log input.');
-      const input = raw as Record<string, unknown>;
-      if (Object.keys(input).some(key => key !== 'operation') ||
-          typeof input.operation !== 'string' || !['log_exact', 'log_favorite'].includes(input.operation)) throw new ToolRefusal('Choose an exact label or saved favourite without extra authority or quantities.');
+      const parsed = directFood.safeParse(raw);
+      if (!parsed.success) throw new ToolRefusal('Use log_exact with a product label or log_favorite with the saved name in the request.');
+      const input = parsed.data;
       const source = await foodSourceMessage(request, signal);
       const { id: digest, key, sourceFingerprint, hasPhoto } = foodMessageIdentity(owner, source);
-      const name = input.operation === 'log_favorite' ? favoriteIntent(source.text) : null;
-      const exact = input.operation === 'log_exact' ? exactLabelIntent(source.text) : null;
       const store = nutrition(request);
       const existing = await store.intake(key, signal);
       if (existing) return foodReceipt(existing, key, sourceFingerprint, input.operation);
       const session = await activeFoodSession(request, source, signal, now());
+      const commandFood = explicitFoodCommand(source.text);
+      const occurredAt = mealOccurrence(source.text, source.at, input.mealDate, input.occurredAt);
+      const candidate = { operation: input.operation, mealDate: dayKey(new Date(occurredAt)), occurredAt };
+      let name: string | null = null;
+      if (input.operation === 'log_favorite') {
+        const named = optionalIntent(favoriteIntent, source.text);
+        name = input.favoriteName ?? named;
+        if (!name) {
+          if (!await ownerRequestedFood(request, source, candidate, signal)) throw foodRequestRefusal();
+          return { status: 'needs_favorite_name', intakeLogged: false, next: 'Use log_favorite with the saved name from the owner’s request.' };
+        }
+        if (named?.toLowerCase() !== name.toLowerCase() &&
+            !await ownerRequestedFood(request, source, { ...candidate, favoriteName: name }, signal)) throw foodRequestRefusal();
+      }
+      let exact: FoodDefinition | undefined;
+      let photoSource = hasPhoto ? source : undefined;
+      if (input.label) {
+        if (input.operation !== 'log_exact') throw new ToolRefusal('Use log_exact for a product label.');
+        let previousPhoto: FoodSourceMessage | undefined;
+        if (!photoSource && !/\d\s*(?:kcal|calories|kalorier|kJ)\b/iu.test(source.text)) {
+          const history = await request.server.conversationStore?.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
+          const previous = history?.messages.filter(m => m.role === 'dan' && m.sessionId === source.sessionId && BigInt(m.id) < BigInt(source.id))
+            .sort((a, b) => BigInt(a.id) > BigInt(b.id) ? -1 : 1)[0];
+          if (previous && sourceAttachments(previous).hasPhoto) previousPhoto = previous;
+        }
+        const { mealName, ...nutrients } = input.label;
+        const needsEstimate = { status: 'needs_estimate', intakeLogged: false,
+          next: 'Estimate the requested portion with health_food_review log_estimate for the requested meal date, then ask Dan to confirm.' };
+        let previousLabelVerified = false;
+        if (previousPhoto) {
+          const pointsToPhoto = commandFood && /^(?:this|that|it|det|den)(?:\s+(?:please|tak))?$/iu.test(commandFood);
+          previousLabelVerified = !pointsToPhoto && await ownerRequestedFood(request, source, {
+            ...candidate, label: input.label, previousOwnerPhoto: { caption: previousPhoto.text.slice(0, 2000), messageId: previousPhoto.id },
+            verify: 'The owner asks to log the known portion of the product in this preceding photo.',
+          }, signal);
+          if (pointsToPhoto || previousLabelVerified) photoSource = previousPhoto;
+        }
+        const stated = !photoSource && commandFood ? optionalIntent(exactLabelIntent, source.text) : null;
+        const verifiedLabel = stated !== null && stated.mealName.toLowerCase() === mealName.toLowerCase() &&
+          Object.entries(nutrients).every(([key, value]) => value == null || stated[key as keyof typeof nutrients] === value);
+        if (!previousLabelVerified && (!commandFood || describesEstimate(source.text) || !photoSource && !verifiedLabel)) {
+          const allowed = await ownerRequestedFood(request, source, {
+            ...candidate, label: input.label, evidence: photoSource ? 'owner product photo' : 'owner text',
+            verify: photoSource ? 'The owner asks to log the known consumed portion. A guessed serving needs an estimate.' :
+              'Verify exact text-label totals for the portion eaten, including any arithmetic.',
+          }, signal);
+          if (!allowed) {
+            if (commandFood || await ownerRequestedFood(request, source, {
+              ...candidate, operation: 'log_estimate', mealName,
+              verify: 'The owner wants this meal in the diary even though the portion or nutrients need an estimate.',
+            }, signal)) return needsEstimate;
+            throw foodRequestRefusal();
+          }
+        }
+        if (stated && verifiedLabel) exact = stated;
+        else {
+          const { values, confidence, provenance } = resolveNutrients(nutrients, null, photoSource ? 'photo-label' : 'user-exact');
+          exact = { mealName, mealType: null, components: [], ...values, confidence, provenance };
+        }
+      } else if (input.operation === 'log_exact') {
+        if (!commandFood && !await ownerRequestedFood(request, source, candidate, signal)) throw foodRequestRefusal();
+        try { exact = exactLabelIntent(source.text); }
+        catch (error) {
+          if (!(error instanceof ToolRefusal)) throw error;
+          return { status: 'needs_label_or_estimate', intakeLogged: false,
+            next: 'Use log_exact with the clear supplied label values, or propose the portion and nutrients with health_food_review log_estimate.' };
+        }
+      }
       let definition: FoodDefinition;
       let favorite: { id: string; fingerprint: string } | undefined;
       if (exact) definition = exact;
       else {
         const match = await store.lookupSaved(name!, signal);
-        if (!match || match.source !== 'favorite') throw new ToolRefusal('The named owned favourite is missing or ambiguous. No history or provider fallback was logged.');
+        if (!match || match.source !== 'favorite') return { status: 'needs_label_or_estimate', intakeLogged: false,
+          next: 'No matching favourite. Use the supplied product label or propose your best estimate with health_food_review log_estimate.' };
         const row = match.row;
         definition = {
           mealName: row.meal_name as string, mealType: row.meal_type as string | null,
@@ -137,13 +238,15 @@ export function healthFoodTool(nutrition: DirectNutrition, now: () => number = D
       }
       const intake = prepareMeal({
         ...definition, id: digest, idempotencyKey: key,
-        captureMethod: hasPhoto ? session.channel === 'voice' ? 'mixed' : 'photo' : session.channel === 'voice' ? 'voice' : 'text',
-        provenance: { ...definition.provenance, jarvisIntake: { sourceMessageId: source.id, sourceFingerprint, operation: input.operation, ...(favorite ? { favoriteId: favorite.id } : {}) } },
+        occurredAt,
+        captureMethod: photoSource ? session.channel === 'voice' ? 'mixed' : 'photo' : session.channel === 'voice' ? 'voice' : 'text',
+        provenance: { ...definition.provenance, jarvisIntake: { sourceMessageId: source.id, sourceFingerprint, operation: input.operation, ...(photoSource ? { labelSourceMessageId: photoSource.id } : {}), ...(favorite ? { favoriteId: favorite.id } : {}) } },
       }, source.at.toISOString());
+      if (intake.confidence !== 'accurate') return proposeFoodEstimate(store, source, intake, signal);
       let committed: Record<string, unknown>;
       try {
         committed = await store.log(intake, {
-          intent: 'log-intake', explicit: true, proposalRequired: false, estimateAccepted: favorite !== undefined,
+          intent: 'log-intake', explicit: true, proposalRequired: false, estimateAccepted: false,
           ...(favorite ? { favorite } : {}),
         }, signal);
       } catch (error) {

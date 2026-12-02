@@ -6,121 +6,96 @@ private func settingsCacheDigest(_ value: String) -> String {
     SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
-struct JarvisProactiveSettingsView: View {
-    let client: JarvisSettingsClient?
+struct JarvisProactiveSettingsRow: View {
+    let client: JarvisProactiveClient?
     let language: JarvisAppLanguage
     let readOnly: Bool
     let onFailure: (Error) -> Void
 
-    @State private var settings: JarvisProactiveSettings?
-    @State private var draftPaused = false
-    @State private var loadGeneration = 0
+    @State private var status: PiBrainStatus?
     @State private var loadFailed = false
     @State private var loading = true
     @State private var saving = false
-    @State private var error: String?
+    @State private var pendingChange: Bool?
 
     private func copy(_ key: JarvisSettingsLocalizationKey) -> String {
         JarvisSettingsLocalization.string(key, language: language)
     }
 
-    private var isDirty: Bool {
-        settings.map { $0.paused != draftPaused } ?? false
-    }
-
     var body: some View {
-        JarvisForm {
-            if let error {
-                Text(error)
-                    .foregroundStyle(.red)
+        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+            if let status, status.available {
+                JarvisSettingsSwitch(title: copy(.proactiveSuggestions), isOn: Binding(
+                    get: { self.status?.allowsProactiveWakes == true },
+                    set: { enabled in Task { await setEnabled(enabled) } }
+                ))
+                .disabled(loading || saving || loadFailed || readOnly)
+                .accessibilityIdentifier("settings.proactive.enabled")
+            } else {
+                Text(copy(.proactiveSuggestions))
             }
-            Toggle(copy(.proactiveSuggestions), isOn: Binding(
-                    get: { !draftPaused },
-                    set: { draftPaused = !$0; error = nil }
-            ))
-            .disabled(settings == nil || readOnly || saving)
-            .accessibilityHint(settings == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
-            .accessibilityValue(settings == nil ? copy(loading ? .loading : .statusUnknown) : copy(draftPaused ? .paused : .running))
-            if settings != nil {
-                Text(copy(draftPaused ? .paused : .running))
-                    .foregroundStyle(.secondary)
-            } else if loading {
+            if loading {
                 JarvisLoadingView(title: copy(.loading))
+            } else if saving {
+                JarvisLoadingView(title: copy(.saving))
+            } else if loadFailed || status?.available == false {
+                Text(copy(.unavailable)).foregroundStyle(.secondary)
+                JarvisLabelledButton(title: copy(.retry), isDisabled: client == nil) {
+                    Task { await load() }
+                }
+            } else if let pendingChange {
+                Text(copy(.proactiveSaveFailed)).foregroundStyle(.red)
+                JarvisLabelledButton(title: copy(.retry), isDisabled: readOnly) {
+                    Task { await setEnabled(pendingChange) }
+                }
             }
-            if loadFailed {
-                JarvisLabelledButton(title: copy(.retry), isDisabled: loading || saving) { Task { await load(force: true) } }
+            if readOnly {
+                Text(copy(.readOnly)).foregroundStyle(.secondary)
             }
         }
-        .navigationTitle(copy(.proactiveRow))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                JarvisSheetConfirmButton(title: copy(.save), isWorking: saving, isDisabled: readOnly || settings == nil || saving || !isDirty) { Task { await save() } }
-                    .accessibilityHint(settings == nil ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
-            }
-            .sharedBackgroundVisibility(.hidden)
-        }
-        .task {
-            if settings == nil { await load() }
-        }
-        .onDisappear { loadGeneration += 1; loading = false }
-        .onChange(of: readOnly) { _, value in
-            if value { error = copy(.readOnly) }
-        }
+        .task { await load() }
     }
 
-    private func load(force: Bool = true) async {
-        loadGeneration += 1
-        let generation = loadGeneration
-        defer { if loadGeneration == generation { loading = false } }
+    private func load() async {
+        guard !saving else { return }
+        loading = true
+        defer { loading = false }
         guard let client else {
             loadFailed = true
-            error = copy(.unavailable)
-            loading = false
             return
         }
-        loading = true
-        let repository: JarvisRepository<JarvisProactiveSettings> = await JarvisAppCache.repository(.settings, scope: "proactive") { _ in
-            .modified(try await client.loadProactiveSettings(), validator: nil)
-        }
-        guard !Task.isCancelled, loadGeneration == generation else { return }
-        for await update in repository.updates(force: force) {
-            guard !Task.isCancelled, loadGeneration == generation else { return }
-            switch update {
-            case .cached(let fresh, _), .fresh(let fresh):
-                if !isDirty {
-                    settings = fresh
-                    draftPaused = fresh.paused
-                }
-                error = nil
-                loadFailed = false
-            case .refreshing: break
-            case .failed(let failure, _):
-                error = copy(.loadFailed)
-                loadFailed = true
-                onFailure(failure)
-            }
-        }
-        loading = false
-    }
-
-    private func save() async {
-        guard let client, let settings, isDirty, !readOnly, !saving else { return }
-        loadGeneration += 1
-        loading = false
-        saving = true
-        error = nil
         do {
-            let saved = try await client.saveProactivePaused(draftPaused, expectedRevision: settings.revision)
-            self.settings = saved
-            draftPaused = saved.paused
-            await JarvisAppCache.invalidate(.settings, scope: "proactive")
-            error = copy(.saved)
+            let latest = try await client.backgroundStatus()
+            guard !Task.isCancelled else { return }
+            status = latest
+            loadFailed = false
+            if let pendingChange, latest.available, latest.enabled == pendingChange, latest.allowsProactiveWakes == pendingChange {
+                self.pendingChange = nil
+            }
         } catch {
-            self.error = copy(.savePending)
+            guard !Task.isCancelled else { return }
+            loadFailed = true
             onFailure(error)
         }
-        saving = false
+    }
+
+    private func setEnabled(_ enabled: Bool) async {
+        guard let client, !readOnly, !loading, !saving, !loadFailed, status?.available == true else { return }
+        saving = true
+        defer { saving = false }
+        pendingChange = nil
+        do {
+            status = try await client.setBackgroundEnabled(enabled)
+        } catch {
+            guard !Task.isCancelled else { return }
+            onFailure(error)
+            // A response can fail after the server saved. Read back before offering another write.
+            if let latest = try? await client.backgroundStatus() {
+                status = latest
+                if latest.available, latest.enabled == enabled, latest.allowsProactiveWakes == enabled { return }
+            }
+            pendingChange = enabled
+        }
     }
 }
 
@@ -177,7 +152,7 @@ struct JarvisRoutinesSettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .navigationTitle(copy(.routinesRow))
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await load(force: true) }
@@ -245,7 +220,7 @@ struct JarvisMemorySettingsView: View {
 
     @State private var memories: [JarvisMemoryItem] = []
     @State private var query = ""
-    @State private var offset = 0
+    @State private var nextOffset = 0
     @State private var hasMore = false
     @State private var hasLoaded = false
     @State private var loading = true
@@ -304,7 +279,7 @@ struct JarvisMemorySettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .navigationTitle(copy(.memoryRow))
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: copy(.memorySearch))
@@ -316,6 +291,9 @@ struct JarvisMemorySettingsView: View {
             selectedMemory = nil
         }
         .refreshable { await load(reset: true, force: true) }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisMemoryChanged)) { _ in
+            Task { await load(reset: true, force: true) }
+        }
         .task(id: query) {
             if hasLoaded {
                 do {
@@ -366,7 +344,7 @@ struct JarvisMemorySettingsView: View {
         loadGeneration += 1
         let generation = loadGeneration
         let requestedQuery = currentQuery
-        let requestedOffset = reset ? 0 : offset + JarvisSettingsLogic.memoryPageSize
+        let requestedOffset = reset ? 0 : nextOffset
         let previousItems = reset ? [] : memories
         defer {
             if loadGeneration == generation {
@@ -383,7 +361,11 @@ struct JarvisMemorySettingsView: View {
             loading = true
         }
         let repository: JarvisRepository<JarvisMemoryPage> = await JarvisAppCache.repository(
-            .settings, scope: "memory:\(settingsCacheDigest(requestedQuery)):\(requestedOffset)"
+            .settings,
+            scope: JarvisSettingsLogic.memoryCacheScope(
+                queryDigest: settingsCacheDigest(requestedQuery),
+                offset: requestedOffset
+            )
         ) { _ in
             .modified(try await client.loadMemory(query: requestedQuery, offset: requestedOffset), validator: nil)
         }
@@ -394,7 +376,7 @@ struct JarvisMemorySettingsView: View {
             switch update {
             case .cached(let page, _), .fresh(let page):
                 memories = previousItems + page.items
-                offset = page.offset
+                nextOffset = page.nextOffset
                 loadedQuery = requestedQuery
                 hasMore = page.hasMore
                 hasLoaded = true
@@ -703,6 +685,24 @@ struct JarvisTargetsSettingsView: View {
         return value.integerValue.map(String.init) ?? ""
     }
 
+    private func loadMessage(for failure: Error) -> String {
+        if (failure as? JarvisClientError) == .timedOut { return copy(.targetsTimedOut) }
+        guard let failure = failure as? JarvisSettingsClientError else { return copy(.loadFailed) }
+        switch failure {
+        case .signInRequired: return copy(.targetsSignIn)
+        case .notOwner: return copy(.notOwner)
+        case .offline: return copy(.targetsOffline)
+        case .unavailable: return copy(.targetsUnavailable)
+        case .timedOut: return copy(.targetsTimedOut)
+        case .webPageResponse: return copy(.targetsWebPage)
+        case .emptyResponse: return copy(.targetsEmpty)
+        case .invalidResponse: return copy(.targetsInvalid)
+        case .notFound: return String(format: copy(.targetsHTTP), 404)
+        case .httpStatus(let status): return String(format: copy(.targetsHTTP), status)
+        default: return copy(.loadFailed)
+        }
+    }
+
     private func load(force: Bool = true) async {
         loadGeneration += 1
         let generation = loadGeneration
@@ -736,7 +736,7 @@ struct JarvisTargetsSettingsView: View {
                 loadFailed = false
             case .refreshing: break
             case .failed(let failure, _):
-                error = copy(.loadFailed)
+                error = loadMessage(for: failure)
                 loadFailed = true
                 onFailure(failure)
             }
@@ -1007,7 +1007,7 @@ struct JarvisCredentialsSettingsView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .navigationTitle(copy(.credentialsRow))
         .navigationBarTitleDisplayMode(.inline)
     }

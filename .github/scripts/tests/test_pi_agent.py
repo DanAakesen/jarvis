@@ -1,5 +1,6 @@
 import argparse
 import json
+import pathlib
 import unittest
 from unittest import mock
 
@@ -19,12 +20,28 @@ class DefinitionTest(unittest.TestCase):
     def definition(self):
         return pi.build_definition(self.spec, self.instructions, "https://backend.example/pi/mcp", self.skills)
 
-    def test_reasoning_effort_is_in_the_definition_and_builtins_are_off(self):
+    def test_reasoning_effort_is_in_the_definition_and_builtins_are_on(self):
         definition = self.definition()
         self.assertEqual(definition["reasoning"], {"effort": "low"})
         self.assertEqual(definition["harness"], {"type": "microsoft_copilot_preview"})
         toolset = [tool for tool in definition["tools"] if tool["type"] == "microsoft_copilot_toolset_preview"]
-        self.assertEqual(toolset, [{"type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": False}}])
+        self.assertEqual(self.spec["builtinTools"], "enabled")
+        self.assertEqual(toolset, [{"type": "microsoft_copilot_toolset_preview", "default_config": {"enabled": True}}])
+
+    def test_an_experiment_switches_one_thing_off_and_changes_the_fingerprint_but_never_the_default(self):
+        full = pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills)
+        spec, skills = pi.apply_experiment(self.spec, self.skills, "builtins_off")
+        self.assertEqual((spec["builtinTools"], skills), ("disabled", self.skills))
+        toolset = [tool for tool in pi.build_definition(spec, self.instructions, "https://b/pi/mcp", skills)["tools"] if tool["type"] == "microsoft_copilot_toolset_preview"]
+        self.assertEqual(toolset[0]["default_config"], {"enabled": False})
+        self.assertNotEqual(full, pi.fingerprint(spec, "https://b/pi/mcp", skills))
+        spec, skills = pi.apply_experiment(self.spec, self.skills, "skills_off")
+        self.assertEqual((spec["builtinTools"], skills), ("enabled", []))
+        self.assertNotEqual(full, pi.fingerprint(spec, "https://b/pi/mcp", skills))
+        self.assertEqual(pi.apply_experiment(self.spec, self.skills, "none"), (self.spec, self.skills))
+        self.assertEqual(self.spec["builtinTools"], "enabled")
+        with self.assertRaises(pi.Blocked):
+            pi.apply_experiment(self.spec, self.skills, "everything_off")
 
     def test_jarvis_tools_arrive_only_over_mcp_without_harness_approval(self):
         mcp = [tool for tool in self.definition()["tools"] if tool["type"] == "mcp"]
@@ -42,21 +59,31 @@ class DefinitionTest(unittest.TestCase):
         self.assertIn(contract["productIdentity"]["en"], self.instructions)
         self.assertNotIn("{{", self.instructions)
 
+    def test_the_seed_keeps_the_marked_tool_contract_and_drops_its_editor_note(self):
+        start, end = "KEEP THIS BLOCK: backend tool contract (start)", "KEEP THIS BLOCK: backend tool contract (end)"
+        self.assertEqual((self.instructions.count(start), self.instructions.count(end)), (1, 1))
+        block = self.instructions[self.instructions.index(start):self.instructions.index(end)]
+        for needle in ("[Turn jt-", "`find_tools`", "`call_tool`"):
+            self.assertIn(needle, block)
+        self.assertNotIn("Bootstrap seed only", self.instructions)
+        self.assertFalse(self.instructions.lstrip().startswith("<!--"))
+
     def test_skills_are_repository_files_pinned_by_version(self):
-        self.assertEqual([skill["name"] for skill in self.skills], ["jarvis-inbox-triage", "jarvis-workers", "jarvis-brain", "jarvis-watches"])
+        self.assertEqual([skill["name"] for skill in self.skills], ["jarvis-inbox-triage", "jarvis-workers", "jarvis-brain", "jarvis-watches", "jarvis-situational-context"])
         self.assertEqual(self.definition()["skills"], [
             {"type": "skill_reference", "name": "jarvis-inbox-triage", "version": "1"},
             {"type": "skill_reference", "name": "jarvis-workers", "version": "1"},
             {"type": "skill_reference", "name": "jarvis-brain", "version": "1"},
-            {"type": "skill_reference", "name": "jarvis-watches", "version": "1"}])
+            {"type": "skill_reference", "name": "jarvis-watches", "version": "1"},
+            {"type": "skill_reference", "name": "jarvis-situational-context", "version": "1"}])
 
-    def test_fingerprint_changes_with_instructions_url_and_skill_content_only(self):
-        base = pi.fingerprint(self.spec, self.instructions, "https://b/pi/mcp", self.skills)
-        self.assertEqual(base, pi.fingerprint(self.spec, self.instructions, "https://b/pi/mcp", self.skills))
-        self.assertNotEqual(base, pi.fingerprint(self.spec, self.instructions + "x", "https://b/pi/mcp", self.skills))
-        self.assertNotEqual(base, pi.fingerprint(self.spec, self.instructions, "https://c/pi/mcp", self.skills))
+    def test_fingerprint_changes_with_spec_url_and_skill_content_only_never_with_instructions(self):
+        base = pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills)
+        self.assertEqual(base, pi.fingerprint(self.spec, "https://b/pi/mcp", self.skills))
+        self.assertNotEqual(base, pi.fingerprint({**self.spec, "reasoningEffort": "high"}, "https://b/pi/mcp", self.skills))
+        self.assertNotEqual(base, pi.fingerprint(self.spec, "https://c/pi/mcp", self.skills))
         changed = [dict(self.skills[0], sha256="0" * 64)]
-        self.assertNotEqual(base, pi.fingerprint(self.spec, self.instructions, "https://b/pi/mcp", changed))
+        self.assertNotEqual(base, pi.fingerprint(self.spec, "https://b/pi/mcp", changed))
 
     def test_connection_is_created_with_the_secret_in_an_injected_header_and_never_returned_in_output(self):
         calls = []
@@ -100,7 +127,9 @@ class DefinitionTest(unittest.TestCase):
             def rest(self, method, path, body=None, *, content_type="application/json"):
                 calls.append((method, path))
                 if method == "GET" and path == "/agents/jarvis-pi":
-                    raise pi.Blocked("foundry_get_failed:/agents/jarvis-pi:not_found [code=NotFound]")
+                    if "definition" not in stored:
+                        raise pi.Blocked("foundry_get_failed:/agents/jarvis-pi:not_found [code=NotFound]")
+                    return {"versions": {"latest": {"version": 1}}}
                 if method == "POST" and path.startswith("/skills/"):
                     return {"version": 1}
                 if method == "POST" and path == "/agents/jarvis-pi/versions":
@@ -122,10 +151,18 @@ class DefinitionTest(unittest.TestCase):
             return {}
 
         with mock.patch.object(pi, "Az", Fake), mock.patch.object(pi, "configure_backend", return_value="S" * 43), \
+                mock.patch.object(pi, "wait_ready", return_value="ca-jarvis--revision-1"), \
+                mock.patch.object(pi, "provision_voice_agent", return_value={
+                    "agent": "jarvis-pi-live", "version": "2", "created": True, "model": "gpt-live-1",
+                }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-1"), \
+                mock.patch.object(pi, "delete_replaced_voice_deployments", return_value=[]), \
                 mock.patch.object(pi, "arm_request", fake_arm):
             result = pi.provision(args)
-        self.assertEqual([m for m, _ in arm], ["GET", "PUT"])
+        # The Jarvis connection is written, and the two old harness connections (GitHub with the token, Azure) are removed.
+        self.assertEqual([m for m, _ in arm], ["GET", "PUT", "DELETE", "DELETE"])
         self.assertTrue(arm[1][1].endswith("/accounts/acct/projects/proj/connections/jarvis-pi-mcp"))
+        self.assertTrue(arm[2][1].endswith("/connections/jarvis-pi-github"))
+        self.assertTrue(arm[3][1].endswith("/connections/jarvis-pi-azure"))
         self.assertTrue(result["connectionWritten"])
         self.assertEqual(result["connection"], "jarvis-pi-mcp")
         self.assertEqual(result["version"], "1")
@@ -138,93 +175,412 @@ class DefinitionTest(unittest.TestCase):
         self.assertEqual(pi.SKILL_FEATURES, "Skills=V1Preview")
         self.assertIn("MicrosoftCopilot=V1Preview", pi.AGENT_FEATURES)
 
-    def test_verify_rejects_a_readback_with_builtins_enabled(self):
+    def test_verify_rejects_a_readback_whose_builtins_differ_from_the_spec(self):
         readback = {"definition": self.definition()}
-        pi.verify(readback, self.spec, self.instructions)
+        pi.verify(readback, self.spec)
         with_headers = json.loads(json.dumps(readback))
         with_headers["definition"]["tools"][1]["headers"] = {"Authorization": "x"}
         with self.assertRaises(pi.Blocked):
-            pi.verify(with_headers, self.spec, self.instructions)
-        readback["definition"]["tools"][0]["default_config"]["enabled"] = True
+            pi.verify(with_headers, self.spec)
+        readback["definition"]["tools"][0]["default_config"]["enabled"] = False
         with self.assertRaises(pi.Blocked):
-            pi.verify(readback, self.spec, self.instructions)
+            pi.verify(readback, self.spec)
+
+
+class MainAgentInstructionsTest(unittest.TestCase):
+    """Foundry owns the instructions of jarvis-pi; Deploy seeds them once and carries them forward, never compares them."""
+
+    live = "Rewritten in the Foundry portal by Dan."
+
+    def setUp(self):
+        self.spec = pi.load_spec()
+        self.seed = pi.instructions_text()
+        self.skills = [dict(pi.parse_skill(name), version="1") for name in self.spec["skills"]]
+        self.url = "https://b.example/pi/mcp"
+        self.args = argparse.Namespace(project_endpoint="https://p.example/api/projects/x", backend_fqdn="b.example",
+                                       foundry_account="acct", foundry_project="proj",
+                                       backend_app="app", resource_group="rg", subscription="sub")
+
+    def version(self, instructions=None, fingerprint="current", skills=None, status="active", **changes):
+        definition = pi.build_definition(self.spec, self.live if instructions is None else instructions, self.url, skills or self.skills)
+        definition.update(changes)
+        metadata = {pi.FINGERPRINT_KEY: pi.fingerprint(self.spec, self.url, self.skills) if fingerprint == "current" else fingerprint}
+        return {"status": status, "definition": definition, "metadata": metadata}
+
+    def pinned(self, version, latest=None):
+        rule = {"type": "FixedRatio", "agent_version": version, "traffic_percentage": 100}
+        agent = {"agent_endpoint": {"version_selector": {"version_selection_rules": [rule]}}}
+        return {**agent, "versions": {"latest": {"version": latest}}} if latest else agent
+
+    def run_provision(self, agent, versions, hook=None):
+        """hook(method, path, live) runs before each Foundry call and may change `live["agent"]` or `versions`, like a portal save."""
+        calls, posted = [], []
+        live = {"agent": agent}
+
+        class Fake(pi.Az):
+            def rest(_self, method, path, body=None, *, content_type="application/json"):
+                calls.append((method, path))
+                if hook:
+                    hook(method, path, live)
+                if method == "GET" and path == "/agents/jarvis-pi":
+                    if live["agent"] is None:
+                        raise pi.Blocked("foundry_get_failed:/agents/jarvis-pi:not_found [code=NotFound]")
+                    return live["agent"]
+                if method == "GET" and path.startswith("/agents/jarvis-pi/versions/"):
+                    return versions[path.rsplit("/", 1)[-1]]
+                if method == "POST" and path == "/agents/jarvis-pi/versions":
+                    posted.append(body)
+                    versions["9"] = {"status": "active", "definition": body["definition"], "metadata": body["metadata"]}
+                    if live["agent"] is None or not live["agent"].get("agent_endpoint"):
+                        live["agent"] = {"versions": {"latest": {"version": 9}}}
+                    return {"version": 9}
+                if method == "POST" and path.startswith("/skills/"):
+                    return {"version": 2}
+                return {}
+
+        def fake_arm(method, path, body=None):
+            if method == "GET":
+                raise pi.Blocked("arm_get_failed:jarvis-pi-mcp:not_found")
+            return {}
+
+        with mock.patch.object(pi, "Az", Fake), mock.patch.object(pi, "configure_backend", return_value="S" * 43), \
+                mock.patch.object(pi, "arm_request", fake_arm), \
+                mock.patch.object(pi, "provision_voice_agent", return_value={"agent": "jarvis-pi-live", "version": "1", "created": False, "model": "gpt-live-1"}), \
+                mock.patch.object(pi, "configure_voice_backend", return_value="rev-1"), \
+                mock.patch.object(pi, "delete_replaced_voice_deployments", return_value=[]), \
+                mock.patch.dict("os.environ", {}, clear=True):
+            result = pi.provision(self.args)
+        return result, calls, posted
+
+    def test_an_existing_agent_with_edited_instructions_and_a_newer_version_passes_without_any_write(self):
+        versions = {"1": self.version(self.seed), "2": self.version(), "3": self.version("A newer, unpinned edit.")}
+        result, calls, _posted = self.run_provision(self.pinned("2", latest="3"), versions)
+        self.assertEqual((result["version"], result["created"]), ("2", False))
+        self.assertFalse([call for call in calls if call[0] in {"POST", "PATCH"} and not call[1].startswith("/skills")])
+        self.assertNotIn(("PATCH", "/agents/jarvis-pi"), calls)
+        self.assertNotIn(("POST", "/agents/jarvis-pi/versions"), calls)
+
+    def test_without_a_pin_rule_the_verified_latest_version_is_pinned_without_a_new_version(self):
+        versions = {"3": self.version()}
+        result, calls, posted = self.run_provision({"versions": {"latest": {"version": "3"}}}, versions)
+        self.assertEqual((result["version"], result["created"]), ("3", False))
+        self.assertIn(("GET", "/agents/jarvis-pi/versions/3"), calls)
+        self.assertEqual(posted, [])
+        self.assertEqual([call for call in calls if call[0] != "GET"], [("PATCH", "/agents/jarvis-pi")])
+
+    def test_an_unpinned_latest_version_with_a_matching_fingerprint_is_still_verified_before_it_is_pinned(self):
+        # An earlier run can have died after the POST (which stores the fingerprint) and before verify and pin.
+        versions = {"3": self.version(model="another-model")}
+        with self.assertRaisesRegex(pi.Blocked, "readback_model_mismatch"):
+            self.run_provision({"versions": {"latest": {"version": "3"}}}, versions)
+
+    def test_an_instructions_only_edit_never_creates_a_version(self):
+        for text in (self.live, "", self.seed + "\nand one more line"):
+            _result, calls, posted = self.run_provision(self.pinned("2"), {"2": self.version(text)})
+            self.assertEqual(posted, [])
+            self.assertNotIn(("PATCH", "/agents/jarvis-pi"), calls)
+
+    def test_a_code_owned_change_publishes_a_version_with_the_live_text_and_pins_it(self):
+        stale = [dict(skill, sha256="0" * 64) for skill in self.skills]
+        previous = self.version(skills=stale, fingerprint=pi.fingerprint(self.spec, self.url, stale))
+        result, calls, posted = self.run_provision(self.pinned("2", latest="3"), {"2": previous, "3": self.version("Unpinned edit.")})
+        self.assertEqual((result["version"], result["created"]), ("9", True))
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["definition"]["instructions"], self.live)
+        self.assertNotEqual(posted[0]["definition"]["instructions"], self.seed)
+        self.assertEqual(posted[0]["metadata"], {pi.FINGERPRINT_KEY: pi.fingerprint(self.spec, self.url, self.skills)})
+        self.assertLess(calls.index(("POST", "/agents/jarvis-pi/versions")), calls.index(("PATCH", "/agents/jarvis-pi")))
+        self.assertEqual(calls[-1], ("PATCH", "/agents/jarvis-pi"))
+
+    def test_a_changed_mcp_url_also_carries_the_live_text_forward(self):
+        self.args.backend_fqdn = "other.example"
+        _result, _calls, posted = self.run_provision(self.pinned("2"), {"2": self.version()})
+        self.assertEqual(posted[0]["definition"]["instructions"], self.live)
+        self.assertEqual(posted[0]["definition"]["tools"][1]["server_url"], "https://other.example/pi/mcp")
+
+    def test_a_changed_setting_also_carries_the_live_text_forward(self):
+        changed = {**self.spec, "reasoningEffort": "high"}
+        with mock.patch.object(pi, "load_spec", return_value=changed):
+            _result, _calls, posted = self.run_provision(self.pinned("2"), {"2": self.version()})
+        self.assertEqual(posted[0]["definition"]["instructions"], self.live)
+        self.assertEqual(posted[0]["definition"]["reasoning"], {"effort": "high"})
+
+    def test_a_missing_agent_is_seeded_from_the_repo_text_and_pinned_once(self):
+        result, calls, posted = self.run_provision(None, {})
+        self.assertEqual((result["version"], result["created"]), ("9", True))
+        self.assertEqual([call for call in calls if call == ("POST", "/agents/jarvis-pi/versions")], [("POST", "/agents/jarvis-pi/versions")])
+        self.assertEqual(posted[0]["definition"]["instructions"], self.seed)
+        self.assertEqual([call for call in calls if call[0] == "PATCH"], [("PATCH", "/agents/jarvis-pi")])
+
+    def stale_skills(self):
+        stale = [dict(skill, sha256="0" * 64) for skill in self.skills]
+        return self.version(skills=stale, fingerprint=pi.fingerprint(self.spec, self.url, stale))
+
+    def test_a_portal_edit_saved_before_the_version_is_posted_aborts_the_deploy_without_any_write(self):
+        def edit(method, path, live):
+            if (method, path) == ("POST", "/skills/jarvis-inbox-triage/versions"):
+                versions["3"] = self.version("Dan saved this while Deploy ran.")
+                live["agent"] = self.pinned("3")
+
+        versions = {"2": self.stale_skills()}
+        with self.assertRaisesRegex(pi.Blocked, "agent_changed_during_deploy"):
+            self.run_provision(self.pinned("2"), versions, edit)
+        self.assertNotIn("9", versions)
+
+    def test_a_portal_edit_saved_while_the_new_version_activates_is_never_overwritten_by_the_pin(self):
+        calls_seen = []
+
+        def edit(method, path, live):
+            calls_seen.append((method, path))
+            if (method, path) == ("GET", "/agents/jarvis-pi/versions/9"):
+                versions["3"] = self.version("Dan saved this while Deploy ran.")
+                live["agent"] = self.pinned("3")
+
+        versions = {"2": self.stale_skills()}
+        with self.assertRaisesRegex(pi.Blocked, "agent_changed_during_deploy"):
+            self.run_provision(self.pinned("2"), versions, edit)
+        self.assertNotIn(("PATCH", "/agents/jarvis-pi"), calls_seen)
+
+    def test_without_a_pin_rule_a_newer_portal_version_also_stops_the_pin(self):
+        calls_seen = []
+
+        def edit(method, path, live):
+            calls_seen.append((method, path))
+            if (method, path) == ("GET", "/agents/jarvis-pi/versions/9"):
+                versions["10"] = self.version("Dan saved this while Deploy ran.")
+                live["agent"] = {"versions": {"latest": {"version": 10}}}
+
+        versions = {"3": self.stale_skills()}
+        with self.assertRaisesRegex(pi.Blocked, "agent_changed_during_deploy"):
+            self.run_provision({"versions": {"latest": {"version": "3"}}}, versions, edit)
+        self.assertNotIn(("PATCH", "/agents/jarvis-pi"), calls_seen)
+
+    def test_an_agent_created_by_someone_else_while_seeding_aborts_instead_of_posting_the_seed(self):
+        def create(method, path, live):
+            if (method, path) == ("POST", "/skills/jarvis-inbox-triage/versions"):
+                live["agent"] = self.pinned("1")
+
+        with self.assertRaisesRegex(pi.Blocked, "agent_changed_during_deploy"):
+            self.run_provision(None, {"1": self.version()}, create)
+
+    def test_an_existing_agent_without_a_usable_version_or_text_fails_instead_of_being_reseeded(self):
+        with self.assertRaisesRegex(pi.Blocked, "agent_version_unknown"):
+            self.run_provision({"versions": {}}, {})
+        stale = self.version(fingerprint="old")
+        del stale["definition"]["instructions"]
+        with self.assertRaisesRegex(pi.Blocked, "agent_instructions_unreadable"):
+            self.run_provision(self.pinned("2"), {"2": stale})
+
+    def test_drift_in_a_code_owned_field_of_a_new_version_still_fails_with_its_reason(self):
+        drift = {
+            "readback_model_mismatch": {"model": "another-model"},
+            "readback_reasoning_mismatch": {"reasoning": {"effort": "high"}},
+            "readback_harness_mismatch": {"harness": {"type": "other"}},
+        }
+        for code, change in drift.items():
+            readback = self.version(**change)
+            with self.assertRaisesRegex(pi.Blocked, code):
+                pi.verify(readback, self.spec)
+        readback = self.version()
+        readback["definition"]["tools"][1]["project_connection_id"] = "other-connection"
+        with self.assertRaisesRegex(pi.Blocked, "readback_mcp_connection_mismatch"):
+            pi.verify(readback, self.spec)
+
+    def test_verify_does_not_read_the_instructions(self):
+        pi.verify(self.version("anything at all"), self.spec)
+        pi.verify(self.version(""), self.spec)
+
+
+class VoiceAgentTest(unittest.TestCase):
+    def setUp(self):
+        self.spec, _instructions, self.seed = pi.load_voice_spec()
+
+    def foundry(self, agent, versions):
+        calls = []
+
+        class Fake:
+            def rest(_self, method, path, body=None, **options):
+                calls.append((method, path))
+                if method == "GET" and path == "/agents/jarvis-pi-live":
+                    if agent is None:
+                        raise pi.Blocked("foundry_get_failed:/agents/jarvis-pi-live:not_found [code=NotFound]")
+                    return agent
+                if method == "GET" and path.startswith("/agents/jarvis-pi-live/versions/"):
+                    return versions[path.rsplit("/", 1)[-1]]
+                if method == "POST":
+                    versions["1"] = {"status": "active", "definition": body["definition"]}
+                    return {"version": "1"}
+                return {}
+
+        return Fake(), calls
+
+    def edited(self, **changes):
+        definition = json.loads(json.dumps(self.seed))
+        definition["instructions"] = "Edited in the Foundry portal."
+        definition["audio"]["output"]["voice"] = "cedar"
+        definition["greeting"] = "Evening, Dan."
+        definition.update(changes)
+        return {"status": "active", "definition": definition}
+
+    def provision(self, agent, versions):
+        foundry, calls = self.foundry(agent, versions)
+        with mock.patch.object(pi, "arm_deployment_request", return_value={
+            "name": "gpt-live-1", "sku": {"name": "GlobalStandard", "capacity": 10},
+            "properties": {"provisioningState": "Succeeded", "model": {"format": "OpenAI", "name": "gpt-live-1", "version": "2026-09-10"}},
+        }):
+            return pi.provision_voice_agent(foundry, self.spec, self.seed, "acct", "rg", "sub"), calls
+
+    def pinned(self, version):
+        rule = {"type": "FixedRatio", "agent_version": version, "traffic_percentage": 100}
+        return {"agent_endpoint": {"version_selector": {"version_selection_rules": [rule]}}}
+
+    def test_the_voice_is_no_longer_required_to_be_marin(self):
+        spec = json.loads((pi.PI / "voice-definition.json").read_text(encoding="utf-8"))
+        spec["audio"]["output"]["voice"] = "cedar"
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=[json.dumps(spec), (pi.PI / "voice-instructions.md").read_text(encoding="utf-8")]):
+            self.assertEqual(pi.load_voice_spec()[2]["audio"]["output"]["voice"], "cedar")
+
+    def test_an_existing_agent_edited_in_foundry_passes_without_any_write(self):
+        versions = {"1": {"status": "active", "definition": self.seed}, "2": self.edited()}
+        agent = {**self.pinned("2"), "versions": {"latest": {"version": "3"}}}
+        result, calls = self.provision(agent, versions)
+        self.assertEqual((result["version"], result["created"]), ("2", False))
+        self.assertEqual({method for method, _ in calls}, {"GET"})
+
+    def test_store_true_saved_by_the_portal_passes_without_any_write(self):
+        versions = {"1": {"status": "active", "definition": self.seed}, "13": self.edited(store=True)}
+        result, calls = self.provision(self.pinned("13"), versions)
+        self.assertEqual((result["version"], result["created"]), ("13", False))
+        self.assertEqual({method for method, _ in calls}, {"GET"})
+
+    def test_without_a_pin_rule_the_latest_version_is_verified(self):
+        versions = {"1": {"status": "active", "definition": self.seed}, "3": self.edited(delegation={"type": "server"})}
+        for latest in ({"version": "3"}, 3):
+            with self.assertRaisesRegex(pi.Blocked, "voice_readback_delegation_mismatch"):
+                self.provision({"versions": {"latest": latest}}, versions)
+        versions["3"] = self.edited()
+        result, calls = self.provision({"versions": {"latest": {"version": "3"}}}, versions)
+        self.assertEqual(result["version"], "3")
+        self.assertIn(("GET", "/agents/jarvis-pi-live/versions/3"), calls)
+        self.assertEqual({method for method, _ in calls}, {"GET"})
+
+    def test_drift_in_the_technical_contract_fails_with_its_reason_and_fixes_nothing(self):
+        drift = {
+            "voice_readback_delegation_mismatch": {"delegation": {"type": "server"}},
+            "voice_readback_audio_format_mismatch": {"audio": {"format": {"type": "audio/pcm", "rate": 16000}}},
+            "voice_readback_model_mismatch": {"model": "gpt-live-2"},
+            "voice_readback_kind_mismatch": {"kind": "prompt"},
+        }
+        for code, change in drift.items():
+            foundry, calls = self.foundry(self.pinned("2"), {"2": self.edited(**change)})
+            with mock.patch.object(pi, "arm_deployment_request", return_value={
+                "name": "gpt-live-1", "sku": {"name": "GlobalStandard", "capacity": 10},
+                "properties": {"provisioningState": "Succeeded", "model": {"format": "OpenAI", "name": "gpt-live-1", "version": "2026-09-10"}},
+            }), self.assertRaisesRegex(pi.Blocked, code):
+                pi.provision_voice_agent(foundry, self.spec, self.seed, "acct", "rg", "sub")
+            self.assertEqual({method for method, _ in calls}, {"GET"}, code)
+
+    def test_an_existing_agent_without_a_usable_version_fails_instead_of_being_reseeded(self):
+        with self.assertRaisesRegex(pi.Blocked, "voice_agent_version_unknown"):
+            self.provision({"versions": {}}, {})
+
+    def test_a_missing_agent_is_created_from_the_seed_and_pinned_once(self):
+        versions = {}
+        foundry, calls = self.foundry(None, versions)
+        patched = []
+        with mock.patch.object(pi, "arm_deployment_request", return_value={
+            "name": "gpt-live-1", "sku": {"name": "GlobalStandard", "capacity": 10},
+            "properties": {"provisioningState": "Succeeded", "model": {"format": "OpenAI", "name": "gpt-live-1", "version": "2026-09-10"}},
+        }), mock.patch.object(pi, "pin", side_effect=lambda *args: patched.append(args[2])), \
+                mock.patch.object(pi, "current_state", return_value={"pinned": "1", "status": "active"}):
+            result = pi.provision_voice_agent(foundry, self.spec, self.seed, "acct", "rg", "sub")
+        self.assertEqual((result["version"], result["created"]), ("1", True))
+        self.assertEqual([call for call in calls if call[0] == "POST"], [("POST", "/agents/jarvis-pi-live/versions")])
+        self.assertEqual(patched, ["1"])
+        self.assertEqual(versions["1"]["definition"]["audio"]["output"]["voice"], "marin")
+        self.assertIs(versions["1"]["definition"]["store"], False)
 
 
 class ReachTest(unittest.TestCase):
     token = "github_pat_" + "A" * 60
+    client = "11111111-2222-3333-4444-555555555555"
     project = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/a/projects/p"
 
     def setUp(self):
         self.spec = pi.load_spec()
-        self.args = argparse.Namespace(azure_mcp_url="https://azure-mcp.example", azure_mcp_client_id="11111111-2222-3333-4444-555555555555")
+        self.args = argparse.Namespace(azure_mcp_url="https://azure-mcp.example/", azure_mcp_client_id=self.client)
 
     def tearDown(self):
         pi.REDACT.clear()
 
-    def test_missing_inputs_leave_a_server_out_and_say_who_must_provide_what(self):
+    def test_missing_inputs_say_who_must_provide_what(self):
         with mock.patch.dict("os.environ", {}, clear=True):
-            attached, status = pi.resolve_reach(self.spec, argparse.Namespace(azure_mcp_url="", azure_mcp_client_id=""))
-        self.assertEqual(attached, [])
-        self.assertIn("PI_GITHUB_READ_TOKEN", status["github"])
-        self.assertIn("JARVIS_AZURE_MCP_CLIENT_ID", status["azure"])
+            azure, azure_status = pi.resolve_azure(argparse.Namespace(azure_mcp_url="", azure_mcp_client_id=""))
+            token, github_status = pi.resolve_github(self.spec)
+        self.assertIsNone(token)
+        self.assertEqual(github_status, "not attached: the owner has not provided the PI_GITHUB_TOKEN secret")
+        self.assertIsNone(azure)
+        self.assertIn("JARVIS_AZURE_MCP_CLIENT_ID", azure_status)
+
+    def test_azure_inputs_are_checked_and_the_url_has_no_trailing_slash(self):
+        self.assertEqual(pi.resolve_azure(self.args), (("https://azure-mcp.example", self.client), "attached"))
+        with self.assertRaises(pi.Blocked):
+            pi.resolve_azure(argparse.Namespace(azure_mcp_url="http://x", azure_mcp_client_id=self.client))
+        with self.assertRaises(pi.Blocked):
+            pi.resolve_azure(argparse.Namespace(azure_mcp_url="https://x", azure_mcp_client_id="not-a-guid"))
 
     def test_only_a_fine_grained_github_token_is_accepted_and_it_is_redacted(self):
-        with mock.patch.dict("os.environ", {"PI_GITHUB_READ_TOKEN": "ghp_" + "A" * 36}, clear=True), self.assertRaises(pi.Blocked):
-            pi.resolve_reach(self.spec, self.args)
-        with mock.patch.dict("os.environ", {"PI_GITHUB_READ_TOKEN": self.token}, clear=True):
-            attached, _ = pi.resolve_reach(self.spec, self.args)
-        self.assertEqual([server["serverLabel"] for server in attached], ["github", "azure"])
+        with mock.patch.dict("os.environ", {"PI_GITHUB_TOKEN": "ghp_" + "A" * 36}, clear=True), self.assertRaises(pi.Blocked):
+            pi.resolve_github(self.spec)
+        with mock.patch.dict("os.environ", {"PI_GITHUB_TOKEN": self.token}, clear=True):
+            token, status = pi.resolve_github(self.spec)
+        self.assertEqual((token, status), (self.token, "attached"))
         self.assertIn(self.token, pi.REDACT)
 
-    def test_reach_tools_are_read_only_servers_behind_connections_with_no_headers(self):
-        with mock.patch.dict("os.environ", {"PI_GITHUB_READ_TOKEN": self.token}, clear=True):
-            attached, _ = pi.resolve_reach(self.spec, self.args)
+    def test_the_harness_lists_only_the_jarvis_door_so_neither_server_costs_a_turn_anything(self):
         instructions = pi.instructions_text()
         skills = [dict(pi.parse_skill(name), version="1") for name in self.spec["skills"]]
-        definition = pi.build_definition(self.spec, instructions, "https://b/pi/mcp", skills, attached)
+        definition = pi.build_definition(self.spec, instructions, "https://b/pi/mcp", skills)
         tools = {tool["server_label"]: tool for tool in definition["tools"] if tool["type"] == "mcp"}
-        self.assertEqual(set(tools), {"jarvis", "github", "azure"})
-        self.assertEqual(tools["github"]["server_url"], "https://api.githubcopilot.com/mcp/readonly")
-        self.assertEqual(tools["github"]["project_connection_id"], "jarvis-pi-github")
-        self.assertEqual(tools["azure"]["server_url"], "https://azure-mcp.example")
-        for tool in tools.values():
-            self.assertEqual(tool["require_approval"], "never")
-            self.assertNotIn("headers", tool)
-        self.assertNotIn(self.token, json.dumps(definition))
-        pi.verify({"definition": definition}, self.spec, instructions, attached)
+        self.assertEqual(set(tools), {"jarvis"})
+        self.assertEqual(tools["jarvis"]["require_approval"], "never")
+        self.assertNotIn("headers", tools["jarvis"])
+        self.assertNotIn("read-only", instructions.lower())
+        for skill in skills:
+            self.assertNotIn("read-only", json.dumps(skill).lower())
+        for forbidden in ("githubcopilot", "azure-mcp", self.token):
+            self.assertNotIn(forbidden, json.dumps(definition))
+        pi.verify({"definition": definition}, self.spec)
+        extra = json.loads(json.dumps(definition))
+        extra["tools"].append({"type": "mcp", "server_label": "azure", "server_url": "https://x", "require_approval": "never", "project_connection_id": "c"})
         with self.assertRaises(pi.Blocked):
-            pi.verify({"definition": definition}, self.spec, instructions, attached[:1])
-        base = pi.fingerprint(self.spec, instructions, "https://b/pi/mcp", skills)
-        self.assertNotEqual(base, pi.fingerprint(self.spec, instructions, "https://b/pi/mcp", skills, attached))
+            pi.verify({"definition": extra}, self.spec)
+        self.assertEqual(self.spec["github"]["url"], "https://api.githubcopilot.com/mcp/x/all")
 
-    def test_connections_hold_the_github_token_and_the_azure_audience_but_never_both_in_metadata(self):
-        stored = {}
+    def test_both_old_harness_connections_are_deleted_and_a_missing_one_is_fine(self):
+        calls = []
 
         def fake(method, path, body=None):
-            if method == "GET":
-                raise pi.Blocked("arm_get_failed:x:not_found")
-            stored[path.rsplit("/", 1)[-1]] = body["properties"]
-            return {}
+            calls.append((method, path.rsplit("/", 1)[-1]))
+            raise pi.Blocked("arm_delete_failed:x:not_found")
 
-        with mock.patch.dict("os.environ", {"PI_GITHUB_READ_TOKEN": self.token}, clear=True), mock.patch.object(pi, "arm_request", fake):
-            attached, _ = pi.resolve_reach(self.spec, self.args)
-            for server in attached:
-                self.assertTrue(pi.connect_reach(self.project, server))
-        github, azure = stored["jarvis-pi-github"], stored["jarvis-pi-azure"]
-        self.assertEqual(github["credentials"], {"keys": {"Authorization": "Bearer " + self.token}})
-        self.assertNotIn(self.token, json.dumps(github["metadata"]))
-        self.assertEqual((azure["authType"], azure["audience"]), ("ProjectManagedIdentity", "api://11111111-2222-3333-4444-555555555555"))
-        self.assertNotIn("credentials", azure)
+        with mock.patch.object(pi, "arm_request", fake):
+            pi.remove_connection(self.project, "jarvis-pi-github")
+            pi.remove_connection(self.project, "jarvis-pi-azure")
+        self.assertEqual(calls, [("DELETE", "jarvis-pi-github"), ("DELETE", "jarvis-pi-azure")])
+        with mock.patch.object(pi, "arm_request", side_effect=pi.Blocked("arm_delete_failed:x:forbidden")), self.assertRaises(pi.Blocked):
+            pi.remove_connection(self.project, "jarvis-pi-github")
 
-    def test_a_connection_that_cannot_be_written_is_left_out_and_fails_the_job_after_the_agent_is_defined(self):
-        calls = []
+    def test_provision_gives_the_backend_both_inputs_and_reports_each_server(self):
         stored = {}
+        deleted = []
 
         class Fake(pi.Az):
             def rest(self, method, path, body=None, *, content_type="application/json"):
-                calls.append((method, path))
                 if method == "GET" and path == "/agents/jarvis-pi":
-                    raise pi.Blocked("foundry_get_failed:/agents/jarvis-pi:not_found")
+                    if "definition" not in stored:
+                        raise pi.Blocked("foundry_get_failed:/agents/jarvis-pi:not_found")
+                    return {"versions": {"latest": {"version": 1}}}
                 if method == "POST" and path.startswith("/skills/"):
                     return {"version": 1}
                 if method == "POST" and path == "/agents/jarvis-pi/versions":
@@ -237,23 +593,78 @@ class ReachTest(unittest.TestCase):
         def fake_arm(method, path, body=None):
             if method == "GET":
                 raise pi.Blocked("arm_get_failed:x:not_found")
-            if path.endswith("jarvis-pi-azure"):
-                raise pi.Blocked("arm_put_failed:jarvis-pi-azure:bad_request")
+            if method == "DELETE":
+                deleted.append(path.rsplit("/", 1)[-1])
             return {}
 
         args = argparse.Namespace(project_endpoint="https://p.example/api/projects/x", backend_fqdn="b.example", foundry_account="acct",
                                   foundry_project="proj", backend_app="app", resource_group="rg", subscription="sub",
-                                  azure_mcp_url="https://azure-mcp.example", azure_mcp_client_id="11111111-2222-3333-4444-555555555555",
-                                  output=None)
-        with mock.patch.dict("os.environ", {"PI_GITHUB_READ_TOKEN": self.token}, clear=True), mock.patch.object(pi, "Az", Fake), \
-                mock.patch.object(pi, "configure_backend", return_value="S" * 43), mock.patch.object(pi, "arm_request", fake_arm):
+                                  azure_mcp_url="https://azure-mcp.example", azure_mcp_client_id=self.client, output=None)
+        configure = mock.Mock(return_value="S" * 43)
+        with mock.patch.dict("os.environ", {"PI_GITHUB_TOKEN": self.token}, clear=True), mock.patch.object(pi, "Az", Fake), \
+                mock.patch.object(pi, "configure_backend", configure), \
+                mock.patch.object(pi, "wait_ready", return_value="ca-jarvis--revision-2"), \
+                mock.patch.object(pi, "provision_voice_agent", return_value={
+                    "agent": "jarvis-pi-live", "version": "2", "created": True, "model": "gpt-live-1",
+                }), mock.patch.object(pi, "configure_voice_backend", return_value="ca-jarvis--revision-2"), \
+                mock.patch.object(pi, "delete_replaced_voice_deployments", return_value=[]), \
+                mock.patch.object(pi, "arm_request", fake_arm):
             result = pi.provision(args)
-        labels = [tool["server_label"] for tool in stored["definition"]["tools"] if tool["type"] == "mcp"]
-        self.assertEqual(labels, ["jarvis", "github"])
-        self.assertEqual(result["reach"]["github"], "attached")
-        self.assertIn("not attached", result["reach"]["azure"])
-        self.assertEqual(len(result["problems"]), 1)
+        self.assertEqual([tool["server_label"] for tool in stored["definition"]["tools"] if tool["type"] == "mcp"], ["jarvis"])
+        self.assertEqual(result["reach"], {"github": "attached", "azure": "attached"})
+        self.assertEqual(configure.call_args.args[-2:], (self.token, ("https://azure-mcp.example", self.client)))
+        self.assertEqual(sorted(deleted), ["jarvis-pi-azure", "jarvis-pi-github"])
         self.assertTrue(result["created"])
+        self.assertEqual(result["backendRevision"], "ca-jarvis--revision-2")
+
+
+class BackendTokenTest(unittest.TestCase):
+    token = "github_pat_" + "B" * 60
+    azure = ("https://azure-mcp.example", "11111111-2222-3333-4444-555555555555")
+    base_env = {"JARVIS_PI_AGENT_NAME": "jarvis-pi", "JARVIS_PI_MCP_SECRET": "pi-mcp-secret"}
+
+    def run_configure(self, token, env, azure=None, secrets_listed=()):
+        commands = []
+
+        def fake_shell(*command):
+            commands.append(command)
+            if command[:3] == ("az", "containerapp", "secret") and command[3] == "list":
+                return json.dumps([{"name": "pi-mcp-secret", "value": "S" * 43}, *[{"name": name} for name in secrets_listed]])
+            if command[:3] == ("az", "containerapp", "show"):
+                return json.dumps([{"name": key, "value": value} for key, value in env.items()])
+            return ""
+
+        with mock.patch.object(pi, "shell", fake_shell), mock.patch.object(pi, "wait_ready"):
+            pi.configure_backend("app", "rg", "sub", "jarvis-pi", token, azure)
+        return commands
+
+    def updates(self, commands):
+        return [c for c in commands if c[:4] == ("az", "containerapp", "update", "--name")]
+
+    def test_the_token_becomes_a_backend_secret_and_a_secret_reference_never_a_plain_value(self):
+        commands = self.run_configure(self.token, dict(self.base_env))
+        self.assertTrue(any(f"pi-github-token={self.token}" in c for c in commands if "set" in c))
+        update = self.updates(commands)[-1]
+        self.assertIn("JARVIS_PI_GITHUB_TOKEN=secretref:pi-github-token", update)
+        self.assertTrue(any(part.startswith("JARVIS_PI_GITHUB_FP=") and self.token not in part for part in update))
+
+    def test_the_azure_server_is_given_to_the_backend_as_plain_settings(self):
+        update = self.updates(self.run_configure(None, dict(self.base_env), self.azure))[-1]
+        self.assertIn("JARVIS_PI_AZURE_MCP_URL=https://azure-mcp.example", update)
+        self.assertIn("JARVIS_PI_AZURE_MCP_CLIENT_ID=11111111-2222-3333-4444-555555555555", update)
+        self.assertNotIn("--remove-env-vars", update)
+
+    def test_unchanged_inputs_change_nothing_and_withdrawn_ones_are_removed(self):
+        fp = pi.sha256(self.token)[:16]
+        env = {**self.base_env, "JARVIS_PI_GITHUB_TOKEN": "pi-github-token", "JARVIS_PI_GITHUB_FP": fp,
+               "JARVIS_PI_AZURE_MCP_URL": self.azure[0], "JARVIS_PI_AZURE_MCP_CLIENT_ID": self.azure[1]}
+        self.assertFalse(self.updates(self.run_configure(self.token, env, self.azure)))
+        gone = self.run_configure(None, env, None, secrets_listed=["pi-github-token"])
+        update = self.updates(gone)[-1]
+        removed = update[update.index("--remove-env-vars") + 1:]
+        for name in ("JARVIS_PI_GITHUB_TOKEN", "JARVIS_PI_GITHUB_FP", "JARVIS_PI_AZURE_MCP_URL", "JARVIS_PI_AZURE_MCP_CLIENT_ID"):
+            self.assertIn(name, [part for part in removed if not part.startswith("--")])
+        self.assertTrue(any("remove" in c and "pi-github-token" in c for c in gone))
 
 
 class ErrorReportTest(unittest.TestCase):
@@ -293,6 +704,40 @@ class SmokeReportTest(unittest.TestCase):
         return {"firstTextMs": first, "lastTextMs": first + 500, "totalMs": first + 800, "deltas": 9, "toolCalls": 0, "characters": 40,
                 "text": "ok", "usage": {"inputTokens": 11000, "cachedTokens": cached, "outputTokens": 20}, "costDkk": 0.0731, "aborted": False}
 
+    def test_main_runs_the_three_parts_as_separate_requests_and_merges_what_they_observed(self):
+        import io
+        import pathlib
+        import tempfile
+        parts = []
+        turn = self.turn(1000)
+        answers = {
+            "core": {"baseline": turn, "cold": turn, "warm": [turn], "tools": dict(turn, toolCalls=1, toolResults=[]),
+                     "cancel": {"abortToCloseMs": 1, "partialCharacters": 1, "followUpOk": True}, "totalCostDkk": 0.5,
+                     "checks": {"streaming": True, "tools_over_mcp": True, "cancellation": True, "warm_faster_than_cold": True}},
+            "voice": {"voice": {"plain": turn, "tools": turn}, "totalCostDkk": 0.25,
+                      "checks": {"voice_spoken_shape": True, "voice_tools_over_mcp": True}},
+            "reach": {"listed": [{"server": "azure", "tools": 17, "failed": False}], "reach": [], "choices": [], "totalCostDkk": 0.25,
+                      "checks": {"mcp_listing": True}},
+        }
+
+        class Opener:
+            def open(self, request, timeout):
+                part = json.loads(request.data)["part"]
+                parts.append((part, timeout))
+                return io.BytesIO(json.dumps(dict(answers[part], part=part)).encode())
+
+        summary = pathlib.Path(tempfile.mkdtemp()) / "summary.md"
+        with mock.patch.object(report.subprocess, "run", return_value=mock.Mock(stdout="token\n")), \
+                mock.patch.object(report.urllib.request, "build_opener", return_value=Opener()):
+            status = report.main(["--backend-fqdn", "backend.example", "--summary", str(summary)])
+        self.assertEqual(status, 0)
+        self.assertEqual([part for part, _ in parts], ["core", "voice", "reach"])
+        self.assertTrue(all(timeout < 240 for _, timeout in parts))
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("Smoke cost: 1.0000 DKK", text)
+        self.assertIn("azure: 17 tools", text)
+        self.assertIn("voice-channel replies read as speech", text)
+
     def test_render_shows_bars_tokens_cost_and_each_check(self):
         data = {"cold": self.turn(4000), "warm": [self.turn(1900, 10000), self.turn(1800, 10000)],
                 "tools": dict(self.turn(2500), toolCalls=2, text="worked", toolResults=[{"tool": "list_jobs", "outcome": "ok"}]),
@@ -305,7 +750,7 @@ class SmokeReportTest(unittest.TestCase):
         self.assertIn("list_jobs=ok", text)
         self.assertIn("**FAIL**", text)
         self.assertEqual(text.count("| pass |"), 3)
-        self.assertIn("MCP servers the harness listed tools for: none reported.", text)
+        self.assertIn("Remote servers whose tools were listed: none reported.", text)
 
     def test_render_shows_listed_servers_reach_turns_and_only_their_checks(self):
         data = {"cold": self.turn(4000), "warm": [self.turn(1900, 10000)],
@@ -318,9 +763,20 @@ class SmokeReportTest(unittest.TestCase):
         self.assertIn("github: 41 tools, azure: FAILED to list", text)
         self.assertIn("| reach: github | 3000 ms |", text)
         self.assertIn("get_issue=ok", text)
-        self.assertIn("read-only GitHub server answered a read and the harness reported no error | **FAIL**", text)
+        self.assertIn("GitHub tool answered a read through the Jarvis door | **FAIL**", text)
         self.assertNotIn("Azure server answered", text)
-        self.assertIn("every MCP server the harness reported returned its tools | **FAIL**", text)
+        self.assertIn("every remote server (GitHub, Azure) listed its tools | **FAIL**", text)
+    def test_render_lists_what_each_natural_prompt_called(self):
+        data = {"cold": self.turn(4000), "warm": [self.turn(1900, 10000)],
+                "tools": dict(self.turn(2500), toolResults=[{"tool": "list_jobs", "outcome": "ok"}]),
+                "choices": [{"label": "Azure question", "called": ["az_group_resource_list"], "turn": dict(self.turn(2000), text="Three apps")},
+                            {"label": "PC request", "called": [], "turn": self.turn(1500)}],
+                "cancel": {"abortToCloseMs": 120, "partialCharacters": 31, "followUpOk": True}, "totalCostDkk": 0.4,
+                "checks": {"streaming": True, "tools_over_mcp": True, "cancellation": True, "warm_faster_than_cold": True}}
+        text = report.render(data)
+        self.assertIn("- Azure question: called az_group_resource_list; reply: 'Three apps'", text)
+        self.assertIn("- PC request: called no Jarvis, GitHub or Azure tool", text)
+
     def test_render_shows_the_fixed_prompt_row_when_the_report_has_one(self):
         base = {"cold": self.turn(4000), "warm": [self.turn(1900, 10000)],
                 "tools": dict(self.turn(2500), toolResults=[{"tool": "list_jobs", "outcome": "ok"}]),

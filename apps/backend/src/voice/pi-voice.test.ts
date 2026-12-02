@@ -1,9 +1,8 @@
+import { failureCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
 import { PiGatewayError } from '../pi/errors.js';
-import { createRealtimeSessionUpdate } from './realtime.js';
-import { createPiVoiceTurns, type PiVoiceAgent, type PiVoiceTurnLog } from './pi-voice.js';
-import { createToolRegistry } from '../core/tool-registry.js';
+import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS, type PiVoiceAgent, type PiVoiceTurnLog } from './pi-voice.js';
 
 const turn = { text: 'what is next', messageId: '42', sessionId: '7', startedAt: 0 };
 
@@ -29,12 +28,41 @@ describe('PI voice turns', () => {
     const inputs: ConversationAgentInput[] = [];
     const agent: PiVoiceAgent = { async *stream(input) { inputs.push(input); yield 'Two meetings today.'; } };
     const { turns, spoken, logs, busy, settled } = setup(agent);
+    const before = performance.now();
     turns.start({ ...turn, proactiveContext: 'Jarvis told Dan about a build.' });
+    const after = performance.now();
     await settled();
-    expect(inputs).toEqual([{ messageId: '42', sessionId: '7', text: 'what is next', channel: 'voice', proactiveContext: 'Jarvis told Dan about a build.' }]);
+    expect(inputs).toEqual([{
+      messageId: '42', requestId: expect.stringMatching(/^[a-f0-9-]{36}$/u), sessionId: '7', text: 'what is next', channel: 'voice',
+      proactiveContext: 'Jarvis told Dan about a build.', onTurnDeadline: expect.any(Function), deadlineAt: expect.any(Number),
+    }]);
+    expect(inputs[0]!.deadlineAt).toBeGreaterThanOrEqual(before + PI_VOICE_TURN_DEADLINE_MS);
+    expect(inputs[0]!.deadlineAt).toBeLessThanOrEqual(after + PI_VOICE_TURN_DEADLINE_MS);
     expect(spoken).toEqual(['Two meetings today.']);
-    expect(logs).toEqual([{ outcome: 'ok', transcriptToFirstTextMs: 100, transcriptToDoneMs: 100, acknowledged: false }]);
+    expect(logs).toEqual([{ reqId: inputs[0]!.requestId, outcome: 'ok', transcriptToFirstTextMs: 100, transcriptToDoneMs: 100, acknowledged: false }]);
     expect(busy).toEqual([true, false]);
+  });
+
+  it('speaks the PI result on the matching client delegation', async () => {
+    const spoken: Array<{ text: string; delegationId?: string }> = [];
+    const agent = replying('  Authoritative PI result.  ');
+    const session = new AbortController();
+    const turns = createPiVoiceTurns({
+      agent,
+      signal: session.signal,
+      speak: (text, delegationId) => spoken.push({ text, ...(delegationId ? { delegationId } : {}) }),
+      busy: () => undefined,
+      log: () => undefined,
+      now: () => 100,
+    });
+
+    turns.start({ ...turn, delegationId: 'delegate-7' });
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    expect(spoken).toEqual([{
+      text: 'Authoritative PI result.',
+      delegationId: 'delegate-7',
+    }]);
   });
 
   it('speaks the note before a tool call at once and the answer after it, without repeating the note', async () => {
@@ -59,13 +87,13 @@ describe('PI voice turns', () => {
     expect(spoken).toEqual(['One moment.', `${long}Done.`.trim()]);
   });
 
-  it('says a failure plainly and never runs another engine', async () => {
+  it('says a failure in one short plain sentence and never runs another engine', async () => {
     // eslint-disable-next-line require-yield
-    const agent: PiVoiceAgent = { async *stream() { throw new PiGatewayError('pi_unavailable', 'PI could not reach Foundry. No other engine was used.'); } };
+    const agent: PiVoiceAgent = { async *stream() { throw new PiGatewayError('pi_unavailable', 'unreachable', { detail: 'connect_failed' }); } };
     const { turns, spoken, logs, settled } = setup(agent);
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual(['PI could not reach Foundry. No other engine was used.']);
+    expect(spoken).toEqual([failureCopy.unreachable.voice]);
     expect(logs[0]).toMatchObject({ outcome: 'failed' });
   });
 
@@ -75,18 +103,18 @@ describe('PI voice turns', () => {
     const { turns, spoken, settled } = setup(agent);
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual(['PI could not answer that. No other engine was used.']);
+    expect(spoken).toEqual([failureCopy.cut_off.voice]);
   });
 
   it('treats an empty answer as a failure instead of speaking silence', async () => {
     const { turns, spoken, logs, settled } = setup(replying('  '));
     turns.start(turn);
     await settled();
-    expect(spoken).toEqual(['PI sent no answer. No other engine was used.']);
+    expect(spoken).toEqual([failureCopy.no_reply.voice]);
     expect(logs[0]).toMatchObject({ outcome: 'failed' });
   });
 
-  it('stops a turn at the deadline and says an action may have completed', async () => {
+  it('stops a turn at the deadline and says so in one sentence', async () => {
     const agent: PiVoiceAgent = {
       async *stream(_input, _authorization, signal) {
         await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
@@ -96,7 +124,7 @@ describe('PI voice turns', () => {
     const { turns, spoken, logs, settled } = setup(agent, { deadlineMs: 5 });
     turns.start(turn);
     await settled();
-    expect(spoken[0]).toContain('An action may already have completed');
+    expect(spoken).toEqual([failureCopy.took_too_long.voice]);
     expect(logs[0]).toMatchObject({ outcome: 'timeout' });
   });
 
@@ -122,29 +150,7 @@ describe('PI voice turns', () => {
     expect(busy).toEqual([true, true, false]);
   });
 
-  it('runs the new turn only after the cancelled one has released the conversation', async () => {
-    const events: string[] = [];
-    const agent: PiVoiceAgent = {
-      async *stream(input, _authorization, signal) {
-        events.push(`start ${input.text}`);
-        if (input.text === 'first') {
-          await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
-          await new Promise(resolve => setTimeout(resolve, 5));
-          events.push('first released');
-          throw signal.reason;
-        }
-        yield 'ok';
-      },
-    };
-    const { turns, settled } = setup(agent);
-    turns.start({ ...turn, text: 'first' });
-    await new Promise(resolve => setTimeout(resolve, 1));
-    turns.start({ ...turn, text: 'second' });
-    await settled();
-    expect(events).toEqual(['start first', 'first released', 'start second']);
-  });
-
-  it('says nothing more when Dan starts speaking while PI is still working', async () => {
+  it('says nothing more when the relay explicitly stops the turn', async () => {
     let aborted = false;
     const agent: PiVoiceAgent = {
       async *stream(_input, _authorization, signal) {
@@ -160,7 +166,7 @@ describe('PI voice turns', () => {
     await settled();
     expect(aborted).toBe(true);
     expect(spoken).toEqual([]);
-    expect(logs[0]).toMatchObject({ outcome: 'superseded' });
+    expect(logs[0]).toMatchObject({ outcome: 'cancelled' });
   });
 
   it('says nothing when the voice session ends mid-turn', async () => {
@@ -186,16 +192,5 @@ describe('PI voice turns', () => {
     await settled();
     expect(warmed).toBe(1);
     expect(spoken).toEqual([]);
-  });
-});
-
-describe('Voice Live session on the PI engine', () => {
-  it('has no tools and no catalogue text, only the speech-layer instructions', () => {
-    const update = createRealtimeSessionUpdate(createToolRegistry([]), undefined, undefined, [], undefined, undefined, undefined, 'full', undefined, 'pi');
-    expect(update.session).not.toHaveProperty('tools');
-    expect(update.session).not.toHaveProperty('tool_choice');
-    expect(update.session.instructions).toContain('You are only the voice of Jarvis');
-    expect(update.session.instructions).not.toContain('find_tools');
-    expect(update.session.turn_detection.create_response).toBe(false);
   });
 });

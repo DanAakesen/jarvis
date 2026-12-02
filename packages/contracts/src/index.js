@@ -1,7 +1,31 @@
 export { healthViewIds, healthModuleId, healthContractVersion } from './health.js';
 export { healthQuerySources, healthQuerySourcesV1, healthQuerySourcesV2, healthQuerySourcesV3, healthQuerySourcesV5, healthQuerySourcesV6, healthQuerySourcesV6WithoutTrainingTargets, healthCapabilitiesVersion, healthCapabilitiesAccept, healthQuerySchema, isHealthQuery } from './health.js';
 export { vaultMirrorStatusSchema, vaultMirrorStatusViewSchema } from './vault-mirror.js';
+export { failureCopy, clientFailureCopy } from './failure-copy.js';
+import {
+  createChatBlockInputSchema, createChatBlockValidator,
+} from './chat-blocks.js';
+export {
+  chatBlockVersion, chatBlockTypes, chatBlockForecastSymbols, chatBlockChartKinds, chatBlockViewRenderers,
+  chatBlockLimits,
+} from './chat-blocks.js';
 
+import { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView } from './apple-maps.js';
+export { appleMapsQuerySchema, appleMapsViewSchema, isAppleMapsQuery, isAppleMapsView };
+export const appearanceSurfaceKeys = Object.freeze(['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda']);
+// Orb presets change the primary accent and app icon. The secondary accent is an independent preference.
+export const appearanceOrbPresets = Object.freeze([
+  { id: 'orange', label: 'Orange', primary: '#FFB45C' },
+  { id: 'red', label: 'Red', primary: '#FF0000' },
+  { id: 'teal', label: 'Teal', primary: '#14CBA5' },
+  { id: 'violet', label: 'Violet', primary: '#AA65F4' },
+]);
+export const appearanceDefaults = Object.freeze({
+  theme: 'light', accent: '#FFB45C', 'accent-secondary': '#52DCFA', 'card-glow': 'primary',
+  'card-glow-color': '#FFB45C', gradient: 50, frost: 20, glass: 65,
+  'app-icon': 'orange', 'opening-screen': true, 'background-motion': true,
+  background: 'living-aurora', glow: 1, motion: 'full', radius: 18, density: 'comfortable',
+});
 export const generatedViewVersion = 1;
 export const systemSmokeCheckIds = Object.freeze([
   'google', 'github_app', 'vault', 'foundry.embeddings', 'research', 'pc_bridge', 'agent_contract',
@@ -9,11 +33,11 @@ export const systemSmokeCheckIds = Object.freeze([
   'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ]);
 export const modelRoles = Object.freeze([
-  'chat', 'vision', 'research', 'voice', 'transcription', 'embedding', 'codex', 'copilot',
+  'chat', 'vision', 'research', 'voice', 'embedding', 'codex', 'copilot',
 ]);
 export const reasoningEfforts = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 export const modelCapabilities = Object.freeze([
-  'chat', 'responses', 'realtime', 'transcription', 'embeddings', 'image',
+  'chat', 'responses', 'realtime', 'embeddings', 'image',
 ]);
 export const clipboardTextMaxBytes = 20 * 1024;
 
@@ -30,18 +54,6 @@ export function isClipboardWriteResult(value) {
   return isObject(value) && Object.keys(value).length === 1 && value.written === true;
 }
 
-export const voiceTuningSettingsBounds = Object.freeze({
-  maxSpokenReplyTokens: Object.freeze({ minimum: 1, maximum: 4_096 }),
-});
-export const voiceTuningSettingsSchema = Object.freeze({
-  type: 'object',
-  minProperties: 1,
-  additionalProperties: false,
-  properties: Object.freeze({
-    bargeInEnabled: Object.freeze({ type: 'boolean' }),
-    maxSpokenReplyTokens: Object.freeze({ type: 'integer', ...voiceTuningSettingsBounds.maxSpokenReplyTokens }),
-  }),
-});
 export const researchDepths = Object.freeze(['quick', 'standard', 'deep']);
 export const researchSettingsBounds = Object.freeze({
   maxSources: Object.freeze({ minimum: 1, maximum: 50 }),
@@ -127,6 +139,16 @@ export const homeLocationSettingsSchema = Object.freeze({
         Object.freeze({ type: 'null' }),
       ]),
     }),
+    observedAt: Object.freeze({
+      anyOf: Object.freeze([
+        Object.freeze({ type: 'string', format: 'date-time' }),
+        Object.freeze({ type: 'null' }),
+      ]),
+    }),
+    permission: Object.freeze({
+      type: 'string',
+      enum: ['unknown', 'not_determined', 'granted', 'denied', 'restricted'],
+    }),
   }),
 });
 export function isModelCatalogue(value) {
@@ -157,7 +179,7 @@ export function isModelCatalogue(value) {
 
 export const generatedViewRenderers = Object.freeze([
   'table', 'list', 'detail', 'text', 'timeline', 'chart', 'task-card', 'status', 'image', 'html-app',
-  'knowledge-graph', 'code',
+  'knowledge-graph', 'code', 'map',
 ]);
 export const generatedViewActionTypes = Object.freeze(['open-route', 'open-link', 'call-tool', 'window']);
 
@@ -375,6 +397,7 @@ export const webResearchResultSchema = Object.freeze(object({
 }));
 const cell = { anyOf: [string(2_000), { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
 const dataSchemas = {
+  map: appleMapsViewSchema,
   table: object({
     columns: array(string(80, 1), 20, 1),
     rows: array(array(cell, 20), rowLimit),
@@ -451,6 +474,9 @@ export const generatedViewSchema = Object.freeze({
   }, ['version', 'title', 'renderer', 'source', 'data'])),
 });
 
+// Map views carry a lookup already performed on the phone. Only apple_maps produces them.
+const modelViewSchema = { oneOf: generatedViewSchema.oneOf.filter(view => view.properties.renderer.const !== 'map') };
+
 const workspaceCommandId = {
   ...string(128, 1),
   pattern: '^[A-Za-z0-9_-]{1,128}$',
@@ -504,7 +530,11 @@ export const workspaceDeviceKinds = Object.freeze(['desktop', 'phone', 'tablet']
 export const workspaceCommandTargets = Object.freeze(['active', 'desktop', 'phone', 'all']);
 
 function isWorkspaceDevice(value) {
-  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label'].includes(key)) &&
+  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation'].includes(key)) &&
+    (value.preciseLocation === undefined || (value.kind === 'phone' && value.preciseLocation === true)) &&
+    (value.appleMapsNearest === undefined || (value.appleMaps === true && value.appleMapsNearest === true)) &&
+    (value.appleMapsNearby === undefined || (value.appleMaps === true && value.appleMapsNearby === true)) &&
+    (value.appleMaps === undefined || (value.kind === 'phone' && value.appleMaps === true)) &&
     workspaceDeviceKinds.includes(value.kind) &&
     (value.label === undefined || boundedString(value.label, 60, 1));
 }
@@ -539,7 +569,7 @@ export const workspaceCommandSchema = Object.freeze({
   properties: {
     commandId: workspaceCommandId,
     target: { enum: workspaceCommandTargets },
-    operation: { type: 'string', enum: ['create', 'update', 'show', 'close', 'minimise', 'restore', 'focus', 'move', 'resize', 'layout', 'context-panel', 'navigate', 'conversation', 'session', 'place', 'arrange', 'minimise-all', 'restore-all', 'close-all', 'pin', 'unpin'] },
+    operation: { type: 'string', enum: ['create', 'update', 'show', 'close', 'minimise', 'restore', 'focus', 'move', 'resize', 'layout', 'context-panel', 'navigate', 'conversation', 'session', 'voice-window', 'place', 'arrange', 'minimise-all', 'restore-all', 'close-all', 'pin', 'unpin'] },
     page: { type: 'string', enum: [...workspaceNavigationPages] },
     section: { type: 'string', enum: [...workspaceSettingsSections] },
     taskId: { type: 'string', pattern: '^[1-9][0-9]{0,18}$', maxLength: 19 },
@@ -548,14 +578,14 @@ export const workspaceCommandSchema = Object.freeze({
     region: { enum: workspaceWindowRegions },
     layout: { enum: workspaceArrangeLayouts },
     viewIds: { type: 'array', minItems: 1, maxItems: 8, items: workspaceViewIdSchema, uniqueItems: true },
-    view: generatedViewSchema,
+    view: modelViewSchema,
     x: { type: 'number', minimum: 0, maximum: 1 },
     y: { type: 'number', minimum: 0, maximum: 1 },
     width: { type: 'number', minimum: 0.32, maximum: 0.92 },
     height: { type: 'number', minimum: 0.34, maximum: 0.92 },
     arrangement: { enum: ['tiled', 'layered'] },
-    action: { enum: ['open', 'close', 'toggle', 'show', 'hide', 'language', 'voice', 'camera'] },
-    value: { type: 'string', enum: ['da', 'en', 'end', 'front', 'rear', 'off'] },
+    action: { enum: ['open', 'close', 'toggle', 'show', 'hide', 'voice', 'camera', 'previous', 'next'] },
+    value: { type: 'string', enum: ['end', 'front', 'rear', 'off'] },
   },
   required: ['commandId', 'operation'],
   additionalProperties: false,
@@ -737,6 +767,8 @@ function validData(renderer, data, trustedBlobHost) {
               boundedString(detail.label, 100, 1) && boundedString(detail.value, 2_000)))) &&
           (item.action === undefined || (isObject(item.action) &&
             ['open-route', 'open-link'].includes(item.action.type) && validAction(item.action))));
+    case 'map':
+      return isAppleMapsView(data);
     case 'detail':
       return Object.keys(data).every((key) => key === 'fields') && Array.isArray(data.fields) &&
         data.fields.length <= 100 && data.fields.every((field) => isObject(field) &&
@@ -840,6 +872,9 @@ export function isGeneratedView(value, options = {}) {
       !value.actions.every((action) => validAction(action, options.registeredTools))))) return false;
   return true;
 }
+
+export const chatBlockInputSchema = createChatBlockInputSchema(modelViewSchema);
+export const isChatBlock = createChatBlockValidator(isGeneratedView);
 
 export function isWebResearchResult(value) {
   if (!isObject(value) ||
@@ -1007,6 +1042,14 @@ export function isWorkspaceCommand(value, options = {}) {
   const hasOnly = (...keys) => Object.keys(value).every((key) => ['commandId', 'operation', 'target', ...keys].includes(key));
   if (value.target !== undefined && !workspaceCommandTargets.includes(value.target)) return false;
   switch (value.operation) {
+    case 'current-location':
+      return hasOnly() && value.target === 'phone';
+    case 'apple-maps': {
+      const keys = Object.keys(appleMapsQuerySchema.properties);
+      const query = Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+      return hasOnly('speakResult', ...keys) && value.target === 'phone' &&
+        (value.speakResult === undefined || typeof value.speakResult === 'boolean') && isAppleMapsQuery(query);
+    }
     case 'navigate':
       return hasOnly('page', 'section', 'taskId', 'issueNumber') && workspaceNavigationPages.includes(value.page) &&
         (value.section === undefined ||
@@ -1014,6 +1057,9 @@ export function isWorkspaceCommand(value, options = {}) {
         (value.taskId === undefined || value.page === 'factory' && isTaskEventId(value.taskId)) &&
         (value.issueNumber === undefined ||
           value.page === 'factory' && Number.isSafeInteger(value.issueNumber) && value.issueNumber > 0);
+    case 'voice-window':
+      return hasOnly('action') && (value.target === undefined || value.target === 'phone') &&
+        ['previous', 'next', 'close'].includes(value.action);
     case 'conversation':
       return hasOnly('action') && ['show', 'hide'].includes(value.action);
     case 'session':
@@ -1091,6 +1137,7 @@ const workspaceOperationShapes = Object.freeze({
   layout: operationShape(['arrangement']),
   'context-panel': operationShape(['action', 'view'], ['action']),
   navigate: operationShape(['page', 'section', 'taskId', 'issueNumber'], ['page']),
+  'voice-window': operationShape(['action']),
   conversation: operationShape(['action']),
   session: operationShape(['action', 'value']),
   place: operationShape(['viewId', 'region']),
@@ -1102,7 +1149,7 @@ const workspaceOperationShapes = Object.freeze({
   unpin: operationShape(['viewId']),
 });
 const workspaceActionValues = Object.freeze({
-  conversation: ['show', 'hide'], session: ['language', 'voice', 'camera'], 'context-panel': ['open', 'close', 'toggle'],
+  'voice-window': ['previous', 'next', 'close'], conversation: ['show', 'hide'], session: ['voice', 'camera'], 'context-panel': ['open', 'close', 'toggle'],
 });
 const workspaceSessionValues = Object.freeze({ voice: ['end'], camera: ['front', 'rear', 'off'] });
 const generatedViewKeys = Object.freeze(['version', 'title', 'renderer', 'source', 'data', 'actions']);
@@ -1110,6 +1157,7 @@ const generatedSourceKeys = Object.freeze(['id', 'status', 'updatedAt', 'reason'
 const generatedViewExample =
   '{"version":1,"title":"...","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"..."}]}}';
 const generatedDataShapes = Object.freeze({
+  map: { example: 'Use apple_maps for a result from the iPhone.', keys: Object.keys(appleMapsViewSchema.properties), required: appleMapsViewSchema.required },
   table: { example: '{"columns":["A","B"],"rows":[["x","y"]]}', keys: ['columns', 'rows'], required: ['columns', 'rows'] },
   list: { example: '{"items":[{"title":"..."}]}', keys: ['items'], required: ['items'] },
   detail: { example: '{"fields":[{"label":"...","value":"..."}]}', keys: ['fields'], required: ['fields'] },
@@ -1363,6 +1411,9 @@ function generatedDataProblems(renderer, data, options, problems) {
           generatedListItemProblems(item, `${path}.items[${index}]`, problems, options));
       }
       break;
+    case 'map':
+      if (!isAppleMapsView(data)) addWorkspaceProblem(problems, path, 'must contain a valid Apple Maps result');
+      break;
     case 'detail':
       if (collection('fields', 100, 'fields')) {
         eachWorkspaceItem(data.fields, problems, (field, index) =>
@@ -1541,6 +1592,8 @@ export function workspaceCommandProblems(value, options = {}) {
   }
   if (value.target !== undefined && !workspaceCommandTargets.includes(value.target)) {
     addWorkspaceProblem(problems, 'target', `must be one of ${listText(workspaceCommandTargets)}`);
+  } else if (value.operation === 'voice-window' && value.target !== undefined && value.target !== 'phone') {
+    addWorkspaceProblem(problems, 'target', 'must be phone for a Voice result');
   }
   const operation = typeof value.operation === 'string' && Object.hasOwn(workspaceOperationShapes, value.operation)
     ? value.operation : undefined;

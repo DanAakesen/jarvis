@@ -1,0 +1,583 @@
+import { randomUUID } from 'node:crypto';
+import sql from 'mssql';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { loadDatabaseConfig } from './config.js';
+import { applyMigrations, readMigrations } from './migrations.js';
+import { WorkspaceHtmlArtifactStore } from './workspace-html-artifact-store.js';
+import { createConversationStore } from './conversation-store.js';
+import { createApprovalNotificationStore } from './approval-notification-store.js';
+import { createReplyNotificationStore } from './reply-notification-store.js';
+import { NutritionStore } from '../health/nutrition/store.js';
+import { prepareMeal } from '../health/nutrition/model.js';
+import { createStatusEvidenceStore } from './status-evidence-store.js';
+import { createPiStore } from './pi-store.js';
+import { createPiSituationStore } from './pi-situation-store.js';
+import { createProactiveStore } from './proactive-store.js';
+import { proactiveSettingsRevision } from '../proactive/preferences.js';
+import { sourceIds } from '../proactive/types.js';
+import { parsePiSituationState } from '../pi/situation.js';
+import { finalizeChatBlock } from '../core/chat-blocks.js';
+
+const configuration = loadDatabaseConfig();
+if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
+  throw new Error('Database integration tests require an isolated loopback SQL Server test configuration');
+}
+const database = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+const administrator = new sql.ConnectionPool({ ...configuration, database: 'master' });
+const pool = new sql.ConnectionPool({ ...configuration, database });
+
+beforeAll(async () => {
+  await administrator.connect();
+  await administrator.request().batch(`CREATE DATABASE [${database}];`);
+  await pool.connect();
+  await applyMigrations(pool, await readMigrations());
+});
+afterAll(async () => {
+  await pool.close();
+  if (administrator.connected) {
+    await administrator.request().batch(`IF DB_ID(N'${database}') IS NOT NULL BEGIN
+      ALTER DATABASE [${database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+      DROP DATABASE [${database}]; END;`);
+  }
+  await administrator.close();
+});
+
+it('synchronizes unsent chat drafts across replicas and consumes only the sent revision in the message transaction', async () => {
+  const owner = randomUUID();
+  const other = randomUUID();
+  const phone = createConversationStore(pool);
+  const desktop = createConversationStore(pool);
+  const initial = { text: '', revision: 0 };
+  expect(await phone.readDraft!(owner)).toEqual(initial);
+  const writes = await Promise.all(['desktop typing', 'phone typing'].map(text => desktop.writeDraft!(owner, text, 0)));
+  expect(writes.map(r => r.applied).sort()).toEqual([false, true]);
+  const current = writes.find(r => r.applied)!.draft;
+  expect(current.revision).toBe(1);
+  expect(await phone.readDraft!(owner)).toEqual(current);
+  expect(await phone.readDraft!(other)).toEqual(initial);
+  expect(await phone.writeDraft!(owner, current.text, 0)).toEqual({ applied: true, draft: current });
+  const next = await desktop.writeDraft!(owner, '  a newer change ✍️  ', 1);
+  expect(await phone.writeDraft!(owner, '', 1)).toEqual({ applied: false, draft: next.draft });
+  const session = await phone.createSession({ channel: 'chat', language: 'en' });
+  const send = { sessionId: session.id, role: 'dan', text: current.text, model: null } as const;
+  await phone.addMessage({ ...send, draft: { owner, revision: 1 } });
+  await phone.addMessage(send);
+  expect(await desktop.readDraft!(owner)).toEqual(next.draft);
+  await expect(phone.addMessage({ ...send, draft: { owner, revision: 2 }, attachmentIds: [randomUUID()],
+    attachmentOwnerObjectId: owner, attachmentRetentionDays: 7 })).rejects.toThrow();
+  expect(await phone.readDraft!(owner)).toEqual(next.draft);
+  await phone.addMessage({ ...send, text: next.draft.text.trim(), draft: { owner, revision: 2 } });
+  expect(await desktop.readDraft!(owner)).toEqual({ text: '', revision: 3 });
+  expect((await desktop.writeDraft!(owner, next.draft.text, 2)).applied).toBe(false);
+  await phone.addMessage({ ...send, draft: { owner: other, revision: 0 } });
+  expect((await desktop.writeDraft!(other, 'in flight before send', 0)).applied).toBe(false);
+  const clearedOwner = randomUUID();
+  expect(await phone.writeDraft!(clearedOwner, '', 0)).toEqual({ applied: true, draft: { text: '', revision: 1 } });
+  expect((await desktop.writeDraft!(clearedOwner, 'in flight before clear', 0)).applied).toBe(false);
+  expect((await phone.writeDraft!(clearedOwner, '', 0)).draft.revision).toBe(1);
+});
+
+it('retains the newest service result across store instances and ignores a late older write', async () => {
+  const store = createStatusEvidenceStore(pool);
+  const old = '2026-01-01T10:00:00.000Z';
+  const latest = '2026-01-01T11:00:00.000Z';
+  await Promise.all([
+    store.write({ id: 'runner', status: 'ok', checkedAt: old }),
+    store.write({ id: 'runner', status: 'down', checkedAt: latest, details: { reason: 'research_runner_failed' } }),
+  ]);
+  const reader = createStatusEvidenceStore(pool);
+  expect((await reader.read()).find(row => row.id === 'runner')).toEqual({
+    id: 'runner', checkedAt: latest, status: 'down', details: { reason: 'research_runner_failed' },
+  });
+});
+
+it('atomically decides and replays only the exact pending food estimate for the later owner reply', async () => {
+  const conversations = createConversationStore(pool);
+  const owner = randomUUID();
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const reply = (text: string) => conversations.addMessage({ sessionId: session.id, role: 'dan', text, model: null });
+  const store = NutritionStore.forOwner(pool, owner);
+  const otherReplica = NutritionStore.forOwner(pool, owner);
+  const signal = new AbortController().signal;
+  const meal = (kcal: number) => prepareMeal({ id: randomUUID(), idempotencyKey: randomUUID(),
+    mealName: 'Soup', mealType: null, components: [], energyKcal: kcal, confidence: 'estimate',
+    captureMethod: 'text', provenance: { source: 'jarvis-proposed' } }, new Date().toISOString());
+  const first = meal(300);
+  const request = await reply('Log my soup');
+  await store.stageEstimate(session.id, request.id, first, signal);
+  const decline = await reply('No');
+  await store.resolveEstimate(session.id, request.id, decline.id, 'decline', signal);
+  const later = await reply('OK');
+  await expect(otherReplica.resolveEstimate(session.id, request.id, later.id, 'approve', signal)).rejects.toThrow();
+  expect(await store.pendingEstimate(session.id, later.id, signal)).toBeNull();
+  expect((await store.pendingEstimate(session.id, later.id, signal, true))?.decision).toBe('decline');
+  await expect(store.stageEstimate(session.id, request.id, first, signal)).rejects.toThrow();
+  expect(await store.intake(first.idempotencyKey, signal)).toBeNull();
+
+  const revised = meal(150);
+  const correction = await reply('Use half the portion');
+  await store.stageEstimate(session.id, correction.id, revised, signal);
+  const question = await reply('How much protein?');
+  const approval = await reply('Yes, log the half portion');
+  await expect(store.resolveEstimate(session.id, correction.id, question.id, 'approve', signal)).rejects.toThrow();
+  await expect(store.resolveEstimate(session.id, request.id, approval.id, 'approve', signal)).rejects.toThrow();
+  const receipts = await Promise.all([store, otherReplica].map(replica =>
+    replica.resolveEstimate(session.id, correction.id, approval.id, 'approve', signal)));
+  expect(receipts.map(row => row?.id)).toEqual([revised.id, revised.id]);
+  expect(await store.intake(revised.idempotencyKey, signal)).toMatchObject({ energy_kcal: 150, revision: '1' });
+});
+
+it('recovers a displayed food offer at its original SQL timestamp and persists the approved day across replicas', async () => {
+  const conversations = createConversationStore(pool);
+  const owner = randomUUID();
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const add = (role: 'jarvis' | 'dan', text: string) => conversations.addMessage({ sessionId: session.id, role, text, model: null });
+  const saladRequest = await add('dan', 'Log my salad.');
+  const offer = await add('jarvis', 'About 850 kcal and 45 g protein for the burger.');
+  const reply = await add('dan', 'Sounds good, that can go under lunch yesterday.');
+  const store = NutritionStore.forOwner(pool, owner);
+  const replica = NutritionStore.forOwner(pool, owner);
+  const signal = new AbortController().signal;
+  const now = new Date().toISOString();
+  const original = prepareMeal({ id: randomUUID(), idempotencyKey: randomUUID(), mealName: 'Burger', mealType: null,
+    components: [], energyKcal: 850, proteinGrams: 45, confidence: 'estimate', captureMethod: 'text', provenance: {} }, now);
+  const scheduled = { ...original, mealDate: '2026-11-29', occurredAt: '2026-11-29T11:00:00.000Z', mealType: 'lunch' };
+  const salad = { ...original, id: randomUUID(), idempotencyKey: randomUUID(), mealName: 'Salad', energyKcal: 300 };
+  await store.stageEstimate(session.id, saladRequest.id, salad, signal);
+  const evidence = { expectedMeal: original, scheduledMeal: scheduled, conversationOffer: offer, supersededDraftId: saladRequest.id };
+  await expect(store.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal,
+    { ...evidence, supersededDraftId: reply.id })).rejects.toThrow();
+  await expect(store.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal,
+    { ...evidence, conversationOffer: { ...offer, text: 'Different, never shown food.' } })).rejects.toThrow();
+  expect(await store.intake(original.idempotencyKey, signal)).toBeNull();
+  const rows = await Promise.all([store, replica].map(instance => instance.resolveEstimate(session.id, offer.id, reply.id, 'approve', signal, evidence)));
+  expect(rows.map(row => row?.id)).toEqual([original.id, original.id]);
+  expect(await store.intake(salad.idempotencyKey, signal)).toBeNull();
+  expect(await store.pendingEstimate(session.id, reply.id, signal)).toMatchObject({
+    messageId: offer.id, proposedAt: expect.any(Date), decision: 'approve', meal: scheduled });
+  expect(await store.intake(original.idempotencyKey, signal)).toMatchObject({ energy_kcal: 850, protein_grams: 45, meal_type: 'lunch', revision: '1' });
+
+  const request = await add('dan', 'Log the next portion');
+  const latest = { ...original, id: randomUUID(), idempotencyKey: randomUUID() };
+  await store.stageEstimate(session.id, request.id, latest, signal);
+  const approval = await add('dan', 'Yes, please');
+  await expect(replica.resolveEstimate(session.id, request.id, approval.id, 'approve', signal, {
+    expectedMeal: { ...latest, energyKcal: 849 }, scheduledMeal: latest,
+  })).rejects.toThrow();
+  expect(await store.intake(latest.idempotencyKey, signal)).toBeNull();
+});
+
+describe('persisted Inbox nudge keys', () => {
+  it('adopts the archived card once across concurrent reviews and preserves owner isolation', async () => {
+    const owner = createProactiveStore(pool, randomUUID());
+    const otherOwner = createProactiveStore(pool, randomUUID());
+    const key = 'inbox:11111111';
+    const legacy = {
+      dedupeKey: key + ':2026-11-10', title: 'Archived nudge', body: 'Weekend', category: 'suggestion' as const,
+      urgency: 'normal' as const, dueAt: null, runId: null, evidence: [],
+    };
+    const archived = await owner.items.upsertFinding(legacy);
+    await owner.items.applyFeedback(archived.id, 'dismiss');
+    await owner.items.upsertFinding({ ...legacy, dedupeKey: key + ':2026-11-11' });
+    const active = await otherOwner.items.upsertFinding(legacy);
+    const stable = { ...legacy, dedupeKey: key, adoptDatedInboxKey: true as const };
+
+    const reviews = await Promise.all([owner.items.upsertFinding(stable), owner.items.upsertFinding(stable)]);
+    for (const result of reviews) expect(result).toMatchObject({ id: archived.id, state: 'dismissed' });
+    const saved = await pool.request().input('id', sql.UniqueIdentifier, archived.id)
+      .query('SELECT dedupe_key FROM dbo.proactive_items WHERE id = @id');
+    expect(saved.recordset).toEqual([{ dedupe_key: key }]);
+    expect(await owner.items.list('all', 50, new Date())).toHaveLength(2);
+    expect(await owner.items.list('open', 50, new Date())).toEqual([]);
+    expect(await otherOwner.items.upsertFinding(stable)).toMatchObject({ id: active.id, state: 'new' });
+  });
+});
+
+describe('conversation blocks in the message store', () => {
+  it('updates a detached research window in its originating chat and preserves the published artifact revision', async () => {
+    const store = createConversationStore(pool);
+    const owner = randomUUID(), signal = new AbortController().signal;
+    const artifacts = new WorkspaceHtmlArtifactStore(pool);
+    const saved = await artifacts.create(owner, 'Research', '<p>Original</p>', [], signal);
+    const first = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const turn = await store.addMessage({ sessionId: first.id, role: 'dan', text: 'Start research', model: null });
+    const progress = {
+      version: 1, type: 'view', windowId: 'research-example', id: randomUUID(), title: 'Research', summary: 'Research',
+      source: { label: 'Jarvis', issuedAt: new Date().toISOString() },
+      data: { view: { version: 1, renderer: 'detail', title: 'Research', source: { id: 'research', status: 'complete' },
+        data: { fields: [{ label: 'Search', value: 'In progress' }] } } },
+    } as const;
+    expect(await store.saveChatWindow!(owner, turn!.id, 'research-example', progress)).toBe(true);
+    await store.endSession(first.id);
+    const second = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    await artifacts.update(saved.id, owner, '<p>Edited</p>', signal);
+    const result = { ...progress, id: randomUUID(), artifactVersion: 1, data: { view: { ...progress.data.view,
+      renderer: 'html-app', data: { artifactId: saved.id } } } } as const;
+    expect(await store.saveChatWindow!(owner, turn!.id, 'research-example', result)).toBe(true);
+    const history = await store.getHistory({ sessionId: first.id, limit: 10 });
+    expect(history.messages.flatMap(message => message.blocks ?? [])).toEqual([{ ...result, id: progress.id }]);
+    expect(history.messages.map(message => message.replyToTurnId)).toEqual([undefined, undefined]);
+    expect((await store.getHistory({ sessionId: second.id, limit: 10 })).messages).toEqual([]);
+  });
+
+  it('updates one archived window per call and keeps it in history after the next call starts', async () => {
+    const store = createConversationStore(pool);
+    const owner = randomUUID();
+    const first = await store.createSession({ channel: 'voice', language: 'en' });
+    const turn = await store.addMessage({ sessionId: first.id, role: 'dan', text: 'Show a window', model: null });
+    const block = {
+      version: 1, id: randomUUID(), type: 'voice-window', title: 'Result', summary: 'Result',
+      source: { label: 'Voice', issuedAt: new Date().toISOString() },
+      data: { view: { version: 1, renderer: 'detail', title: 'Result', source: { id: 'now', status: 'complete' },
+        data: { fields: Array.from({ length: 24 }, (_, i) => ({ label: String(i), value: 'x'.repeat(1_800) })) } } },
+    } as const;
+    expect(await store.saveVoiceWindow!(owner, turn!.id, 'voice-window:example', block)).toBe(true);
+    expect(await store.saveVoiceWindow!(owner, turn!.id, 'voice-window:example', { ...block, id: randomUUID(), title: 'Updated' })).toBe(true);
+    await store.endSession(first.id);
+    const second = await store.createSession({ channel: 'voice', language: 'en' });
+    const history = await store.getHistory({ sessionId: first.id, limit: 10 });
+    expect(history.messages.flatMap(message => message.blocks ?? [])).toEqual([{ ...block, title: 'Updated' }]);
+    expect((await store.getHistory({ sessionId: second.id, limit: 10 })).messages).toEqual([]);
+  });
+
+  it('keeps the archived HTML revision readable after an edit', async () => {
+    const owner = randomUUID(), signal = new AbortController().signal;
+    const artifacts = new WorkspaceHtmlArtifactStore(pool);
+    const saved = await artifacts.create(owner, 'Example', '<p>Original</p>', [], signal);
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'voice', language: 'en' });
+    const turn = await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Show the report', model: null });
+    await store.saveVoiceWindow!(owner, turn!.id, 'voice-window:html', {
+      version: 1, id: randomUUID(), type: 'voice-window', title: 'Example', summary: 'Example',
+      source: { label: 'Voice', issuedAt: new Date().toISOString() },
+      data: { view: { version: 1, renderer: 'html-app', title: 'Example', source: { id: 'html_generation', status: 'complete' },
+        data: { artifactId: saved.id } } },
+    });
+    await artifacts.update(saved.id, owner, '<p>Edited</p>', signal);
+    const history = await store.getHistory({ sessionId: session.id, limit: 10 });
+    const block = history.messages.flatMap(message => message.blocks ?? []).find(item => item.type === 'voice-window');
+    expect(block?.artifactVersion).toBe(1);
+    expect((await artifacts.read(saved.id, owner, signal, block?.artifactVersion)).html).toBe('<p>Original</p>');
+  });
+
+  it.each([false, true])('keeps the saved reply linked to its turn in history (reply push enabled: %s)', async (notify) => {
+    const store = createConversationStore(pool);
+    const owner = randomUUID();
+    const session = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const request = await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Question', model: null });
+    const reply = await store.addMessage({
+      sessionId: session.id, role: 'jarvis', text: 'Saved answer', model: 'pi', replyToTurnId: request!.id,
+      ...(notify ? { replyNotification: { ownerObjectId: owner, turnMessageId: request!.id } } : {}),
+    });
+    expect(reply?.replyToTurnId).toBe(request!.id);
+    const history = await store.getHistory({ limit: 10, sessionId: session.id });
+    expect(history.messages.map(message => message.replyToTurnId)).toEqual([undefined, request!.id]);
+  });
+
+  it('stores a proactive message and continuation receipt atomically and idempotently', async () => {
+    const store = createConversationStore(pool);
+    const owner = randomUUID();
+    const session = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    expect(await createApprovalNotificationStore(pool).upsert(owner, {
+      deviceToken: 'da'.repeat(32), showActions: false, timeZone: 'Europe/Copenhagen',
+    })).toBe('saved');
+    const runId = randomUUID();
+    const input = {
+      sessionId: session.id,
+      text: 'I can move the reminder. Shall I?',
+      model: 'pi',
+      language: 'en' as const,
+      ownerObjectId: owner,
+      runId,
+      textHash: 'a'.repeat(64),
+      evidence: [{
+        source: 'calendar',
+        ref: 'calendar:42',
+        identity: 'calendar-event:42',
+        label: 'Flight',
+        observedAt: '2026-11-16T09:00:00.000Z',
+        verifiedAt: '2026-11-16T09:01:00.000Z',
+      }],
+      followUpIds: ['follow:flight'],
+      at: new Date('2026-11-16T10:00:00.000Z'),
+      dayStart: new Date('2026-11-15T23:00:00.000Z'),
+      maxMessages: 8,
+      replyNotification: { ownerObjectId: owner },
+    };
+    const [first, retry] = await Promise.all([
+      store.addProactiveMessage!(input),
+      store.addProactiveMessage!(input),
+    ]);
+    expect([first.status, retry.status].sort()).toEqual(['existing', 'stored']);
+    expect(retry.message?.id).toBe(first.message?.id);
+    const duplicate = await store.addProactiveMessage!({
+      ...input,
+      runId: randomUUID(),
+    });
+    expect(duplicate).toMatchObject({ status: 'duplicate', message: null });
+    await expect(store.addProactiveMessage!({
+      ...input,
+      runId: randomUUID(),
+      textHash: 'b'.repeat(64),
+      evidence: [{
+        ...input.evidence[0]!,
+        label: 'x'.repeat(9_000),
+      }],
+    })).rejects.toThrow();
+    const rows = await pool.request()
+      .input('owner', sql.UniqueIdentifier, owner)
+      .query<{ messages: number; receipts: number }>(`SELECT
+        (SELECT COUNT(*) FROM dbo.messages WHERE jarvis_session_id = ${Number(session.id)}
+          AND role = N'jarvis' AND text = N'I can move the reminder. Shall I?') AS messages,
+        (SELECT COUNT(*) FROM dbo.pi_message WHERE owner_object_id = @owner) AS receipts;`);
+    expect(rows.recordset[0]).toEqual({ messages: 1, receipts: 1 });
+    const claimAt = new Date(Date.now() + 1_000);
+    const deliveries = await createReplyNotificationStore(pool).claimDue(
+      owner, randomUUID(), claimAt, new Date(claimAt.getTime() + 20_000),
+    );
+    expect(deliveries).toMatchObject([{
+      messageId: first.message!.id, sessionId: session.id, proactiveText: input.text,
+    }]);
+
+    const piStore = createPiStore(pool);
+    const signal = new AbortController().signal;
+    expect(await piStore.latestProactiveMessage(owner, input.dayStart, signal)).toMatchObject({
+      messageId: first.message!.id, sessionId: session.id, evidence: input.evidence, followUpIds: input.followUpIds,
+    });
+    const stranger = randomUUID();
+    expect(await piStore.recordProactiveMessageFeedback(stranger, first.message!.id, 'wrong', claimAt, signal)).toBe(false);
+    expect(await piStore.recordProactiveMessageFeedback(owner, first.message!.id, 'useful', claimAt, signal)).toBe(true);
+    expect(await piStore.latestProactiveMessageFeedback(owner, signal)).toEqual({
+      messageId: first.message!.id, text: input.text, rating: 'useful',
+    });
+    expect(await piStore.latestProactiveMessageFeedback(stranger, signal)).toBeUndefined();
+  });
+
+  it('refuses grant-held situation evidence after its authority generation advances', async () => {
+    const owner = randomUUID();
+    const proactive = createProactiveStore(pool, owner);
+    const situations = createPiSituationStore(pool);
+    const conversations = createConversationStore(pool);
+    const signal = new AbortController().signal;
+    const observedAt = new Date('2026-11-16T09:00:00.000Z');
+    const firstVerification = new Date('2026-11-16T10:00:00.000Z');
+    const secondVerification = new Date('2026-11-16T10:01:00.000Z');
+    const state = (materialHash: string, verifiedAt: Date) => parsePiSituationState({
+      version: 1,
+      asOf: verifiedAt.toISOString(),
+      summary: '',
+      summaryRefIds: [],
+      sources: sourceIds.map((id) => ({
+        id,
+        state: id === 'calendar' ? 'fresh' : 'missing',
+        observedAt: id === 'calendar' ? observedAt.toISOString() : null,
+        verifiedAt: id === 'calendar' ? verifiedAt.toISOString() : undefined,
+        expiresAt: null,
+        reason: id === 'calendar' ? null : 'not_observed',
+        refIds: id === 'calendar' ? ['calendar:flight'] : [],
+      })),
+      refs: [{
+        id: 'calendar:flight',
+        source: 'calendar',
+        identity: 'calendar-event:flight',
+        label: 'Flight',
+        observedAt: observedAt.toISOString(),
+        expiresAt: null,
+        materialHash,
+        verifiedAt: verifiedAt.toISOString(),
+      }],
+      facts: [],
+      followUps: [],
+    });
+    const initial = await situations.initialize(
+      owner,
+      parsePiSituationState({
+        ...state('0'.repeat(64), firstVerification),
+        sources: sourceIds.map((id) => ({
+          id,
+          state: 'missing',
+          observedAt: null,
+          expiresAt: null,
+          reason: 'not_observed',
+          refIds: [],
+        })),
+        refs: [],
+      }),
+      observedAt,
+      signal,
+    );
+    const policyRevision = proactiveSettingsRevision(await proactive.settings.read());
+    const first = await situations.commit({
+      owner,
+      expectedRevision: initial.revision,
+      expectedHash: initial.hash,
+      state: state('a'.repeat(64), firstVerification),
+      activation: null,
+      policyRevision,
+      followUpActions: [],
+      authoritativeRefs: [{
+        ...state('a'.repeat(64), firstVerification).refs[0]!,
+        verifiedAt: firstVerification.toISOString(),
+        activatedAt: firstVerification.toISOString(),
+        invalidatedAt: null,
+        staleReason: null,
+      }],
+      observations: [{
+        source: 'calendar',
+        state: 'ok',
+        reason: null,
+        observedAt: observedAt.toISOString(),
+        verifiedAt: firstVerification.toISOString(),
+      }],
+    }, signal);
+    const second = await situations.commit({
+      owner,
+      expectedRevision: first.revision,
+      expectedHash: first.hash,
+      state: state('b'.repeat(64), secondVerification),
+      activation: null,
+      policyRevision,
+      followUpActions: [],
+      authoritativeRefs: [{
+        ...state('b'.repeat(64), secondVerification).refs[0]!,
+        verifiedAt: secondVerification.toISOString(),
+        activatedAt: secondVerification.toISOString(),
+        invalidatedAt: null,
+        staleReason: null,
+      }],
+      observations: [{
+        source: 'calendar',
+        state: 'ok',
+        reason: null,
+        observedAt: observedAt.toISOString(),
+        verifiedAt: secondVerification.toISOString(),
+      }],
+    }, signal);
+    expect(second.state.refs[0]?.materialHash).toBe('b'.repeat(64));
+    const session = await conversations.createSession({ channel: 'chat', language: 'en' });
+    await expect(conversations.addProactiveMessage!({
+      sessionId: session.id,
+      text: 'The old flight generation changed.',
+      model: 'pi',
+      language: 'en',
+      ownerObjectId: owner,
+      runId: randomUUID(),
+      textHash: 'c'.repeat(64),
+      evidence: [{
+        source: 'calendar',
+        ref: 'calendar:flight',
+        identity: 'calendar-event:flight',
+        label: 'Flight',
+        observedAt: observedAt.toISOString(),
+        verifiedAt: firstVerification.toISOString(),
+        origin: 'situation',
+        materialHash: 'a'.repeat(64),
+      }],
+      followUpIds: [],
+      at: secondVerification,
+      dayStart: new Date('2026-11-15T23:00:00.000Z'),
+      maxMessages: 8,
+    })).rejects.toThrow(/generation changed/u);
+    const rows = await pool.request()
+      .input('owner', sql.UniqueIdentifier, owner)
+      .query<{ messages: number; receipts: number }>(`SELECT
+        (SELECT COUNT(*) FROM dbo.messages
+          WHERE jarvis_session_id = ${Number(session.id)} AND role = N'jarvis') AS messages,
+        (SELECT COUNT(*) FROM dbo.pi_message WHERE owner_object_id = @owner) AS receipts;`);
+    expect(rows.recordset[0]).toEqual({ messages: 0, receipts: 0 });
+  });
+
+  it('keeps each block with its own reply through history reads, in order, unchanged', async () => {
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'chat', language: 'en' });
+    const forecast = finalizeChatBlock({
+      version: 1, type: 'forecast', title: 'Copenhagen · Fri 20 Nov', source: { label: 'Open-Meteo', issuedAt: '2026-11-16T16:02:00.000Z' },
+      summary: 'Mostly cloudy, high 9 °C, low 5 °C.',
+      data: { place: 'Copenhagen', date: '2026-11-20', conditions: 'Mostly cloudy', symbol: 'cloudy', highC: 9, lowC: 5 },
+    });
+    const chart = finalizeChatBlock({
+      version: 1, type: 'chart', title: 'Friday by hour', source: { label: 'Open-Meteo' },
+      summary: 'Temperature peaks at 9 °C at 14:00.',
+      data: { xLabel: 'Time of day', panels: [
+        { title: 'Temperature', unit: '°C', kind: 'line', series: [{ name: 'Temperature', points: [{ x: '08:00', y: 6 }, { x: '14:00', y: null }] }] },
+        { title: 'Rain probability', unit: '%', kind: 'bar', series: [{ name: 'Rain probability', points: [{ x: '08:00', y: 20 }] }] },
+      ] },
+    });
+    await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Friday in Copenhagen?', model: null });
+    const first = await store.addMessage({ sessionId: session.id, role: 'jarvis', text: 'Here is Friday.', model: null, blocks: [forecast] });
+    await store.addMessage({ sessionId: session.id, role: 'dan', text: 'Through the day?', model: null });
+    const second = await store.addMessage({ sessionId: session.id, role: 'jarvis', text: 'Midday is warmest.', model: null, blocks: [chart] });
+    await store.addMessage({ sessionId: session.id, role: 'jarvis', text: 'No block here.', model: null });
+
+    expect(first?.blocks).toEqual([forecast]);
+    const history = await store.getHistory({ limit: 50, sessionId: session.id });
+    expect(history.messages.map((message) => message.blocks?.map((block) => block.id))).toEqual([
+      undefined, [forecast.id], undefined, [chart.id], undefined,
+    ]);
+    expect(history.messages[3]!.blocks).toEqual([chart]);
+    expect(history.messages[1]!.blocks).toEqual(first!.blocks);
+    expect(second?.id).toBe(history.messages[3]!.id);
+  });
+
+  it('pages across a message ID digit boundary without skipping or repeating a row', async () => {
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'chat', language: 'en' });
+    await pool.request()
+      .input('sessionId', sql.BigInt, BigInt(session.id))
+      .query(`SET IDENTITY_INSERT dbo.messages ON;
+        INSERT INTO dbo.messages (id, jarvis_session_id, role, text) VALUES
+          (999998, @sessionId, N'dan', N'First question'),
+          (999999, @sessionId, N'jarvis', N'First reply'),
+          (1000000, @sessionId, N'dan', N'Second question'),
+          (1000001, @sessionId, N'jarvis', N'Second reply');
+        SET IDENTITY_INSERT dbo.messages OFF;`);
+
+    const latest = await store.getHistory({ limit: 2, sessionId: session.id });
+    expect(latest.messages.map(({ id }) => id)).toEqual(['1000000', '1000001']);
+    expect(latest.nextCursor).toBe('1000000');
+    const earlier = await store.getHistory({ limit: 2, before: latest.nextCursor!, sessionId: session.id });
+    expect(earlier.messages.map(({ id }) => id)).toEqual(['999998', '999999']);
+    expect(earlier.nextCursor).toBeNull();
+  });
+
+  it('refuses blocks on the owner\'s own message, empty lists and broken blocks', async () => {
+    const store = createConversationStore(pool);
+    const session = await store.createSession({ channel: 'chat', language: 'en' });
+    const block = finalizeChatBlock({
+      version: 1, type: 'forecast', title: 'x', source: { label: 'y' }, summary: 'z',
+      data: { place: 'Copenhagen', date: '2026-11-20', conditions: 'Clear', symbol: 'clear' },
+    });
+    await expect(store.addMessage({ sessionId: session.id, role: 'dan', text: 'hi', model: null, blocks: [block] })).rejects.toThrow('Invalid message blocks');
+    await expect(store.addMessage({ sessionId: session.id, role: 'jarvis', text: 'hi', model: null, blocks: [] })).rejects.toThrow('Invalid message blocks');
+    await expect(store.addMessage({ sessionId: session.id, role: 'jarvis', text: 'hi', model: null, blocks: [{ ...block, type: 'html' } as never] })).rejects.toThrow('Invalid message blocks');
+  });
+});
+
+describe('voice usage finalization in the conversation store', () => {
+  it('does not invent minutes for abandoned sessions and retains provider-only duration', async () => {
+    const store = createConversationStore(pool);
+    const abandoned = await store.createSession({ channel: 'voice', language: 'en' });
+    expect(await store.endSession(abandoned.id)).toBe(true);
+    expect((await store.getSession(abandoned.id))?.endedAt).not.toBeNull();
+    const abandonedUsage = await pool.request()
+      .input('sessionId', sql.BigInt, BigInt(abandoned.id))
+      .query('SELECT source, metric, quantity FROM dbo.usage WHERE jarvis_session_id = @sessionId;');
+    expect(abandonedUsage.recordset).toEqual([]);
+
+    const providerEnded = await store.createSession({ channel: 'voice', language: 'en' });
+    expect(await store.endSession(providerEnded.id, {
+      providerVoiceSeconds: 15,
+      allowWallClockFallback: false,
+    })).toBe(true);
+    const providerUsage = await pool.request()
+      .input('sessionId', sql.BigInt, BigInt(providerEnded.id))
+      .query<{ source: string; metric: string; quantity: number }>(
+        'SELECT source, metric, quantity FROM dbo.usage WHERE jarvis_session_id = @sessionId;',
+      );
+    expect(providerUsage.recordset).toEqual([{
+      source: 'voice',
+      metric: 'minutes',
+      quantity: 0.25,
+    }]);
+  });
+});

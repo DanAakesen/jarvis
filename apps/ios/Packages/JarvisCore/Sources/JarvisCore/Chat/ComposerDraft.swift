@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// A submitted editor is a different input session from the next draft. Text-input
 /// systems may deliver a final edit after submit; that edit must not restore it.
@@ -21,4 +22,32 @@ public struct ComposerDraft: Equatable, Sendable {
         text = ""
         return submitted
     }
+
+    /// Put back an unacknowledged send without overwriting a newer draft.
+    @discardableResult
+    public mutating func restore(_ submitted: String, revision: UUID) -> Bool {
+        guard revision == self.revision, text.isEmpty else { return false }
+        text = submitted
+        return true
+    }
+}
+
+/// Chat observes text edits in the composer, not through its transcript model.
+@MainActor
+@Observable
+public final class ChatComposerDraft {
+    public var value = ComposerDraft() {
+        didSet {
+            if oldValue.revision == value.revision, oldValue.text != value.text { onEdit?(value.text) }
+            let containsText = value.text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+            if containsText != hasMessage { hasMessage = containsText }
+        }
+    }
+
+    @ObservationIgnored public var onEdit: ((String) -> Void)?
+
+    // Send and the composer rim observe only transitions between empty and sendable.
+    public private(set) var hasMessage = false
+
+    public init() {}
 }

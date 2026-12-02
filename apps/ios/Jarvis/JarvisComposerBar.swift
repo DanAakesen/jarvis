@@ -1,16 +1,16 @@
 import JarvisCore
 import SwiftUI
 
-/// The one composer, used by Chat and Home: a text field above one row (a leading control, the live dictation line
-/// while listening, then the trailing actions) inside the glass surface with the animated rim. Chat and Home differ
-/// only in what they put in `header`, `leading` and `actions`, and in the space around it.
-struct JarvisComposerBar<Header: View, Leading: View, Actions: View>: View {
+/// Chat folds the editor and controls into one row between edits.
+struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAccessory: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let placeholder: String
     @Binding var draft: ComposerDraft
     let isFocused: Binding<Bool>
     let inputIdentifier: String
     let inputHint: String
     let isInputDisabled: Bool
+    let collapsesWhenUnfocused: Bool
     let rimState: JarvisRimState
     let isRimAnimated: Bool
     let waveformLevels: [Float]?
@@ -18,6 +18,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View>: View {
     let header: Header
     let leading: Leading
     let actions: Actions
+    let compactAccessory: CompactAccessory
 
     init(
         placeholder: String,
@@ -26,13 +27,15 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View>: View {
         inputIdentifier: String,
         inputHint: String = "",
         isInputDisabled: Bool = false,
+        collapsesWhenUnfocused: Bool = false,
         rimState: JarvisRimState,
         isRimAnimated: Bool,
         waveformLevels: [Float]? = nil,
         onSubmit: @escaping () -> Void,
         @ViewBuilder header: () -> Header,
         @ViewBuilder leading: () -> Leading,
-        @ViewBuilder actions: () -> Actions
+        @ViewBuilder actions: () -> Actions,
+        @ViewBuilder compactAccessory: () -> CompactAccessory = { EmptyView() }
     ) {
         self.placeholder = placeholder
         _draft = draft
@@ -40,6 +43,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View>: View {
         self.inputIdentifier = inputIdentifier
         self.inputHint = inputHint
         self.isInputDisabled = isInputDisabled
+        self.collapsesWhenUnfocused = collapsesWhenUnfocused
         self.rimState = rimState
         self.isRimAnimated = isRimAnimated
         self.waveformLevels = waveformLevels
@@ -47,36 +51,59 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View>: View {
         self.header = header()
         self.leading = leading()
         self.actions = actions()
+        self.compactAccessory = compactAccessory()
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            JarvisComposerTextInput(
-                draft: $draft,
-                isFocused: isFocused,
-                placeholder: placeholder,
-                identifier: inputIdentifier,
-                hint: inputHint,
-                isDisabled: isInputDisabled,
-                onSubmit: onSubmit
-            )
-                .padding(.horizontal, JarvisDesignTokens.chatComposerTextInset)
-                .padding(.top, JarvisDesignTokens.chatComposerTextInset)
-                .padding(.bottom, JarvisDesignTokens.chatComposerSpacing / 2)
+        let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
+        HStack(spacing: JarvisDesignTokens.chatComposerSpacing) {
+            composer(compact: compact)
+            if compact { compactAccessory }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
+        .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
+        .padding(.bottom, JarvisDesignTokens.chatVerticalInset)
+    }
 
-            HStack(spacing: 0) {
-                leading
-                if let waveformLevels {
-                    JarvisWaveform(levels: waveformLevels)
-                        .padding(.horizontal, JarvisDesignTokens.chatComposerSpacing)
-                        .accessibilityIdentifier("\(inputIdentifier).waveform")
-                } else {
-                    Spacer(minLength: 0)
+    private func composer(compact: Bool) -> some View {
+        // AnyLayout repositions the same native editor, preserving first responder and selection.
+        let layout = compact ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        return VStack(spacing: 0) {
+            header
+            layout {
+                HStack(spacing: 0) {
+                    if compact { leading }
+                    JarvisComposerTextInput(
+                        draft: $draft,
+                        isFocused: isFocused,
+                        placeholder: placeholder,
+                        identifier: inputIdentifier,
+                        hint: inputHint,
+                        isDisabled: isInputDisabled,
+                        isCompact: compact,
+                        onSubmit: onSubmit
+                    )
+                    .padding(.horizontal, compact ? JarvisDesignTokens.chatComposerSpacing / 2 : JarvisDesignTokens.chatComposerTextInset)
+                    .padding(.top, compact ? 0 : JarvisDesignTokens.chatComposerTextInset)
+                    .padding(.bottom, compact ? 0 : JarvisDesignTokens.chatComposerSpacing / 2)
+                    .frame(maxWidth: .infinity)
                 }
-                actions
+                HStack(spacing: 0) {
+                    if !compact {
+                        leading
+                        if let waveformLevels {
+                            JarvisWaveform(levels: waveformLevels)
+                                .padding(.horizontal, JarvisDesignTokens.chatComposerSpacing)
+                                .accessibilityIdentifier("\(inputIdentifier).waveform")
+                        } else {
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    actions
+                }
             }
         }
+        .padding(.top, compact ? JarvisDesignTokens.chatComposerSpacing / 2 : 0)
         .padding(.horizontal, JarvisDesignTokens.chatComposerSpacing / 2)
         .padding(.bottom, JarvisDesignTokens.chatComposerSpacing / 2)
         .background {
@@ -87,7 +114,5 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View>: View {
                 .accessibilityHidden(true)
         }
         .jarvisCarryOver(.composer)
-        .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
-        .padding(.bottom, JarvisDesignTokens.chatVerticalInset)
     }
 }

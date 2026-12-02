@@ -1,5 +1,6 @@
 import JarvisCore
 import SwiftUI
+import UIKit
 
 private enum JarvisSettingsFieldKind {
     case choice
@@ -7,6 +8,7 @@ private enum JarvisSettingsFieldKind {
     case multiline
     case number
     case toggle
+    case colour
 }
 
 private struct JarvisSettingsField: Identifiable {
@@ -15,6 +17,21 @@ private struct JarvisSettingsField: Identifiable {
     let kind: JarvisSettingsFieldKind
     let options: [String]
     let maximumLength: Int?
+}
+
+enum JarvisIconTheme: String, CaseIterable {
+    case orange = "Orange", red = "Red", teal = "Teal", violet = "Violet"
+
+    var setting: String { rawValue.lowercased() }
+    var iconName: String? { self == .orange ? nil : "Orb" + rawValue }
+    var primary: String {
+        switch self {
+        case .orange: "#" + JarvisPalette.defaultPrimaryHex
+        case .red: "#FF0000"
+        case .teal: "#14CBA5"
+        case .violet: "#AA65F4"
+        }
+    }
 }
 
 struct JarvisSettingsEditorView: View {
@@ -29,7 +46,10 @@ struct JarvisSettingsEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: [String: String] = [:]
     @State private var editState: JarvisSettingsEditState?
+    @State private var material = JarvisMaterialSettings()
+    @State private var pendingTheme: JarvisIconTheme?
     @State private var saving = false
+    @State private var selectedCard = "next"
     @State private var error: String?
 
     private var fields: [JarvisSettingsField] {
@@ -37,7 +57,11 @@ struct JarvisSettingsEditorView: View {
         case .appearance:
             return [
                 choice("appearance.theme", .theme, response?.options["themes"]?.arrayValues ?? []),
-            ]
+                colour("appearance.accent", .primaryColour),
+                colour("appearance.accent-secondary", .secondaryColour),
+                choice("appearance.card-glow", .cardGlow, JarvisCardGlow.allCases.map(\.rawValue)),
+                colour("appearance.card-glow-color", .customGlowColour),
+            ] + JarvisSurfaceSettings.keys.map { colour("appearance." + $0, .primaryColour) }
         case .instructions, .personality, .identity:
             return [
                 multiline("identity.description", .identityDescription, maximumLength: 2_000),
@@ -53,7 +77,7 @@ struct JarvisSettingsEditorView: View {
             ]
         case .voice:
             return [
-                choice("voice.speechToTextModel", .speechToText, response?.options["speechToTextModels"]?.arrayValues ?? []),
+                toggle("voice.minimizeWindowsOnVoiceStart", .voiceMinimizeWindows),
             ]
         case .research:
             return [
@@ -116,12 +140,80 @@ struct JarvisSettingsEditorView: View {
     }
 
     private var hasChanges: Bool {
-        editState?.isDirty ?? false
+        editState?.isDirty == true
+    }
+
+    private var previewPalette: JarvisPaletteSelection {
+        func hex(_ field: String, fallback: String) -> String {
+            let value = draft[field] ?? initialValue(for: field)
+            return value.isEmpty ? fallback : value
+        }
+        return JarvisPaletteSelection(
+            primaryHex: hex("appearance.accent", fallback: JarvisPalette.defaultPrimaryHex),
+            secondaryHex: hex("appearance.accent-secondary", fallback: JarvisPalette.defaultSecondaryHex)
+        ) ?? .standard
+    }
+
+    private var selectedIcon: JarvisIconTheme {
+        if let pendingTheme { return pendingTheme }
+        let saved = response?.string(area: "appearance", key: "app-icon")
+        return JarvisIconTheme.allCases.first { $0.setting == saved }
+            ?? JarvisIconTheme.allCases.first { $0.iconName == UIApplication.shared.alternateIconName } ?? .orange
+    }
+
+    private var iconChoices: [JarvisIconTheme] {
+        guard case .array(let presets)? = response?.options["orbPresets"] else { return JarvisIconTheme.allCases }
+        return presets.compactMap { preset in JarvisIconTheme.allCases.first { $0.setting == preset["id"]?.stringValue } }
+    }
+
+    private func preset(_ theme: JarvisIconTheme, key: String, fallback: String) -> String {
+        guard case .array(let presets)? = response?.options["orbPresets"] else { return fallback }
+        return presets.first { $0["id"]?.stringValue == theme.setting }?[key]?.stringValue ?? fallback
+    }
+
+    private var themeChoices: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 62))]) {
+            ForEach(iconChoices, id: \.self) { theme in
+                let accent = preset(theme, key: "primary", fallback: theme.primary)
+                let label = preset(theme, key: "label", fallback: theme.rawValue)
+                let selected = previewPalette.primaryHex.caseInsensitiveCompare(String(accent.dropFirst())) == .orderedSame
+                    && selectedIcon == theme
+                Button {
+                    guard let primary = fields.first(where: { $0.id == "appearance.accent" }) else { return }
+                    pendingTheme = theme
+                    editState?.set(.string(theme.setting), area: "appearance", key: "app-icon")
+                    setDraft(accent, for: primary)
+                } label: {
+                    VStack {
+                        Image("Theme" + theme.rawValue).resizable().scaledToFit().frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
+                        HStack(spacing: 2) {
+                            if selected { Image(systemName: "checkmark") }
+                            Text(label)
+                        }.font(.caption)
+                    }
+                }.buttonStyle(.plain).accessibilityLabel(label)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+    }
+
+    private var draftMaterial: JarvisMaterialSettings {
+        JarvisMaterialSettings(material.percentages,
+            glow: JarvisCardGlow(rawValue: draft["appearance.card-glow"] ?? "") ?? .primary,
+            customHex: draft["appearance.card-glow-color"] ?? JarvisPalette.defaultPrimaryHex)
+    }
+
+    private var previewCardTone: Color {
+        JarvisSurfacePalette.color(hex: draft["appearance.surface-next"])
+            ?? JarvisSurfacePalette.color(hex: draft["appearance.surface-card"])
+            ?? JarvisDesignTokens.dashboardCardTone
     }
 
     private var validDraft: Bool {
         fields.allSatisfy { field in
             guard let value = typedValue(for: field, rawValue: draft[field.id] ?? "") else { return false }
+            if field.kind == .colour { return value == .null || value.stringValue != nil }
             let parts = field.id.split(separator: ".", maxSplits: 1).map(String.init)
             let bounds = field.kind == .number && parts.count == 2
                 ? JarvisSettingsLogic.numericBounds(area: parts[0], key: parts[1])
@@ -146,12 +238,83 @@ struct JarvisSettingsEditorView: View {
                 Text(error)
                     .foregroundStyle(.red)
             }
-            ForEach(fields) { field in
+            if detail == .appearance {
+                Section("Orb theme") { themeChoices }.disabled(response == nil || readOnly || saving)
+            }
+            ForEach(fields.filter { !$0.id.contains(".surface-") && !$0.id.hasPrefix("appearance.card-glow") }) { field in
                 fieldRow(field)
                     .disabled(response == nil || readOnly || saving)
                     .accessibilityHint(response == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
             }
+            if detail == .appearance {
+                Section("Surface appearance") {
+                    ZStack {
+                        JarvisLatticeOrbView(activity: .calm, isStatic: true, palette: previewPalette)
+                            .frame(width: 68, height: 68).accessibilityHidden(true)
+                        HStack {
+                            Text("Up Next").font(.headline)
+                            Spacer()
+                            Image(systemName: "calendar").foregroundStyle(previewPalette.primaryColor)
+                        }
+                        .padding().background {
+                            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous),
+                                                  style: .card, tint: previewCardTone, highlight: draftMaterial.cardHighlight(palette: previewPalette),
+                                                  solid: JarvisDesignTokens.glassSolid)
+                        }
+                    }
+                    .accessibilityElement(children: .ignore).accessibilityLabel("Material preview")
+                    ForEach(fields.filter { $0.id == "appearance.card-glow" ||
+                        ($0.id == "appearance.card-glow-color" && draftMaterial.glow == .custom) }) { field in
+                        fieldRow(field)
+                    }
+                    ForEach(JarvisMaterialControl.allCases, id: \.self) { control in
+                        let percent = material.percentages[control.rawValue] ?? control.defaultPercent
+                        let label = control.rawValue.capitalized
+                        VStack(alignment: .leading) {
+                            HStack {
+                                Text(label)
+                                Spacer()
+                                Text(Double(percent) / 100, format: .percent).monospacedDigit().foregroundStyle(.secondary)
+                            }.accessibilityHidden(true)
+                            Slider(value: Binding(get: { Double(percent) },
+                                                  set: { setMaterial(Int($0.rounded()), for: control) }),
+                                   in: 0...100, step: 1)
+                                .accessibilityLabel(label)
+                                .accessibilityValue(Text(Double(percent) / 100, format: .percent))
+                                .accessibilityIdentifier("settings.material." + control.rawValue)
+                        }
+                    }
+                    Button("Restore default finish") {
+                        for control in JarvisMaterialControl.allCases { setMaterial(control.defaultPercent, for: control) }
+                    }.disabled(material.percentages == JarvisMaterialSettings().percentages)
+                }.disabled(response == nil || readOnly || saving)
+                Section("Background colors") {
+                    ForEach(fields.filter { field in JarvisSurfaceSettings.roles.contains(surfaceRole(field)) }) { field in
+                        fieldRow(field)
+                    }
+                    DisclosureGroup("Individual cards") {
+                        Picker("Card", selection: $selectedCard) {
+                            ForEach(JarvisSurfaceSettings.cards, id: \.self) { role in
+                                Text(JarvisSurfacePalette.label(role)).tag(role)
+                            }
+                        }
+                        if let field = fields.first(where: { surfaceRole($0) == selectedCard }) {
+                            fieldRow(field)
+                            Button("Use shared card color") { setDraft("", for: field) }
+                        }
+                    }
+                }.disabled(response == nil || readOnly || saving)
+                Button(copy(.restoreColours)) {
+                    for field in fields where field.kind == .colour {
+                        setDraft("", for: field)
+                    }
+                }
+                .disabled(response == nil || readOnly || saving || !fields.contains {
+                    $0.kind == .colour && !(draft[$0.id] ?? "").isEmpty
+                })
+            }
         }
+        .environment(\.jarvisMaterialPreview, detail == .appearance ? material : nil)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .environment(\.locale, language.locale)
@@ -167,30 +330,90 @@ struct JarvisSettingsEditorView: View {
             .sharedBackgroundVisibility(.hidden)
         }
         .task { initializeDraft() }
-        .onChange(of: response) { _, _ in initializeDraft() }
+        .onChange(of: response) { _, _ in
+            if detail == .appearance, !hasChanges {
+                editState = nil
+                pendingTheme = nil
+            }
+            initializeDraft()
+        }
         .onChange(of: readOnly) { _, isReadOnly in
             if isReadOnly { error = copy(.readOnly) }
         }
     }
 
+    private func setMaterial(_ percent: Int, for control: JarvisMaterialControl) {
+        guard var state = editState else { return }
+        var values = material.percentages
+        values[control.rawValue] = percent
+        material = JarvisMaterialSettings(values)
+        state.set(.integer(percent), area: "appearance", key: control.rawValue)
+        editState = state
+    }
+
     private func initializeDraft() {
         guard let response, editState == nil else { return }
         draft = Dictionary(uniqueKeysWithValues: fields.map { ($0.id, initialValue(for: $0.id)) })
+        material = response.materialSettings
         editState = JarvisSettingsEditState(response.settings)
+    }
+
+    private func surfaceRole(_ field: JarvisSettingsField) -> String {
+        field.id.replacingOccurrences(of: "appearance.surface-", with: "")
     }
 
     @ViewBuilder
     private func fieldRow(_ field: JarvisSettingsField) -> some View {
         switch field.kind {
+        case .colour:
+            ColorPicker(field.id.contains(".surface-") ? JarvisSurfacePalette.label(surfaceRole(field)) : copy(field.title), selection: Binding(
+                get: {
+                    let fallback: String
+                    if JarvisSurfaceSettings.cards.contains(surfaceRole(field)) {
+                        fallback = draft["appearance.surface-card"] ?? ""
+                    } else if field.id == "appearance.accent" || field.id == "appearance.card-glow-color" {
+                        fallback = JarvisPalette.defaultPrimaryHex
+                    } else if field.id == "appearance.accent-secondary" {
+                        fallback = JarvisPalette.defaultSecondaryHex
+                    } else {
+                        fallback = ""
+                    }
+                    let raw = (draft[field.id] ?? "").drop(while: { $0 == "#" })
+                    let rgb = UInt32(raw, radix: 16)
+                        ?? UInt32(fallback.drop(while: { $0 == "#" }), radix: 16) ?? 0x25303D
+                    return Color(.sRGB, red: Double(rgb >> 16) / 255,
+                                 green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
+                },
+                set: { selected in
+                    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                          let rgb = UIColor(selected).cgColor.converted(to: space, intent: .defaultIntent, options: nil),
+                          let components = rgb.components, components.count >= 3 else { return }
+                    let bytes = components.prefix(3).map { Int((min(1, max(0, $0)) * 255).rounded()) }
+                    setDraft(String(format: "#%02X%02X%02X", bytes[0], bytes[1], bytes[2]), for: field)
+                }
+            ), supportsOpacity: false)
+            .accessibilityIdentifier("settings.field.\(field.id)")
         case .choice:
             let available = options(for: field)
             if available.isEmpty {
                 LabeledContent(copy(field.title), value: draft[field.id] ?? initialValue(for: field.id))
             } else {
-                Picker(copy(field.title), selection: binding(for: field)) {
+                Picker(selection: binding(for: field)) {
                     ForEach(available, id: \.self) { value in
-                        Text(jarvisSettingsOptionTitle(value, language: language))
+                        Text(field.id == "appearance.card-glow" ? value.capitalized : jarvisSettingsOptionTitle(value, language: language))
                             .tag(value)
+                    }
+                } label: {
+                    if field.id == "appearance.theme" {
+                        HStack(spacing: JarvisDesignTokens.rowSpacing) {
+                            JarvisLatticeOrbView(activity: .calm, isStatic: true, palette: previewPalette)
+                                .frame(width: JarvisDesignTokens.controlMinimumHeight,
+                                       height: JarvisDesignTokens.controlMinimumHeight)
+                                .accessibilityHidden(true)
+                            Text(copy(field.title))
+                        }
+                    } else {
+                        Text(copy(field.title))
                     }
                 }
                 .pickerStyle(.menu)
@@ -222,6 +445,8 @@ struct JarvisSettingsEditorView: View {
 
     private func typedValue(for field: JarvisSettingsField, rawValue: String) -> JarvisSettingsValue? {
         switch field.kind {
+        case .colour:
+            return rawValue.isEmpty ? .null : .string(rawValue)
         case .choice, .text, .multiline:
             return JarvisSettingsValue.string(rawValue)
         case .toggle:
@@ -283,7 +508,7 @@ struct JarvisSettingsEditorView: View {
         case .integer(let value): return String(value)
         case .number(let value): return String(value)
         case .boolean(let value): return String(value)
-        default: return ""
+        default: return id == "appearance.card-glow" ? JarvisCardGlow.primary.rawValue : ""
         }
     }
 
@@ -322,7 +547,6 @@ struct JarvisSettingsEditorView: View {
         case "vision": .roleVision
         case "research": .roleResearch
         case "voice": .roleVoice
-        case "transcription": .roleTranscription
         case "embedding": .roleEmbedding
         case "codex": .roleCodex
         case "copilot": .roleCopilot
@@ -331,16 +555,28 @@ struct JarvisSettingsEditorView: View {
     }
 
     private func save() async {
-        guard let client, !readOnly, !saving, hasChanges, validDraft, let patch = editState?.changes else { return }
+        guard let client, !readOnly, !saving, hasChanges, validDraft else { return }
         saving = true
         error = nil
         do {
-            let saved = try await client.saveSettings(patch)
-            editState = JarvisSettingsEditState(saved.settings)
-            onSaved(saved)
+            if let patch = editState?.changes {
+                if detail == .appearance, let fields = patch.areas["appearance"] {
+                    try JarvisNativeAppearance.shared.edit(fields, base: response)
+                    try await JarvisNativeAppearance.shared.sync(client)
+                } else {
+                    let saved = try await client.saveSettings(patch)
+                    editState = JarvisSettingsEditState(saved.settings)
+                    onSaved(saved)
+                }
+            }
             dismiss()
         } catch {
-            self.error = copy(.saveFailed)
+            if detail == .appearance,
+               let failure = error as? JarvisSettingsClientError, [.offline, .timedOut, .unavailable].contains(failure) {
+                self.error = "Saved on this iPhone. Appearance will sync when Jarvis is online."
+            } else {
+                self.error = copy(.saveFailed)
+            }
             onFailure(error)
         }
         saving = false
@@ -386,6 +622,10 @@ struct JarvisSettingsEditorView: View {
 
     private func toggle(_ id: String, _ title: JarvisSettingsLocalizationKey) -> JarvisSettingsField {
         JarvisSettingsField(id: id, title: title, kind: .toggle, options: [], maximumLength: nil)
+    }
+
+    private func colour(_ id: String, _ title: JarvisSettingsLocalizationKey) -> JarvisSettingsField {
+        JarvisSettingsField(id: id, title: title, kind: .colour, options: [], maximumLength: nil)
     }
 }
 

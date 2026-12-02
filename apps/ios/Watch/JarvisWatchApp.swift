@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import JarvisCore
 import SwiftUI
 import WatchKit
@@ -10,7 +11,7 @@ struct JarvisWatchApp: App {
     var body: some Scene {
         WindowGroup {
             WatchRoot().environmentObject(model).environmentObject(model.connection)
-                .tint(WatchStyle.amber)
+                .tint(WatchStyle.accent)
         }
     }
 }
@@ -27,15 +28,13 @@ struct WatchRoot: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [WatchRoute] = []
     @State private var pendingDictation = false
-    @State private var page = 0
     init() {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         guard arguments.contains("--watch-fixture") else { return }
         var path: [WatchRoute] = []
-        var page = 0
         if arguments.contains("--watch-screen=chat") { path = [.chat] }
-        if arguments.contains("--watch-screen=actions") { page = 1 }
+        if arguments.contains("--watch-screen=actions") { path = [.menu] }
         if arguments.contains("--watch-screen=health") { path = [.health] }
         if arguments.contains("--watch-screen=tasks") { path = [.tasks] }
         if arguments.contains("--watch-screen=personal-new-task") ||
@@ -56,37 +55,30 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=log-lift") { path = [.logLift] }
         if arguments.contains("--watch-screen=log-lift-complication") { path = [.logLiftComplication] }
         _path = State(initialValue: path)
-        _page = State(initialValue: page)
         #endif
     }
 
     var body: some View {
         NavigationStack(path: $path) {
-            TabView(selection: $page) {
-                WatchDashboardView().tag(0)
-                actionPage.tag(1)
-            }
-            .tabViewStyle(.page(indexDisplayMode: .automatic))
-            .toolbar(.hidden, for: .navigationBar)
+            WatchDashboardView(voiceActive: model.voiceID != nil)
+                .navigationTitle("Jarvis")
             .navigationDestination(for: WatchRoute.self) { route in
                 switch route {
                 case .chat: WatchChatView(dictate: dictate, pendingDictation: $pendingDictation).watchCaptureReady("chat")
                 case .menu:
-                    List {
-                        NavigationLink("Tasks Today", value: WatchRoute.tasks)
-                        NavigationLink("Agenda", value: WatchRoute.agenda)
-                        NavigationLink("Workouts", value: WatchRoute.workouts)
-                        NavigationLink("Body Fat", value: WatchRoute.bodyFat)
-                        NavigationLink("Recent Notes", value: WatchRoute.notes)
-                        NavigationLink("Home", value: WatchRoute.home)
-                        NavigationLink("Nutrition", value: WatchRoute.nutrition)
-                        NavigationLink("Manage lifts", value: WatchRoute.lifts)
-                    }.navigationTitle("Menu")
+                    menu.watchCaptureReady("actions")
                 case .health:
-                    WatchHealthView(entry: .init(date: Date(), health: connection.snapshot, current: connection.snapshot?.isCurrent(at: Date()) == true))
-                        .frame(height: 100).navigationTitle("Health")
-                        .task { await connection.refresh() }
-                        .watchCaptureReady("health")
+                    let now = Date()
+                    VStack(alignment: .leading, spacing: 2) {
+                        WatchHealthView(entry: .init(date: now, health: connection.snapshot))
+                        if let health = connection.snapshot, Calendar.current.isDate(now, inSameDayAs: health.dayStart),
+                           !health.stepsAreCurrent(at: now) {
+                            WatchSnapshotAge(date: health.stepsAsOf)
+                        }
+                    }
+                    .frame(height: 100).navigationTitle("Health")
+                    .task { await connection.refresh() }
+                    .watchCaptureReady("health")
                 case .tasks: WatchTasksView()
                 case .workouts: WatchHealthList(lifts: false)
                 case .lifts: WatchHealthList(lifts: true)
@@ -135,7 +127,7 @@ struct WatchRoot: View {
             case .notes: path = [.notes]
             case .home: path = [.home]
             case .nutrition: path = [.nutrition]
-            case .dashboard: page = 0; path = []
+            case .dashboard: path = []
             case .logLift: path = [.logLift]
             case .chat: path = [.chat]
             case .menu: path = [.menu]
@@ -145,17 +137,29 @@ struct WatchRoot: View {
             WatchPreview.openedURL(url)
             #endif
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
+        .onAppear { openPendingReplyNotification() }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisWatchReplyNotificationOpened)) { _ in
+            openPendingReplyNotification()
+        }
+        .onChange(of: model.busy) { _, busy in
+            if !busy { Task { await model.routePendingReplyIfPossible() } }
+        }
+        .onChange(of: model.startingVoice) { _, starting in
+            if !starting { Task { await model.routePendingReplyIfPossible() } }
+        }
+        .onChange(of: model.voiceID) { _, voiceID in
+            if voiceID == nil { Task { await model.routePendingReplyIfPossible() } }
+        }
+        .onChange(of: model.dictationState) { _, dictationState in
+            if dictationState == .idle { Task { await model.routePendingReplyIfPossible() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification).receive(on: DispatchQueue.main)) { notification in
             guard notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue else { return }
             let reason = notification.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
             if model.voiceID != nil { model.handleVoiceAudioInterruption(reason: reason) }
             if model.dictationState != .idle { model.interruptDictation() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { notification in
-            let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            guard reason != AVAudioSession.RouteChangeReason.categoryChange.rawValue else { return }
-            if model.voiceID != nil { model.handleVoiceAudioRouteChange(reason: reason) }
-        }
+        .onReceive(audioRouteChanges, perform: recoverAudioRoute)
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             await WatchStepsMonitor.shared.requestAccessIfNeeded()
@@ -167,33 +171,93 @@ struct WatchRoot: View {
         .task(id: scenePhase) {
             if scenePhase == .active {
                 await model.reconcileVoice()
+                await model.routePendingReplyIfPossible()
                 await connection.maintainConnection()
             }
         }
         .onChange(of: connection.reachable) { _, reachable in
-            if reachable { Task { await model.reconcileVoice() } }
+            if reachable {
+                Task {
+                    await model.reconcileVoice()
+                    await model.routePendingReplyIfPossible()
+                }
+            } else {
+                model.recoverVoiceConnection()
+            }
         }
     }
-    private var actionPage: some View {
-        ScrollView {
-            VStack(spacing: 8) {
-                HStack {
-                    Text("Jarvis").font(.system(.headline, design: .rounded))
-                    Spacer()
-                    Button { path.append(.menu) } label: { Image(systemName: "line.3.horizontal").foregroundStyle(WatchStyle.amber).frame(width: 36, height: 36).modifier(WatchSurface(radius: 18)) }
-                        .buttonStyle(.plain).accessibilityLabel("Menu")
-                }
-                JarvisWatchAction(title: model.voiceID == nil ? "Voice" : "Resume voice", kind: .voice) {
-                    path.append(.chat); Task { await model.startVoice() }
-                }
-                JarvisWatchAction(title: "Dictate", kind: .dictate) {
-                    path.append(.chat); pendingDictation = true
-                }
-                JarvisWatchAction(title: "Factory", kind: .factory) { path.append(.factory) }
-                if !connection.reachable { Text("iPhone unavailable. Voice and sending need a connection.").font(.caption).foregroundStyle(.secondary) }
-            }
-        }.watchCaptureReady("actions")
+    private var audioRouteChanges: some Publisher<Notification, Never> {
+        NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .merge(with: NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange))
+            .receive(on: DispatchQueue.main)
     }
+
+    private func recoverAudioRoute(_ notification: Notification) {
+        if notification.name == AVAudioSession.routeChangeNotification {
+            model.handleAudioRouteChange(reason: notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt)
+        } else if let engine = notification.object as? AVAudioEngine {
+            model.handleAudioRouteChange(changedEngine: engine)
+        }
+    }
+
+    private func openPendingReplyNotification() {
+        guard let target = JarvisReplyNotificationTarget.pending()
+            ?? JarvisReplyNotificationTarget.active() else {
+            return
+        }
+        path = [.chat]
+        Task { await model.openReplyTarget(target) }
+    }
+
+    private var menu: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                menuGroup("Daily") {
+                    menuLink("Agenda", "calendar", .agenda)
+                    menuLink("Tasks", "checklist", .tasks)
+                    menuLink("Notes", "note.text", .notes)
+                    menuLink("Home brief", "sunrise", .home)
+                }
+                menuGroup("Health") {
+                    menuLink("Log lift", "plus.circle", .logLift)
+                    menuLink("Workouts", "figure.run", .workouts)
+                    menuLink("Manage lifts", "dumbbell", .lifts)
+                    menuLink("Nutrition", "fork.knife", .nutrition)
+                    menuLink("Body Fat", "chart.line.uptrend.xyaxis", .bodyFat)
+                    menuLink("Health summary", "heart", .health)
+                }
+                menuLink("Factory", "chevron.left.forwardslash.chevron.right", .factory)
+            }.padding(.horizontal, 3)
+        }
+        .navigationTitle("Menu")
+    }
+
+    @Environment(\.dynamicTypeSize) private var menuTypeSize
+
+    private func menuGroup<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 44), spacing: 6, alignment: .topLeading),
+                                     count: menuTypeSize.isAccessibilitySize ? 1 : 2), spacing: 6) {
+                content()
+            }
+        }
+    }
+
+    private func menuLink(_ title: LocalizedStringKey, _ symbol: String, _ route: WatchRoute) -> some View {
+        NavigationLink(value: route) {
+            VStack(alignment: .leading, spacing: 5) {
+                Image(systemName: symbol)
+                    .foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
+                Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .modifier(WatchSurface(radius: 14))
+        }.buttonStyle(.plain)
+    }
+
     private func dictate() {
         Task { await model.startDictation() }
     }

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ConversationStore } from '../../core/conversation-store.js';
-import type { PiStore } from '../store.js';
+import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
 import { shouldRedact } from '../../vault/index.js';
 import type { PiBrainRun } from '../turns.js';
@@ -18,9 +18,11 @@ export class BrainCommsRefusal extends Error {
 }
 
 export interface BrainCommsOptions {
-  readonly conversations: Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'>;
-  readonly store: Pick<PiStore, 'recordMessage' | 'messagesSince'>;
+  readonly conversations: Pick<ConversationStore, 'getHistory' | 'getSession' | 'createSession' | 'addMessage'> & {
+    readonly addProactiveMessage?: ConversationStore['addProactiveMessage'];
+  };
   readonly ownerObjectId: string;
+  readonly pushEnabled?: boolean;
   /** The one push path of a finished chat message (iOS push, mirrored to the Watch by the phone). Called exactly once per message. */
   readonly push: (message: { sessionId: string; messageId: string; text: string }) => void;
   /** Tells an open app to refresh its chat history. */
@@ -31,6 +33,22 @@ export interface BrainCommsOptions {
 const hash = (text: string) => createHash('sha256').update(text.trim().replace(/\s+/gu, ' ').toLowerCase()).digest('hex');
 
 /**
+ * The chat store's atomic write `THROW`s these SQL errors on purpose (database/conversation-store.ts): the situation evidence changed
+ * before delivery (51002), or another message held the admission lock too long (51001). Nothing was stored, so the brain is told in
+ * words instead of getting a masked failure. (51002 also means "reply notification turn unavailable", which a brain message never asks for.)
+ */
+function storeRefusal(error: unknown): BrainCommsRefusal | undefined {
+  const number = (error as { number?: unknown } | null)?.number;
+  if (number === 51002) {
+    return new BrainCommsRefusal('The evidence behind this message changed just before delivery. Nothing was sent; check the current situation and try again if it still matters.');
+  }
+  if (number === 51001) {
+    return new BrainCommsRefusal('Another message to Dan was still being delivered. Nothing was sent; try again in a moment.');
+  }
+  return undefined;
+}
+
+/**
  * The brain's voice: a chat message from Jarvis, stored in the owner's conversation and pushed. There are no tiers and no
  * second channel: what the brain decides to say is a chat message, and a chat message always pushes. A message that cannot be
  * stored is not pushed, and a failure is reported, never swallowed.
@@ -38,19 +56,30 @@ const hash = (text: string) => createHash('sha256').update(text.trim().replace(/
 export function createBrainComms(options: BrainCommsOptions) {
   // Admission (the daily count and the repeat check) and recording must not interleave, or parallel sends would all pass.
   let admission: Promise<unknown> = Promise.resolve();
-  async function admit(input: { readonly text: string }, run: PiBrainRun, signal: AbortSignal): Promise<{ messageId: string; sessionId: string }> {
+  async function admit(input: {
+    readonly text: string;
+    readonly evidence?: readonly PiProactiveEvidence[] | Readonly<Record<string, unknown>>;
+    readonly followUpIds?: readonly string[];
+    readonly notificationEvidence?: Readonly<Record<string, unknown>>;
+  }, run: PiBrainRun, signal: AbortSignal): Promise<{ messageId: string; sessionId: string }> {
+    const at = options.now();
     const text = input.text.trim();
     if (!text) throw new BrainCommsRefusal('The message is empty. Nothing was sent.');
     if (Array.from(text).length > MAX_BRAIN_MESSAGE_CHARACTERS) {
       throw new BrainCommsRefusal(`The message is longer than ${MAX_BRAIN_MESSAGE_CHARACTERS} characters. Say less. Nothing was sent.`);
     }
     if (shouldRedact(text)) throw new BrainCommsRefusal('Secrets and credentials are never sent. Nothing was sent.');
-    const day = await options.store.messagesSince(copenhagenDayStart(options.now()), signal);
-    if (day.count >= MAX_BRAIN_MESSAGES_PER_DAY) {
-      throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`);
+    // Billing is an owner-requested report. Late-posted charges must not produce a second push for the day.
+    const scheduledCost = /^azure-cost:\d{4}-\d{2}-\d{2}$/u.test(run.runId);
+    const textHash = hash(scheduledCost ? run.runId : text);
+    const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
+      ...entry,
+      origin: entry.origin ?? 'event',
+      materialHash: entry.materialHash ?? null,
+    }));
+    if (!options.conversations.addProactiveMessage) {
+      throw new BrainCommsRefusal('The chat continuation ledger is unavailable, so nothing was sent.');
     }
-    const textHash = hash(text);
-    if (day.textHashes.includes(textHash)) throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent.', 'duplicate');
 
     // The owner has one chat feed: the message goes into the session of the latest message, or into a new one when there is none.
     const latest = (await options.conversations.getHistory({ limit: 1, excludeRuntimeTests: true })).messages[0];
@@ -58,20 +87,64 @@ export function createBrainComms(options: BrainCommsOptions) {
       ? await options.conversations.getSession(latest.sessionId)
       : await options.conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: options.ownerObjectId });
     if (!session) throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
-    const message = await options.conversations.addMessage({
-      signal, sessionId: session.id, role: 'jarvis', text, model: 'pi', language: session.language, allowEndedSession: true,
-    });
+    let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
+    let newlyStored: boolean;
+    const notificationEvidence: Readonly<Record<string, unknown>> | undefined =
+      input.notificationEvidence ??
+      (input.evidence !== undefined && !Array.isArray(input.evidence)
+        ? input.evidence as Readonly<Record<string, unknown>>
+        : undefined);
+    {
+      const atomic = await options.conversations.addProactiveMessage({
+        signal,
+        sessionId: session.id,
+        text,
+        model: 'pi',
+        language: session.language,
+        ownerObjectId: options.ownerObjectId,
+        runId: run.runId,
+        textHash,
+        evidence,
+        followUpIds: input.followUpIds ?? [],
+        ...(options.pushEnabled === false ? {} : {
+          replyNotification: {
+            ownerObjectId: options.ownerObjectId,
+            ...(notificationEvidence === undefined ? {} : { evidence: notificationEvidence }),
+          },
+        }),
+        at,
+        dayStart: copenhagenDayStart(at),
+        maxMessages: scheduledCost ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
+      }).catch((error: unknown) => { throw storeRefusal(error) ?? error; });
+      if (atomic.status === 'daily_limit') {
+        throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`);
+      }
+      if (atomic.status === 'duplicate') {
+        throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent.', 'duplicate');
+      }
+      if (atomic.status === 'session_missing') {
+        throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
+      }
+      message = atomic.message;
+      newlyStored = atomic.status === 'stored';
+    }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
-    run.sent.push({ title: null, text, messageId: message.id });
-    // The message is Dan's now; bookkeeping must not make the brain send it again.
-    await options.store.recordMessage({ runId: run.runId, sessionId: session.id, messageId: message.id, textHash }, options.now(), AbortSignal.timeout(10_000))
-      .catch(() => undefined);
-    options.announce();
-    options.push({ sessionId: session.id, messageId: message.id, text });
+    if (newlyStored) {
+      run.sent.push({ title: null, text, messageId: message.id });
+      options.announce();
+      if (options.pushEnabled !== false) {
+        options.push({ sessionId: session.id, messageId: message.id, text });
+      }
+    }
     return { messageId: message.id, sessionId: session.id };
   }
   return {
-    send(input: { readonly text: string }, run: PiBrainRun, signal: AbortSignal): Promise<{ messageId: string; sessionId: string }> {
+    send(input: {
+      readonly text: string;
+      readonly evidence?: readonly PiProactiveEvidence[] | Readonly<Record<string, unknown>>;
+      readonly followUpIds?: readonly string[];
+      readonly notificationEvidence?: Readonly<Record<string, unknown>>;
+    }, run: PiBrainRun, signal: AbortSignal): Promise<{ messageId: string; sessionId: string }> {
       const turn = admission.then(() => admit(input, run, signal), () => admit(input, run, signal));
       admission = turn.catch(() => undefined);
       return turn;

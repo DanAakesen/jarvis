@@ -1,3 +1,5 @@
+import { sourceIds, type SourceId } from '../types.js';
+
 export const outreachTiers = ['low', 'medium', 'high'] as const;
 export type OutreachTier = typeof outreachTiers[number];
 export type OutreachRating = 'up' | 'down';
@@ -7,6 +9,44 @@ export const EVENT_DETAIL_MAX_BYTES = 4_096;
 export const EVENT_SOURCE_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/u;
 export const EVENT_KIND_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/u;
 
+// GitHub is project context. A failed deployment also arrives as an activity alert.
+export function isGitHubActivity(event: Pick<ProactiveEventInput, 'source' | 'kind'>): boolean {
+  return event.source === 'github' || (event.source === 'alert' && event.kind === 'deployment_failure') ||
+    (event.source === 'worker' && event.kind === 'task.pull_request_opened');
+}
+
+export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): string | undefined {
+  if (event.source === 'location' && event.kind === 'observation.unavailable' &&
+      event.detail?.reason === 'location_observation_stale') return 'location_expired_context_only';
+  if (isGitHubActivity(event)) return 'github_context_only';
+  if (event.source === 'notes' || event.source === 'todos' || event.source === 'x') return event.source + '_context_only';
+  return event.source === 'weather' ? 'weather_context_only' : undefined;
+}
+
+/** The Proactive source switch that governs a bare event source, if there is one: GitHub and Worker results belong to Factory. */
+export function eventSourceSwitch(source: string): SourceId | undefined {
+  if ((sourceIds as readonly string[]).includes(source)) return source as SourceId;
+  return source === 'github' || source === 'worker' ? 'factory' : undefined;
+}
+
+/**
+ * Every Proactive source an event rests on: the one its own source follows, and any it declares in `detail.evidenceSources`
+ * (a failed reminder rests on Todos, a follow-up on the sources it was made from). The queue's entrance does not queue the
+ * event while one of them is off, the brain settles it as source disabled, and these are the sources the wake can offer as
+ * evidence for it: an event that rests on none can never back a message to Dan.
+ */
+export function eventSourceSwitches(
+  event: { readonly source: string; readonly detail?: Record<string, unknown> | undefined },
+): SourceId[] {
+  const own = eventSourceSwitch(event.source);
+  const declared = event.detail?.evidenceSources;
+  const evidence = Array.isArray(declared)
+    ? declared.filter((value): value is SourceId =>
+      typeof value === 'string' && (sourceIds as readonly string[]).includes(value))
+    : [];
+  return [...new Set([...(own ? [own] : []), ...evidence])];
+}
+
 /** Source and kind are free text on purpose: a new producer needs no schema or enum change. */
 export interface ProactiveEventInput {
   source: string;
@@ -15,6 +55,12 @@ export interface ProactiveEventInput {
   summary: string;
   detail?: Record<string, unknown>;
   occurredAt: Date;
+  /** Stable source object identity. Dedupe and updates are scoped to this, not prose. */
+  identity?: string;
+  /** The material state that changed. It is hashed at the queue boundary. */
+  material?: unknown;
+  /** Earliest time the existing queue may claim this event. */
+  notBeforeAt?: Date;
   /** Record the event as already seen so a first poll never floods the model. */
   baseline?: boolean;
 }
@@ -29,6 +75,9 @@ export interface QueuedEvent {
   occurredAt: Date;
   receivedAt: Date;
   attempts: number;
+  identity?: string | null;
+  materialHash?: string | null;
+  notBeforeAt?: Date | null;
 }
 
 export interface ProactiveEventSink {

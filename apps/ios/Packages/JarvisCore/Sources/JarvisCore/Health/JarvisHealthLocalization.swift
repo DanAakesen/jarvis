@@ -22,6 +22,8 @@ public enum JarvisHealthLocalizationKey: String, CaseIterable, Sendable {
     case sevenDays = "health.period.sevenDays"
     case fourteenDays = "health.period.fourteenDays"
     case activeKcal = "health.activeKcal"
+    case restingTarget = "health.restingTarget"
+    case calorieDeficit = "health.calorieDeficit"
     case activityUnavailable = "health.activityUnavailable"
     case activityPartial = "health.activityPartial"
     case activityStale = "health.activityStale"
@@ -157,7 +159,7 @@ public enum JarvisHealthLocalization {
         case "11", "healthkit11", "crosstraining": key = .workoutCrossTraining
         case "63", "healthkit63", "highintensityintervaltraining", "hiit": key = .workoutHIIT
         case "37", "healthkit37", "running", "run": key = .workoutRunning
-        case "walking": key = .workoutWalking
+        case "walk", "walking", "52", "healthkit52": key = .workoutWalking
         case "cycling": key = .workoutCycling
         case "swimming": key = .workoutSwimming
         case "hiking": key = .workoutHiking

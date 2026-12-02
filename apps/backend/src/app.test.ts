@@ -4,6 +4,7 @@ import sql from 'mssql';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type BuildAppOptions } from './app.js';
 import { loadConfig } from './config.js';
+import type { ConversationStore } from './core/conversation-store.js';
 import { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import { createLogger } from './logging.js';
 import type { WatchTranscriber } from './voice/watch-transcription.js';
@@ -41,6 +42,25 @@ function attachmentStoreFixture() {
 }
 
 describe('Fastify backend', () => {
+  it('ends generic conversation sessions without wall-clock voice usage', async () => {
+    const endSession = vi.fn(async () => true);
+    const onConversationSessionEnded = vi.fn();
+    const { app } = fixture({
+      conversationStore: { endSession } as unknown as ConversationStore,
+      onConversationSessionEnded,
+    });
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/conversation/sessions/7/end',
+      headers: { authorization: 'Bearer a.b.c' },
+    });
+
+    expect(response.statusCode).toBe(204);
+    expect(endSession).toHaveBeenCalledWith('7', { allowWallClockFallback: false });
+    expect(onConversationSessionEnded).toHaveBeenCalledWith('7');
+  });
+
   it('protects watch transcription and rejects unsafe audio without logging content', async () => {
     const transcribe = vi.fn<WatchTranscriber>(async () => 'private transcript');
     const { app, records } = fixture({ watchTranscriber: transcribe });
@@ -65,11 +85,22 @@ describe('Fastify backend', () => {
     expect(records.join('')).not.toContain('private provider details');
     expect((await call({ audio: Buffer.alloc(2_880_000).toString('base64') })).statusCode).toBe(200);
     expect((await call({ audio: 'A'.repeat(3_850_000) })).statusCode).toBe(413);
+  });
+
+  // Each fixture boots a full app (about 0.5 s of CPU on a fast machine, 1 s or more on a CI runner), so the
+  // checks below get their own tests instead of stacking four boots inside one 5 s limit.
+  it('refuses non-owner principals and reports an unconfigured transcriber', async () => {
+    const transcribe = vi.fn<WatchTranscriber>(async () => 'private transcript');
+    const headers = { authorization: `${['Bear', 'er'].join('')} ${['a', 'b', 'c'].join('.')}` };
     const agent = fixture({ auth: async () => ({ kind: 'jarvis-agent', objectId: 'agent', tenantId: 'tenant' }), watchTranscriber: transcribe });
     expect((await agent.app.inject({ method: 'POST', url: '/watch/transcribe', headers, payload: { audio: 'AAA=' } })).statusCode).toBe(403);
     const unavailable = fixture();
     expect((await unavailable.app.inject({ method: 'POST', url: '/watch/transcribe', headers, payload: { audio: 'AAA=' } })).statusCode).toBe(503);
+    expect(transcribe).not.toHaveBeenCalled();
+  });
 
+  it('limits concurrent watch transcriptions before reading a large body', async () => {
+    const headers = { authorization: `${['Bear', 'er'].join('')} ${['a', 'b', 'c'].join('.')}` };
     let release!: () => void;
     let bothStarted!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -96,6 +127,35 @@ describe('Fastify backend', () => {
     }
     expect((await limited.app.inject({ method: 'POST', url: '/watch/transcribe', headers, payload: { audio: 'AAA=' } })).statusCode).toBe(200);
   });
+  it('allows a slow Watch upload and gives recognition its own deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let beginUpload!: () => void;
+    const uploading = new Promise<void>(resolve => { beginUpload = resolve; });
+    let beginRecognition!: () => void;
+    const recognizing = new Promise<void>(resolve => { beginRecognition = resolve; });
+    const { app } = fixture({ watchTranscriber: async () => {
+      beginRecognition();
+      await new Promise(resolve => setTimeout(resolve, 12_000));
+      return 'finished';
+    } });
+    app.addHook('preParsing', async (_request, _reply, payload) => {
+      beginUpload();
+      await new Promise(resolve => setTimeout(resolve, 25_000));
+      return payload;
+    });
+    const pending = Promise.resolve(app.inject({
+      method: 'POST', url: '/watch/transcribe', payload: { audio: 'AAA=' },
+      headers: { authorization: `${['Bear', 'er'].join('')} ${['a', 'b', 'c'].join('.')}` },
+    }));
+    await uploading;
+    await vi.advanceTimersByTimeAsync(25_000);
+    await recognizing;
+    await vi.advanceTimersByTimeAsync(12_000);
+    const response = await pending;
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ text: 'finished' });
+  });
+
   it('times out a non-cooperative transcription at 20 seconds and releases capacity', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let started!: () => void;
@@ -254,10 +314,10 @@ describe('Fastify backend', () => {
   });
   it('supports authenticated API preflight from the web origin', async () => {
     const { app } = fixture();
-    const response = await app.inject({ method: 'OPTIONS', url: '/health', headers: { origin: staticOrigin, 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization,content-type,last-event-id' } });
+    const response = await app.inject({ method: 'OPTIONS', url: '/health', headers: { origin: staticOrigin, 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization,content-type,last-event-id,x-jarvis-turn-id' } });
     expect(response.statusCode).toBe(204);
     expect(response.headers['access-control-allow-origin']).toBe(staticOrigin);
-    expect(response.headers['access-control-allow-headers']).toBe('Authorization, Content-Type, Last-Event-ID');
+    expect(response.headers['access-control-allow-headers']).toBe('Authorization, Content-Type, Last-Event-ID, X-Jarvis-Turn-Id');
   });
   it('rejects disallowed or malformed preflight', async () => {
     const { app } = fixture();

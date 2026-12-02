@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadDatabaseConfig } from './config.js';
+import { createDailyWeatherStore } from './pi-daily-weather.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
@@ -23,8 +24,36 @@ beforeAll(async () => {
   await administrator.connect();
   await administrator.request().batch(`CREATE DATABASE [${database}];`);
   await pool.connect();
+  await pool.request().batch(`CREATE TABLE dbo.proactive_source_status
+    (owner_object_id uniqueidentifier, source_id nvarchar(16), observed_at datetime2(7));`);
+  await pool.request().input('owner', sql.UniqueIdentifier, owner).query(
+    "INSERT dbo.proactive_source_status VALUES (@owner, 'weather', SYSUTCDATETIME())");
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0106_pi_daily_weather.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0080_proactive_events.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(`ALTER TABLE dbo.proactive_event_batches ADD
+    activation_type varchar(10) NOT NULL DEFAULT 'event',
+    satisfied_slot nvarchar(16) NULL;
+    ALTER TABLE dbo.proactive_events ADD
+      identity_key nvarchar(200) NULL,
+      material_hash char(64) NULL,
+      not_before_at datetime2(7) NULL,
+      reopenable bit NOT NULL DEFAULT 0;`);
+  await pool.request().batch(`CREATE UNIQUE INDEX UX_proactive_events_owner_active_identity_test
+      ON dbo.proactive_events (owner_object_id, identity_key)
+      WHERE identity_key IS NOT NULL AND processed_at IS NULL;`);
 });
+it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
+  const clients = Array.from({ length: 6 }, () => createDailyWeatherStore(pool, owner));
+  const seeded = await pool.request().query("SELECT event_ref FROM dbo.pi_daily_weather WHERE event_ref = 'legacy-weather-observation'");
+  expect(seeded.recordset).toHaveLength(1);
+  const won = await Promise.all(clients.map(client => client.claim('2043-11-27', 'calendar-event:trip')));
+  expect(won.filter(Boolean)).toHaveLength(1);
+  const forecast = { source: 'weather', state: 'ok', reason: null, observedAt: now.toISOString(), facts: [] } as const;
+  await clients[0]!.save('2043-11-27', { ...forecast, facts: [] });
+  expect(await clients[1]!.read('2043-11-27')).toEqual({ eventRef: 'calendar-event:trip', result: forecast });
+  expect(await clients[2]!.claim('2043-11-28', 'calendar-event:trip')).toBe(true);
+});
+
 afterAll(async () => {
   await pool.close();
   if (administrator.connected) {
@@ -56,6 +85,22 @@ describe('proactive event queue on SQL Server', () => {
     expect(await other.claim(now, 10, 60_000)).toEqual([]);
   });
 
+  it('keeps one daily cost crossing after settlement across replicas and changing estimates', async () => {
+    const costOwner = randomUUID();
+    const first = createProactiveEventStore(pool, costOwner);
+    const cost = { source: 'cost', kind: 'spike.daily', dedupeKey: 'cost:spike:2026-11-15',
+      summary: 'Spend crossed threshold', detail: { todayDkk: 50 }, occurredAt: now };
+    const original = await first.enqueue(cost, now);
+    expect(original.inserted).toBe(true);
+    await first.claim(now, 1, 60_000);
+    await first.settle([{ id: original.id, outcome: 'silence' }], now);
+    const later = new Date(now.getTime() + 6 * 3_600_000);
+    const results = await Promise.all([60, 65].map(todayDkk =>
+      createProactiveEventStore(pool, costOwner).enqueue({ ...cost, detail: { todayDkk }, occurredAt: later }, later)));
+    expect(results).toEqual(Array(2).fill({ id: original.id, inserted: false }));
+    expect(await first.claim(later, 10, 60_000)).toEqual([]);
+  });
+
   it('leases claimed events, lets two workers claim disjoint events, and releases them on retry', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     for (let index = 0; index < 4; index += 1) await queue.enqueue(event(`lease-${index}`), new Date(now.getTime() + index));
@@ -79,13 +124,18 @@ describe('proactive event queue on SQL Server', () => {
     const b = await queue.enqueue({ ...event('settle-b'), source: 'mail', kind: 'message.new' }, now);
     const batch = randomUUID();
     await queue.claim(now, 10, 60_000);
-    await queue.startBatch(batch, now, 1);
-    await queue.startBatch(randomUUID(), now, 1);
+    await queue.startBatch(batch, now, 1, { activationType: 'scheduled', satisfiedSlot: '2026-11-15T07:00' });
+    await queue.startBatch(randomUUID(), new Date(now.getTime() + 1), 1, {
+      activationType: 'event', satisfiedSlot: '2026-11-15T18:00',
+    });
     await queue.settle([{ id: a.id, outcome: 'outreach x (medium)', batchId: batch }, { id: b.id, outcome: 'rule: stale' }], now);
     expect(await queue.hasWork(new Date(now.getTime() + 3_600_000))).toBe(false);
     const since = new Date(now.getTime() - 60_000);
     // A call that settled nothing still counts.
     expect(await queue.modelBatchesSince(since)).toBe(2);
+    await expect(queue.lastBatch()).resolves.toMatchObject({
+      activationType: 'event', satisfiedSlot: '2026-11-15T18:00',
+    });
     expect(await queue.escalatedSince('github', since)).toBe(1);
     expect(await queue.escalatedSince('mail', since)).toBe(0);
     expect(await queue.hasSource('mail')).toBe(true);
@@ -102,6 +152,100 @@ describe('proactive event queue on SQL Server', () => {
     expect(await queue.purge(new Date(now.getTime() - 1))).toBe(0);
     expect(await queue.purge(new Date(now.getTime() + 1))).toBe(1);
     expect(await queue.enqueue(event('baseline'), now)).toMatchObject({ inserted: true });
+  });
+
+  it('updates one active identity only for material change and holds future work until not_before_at', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const dueAt = new Date(now.getTime() + 60_000);
+    const first = await queue.enqueue({
+      ...event('identity-v1'),
+      identity: 'calendar-event:stable',
+      material: { startsAt: dueAt.toISOString() },
+      notBeforeAt: dueAt,
+    }, now);
+    expect(await queue.hasWork(now)).toBe(false);
+    expect(await queue.enqueue({
+      ...event('identity-v1'),
+      identity: 'calendar-event:stable',
+      material: { startsAt: dueAt.toISOString() },
+      notBeforeAt: dueAt,
+    }, now)).toMatchObject({ id: first.id, inserted: false });
+    const changedInput = {
+      ...event('identity-v2', { startsAt: new Date(dueAt.getTime() + 60_000).toISOString() }),
+      identity: 'calendar-event:stable',
+      material: { startsAt: new Date(dueAt.getTime() + 60_000).toISOString() },
+      notBeforeAt: dueAt,
+    };
+    const changed = await queue.enqueue(changedInput, now);
+    expect(changed.inserted).toBe(true);
+    const claimed = await queue.claim(dueAt, 10, 60_000);
+    expect(claimed.map(({ id }) => id)).toEqual([changed.id]);
+    expect(await queue.cancel('calendar-event:stable', dueAt, 'follow-up cancelled in test')).toBe(true);
+    expect(await queue.hasWork(new Date(dueAt.getTime() + 1))).toBe(false);
+    const reopened = await queue.enqueue(changedInput, new Date(dueAt.getTime() + 1_000));
+    expect(reopened).toMatchObject({ inserted: true });
+    expect(reopened.id).not.toBe(changed.id);
+    await queue.settle([{ id: changed.id, outcome: 'late result from old worker' }], new Date(dueAt.getTime() + 1_100));
+    await queue.retryLater([changed.id], new Date(dueAt.getTime() + 60_000));
+    expect(await queue.claim(dueAt, 10, 60_000)).toMatchObject([{ id: reopened.id }]);
+  });
+
+  it('reactivates an earlier material version after the newer version has settled', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const original = {
+      ...event('reactivate-a'),
+      identity: 'calendar-event:reactivate',
+      material: { startsAt: 'A' },
+      notBeforeAt: now,
+    };
+    const changed = {
+      ...event('reactivate-b'),
+      identity: 'calendar-event:reactivate',
+      material: { startsAt: 'B' },
+      notBeforeAt: now,
+    };
+    const first = await queue.enqueue(original, now);
+    const changedRow = await queue.enqueue(changed, now);
+    const changedClaim = await queue.claim(now, 10, 60_000);
+    expect(changedClaim).toMatchObject([{ id: changedRow.id }]);
+    await queue.settle([{ id: changedRow.id, outcome: 'brain wake delivered' }], now);
+    const reopened = await queue.enqueue(original, new Date(now.getTime() + 1_000));
+    expect(reopened).toMatchObject({ inserted: true });
+    expect(reopened.id).not.toBe(first.id);
+    expect(await queue.claim(now, 10, 60_000)).toMatchObject([{ id: reopened.id }]);
+  });
+
+  it('selects reopenable material generations independently of a reused dedupe key', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const original = {
+      ...event('shared-material-key'),
+      identity: 'calendar-event:shared-material',
+      material: { startsAt: 'A' },
+      notBeforeAt: now,
+    };
+    const changed = { ...original, material: { startsAt: 'B' }, summary: 'Moved' };
+    await queue.enqueue(original, now);
+    const changedRow = await queue.enqueue(changed, new Date(now.getTime() + 1));
+    const revertedRow = await queue.enqueue(original, new Date(now.getTime() + 2));
+    const returnedRow = await queue.enqueue(changed, new Date(now.getTime() + 3));
+    expect(returnedRow).toMatchObject({ inserted: true });
+    expect(returnedRow.id).not.toBe(changedRow.id);
+    expect(returnedRow.id).not.toBe(revertedRow.id);
+    expect(await queue.claim(now, 10, 60_000)).toMatchObject([{ id: returnedRow.id }]);
+  });
+
+  it('computes the first due instant across the whole owner queue before truncating', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const future = new Date(now.getTime() + 2 * 60 * 60_000);
+    for (let index = 0; index < 205; index += 1) {
+      await queue.enqueue({
+        ...event(`order-${index}`),
+        notBeforeAt: future,
+      }, new Date(now.getTime() + index));
+    }
+    const earlier = new Date(now.getTime() + 1_000);
+    await queue.enqueue({ ...event('order-due') }, earlier);
+    expect(await queue.nextDueAt()).toEqual(earlier);
   });
 });
 
@@ -129,9 +273,12 @@ describe('event pipeline on SQL Server', () => {
         createPushChannel(async (request) => { pushes.push(request); return { status: 'sent', reason: null, attempted: 1, accepted: 1, statusCode: 201 }; }),
       ],
     });
-    await queue.enqueue({ ...event('e2e-1'), occurredAt: new Date(now.getTime() - 60_000) }, now);
-    await queue.enqueue({ ...event('e2e-2'), kind: 'workflow_run.success' }, now);
-    await queue.enqueue({ ...event('e2e-3'), occurredAt: new Date(now.getTime() - 30_000) }, now);
+    const calendarEvent = (key: string, occurredAt: Date, detail: Record<string, unknown> = {}) => ({
+      source: 'calendar', kind: 'calendar.clash', dedupeKey: key, summary: 'Calendar event changed', detail, occurredAt,
+    });
+    await queue.enqueue(calendarEvent('e2e-1', new Date(now.getTime() - 60_000)), now);
+    await queue.enqueue(calendarEvent('e2e-2', now, { endsAt: new Date(now.getTime() - 1_000).toISOString() }), now);
+    await queue.enqueue(calendarEvent('e2e-3', new Date(now.getTime() - 30_000)), now);
     pipeline.wake();
     const result = await pipeline.tick(new AbortController().signal);
     expect(result).toMatchObject({ outcome: 'done', claimed: 3, dropped: 1, outreach: 1 });
@@ -177,7 +324,7 @@ describe('proactive outreach ledger on SQL Server', () => {
     await expect(pool.request().batch(down)).rejects.toThrow('durable evidence');
     await pool.request().query('DELETE dbo.proactive_outreach');
     await pool.request().batch(down);
-    const { recordset } = await pool.request().query(`SELECT COUNT(*) AS tables FROM sys.tables WHERE name LIKE N'proactive_%';`);
+    const { recordset } = await pool.request().query(`SELECT COUNT(*) AS tables FROM sys.tables WHERE name IN (N'proactive_events', N'proactive_event_batches', N'proactive_outreach');`);
     expect(recordset[0]?.tables).toBe(0);
   });
 });

@@ -1,6 +1,9 @@
 import JarvisCore
+import os
 import SwiftUI
 import UIKit
+
+private let composerSignposter = OSSignposter(subsystem: "dk.jarvis.app", category: "composer")
 
 /// One native editor survives submission so clearing a draft does not dismiss the keyboard.
 /// Return submits; a Return that confirms marked text remains an input-method operation.
@@ -11,6 +14,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
     let identifier: String
     let hint: String
     let isDisabled: Bool
+    let isCompact: Bool
     let onSubmit: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -34,13 +38,13 @@ struct JarvisComposerTextInput: UIViewRepresentable {
 
         let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: view.traitCollection)
         if view.font != font { view.font = font }
-        view.textColor = .label
         view.tintColor = UIColor(JarvisDesignTokens.primaryAccent)
-        view.placeholderLabel.text = placeholder
-        view.placeholderLabel.font = view.font
-        view.accessibilityLabel = placeholder
-        view.accessibilityIdentifier = identifier
-        view.accessibilityHint = hint
+        view.updatePresentation(compact: isCompact)
+        if view.placeholderLabel.font != font { view.placeholderLabel.font = font }
+        if view.placeholderLabel.text != placeholder { view.placeholderLabel.text = placeholder }
+        if view.accessibilityLabel != placeholder { view.accessibilityLabel = placeholder }
+        if view.accessibilityIdentifier != identifier { view.accessibilityIdentifier = identifier }
+        if view.accessibilityHint != hint { view.accessibilityHint = hint }
         if view.isEditable == isDisabled { view.isEditable = !isDisabled }
         if view.isSelectable == isDisabled { view.isSelectable = !isDisabled }
         coordinator.reconcileText(in: view)
@@ -76,10 +80,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
         func reconcileText(in view: JarvisComposerTextView) {
             let current = parent.draft
             let submitted = editorRevision != current.revision
-            guard submitted || (view.text != current.text && view.markedTextRange == nil) else {
-                view.refreshPlaceholderAndSize()
-                return
-            }
+            guard submitted || (view.text != current.text && view.markedTextRange == nil) else { return }
 
             isReconcilingText = true
             defer { isReconcilingText = false }
@@ -130,6 +131,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
                 reconcileText(in: view)
                 return
             }
+            composerSignposter.emitEvent("Native draft edit")
             parent.draft.edit(view.text, revision: editorRevision)
             view.refreshPlaceholderAndSize()
         }
@@ -146,6 +148,9 @@ struct JarvisComposerTextInput: UIViewRepresentable {
 
         func scheduleFocusUpdate(for view: JarvisComposerTextView) {
             focusRequest &+= 1
+            let wantsFocus = parent.isFocused.wrappedValue
+            guard (parent.isDisabled && wantsFocus) ||
+                    ((wantsFocus && !parent.isDisabled) != view.isFirstResponder) else { return }
             let request = focusRequest
             // UIKit delegate callbacks must not write SwiftUI focus state during updateUIView.
             DispatchQueue.main.async { [weak self, weak view] in
@@ -170,10 +175,13 @@ final class JarvisComposerTextView: UITextView {
     let placeholderLabel = UILabel()
     var onWindowReady: ((JarvisComposerTextView) -> Void)?
     private(set) var isPasting = false
+    private var isCompact = false
+    private var measured: (width: CGFloat, font: UIFont?, height: CGFloat)?
 
     init() {
         super.init(frame: .zero, textContainer: nil)
         backgroundColor = .clear
+        textColor = .label
         isScrollEnabled = false
         showsVerticalScrollIndicator = false
         textContainerInset = .zero
@@ -192,6 +200,22 @@ final class JarvisComposerTextView: UITextView {
 
     required init?(coder: NSCoder) { return nil }
 
+    func updatePresentation(compact: Bool) {
+        let inset = compact ? max(0, (JarvisDesignTokens.chatMinimumTapTarget - minimumHeight) / 2) : 0
+        guard compact != isCompact || textContainerInset.top != inset else { return }
+        isCompact = compact
+        textContainer.maximumNumberOfLines = compact ? 1 : 0
+        textContainer.lineBreakMode = compact ? .byTruncatingTail : .byWordWrapping
+        textContainerInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
+        if compact {
+            isScrollEnabled = false
+            setContentOffset(.zero, animated: false)
+        }
+        measured = nil
+        invalidateIntrinsicContentSize()
+        setNeedsLayout()
+    }
+
     override func paste(_ sender: Any?) {
         // A pasted newline is content, even when it is the entire pasteboard string.
         isPasting = true
@@ -206,21 +230,32 @@ final class JarvisComposerTextView: UITextView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        placeholderLabel.frame = CGRect(x: 0, y: 0, width: bounds.width, height: minimumHeight)
+        placeholderLabel.frame = CGRect(x: 0, y: textContainerInset.top, width: bounds.width, height: minimumHeight)
         guard bounds.width > 0 else { return }
-        let needsScrolling = naturalHeight(for: bounds.width) > maximumHeight
+        let needsScrolling = !isCompact && naturalHeight(for: bounds.width) > maximumHeight
         if isScrollEnabled != needsScrolling { isScrollEnabled = needsScrolling }
     }
 
     func refreshPlaceholderAndSize() {
         placeholderLabel.isHidden = !text.isEmpty
+        guard !isCompact else { return }
+        let previous = measured
+        measured = nil
+        if let previous, bounds.width > 0, previous.width == bounds.width, previous.font == font {
+            let height = naturalHeight(for: bounds.width)
+            if (height > maximumHeight) != isScrollEnabled { setNeedsLayout() }
+            if editorHeight(for: previous.height) == editorHeight(for: height) { return }
+        }
         invalidateIntrinsicContentSize()
         setNeedsLayout()
     }
 
     func composerSize(for width: CGFloat) -> CGSize {
-        CGSize(width: width, height: min(maximumHeight, max(minimumHeight, naturalHeight(for: width))))
+        let height = isCompact ? max(minimumHeight, JarvisDesignTokens.chatMinimumTapTarget) : editorHeight(for: naturalHeight(for: width))
+        return CGSize(width: width, height: height)
     }
+
+    private func editorHeight(for height: CGFloat) -> CGFloat { min(maximumHeight, max(minimumHeight, height)) }
 
     private var minimumHeight: CGFloat { ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight) }
     private var maximumHeight: CGFloat {
@@ -228,6 +263,11 @@ final class JarvisComposerTextView: UITextView {
     }
 
     private func naturalHeight(for width: CGFloat) -> CGFloat {
-        ceil(super.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        if let measured, measured.width == width, measured.font == font { return measured.height }
+        let interval = composerSignposter.beginInterval("Measure composer text", id: composerSignposter.makeSignpostID())
+        defer { composerSignposter.endInterval("Measure composer text", interval) }
+        let height = ceil(super.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        measured = (width, font, height)
+        return height
     }
 }

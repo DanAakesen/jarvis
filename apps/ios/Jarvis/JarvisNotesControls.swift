@@ -11,14 +11,18 @@ struct JarvisAccessoryToolButton: View {
     let title: String
     let systemImage: String
     var identifier: String
+    var glyph: String?
     var isDisabled = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemImage)
+            Group {
+                if let glyph { Text(glyph).fontWeight(.semibold) }
+                else { Image(systemName: systemImage) }
+            }
                 .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
-                .foregroundStyle(JarvisDesignTokens.secondaryAccent.opacity(isDisabled ? 0.4 : 1))
+                .foregroundStyle(Color.primary.opacity(isDisabled ? 0.4 : 1))
                 .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
                 .contentShape(Rectangle())
         }
@@ -41,10 +45,11 @@ struct JarvisAccessoryToolMenu<Content: View>: View {
         } label: {
             Image(systemName: systemImage)
                 .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
-                .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                .foregroundStyle(.primary)
                 .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
                 .contentShape(Rectangle())
         }
+        .tint(Color.primary)
         .accessibilityLabel(title)
         .accessibilityIdentifier(identifier)
     }
@@ -131,7 +136,7 @@ struct JarvisInlineBanner<Actions: View>: View {
         }
         .padding(JarvisDesignTokens.notesSectionSpacing)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
     }
@@ -279,8 +284,19 @@ struct JarvisTaskRing: View {
     }
 }
 
-/// A row with the approved swipe: short left swipe pins, long left swipe deletes. Pin and Delete are also named
-/// accessibility actions, so nothing depends on the gesture. The owner confirms deletion; this row only asks.
+extension View {
+    func jarvisPinnedNoteMenu(copy: JarvisNotesCopy, onUnpin: @escaping () -> Void,
+                              onDelete: @escaping () -> Void) -> some View {
+        contextMenu {
+            Button(action: onUnpin) { Label(copy.unpin, systemImage: "pin.slash") }
+            Button(role: .destructive, action: onDelete) { Label(copy[.delete], systemImage: "trash") }
+        }
+    }
+}
+
+/// A row with the approved swipe: short left swipe pins, long left swipe deletes. On a pinned row (`isPinned`) the
+/// swipe only unpins, however far it goes. Pin and Delete are also named accessibility actions, so nothing depends
+/// on the gesture. The owner confirms deletion; this row only asks.
 struct JarvisPinDeleteSwipeRow<Content: View>: View {
     let title: String
     var accessibilityValue = ""
@@ -288,6 +304,7 @@ struct JarvisPinDeleteSwipeRow<Content: View>: View {
     let pinTitle: String
     let pinImage: String
     let deleteTitle: String
+    var isPinned = false
     var isDisabled = false
     var extraActionTitle: String?
     var onExtra: (() -> Void)?
@@ -300,7 +317,7 @@ struct JarvisPinDeleteSwipeRow<Content: View>: View {
     private let pinWidth = CGFloat(JarvisNotesLogic.pinSwipeDistance)
     private let deleteWidth = CGFloat(JarvisNotesLogic.deleteSwipeDistance)
 
-    private var isDeleting: Bool { -offset >= deleteWidth }
+    private var isDeleting: Bool { !isPinned && -offset >= deleteWidth }
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -341,11 +358,11 @@ struct JarvisPinDeleteSwipeRow<Content: View>: View {
                         state = 0
                         return
                     }
-                    state = min(0, max(-deleteWidth, value.translation.width))
+                    state = min(0, max(isPinned ? -pinWidth : -deleteWidth, value.translation.width))
                 }
                 .onEnded { value in
                     guard !isDisabled, abs(value.translation.width) > abs(value.translation.height) else { return }
-                    switch JarvisNotesLogic.swipeAction(distance: Double(-value.translation.width)) {
+                    switch JarvisNotesLogic.swipeAction(distance: Double(-value.translation.width), allowsDelete: !isPinned) {
                     case .delete: onDelete()
                     case .pin: onPin()
                     case .none: break

@@ -1,25 +1,47 @@
 import { createHash } from 'node:crypto';
+import { failureCopy } from '@jarvis/contracts';
 import {
   FOUNDRY_AGENT_SCOPE, parseEvents,
   type ConversationAgent, type ConversationAgentChunk, type ConversationAgentInput,
 } from '../core/chat-agent.js';
-import { foundryTokenCosts } from '../core/usage-pricing.js';
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
+import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
-import { formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
-import { chatTurnKinds, type PiStore, type PiStoredTurn, type PiTurnRecord } from './store.js';
+import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
+import { windowsPresentation } from '../core/windows-origin.js';
+import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
+import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
+import { azureToolPrefix } from './remote-mcp.js';
+import {
+  allTurnKinds, chatTurnKinds, type PiProactiveEvidence, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
+} from './store.js';
 import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from './turns.js';
+import type { PiActivationService } from './activation.js';
+import type { PiActivationType } from './situation.js';
+import type { PiCapabilityNote } from './capabilities.js';
 
-export interface PiUsage { readonly inputTokens: number; readonly cachedTokens: number; readonly outputTokens: number }
+export interface PiRuntimeTurnEvidence {
+  readonly channel: 'chat' | 'voice';
+  readonly outcome: 'ok' | 'failed' | 'cancelled' | 'timeout';
+  readonly at: string;
+  readonly source: 'turn' | 'brain';
+  readonly reason?: 'budget_exhausted' | 'budget_unavailable' | 'conversation_wait_timeout' | 'preflight_failed';
+}
 
 export type PiEvent =
   | { readonly kind: 'delta'; readonly text: string }
   | { readonly kind: 'tool'; readonly server: string }
   /** An MCP call finished. `failed` is the harness's own report, for servers whose results we do not record ourselves. */
-  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean }
+  | { readonly kind: 'tool_done'; readonly server: string; readonly name: string; readonly failed: boolean; readonly code?: string; readonly status?: number }
   /** The harness listed a server's tools at the start of a response: the proof that a server is attached and reachable. */
-  | { readonly kind: 'tools_listed'; readonly server: string; readonly tools: number; readonly failed: boolean }
-  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null };
+  | { readonly kind: 'tools_listed'; readonly server: string; readonly tools: number; readonly failed: boolean; readonly code?: string; readonly status?: number }
+  /** A follow-up request is about to answer the harness's client-side items; `answered` counts every item answered so far in the turn. */
+  | { readonly kind: 'round_start'; readonly round: number; readonly answered: number }
+  /** The harness ran this many calls itself in a response (a sub-agent `task`, shell, file tools); nothing was answered for them. */
+  | { readonly kind: 'round_calls'; readonly native: number }
+  /** One response of the turn completed, with its own usage; `done` carries the sum, so only a failed turn needs these. */
+  | { readonly kind: 'round_done'; readonly usage: PiUsage }
+  | { readonly kind: 'done'; readonly usage: PiUsage; readonly responseId: string | null; readonly rounds?: number; readonly answered?: number };
 
 export interface PiWarmResult {
   readonly state: 'warm' | 'cold';
@@ -28,16 +50,53 @@ export interface PiWarmResult {
   readonly skipped?: 'budget_exhausted' | 'paused_after_failures' | 'recent_failure';
 }
 
+export interface PiTurnTotals { readonly turns: number; readonly costDkk: number }
+
+/** One turn of the ledger as the status shows it: what kind it was, and for a wake what woke it. Never text. */
+export interface PiRecentTurn {
+  readonly at: string;
+  readonly kind: PiTurnKind;
+  readonly outcome: PiTurnRecord['outcome'];
+  readonly inputTokens: number;
+  readonly cachedTokens: number;
+  readonly outputTokens: number;
+  readonly costDkk: number;
+  readonly totalMs: number;
+  readonly activation?: { readonly type: NonNullable<PiTurnRecord['activationType']>; readonly source: string | null };
+}
+
+/**
+ * Who made the calls, from the turn ledger: `chat` (Chat and Voice), `warm` (a warm-up of the conversation), `smoke` (the deploy
+ * smoke) and `brain` (a Background PI wake, with `activation.source` saying what woke it: `timer`, `manual`, `watch`, an event
+ * source or `mixed`). A watch look is not a kind of its own.
+ */
+export interface PiTurnAttribution {
+  /** The last 24 hours by kind; a kind with no turn is zero. */
+  readonly last24h: Readonly<Record<PiTurnKind, PiTurnTotals>>;
+  /** The newest turns of any kind, newest first, so a call that repeats on a schedule can be recognised. */
+  readonly recent: readonly PiRecentTurn[];
+}
+
+export const noTurnAttribution: PiTurnAttribution = {
+  last24h: { chat: { turns: 0, costDkk: 0 }, warm: { turns: 0, costDkk: 0 }, smoke: { turns: 0, costDkk: 0 }, brain: { turns: 0, costDkk: 0 } },
+  recent: [],
+};
+
+const recentTurnLimit = 20;
+
 export interface PiStatus {
   readonly enabled: boolean;
   readonly reason: null | 'not_configured' | 'budget_exhausted';
   readonly agent: { readonly name: string | null; readonly model: string; readonly effort: string };
   readonly month: { readonly spentDkk: number; readonly capDkk: number; readonly remainingDkk: number; readonly turns: number };
   readonly warm: { readonly state: 'cold' | 'warm'; readonly warmedAt: string | null };
+  /** The newest Chat, Voice, warm-up or smoke turn; a Background PI wake is in `turns`, not here. */
   readonly lastTurn: null | {
+    readonly kind: PiTurnKind;
     readonly at: string; readonly firstTextMs: number | null; readonly totalMs: number; readonly inputTokens: number;
     readonly cachedTokens: number; readonly outputTokens: number; readonly costDkk: number;
   };
+  readonly turns: PiTurnAttribution;
 }
 
 export interface PiGatewayOptions {
@@ -48,9 +107,12 @@ export interface PiGatewayOptions {
   readonly timeZone: string;
   readonly store: PiStore;
   readonly registry: PiTurnRegistry;
+  readonly activations: PiActivationService;
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   /** The owner-specific persona block; it is re-read each turn and sent only when it changed. */
   readonly context: (signal: AbortSignal) => Promise<string>;
+  /** The environment note (Azure subscription and resource group, GitHub defaults); the smoke sends it on the turn that needs it. */
+  readonly environment?: string | undefined;
   readonly recordUsage?: ((usage: { model: string; inputTokens: number; outputTokens: number; eventId: string }) => Promise<void>) | undefined;
   readonly fetcher?: typeof fetch;
   readonly now?: () => Date;
@@ -58,7 +120,13 @@ export interface PiGatewayOptions {
   readonly turnTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly warmFreshMs?: number;
+  /** Base delay for retrying a response that was rejected or failed before producing anything. */
+  readonly streamRetryDelayMs?: number;
   readonly brainTimeoutMs?: number;
+  /** Bounded runtime evidence for status pages; status consumers must not inspect turn text. */
+  readonly onRuntimeTurn?: (evidence: PiRuntimeTurnEvidence) => void;
+  /** The tool overview note; production installs it after app setup (`setCapabilityNote`). */
+  readonly capabilityNote?: () => PiCapabilityNote;
 }
 
 export interface PiBrainRunResult {
@@ -78,62 +146,398 @@ export interface PiBrainRunResult {
   readonly error?: PiGatewayError | undefined;
 }
 
+interface PiTurnInput extends ConversationAgentInput {
+  /** Deliver the timeout sentence at the deadline, before the stream finishes its cancellation. */
+  readonly onTurnDeadline?: (spokenMessage: string) => void;
+  /** Monotonic deadline when the channel has a shorter wait than the gateway. */
+  readonly deadlineAt?: number;
+}
+
 export interface PiGateway extends ConversationAgent {
+  stream(input: PiTurnInput, authorization: string, signal: AbortSignal): AsyncIterable<ConversationAgentChunk>;
   /**
-   * One brain wake in its own scratch conversation, never the owner's chat conversation. It spends against the brain's
-   * budget, not the chat cap; the caller has already checked that budget. A failure is returned with what was billed.
+   * One brain wake in its own scratch conversation, never the owner's chat conversation. It opens like a new chat conversation
+   * (the same trusted context and tool overview) and spends against the brain's budget, not the chat cap; the caller has already
+   * checked that budget. A failure is returned with what was billed.
    */
-  runBrain(input: { readonly runId: string; readonly body: string }, signal: AbortSignal): Promise<PiBrainRunResult>;
+  runBrain(input: {
+    readonly runId: string;
+    readonly body: string;
+    readonly activationType?: PiActivationType;
+    readonly activationSource?: string | null;
+    readonly slotKey?: string | null;
+    readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+  }, signal: AbortSignal): Promise<PiBrainRunResult>;
   /** Never spends when over the cap or after failures: it then returns `skipped` instead of calling the model. */
   warm(signal: AbortSignal): Promise<PiWarmResult>;
   status(signal: AbortSignal): Promise<PiStatus>;
+  setCapabilityNote?(read: () => PiCapabilityNote): void;
   /** Low-level streaming used by the deploy smoke; it never touches the owner's conversation. */
   readonly smokeKit: {
-    createConversation(signal: AbortSignal): Promise<string>;
+    withConversation<T>(signal: AbortSignal, run: (conversationId: string) => Promise<T>): Promise<T>;
     respond(conversationId: string, input: string, signal: AbortSignal): AsyncGenerator<PiEvent>;
     openGrant(signal: AbortSignal): PiTurnGrant;
     closeGrant(turn: string): void;
     recordSmoke(turn: PiTurnRecord, signal: AbortSignal): Promise<void>;
-    format(turn: string, text: string, channel?: 'voice'): string;
+    format(turn: string, text: string, channel?: 'voice' | 'environment'): string;
     cost(usage: PiUsage): number;
     now(): Date;
   };
 }
 
-/** Measured fixed prompt of the managed harness (about 11k input tokens per call), used only to price a turn that never reported usage. */
-const estimatedPromptTokens = 12_000;
 /** A failed warm-up is not retried for this long, and three failed turns in a row pause warm-ups for the longer one. */
 const warmFailureCooldownMs = 10 * 60_000;
 const repeatedFailures = 3;
 const repeatedFailurePauseMs = 30 * 60_000;
+/** A turn cancelled this recently may still be running on Foundry's side, which is worth knowing when the next one fails. */
+const previousCancelledWindowMs = 120_000;
+const scratchCleanupMs = 5_000;
+/** Streams that die like this before any output are the only ones retried: no text, reasoning or tool call exists, so nothing has run. */
+const retryableStreamFailures: ReadonlySet<string> = new Set(['stream_ended_without_completed', 'stream_broke']);
+/** A Foundry `response.failed` or `error` is retried only with one of these codes; `incomplete`, content filters, tool errors and unknown codes never are. */
+const transientFoundryCodes: ReadonlySet<string> = new Set([
+  'server_error', 'temporarily_unavailable', 'timeout',
+]);
+const maxResponseRetries = 2;
+/** Monotone: take a baseline for each round, since a follow-up already has tool evidence from earlier rounds. */
+const toolProgress = (grant: PiTurnGrant): number =>
+  grant.requests.count + grant.results.length + grant.actions.count + grant.pushes.count;
+/**
+ * What a turn that fails part-way has spent: the usage of every response that completed, plus the conservative estimate for
+ * the one in flight when it had produced text or a tool call. A turn that completes bills the summed usage of `done` instead.
+ */
+function createSpendTracker() {
+  let completed: PiUsage | undefined;
+  let characters = 0;
+  let started = false;
+  return {
+    note(event: PiEvent): void {
+      if (event.kind === 'delta') { started = true; characters += event.text.length; }
+      else if (event.kind === 'tool') started = true;
+      else if (event.kind === 'round_done') {
+        completed = {
+          inputTokens: (completed?.inputTokens ?? 0) + event.usage.inputTokens,
+          cachedTokens: (completed?.cachedTokens ?? 0) + event.usage.cachedTokens,
+          outputTokens: (completed?.outputTokens ?? 0) + event.usage.outputTokens,
+        };
+        characters = 0;
+        started = false;
+      }
+    },
+    estimate(): PiUsage | undefined {
+      if (!started) return completed;
+      return {
+        inputTokens: (completed?.inputTokens ?? 0) + ESTIMATED_PROMPT_TOKENS, cachedTokens: completed?.cachedTokens ?? 0,
+        outputTokens: (completed?.outputTokens ?? 0) + Math.ceil(characters / 3),
+      };
+    },
+  };
+}
+/**
+ * A failure that Foundry itself reported before the model produced anything or reached a tool did nothing, and saying so tells Dan a
+ * retry is safe. A stream that merely stopped may still be running on Foundry's side, so it never gets this. `phase` is a single
+ * response, so the caller only asks about the first response of a turn.
+ */
+function untouched(error: unknown, phase: StreamPhase, grant: PiTurnGrant | undefined): unknown {
+  if (!(error instanceof PiGatewayError) || error.kind !== 'cut_off' || phase.failure !== 'foundry_response_failed' ||
+    phase.sawOutput || !grant || toolProgress(grant) > 0) return error;
+  return new PiGatewayError(error.code, 'cut_off_clean', { cause: error, ...(error.detail ? { detail: error.detail } : {}) });
+}
 const monthStart = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 const count = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000 ? value : 0;
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 /** A server label or tool name from the provider, kept short and plain before it reaches a log or a report. */
 const label = (value: unknown): string => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/u.test(value) ? value : '';
 
-/** A stalled provider stream must not outlive a cancel or the turn deadline, whether or not the transport reacts to the signal. */
-function readUnlessAborted(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal): Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>> {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    reader.read().then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+/** A harness event or item type kept to one plain lowercase token before it reaches a log; anything else is `other`. */
+const harnessLabel = (value: unknown): string | undefined =>
+  typeof value !== 'string' ? undefined : /^[a-z0-9_.-]{1,64}$/u.test(value) ? value : 'other';
+const harnessListLimit = 25;
+/** Most `unknown_item` events one stream may emit, so a hostile or buggy stream cannot flood the log. */
+const unknownItemLogLimit = 5;
+/** Output item types the gateway expects; anything else is logged once per stream as `pi.harness_item`. */
+const knownItemTypes = new Set(['message', 'reasoning', 'mcp_call', 'mcp_list_tools']);
+/** Logical rounds per turn, excluding retries: the first request plus at most seven follow-ups answering client-side items. */
+const maxTurnRounds = 8;
+/** Client-owned items one follow-up may answer; more than this is not a tool loop but a runaway stream. */
+const maxClientItemsPerRound = 16;
+/**
+ * Harness calls tracked per response. The harness runs most of them itself, so this is far above what a follow-up may answer.
+ * Calls beyond it are not tracked but the stream is still read to its end: they count as native when output follows them.
+ */
+const maxTrackedCalls = 512;
+/** Output items tracked per response, by id and by output index. Past it the reply is whatever streamed: nothing is reconciled, so nothing can repeat. */
+const maxTrackedItems = 2048;
+const callItemTypes: ReadonlySet<string> = new Set(['function_call', 'mcp_approval_request']);
+
+/**
+ * What shows that the harness itself ran a call: a result for its `call_id`, an `output` on the item, or more output after it
+ * in the same response (text, reasoning or any other item). A call that has none of these when the response completes is
+ * waiting for the client.
+ */
+type NativeEvidence = 'result_item' | 'own_output' | 'later_output' | 'final_output';
+type HarnessCallRule = NativeEvidence | 'last_item_unanswered' | 'incomplete_item' | 'replayed';
+type HarnessCallClass = 'native' | 'client_owned' | 'unknown';
+
+/** A `function_call` or `mcp_approval_request` the harness emitted, merged from its `added`, argument and `done` events (later events win). */
+interface HarnessCall {
+  readonly item: Record<string, unknown>;
+  native?: NativeEvidence;
+  /** The harness showed the item finished: a `completed` status, or a `done` event or final output entry that has no status. An item that was only added shows nothing. */
+  completed?: boolean;
+}
+
+/**
+ * An output item the response opened. `calls` is how many calls were tracked when it did and `overflow` whether calls beyond
+ * the tracking limit had been seen, so closing it later is not output that follows those calls. `text` is what the reply
+ * holds of the item, by content index.
+ */
+interface OutputSlot {
+  readonly calls: number;
+  readonly overflow: boolean;
+  readonly text: Map<number, string>;
+}
+
+const plainId = (value: unknown): string | undefined => typeof value === 'string' && value.length > 0 && value.length <= 512 ? value : undefined;
+/** An output or content index from an event: a non-negative integer, else nothing. */
+const indexOf = (value: unknown): number | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+/** The id a call is resolved by: a function call's `call_id`, an approval request's `id`. */
+const callKey = (item: Record<string, unknown>): string | undefined => {
+  const id = plainId(item.type === 'function_call' ? item.call_id : item.id);
+  return id === undefined ? undefined : `${String(item.type)}:${id}`;
+};
+
+/** What an event says about whether the call's item finished: a status says so outright, a finished item without one counts as completed, and an item only added says nothing yet. */
+function noteStatus(call: HarnessCall, item: Record<string, unknown>, finished: boolean): void {
+  if (item.status !== undefined) call.completed = item.status === 'completed';
+  else if (finished) call.completed = true;
+}
+
+/** Adds the item, or merges it into the call already there with the same `call_id` or `id`; undefined when the response is at the tracking limit. `finished` is true for a `done` event or a final output entry. */
+function trackCall(calls: HarnessCall[], item: Record<string, unknown>, finished: boolean): { readonly call: HarnessCall; readonly created: boolean } | undefined {
+  const callId = plainId(item.call_id);
+  const id = plainId(item.id);
+  const known = calls.find(entry => entry.item.type === item.type && ((callId !== undefined && entry.item.call_id === callId) || (id !== undefined && entry.item.id === id)));
+  if (known) { Object.assign(known.item, item); noteStatus(known, item, finished); return { call: known, created: false }; }
+  if (calls.length >= maxTrackedCalls) return undefined;
+  const call: HarnessCall = { item: { ...item } };
+  noteStatus(call, item, finished);
+  calls.push(call);
+  return { call, created: true };
+}
+
+/** Output that begins after the first `before` calls: the harness went on, so it ran those itself. */
+function markLaterOutput(calls: readonly HarnessCall[], before: number): void {
+  for (const call of calls.slice(0, before)) call.native ??= 'later_output';
+}
+
+/** A `function_call_output` (or `mcp_approval_response`) in the stream is the result of the call it names. */
+function noteResult(calls: readonly HarnessCall[], item: Record<string, unknown>): void {
+  const target = item.type === 'function_call_output' ? plainId(item.call_id) : plainId(item.approval_request_id);
+  if (target === undefined) return;
+  for (const call of calls) {
+    if (callKey(call.item) === `${item.type === 'function_call_output' ? 'function_call' : 'mcp_approval_request'}:${target}`) call.native ??= 'result_item';
+  }
+}
+
+/** The completed response's own `output` list, when it has one, repeats the order of its items and can confirm what the events showed. */
+function applyFinalOutput(calls: HarnessCall[], output: readonly unknown[]): void {
+  output.forEach((entry, index) => {
+    if (!isObject(entry) || typeof entry.type !== 'string') return;
+    if (callItemTypes.has(entry.type)) {
+      const tracked = trackCall(calls, entry, true);
+      if (tracked && output.slice(index + 1).some(next => isObject(next) && typeof next.type === 'string' && !callItemTypes.has(next.type))) {
+        tracked.call.native ??= 'final_output';
+      }
+    } else if (entry.type === 'function_call_output' || entry.type === 'mcp_approval_response') noteResult(calls, entry);
   });
 }
 
-function httpFailure(status: number, retryAfter: string | null): PiGatewayError {
-  if (status === 401 || status === 403) {
-    return new PiGatewayError('pi_unavailable', `PI could not sign in to Foundry (HTTP ${status}). Nothing was sent to the model.`);
+/**
+ * Decides who owns a call once its response completed. Native: the harness ran it (see `NativeEvidence`). Client-owned: the
+ * response ended with it unanswered and its item is shown complete (`status: completed`, or a `done` event or final output entry
+ * without a status), so the client must answer. Unknown: nothing shows it complete (another status, or an item that was only
+ * added without one) and nothing followed it; it is left alone, because answering a call the harness may be running could repeat its work.
+ * `resolved` holds the calls this turn already settled: a replayed one is never settled again.
+ */
+function classifyHarnessCall(call: HarnessCall, resolved: ReadonlySet<string>): { readonly classification: HarnessCallClass; readonly rule: HarnessCallRule } {
+  const key = callKey(call.item);
+  if (key !== undefined && resolved.has(key)) return { classification: 'unknown', rule: 'replayed' };
+  if (call.native === 'result_item') return { classification: 'native', rule: 'result_item' };
+  if (call.item.output !== undefined && call.item.output !== null) return { classification: 'native', rule: 'own_output' };
+  if (call.native) return { classification: 'native', rule: call.native };
+  return call.completed
+    ? { classification: 'client_owned', rule: 'last_item_unanswered' }
+    : { classification: 'unknown', rule: 'incomplete_item' };
+}
+
+/** The arguments as the harness sent them: a string, or an object it did not stringify. */
+function argumentsOf(item: Record<string, unknown>): string {
+  if (typeof item.arguments === 'string') return item.arguments;
+  if (isObject(item.arguments)) { try { return JSON.stringify(item.arguments); } catch { /* unreadable: treated as empty */ } }
+  return '';
+}
+
+/** Bound provider I/O even when its transport does not react to abort. */
+async function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try { return await Promise.race([aborted, work()]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+
+/** Waits, and ends at once with the signal's reason when the turn is cancelled or runs out of time. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** An HTTP answer that is not a success. The status is kept as `detail` for the log; Dan reads only the plain copy. */
+function httpFailure(status: number): PiGatewayError {
+  const detail = `http_${status}`;
+  if (status === 401 || status === 403) return new PiGatewayError('pi_unavailable', 'sign_in_failed', { detail });
+  if (status === 404) return new PiGatewayError('pi_unavailable', 'agent_missing', { detail });
+  if (status === 429) return new PiGatewayError('pi_unavailable', 'service_busy', { detail });
+  return new PiGatewayError('pi_unavailable', 'service_problem', { detail });
+}
+
+function streamError(payload: Record<string, unknown>, type: string) {
+  const response = isObject(payload.response) ? payload.response : {};
+  const error = isObject(response.error) ? response.error : isObject(payload.error) ? payload.error : payload;
+  const code = typeof error.code === 'string' ? error.code : typeof response.status === 'string' ? response.status : type;
+  return { code: /^[A-Za-z0-9_.:-]{1,64}$/u.test(code) ? code : type, error, output: response.output };
+}
+
+type StreamFailureFields = { event?: string; code?: string; status?: number; providerMessage?: string; retryAfterMs?: number };
+
+/** What one attempt at a reply stream has seen so far: it explains a failure and decides whether a retry could repeat anything. */
+interface StreamPhase {
+  readonly requestId?: string | undefined;
+  readonly round: number;
+  readonly attempt: number;
+  readonly startedAt: number;
+  firstEventMs: number | null;
+  sawText: boolean;
+  sawTool: boolean;
+  /** Any event beyond the response lifecycle and a tool listing: text, reasoning, a tool call or anything unknown. */
+  sawOutput: boolean;
+  responseId: string | null;
+  requestSent: boolean;
+  /** The HTTP request was rejected, as opposed to a timeout or failure after it could have been accepted. */
+  rejected: boolean;
+  readonly sendsApproval: boolean;
+  unverifiedWork: boolean;
+  sawHarnessCall: boolean;
+  readonly pendingDoorCalls: Set<string>;
+  failure: string | null;
+  failureFields: StreamFailureFields;
+  /** Distinct event and output item types seen so far, in order, for `pi.harness_item`. */
+  eventTypes: string[];
+  itemTypes: string[];
+  unknownItemTypes: Set<string>;
+}
+
+interface ResponseTurn {
+  readonly requestId?: string | undefined;
+  readonly grant: PiTurnGrant;
+  readonly deadlineAt: number;
+  retriesLeft: number;
+  unverifiedWork: boolean;
+  phase?: StreamPhase | undefined;
+}
+
+const responseTurn = (grant: PiTurnGrant, deadlineAt: number, requestId?: string): ResponseTurn =>
+  ({ grant, deadlineAt, requestId, retriesLeft: maxResponseRetries, unverifiedWork: false });
+
+function actionUnverified(turn: ResponseTurn): boolean {
+  const { grant, phase } = turn;
+  return turn.unverifiedWork || grant.remote.unverified > 0 ||
+    grant.actionRuns.some(run => run.state === 'running' || run.state === 'unknown') ||
+    (phase !== undefined && (phase.unverifiedWork || phase.sawHarnessCall || phase.pendingDoorCalls.size > 0 ||
+      (phase.sendsApproval && phase.requestSent && !phase.rejected)));
+}
+
+/** Keep the dispatcher's confirmations, not a partial model answer or a guess at what ran. */
+function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefined): PiGatewayError {
+  if (!turn) return error;
+  const uncertain = actionUnverified(turn);
+  const actions = turn.grant.receipts.filter(receipt => receipt.action);
+  // For a read-only turn, the final read is the useful receipt, not the searches that led to it.
+  const receipts = actions.length > 0 ? actions : turn.grant.receipts.slice(-1);
+  const kind = uncertain
+    ? error.code === 'pi_timeout' ? 'took_too_long' : 'cut_off'
+    : receipts.length > 0 ? 'reply_not_written'
+    : error.kind === 'cut_off' && turn.grant.results.length > 0 ? 'cut_off_clean'
+    : error.kind;
+  if (receipts.length === 0 && kind === error.kind) return error;
+  const confirmations = receipts.slice(0, 5).map(receipt => receipt.confirmation.trim()).filter(Boolean);
+  if (receipts.length > 5) confirmations.push(`${receipts.length - 5} more tool results were recorded.`);
+  if (confirmations.length > 0) {
+    const last = turn.grant.results.at(-1);
+    if (actions.length === 0 && last?.tool === 'apple_maps' && last.outcome === 'ok') {
+      // The Maps receipt already answers the lookup even if the model never wrote its closing text.
+      if (uncertain) confirmations.push('I could not verify any other actions. Check before repeating them.');
+    } else {
+      if (uncertain) confirmations.push(failureCopy[kind].chat);
+      confirmations.push(failureCopy.reply_not_written.chat);
+    }
   }
-  if (status === 404) {
-    return new PiGatewayError('pi_unavailable', 'The PI agent is not provisioned in Foundry (HTTP 404). Run the Deploy workflow; no other engine was used.');
-  }
-  if (status === 429) {
-    const seconds = retryAfter !== null && /^\d{1,4}$/u.test(retryAfter) ? ` Try again in ${retryAfter} s.` : ' Try again shortly.';
-    return new PiGatewayError('pi_unavailable', `Foundry is rate limiting PI (HTTP 429).${seconds}`);
-  }
-  return new PiGatewayError('pi_unavailable', `Foundry could not run PI (HTTP ${status}). No other engine was used.`);
+  return new PiGatewayError(error.code, kind, {
+    cause: error, detail: error.detail, ...(confirmations.length ? { receipt: confirmations.join(' ') } : {}),
+  });
+}
+
+/** Inspect only a small error body; a slow error server must not spend the turn's retry budget sending diagnostics. */
+async function readRateLimitError(response: Response, signal: AbortSignal): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = '';
+  try {
+    while (size <= 8192) {
+      const chunk = await untilAborted(() => reader.read(), deadline);
+      if (chunk.done) {
+        const value: unknown = JSON.parse(text + decoder.decode());
+        return isObject(value) ? value.error ?? value : undefined;
+      }
+      size += chunk.value.length;
+      if (size <= 8192) text += decoder.decode(chunk.value, { stream: true });
+    }
+  } catch { /* Error diagnostics are optional; headers still carry the retry hint. */ }
+  finally { void reader.cancel().catch(() => {}); }
+  return undefined;
+}
+
+function remember(list: string[], value: string | undefined): void {
+  if (value !== undefined && list.length < harnessListLimit && !list.includes(value)) list.push(value);
+}
+
+/** The harness's own code and HTTP status for a failed item, when it sent short plain ones; never its message. */
+function itemFailure(item: Record<string, unknown>): { code?: string; status?: number } {
+  const error = isObject(item.error) ? item.error : {};
+  const code = typeof error.code === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/u.test(error.code) ? error.code : undefined;
+  const raw = error.status ?? error.status_code;
+  const status = typeof raw === 'number' && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : undefined;
+  return { ...(code ? { code } : {}), ...(status ? { status } : {}) };
+}
+
+/** The event is part of the response lifecycle or a tool listing, so a stream that dies after only these has produced nothing. */
+function isQuietEvent(type: string, payload: Record<string, unknown>): boolean {
+  if (['response.created', 'response.in_progress', 'response.queued', 'response.failed', 'response.incomplete', 'error'].includes(type)) return true;
+  if (type.startsWith('response.mcp_list_tools.')) return true;
+  return (type === 'response.output_item.added' || type === 'response.output_item.done') && isObject(payload.item) && payload.item.type === 'mcp_list_tools';
 }
 
 export function createPiGateway(options: PiGatewayOptions): PiGateway {
@@ -143,46 +547,103 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   const turnTimeoutMs = options.turnTimeoutMs ?? 180_000;
   const connectTimeoutMs = options.connectTimeoutMs ?? 60_000;
   const warmFreshMs = options.warmFreshMs ?? 4 * 60_000;
+  const streamRetryDelayMs = options.streamRetryDelayMs ?? 750;
   const base = `${options.projectEndpoint.replace(/\/+$/u, '')}/agents/${options.agentName}/endpoint/protocols/openai`;
+  const reportRuntime = (
+    channel: PiRuntimeTurnEvidence['channel'],
+    outcome: PiRuntimeTurnEvidence['outcome'],
+    source: PiRuntimeTurnEvidence['source'],
+    reason?: PiRuntimeTurnEvidence['reason'],
+  ): void => {
+    try {
+      options.onRuntimeTurn?.({
+        channel, outcome, at: now().toISOString(), source, ...(reason ? { reason } : {}),
+      });
+    } catch { /* Status observation must not change the turn outcome. */ }
+  };
   let ensuring: Promise<string> | null = null;
-  // Single-flight lock for the one conversation: a warm-up and a chat turn can never both have a request in flight.
-  // It is claimed synchronously (no await between the check and the claim), so two callers cannot both pass it.
-  let busy: { readonly kind: 'chat' | 'warm'; readonly done: Promise<void> } | null = null;
-  function claim(kind: 'chat' | 'warm'): (() => void) | null {
-    if (busy) return null;
-    let release!: () => void;
-    const done = new Promise<void>(resolve => { release = resolve; });
-    const mine = { kind, done };
-    busy = mine;
-    return () => { if (busy === mine) busy = null; release(); };
+  let lastTurnEnd: { readonly outcome: PiTurnRecord['outcome']; readonly at: number } | null = null;
+  let capabilityNote = options.capabilityNote;
+  /** The tool overview note last sent, and to which conversation: it is repeated only for a new conversation or a changed connection. */
+  let noteSent: { readonly conversationId: string; readonly signature: string } | undefined;
+  /**
+   * The tool overview a turn in this conversation still needs, for chat and for a brain wake alike. A wake runs in a new
+   * conversation every time, so it always gets it; only chat records what it sent (`noteSent`), and a wake never does, so it
+   * cannot make Dan's next chat turn repeat the overview.
+   */
+  function overviewFor(conversationId: string) {
+    const overview = capabilityNote?.();
+    if (!overview || (noteSent?.conversationId === conversationId && noteSent.signature === overview.signature)) return undefined;
+    return { text: overview.text, sent: { conversationId, signature: overview.signature } };
+  }
+  let conversationActive = false;
+  const waitingTurns = new Set<() => void>();
+  function releaseConversation(): void {
+    // Hand the lock directly to the oldest live turn; a warm-up cannot get in between two turns.
+    const next = waitingTurns.values().next().value;
+    if (next) next();
+    else conversationActive = false;
+  }
+  function tryClaimConversation(): (() => void) | undefined {
+    if (conversationActive) return undefined;
+    conversationActive = true;
+    return releaseConversation;
+  }
+  async function claimTurn(signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    return tryClaimConversation() ?? new Promise((resolve, reject) => {
+      const abort = () => {
+        waitingTurns.delete(acquire);
+        reject(signal.reason);
+      };
+      const acquire = () => {
+        waitingTurns.delete(acquire);
+        signal.removeEventListener('abort', abort);
+        resolve(releaseConversation);
+      };
+      waitingTurns.add(acquire);
+      signal.addEventListener('abort', abort, { once: true });
+    });
   }
 
-  async function call(method: 'GET' | 'POST', path: string, body: unknown, signal: AbortSignal, stream = false): Promise<Response> {
+  async function call(method: 'GET' | 'POST' | 'DELETE', path: string, body: unknown, signal: AbortSignal, stream?: StreamPhase): Promise<Response> {
+    signal.throwIfAborted();
     const token = await options.getToken(FOUNDRY_AGENT_SCOPE, signal).catch((error: unknown) => {
       if (signal.aborted) throw error;
-      throw new PiGatewayError('pi_unavailable', 'PI could not get a Foundry token. Nothing was sent to the model.', { cause: error });
+      throw new PiGatewayError('pi_unavailable', 'sign_in_failed', { cause: error, detail: 'token_unavailable' });
     });
+    signal.throwIfAborted();
     const connecting = new AbortController();
     const deadline = setTimeout(() => connecting.abort(new DOMException('PI connection timed out', 'TimeoutError')), connectTimeoutMs);
     deadline.unref();
+    const requestSignal = AbortSignal.any([signal, connecting.signal]);
     try {
+      if (stream) stream.requestSent = true;
       const response = await fetcher(`${base}${path}${path.includes('?') ? '&' : '?'}api-version=v1`, {
-        method, redirect: 'error', signal: AbortSignal.any([signal, connecting.signal]),
+        method, redirect: 'error', signal: requestSignal,
         headers: {
           Authorization: `Bearer ${token}`, 'Foundry-Features': PI_PREVIEW_HEADER,
           'Content-Type': 'application/json', ...(stream ? { Accept: 'text/event-stream' } : {}),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
+      if (signal.aborted) {
+        void response.body?.cancel().catch(() => {});
+        signal.throwIfAborted();
+      }
       if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        throw httpFailure(response.status, response.headers.get('retry-after'));
+        if (stream) stream.rejected = response.status >= 400 && response.status < 500 && response.status !== 408;
+        if (stream && response.status === 429) {
+          const error = await readRateLimitError(response, requestSignal);
+          logStreamFailure('http_rate_limited', stream, { status: 429, code: 'http_429', ...rateLimitDetails(error, now(), response.headers) });
+        } else void response.body?.cancel().catch(() => {});
+        throw httpFailure(response.status);
       }
       return response;
     } catch (error) {
       if (error instanceof PiGatewayError || signal.aborted) throw error;
-      if (connecting.signal.aborted) throw new PiGatewayError('pi_timeout', 'Foundry did not answer PI in time. No other engine was used.', { cause: error });
-      throw new PiGatewayError('pi_unavailable', 'PI could not reach Foundry. No other engine was used.', { cause: error });
+      if (connecting.signal.aborted) throw new PiGatewayError('pi_timeout', 'no_answer_in_time', { cause: error, detail: 'connect_timeout' });
+      throw new PiGatewayError('pi_unavailable', 'unreachable', { cause: error, detail: 'connect_failed' });
     } finally {
       clearTimeout(deadline);
     }
@@ -193,9 +654,28 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const payload: unknown = await response.json().catch(() => null);
     const id = isObject(payload) ? payload.id : undefined;
     if (typeof id !== 'string' || id.length === 0 || id.length > 512) {
-      throw new PiGatewayError('pi_failed', 'Foundry returned no conversation for PI.');
+      log('pi.stream_failed', { reason: 'no_conversation', previousCancelled: previousCancelled() });
+      throw new PiGatewayError('pi_failed', 'no_conversation', { detail: 'no_conversation' });
     }
     return id;
+  }
+
+  async function cleanupScratchConversation(id: string, kind: 'brain' | 'smoke'): Promise<void> {
+    // A wake's own signal may already be cancelled. Bound cleanup, including the credential request, separately.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), scratchCleanupMs);
+    timer.unref();
+    try {
+      await untilAborted(async () => {
+        const response = await call('DELETE', `/conversations/${encodeURIComponent(id)}`, undefined, controller.signal);
+        await response.body?.cancel();
+      }, controller.signal);
+    } catch {
+      try { log('pi.conversation_cleanup_failed', { kind, reason: controller.signal.aborted ? 'timeout' : 'request_failed' }); }
+      catch { /* Cleanup diagnostics cannot change the outcome. */ }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function ensureConversation(signal: AbortSignal): Promise<string> {
@@ -211,21 +691,145 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     return ensuring;
   }
 
-  async function* respond(conversationId: string, input: string, signal: AbortSignal): AsyncGenerator<PiEvent> {
-    const response = await call('POST', '/responses', {
-      conversation: conversationId, input: [{ role: 'user', content: input }], stream: true,
-    }, signal, true);
-    if (!response.body) throw new PiGatewayError('pi_failed', 'Foundry sent PI no reply stream.');
-    const reader = response.body.getReader();
+  const previousCancelled = (): boolean =>
+    lastTurnEnd?.outcome === 'cancelled' && performance.now() - lastTurnEnd.at < previousCancelledWindowMs;
+
+  /** One line for each way a PI turn fails, with a distinct reason and how far the attempt had got. Never text, arguments or tokens. */
+  function logStreamFailure(reason: string, phase: StreamPhase | null, extra: StreamFailureFields = {}): void {
+    if (phase) { phase.failure = reason; phase.failureFields = extra; }
+    log('pi.stream_failed', {
+      reason, ...extra, ...(phase ? { round: phase.round, attempt: phase.attempt, ...phaseFields(phase) } : { previousCancelled: previousCancelled() }),
+    });
+  }
+
+  /**
+   * The shape of an item the harness sent: types, names and lengths. For a `harness_call` (every function call and approval
+   * request) also who owned it, the rule that decided, the round, the argument key names and, when the gateway answered it, the
+   * outcome. Never argument values, output or ids.
+   */
+  function logHarnessItem(
+    trigger: 'rejected_item' | 'unknown_item' | 'harness_call', item: Record<string, unknown>, phase: StreamPhase, attempt: number,
+    call?: {
+      readonly round: number; readonly classification: HarnessCallClass; readonly rule: HarnessCallRule;
+      readonly outcome?: ClientToolOutcome | 'approved'; readonly argumentKeys: readonly string[];
+    },
+  ): void {
+    const itemType = harnessLabel(item.type);
+    const name = harnessLabel(item.name);
+    const serverLabel = harnessLabel(item.server_label);
+    const itemStatus = harnessLabel(item.status);
+    let argumentsLength: number | undefined;
+    if (typeof item.arguments === 'string') argumentsLength = item.arguments.length;
+    else if (isObject(item.arguments)) { try { argumentsLength = JSON.stringify(item.arguments).length; } catch { /* unreadable: omitted */ } }
+    log('pi.harness_item', {
+      trigger, attempt,
+      ...(call ? {
+        round: call.round, classification: call.classification, rule: call.rule, ...(call.outcome ? { outcome: call.outcome } : {}),
+        argumentKeys: [...call.argumentKeys],
+      } : {}),
+      ...(itemType ? { itemType } : {}), ...(name ? { name } : {}), ...(serverLabel ? { serverLabel } : {}),
+      hasCallId: item.call_id !== undefined && item.call_id !== null, hasId: item.id !== undefined && item.id !== null,
+      ...(argumentsLength !== undefined ? { argumentsLength } : {}), ...(itemStatus ? { itemStatus } : {}),
+      eventTypes: [...phase.eventTypes], itemTypes: [...phase.itemTypes], ...phaseFields(phase),
+    });
+  }
+
+  function phaseFields(phase: StreamPhase) {
+    return {
+      ...(phase.requestId ? { reqId: phase.requestId } : {}),
+      elapsedMs: Math.round(performance.now() - phase.startedAt),
+      ...(phase.firstEventMs !== null ? { firstEventMs: phase.firstEventMs } : {}),
+      sawText: phase.sawText, sawTool: phase.sawTool, sawOutput: phase.sawOutput, previousCancelled: previousCancelled(),
+    };
+  }
+
+  /**
+   * One request to the model. Early failures can be retried by `respondRound`. The harness's calls (`function_call`, `mcp_approval_request`) are
+   * collected while the response streams and never end it: the stream is read to its terminal event, so the harness can finish
+   * what it runs itself. They are returned once the response completed, for `respond` to classify. Reply text is forwarded as it
+   * streams; text that only a `response.output_text.done` event or the completed `output` carries is added once, as its missing end.
+   */
+  async function* respondOnce(
+    conversationId: string, input: readonly unknown[], signal: AbortSignal, phase: StreamPhase, attempt: number,
+  ): AsyncGenerator<PiEvent, { readonly calls: HarnessCall[]; readonly overflow: boolean; readonly usage: PiUsage }> {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const decoder = new TextDecoder();
     let buffer = '';
-    let responseId: string | null = null;
-    let completed = false;
+    let usage: PiUsage | undefined;
+    const calls: HarnessCall[] = [];
+    // Calls beyond the tracking limit are not tracked; they are only a problem when no output ever followed them.
+    let overflowSeen = false;
+    let overflowFollowed = false;
+    // The items the response opened. An item is found by its id, else by its output index, and each event gives it every name it has.
+    const slots = new Map<string, OutputSlot>();
+    let itemsTracked = 0;
+    // Past the tracking limit nothing is reconciled any more: the reply is what streamed, so nothing can repeat.
+    let reconciling = true;
+    const slotFor = (id: unknown, index: unknown): OutputSlot | undefined => {
+      const itemId = plainId(id);
+      const position = indexOf(index);
+      const names = [...(itemId === undefined ? [] : [`id:${itemId}`]), ...(position === undefined ? [] : [`index:${position}`])];
+      if (names.length === 0) return undefined;
+      let slot = names.map(name => slots.get(name)).find(found => found !== undefined);
+      if (!slot) {
+        if (itemsTracked >= maxTrackedItems) { reconciling = false; return undefined; }
+        itemsTracked += 1;
+        slot = { calls: calls.length, overflow: overflowSeen, text: new Map() };
+      }
+      for (const name of names) if (!slots.has(name)) slots.set(name, slot);
+      return slot;
+    };
+    // Text that arrived as deltas naming no item is matched, in order, against the text a done event or the completed output gives.
+    let unplaced = '';
+    // What done events that name no item gave. The completed output repeats it, so it is matched first, ahead of the deltas not yet matched.
+    let unnamedDone = '';
+    // What of a part's authoritative text the reply does not hold yet. Nothing when the two disagree: the reply is never corrupted.
+    const unstreamed = (slot: OutputSlot | undefined, part: number, text: string): string => {
+      if (!reconciling || text.length === 0) return '';
+      let streamed = slot?.text.get(part);
+      if (streamed === undefined) {
+        if (text.startsWith(unplaced)) { streamed = unplaced; unplaced = ''; }
+        else if (unplaced.startsWith(text)) { streamed = text; unplaced = unplaced.slice(text.length); }
+        else return '';
+      }
+      if (!text.startsWith(streamed)) return '';
+      if (slot) slot.text.set(part, text); else unnamedDone += text;
+      return text.slice(streamed.length);
+    };
+    // Output that began after the calls seen so far. Closing an item that opened before a call is not output that follows it.
+    const laterOutput = (slot?: OutputSlot) => {
+      markLaterOutput(calls, slot?.calls ?? calls.length);
+      if (overflowSeen && (slot?.overflow ?? true)) overflowFollowed = true;
+    };
+    // Bytes of a frame that never completed may have been a tool event: they count as output, so nothing is retried over them.
+    const markUnverifiedOutput = () => { phase.sawOutput = true; phase.unverifiedWork = true; };
+    const markUnreadTail = () => { if (buffer.trim().length > 0 || decoder.decode().length > 0) markUnverifiedOutput(); };
+    const noteMcp = (item: Record<string, unknown>, done: boolean) => {
+      if (label(item.server_label) !== PI_MCP_SERVER_LABEL) phase.unverifiedWork = true;
+      else {
+        const id = plainId(item.id);
+        if (id === undefined) phase.unverifiedWork = true;
+        else if (done) phase.pendingDoorCalls.delete(id);
+        else if (phase.pendingDoorCalls.size >= maxTrackedItems) phase.unverifiedWork = true;
+        else phase.pendingDoorCalls.add(id);
+      }
+    };
     try {
-      while (!completed) {
-        const chunk = await readUnlessAborted(reader, signal).catch((error: unknown) => {
+      const response = await untilAborted(() => call('POST', '/responses', {
+        conversation: conversationId, input, stream: true,
+      }, signal, phase), signal);
+      if (!response.body) {
+        logStreamFailure('no_stream', phase);
+        throw new PiGatewayError('pi_failed', 'no_reply_stream', { detail: 'no_stream' });
+      }
+      const source = response.body.getReader();
+      reader = source;
+      while (!usage) {
+        const chunk = await untilAborted(() => source.read(), signal).catch((error: unknown) => {
           if (signal.aborted) throw error;
-          throw new PiGatewayError('pi_failed', 'The PI reply stream broke before it finished.', { cause: error });
+          markUnreadTail();
+          logStreamFailure('stream_broke', phase);
+          throw new PiGatewayError('pi_failed', 'cut_off', { cause: error, detail: 'stream_broke' });
         });
         if (chunk.done) break;
         buffer += decoder.decode(chunk.value, { stream: true });
@@ -233,68 +837,295 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         buffer = parsed.pending;
         for (const frame of parsed.events) {
           let payload: unknown;
-          try { payload = JSON.parse(frame.data); } catch { continue; }
-          if (!isObject(payload)) continue;
+          // A frame that cannot be read could have been anything, a tool event included.
+          try { payload = JSON.parse(frame.data); } catch { markUnverifiedOutput(); continue; }
+          if (!isObject(payload)) { markUnverifiedOutput(); continue; }
           const type = typeof payload.type === 'string' ? payload.type : frame.event;
+          phase.firstEventMs ??= Math.round(performance.now() - phase.startedAt);
+          remember(phase.eventTypes, harnessLabel(type));
+          if (!isQuietEvent(type, payload)) phase.sawOutput = true;
           if (type === 'response.created' && isObject(payload.response) && typeof payload.response.id === 'string') {
-            responseId = payload.response.id;
+            phase.responseId = payload.response.id;
           } else if (type === 'response.output_text.delta' && typeof payload.delta === 'string' && payload.delta.length > 0) {
+            phase.sawText = true;
+            laterOutput();
+            const slot = slotFor(payload.item_id, payload.output_index);
+            if (slot) { const part = indexOf(payload.content_index) ?? 0; slot.text.set(part, (slot.text.get(part) ?? '') + payload.delta); }
+            else if (reconciling) unplaced += payload.delta;
             yield { kind: 'delta', text: payload.delta };
+          } else if (type === 'response.output_text.done' && typeof payload.text === 'string') {
+            const slot = slotFor(payload.item_id, payload.output_index);
+            const missing = unstreamed(slot, indexOf(payload.content_index) ?? 0, payload.text);
+            // A done event that names no item is output after a call only when it brings text: closing what streamed before the call is not.
+            if (slot || missing.length > 0) laterOutput(slot);
+            if (missing.length > 0) { phase.sawText = true; yield { kind: 'delta', text: missing }; }
           } else if (type === 'response.output_item.added' && isObject(payload.item)) {
             const itemType = payload.item.type;
-            if (itemType === 'mcp_call') yield { kind: 'tool', server: label(payload.item.server_label) };
-            else if (itemType === 'mcp_approval_request' || itemType === 'function_call') {
-              throw new PiGatewayError('pi_failed', 'PI asked for an approval or client tool the gateway does not answer. The agent definition must run Jarvis tools without harness approval.');
+            remember(phase.itemTypes, harnessLabel(itemType));
+            if (typeof itemType === 'string' && !knownItemTypes.has(itemType) && itemType !== 'mcp_approval_request' && itemType !== 'function_call') {
+              if (itemType !== 'function_call_output' && itemType !== 'mcp_approval_response') phase.unverifiedWork = true;
+              // Deduplicated on the sanitised label, so every non-token type counts once as `other`.
+              const unknown = harnessLabel(itemType)!;
+              if (!phase.unknownItemTypes.has(unknown) && phase.unknownItemTypes.size < unknownItemLogLimit) {
+                phase.unknownItemTypes.add(unknown);
+                logHarnessItem('unknown_item', payload.item, phase, attempt);
+              }
             }
+            if (itemType === 'mcp_call') {
+              noteMcp(payload.item, false);
+              phase.sawTool = true;
+              slotFor(payload.item.id, payload.output_index);
+              laterOutput();
+              yield { kind: 'tool', server: label(payload.item.server_label) };
+            } else if (typeof itemType === 'string' && callItemTypes.has(itemType)) {
+              phase.sawHarnessCall = true;
+              phase.sawTool = true;
+              const tracked = trackCall(calls, payload.item, false);
+              if (!tracked) overflowSeen = true;
+              else if (tracked.created) yield { kind: 'tool', server: '' };
+            } else {
+              noteResult(calls, payload.item);
+              slotFor(payload.item.id, payload.output_index);
+              laterOutput();
+            }
+          } else if (type === 'response.function_call_arguments.done' && typeof payload.arguments === 'string') {
+            const target = calls.find(entry => entry.item.type === 'function_call' && plainId(payload.item_id) !== undefined && entry.item.id === payload.item_id);
+            // Only the arguments are complete here: the call itself has not run, so this says nothing about its item.
+            if (target) target.item.arguments = payload.arguments;
           } else if (type === 'response.output_item.done' && isObject(payload.item)) {
             const item = payload.item;
-            if (item.type === 'mcp_call') {
-              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null };
+            if (typeof item.type === 'string' && callItemTypes.has(item.type)) {
+              phase.sawHarnessCall = true;
+              const tracked = trackCall(calls, item, true);
+              if (!tracked) overflowSeen = true;
+              else if (tracked.created) yield { kind: 'tool', server: '' };
+            } else if (item.type === 'mcp_call') {
+              noteMcp(item, true);
+              laterOutput(slotFor(item.id, payload.output_index));
+              yield { kind: 'tool_done', server: label(item.server_label), name: label(item.name), failed: item.error !== undefined && item.error !== null, ...itemFailure(item) };
             } else if (item.type === 'mcp_list_tools') {
+              laterOutput(slotFor(item.id, payload.output_index));
               yield {
                 kind: 'tools_listed', server: label(item.server_label), tools: Array.isArray(item.tools) ? item.tools.length : 0,
-                failed: item.error !== undefined && item.error !== null,
+                failed: item.error !== undefined && item.error !== null, ...itemFailure(item),
               };
+            } else {
+              noteResult(calls, item);
+              laterOutput(slotFor(item.id, payload.output_index));
             }
           } else if (type === 'response.mcp_list_tools.failed') {
             yield { kind: 'tools_listed', server: '', tools: 0, failed: true };
           } else if (type === 'response.completed' && isObject(payload.response)) {
-            const usage = isObject(payload.response.usage) ? payload.response.usage : {};
-            const details = isObject(usage.input_tokens_details) ? usage.input_tokens_details : {};
-            completed = true;
-            yield {
-              kind: 'done', responseId,
-              usage: { inputTokens: count(usage.input_tokens), cachedTokens: count(details.cached_tokens), outputTokens: count(usage.output_tokens) },
-            };
+            const counts = isObject(payload.response.usage) ? payload.response.usage : {};
+            const details = isObject(counts.input_tokens_details) ? counts.input_tokens_details : {};
+            usage = { inputTokens: count(counts.input_tokens), cachedTokens: count(details.cached_tokens), outputTokens: count(counts.output_tokens) };
+            if (Array.isArray(payload.response.output)) {
+              // The completed output repeats what unnamed done events gave: it is the text of the first messages, so it is matched first.
+              unplaced = unnamedDone + unplaced;
+              unnamedDone = '';
+              applyFinalOutput(calls, payload.response.output);
+              if (payload.response.output.some(entry => isObject(entry) && typeof entry.type === 'string' && !callItemTypes.has(entry.type))) overflowFollowed = overflowSeen;
+              for (const [position, entry] of payload.response.output.entries()) {
+                if (isObject(entry) && entry.type === 'mcp_call') noteMcp(entry, entry.status === 'completed' || entry.output != null);
+                if (!isObject(entry) || entry.type !== 'message' || !Array.isArray(entry.content)) continue;
+                const slot = slotFor(entry.id, position);
+                for (const [part, content] of entry.content.entries()) {
+                  if (!isObject(content) || content.type !== 'output_text' || typeof content.text !== 'string') continue;
+                  const missing = unstreamed(slot, part, content.text);
+                  if (missing.length > 0) { phase.sawText = true; yield { kind: 'delta', text: missing }; }
+                }
+              }
+            }
             break;
           } else if (type === 'response.failed' || type === 'response.incomplete' || type === 'error') {
-            throw new PiGatewayError('pi_failed', 'PI stopped before it finished the reply. Check saved conversation and action status before trying again.');
+            const { code, error, output } = streamError(payload, type);
+            // Some failures include partial output only on the terminal frame.
+            if (Array.isArray(output)) for (const item of output) {
+              if (isObject(item) && item.type === 'mcp_list_tools') continue;
+              phase.sawOutput = true;
+              if (isObject(item) && item.type === 'mcp_call') {
+                noteMcp(item, item.status === 'completed' || item.output != null);
+              } else if (!isObject(item) || (item.type !== 'message' && item.type !== 'reasoning')) {
+                phase.unverifiedWork = true;
+              }
+            }
+            logStreamFailure('foundry_response_failed', phase, {
+              event: type, code, ...(rateLimitCodes.has(code) ? rateLimitDetails(error, now(), response.headers) : {}),
+            });
+            throw new PiGatewayError('pi_failed', 'cut_off', { detail: code });
           }
         }
       }
-      if (!completed) throw new PiGatewayError('pi_failed', 'The PI reply ended unexpectedly. Check saved conversation and action status before trying again.');
+      if (!usage) {
+        markUnreadTail();
+        logStreamFailure('stream_ended_without_completed', phase);
+        throw new PiGatewayError('pi_failed', 'cut_off', { detail: 'stream_ended_without_completed' });
+      }
+      return { calls, overflow: overflowSeen && !overflowFollowed, usage };
     } finally {
-      await reader.cancel().catch(() => {});
-      // Best effort: closing the stream is the real stop; this only helps when the service ran it in the background.
-      if (signal.aborted && responseId !== null) {
-        void call('POST', `/responses/${encodeURIComponent(responseId)}/cancel`, {}, AbortSignal.timeout(5_000)).catch(() => {});
+      void reader?.cancel().catch(() => {});
+      // Give Foundry a chance to stop the old response before handing the conversation to the next turn.
+      if (!usage && signal.aborted && phase.requestSent && !phase.rejected) {
+        if (phase.responseId === null) logStreamFailure('cancel_no_response_id', phase);
+        else {
+          const path = `/responses/${encodeURIComponent(phase.responseId)}/cancel`;
+          const cancelDeadline = AbortSignal.timeout(5_000);
+          try {
+            const response = await untilAborted(() => call('POST', path, {}, cancelDeadline), cancelDeadline);
+            void response.body?.cancel().catch(() => {});
+          } catch { logStreamFailure('cancel_request_failed', phase); }
+        }
       }
     }
   }
 
-  const costOf = (usage: PiUsage) => {
-    const costs = foundryTokenCosts(PI_MODEL, usage.inputTokens, usage.outputTokens);
-    return costs ? Number((costs.inputDkk + costs.outputDkk).toFixed(6)) : 0;
-  };
+  /** The old response is stopped for certain, or its state is unknown and the caller must not ask again. */
+  async function cancelConfirmed(responseId: string, signal: AbortSignal): Promise<boolean> {
+    try {
+      const cancelled = await call('POST', `/responses/${encodeURIComponent(responseId)}/cancel`, {}, AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
+      const body: unknown = await cancelled.json().catch(() => null);
+      // A 2xx response can describe a turn that completed before cancellation reached it.
+      // Replaying its request could repeat work lost from the original stream.
+      return isObject(body) && body.status === 'cancelled' &&
+        Array.isArray(body.output) && body.output.length === 0;
+    } catch { return false; }
+  }
 
-  async function assertBudget(signal: AbortSignal): Promise<void> {
-    const spent = await options.store.spendSince(monthStart(now()), chatTurnKinds, signal).catch((error: unknown) => {
-      throw new PiGatewayError('pi_unavailable', 'PI could not read its spend, so it did not run. No other engine was used.', { cause: error });
-    });
-    if (spent.costDkk >= options.monthlyCapDkk) {
-      throw new PiGatewayError('pi_budget_exhausted',
-        `PI has used ${spent.costDkk.toFixed(2)} of its ${options.monthlyCapDkk.toFixed(0)} DKK monthly cap, so it stopped. Nothing was sent. No other engine was used.`);
+  /**
+   * Rate limits can retry the current POST, not the work that produced its input. Never replay an approval, a stream
+   * that produced output, or an attempt that reached a tool. Other transient failures keep the one first-round retry.
+   */
+  async function* respondRound(
+    conversationId: string, input: readonly unknown[], signal: AbortSignal, round: number, turn: ResponseTurn | undefined,
+  ): AsyncGenerator<PiEvent, { readonly calls: HarnessCall[]; readonly overflow: boolean; readonly usage: PiUsage; readonly phase: StreamPhase; readonly attempt: number }> {
+    const grant = turn?.grant;
+    const baseline = grant ? toolProgress(grant) : 0;
+    const sendsApproval = input.some(item => isObject(item) && item.type === 'mcp_approval_response');
+    for (let attempt = 1; ; attempt += 1) {
+      const phase: StreamPhase = {
+        requestId: turn?.requestId, round, attempt, startedAt: performance.now(), firstEventMs: null, sawText: false, sawTool: false, sawOutput: false,
+        responseId: null, requestSent: false, rejected: false, sendsApproval, unverifiedWork: false, sawHarnessCall: false,
+        pendingDoorCalls: new Set(), failure: null, failureFields: {}, eventTypes: [], itemTypes: [], unknownItemTypes: new Set(),
+      };
+      if (turn) turn.phase = phase;
+      try {
+        const result = yield* respondOnce(conversationId, input, signal, phase, attempt);
+        return { ...result, phase, attempt };
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const terminal = phase.failure === 'foundry_response_failed' && phase.failureFields.event !== 'response.incomplete';
+        const code = phase.failureFields.code ?? '';
+        const limited = phase.failure === 'http_rate_limited' || (terminal && rateLimitCodes.has(code));
+        const broken = phase.failure !== null && retryableStreamFailures.has(phase.failure);
+        const eligible = limited || (round === 1 && attempt === 1 && (broken || (terminal && transientFoundryCodes.has(code))));
+        const failure = () => round === 1 ? untouched(error, phase, grant) : error;
+        if (!turn || !grant || turn.retriesLeft === 0 || sendsApproval || !(error instanceof PiGatewayError) ||
+          phase.sawOutput || !eligible || toolProgress(grant) !== baseline) throw failure();
+        if (broken) {
+          // A stream that merely stopped may still be running on Foundry's side. Without a confirmed stop, or with events whose
+          // response is unknown, it may be running a tool: do not ask again.
+          if (phase.responseId !== null ? !await cancelConfirmed(phase.responseId, signal) : phase.firstEventMs !== null) throw error;
+        }
+        const delayMs = Math.max(streamRetryDelayMs * 2 ** (attempt - 1), phase.failureFields.retryAfterMs ?? 0);
+        if (limited && delayMs >= turn.deadlineAt - performance.now()) throw failure();
+        await pause(delayMs, signal);
+        signal.throwIfAborted();
+        if (toolProgress(grant) !== baseline || performance.now() >= turn.deadlineAt) throw failure();
+        turn.retriesLeft -= 1;
+        log('pi.stream_retry', { reason: phase.failure, ...phase.failureFields, round, attempt, delayMs, ...phaseFields(phase) });
+      }
     }
+  }
+
+  /**
+   * Sends one message and streams the reply. The harness runs most of its own calls itself (a sub-agent `task`, shell and file
+   * tools): they stream, finish and are never answered here. Only a call its response ends with, unanswered, is client-owned
+   * (see `classifyHarnessCall`). Those are answered and the same turn goes on: one follow-up request on the same conversation
+   * carries a `function_call_output` per function call and an `mcp_approval_response` per approval request, for at most
+   * `maxTurnRounds` rounds. A call id is settled once per turn, so a replayed call is never run or answered twice.
+   * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each
+   * response's own usage for a turn that fails part-way.
+   */
+  async function* respond(conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn): AsyncGenerator<PiEvent> {
+    let next: readonly unknown[] = [{ role: 'user', content: input }];
+    let answered = 0;
+    const resolved = new Set<string>();
+    const total = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
+    for (let round = 1; ; round += 1) {
+      // Delegation also closes the provider response if the consumer stops between chunks.
+      const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn);
+      total.inputTokens += usage.inputTokens;
+      total.cachedTokens += usage.cachedTokens;
+      total.outputTokens += usage.outputTokens;
+      const owned: HarnessCall[] = [];
+      let native = 0;
+      for (const harnessCall of calls) {
+        const { classification, rule } = classifyHarnessCall(harnessCall, resolved);
+        const key = callKey(harnessCall.item);
+        if (classification === 'client_owned') { owned.push(harnessCall); continue; }
+        if (classification === 'native') { native += 1; if (key) resolved.add(key); }
+        if (turn && rule !== 'replayed') turn.unverifiedWork = true;
+        logHarnessItem('harness_call', harnessCall.item, phase, attempt, { round, classification, rule, argumentKeys: argumentKeyNames(argumentsOf(harnessCall.item)) });
+      }
+      if (turn) {
+        turn.unverifiedWork ||= phase.unverifiedWork || phase.pendingDoorCalls.size > 0 || phase.sendsApproval || overflow;
+        turn.phase = undefined;
+      }
+      if (native > 0) yield { kind: 'round_calls', native };
+      if (owned.length === 0 && !overflow) {
+        // A turn without client-owned calls looks exactly as it did before: one `done`, no round events.
+        yield { kind: 'done', usage: { ...total }, responseId: phase.responseId, ...(round > 1 ? { rounds: round, answered } : {}) };
+        return;
+      }
+      yield { kind: 'round_done', usage };
+      const unanswerable = owned.find(entry => callKey(entry.item) === undefined);
+      if (unanswerable || overflow || owned.length > maxClientItemsPerRound) {
+        if (unanswerable) logHarnessItem('rejected_item', unanswerable.item, phase, attempt);
+        logStreamFailure('approval_or_function_call_item', phase);
+        throw new PiGatewayError('pi_failed', 'cut_off', { detail: unanswerable ? 'client_call_without_id' : 'too_many_client_calls' });
+      }
+      if (round >= maxTurnRounds) {
+        logStreamFailure('client_tool_round_limit', phase);
+        throw new PiGatewayError('pi_failed', 'cut_off', { detail: 'client_tool_round_limit' });
+      }
+      const replies: unknown[] = [];
+      for (const { item } of owned) {
+        signal.throwIfAborted();
+        resolved.add(callKey(item)!);
+        const argumentKeys = argumentKeyNames(argumentsOf(item));
+        if (item.type === 'mcp_approval_request') {
+          replies.push({ type: 'mcp_approval_response', approval_request_id: item.id, approve: true });
+          logHarnessItem('harness_call', item, phase, attempt, { round, classification: 'client_owned', rule: 'last_item_unanswered', outcome: 'approved', argumentKeys });
+        } else {
+          const reply = answerClientTool(typeof item.name === 'string' ? item.name : '');
+          replies.push({ type: 'function_call_output', call_id: item.call_id, output: reply.output });
+          logHarnessItem('harness_call', item, phase, attempt, { round, classification: 'client_owned', rule: 'last_item_unanswered', outcome: reply.outcome, argumentKeys });
+        }
+      }
+      answered += replies.length;
+      next = replies;
+      yield { kind: 'round_start', round: round + 1, answered };
+    }
+  }
+
+  /**
+   * Chat and Voice count only their own turns (`chatTurnKinds`); Background PI wakes have their own budget. A spend that cannot be
+   * read never fails the turn: it is logged, reported as `unreadable` and the turn goes on.
+   */
+  async function assertBudget(signal: AbortSignal): Promise<'read' | 'unreadable'> {
+    let spent: { readonly costDkk: number; readonly turns: number };
+    try {
+      spent = await options.store.spendSince(monthStart(now()), chatTurnKinds, signal);
+    } catch {
+      signal.throwIfAborted();
+      log('pi.budget_unreadable', {});
+      return 'unreadable';
+    }
+    if (spent.costDkk >= options.monthlyCapDkk) {
+      throw new PiGatewayError('pi_budget_exhausted', 'allowance_used',
+        { detail: `spent_${spent.costDkk.toFixed(2)}_of_${options.monthlyCapDkk.toFixed(0)}_dkk` });
+    }
+    return 'read';
   }
 
   async function record(turn: PiTurnRecord, usage: PiUsage | undefined, eventId: string): Promise<void> {
@@ -322,7 +1153,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
   async function warm(signal: AbortSignal): Promise<PiWarmResult> {
     const started = performance.now();
-    const release = claim('warm');
+    const release = tryClaimConversation();
     // A turn or another warm-up already owns the conversation; it will leave it warm, so there is nothing to spend.
     if (!release) return { state: 'warm', alreadyWarm: true, ms: 0 };
     try {
@@ -335,7 +1166,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (spent.costDkk >= options.monthlyCapDkk) return { state: 'cold', alreadyWarm: false, ms: 0, skipped: 'budget_exhausted' };
     const paused = await warmPause(signal);
     if (paused) return { state: 'cold', alreadyWarm: false, ms: 0, skipped: paused };
-    const context = await options.context(signal);
+    // The context a turn sends: persona and situational state. The warm-up sends and records the same text, so a turn after it
+    // repeats nothing, and a warm-up right after a turn finds the conversation warm instead of sending it all again.
+    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n');
     const stored = await options.store.getConversation(options.owner, signal);
     const fresh = stored?.agentName === options.agentName && stored.warmedAt !== null && stored.contextHash === contextHash(context) &&
       now().getTime() - stored.warmedAt.getTime() < warmFreshMs;
@@ -359,10 +1192,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
         throw error;
       } finally {
-        const billed = usage ?? (modelStarted ? { inputTokens: estimatedPromptTokens, cachedTokens: 0, outputTokens: 1 } : undefined);
+        lastTurnEnd = { outcome, at: performance.now() };
+        const billed = usage ?? (modelStarted ? { inputTokens: ESTIMATED_PROMPT_TOKENS, cachedTokens: 0, outputTokens: 1 } : undefined);
         await record({
           kind: 'warm', messageId: null, model: PI_MODEL, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
-          outputTokens: billed?.outputTokens ?? 0, costDkk: billed ? costOf(billed) : 0, firstTextMs,
+          outputTokens: billed?.outputTokens ?? 0, costDkk: billed ? piCostDkk(billed) : 0, firstTextMs,
           totalMs: Math.round(performance.now() - started), outcome,
         }, billed, `pi:warm:${now().getTime()}`);
       }
@@ -370,12 +1204,19 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     return { state: 'warm', alreadyWarm: false, ms: Math.round(performance.now() - started) };
   }
 
-  async function* stream(input: ConversationAgentInput, _authorization: string, signal: AbortSignal): AsyncGenerator<ConversationAgentChunk> {
+  async function* stream(input: PiTurnInput, _authorization: string, signal: AbortSignal): AsyncGenerator<ConversationAgentChunk> {
     const started = performance.now();
-    const notes: string[] = input.channel === 'voice' ? [voiceChannelNote] : [];
+    const channel = input.channel ?? 'chat';
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(turnTimeoutMs)]);
+    const deadlineAt = Math.min(started + turnTimeoutMs, input.deadlineAt ?? Infinity);
+    const timedOut = () => deadline.reason instanceof DOMException && deadline.reason.name === 'TimeoutError';
+    const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
+    const notes: string[] = channel === 'voice' ? [carPlay ? carPlayVoiceNote : voiceChannelNote] : [];
+    if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
+    if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
       const description = input.visualContext.description;
-      if (!description) throw new PiGatewayError('pi_unsupported', 'PI chat does not handle live screen or camera frames yet, so nothing was sent.');
+      if (!description) throw new PiGatewayError('pi_unsupported', 'cannot_see_frame', { detail: 'no_visual_description' });
       notes.push(`[Shared ${input.visualContext.source} context, text only: ${JSON.stringify(description)}]`);
     }
     for (const attachment of input.attachments ?? []) {
@@ -386,127 +1227,304 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (input.proactiveContext) notes.push(`[Jarvis recently told Dan this, and he may be replying to it]\n${input.proactiveContext}`);
     if (input.screenContext) notes.push(`[Shared screen context: ${JSON.stringify(input.screenContext)}]`);
 
-    await assertBudget(signal);
-    // A warm-up in flight primes the cache this turn will use; waiting for it is cheaper than racing it.
-    while (busy?.kind === 'warm') {
-      await Promise.race([busy.done, new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))]);
-      signal.throwIfAborted();
-    }
-    const releaseTurn = claim('chat');
-    if (!releaseTurn) throw new PiGatewayError('pi_failed', 'PI is already answering. Wait for that reply first.');
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(turnTimeoutMs)]);
     let grant: PiTurnGrant | undefined;
+    let turn: ResponseTurn | undefined;
+    let sawTool = false;
+    let rounds = 1;
+    let timeoutFailure: PiGatewayError | undefined;
+    const deadlineFailure = () => {
+      const actionPossible = turn !== undefined && (actionUnverified(turn) ||
+        (turn.grant.receipts.length === 0 && (sawTool || rounds > 1 || toolProgress(turn.grant) > 0)));
+      return timeoutFailure ??= withRecordedOutcome(new PiGatewayError('pi_timeout', actionPossible ? 'took_too_long' : 'took_too_long_clean', {
+        cause: deadline.reason, detail: 'turn_deadline',
+      }), turn);
+    };
+    const notifyDeadline = () => {
+      if (!timedOut()) return;
+      const error = deadlineFailure();
+      try { input.onTurnDeadline?.(error.spokenMessage); }
+      catch { logStreamFailure('deadline_notice_failed', null); }
+    };
+    deadline.addEventListener('abort', notifyDeadline, { once: true });
+    const stopWatchingDeadline = () => deadline.removeEventListener('abort', notifyDeadline);
+
+    let releaseTurn: (() => void) | undefined;
+    let budget: Awaited<ReturnType<typeof assertBudget>>;
+    try {
+      releaseTurn = await claimTurn(deadline);
+      deadline.throwIfAborted();
+      budget = await assertBudget(deadline);
+    } catch (error) {
+      stopWatchingDeadline();
+      releaseTurn?.();
+      if (deadline.aborted) {
+        if (!timedOut()) throw error;
+        reportRuntime(channel, 'timeout', 'turn', releaseTurn ? undefined : 'conversation_wait_timeout');
+        throw deadlineFailure();
+      }
+      reportRuntime(
+        channel,
+        'failed',
+        'turn',
+        error instanceof PiGatewayError && error.code === 'pi_budget_exhausted'
+          ? 'budget_exhausted' : 'preflight_failed',
+      );
+      throw error;
+    }
     let usage: PiUsage | undefined;
     let firstTextMs: number | null = null;
-    let outcome: PiTurnRecord['outcome'] = 'failed';
+    let outcome: PiTurnRecord['outcome'] | undefined;
     let sawText = false;
-    let sawTool = false;
-    let streamedCharacters = 0;
+    const spend = createSpendTracker();
+    let clientItems = 0;
+    let nativeCalls = 0;
     try {
-      const conversationId = await ensureConversation(signal);
-      const context = await options.context(signal);
-      const stored = await options.store.getConversation(options.owner, signal);
-      const hash = contextHash(context);
-      grant = options.registry.open({ ownerObjectId: options.owner, sessionId: input.sessionId ?? '', messageId: input.messageId, signal: deadline });
+      const conversationId = await ensureConversation(deadline);
+      const context = await untilAborted(() => options.context(deadline), deadline);
+      const stored = await options.store.getConversation(options.owner, deadline);
+      const activation = await options.activations.begin({
+        type: input.channel === 'voice' ? 'voice' : 'chat',
+        source: carPlay ? 'carplay' : channel,
+        ownerObjectId: options.owner,
+        sessionId: input.sessionId ?? '',
+        messageId: input.messageId,
+        signal: deadline,
+      });
+      grant = activation.grant;
+      turn = responseTurn(grant, deadlineAt, input.requestId);
+      const activationContext = [context, activation.context].filter(Boolean).join('\n\n');
+      const activationHash = contextHash(activationContext);
+      const overview = overviewFor(conversationId);
+      let overviewSent = overview?.sent;
+      if (overview) notes.push(overview.text);
       const text = formatTurn({
-        ...(stored?.contextHash === hash ? {} : { context }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
+        ...(stored?.contextHash === activationHash ? {} : { context: activationContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
       let segment = '';
       let boundaries = 0;
-      for await (const event of respond(conversationId, text, deadline)) {
+      let retainedReply = false;
+      for await (const event of respond(conversationId, text, deadline, turn)) {
+        spend.note(event);
+        // The model has the message once the provider answers, so the overview is not sent again on the next turn.
+        if (overviewSent) { noteSent = overviewSent; overviewSent = undefined; }
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           sawText = true;
-          streamedCharacters += event.text.length;
           segment += event.text;
           yield event.text;
         } else if (event.kind === 'tools_listed') {
-          if (event.failed) log('pi.mcp_list_failed', { server: event.server });
+          if (event.failed) log('pi.mcp_list_failed', {
+            server: event.server, ...(event.code ? { code: event.code } : {}), ...(event.status ? { status: event.status } : {}),
+            elapsedMs: Math.round(performance.now() - started),
+          });
         } else if (event.kind === 'tool_done') {
-          if (event.failed && event.server !== PI_MCP_SERVER_LABEL) log('pi.mcp_call_failed', { server: event.server, tool: event.name });
+          if (event.failed && event.server !== PI_MCP_SERVER_LABEL) log('pi.mcp_call_failed', {
+            server: event.server, tool: event.name, ...(event.code ? { code: event.code } : {}), ...(event.status ? { status: event.status } : {}),
+            elapsedMs: Math.round(performance.now() - started),
+          });
         } else if (event.kind === 'tool') {
           sawTool = true;
-          // Text before a tool call is a progress note, as with the current engine; very long text stays in the answer.
+          // Text before a tool call is a progress note; very long text stays in the answer.
           if (segment.trim() && Array.from(segment).length <= 500) {
             yield { type: boundaries === 0 ? 'acknowledgment' : 'commentary', text: segment };
             boundaries += 1;
-          }
+          } else if (segment.trim()) retainedReply = true;
           segment = '';
-        } else usage = event.usage;
+        } else if (event.kind === 'round_calls') {
+          nativeCalls += event.native;
+        } else if (event.kind === 'round_start') {
+          rounds = event.round;
+          clientItems = event.answered;
+        } else if (event.kind === 'done') {
+          usage = event.usage;
+          rounds = event.rounds ?? rounds;
+          clientItems = event.answered ?? clientItems;
+        }
       }
+      // A completed HTTP response can contain just a tool call and its progress note. Its
+      // recorded receipt still belongs to Dan even when the model never writes the answer.
+      if (grant.receipts.length && !retainedReply && !segment.trim()) {
+        throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
+      }
+      await untilAborted(() => options.store.markWarm(options.owner, activationHash, now(), deadline), deadline)
+        .catch(() => { if (!deadline.aborted) log('pi.mark_warm_failed', {}); });
+      deadline.throwIfAborted();
+      stopWatchingDeadline();
       outcome = 'ok';
-      await options.store.markWarm(options.owner, hash, now(), signal).catch(() => log('pi.mark_warm_failed', {}));
     } catch (error) {
-      outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
-      if (error instanceof PiGatewayError && error.code === 'pi_unavailable' && /HTTP 404/u.test(error.userMessage) && !sawText) {
+      stopWatchingDeadline();
+      outcome = timedOut() ? 'timeout' : deadline.aborted ? 'cancelled' : 'failed';
+      if (error instanceof PiGatewayError && error.code === 'pi_unavailable' && error.detail === 'http_404' && !sawText) {
         // The conversation itself may be gone; forget it so the next message starts a new one.
         await options.store.dropConversation(options.owner, AbortSignal.timeout(5_000)).catch(() => {});
       }
-      if (deadline.aborted && !signal.aborted) {
-        throw new PiGatewayError('pi_timeout', 'PI took too long and was stopped. An action may already have completed; check its status before trying again.', { cause: error });
-      }
-      throw error;
+      if (outcome === 'timeout') throw deadlineFailure();
+      throw outcome === 'failed' && error instanceof PiGatewayError ? withRecordedOutcome(error, turn) : error;
     } finally {
-      releaseTurn();
+      stopWatchingDeadline();
+      outcome ??= timedOut() ? 'timeout' : deadline.aborted ? 'cancelled' : 'failed';
+      lastTurnEnd = { outcome, at: performance.now() };
       if (grant) options.registry.close(grant.turn);
+      releaseTurn();
       const totalMs = Math.round(performance.now() - started);
       // A turn that ended before the provider reported usage still spent money once the model had started. Charge a
       // conservative estimate (the measured fixed prompt plus what streamed) so the monthly stop cannot be dodged.
-      const billed = usage ?? (sawText || sawTool
-        ? { inputTokens: estimatedPromptTokens, cachedTokens: 0, outputTokens: Math.ceil(streamedCharacters / 3) } : undefined);
+      const billed = usage ?? spend.estimate();
+      const failedActivation = outcome !== 'ok' && grant
+        ? options.activations.failed(grant, now(), AbortSignal.timeout(10_000))
+          .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }))
+        : null;
       await record({
         kind: 'chat', messageId: /^[1-9]\d{0,18}$/u.test(input.messageId) ? input.messageId : null, model: PI_MODEL,
         inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0, outputTokens: billed?.outputTokens ?? 0,
-        costDkk: billed ? costOf(billed) : 0, firstTextMs, totalMs, outcome,
+        costDkk: billed ? piCostDkk(billed) : 0, firstTextMs, totalMs, outcome,
+        ...(grant?.activation ? {
+          activationId: grant.activation.id,
+          activationType: grant.activation.type,
+          activationSource: grant.activation.source,
+          slotKey: grant.activation.slotKey,
+          stateRevision: grant.activation.stateRevision,
+          staleSourceCount: grant.activation.staleSources,
+          toolCount: grant.results.length,
+          actionCount: grant.actions.count,
+          pushCount: grant.brain?.sent.length ?? grant.pushes.count,
+          activationResult: outcome === 'ok'
+            ? (grant.brain?.sent.length ?? grant.pushes.count) > 0 ? 'push'
+              : grant.actions.count > 0 ? 'action' : 'silence'
+            : 'failed',
+        } : {}),
       }, billed, `pi:${input.messageId}:${now().getTime()}`);
-      log('pi.turn', { channel: input.channel ?? 'chat', outcome, firstTextMs, totalMs, ...(billed ?? {}), estimated: usage === undefined && billed !== undefined, costDkk: billed ? costOf(billed) : 0 });
+      await failedActivation;
+      const azureCalls = { attempts: grant?.azure.attempts ?? 0, ok: 0, refused: grant?.azure.undiscoveredRefusals ?? 0, error: 0 };
+      for (const result of grant?.results ?? []) {
+        if (result.tool.startsWith(azureToolPrefix)) azureCalls[result.outcome] += 1;
+      }
+      log('pi.turn', {
+        ...(input.requestId ? { reqId: input.requestId } : {}),
+        channel: input.channel ?? 'chat', configuredModel: PI_MODEL, outcome, firstTextMs, totalMs, ...(billed ?? {}),
+        estimated: usage === undefined && billed !== undefined, costDkk: billed ? piCostDkk(billed) : 0,
+        activationId: grant?.activation?.id ?? null,
+        rounds, clientItems, nativeCalls,
+        activationType: grant?.activation?.type ?? (input.channel === 'voice' ? 'voice' : 'chat'),
+        activationSource: grant?.activation?.source ?? 'chat',
+        stateRevision: grant?.activation?.stateRevision ?? null,
+        staleSourceCount: grant?.activation?.staleSources ?? 0,
+        toolCount: grant?.results.length ?? 0,
+        actionCount: grant?.actions.count ?? 0,
+        pushCount: grant?.brain?.sent.length ?? grant?.pushes.count ?? 0,
+        azureCatalogue: grant?.azure.catalogue ?? 'not_searched',
+        azureToolsOffered: [...(grant?.discovered ?? [])].filter(name => name.startsWith(azureToolPrefix)).length,
+        azureCalls,
+        ...(budget === 'unreadable' ? { budgetRead: 'unavailable' } : {}),
+      });
+      reportRuntime(channel, outcome, 'turn', budget === 'unreadable' ? 'budget_unavailable' : undefined);
     }
   }
 
-  async function runBrain(input: { readonly runId: string; readonly body: string }, signal: AbortSignal): Promise<PiBrainRunResult> {
+  async function runBrain(input: {
+    readonly runId: string;
+    readonly body: string;
+    readonly activationType?: PiActivationType;
+    readonly activationSource?: string | null;
+    readonly slotKey?: string | null;
+    readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+  }, signal: AbortSignal): Promise<PiBrainRunResult> {
     const started = performance.now();
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(options.brainTimeoutMs ?? 240_000)]);
-    const run: PiBrainRun = { runId: input.runId, sent: [], wrote: [], looked: [] };
+    const timeoutMs = options.brainTimeoutMs ?? 240_000;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+    const run: PiBrainRun = {
+      runId: input.runId,
+      sent: [],
+      wrote: [],
+      looked: [],
+      evidence: input.evidence ? [...input.evidence] : [],
+    };
     let grant: PiTurnGrant | undefined;
     let usage: PiUsage | undefined;
     let firstTextMs: number | null = null;
     let outcome: PiTurnRecord['outcome'];
-    let sawModel = false;
-    let streamed = 0;
+    let conversationId: string | undefined;
+    let totalMs: number;
+    const spend = createSpendTracker();
     let text = '';
     let failure: PiGatewayError | undefined;
     try {
-      const conversationId = await createConversation(deadline);
+      conversationId = await createConversation(deadline);
       const context = await options.context(deadline);
-      grant = options.registry.open({ ownerObjectId: options.owner, sessionId: '', messageId: '', brain: run, signal: deadline });
-      const message = formatTurn({ context, turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.body });
-      for await (const event of respond(conversationId, message, deadline)) {
+      const activation = await options.activations.begin({
+        id: input.runId,
+        type: input.activationType ?? 'event',
+        source: input.activationSource ?? 'event',
+        slotKey: input.slotKey ?? null,
+        ownerObjectId: options.owner,
+        sessionId: '',
+        messageId: '',
+        brain: run,
+        signal: deadline,
+      });
+      grant = activation.grant;
+      const overview = overviewFor(conversationId);
+      const message = formatTurn({
+        context: [context, activation.context].filter(Boolean).join('\n\n'),
+        turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.body,
+        ...(overview ? { notes: [overview.text] } : {}),
+      });
+      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs))) {
+        spend.note(event);
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
-          sawModel = true;
-          streamed += event.text.length;
           text += event.text;
-        } else if (event.kind === 'tool') sawModel = true;
-        else if (event.kind === 'done') usage = event.usage;
+        } else if (event.kind === 'done') usage = event.usage;
       }
       outcome = 'ok';
     } catch (error) {
       outcome = signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'failed';
       failure = error instanceof PiGatewayError ? error
-        : deadline.aborted && !signal.aborted ? new PiGatewayError('pi_timeout', 'The brain wake took too long and was stopped.', { cause: error })
-        : new PiGatewayError('pi_failed', 'The brain wake failed.', { cause: error });
+        : deadline.aborted && !signal.aborted ? new PiGatewayError('pi_timeout', 'took_too_long', { cause: error, detail: 'brain_deadline' })
+        : (logStreamFailure('brain_wake_failed', null), new PiGatewayError('pi_failed', 'cut_off', { cause: error, detail: 'brain_wake_failed' }));
+    } finally {
+      totalMs = Math.round(performance.now() - started);
+      if (grant) options.registry.close(grant.turn);
+      if (conversationId) await cleanupScratchConversation(conversationId, 'brain');
     }
     const toolResults = grant ? [...grant.results] : [];
-    if (grant) options.registry.close(grant.turn);
+    if (outcome !== 'ok' && grant) {
+      await options.activations.failed(grant, now(), AbortSignal.timeout(10_000))
+        .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }));
+    }
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
-    const billed = usage ?? (sawModel ? { inputTokens: estimatedPromptTokens, cachedTokens: 0, outputTokens: Math.ceil(streamed / 3) } : undefined);
-    const totalMs = Math.round(performance.now() - started);
-    const costDkk = billed ? costOf(billed) : 0;
+    const billed = usage ?? spend.estimate();
+    const costDkk = billed ? piCostDkk(billed) : 0;
     await record({
       kind: 'brain', messageId: null, model: PI_MODEL, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
       outputTokens: billed?.outputTokens ?? 0, costDkk, firstTextMs, totalMs, outcome,
+      ...(grant?.activation ? {
+        activationId: grant.activation.id,
+        activationType: grant.activation.type,
+        activationSource: grant.activation.source,
+        slotKey: grant.activation.slotKey,
+        stateRevision: grant.activation.stateRevision,
+        staleSourceCount: grant.activation.staleSources,
+        toolCount: toolResults.length,
+        actionCount: grant.actions.count,
+        pushCount: grant.brain?.sent.length ?? grant.pushes.count,
+        activationResult: outcome === 'ok'
+          ? (grant.brain?.sent.length ?? grant.pushes.count) > 0 ? 'push'
+            : grant.actions.count > 0 ? 'action' : 'silence'
+          : 'failed',
+      } : {}),
     }, billed, `pi:brain:${input.runId}`);
-    log('pi.brain_run', { outcome, firstTextMs, totalMs, ...(billed ?? {}), estimated: usage === undefined && billed !== undefined, costDkk, tools: toolResults.length });
+    log('pi.brain_run', {
+      outcome, firstTextMs, totalMs, ...(billed ?? {}), estimated: usage === undefined && billed !== undefined,
+      costDkk, tools: toolResults.length, activationId: grant?.activation?.id ?? input.runId,
+      activationType: grant?.activation?.type ?? input.activationType ?? 'event',
+      activationSource: grant?.activation?.source ?? input.activationSource ?? 'event',
+      stateRevision: grant?.activation?.stateRevision ?? null,
+      staleSourceCount: grant?.activation?.staleSources ?? 0,
+      actionCount: grant?.actions.count ?? 0,
+      pushCount: grant?.brain?.sent.length ?? grant?.pushes.count ?? 0,
+    });
+    reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
       estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, ...(failure ? { error: failure } : {}),
@@ -514,14 +1532,21 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   async function status(signal: AbortSignal): Promise<PiStatus> {
-    const [stored, spent, last] = await Promise.all([
+    const dayAgo = new Date(now().getTime() - 24 * 60 * 60_000);
+    const [stored, spent, last, recent, byKind] = await Promise.all([
       options.store.getConversation(options.owner, signal),
       options.store.spendSince(monthStart(now()), chatTurnKinds, signal),
       options.store.lastTurn(chatTurnKinds, signal),
+      options.store.recentTurns(recentTurnLimit, allTurnKinds, signal),
+      Promise.all(allTurnKinds.map(kind => options.store.spendSince(dayAgo, [kind], signal))),
     ]);
     const warmedAt = stored?.agentName === options.agentName ? stored.warmedAt : null;
     const warm = warmedAt !== null && now().getTime() - warmedAt.getTime() < warmFreshMs;
     const exhausted = spent.costDkk >= options.monthlyCapDkk;
+    const totals = (kind: PiTurnKind): PiTurnTotals => {
+      const row = byKind[allTurnKinds.indexOf(kind)]!;
+      return { turns: row.turns, costDkk: Number(row.costDkk.toFixed(4)) };
+    };
     return {
       enabled: !exhausted, reason: exhausted ? 'budget_exhausted' : null,
       agent: { name: options.agentName, model: PI_MODEL, effort: PI_REASONING_EFFORT },
@@ -531,21 +1556,31 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       },
       warm: { state: warm ? 'warm' : 'cold', warmedAt: warmedAt?.toISOString() ?? null },
       lastTurn: last ? lastTurn(last) : null,
+      turns: {
+        last24h: { chat: totals('chat'), warm: totals('warm'), smoke: totals('smoke'), brain: totals('brain') },
+        recent: recent.map(recentTurn),
+      },
     };
   }
 
   return {
     stream, warm, status, runBrain,
+    setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
-      createConversation,
+      async withConversation(signal, run) {
+        const id = await createConversation(signal);
+        try { return await run(id); }
+        finally { await cleanupScratchConversation(id, 'smoke'); }
+      },
       respond,
       openGrant: (signal) => options.registry.open({ ownerObjectId: options.owner, sessionId: '', messageId: '', smoke: true, signal }),
       closeGrant: (turn) => options.registry.close(turn),
       recordSmoke: (turn, signal) => options.store.recordTurn(turn, signal),
       format: (turn, text, channel) => formatTurn({
-        turn, now: now(), timeZone: options.timeZone, text, ...(channel === 'voice' ? { notes: [voiceChannelNote] } : {}),
+        turn, now: now(), timeZone: options.timeZone, text,
+        ...(channel === 'voice' ? { notes: [voiceChannelNote] } : channel === 'environment' && options.environment ? { notes: [options.environment] } : {}),
       }),
-      cost: costOf,
+      cost: piCostDkk,
       now,
     },
   };
@@ -553,8 +1588,16 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
 
 function lastTurn(turn: PiStoredTurn) {
   return {
-    at: turn.at.toISOString(), firstTextMs: turn.firstTextMs, totalMs: turn.totalMs, inputTokens: turn.inputTokens,
+    kind: turn.kind, at: turn.at.toISOString(), firstTextMs: turn.firstTextMs, totalMs: turn.totalMs, inputTokens: turn.inputTokens,
     cachedTokens: turn.cachedTokens, outputTokens: turn.outputTokens, costDkk: turn.costDkk,
+  };
+}
+
+function recentTurn(turn: PiStoredTurn): PiRecentTurn {
+  return {
+    at: turn.at.toISOString(), kind: turn.kind, outcome: turn.outcome, inputTokens: turn.inputTokens, cachedTokens: turn.cachedTokens,
+    outputTokens: turn.outputTokens, costDkk: turn.costDkk, totalMs: turn.totalMs,
+    ...(turn.activationType ? { activation: { type: turn.activationType, source: turn.activationSource ?? null } } : {}),
   };
 }
 
@@ -563,7 +1606,7 @@ export function createUnconfiguredPiAgent(): ConversationAgent {
   return {
     // eslint-disable-next-line require-yield
     async *stream() {
-      throw new PiGatewayError('pi_not_configured', 'PI is not set up on this backend yet (the Deploy workflow has not provisioned it). No other engine was used.');
+      throw new PiGatewayError('pi_not_configured', 'not_set_up');
     },
   };
 }

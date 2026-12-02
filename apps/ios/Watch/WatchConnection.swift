@@ -57,7 +57,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self; WCSession.default.activate()
     }
-    func request(_ request: WatchRequest, waitForReadiness: Bool = true) async throws -> WatchReply {
+    func request(_ request: WatchRequest, waitForReadiness: Bool = true, timeout: Duration? = nil) async throws -> WatchReply {
         guard request.isValid else { throw WatchFailure.invalidRequest }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return try WatchPreview.reply(to: request) }
@@ -66,7 +66,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             try await waitForVoiceConnection()
         } else {
             guard WCSession.isSupported(), WCSession.default.activationState == .activated,
-                  WCSession.default.isReachable else { throw WatchFailure.unavailable }
+                  WCSession.default.isCompanionAppInstalled else { throw WatchFailure.unavailable }
+            // During recovery the heartbeat is the bounded wake-up probe. Waiting for the
+            // phone to advertise reachability first can leave every retry entirely local.
+            guard request.action == .voiceHeartbeat || WCSession.default.isReachable else { throw WatchFailure.unavailable }
         }
         guard pending[request.id] == nil else { throw WatchFailure.busy }
         let epoch = cacheGeneration
@@ -76,7 +79,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             return try await withCheckedThrowingContinuation { continuation in
                 pending[request.id] = continuation
                 deadlines[request.id] = Task { [weak self] in
-                    try? await Task.sleep(for: request.action == .finishDictation ? WatchLimits.dictationWatchTimeout : .seconds(25))
+                    try? await Task.sleep(for: timeout ?? (request.action == .finishDictation ? WatchLimits.dictationWatchTimeout : .seconds(25)))
                     guard !Task.isCancelled else { return }
                     self?.complete(request.id, .failure(WatchFailure.unavailable))
                 }
@@ -368,6 +371,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         let context = session.receivedApplicationContext
         Task { @MainActor in
+            self.receivePalette(context)
             self.receiveCredentials(context)
             self.updateReachability(); await self.refresh()
         }
@@ -376,12 +380,27 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         Task { @MainActor in self.updateReachability(); if self.reachable { await self.refresh() } }
     }
     nonisolated func session(_ session: WCSession, didReceiveMessageData messageData: Data) {
-        guard case .event(let event) = try? JSONDecoder().decode(WatchWire.self, from: messageData), event.version == 1 else { return }
+        guard case .event(let event) = try? JSONDecoder().decode(WatchWire.self, from: messageData), event.version == 2 else { return }
         DispatchQueue.main.async { self.onEvent?(event) }
     }
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
         Task { @MainActor in self.receiveCredentials(message) }
     }
+    private func receivePalette(_ context: [String: Any]) {
+        if let values = context["surfaceMaterial"] as? [String: Int] {
+            let colors = context["appearancePalette"] as? [String: String]
+            JarvisMaterialPreferences.shared.apply(JarvisMaterialSettings(values,
+                glow: JarvisCardGlow(rawValue: colors?["cardGlow"] ?? "") ?? .primary,
+                customHex: colors?["customGlow"] ?? JarvisPalette.defaultPrimaryHex))
+        }
+        guard let colors = context["appearancePalette"] as? [String: String],
+              let primary = colors["primary"], let secondary = colors["secondary"] else { return }
+        let palette = JarvisPalette.shared
+        guard primary != palette.primaryHex || secondary != palette.secondaryHex else { return }
+        palette.set(primaryHex: primary, secondaryHex: secondary)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
     @discardableResult
     private func receiveCredentials(_ context: [String: Any]) -> Bool {
         guard credentialRevision.accept(context["credentialRevision"] as? Double, isEmpty: context.isEmpty) else { return false }
@@ -395,7 +414,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         return false
     }
     nonisolated func session(_ session: WCSession, didReceiveMessageData messageData: Data, replyHandler: @escaping (Data) -> Void) {
-        guard case .event(let event) = try? JSONDecoder().decode(WatchWire.self, from: messageData), event.version == 1 else { replyHandler(Data()); return }
+        guard case .event(let event) = try? JSONDecoder().decode(WatchWire.self, from: messageData), event.version == 2 else { replyHandler(Data()); return }
         DispatchQueue.main.async { self.onEvent?(event); replyHandler(Data([1])) }
     }
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
@@ -403,11 +422,12 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         let dashboardData = applicationContext["dashboard"] as? Data
         let voiceData = applicationContext["voice"] as? Data
         Task { @MainActor in
+            self.receivePalette(applicationContext)
             if self.receiveCredentials(applicationContext) { return }
             if let data = voiceData, data.count <= WatchLimits.payloadBytes,
                let event = try? JSONDecoder().decode(WatchEvent.self, from: data),
-               event.version == 1, event.kind == .voiceState,
-               ["Ended", "Audio connection unavailable"].contains(event.text ?? "") {
+               event.version == 2, event.kind == .voiceState,
+               ["Ended", "End failed", "Audio connection unavailable"].contains(event.text ?? "") {
                 self.onEvent?(event)
             }
             if let data, data.count <= WatchLimits.payloadBytes,

@@ -13,6 +13,58 @@ public enum JarvisHealthSource: String, CaseIterable, Codable, Sendable {
     case lifts = "daily.health.lifts"
 }
 
+public enum JarvisHistoryMetric: String, Sendable { case training, steps, sleep, nutrition }
+
+public struct JarvisMealLogPage: Decodable, Sendable {
+    public struct Meal: Decodable, Identifiable, Sendable {
+        public let id: String
+        public let name: String
+        public let occurredAt: String
+        public let mealType: String?
+        public let kcal: Double?
+        public let protein: Double?
+        public let carbs: Double?
+        public let fat: Double?
+        public let fiber: Double?
+        public let confidence: String?
+    }
+
+    public struct Cursor: Decodable, Equatable, Sendable {
+        public let occurredAt: String
+        public let id: String
+    }
+
+    public let items: [Meal]
+    public let next: Cursor?
+}
+
+public struct JarvisMonthlyHistory: Decodable, Sendable {
+    public struct Month: Decodable, Identifiable, Sendable {
+        public let month: String
+        public let days: Int
+        public let total: Double
+        public let activeKcal: Double?
+        public let measuredWorkouts: Int?
+        public var id: String { month }
+        public var average: Double { total / Double(days) }
+    }
+    public let months: [Month]
+}
+
+public struct JarvisTodayNutritionBudget: Codable, Equatable, Sendable {
+    public struct Calories: Codable, Equatable, Sendable {
+        public let restingKcal: Double?
+        public let activeKcal: Double?
+        public let deficitKcal: Double?
+        public let eatenKcal: Double?
+        public let allowanceKcal: Double?
+        public let remainingKcal: Double?
+    }
+
+    public let localDate: String
+    public let kcal: Calories
+}
+
 public struct JarvisHealthCapabilities: Codable, Equatable, Sendable {
     public let version: Int
     public let sources: [String]
@@ -128,6 +180,20 @@ public enum JarvisHealthClientError: Error, Equatable, Sendable {
     case invalidStream
 }
 
+public struct JarvisManualMeal: Codable, Equatable, Sendable {
+    public let idempotencyKey: UUID
+    public let occurredAt: String
+    public let energyKcal: Double
+    public let proteinGrams: Double?
+
+    public init(energyKcal: Double, proteinGrams: Double? = nil, now: Date = Date()) {
+        self.idempotencyKey = UUID()
+        self.occurredAt = ISO8601DateFormatter().string(from: now)
+        self.energyKcal = energyKcal
+        self.proteinGrams = proteinGrams
+    }
+}
+
 public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
     private let client: JarvisClient
     private static let responseLimit = 1024 * 1024
@@ -175,6 +241,13 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         }
     }
 
+    public func fetchTodayNutritionBudget(validator: String?) async throws -> JarvisFetchResult<JarvisTodayNutritionBudget> {
+        try await client.conditionalGet(path: ["health", "nutrition-budget"], validator: validator) {
+            guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+            return try self.decode($0.body)
+        }
+    }
+
     public func fetchNutritionTargets(validator: String?) async throws -> JarvisFetchResult<JarvisNutritionTargets> {
         try await client.conditionalGet(path: ["health", "nutrition-targets"], validator: validator) {
             guard $0.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
@@ -192,6 +265,46 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
             throw JarvisHealthClientError.invalidResponse
         }
         return JarvisHealthCapabilities(version: value.version, sources: value.sources)
+    }
+
+    public func saveManualMeal(_ meal: JarvisManualMeal) async throws {
+        guard meal.energyKcal.isFinite, meal.energyKcal > 0, meal.energyKcal <= 10_000 else {
+            throw JarvisClientError.invalidRequest
+        }
+        if let protein = meal.proteinGrams, !(0...1000).contains(protein) {
+            throw JarvisClientError.invalidRequest
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .post, path: ["health", "meals"], body: try JSONEncoder().encode(meal), idempotent: true
+        )
+        struct Receipt: Decodable {
+            let idempotencyKey: UUID
+            let energyKcal: Double
+            let proteinGrams: Double?
+        }
+        guard response.statusCode == 200,
+              let receipt: Receipt = try? decode(response.body),
+              receipt.idempotencyKey == meal.idempotencyKey, receipt.energyKcal == meal.energyKcal,
+              receipt.proteinGrams == meal.proteinGrams else {
+            throw JarvisHealthClientError.invalidResponse
+        }
+    }
+
+    public func mealLog(period: JarvisHealthPeriod?, before: JarvisMealLogPage.Cursor?) async throws -> JarvisMealLogPage {
+        var query: [URLQueryItem] = []
+        if let period {
+            query.append(URLQueryItem(name: "startDate", value: period.startDate))
+            query.append(URLQueryItem(name: "endDate", value: period.endDate))
+        }
+        if let before {
+            query.append(URLQueryItem(name: "beforeAt", value: before.occurredAt))
+            query.append(URLQueryItem(name: "beforeId", value: before.id))
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["health", "meals"], queryItems: query, idempotent: true
+        )
+        guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+        return try decode(response.body)
     }
 
     public func trainingTargets() async throws -> JarvisHealthTargets {
@@ -302,6 +415,40 @@ public final class JarvisHealthClient: JarvisHealthSyncSender, Sendable {
         let result: WorkoutEnvelope = try decode(response.body)
         guard result.entry.isValid else { throw JarvisHealthClientError.invalidResponse }
         return result.entry
+    }
+
+    /// Each occupied metric/year range fits the existing paged Health query.
+    public func bodyHistory(matching kind: JarvisHealthLogic.BodyMetric? = nil) async throws -> [[String: JSONValue]] {
+        struct Range: Decodable { let metric_name: String; let first_date: String; let last_date: String }
+        struct Catalog: Decodable { let ranges: [Range] }
+
+        let response = try await client.performAuthenticatedRequest(method: .get,
+            path: ["health", "dashboard-history", "body"], idempotent: true)
+        guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+        let catalog: Catalog = try decode(response.body)
+        var rows: [[String: JSONValue]] = []
+        for range in catalog.ranges {
+            if let kind, !JarvisHealthLogic.bodyMetricName(range.metric_name, matching: kind) { continue }
+            try Task.checkCancellation()
+            guard let period = JarvisHealthPeriod(startDate: range.first_date, endDate: range.last_date),
+                  period.dayCount <= 366 else { throw JarvisHealthClientError.invalidResponse }
+            let query = try JarvisHealthQuery(source: .metrics, period: period, metric: range.metric_name, limit: 500)
+            let page = try await queryAll(query)
+            guard !page.coverage.hasMore else { throw JarvisHealthClientError.responseTooLarge }
+            rows.append(contentsOf: page.items)
+        }
+        return rows
+    }
+
+    public func dashboardHistory(_ metric: JarvisHistoryMetric) async throws -> JarvisMonthlyHistory {
+        let response = try await client.performAuthenticatedRequest(method: .get,
+            path: ["health", "dashboard-history", metric.rawValue], idempotent: true)
+        guard response.statusCode == 200 else { throw JarvisHealthClientError.invalidResponse }
+        let history: JarvisMonthlyHistory = try decode(response.body)
+        guard history.months.allSatisfy({ $0.days > 0 && $0.total.isFinite }) else {
+            throw JarvisHealthClientError.invalidResponse
+        }
+        return history
     }
 
     /// Lists recent workouts for the Health and Home pages; `days` is 7, 14 or 30 when set.

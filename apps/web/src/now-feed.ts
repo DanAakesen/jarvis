@@ -406,7 +406,7 @@ export async function streamNowFeed(options: NowFeedStreamOptions): Promise<void
   let reconnectDelay = 1000;
   while (!signal.aborted) {
     try {
-      const response = await authorizedRequest(backendUrl, '/now/events', getAccessToken, {
+      const response = await authorizedRequest(backendUrl, '/now/events?client=browser', getAccessToken, {
         headers: { Accept: 'text/event-stream' },
         signal,
       });

@@ -12,7 +12,8 @@ public struct JarvisNoteParts: Equatable, Sendable {
         let document = JarvisNoteDocument(content)
         let blocks = document.blocks
         let index = blocks.firstIndex { !$0.isCode && $0.headingLevel == 1 }
-        if let index, blocks[..<index].allSatisfy({ $0.prefix.isEmpty && $0.text.trimmingCharacters(in: .whitespaces).isEmpty }) {
+        if let index, !blocks[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           blocks[..<index].allSatisfy({ $0.prefix.isEmpty && $0.text.trimmingCharacters(in: .whitespaces).isEmpty }) {
             head = document.metadata + blocks[..<index].map(\.markdown).joined()
             title = blocks[index].text
             titleEnding = blocks[index].ending
@@ -39,8 +40,42 @@ public struct JarvisNoteParts: Equatable, Sendable {
         return head + (title.map { "# " + $0 + ending } ?? "") + body
     }
 
+    public func displayedTitle(path: String) -> String {
+        title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? JarvisNoteTitle.fileTitle(path: path)
+    }
+
+    public func content(editedTitle: String, path: String) -> String {
+        let edited = editedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !edited.isEmpty, edited != displayedTitle(path: path) else { return content }
+        var updated = self
+        if updated.title == nil {
+            let firstEnding = head.first(where: \.isNewline) ?? body.first(where: \.isNewline)
+            let newline = firstEnding == "\r\n" ? "\r\n" : "\n"
+            if !head.isEmpty, head.last?.isNewline == false { updated.head += newline }
+            if !body.isEmpty {
+                let startsWithBlankLine = body.prefix(while: { !$0.isNewline }).allSatisfy(\.isWhitespace)
+                updated.titleEnding = startsWithBlankLine ? newline : newline + newline
+            }
+        }
+        updated.title = edited
+        return updated.content
+    }
+
     /// The text the reader shows under the title and provenance: no properties and no repeated title.
-    public var readableBody: String { body }
+    public var readableBody: String {
+        guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines) else { return body }
+        var cursor = body.startIndex
+        var bodyStart = cursor
+        while cursor < body.endIndex {
+            let end = body[cursor...].firstIndex { $0 == "\n" || $0 == "\r\n" } ?? body.endIndex
+            let line = body[cursor..<end]
+            cursor = end == body.endIndex ? end : body.index(after: end)
+            if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            guard line.hasPrefix("# "), line.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines) == title else { break }
+            bodyStart = cursor
+        }
+        return String(body[bodyStart...])
+    }
 }
 
 public enum JarvisNoteTitle {
@@ -53,8 +88,13 @@ public enum JarvisNoteTitle {
     }
 
     public static func title(content: String, path: String) -> String {
-        let title = JarvisNoteParts(content).title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return title.flatMap { $0.isEmpty ? nil : $0 } ?? fileTitle(path: path)
+        let title = JarvisNoteParts(content).displayedTitle(path: path)
+        // Match the metadata API's 200 UTF-16-unit display limit without cutting a surrogate pair.
+        let units = title.utf16.prefix(200)
+        if let last = units.last, (0xD800...0xDBFF).contains(last) {
+            return String(decoding: units.dropLast(), as: UTF16.self)
+        }
+        return String(decoding: units, as: UTF16.self)
     }
 
     /// Compact provenance such as "Personal / Home"; empty for a note at the vault root.
@@ -115,7 +155,7 @@ public enum JarvisNoteLinks {
     }
 
     /// Rewrites internal links on one line to a private scheme the reader can intercept; external links are untouched.
-    public static func rewriteInternalLinks(_ line: String) -> String {
+    public static func rewriteInternalLinks(_ line: String, titleForTarget: (String) -> String? = { _ in nil }) -> String {
         var result = line
         if let wiki = try? NSRegularExpression(pattern: #"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]"#) {
             let range = NSRange(result.startIndex..., in: result)
@@ -123,7 +163,13 @@ public enum JarvisNoteLinks {
             for match in matches {
                 guard let whole = Range(match.range, in: result), let targetRange = Range(match.range(at: 1), in: result) else { continue }
                 let target = String(result[targetRange])
-                let label = Range(match.range(at: 2), in: result).map { String(result[$0]) } ?? target
+                let label = Range(match.range(at: 2), in: result).map { String(result[$0]) }
+                    ?? titleForTarget(target).map { title in
+                        title.reduce(into: "") { label, character in
+                            if ##"!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"##.contains(character) { label.append("\\") }
+                            label.append(character)
+                        }
+                    } ?? target
                 result.replaceSubrange(whole, with: "[\(label)](\(url(for: target)))")
             }
         }

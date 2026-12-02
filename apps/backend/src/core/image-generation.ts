@@ -9,7 +9,8 @@ import {
   type WorkspaceArtifactStore,
 } from '../database/workspace-artifact-store.js';
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
-import { generatedViewValidationOptions } from './generated-view-validation.js';
+import { generatedViewValidationOptions, trustedBlobHostFromEnvironment } from './generated-view-validation.js';
+import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const promptLengthLimit = 4096;
@@ -56,7 +57,7 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
   const timeoutMs = options.timeoutMs ?? jobTimeoutMs;
   return {
     name: 'image_generation',
-    description: 'Generate one image from Dan’s description using the OpenAI Images API and open it in the active workspace.',
+    description: 'Use when Dan asks to generate an image. Show it in the current Chat reply or open it in the active voice workspace.',
     inputSchema,
     sensitive: true,
     async execute(input, request, requestSignal) {
@@ -66,7 +67,8 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
         throw new ToolRefusal('The image prompt must contain 1–4096 characters.');
       }
       const ownerObjectId = request.server.ownerObjectId;
-      if (!request.server.workspaceCommands.isConnected(ownerObjectId)) {
+      const sessionId = await chatReplySession(request);
+      if (!sessionId && !isCarPlayVisualTurn() && !request.server.workspaceCommands.isConnected(ownerObjectId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before generating an image.');
       }
 
@@ -98,23 +100,26 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
           view,
         };
         if (!isWorkspaceCommand(command, generatedViewValidationOptions(request.server))) {
-          throw new ToolFailure(`Image artifact ${upload.artifactId} was saved, but its workspace view was invalid.`);
+          throw new ToolFailure(`Image artifact ${upload.artifactId} was saved, but its workspace view was invalid.`, { outcomeUnknown: true });
         }
+        if (sessionId) return { artifactId: upload.artifactId, ...await deliverChatWindow(request.server, sessionId, command, signal) };
         try {
           await request.server.workspaceCommands.execute(ownerObjectId, command, signal);
         } catch {
+          const reason = isCarPlayVisualTurn() ? 'saving its Chat visual could not be confirmed' : 'the active workspace could not display it';
           throw new ToolFailure(
-            `Image artifact ${upload.artifactId} was saved, but the active workspace could not display it.`,
+            `Image artifact ${upload.artifactId} was saved, but ${reason}.`,
+            { outcomeUnknown: true },
           );
         }
         return {
           artifactId: upload.artifactId,
-          confirmation: `Generated image opened in the workspace. Artifact ID: ${upload.artifactId}.`,
+          confirmation: isCarPlayVisualTurn() ? 'Generated image saved in Chat.' : `Generated image opened in the workspace. Artifact ID: ${upload.artifactId}.`,
         };
       } catch (error) {
         if (saved) {
           if (error instanceof ToolFailure) throw error;
-          throw new ToolFailure(`Image artifact ${upload.artifactId} was saved, but could not be displayed. Do not regenerate it.`);
+          throw new ToolFailure(`Image artifact ${upload.artifactId} was saved, but could not be displayed. Do not regenerate it.`, { outcomeUnknown: true });
         }
         if (requestSignal.aborted) throw new ToolFailure('Image generation was cancelled.');
         if (timeoutController.signal.aborted) throw new ToolFailure('Image generation timed out.');
@@ -213,7 +218,7 @@ export function createImageGenerationModule(options: ImageGenerationOptions & {
           );
           reply.header('Cache-Control', 'private, no-store');
           reply.header('Referrer-Policy', 'no-referrer');
-          return { url };
+          return { url, trustedBlobHost: trustedBlobHostFromEnvironment() };
         } catch (error) {
           if (error instanceof WorkspaceArtifactNotFound) {
             return reply.code(404).send({ error: 'Workspace image was not found' });

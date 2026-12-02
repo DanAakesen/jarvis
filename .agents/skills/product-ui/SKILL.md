@@ -10,7 +10,7 @@ Use this as the single frontend workflow. The project entrypoint contains the ma
 ## Understand the affected workflow
 
 - For Jarvis, read `docs/ui/style-guide.md` first: it holds the look (colour, glass, type, orb, neural background, motion) and the hard rules in one page.
-- Follow the `AGENTS.md` context map to the relevant sections of `PRODUCT.md`, `DESIGN.md`, and feature documentation. Search large documents by heading or topic. Read architecture context only when the change affects data flow, state ownership, or integration boundaries.
+- Follow the key-files map in `.github/copilot-instructions.md` to the relevant sections of `PRODUCT.md`, `DESIGN.md`, and feature documentation. Search large documents by heading or topic. Read architecture context only when the change affects data flow, state ownership, or integration boundaries.
 - Inspect existing routes, components, styles, dependencies, and assets before replacing them. Follow the selected stack and conventions; add packages only for a concrete need.
 - Identify the user, their main task, and the successful outcome. Clarify only unresolved choices that materially change the design; make routine, reversible choices and continue.
 - Choose hierarchy, page shape, navigation, density, primary action, supporting information, and applicable states from that task. A monitor, queue, editor, comparison, review, or settings screen should reflect how it is used.
@@ -35,8 +35,8 @@ Use this as the single frontend workflow. The project entrypoint contains the ma
 
 ## Keep one coherent design system
 
-- For Jarvis, first read `docs/agent-context.md` under **Jarvis control styling**
-  and the **Shared control geometry** contract in `DESIGN.md`. Reuse the existing
+- For Jarvis, use the [style guide](../../../docs/ui/style-guide.md#7-components-and-patterns-worth-copying)
+  and the [shared control geometry contract](../../../DESIGN.md#shared-control-geometry). Reuse the existing
   control radius and surface states across routes; no arbitrary action capsules,
   decorative coloured boxes, bevels or inset-shadow control borders. Preserve
   semantic shapes, neutral field/structural borders and visible keyboard focus.
@@ -98,7 +98,7 @@ Reuse the project's stack and available tools. Consult the relevant official doc
 | Rich React interaction | [Motion](https://motion.dev/docs/react) for gestures, shared layout, enter/exit, or SVG animation. Its optional [AI Kit](https://motion.dev/docs/ai-kit-install) provides current documentation search; premium tools require Motion+. |
 | Established component behavior/source | [shadcn MCP](https://ui.shadcn.com/docs/mcp) when compatible with the chosen stack/registry. Adapt retrieved components to the agreed design and hard bans. |
 | A specific animated graphic or effect | Selected [React Bits](https://github.com/DavidHDev/react-bits) source when it fits the brief. Review the component's dependencies, usage terms, accessibility, and performance. |
-| Motion graphic/video export | Choose [Hyperframes](https://github.com/heygen-com/hyperframes) for HTML compositions or [Remotion](https://www.remotion.dev/docs/ai/skills) for React compositions according to the project and deliverable. These serve video production. |
+| Motion graphic/video export | Choose [Hyperframes](https://github.com/heygen-com/hyperframes) for HTML compositions or [Remotion](https://www.remotion.dev/docs/agents/skills) for React compositions according to the project and deliverable. These serve video production. |
 | Optional objective design scan | [Impeccable detector](https://impeccable.style/docs/detector/) for a focused source or rendered-page check, for example `npx impeccable detect src/` or a running local URL. Use the standalone scan; retain this project's guidance and document ownership. Review findings against deliberate brand choices. |
 
 ## React implementation, when applicable

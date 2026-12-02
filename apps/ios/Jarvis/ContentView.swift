@@ -14,6 +14,8 @@ struct ContentView: View {
     @State private var chatHandoff: JarvisChatHandoff?
     @State private var openingProactiveItemID: String?
     @State private var proactiveOpenError: String?
+    @State private var openingReplyTarget: JarvisReplyNotificationTarget?
+    @State private var replyOpenRevision = 0
     private let chatClient: JarvisClient?
     private let startupError: String?
     private let onColdStartData: (@MainActor () -> Void)?
@@ -41,7 +43,7 @@ struct ContentView: View {
     /// `onColdStartData` is passed only on a cold start: Home then loads fresh data once and reports when it has
     /// settled, so the opening screen can end. It is never called by a timer.
     init(
-        client: JarvisClient? = nil, webAppURL: URL? = nil, sessionEpoch: Int = 0,
+        client: JarvisClient? = nil, sessionEpoch: Int = 0,
         onColdStartData: (@MainActor () -> Void)? = nil
     ) {
         self.sessionEpoch = sessionEpoch
@@ -81,7 +83,8 @@ struct ContentView: View {
         self.factoryScreenshot = factoryScreenshot
         self.factoryFixtureMode = factoryFixtureMode
         _voiceModel = StateObject(
-            wrappedValue: VoiceScreenModel(screenshotConnectionLost: voiceConnectionScreenshot)
+            wrappedValue: fixtureMode || navigationFixtureMode
+                ? VoiceScreenModel(screenshotConnectionLost: voiceConnectionScreenshot) : .shared
         )
         let resolvedClient: JarvisClient?
         let resolvedStartupError: String?
@@ -115,10 +118,7 @@ struct ContentView: View {
         chatClient = resolvedClient
         startupError = resolvedStartupError
         _workspaceRuntime = StateObject(
-            wrappedValue: WorkspaceRuntime(
-                client: resolvedClient,
-                webAppURL: webAppURL ?? JarvisComposition.makeWebAppURL()
-            )
+            wrappedValue: WorkspaceRuntime(client: resolvedClient)
         )
         let todayNotesClient = Self.makeNotesClient(fixtureMode: fixtureMode)
         _notesClient = State(initialValue: todayNotesClient)
@@ -135,7 +135,7 @@ struct ContentView: View {
             ? (healthState == nil ? JarvisHealthPreview.makeClient()
                 : try? JarvisHealthLiftFixture.makeClient(empty: healthState == "empty"))
             : Self.makeHealthClient(fixtureMode: fixtureMode))
-        let insightsClient = navigationFixtureMode ? JarvisInsightsFixture.makeClient() : Self.makeInsightsClient()
+        let insightsClient = fixtureMode || navigationFixtureMode ? JarvisInsightsFixture.makeClient() : Self.makeInsightsClient()
         _usageClient = State(initialValue: insightsClient.map { JarvisUsageClient(client: $0) })
         _statusClient = State(initialValue: insightsClient.map { JarvisStatusClient(client: $0) })
         _proactiveClient = State(initialValue: insightsClient.map { JarvisProactiveClient(client: $0) })
@@ -154,8 +154,39 @@ struct ContentView: View {
         }
         .ignoresSafeArea(.container)
         .preferredColorScheme(themeColorScheme)
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
+            while !Task.isCancelled {
+                try? await JarvisNativeAppearance.shared.sync(settingsClient)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active, !fixtureMode, let notesClient else { return }
+            while !Task.isCancelled {
+                await JarvisSharedNotes.shared.refresh(notesClient)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+        .task(id: scenePhase == .active ? navigation.currentDestination : nil) {
+            guard scenePhase == .active, !fixtureMode, let healthClient,
+                  [.chat, .voice, .health].contains(navigation.currentDestination) else { return }
+            await healthSyncModel.syncTodaysActiveEnergy(client: healthClient)
+        }
         .onDisappear { workspaceRuntime.resetSession() }
-        .onAppear { openProactiveNotificationIfNeeded() }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active,
+                  !fixtureMode, let settingsClient else { return }
+            let location = JarvisDeviceLocation()
+            while !Task.isCancelled {
+                _ = await location.sync(using: settingsClient)
+                do { try await Task.sleep(for: .seconds(300)) } catch { return }
+            }
+        }
+        .onAppear {
+            openProactiveNotificationIfNeeded()
+            openReplyNotificationIfNeeded()
+        }
         .task {
             guard let onColdStartData else { return }
             if !fixtureMode { await todayModel.refresh(force: true) }
@@ -164,12 +195,15 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .jarvisProactiveNotificationOpened)) { _ in
             openProactiveNotificationIfNeeded()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReplyNotificationOpened)) { _ in
+            openReplyNotificationIfNeeded()
+        }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
         .onOpenURL { url in
             if let destination = JarvisWidgetLink.destination(for: url) {
-                // Existing installed Notes widgets now present Tasks; keep their URL compatible.
+                // Existing installed Notes widgets now present Upcoming; keep their URL compatible.
                 if destination == .notes { notesSelectedTab = .tasks }
                 navigate(to: destination)
             }
@@ -193,6 +227,7 @@ struct ContentView: View {
                         if destination == .chat {
                             JarvisChatScreen(
                                 client: chatClient,
+                                voiceModel: voiceModel,
                                 fixtureMode: fixtureMode,
                                 initialActivitySheet: activityScreenshotState != nil
                                     ? .activity
@@ -201,15 +236,18 @@ struct ContentView: View {
                                         ? .activity : nil),
                                 startupError: startupError,
                                 notificationContextError: proactiveOpenError,
+                                replyTarget: openingReplyTarget,
+                                onReplyTargetOpened: replyTargetOpened,
                                 handoff: $chatHandoff,
                                 onNavigate: { navigate(to: $0) }
                             )
-                            .id(sessionEpoch)
+                            .id("\(sessionEpoch)-reply-\(replyOpenRevision)")
                         } else {
                             destinationView(destination)
                                 .id(sessionEpoch)
                         }
                     }
+                    .jarvisSwipeBack()
                 }
                 .tint(JarvisDesignTokens.primaryAccent)
                 .environment(\.jarvisCarryOver, carryOver)
@@ -220,27 +258,33 @@ struct ContentView: View {
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
                         openProactiveNotificationIfNeeded()
-                        if navigation.currentDestination == .voice { await voiceModel.start() }
+                        openReplyNotificationIfNeeded()
+                        if navigation.currentDestination == .voice {
+                            workspaceRuntime.beginVoiceVisuals()
+                            await voiceModel.start()
+                        }
                     }
                     guard !Task.isCancelled else { return }
+#if DEBUG && targetEnvironment(simulator)
+                    if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-panel") {
+                        loadVoicePanelFixture()
+                    }
+#endif
+                    workspaceRuntime.mapVoice = voiceModel
                     await workspaceRuntime.run()
                 }
                 .onChange(of: voiceModel.returnToChatRequested, initial: true) { _, _ in
                     returnToChatAfterVoiceIfNeeded()
                 }
-                .onChange(of: workspaceRuntime.requestedDestination) { _, destination in
-                    guard destination != nil,
-                          let destination = workspaceRuntime.consumeRequestedDestination() else {
-                        return
+                .onChange(of: voiceModel.isSessionActive) { wasActive, isActive in
+                    if wasActive && !isActive && !voiceModel.showsConnectionRecovery {
+                        workspaceRuntime.endVoiceVisuals()
                     }
-                    navigate(to: destination)
                 }
-                .sheet(
-                    item: Binding(
-                        get: { workspaceRuntime.presentedView },
-                        set: { if $0 == nil { workspaceRuntime.userDismissedView() } }
-                    )
-                ) { presented in
+                .onChange(of: workspaceRuntime.requestedNavigation) { _, _ in
+                    handleWorkspaceNavigation()
+                }
+                .sheet(item: workspaceSheet) { presented in
                     GeneratedWorkspaceSheet(presented: presented, runtime: workspaceRuntime)
                 }
                 .frame(width: size.width, height: size.height)
@@ -253,7 +297,7 @@ struct ContentView: View {
                 }
                 .accessibilityHidden(navigation.isSidebarOpen)
 
-                if voiceModel.isMinimized {
+                if navigation.currentDestination != .chat && voiceModel.isMinimized {
                     VoiceMiniBar(model: voiceModel) {
                         voiceModel.restore()
                         navigate(to: .voice)
@@ -268,6 +312,7 @@ struct ContentView: View {
             .coordinateSpace(name: "sidebar")
             .clipped()
             .environment(\.locale, language.locale)
+            .environment(\.jarvisWorkspaceRuntime, workspaceRuntime)
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     returnToChatAfterVoiceIfNeeded()
@@ -277,6 +322,34 @@ struct ContentView: View {
                     withTransaction(transaction) { navigation.closeSidebar() }
                 }
             }
+    }
+
+    private var workspaceSheet: Binding<PresentedWorkspaceView?> {
+        Binding(
+            get: {
+                guard navigation.currentDestination != .voice, workspaceRuntime.voiceVisuals == nil else { return nil }
+                return workspaceRuntime.presentedView
+            },
+            set: { value in
+                if value == nil && workspaceRuntime.voiceVisuals == nil { workspaceRuntime.userDismissedView() }
+            }
+        )
+    }
+
+    private func handleWorkspaceNavigation() {
+        guard let request = workspaceRuntime.consumeRequestedNavigation() else { return }
+        if navigation.currentDestination != .voice && workspaceRuntime.voiceVisuals == nil {
+            workspaceRuntime.userDismissedView()
+        }
+        switch request {
+        case .destination(let destination):
+            navigate(to: destination)
+        case .notesGraph:
+            notesSelectedTab = .graph
+            navigate(to: .notes)
+        case .factoryTask(let id):
+            navigation.openFactoryTask(id)
+        }
     }
 
     private func destinationView(_ destination: JarvisDestination) -> some View {
@@ -306,13 +379,21 @@ struct ContentView: View {
                     navigate(to: .chat)
                 },
                 onVoice: { navigate(to: .voice) },
+                onCalendar: { navigate(to: .calendar) },
                 onSyncAppleHealth: refreshAppleHealth
             )
+        } else if destination == .calendar {
+            JarvisCalendarPage(source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language) {
+                await todayModel.refresh(force: true)
+            }
         } else if destination == .chat {
             JarvisChatScreen(
                 client: chatClient,
+                voiceModel: voiceModel,
                 fixtureMode: fixtureMode,
                 startupError: startupError,
+                replyTarget: openingReplyTarget,
+                onReplyTargetOpened: replyTargetOpened,
                 onNavigate: { navigate(to: $0) }
             )
         } else if destination == .notes {
@@ -329,10 +410,14 @@ struct ContentView: View {
                 observeRefreshEvents: !fixtureMode,
                 onRetryConfiguration: { healthClient = Self.makeHealthClient(fixtureMode: fixtureMode) },
                 now: fixtureMode ? JarvisHealthPreview.now : Date(),
-                workoutInitiallySelected: healthScreenshotState != nil,
                 presentNewLiftAfterLoading: healthScreenshotState == "newlift",
                 gymModel: todayModel,
-                onSyncAppleHealth: refreshAppleHealth
+                onSyncAppleHealth: refreshAppleHealth,
+                onSyncScale: healthSyncModel.syncTodaysScale,
+                onMealPhoto: { photo in
+                    chatHandoff = JarvisChatHandoff(text: "", mealPhoto: photo)
+                    navigate(to: .chat)
+                }
             )
         } else if destination == .usage {
             JarvisUsageArea(
@@ -371,9 +456,8 @@ struct ContentView: View {
             )
         } else if destination == .settings {
             JarvisSettingsArea(
-                storedTheme: $storedTheme,
                 client: settingsClient,
-                piClient: fixtureMode ? nil : chatClient.map { JarvisChatClient(client: $0) },
+                proactiveClient: proactiveClient,
                 onSignedOut: {
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }
@@ -441,6 +525,44 @@ struct ContentView: View {
         }
     }
 
+    private func openReplyNotificationIfNeeded() {
+        guard let target = JarvisReplyNotificationTarget.pending() else { return }
+        openingReplyTarget = target
+        replyOpenRevision += 1
+        navigate(to: .chat)
+    }
+
+    private func replyTargetOpened() {
+        guard let target = openingReplyTarget else { return }
+        target.clear()
+        openingReplyTarget = nil
+    }
+
+#if DEBUG && targetEnvironment(simulator)
+    private func loadVoicePanelFixture() {
+        let decoder = JSONDecoder()
+        let chart = """
+        {"version":1,"title":"Synthetic rainfall","renderer":"chart","source":{"id":"now","status":"complete"},"data":{"kind":"bar","series":[{"name":"Rain (mm)","points":[{"x":"Monday","y":6},{"x":"Tuesday","y":2},{"x":"Wednesday","y":8}]}]}}
+        """
+        let artifactID = "9a400b82-bb18-45a6-bb35-e6da757a3d27"
+        let htmlView = """
+        {"version":1,"title":"Synthetic outlook","renderer":"html-app","source":{"id":"now","status":"complete"},"data":{"artifactId":"\(artifactID)"}}
+        """
+        let htmlArtifact = #"""
+        {"id":"\#(artifactID)","kind":"html","title":"Synthetic outlook","createdAt":"2026-11-18T12:00:00.000Z","pinned":false,"sources":[],"html":"<!doctype html><html lang='en'><head><title>Synthetic outlook</title><style>body{margin:0;padding:16px} h1{font-size:1.25rem;margin:0} small{color:var(--jarvis-muted)} meter{width:100%;accent-color:var(--jarvis-accent)}</style></head><body><h1>Synthetic outlook</h1><p>Fixture data for testing the phone layout, not a real forecast.</p><label>Rain probability <meter value='0.7'>70%</meter></label><small>Wednesday · 70%</small></body></html>"}
+        """#
+        guard let chart = try? decoder.decode(GeneratedView.self, from: Data(chart.utf8)),
+              let htmlView = try? decoder.decode(GeneratedView.self, from: Data(htmlView.utf8)),
+              let htmlArtifact = try? decoder.decode(HtmlArtifact.self, from: Data(htmlArtifact.utf8)) else { return }
+        workspaceRuntime.beginVoiceVisuals()
+        workspaceRuntime.presentFixture(viewId: "fixture-chart", view: chart)
+        workspaceRuntime.presentFixture(viewId: "fixture-html", view: htmlView, artifact: htmlArtifact)
+        if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-chart") {
+            workspaceRuntime.selectVoiceVisual("fixture-chart")
+        }
+    }
+#endif
+
     private func navigate(to destination: JarvisDestination) {
         navigation.navigate(to: destination)
     }
@@ -448,15 +570,20 @@ struct ContentView: View {
     private func returnToChatAfterVoiceIfNeeded() {
         guard appliedSessionEpoch == sessionEpoch,
               voiceModel.consumeReturnToChatRequest() else { return }
+        workspaceRuntime.endVoiceVisuals()
         navigate(to: .chat)
     }
 
     private func prepareNavigation(to destination: JarvisDestination, from previous: JarvisDestination) {
         if previous == .notes && destination != .notes { notesSelectedTab = .notes }
         if destination == .voice {
+            // Content Jarvis presented while a session was minimised carries over into the panel; a new session
+            // drops stale content when it starts (VoiceScreenView).
+            workspaceRuntime.reportActive()
             voiceModel.restore()
-        } else if previous == .voice && voiceModel.isSessionActive {
-            voiceModel.minimize()
+        } else if previous == .voice {
+            // Minimising keeps the Voice carousel in the session, not in the destination's sheet.
+            if voiceModel.isSessionActive { voiceModel.minimize() }
         }
         if navigationFixtureMode {
             switch destination {
@@ -502,7 +629,9 @@ struct ContentView: View {
                   let screen = arguments.first(where: { $0.hasPrefix("--screenshot-screen=") })?
                     .split(separator: "=", maxSplits: 1).last,
                   let destination = ["voice": JarvisDestination.voice, "notes": .notes,
-                                     "health": .health, "settings": .settings][String(screen)] {
+                                     "health": .health, "settings": .settings, "calendar": .calendar,
+                                     "factory": .softwareFactory, "usage": .usage, "status": .status,
+                                     "proactive": .proactive][String(screen)] {
             state.navigate(to: destination)
         }
         if JarvisFactoryScreenshotConfiguration.parse(arguments: arguments) != nil {
@@ -524,7 +653,7 @@ struct ContentView: View {
     }
 
     private func remakeInsightsClients() {
-        let client = navigationFixtureMode ? JarvisInsightsFixture.makeClient() : Self.makeInsightsClient()
+        let client = fixtureMode || navigationFixtureMode ? JarvisInsightsFixture.makeClient() : Self.makeInsightsClient()
         usageClient = client.map { JarvisUsageClient(client: $0) }
         statusClient = client.map { JarvisStatusClient(client: $0) }
         proactiveClient = client.map { JarvisProactiveClient(client: $0) }
@@ -648,7 +777,7 @@ private struct JarvisPlaceholderView: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
     }
 }

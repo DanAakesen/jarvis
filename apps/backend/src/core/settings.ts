@@ -5,13 +5,12 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import { builtInModeInstructions } from './presence-instructions.js';
 import {
-  homeLocationSettingsSchema, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceDefaults, appearanceOrbPresets, appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
-  timeoutSettingsBounds, timeoutSettingsSchema, voiceTuningSettingsBounds, voiceTuningSettingsSchema,
+  timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
-  VoiceTuningSettings,
+  AppearancePreferences, AppearanceSurfaceKey, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
@@ -23,6 +22,8 @@ export interface RoleModelSettings {
   model: string;
   reasoningEffort: ReasoningEffort;
 }
+
+const materialControls = ['gradient', 'frost', 'glass'] as const;
 
 export interface Settings {
   identity: {
@@ -39,17 +40,7 @@ export interface Settings {
     /** Which service scores decisions: Jev (Typesafe) or Microsoft-Decision-1 (Foundry). */
     provider: DecisionProviderId;
   };
-  appearance: {
-    theme: 'light' | 'dark' | 'system';
-    accent?: string;
-    'accent-secondary'?: string;
-    'surface-tint'?: string;
-    background?: 'living-aurora' | 'daylight-studio';
-    glow?: number;
-    motion?: 'full' | 'calm' | 'reduced';
-    radius?: number;
-    density?: 'compact' | 'comfortable';
-  };
+  appearance: AppearancePreferences;
   jarvis: {
     model: string;
     reasoning: string;
@@ -60,8 +51,7 @@ export interface Settings {
     customInstructions: string;
     modeInstructions: Record<'present' | 'away' | 'on_the_move', string>;
   };
-  voice: VoiceTuningSettings & {
-    speechToTextModel: string;
+  voice: {
     minimizeWindowsOnVoiceStart: boolean;
   };
   research: ResearchSettings;
@@ -109,12 +99,13 @@ export type SettingsPatch = {
 };
 
 // A null patch value removes the override so the theme's own colour applies.
-const clearableAppearanceKeys = ['accent', 'accent-secondary', 'surface-tint'] as const;
+const clearableAppearanceKeys = ['accent', 'accent-secondary', 'surface-tint', 'card-glow-color', ...mobileSurfaceKeys] as const;
 type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 
+export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
-  read(): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch): Promise<void>;
+  read(area?: 'appearance'): Promise<Record<string, unknown>>;
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance): Promise<void>;
 }
 
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
@@ -138,10 +129,7 @@ export const defaultSettings: Settings = {
     modeInstructions: { ...builtInModeInstructions },
   },
   voice: {
-    speechToTextModel: 'azure-speech',
     minimizeWindowsOnVoiceStart: false,
-    bargeInEnabled: true,
-    maxSpokenReplyTokens: 4_096,
   },
   research: { depth: 'quick', maxSources: 50, timeoutSeconds: 305 },
   timeouts: {
@@ -155,7 +143,7 @@ export const defaultSettings: Settings = {
     graphTextSimilarityThreshold: 0.12,
     automaticCapture: true,
   },
-  location: { city: '', latitude: null, longitude: null },
+  location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: 'default', reasoning: 'default' },
   copilot: { model: 'default' },
   roles: Object.fromEntries(modelRoles.map((role) => [role, {
@@ -189,7 +177,6 @@ export const settingsOptions = {
   reasoningEfforts,
   personalityTones: ['british_butler', 'warm', 'direct', 'playful'],
   personalityResponseStyles: ['concise', 'balanced', 'detailed'],
-  voiceTuning: voiceTuningSettingsBounds,
   researchDepths,
   researchSettings: researchSettingsBounds,
   timeoutSettings: timeoutSettingsBounds,
@@ -205,9 +192,16 @@ const settingKeys = {
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
   appearance: {
+    ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, `appearance.${key}`])) as Record<AppearanceSurfaceKey, string>,
+    ...Object.fromEntries(materialControls.map(key => [key, 'appearance.' + key])) as Record<typeof materialControls[number], string>,
     theme: 'appearance.theme',
+    'app-icon': 'appearance.app-icon',
+    'opening-screen': 'appearance.opening-screen',
+    'background-motion': 'appearance.background-motion',
     accent: 'appearance.accent',
     'accent-secondary': 'appearance.accent-secondary',
+    'card-glow': 'appearance.card-glow',
+    'card-glow-color': 'appearance.card-glow-color',
     'surface-tint': 'appearance.surface-tint',
     background: 'appearance.background',
     glow: 'appearance.glow',
@@ -227,10 +221,7 @@ const settingKeys = {
     },
   },
   voice: {
-    speechToTextModel: 'voice.stt.model',
     minimizeWindowsOnVoiceStart: 'voice.minimize_windows_on_voice_start',
-    bargeInEnabled: 'voice.barge_in_enabled',
-    maxSpokenReplyTokens: 'voice.max_spoken_reply_tokens',
   },
   research: {
     depth: 'research.depth',
@@ -252,6 +243,8 @@ const settingKeys = {
     city: 'location.home_city',
     latitude: 'location.latitude',
     longitude: 'location.longitude',
+    observedAt: 'location.observed_at',
+    permission: 'location.permission',
   },
   codex: { model: 'codex.model', reasoning: 'codex.reasoning_effort' },
   copilot: { model: 'copilot.model' },
@@ -277,6 +270,7 @@ const settingKeys = {
   }])) as Record<ModelRole, { model: string; reasoningEffort: string }>,
 } as const;
 
+export const appearanceStoreKeys = Object.freeze(Object.values(settingKeys.appearance));
 export const settingsStoreKeys = Object.freeze(
   Object.values(settingKeys).flatMap((area) =>
     Object.values(area).flatMap((key) => typeof key === 'string' ? [key] : Object.values(key))),
@@ -308,11 +302,17 @@ function validSetting(
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
   if (area === 'appearance') {
+    if (key === 'app-icon') return appearanceOrbPresets.some(preset => preset.id === value);
+    if (key === 'opening-screen' || key === 'background-motion') return typeof value === 'boolean';
+    if (key === 'card-glow') return isOption(value, ['primary', 'secondary', 'custom']);
     if (key === 'theme') return isOption(value, settingsOptions.themes);
-    if (key === 'accent' || key === 'accent-secondary' || key === 'surface-tint') {
+    if ((clearableAppearanceKeys as readonly string[]).includes(key)) {
       return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value);
     }
     if (key === 'background') return isOption(value, settingsOptions.backgrounds);
+    if ((materialControls as readonly string[]).includes(key)) {
+      return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100;
+    }
     if (key === 'glow') {
       return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
     }
@@ -339,14 +339,7 @@ function validSetting(
     }
   }
   if (area === 'voice') {
-    if (key === 'speechToTextModel') return typeof value === 'string' && modelsForRole(catalogue, 'transcription').includes(value);
     if (key === 'minimizeWindowsOnVoiceStart') return typeof value === 'boolean';
-    if (key === 'maxSpokenReplyTokens') {
-      const bounds = voiceTuningSettingsBounds[key];
-      return typeof value === 'number' && Number.isSafeInteger(value) &&
-        value >= bounds.minimum && value <= bounds.maximum;
-    }
-    if (key === 'bargeInEnabled') return typeof value === 'boolean';
   }
   if (area === 'research') {
     if (key === 'depth') return isOption(value, researchDepths);
@@ -390,6 +383,13 @@ function validSetting(
     }
     if (key === 'longitude') {
       return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= -180 && value <= 180);
+    }
+    if (key === 'observedAt') {
+      return value === null || typeof value === 'string' && value.length <= 40 &&
+        Number.isFinite(Date.parse(value));
+    }
+    if (key === 'permission') {
+      return isOption(value, ['unknown', 'not_determined', 'granted', 'denied', 'restricted']);
     }
   }
   if (area === 'codex') {
@@ -452,11 +452,17 @@ const rolesSchema = {
     },
   }])),
 };
+const legacyAppearanceFields = {
+  'app-icon': selectSchema(appearanceOrbPresets.map(preset => preset.id)),
+  'opening-screen': { type: 'boolean' },
+  'background-motion': { type: 'boolean' },
+} as const;
 const settingsPatchSchema = {
   type: 'object',
-  required: ['settings'],
+  anyOf: [{ required: ['settings'] }, { required: ['initializeAppearance'] }],
   additionalProperties: true,
   properties: {
+    initializeAppearance: { type: 'object', minProperties: 1, additionalProperties: false, properties: legacyAppearanceFields },
     settings: {
       type: 'object',
       minProperties: 1,
@@ -484,11 +490,16 @@ const settingsPatchSchema = {
         appearance: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
+            ...legacyAppearanceFields,
             theme: selectSchema(settingsOptions.themes),
             accent: { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
             'accent-secondary': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
+            ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 }])),
+            'card-glow': selectSchema(['primary', 'secondary', 'custom']),
+            'card-glow-color': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
             'surface-tint': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
             background: selectSchema(settingsOptions.backgrounds),
+            ...Object.fromEntries(materialControls.map(key => [key, { type: 'integer', minimum: 0, maximum: 100 }])),
             glow: { type: 'number', minimum: 0, maximum: 1 },
             motion: selectSchema(settingsOptions.themeMotions),
             radius: { type: 'number', minimum: 0, maximum: 24 },
@@ -523,9 +534,7 @@ const settingsPatchSchema = {
         voice: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
-            speechToTextModel: boundedModelSchema,
             minimizeWindowsOnVoiceStart: { type: 'boolean' },
-            ...voiceTuningSettingsSchema.properties,
           },
         },
         research: {
@@ -605,7 +614,6 @@ const settingsFieldSchemas = settingsPatchSchema.properties.settings.properties 
 const modelFieldRoles: Record<string, ModelRole> = {
   'jarvis.model': 'chat',
   'jarvis.reasoning': 'chat',
-  'voice.speechToTextModel': 'transcription',
   'codex.model': 'codex',
   'codex.reasoning': 'codex',
   'copilot.model': 'copilot',
@@ -621,7 +629,7 @@ export function settingsFieldsForCatalogue(catalogue: ModelCatalogue, current: S
         continue;
       }
       const role = path.startsWith('roles.') ? path.split('.')[1] as ModelRole : modelFieldRoles[path];
-      const modelField = key === 'model' || key === 'speechToTextModel';
+      const modelField = key === 'model';
       const allowedValues = role
         ? modelField ? modelsForRole(catalogue, role)
           : [
@@ -803,16 +811,14 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
       ? { model: stored.jarvis?.model, reasoningEffort: stored.jarvis?.reasoning }
       : role === 'voice'
         ? {}
-        : role === 'transcription'
-          ? { model: stored.voice?.speechToTextModel }
-          : role === 'codex'
-            ? {
-              model: stored.codex?.model,
-              reasoningEffort: stored.codex?.reasoning === 'default' ? 'none' : stored.codex?.reasoning,
-            }
-            : role === 'copilot'
-              ? { model: stored.copilot?.model }
-              : {};
+        : role === 'codex'
+          ? {
+            model: stored.codex?.model,
+            reasoningEffort: stored.codex?.reasoning === 'default' ? 'none' : stored.codex?.reasoning,
+          }
+          : role === 'copilot'
+            ? { model: stored.copilot?.model }
+            : {};
     const saved = stored.roles?.[role];
     const model = saved?.model ?? legacy.model ?? merged.roles[role].model;
     const supported = modelsForRole(catalogue, role).includes(model);
@@ -828,7 +834,6 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
     model: merged.roles.chat.model,
     reasoning: merged.roles.chat.reasoningEffort,
   };
-  merged.voice.speechToTextModel = merged.roles.transcription.model;
   merged.codex = {
     model: merged.roles.codex.model,
     reasoning: merged.roles.codex.reasoningEffort === 'none' ? 'default' : merged.roles.codex.reasoningEffort,
@@ -939,11 +944,6 @@ function withRoleSettings(settings: SettingsPatch): SettingsPatch {
       ...(settings.jarvis.reasoning === undefined ? {} : { reasoningEffort: settings.jarvis.reasoning as ReasoningEffort }),
     });
   }
-  if (settings.voice) {
-    if (settings.voice.speechToTextModel !== undefined) {
-      merge('transcription', { model: settings.voice.speechToTextModel });
-    }
-  }
   if (settings.codex) {
     merge('codex', {
       ...(settings.codex.model === undefined ? {} : { model: settings.codex.model }),
@@ -982,7 +982,6 @@ export function settingsOptionsForCatalogue(catalogue: ModelCatalogue) {
     ...settingsOptions,
     roles,
     jarvisModels: modelsForRole(catalogue, 'chat'),
-    speechToTextModels: modelsForRole(catalogue, 'transcription'),
     codexModels: modelsForRole(catalogue, 'codex'),
     codexReasoningEfforts: ['default', ...reasoningForModel(catalogue, 'codex', defaultRoleModels.codex)],
     copilotModels: modelsForRole(catalogue, 'copilot'),
@@ -1063,6 +1062,21 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!isModelCatalogue(catalogue)) throw new Error('Foundry model catalogue was invalid');
     reply.header('Cache-Control', 'private, max-age=300');
     return catalogue;
+  });
+
+  app.get('/settings/appearance', async (request, reply) => {
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
+    const saved = parseStoredValues(await app.settingsStore.read('appearance')).appearance;
+    const appearance = { ...defaultSettings.appearance, ...saved };
+    const inheritedTints = Object.fromEntries([...mobileSurfaceKeys, 'surface-tint'].map(key => [key, null]));
+    return {
+      appearance,
+      effective: { ...inheritedTints, ...appearanceDefaults, ...appearance },
+      options: { orbPresets: appearanceOrbPresets, fields: settingsFieldSchemas.appearance!.properties },
+    };
   });
 
   app.get('/settings', async (request, reply) => {
@@ -1192,6 +1206,18 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
   app.patch('/settings', {
     schema: { body: settingsPatchSchema },
     preValidation: async (request, reply) => {
+      const body = request.body as { settings?: { appearance?: Record<string, unknown> }; initializeAppearance?: Record<string, unknown> } | undefined;
+      const initial = body?.initializeAppearance;
+      if (initial !== undefined && (!initial || typeof initial !== 'object' || Array.isArray(initial) ||
+          Object.keys(initial).some(key => !Object.hasOwn(legacyAppearanceFields, key)))) {
+        return reply.code(400).send({ error: 'Invalid initial appearance' });
+      }
+      for (const appearance of [initial, body?.settings?.appearance]) {
+        if (appearance && ['opening-screen', 'background-motion'].some(key =>
+          appearance[key] !== undefined && typeof appearance[key] !== 'boolean')) {
+          return reply.code(400).send({ error: 'Invalid appearance value' });
+        }
+      }
       const presentation = (request.body as {
         settings?: { presentation?: Record<string, unknown> };
       } | undefined)?.settings?.presentation;
@@ -1212,16 +1238,6 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       // Zero disables summaries, so null, booleans and strings must not coerce to it.
       if (summaryLimit !== undefined && typeof summaryLimit !== 'number') {
         return reply.code(400).send({ error: 'Invalid setting value' });
-      }
-      const voice = (request.body as {
-        settings?: { voice?: Record<string, unknown> };
-      } | undefined)?.settings?.voice;
-      if (voice && typeof voice === 'object' && !Array.isArray(voice)) {
-        const numericTuning = ['maxSpokenReplyTokens'];
-        if (numericTuning.some((key) => voice[key] !== undefined && typeof voice[key] !== 'number') ||
-            (voice.bargeInEnabled !== undefined && typeof voice.bargeInEnabled !== 'boolean')) {
-          return reply.code(400).send({ error: 'Invalid setting value' });
-        }
       }
       const research = (request.body as {
         settings?: { research?: Record<string, unknown> };
@@ -1255,14 +1271,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(403).send({ error: 'Forbidden' });
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
-    const body = request.body as { settings: unknown };
+    const body = request.body as { settings?: unknown; initializeAppearance?: LegacyAppearance };
     const catalogue = await app.modelCatalogue.read();
     const current = await readSettings(app.settingsStore, catalogue);
-    const patch = validateSettingsPatch(body.settings, catalogue, current);
+    const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
-    await app.settingsStore.write(patch);
+    await app.settingsStore.write(patch, body.initializeAppearance);
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];

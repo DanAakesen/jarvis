@@ -1,46 +1,20 @@
-## Backend log authorization observations (#1341)
-
-The control-discovery fallback reads only workspace metadata already visible to
-that same deploy identity in the existing subscription. A denied/unavailable
-inventory stays explicit and creates no access or substitute control.
-
-The owner-approved reader remains off. Main preflight metadata is consumed only
-inside its existing infrastructure job by `backend_log_probe_parameters.py`.
-It validates the private report and prepares four nonsecret runtime target
-parameters in a mode-0600 temporary file; none is printed or uploaded, and the
-file is deleted on deployment-script exit. Empty defaults configure no probe.
-The backend's existing deployment smoke route can then return fixed aggregate
-observations as the verified backend identity. No assignment, credential,
-identity permission, access mode, retention or reader flag is changed. Missing
-foreign workspace controls stay missing. Actual resource-access review and fresh
-post-grant positive/negative proof remain mandatory before activation.
-
-## Proposed backend log access (#1341; currently disabled)
-
-[The reader and activation plan](../docs/backend-logs.md) documents a proposed
-workspace-scoped conditional grant for the existing backend identity. It is not
-added to Bicep, bootstrap or CI. Owner action-time approval and live schema,
-effective-grant and negative other-app checks remain required. Deployment of this
-code leaves the flag off and preserves existing retention and permissions.
-
 # Infrastructure
 
-`bootstrap.ps1` and `bootstrap.output.json` record the completed P0-06 bootstrap.
-The output contains resource and identity IDs, not secrets.
-
-Bootstrap requires Dan's signed-in Azure and GitHub CLIs. Cloud coding agents
-must not run it or access Azure. P0-04 adds `main.bicep` for the core resources;
-its local build and lint are verified. P0-05 adds Foundry resources, and P0-11's
-[Deploy workflow](../.github/workflows/deploy.yml) deploys from GitHub Actions on
-`main` using OpenID Connect. The first live deployment is P0-16.
-
-The deploy identity's federated credential uses GitHub's immutable-ID subject
-(`repo:<owner>@<owner ID>/<repo>@<repo ID>:ref:refs/heads/main`); bootstrap reads
-the IDs from the GitHub API (L49). Runs before that change registered only the
-name-only subject, so re-run bootstrap once before the first successful Deploy.
+For authorised setup or repair, `bootstrap.ps1` uses the operator's Azure and
+GitHub CLI sign-ins. It provisions both name-only and immutable-ID OIDC subjects
+for `main` and records non-secret deploy references in `bootstrap.output.json`.
+Do not copy environment IDs into docs or run bootstrap as a coding agent.
+The [Deploy workflow](../.github/workflows/deploy.yml) applies `main.bicep` from
+GitHub Actions using the `main` OIDC identity.
 
 See the [Azure constraints](../docs/agent-context.md#azure) and
 [architecture](../docs/architecture.md).
+
+## Backend diagnostic access
+
+The backend managed identity uses **Log Analytics Data Reader** at the existing workspace, with a version 2.0 condition allowing only the backend app's rows in **ContainerAppConsoleLogs_CL**. Other apps and tables are outside this grant. Log retention stays at 30 days.
+
+The Bicep parameter **backendLogAccess** accepts **off**, **grant** (assignment only) or **enabled** (assignment and reader). Production parameters select **enabled**. For first activation, apply the scoped assignment, read it back and verify the backend identity can read its own records and cannot read known records from other apps or tables. The existing deploy preflight reports identity and schema metadata. Empty negative controls do not establish isolation. **off** disables the tool; remove the role assignment explicitly to revoke it after an incremental deployment.
 
 ## Authentication after remote image builds
 
@@ -52,33 +26,16 @@ readiness and release receipts are unchanged. Failed login or metadata resolutio
 stops the job before image deployment. There is no automatic build/write retry,
 admin credential fallback or new secret.
 
-On 6 November, normal Deploy
-[42219180536](https://github.com/DanAakesen/jarvis/actions/runs/42219180536), backend
-job `127902277829`, successfully pushed ACR run `dtrq` at 13:03:14 UTC. Manifest
-lookup failed four seconds later with the generic non-interactive authentication
-error, more than eleven minutes after login. Container Apps was not updated by
-that job. The already-queued manual deployment used its own fresh login; its
-outcome must be checked separately rather than inferred from this correction.
-
-The original failure's underlying cause is unproven. Azure CLI's
-[ACR authentication code](https://github.com/Azure/azure-cli/blob/dev/src/azure-cli/azure/cli/command_modules/acr/_docker_utils.py)
-requests an access token for the registry audience and logs underlying token
-failures as warnings before the generic final error; `--only-show-errors` hides
-those warnings. A stale federated assertion is consistent with the timing, but
-the retained message does not distinguish expiry, authorization or connectivity.
-The [Azure CLI federation issue](https://github.com/Azure/azure-cli/issues/28708)
-documents the passed-assertion refresh limitation. The pinned login action's
-[OIDC flow](https://github.com/Azure/login/blob/a641126d1b8aa4d1fa005f4f92df94a3a4c4c906/src/Cli/AzureCliLogin.ts)
-requests a new GitHub assertion on each invocation, avoiding dependence on the
-pre-build assertion when acquiring the registry token. No raw tokens or debug
-authentication logs are added to deployment output.
+The [OIDC flow](https://raw.githubusercontent.com/Azure/login/a641126d1b8aa4d1fa005f4f92df94a3a4c4c906/src/Cli/AzureCliLogin.ts)
+does not depend on refreshing the pre-build assertion. A generic registry
+authentication error does not distinguish expiry, authorization or connectivity.
+Keep raw tokens and debug authentication logs out of deployment evidence.
 
 ## Application alerts
 
-The three `jarvis.alert` log-alert rules (credential expiry, deployment failure,
-sandbox crash) were removed on 11 November 2026 to save about 25 DKK a month.
-Only the email action group and the budget notifications remain; the backend
-still writes `jarvis.alert` traces to the logs.
+The email action group and budget notifications remain. The backend still writes
+`jarvis.alert` traces, but Bicep does not create log-alert rules for credential
+expiry, deployment failures or sandbox crashes.
 
 ## Required deployment inputs
 
@@ -86,74 +43,32 @@ still writes `jarvis.alert` traces to the logs.
 `foundryNameTimestamp`, `budgetContactEmails`, and `terraChatCapacity`. The Deploy workflow reads
 the comma-separated addresses from the `JARVIS_BUDGET_CONTACT_EMAILS` GitHub
 secret and writes a protected temporary parameters file; do not put addresses
-in the repository. This configures the email-only Azure Monitor action group
-used by both app alert rules and budget thresholds. `backendImage` is optional: empty skips the backend app,
+in the repository. These addresses are used for budget notifications.
+`backendImage` is optional: empty skips the backend app,
 which the Deploy workflow uses only before ACR holds the first backend image.
 The workflow takes the IDs from `bootstrap.output.json` and deploys as
 `jarvis-infra`.
 
 ### Terra main-chat rollout (#1337)
 
-`terraChatCapacity` is a required positive integer. The committed parameters now
-request 150, matching the repository's established chat allocation. This is a
-requested throughput limit, not a claim of available live quota. Capacity 1 was
-too small for a Jarvis turn; 50K TPM also throttled the recorded 57K–66K/minute
-acceptance workload (#1232/L91). Matching 150 is the practical starting request,
-not a proof of the mathematical minimum for every workload.
+[`main.bicep`](main.bicep) deploys `gpt-6.1-terra` version `2026-10-26` as
+GlobalStandard. [`main.parameters.json`](main.parameters.json) requests 600
+capacity units (600K TPM) via `terraChatCapacity`. The
+[deployment automation guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/automate-quota-deployments)
+defines the unit; the [region matrix](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)
+does not prove available subscription quota. Measure context via `pi.turn`
+`inputTokens` before proposing a lower limit. Deploy, not offline Bicep CI,
+validates Azure's current limits. If Azure rejects an allocation, do not change
+quota, region, SKU or permissions without approval.
 
-Microsoft's [deployment automation guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/automate-quota-deployments)
-defines one capacity unit as 1,000 TPM. A Terra-specific live minimum/maximum or
-remaining allocation has not been read here. GlobalStandard is
-[pay-per-token](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types),
-with no reserved PTU purchase introduced by this allocation.
+Normal Chat uses the serving [PI agent definition](../docs/architecture.md#the-two-foundry-agents),
+not the legacy hosted-agent Chat setting. A Bicep parameter is not proof of the
+serving version. Use the owner [readback procedure](../docs/agent-context.md#verify-the-live-agents-read-only)
+when explicitly authorised.
 
-PR CI builds/lints Bicep offline; it cannot prove current Azure availability. The
-existing main-only Deploy authenticates with its existing OIDC identity and
-submits the template, where Azure validates model/SKU limits, quota and capacity.
-A separate owner sign-in or live quota read is not a prerequisite for preparing
-this ordinary deployment request. Normal qualification/review still precedes
-merge; no worker merges or directly deploys. If Azure rejects the allocation,
-report the exact failure and stop: do not silently increase quota, change region
-or SKU, create access, or claim success. No deployment is performed here.
-The template adds `gpt-6.1-terra` / `2026-10-26`, GlobalStandard, after Sol in the
-existing Foundry account's serialized model deployment chain.
-
-After the normal infrastructure/backend/agent release, verify Terra in the live
-catalogue. Read authenticated `GET /settings` to observe the effective chat model
-and reasoning; a source-code default is not evidence of Dan's active selection.
-If needed, use the existing Settings update with only
-`{"settings":{"roles":{"chat":{"model":"gpt-6.1-terra"}}}}` to retain the
-existing valid reasoning and all unrelated settings. Verify the returned
-effective model with owner `GET /settings`; a new hosted-agent session must
-resolve Terra through its normal agent-only `GET /agent/settings` read. The
-existing owner `set_jarvis_model` tool uses the same
-validated settings write path and returns the saved model for the next session.
-The regression test covers the persisted model-only update and both readbacks;
-the hosted-agent regression preserves an explicit session model. Do not claim
-activation from the code fallback alone. Do not rewrite stored settings globally
-or replace explicit session models. English and Danish speech use the same
-authenticated `/voice` route and realtime voice role; the spoken language does
-not select a model or route.
-If the saved effort is `minimal`, the model-only update is refused: resolve a
-supported effort with the owner rather than silently changing it.
-Existing approval interpretation and proactive summarization also read the chat
-setting. Account for those shared consumers in the spending decision. No new
-background model role or Terra price estimate is introduced here. The inactive
-semantic-mail adapter requires known pricing and therefore refuses an unpriced model.
-The proactive unknown-model estimate uses existing known rates; it is not a
-verified Terra spending bound.
-Dan approved a USD 20/month Terra budget and accepted the existing alert-based
-controls. Keep those alerts unchanged; no new spending guard is required or
-implemented, and the alerts are not an enforced hard cap. The ordinary metered
-model deployment does not authorize unlimited spending or reserved capacity.
-
-Discovery on 27 October: this executor has no Azure CLI, Azure identity
-configuration or existing Azure login, and no authorized owner-settings route.
-Actual quota/capacity and the saved model could not be observed. Microsoft's
-[availability matrix](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure-region-availability)
-lists Terra in Sweden Central; it does not prove subscription quota or capacity.
-The [Azure pricing page](https://azure.microsoft.com/en-us/pricing/details/azure-openai/)
-timed out, and the public Retail Prices API request returned proxy HTTP 403.
+GlobalStandard is [metered per token](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/deployment-types),
+not reserved capacity. Budget notifications are not a hard cap or permission
+to increase spend.
 
 Microsoft's 26 October [Terra announcement](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-1-terra-now-generally-available-in-microsoft-foundry-build-agents-that-see/4567769)
 publishes these Global Standard list rates in USD per million tokens:
@@ -163,41 +78,29 @@ publishes these Global Standard list rates in USD per million tokens:
 | Short | $1.00 | $0.05 | $1.25 | $5.00 |
 | Long | $2.00 | $0.10 | $2.50 | $7.50 |
 
-The canonical article returned HTTP 403 here; the complete table was verified in
-Microsoft's indexed [model catalog tag page](https://techcommunity.microsoft.com/tag/model%20catalog).
-These are public list prices, not verified account-specific rates. Azure's
-short/long context threshold and whether a threshold changes billing for the
-whole request were not verified; do not import OpenAI's billing rules into this
-Azure rollout. Actual quota/capacity and account-specific rates remain
-unobserved; the normal authenticated Deploy determines whether Azure accepts the
-requested allocation. Runtime pricing tables and currency conversion remain
-unchanged. USD 20/month and existing alerts are the owner's accepted budget
-direction; no new budget subsystem or login handoff is introduced.
+See [Azure pricing](https://azure.microsoft.com/en-us/pricing/details/azure-openai/)
+for public rates. Account pricing and the context-tier billing threshold are not
+verified here.
 
 The optional `codexToolModel` parameter defaults to `gpt-5.5` and sets the
 backend's `JARVIS_CODEX_TOOL_MODEL` for P7-14 web research and P7-15 image
 generation. It selects a model for the existing Codex subscription; it does not
 provision a search or image service or API key.
 
-The Foundry timestamp is a 14-digit UTC value (`yyyyMMddHHmmss`) fixed at
-`20261003200000` in [`main.parameters.json`](main.parameters.json); every deploy
-reuses it. A new value would create a new account and project, so change it only
-after the account was deleted, and then to a fresh value (L2). Normal updates
-keep the existing resources; deletion is not part of routine deployment.
+Foundry resource names use the 14-digit UTC timestamp (`yyyyMMddHHmmss`) in
+[`main.parameters.json`](main.parameters.json). Keep it pinned in normal Deploy:
+a new value creates a different account and project. Change it only for an
+authorised rebuild after the previous account is removed.
 
 ## GitHub vault setup
 
-P7-40 uses Dan's private `DanAakesen/vault` repository on `master` as Jarvis's
-long-term knowledge source. Dan must install the existing Jarvis GitHub App on
-that repository and grant Contents read/write permission (the installation token
-is restricted to the vault). Select only the vault for the installation if
-GitHub offers repository selection. The App already subscribes to `push`; the
-backend verifies webhook signatures and also indexes the vault at startup.
+The configured private GitHub vault is Jarvis's long-term knowledge source.
+Install the existing Jarvis GitHub App on that vault with Contents read/write.
+Select only the vault when GitHub offers repository selection. The backend
+verifies `push` webhook signatures and indexes the vault at startup.
 
-No personal access token, Microsoft Graph permission, or Azure role is needed.
-If the App is not installed on the vault, Jarvis reports that indexing and
-writes are unavailable. The vault is private and was not accessible for live
-verification by the coding agent.
+No personal access token, Microsoft Graph permission or Azure role is needed.
+A missing App installation leaves vault indexing and writes unavailable.
 
 ## Vault mirror setup
 
@@ -236,17 +139,51 @@ secret separately after confirming the vault's encryption state.
 After the setup script completes and the image Dockerfile is on `main`, set
 repository variable `JARVIS_VAULT_MIRROR_ENABLED` to `true` and manually
 dispatch **Deploy** from `main`. The workflow builds a digest-pinned image
-before enabling the Bicep resources. If the Dockerfile, image digest or
-non-secret App ID is unavailable, the log shows a notice and the core
-infrastructure deploys without creating/updating the mirror. Leave
-`JARVIS_VAULT_MIRROR_WRITE_BACK` as `dry-run` for initial runs.
+before enabling the Bicep resources. While that switch is true, a missing
+Dockerfile, image, digest, App ID or invalid cap fails the infrastructure job
+before Bicep; the release cannot silently call a partial result successful.
+Leave `JARVIS_VAULT_MIRROR_WRITE_BACK` as `dry-run` for initial runs.
 
-Review the Container Apps job's **Executions** history for completion, duration
-and failures. After the companion backend status reader is deployed, also review
-the authenticated Jarvis Status page for counts, outcomes and any bounded
-conflict paths. Note text and ordinary vault paths are never logged. Do not
-enable write-back until the initial dry runs are clean and the status indicates
-no unresolved conflicts or credential matches. To go live, set
+Review the Deploy **Deterministic runtime readiness** job. With the switch on,
+the read-only probe verifies the schedule, digest-pinned image, one fresh
+terminal execution and the runner's bounded outcome summary. It starts no
+manual execution and changes no resource. An ordinary `needs-attention`
+outcome is printed as a warning; `needs-attention / guard-tripped` fails
+readiness because the planner applied nothing. Missing executions,
+configuration drift, auth failure and other failed outcomes also fail.
+
+When the summary is `guard-tripped`, read its `guardReasons` and proposed
+directional counts. Ordinary cap overflow no longer trips: it drains as a
+bounded batch. A remaining guard is a hard source-loss/safety condition, not a
+reason to guess at a larger cap. Any policy change still requires a separate
+owner-reviewed production decision and Deploy.
+
+The same owner-side check is:
+
+```sh
+python .github/scripts/vault_mirror_probe.py \
+  --subscription <subscription-id> \
+  --resource-group <resource-group> \
+  --write-back on \
+  --max-changed 25 \
+  --max-deletes 3 \
+  --wait-seconds 1200
+```
+
+This command reads Container Apps configuration, the dedicated user-assigned
+identity/client ID, executions and allow-listed logs only. It never prints a
+vault note, conflict path or credential. It confirms the job's ACR identity
+and required runtime settings. The 1,200-second wait covers the ten-minute
+schedule interval, the eight-minute replica timeout and two minutes for the
+terminal log to become readable. A shorter positive wait is rejected because
+it cannot prove a fresh scheduled execution had enough time to finish. The
+first execution's fixed auth/policy reason remains the proof that Key Vault
+secrets were readable. Also
+review the authenticated Jarvis Status page for counts, last run/outcome and
+safe read-failure reasons. **No status yet** is evidence about the status
+document only; it is not proof the job is off. Do not enable write-back until
+the initial dry runs are clean and the status indicates no unresolved conflicts
+or credential matches. To go live, set
 `JARVIS_VAULT_MIRROR_WRITE_BACK` to `on`, keep conservative caps in
 `JARVIS_VAULT_MIRROR_MAX_CHANGED` and `JARVIS_VAULT_MIRROR_MAX_DELETES`, then
 dispatch **Deploy** again.
@@ -277,5 +214,39 @@ and replace the Key Vault refresh token. The PKCE loopback flow stores the OAuth
 client ID, client secret, and refresh token only in the deployed Key Vault, then
 removes the temporary Key Vault Secrets Officer assignment. It sets
 `JARVIS_GOOGLE_TIME_ZONE` as a nonsecret GitHub Actions variable; deploy `main`
-afterwards to enable the tools. Exact console steps and Google consent scopes
-are in [agent context](../docs/agent-context.md#azure).
+afterwards to enable the tools. The setup script lists the required consent scopes.
+
+## Azure access through PI
+
+The Azure MCP app keeps its system-assigned identity and Contributor at the
+Jarvis resource group. `grant-azure-mcp-inventory-reader.ps1` assigns the
+built-in Reader role at the subscription for resource inventory, after checking
+the current subscription, the deployed app identity and inherited assignments.
+The infra setup script does not perform this independent role assignment.
+The MCP image uses an exact allowlist of pinned 3.0.0 tools: subscription and
+resource-group inventory, Container Apps inventory, existing storage account
+and blob reads, container creation, Monitor metrics and resource-health reads,
+and Monitor workbook list/show/create/update. Group resource listing takes one
+resource group, so whole-subscription inventory visits each group. Storage
+Blob Data Contributor is scoped to the existing Jarvis storage account. The
+backend's separate `read_backend_logs` diagnostic tool remains the bounded,
+sanitized log path; raw Log Analytics queries are not exposed through Azure MCP.
+This is an MCP tool-surface boundary, not identity-level log isolation: the
+Azure MCP subscription Reader and resource-group Contributor roles can include
+workspace data-read permissions under Azure's role union.
+The pinned Azure MCP Container Apps namespace has only a list tool, so it does
+not provide Container Apps get, scale or revision operations.
+
+Azure MCP 3.0.0 does not expose Azure Storage Queue tools. PI's own bounded
+Storage Queue tools use the backend identity, which receives Storage Queue Data
+Contributor at the existing account's queue service. They list one page of
+queues, inspect properties, create queues, send messages, peek, and explicitly
+receive messages. Peek never leases or changes visibility; receive temporarily
+hides messages and returns a pop receipt. Deleting a queue and its messages or
+deleting an individual message requires Dan's existing browser confirmation.
+
+### Daily Azure cost report
+
+From 09:00 Copenhagen time the backend queries Azure for posted charges from the start of the current UTC billing month through report time. It posts once per day through the notification outbox. The push shows the month and subscription total. Chat also shows the resource-group share. Each report reads the full period again to include billing revisions. If Azure has posted no charges yet, the report says so. Posting requires no model turn.
+
+The resource-group deployment grants Cost Management Reader for the group. Before enabling the subscription total, an authorized subscription administrator can deploy `billing-reader.bicep` at subscription scope with the backend identity's `principalId` as `backendPrincipalId`. The report labels inaccessible scopes explicitly.

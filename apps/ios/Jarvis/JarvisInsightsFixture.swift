@@ -25,18 +25,22 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     private var revision = 1
     private var paused = false
     private var budget = 50
+    private var backgroundEnabled = false
+    private var backgroundTurns = 12
     private var scope = "all"
     private var guidance = "Keep it short."
     private var feeds: [String] = []
     private var sourceEnabled: [String: Bool] = [
         "todos": true, "calendar": true, "mail": true, "weather": true,
         "factory": true, "news": false, "travel": true, "x": false,
-        "health": true, "nutrition": true, "notes": true, "memory": true,
+        "health": true, "nutrition": true, "notes": true, "memory": true, "location": true,
     ]
     private var categoryEnabled: [String: Bool] = [
         "deadline": true, "clash": true, "travel": true, "todo": true, "prep": true,
         "news": false, "weather": true, "status": true, "suggestion": true,
     ]
+    private var fewerIDs: Set<String> = []
+    private var usefulIDs: Set<String> = []
     private var itemStates: [String: String] = [:]
     private var extraRuns: [[String: Any]] = []
 
@@ -69,14 +73,23 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             uniquingKeysWith: { first, _ in first }
         )
         switch (request.method, path) {
-        case (.get, "/usage"): return Self.response(200, usage(period: query["period"] ?? "30d"))
+        case (.get, "/usage"): return Self.response(200, usage(period: query["period"] ?? JarvisUsagePeriod.default.rawValue))
         case (.get, "/status"): return Self.response(200, Self.status())
         case (.get, "/proactive/status"): return Self.response(200, proactiveStatus())
-        case (.get, "/proactive/items"): return Self.response(200, ["items": items(all: query["state"] == "all")])
+        case (.get, "/proactive/items"): return Self.response(200, ["items": items(state: query["state"] ?? "open")])
         case (.get, "/proactive/runs"): return Self.response(200, ["runs": runs()])
         case (.post, "/proactive/runs"): return startRun()
         case (.get, "/proactive/settings"): return Self.response(200, settings())
         case (.patch, "/proactive/settings"): return patchSettings(request.body)
+        case (.get, "/pi/brain"): return Self.response(200, backgroundStatus())
+        case (.put, "/pi/brain"):
+            if let body = request.body,
+               let value = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let enabled = value["enabled"] as? Bool {
+                backgroundEnabled = enabled
+                return Self.response(200, backgroundStatus())
+            }
+            return Self.response(400, ["error": "invalid_request"])
         default:
             if request.method == .post, path.hasPrefix("/proactive/items/"), path.hasSuffix("/conversation") {
                 let parts = path.split(separator: "/")
@@ -117,17 +130,28 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     // MARK: Usage
 
     private func usage(period: String) -> [String: Any] {
-        let days: Int
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let thisMonth = calendar.dateInterval(of: .month, for: Self.now)!
+        let end: Date
+        let start: Date
         switch period {
-        case "7d": days = 7
-        case "90d": days = 90
-        case "all": days = 150
-        default: days = 30
+        case "last_month":
+            end = thisMonth.start.addingTimeInterval(-1)
+            start = calendar.dateInterval(of: .month, for: end)!.start
+        case "current_month":
+            end = Self.now
+            start = thisMonth.start
+        default:
+            end = Self.now
+            let days = period == "all" ? 150 : (Int(period.dropLast()) ?? 30)
+            start = calendar.date(byAdding: .day, value: 1 - days, to: calendar.startOfDay(for: end))!
         }
+        let days = calendar.dateComponents([.day], from: start, to: calendar.startOfDay(for: end)).day! + 1
         var entries: [[String: Any]] = []
         if mode != .empty {
             for day in 0..<days {
-                let at = Self.ago(days: Double(day), hours: 1)
+                let at = Self.iso(calendar.date(byAdding: .day, value: -day, to: end)!)
                 let project: (String, String) = day % 3 == 0 ? ("p-ios", "Jarvis iOS") : ("p-web", "Jarvis web")
                 entries.append([
                     "taskId": "task-\(day % 4)", "taskTitle": "Task \(day % 4 + 1)",
@@ -153,11 +177,11 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             }
         }
         var from: Any = NSNull()
-        if days < 150 { from = Self.ago(days: Double(days)) }
+        if period != "all" { from = Self.iso(start) }
         return [
             "period": period,
             "from": from,
-            "to": Self.iso(Self.now),
+            "to": Self.iso(end),
             "codexToolCallsToday": mode == .empty ? [] : [["tool": "web_research", "count": "3"]],
             "entries": entries,
             "totalEntries": String(entries.count),
@@ -243,15 +267,18 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "evidence": [["source": "calendar", "label": "Calendar event", "observedAt": Self.ago(minutes: 20)]],
             "state": state,
             "snoozedUntil": (state == "snoozed" ? "2026-11-02T06:00:00Z" : nil).map { $0 as Any } ?? NSNull(),
-            "feedback": NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
+            "fewerLikeThis": fewerIDs.contains(id), "feedback": usefulIDs.contains(id) ? "useful" as Any : NSNull(), "runId": NSNull(), "todoAdded": false, "language": "en",
             "createdAt": Self.ago(hours: Double(index) + 2),
         ]
     }
 
-    private func items(all: Bool) -> [[String: Any]] {
+    private func items(state: String) -> [[String: Any]] {
         if mode == .empty { return [] }
         let open = Set(["new", "seen"])
-        return (0..<Self.itemIDs.count).map(item).filter { all || open.contains($0["state"] as? String ?? "") }
+        return (0..<Self.itemIDs.count).map(item).filter {
+            let isOpen = open.contains($0["state"] as? String ?? "")
+            return state == "all" || (state == "earlier" ? !isOpen : isOpen)
+        }
     }
 
     private func budgetState() -> (spend: Double, state: String) {
@@ -262,7 +289,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     }
 
     private func proactiveStatus() -> [String: Any] {
-        let order = ["todos", "calendar", "mail", "weather", "factory", "news", "travel", "x", "health", "nutrition", "notes", "memory"]
+        let order = ["todos", "calendar", "mail", "weather", "factory", "news", "travel", "x", "health", "nutrition", "notes", "memory", "location"]
         let sources: [[String: Any]] = order.map { id in
             let enabled = sourceEnabled[id] ?? false
             var value: [String: Any] = ["id": id, "enabled": enabled]
@@ -290,6 +317,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
                 "estimatedSpendDkk": budgetInfo.spend, "state": budgetInfo.state,
             ],
             "sources": sources,
+            "background": backgroundStatus(),
         ]
     }
 
@@ -309,6 +337,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
 
     private func startRun() -> HTTPResponse {
         if paused { return Self.response(409, ["error": "paused"]) }
+        if !backgroundEnabled { return Self.response(409, ["error": "background_off"]) }
         let run: [String: Any] = [
             "id": "run-manual-\(extraRuns.count + 1)", "trigger": "manual", "slot": NSNull(), "status": "done",
             "reason": NSNull(), "startedAt": Self.iso(Self.now), "finishedAt": Self.iso(Self.now), "findingCount": 0,
@@ -318,11 +347,12 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     }
 
     private func settings() -> [String: Any] {
-        let sources = ["todos", "calendar", "mail", "weather", "factory", "news", "travel", "x", "health", "nutrition", "notes", "memory"]
+        let sources = ["todos", "calendar", "mail", "weather", "factory", "news", "travel", "x", "health", "nutrition", "notes", "memory", "location"]
         let categories = ["deadline", "clash", "travel", "todo", "prep", "news", "weather", "status", "suggestion"]
         return [
             "paused": paused,
             "monthlyBudgetDkk": budget,
+            "backgroundTurnsPerDay": backgroundTurns,
             "sources": sources.map { ["id": $0, "enabled": sourceEnabled[$0] ?? false] },
             "categories": categories.map { ["id": $0, "enabled": categoryEnabled[$0] ?? false] },
             "suggestionScope": scope,
@@ -344,6 +374,7 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         }
         if let value = patch["paused"] as? Bool { paused = value }
         if let value = patch["monthlyBudgetDkk"] as? Int { budget = value }
+        if let value = patch["backgroundTurnsPerDay"] as? Int { backgroundTurns = value }
         if let value = patch["suggestionScope"] as? String { scope = value }
         if let value = patch["guidance"] as? String { guidance = value }
         if let value = patch["newsFeeds"] as? [String] { feeds = value }
@@ -357,6 +388,40 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         return Self.response(200, settings())
     }
 
+    private func backgroundStatus() -> [String: Any] {
+        [
+            "available": true,
+            "enabled": backgroundEnabled,
+            "updatedAt": Self.ago(minutes: 4),
+            "paused": paused,
+            "budget": ["limitDkk": Double(budget), "spentDkk": 12.5, "state": "ok"],
+            "month": ["wakes": 2, "costDkk": 0.34],
+            "today": ["messages": 0, "usedTurns": 2, "allowedTurns": backgroundTurns],
+            "lastWake": [
+                "at": Self.ago(minutes: 20), "totalMs": 4100, "inputTokens": 12_000,
+                "cachedTokens": 9_000, "outputTokens": 300, "costDkk": 0.17, "outcome": "ok",
+            ],
+            "logPending": 0,
+            "slots": [
+                "used": 2, "allowed": backgroundTurns, "remaining": max(0, backgroundTurns - 2),
+                "lastAt": Self.ago(minutes: 20), "nextAllowedAt": NSNull(), "quiet": false,
+                "queue": ["pending": 0, "leased": 0, "retrying": 0],
+            ],
+            "situation": [
+                "revision": 3, "asOf": Self.ago(minutes: 20), "updatedAt": Self.ago(minutes: 4),
+                "staleSources": [], "missingSources": ["travel"], "disabledSources": ["x"],
+            ],
+            "cost": [
+                "coldSweepMinDkk": 0.14, "coldSweepMaxDkk": 0.28,
+                "representativeToolTurnDkk": 0.17, "preflightWorstCaseDkk": 0.79,
+                "estimatedDayMinDkk": Double(backgroundTurns) * 0.14,
+                "estimatedDayMaxDkk": Double(backgroundTurns) * 0.28,
+                "estimatedThirtyDayMinDkk": Double(backgroundTurns) * 0.14 * 30,
+                "estimatedThirtyDayMaxDkk": min(100, Double(backgroundTurns) * 0.28 * 30),
+            ],
+        ]
+    }
+
     private func feedback(path: String, body: Data?) -> HTTPResponse {
         let parts = path.split(separator: "/").map(String.init)
         guard parts.count == 4, let index = Self.itemIDs.firstIndex(of: parts[2]),
@@ -365,6 +430,9 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             return Self.response(404, ["error": "not_found"])
         }
         switch action {
+        case "fewer": fewerIDs.insert(parts[2])
+        case "useful": usefulIDs.insert(parts[2])
+        case "undo_fewer": fewerIDs.remove(parts[2])
         case "seen": itemStates[parts[2]] = "seen"
         case "dismiss": itemStates[parts[2]] = "dismissed"
         case "snooze": itemStates[parts[2]] = "snoozed"

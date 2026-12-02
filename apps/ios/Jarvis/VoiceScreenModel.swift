@@ -1,36 +1,46 @@
+import AVFoundation
 import Combine
 import Foundation
 import JarvisCore
+import Observation
 import UIKit
 
 @MainActor
+@Observable
 final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
-    @Published private(set) var voiceState: VoiceSessionState = .idle
-    @Published private(set) var connectionPresentationState: VoiceConnectionPresentationState = .connected
-    @Published private(set) var microphoneDenied = false
-    @Published private(set) var signInRequired = false
-    @Published private(set) var isAudioReady = false
-    @Published private(set) var isMuted = false
-    @Published private(set) var isCaptionsEnabled = false
-    @Published private(set) var isMinimized = false
-    @Published private(set) var returnToChatRequested = false
-    @Published private(set) var isCameraEnabled = false
+    static let shared = VoiceScreenModel()
+
+    // StateObject owns the lifetime; views observe individual fields, not objectWillChange.
+    private(set) var voiceState: VoiceSessionState = .idle
+    private(set) var connectionPresentationState: VoiceConnectionPresentationState = .connected
+    private(set) var microphoneDenied = false
+    private(set) var signInRequired = false
+    private(set) var isAudioReady = false
+    private(set) var isMuted = false
+    private(set) var isOnSpeaker = false
+    private(set) var isCaptionsEnabled = false
+    private(set) var isMinimized = false
+    private(set) var returnToChatRequested = false
+    private(set) var isCameraEnabled = false
     private(set) var isPhotoSession = false
-    @Published private(set) var cameraPermissionDenied = false
-    @Published private(set) var isScreenSharing = false
-    @Published private(set) var captions = VoiceCaptions()
+    private(set) var cameraPermissionDenied = false
+    private(set) var isScreenSharing = false
+    private(set) var visualInputUnavailable = false
+    private(set) var captions = VoiceCaptions()
     var userCaption: String { captions.user }
     var assistantCaption: String { captions.assistant }
-    @Published private(set) var errorMessage: String?
-    @Published private(set) var camera: VoiceCameraCapture?
-    @Published private(set) var photoIsReady = false
+    var captionEntries: [VoiceCaptionEntry] { captions.entries }
+    private(set) var errorMessage: String?
+    private(set) var camera: VoiceCameraCapture?
+    private(set) var photoIsReady = false
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
-    @Published private(set) var sentMedia: [VoiceSentMedia] = []
+    private(set) var sentMedia: [VoiceSentMedia] = []
 
     private let screenshotConnectionLost: Bool
     private var audio = VoiceAudioEngine()
+    private let mapSpeech = JarvisAppleMapsSpeech()
     private let liveActivity = VoiceLiveActivityController()
-    private(set) var liveActivitySessionID: UUID? {
+    @ObservationIgnored private(set) var liveActivitySessionID: UUID? {
         didSet {
             if liveActivitySessionID == nil, VoiceLiveActivityActions.session === self {
                 VoiceLiveActivityActions.session = nil
@@ -38,20 +48,25 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
     }
     private let screenShareBridge = VoiceScreenShareBridge()
+    @ObservationIgnored private var audioRouteObserver: AnyCancellable?
     private var captureTask: Task<Void, Never>?
     private var captureReadinessTask: Task<Void, Never>?
     private var screenShareMonitorTask: Task<Void, Never>?
+    var carPlayConnected = false
+    private var startedFromCarPlay = false
     private var sessionClient: VoiceSessionClient?
     private var httpClient: JarvisClient?
     private var voiceSessionID: String?
     private var liveStreamTask: Task<Void, Never>?
-    private var responseID: String?
+    private var activeResponseID: String?
     private var photoForNextTurn: Data?
     private var sessionGeneration = 0
     private var isStarting = false
     private var connectionPresentationMachine = VoiceConnectionPresentationStateMachine()
     private var isEnding = false
     private var screenshotState: VoiceSessionState?
+    private var sessionReportsSpeech = false
+    private var relayThinking = false
 
     init(screenshotConnectionLost: Bool = false) {
         self.screenshotConnectionLost = screenshotConnectionLost
@@ -66,13 +81,33 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             .split(separator: "=").last {
             switch state {
             case "listening": voiceState = .listening
-            case "thinking": voiceState = .ready
+            case "thinking": voiceState = .thinking
             case "speaking": voiceState = .speaking
             default: break
             }
             screenshotState = voiceState
             isAudioReady = true
             errorMessage = JarvisVoiceLocalization.string(.preview)
+#if DEBUG
+            if arguments.contains("--screenshot-voice-panel") {
+                isCaptionsEnabled = true
+                captions.receive(.transcriptionCompleted(
+                    transcript: "Can you show me the rainfall chart and then bring up Wednesday's outlook?",
+                    itemID: "fixture"
+                ))
+                let responseID = "fixture-assistant"
+                captions.receive(.responseCreated(responseID: responseID, delegationID: nil))
+                captions.receive(.assistantTranscriptDelta(
+                    delta: "This is a synthetic conversation for the simulator. The rainfall chart is still in the carousel. "
+                    + "Swipe back to compare it with the outlook. The controls stay below the captions in the compact layout. "
+                    + "The newest line stays readable while earlier lines fade at the top.",
+                    responseID: responseID,
+                    eventID: nil
+                ))
+                errorMessage = nil
+                visualInputUnavailable = false
+            }
+#endif
         }
 #endif
     }
@@ -120,27 +155,28 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var statusText: String {
         if case .reconnecting = voiceState { return JarvisVoiceLocalization.string(.reconnecting) }
         if voiceState == .failed || microphoneDenied { return JarvisVoiceLocalization.string(.offline) }
-        if isMuted { return JarvisVoiceLocalization.string(.muted) }
-        if !isAudioReady && voiceState == .listening { return JarvisVoiceLocalization.string(.connecting) }
         switch voiceState {
         case .idle, .connecting:
             return JarvisVoiceLocalization.string(.connecting)
-        case .ready:
+        case .thinking:
             return JarvisVoiceLocalization.string(.thinking)
         case .listening:
-            return JarvisVoiceLocalization.string(.listening)
+            if isMuted { return JarvisVoiceLocalization.string(.muted) }
+            return JarvisVoiceLocalization.string(isAudioReady ? .listening : .connecting)
         case .speaking:
             return JarvisVoiceLocalization.string(.speaking)
         case .reconnecting:
             return JarvisVoiceLocalization.string(.reconnecting)
-        case .ended, .failed:
+        case .failed:
             return JarvisVoiceLocalization.string(.offline)
+        case .ended:
+            return JarvisVoiceLocalization.string(.ended)
         }
     }
 
     var isSessionActive: Bool {
         switch voiceState {
-        case .connecting, .ready, .listening, .speaking, .reconnecting:
+        case .connecting, .thinking, .listening, .speaking, .reconnecting:
             return true
         case .idle, .ended, .failed:
             return false
@@ -153,11 +189,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     var isPreview: Bool { screenshotState != nil }
 
-    func start() async {
-        await Task { @MainActor in await self.performStart() }.value
+    func start(fromCarPlay: Bool = false) async {
+        await Task { @MainActor in await self.performStart(fromCarPlay: fromCarPlay) }.value
     }
 
-    private func performStart() async {
+    func performStart(fromCarPlay: Bool = false) async {
 #if targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") {
             guard sessionClient == nil else { return }
@@ -184,6 +220,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             return
         }
         guard !isStarting, !isEnding, !returnToChatRequested, sessionClient == nil else { return }
+        startedFromCarPlay = fromCarPlay
         JarvisWatchBridge.shared.stopDictation()
         sessionGeneration += 1
         let generation = sessionGeneration
@@ -194,6 +231,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveActivitySessionID = UUID()
         VoiceLiveActivityActions.session = self
         errorMessage = nil
+        visualInputUnavailable = false
         microphoneDenied = false
         signInRequired = false
         voiceState = .connecting
@@ -220,29 +258,33 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             guard sessionGeneration == generation else { return }
             let baseURL = try JarvisComposition.apiBaseURL()
             self.httpClient = httpClient
+            sessionReportsSpeech = false
+            relayThinking = false
             self.audio = VoiceAudioEngine()
             let audio = self.audio
             let client = VoiceSessionClient(
                 baseURL: baseURL,
-                engine: ChatEngineSelection.load(),
                 transport: URLSessionWebSocketTransport(),
                 onMessage: { [weak self] message in
-                    Task { @MainActor in
+                    // Deliver buffers and their completion to the player in socket order.
+                    DispatchQueue.main.async { [weak self] in
                         guard let self, self.sessionGeneration == generation else { return }
                         self.receive(message)
                     }
                 },
-                onAction: { action in
-                    if case .interruptPlayback = action { audio.stopPlayback() }
-                },
                 onStateChange: { [weak self] state in
-                    Task { @MainActor in
+                    DispatchQueue.main.async { [weak self] in
                         guard let self, self.sessionGeneration == generation else { return }
                         self.receiveSessionState(state)
                     }
                 }
             )
-            audio.setPlaybackFinishedHandler { [weak self] responseID, audible in
+            audio.setPlaybackFinishedHandler(activityChanged: { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.sessionGeneration == generation else { return }
+                    self.updateSpeechPresentation()
+                }
+            }) { [weak self] responseID, audible in
                 Task { @MainActor in
                     guard let self, self.sessionGeneration == generation else { return }
                     try? await client.playbackCompleted(responseID: responseID, audible: audible)
@@ -279,7 +321,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     func retryIfNeeded() async {
         guard connectionPresentationState != .lost,
               microphoneDenied || voiceState == .failed else { return }
-        await start()
+        await start(fromCarPlay: startedFromCarPlay)
     }
 
     func retryNow() async {
@@ -300,7 +342,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard sessionGeneration == retryGeneration,
               connectionPresentationState == .retrying else { return }
         isStarting = false
-        await start()
+        await start(fromCarPlay: startedFromCarPlay)
     }
 
     func openSettings() {
@@ -314,8 +356,29 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         }
     }
 
+    func toggleSpeaker() {
+        guard isAudioReady, canUseControls else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.overrideOutputAudioPort(Self.usesSpeaker ? .none : .speaker)
+            if errorMessage == JarvisVoiceLocalization.string(.outputUnavailable) { errorMessage = nil }
+        } catch {
+            errorMessage = JarvisVoiceLocalization.string(.outputUnavailable)
+        }
+        isOnSpeaker = Self.usesSpeaker
+    }
+
+    private static var usesSpeaker: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+    }
+
     func toggleMute() async {
         try? await setMuted(!isMuted)
+    }
+
+    func speakAppleMaps(_ result: AppleMapsResult) async -> Bool {
+        guard isAudioReady, canSendAudio, voiceState != .speaking else { return false }
+        return await mapSpeech.speak(result)
     }
 
     private func setMuted(_ nextValue: Bool) async throws {
@@ -380,14 +443,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 UIApplication.shared.endBackgroundTask(backgroundTask)
             }
         }
+        let cancelledStart = isStarting
         sessionGeneration += 1
-        returnToChatRequested = returnToChat
-        liveActivitySessionID = nil
-        connectionPresentationState = connectionPresentationMachine.apply(.ended)
         isStarting = false
         let endingClient = sessionClient
-        sessionClient = nil
-        voiceState = returnToChat ? .ended : .idle
         isMinimized = false
         screenShareBridge.requestStop()
         stopScreenShareMonitoring()
@@ -396,29 +455,56 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         camera = nil
         isCameraEnabled = false
         isScreenSharing = false
+        visualInputUnavailable = false
         updateLiveStream()
         photoForNextTurn = nil
         photoIsReady = false
         sentMedia = []
-        httpClient = nil
-        captions = VoiceCaptions()
         if let endingClient {
             do {
                 try await endingClient.end()
             } catch {
-                errorMessage = Self.message(for: error)
+                await tearDownFailedEnd(error)
+                return
             }
+        } else if voiceState != .ended && !cancelledStart {
+            await tearDownFailedEnd(VoiceProtocolError.endFailed)
+            return
         }
+        returnToChatRequested = returnToChat
+        liveActivitySessionID = nil
+        connectionPresentationState = connectionPresentationMachine.apply(.ended)
+        sessionClient = nil
+        voiceState = returnToChat ? .ended : .idle
+        httpClient = nil
+        captions = VoiceCaptions()
         await liveActivity.end()
         sessionClient = nil
         voiceSessionID = nil
-        responseID = nil
+        activeResponseID = nil
         voiceState = returnToChat ? .ended : .idle
         isMuted = false
     }
 
+    private func tearDownFailedEnd(_ error: any Error) async {
+        errorMessage = Self.message(for: error)
+        sessionGeneration += 1
+        returnToChatRequested = false
+        liveActivitySessionID = nil
+        if VoiceLiveActivityActions.session === self {
+            VoiceLiveActivityActions.session = nil
+        }
+        sessionClient = nil
+        voiceSessionID = nil
+        activeResponseID = nil
+        voiceState = .failed
+        httpClient = nil
+        isMuted = false
+        await liveActivity.end()
+    }
+
     func startCamera() async {
-        guard canUseControls, !isCameraEnabled else { return }
+        guard canUseControls, !visualInputUnavailable, !isCameraEnabled else { return }
         let generation = sessionGeneration
         let cameraAllowed = await VoiceCameraCapture.requestAccess()
         guard sessionGeneration == generation, canUseControls else { return }
@@ -452,7 +538,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// Camera for a single photo while live video is off. Nothing is streamed and the session is not told that
     /// video is on; `endPhotoSession` releases the camera again.
     func beginPhotoSession() async -> Bool {
-        guard canUseControls else { return false }
+        guard canUseControls, !visualInputUnavailable else { return false }
         if camera != nil { return true }
         let generation = sessionGeneration
         let allowed = await VoiceCameraCapture.requestAccess()
@@ -512,6 +598,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     func setScreenSharing(_ enabled: Bool) async {
+        guard !visualInputUnavailable || !enabled else { return }
         guard enabled != isScreenSharing else { return }
         let generation = sessionGeneration
         if enabled, isCameraEnabled {
@@ -584,8 +671,16 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func receive(_ message: VoiceServerMessage) {
         switch message {
-        case .speechStarted, .transcriptionDelta, .assistantTranscriptDelta:
+        case .transcriptionDelta, .assistantTranscriptDelta:
             captions.receive(message)
+        case .responseCreated(let responseID, _):
+            captions.receive(message)
+            activeResponseID = responseID
+        case .activity(let activity):
+            // The relay can start generating speech before the player has an audible buffer.
+            // Keep the pending state until playback starts or the relay explicitly returns to listening.
+            if activity != .speaking { relayThinking = activity == .thinking }
+            updateSpeechPresentation()
         case .sessionReady(let sessionID):
             voiceSessionID = String(sessionID)
             updateLiveStream()
@@ -596,33 +691,46 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 guard sessionGeneration == generation else { return }
                 await end()
             }
+        case .sessionFailed(let retryable, _):
+            audio.stopPlayback()
+            activeResponseID = nil
+            if !retryable {
+                errorMessage = JarvisVoiceLocalization.string(.unavailable)
+            }
         case .transcriptionCompleted(let transcript, let itemID):
             captions.receive(message)
-            if (isCameraEnabled || photoForNextTurn != nil), let itemID { inspectCameraTurn(transcript, itemID: itemID) }
+            if isCameraEnabled || photoForNextTurn != nil { inspectCameraTurn(transcript, itemID: itemID) }
             else if isScreenSharing { inspectScreenTurn() }
-        case .responseCreated(let id):
-            captions.receive(message)
-            responseID = id
-        case .audioDelta(_, let base64):
+        case .audioDelta(_, let base64, let responseID, _):
+            mapSpeech.stop()
             do {
                 try audio.enqueuePlayback(base64, responseID: responseID)
+                updateSpeechPresentation()
                 if let pcm16 = try? VoiceAudioCodec.decodePCM16(base64) {
                     liveActivity.update(state: voiceState, isMuted: isMuted, pcm16: pcm16)
                 }
             } catch {
                 errorMessage = JarvisVoiceLocalization.string(.playbackUnavailable)
             }
-        case .responseDone:
+        case .responseDone(let responseID):
+            captions.receive(message)
             audio.finishPlayback(responseID: responseID)
-            responseID = nil
-        case .responseCancelled:
-            audio.stopPlayback()
-            responseID = nil
+            if activeResponseID == responseID { activeResponseID = nil }
+        case .responseCancelled(let responseID):
+            captions.receive(message)
+            if activeResponseID == responseID {
+                audio.stopPlayback()
+                activeResponseID = nil
+            }
         case .visualContext:
             // The caption path is a working fallback, not a failure.
             break
         case .screenContextUnavailable(_, let reason):
-            if let reason, let message = Self.visualFailure(reason) { errorMessage = message }
+            if reason == "not_supported" {
+                disableVisualInput()
+            } else if let reason, let message = Self.visualFailure(reason) {
+                errorMessage = message
+            }
         case .unknown:
             break
         }
@@ -632,6 +740,19 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         guard screenshotState == nil, captureTask == nil else { return }
         do {
             let stream = try audio.startCapture()
+            isOnSpeaker = Self.usesSpeaker
+            let notifications = NotificationCenter.default
+            audioRouteObserver = notifications.publisher(for: AVAudioSession.routeChangeNotification)
+                .merge(with: notifications.publisher(for: .AVAudioEngineConfigurationChange))
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] notification in
+                    guard let self, self.captureTask != nil else { return }
+                    self.isOnSpeaker = Self.usesSpeaker
+                    if let engine = notification.object as? AVAudioEngine {
+                        do { try self.audio.resumeAfterConfigurationChange(engine) }
+                        catch { self.failAudioCapture() }
+                    }
+                }
             isAudioReady = false
             let generation = sessionGeneration
             captureReadinessTask?.cancel()
@@ -664,10 +785,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     if self.voiceState != .speaking {
                         self.liveActivity.update(state: self.voiceState, isMuted: self.isMuted, pcm16: pcm16)
                     }
-                    guard !self.isMuted, self.canSendAudio else { continue }
+                    guard !self.isMuted, !self.mapSpeech.suppressMicrophone, self.canSendAudio else { continue }
                     guard let client = self.sessionClient else { continue }
                     do {
-                        try await client.sendAudio(pcm16)
+                        try await client.sendAudio(pcm16, carPlay: self.startedFromCarPlay)
                     } catch {
                         guard !Task.isCancelled, self.sessionGeneration == generation else { return }
                         // A reconnect can overlap this send; its existing recovery owns that case.
@@ -703,7 +824,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private var canSendAudio: Bool {
         switch voiceState {
-        case .ready, .listening, .speaking:
+        case .thinking, .listening, .speaking:
             return true
         case .idle, .connecting, .reconnecting, .ended, .failed:
             return false
@@ -711,20 +832,38 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func stopAudio() {
+        mapSpeech.stop()
         captureReadinessTask?.cancel()
         captureReadinessTask = nil
         captureTask?.cancel()
         captureTask = nil
+        audioRouteObserver = nil
         audio.stop()
+        isOnSpeaker = false
         isAudioReady = false
     }
 
+    private func updateSpeechPresentation() {
+        guard sessionReportsSpeech, !isEnding else { return }
+        let next: VoiceSessionState = audio.isPlayingSpeech ? .speaking : (relayThinking ? .thinking : .listening)
+        guard voiceState != next else { return }
+        voiceState = next
+        liveActivity.update(state: next, isMuted: isMuted)
+    }
+
     private func receiveSessionState(_ state: VoiceSessionState) {
+        sessionReportsSpeech = state == .speaking
+        if sessionReportsSpeech {
+            updateSpeechPresentation()
+            return
+        }
         switch state {
-        case .ready, .listening:
+        case .thinking, .listening:
             connectionPresentationState = connectionPresentationMachine.apply(.connected)
         case .reconnecting:
             connectionPresentationState = connectionPresentationMachine.apply(.connectionDropped)
+            activeResponseID = nil
+            audio.stopPlayback()
         case .connecting where connectionPresentationState == .lost:
             connectionPresentationState = connectionPresentationMachine.apply(.retryRequested)
         case .failed:
@@ -767,7 +906,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         sessionClient = nil
         httpClient = nil
         voiceSessionID = nil
-        responseID = nil
+        activeResponseID = nil
         isMuted = false
         photoForNextTurn = nil
         photoIsReady = false
@@ -879,6 +1018,23 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             return JarvisVoiceLocalization.string(.imageUnavailable)
         default:
             return nil
+        }
+    }
+
+    private func disableVisualInput() {
+        guard !visualInputUnavailable else { return }
+        visualInputUnavailable = true
+        camera?.stop()
+        camera = nil
+        isCameraEnabled = false
+        photoForNextTurn = nil
+        photoIsReady = false
+        isScreenSharing = false
+        screenShareBridge.requestStop()
+        updateLiveStream()
+        errorMessage = JarvisVoiceLocalization.string(.visualUnavailable)
+        Task {
+            try? await sessionClient?.setCameraState(on: false)
         }
     }
 }

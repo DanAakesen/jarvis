@@ -3,7 +3,7 @@ import { healthQuerySources, isHealthQuery } from '@jarvis/contracts';
 import type { HealthCursor } from '../health/read-model.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
 import { dateOnly } from '../health/value.js';
-import { activeEnergyMetric } from '../nutrition/budget.js';
+import { activeEnergyMetrics } from '../nutrition/budget.js';
 import type { NutritionStore } from '../nutrition/store.js';
 import { instant as nutritionInstant, text as nutritionText } from '../nutrition/model.js';
 import { projectNutritionRecord, healthResultByteLimit } from '../query.js';
@@ -38,7 +38,7 @@ const continuationSchema = {
 };
 const shiftDate = (date: string, days: number) => new Date(Date.parse(date) + days * 86_400_000).toISOString().slice(0, 10);
 function historyScope(input: Input, now: number, source: HistoryContinuation['source']) {
-  const requestedPeriod = range(input, now, 3_652_059);
+  const requestedPeriod = range(input, now, 3_652_059, source === 'nutrition');
   let continuation: HistoryContinuation | undefined;
   if (input.continuation !== undefined) {
     const value = toolInput(input.continuation, ['source', 'startDate', 'endDate', 'windowStartDate', 'cursors']);
@@ -107,13 +107,13 @@ const inputDate = (value: unknown) => {
 const copenhagenToday = (now: number) => new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Europe/Copenhagen', year: 'numeric', month: '2-digit', day: '2-digit',
 }).format(new Date(now));
-function range(input: Input, now: number, maximumDays: number) {
+function range(input: Input, now: number, maximumDays: number, allowFuture = false) {
   const today = copenhagenToday(now);
   const startDate = input.startDate === undefined ? new Date(Date.parse(`${today}T00:00:00Z`) - 29 * 86_400_000).toISOString().slice(0, 10) : inputDate(input.startDate);
   const endDate = input.endDate === undefined ? today : inputDate(input.endDate);
-  if ((input.startDate === undefined) !== (input.endDate === undefined) || startDate > endDate || endDate > today ||
+  if ((input.startDate === undefined) !== (input.endDate === undefined) || startDate > endDate || (!allowFuture && endDate > today) ||
       Date.parse(endDate) - Date.parse(startDate) > (maximumDays - 1) * 86_400_000) {
-    throw new ToolRefusal(`Use a valid inclusive Europe/Copenhagen range of at most ${maximumDays} days, ending no later than today.`);
+    throw new ToolRefusal(`Use a valid inclusive Europe/Copenhagen range of at most ${maximumDays} days.`);
   }
   return { startDate, endDate, timeZone: 'Europe/Copenhagen' as const };
 }
@@ -201,7 +201,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       };
     });
   const nutritionHistoryTool = readTool('health_nutrition_history',
-    'Read canonical named meals, exact occurrence/date, nutrients, provenance, revision and deletion state from the owner-scoped nutrition store. Traverse any valid non-future range in bounded keyset pages using coverage.continuation and the same explicit dates. Meal creation order and date filters remain unchanged. Health nutrient observations are not named meals.',
+    'Read canonical named meals, exact occurrence/date, nutrients, provenance, revision and deletion state from the owner-scoped nutrition store. Traverse any valid date range in bounded keyset pages using coverage.continuation and the same explicit dates. Meal creation order and date filters remain unchanged. Health nutrient observations are not named meals.',
     schema({ ...rangeProperties, limit: { type: 'integer', minimum: 1, maximum: 100 }, continuation: continuationSchema }), async (raw, request, signal) => {
       const input = toolInput(raw, ['startDate', 'endDate', 'limit', 'continuation']);
       const { requestedPeriod, period, cursors } = historyScope(input, now(), 'nutrition');
@@ -222,7 +222,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
     'Analyze retained named-meal totals over at most 366 Europe/Copenhagen dates. Per-day, weekly and monthly series report only known nutrient values; unknown values stay null and partial totals are labelled lower bounds. Recovery dates are excluded. Not an estimate or a complete-source claim.',
     schema({ ...rangeProperties, granularity: { type: 'string', enum: ['auto', 'day', 'week', 'month'] } }), async (raw, request, signal) => {
       const input = toolInput(raw, ['startDate', 'endDate', 'granularity']);
-      const period = range(input, now(), 366);
+      const period = range(input, now(), 366, true);
       const granularity = input.granularity ?? 'auto';
       if (!['auto', 'day', 'week', 'month'].includes(String(granularity))) throw new ToolRefusal('Choose auto, day, week or month granularity.');
       const store = nutrition(request);
@@ -294,7 +294,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
         ...metricRows.map(row => row.metric_date instanceof Date ? row.metric_date.toISOString().slice(0, 10) : String(row.metric_date).slice(0, 10))]);
       const daily = [...dates].sort().map(date => {
         const meals = mealDays.rows.find(row => (row.meal_date instanceof Date ? row.meal_date.toISOString().slice(0, 10) : String(row.meal_date).slice(0, 10)) === date);
-        const activeKcal = metricKcal(date, [activeEnergyMetric, 'active_energy_burned']);
+        const activeKcal = metricKcal(date, activeEnergyMetrics);
         const restingKcal = metricKcal(date, ['resting_energy', 'basal_energy_burned', 'basal_energy']);
         return { date, recovery: recoveryDates.has(date), intakeKcal: meals?.energy_kcal ?? null, activeKcal, restingKcal,
           netKcal: typeof meals?.energy_kcal === 'number' && activeKcal !== null && restingKcal !== null
@@ -377,7 +377,9 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       if (typeof input.mealKey !== 'string' || !/^(?:favorite|meal):[a-z0-9_-]{1,194}$/u.test(input.mealKey) ||
           ![null, 'like', 'dislike'].includes(input.preference as string | null)) throw new ToolRefusal('Use one exact favorite:/meal: key and like, dislike or null.');
       const store = nutrition(request);
-      const current = (await store.preferences([input.mealKey], signal))[0] ?? null;
+      // Suggestions and health_saved_food key feedback by the bare favourite id, so a favorite: key is stored under that id.
+      const storedKey = input.mealKey.startsWith('favorite:') ? input.mealKey.slice('favorite:'.length) : input.mealKey;
+      const current = (await store.preferences([storedKey], signal))[0] ?? null;
       if ((current?.preference ?? null) === input.preference) return { status: 'unchanged', mealKey: input.mealKey, preference: input.preference };
       const interactions = request.server.ownerInteractions;
       if (!interactions) throw new ToolRefusal('Action execution is unavailable. No meal preference was changed.');
@@ -385,9 +387,9 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       return interactions.runRequested('other', `Review this exact meal preference in Now. No food or Health row changes.\n${JSON.stringify({
         mealKey: input.mealKey, before: current?.preference ?? null, after: input.preference,
       })}`, async () => {
-        const latest = (await store.preferences([input.mealKey as string], signal))[0] ?? null;
+        const latest = (await store.preferences([storedKey], signal))[0] ?? null;
         if ((latest ? BigInt(String(latest.revision)) : 0n) !== revision) throw new ToolRefusal('The meal preference changed. Read the latest value and review the change again.');
-        const saved = await store.feedback(input.mealKey as string, input.preference as 'like' | 'dislike' | null, signal, revision);
+        const saved = await store.feedback(storedKey, input.preference as 'like' | 'dislike' | null, signal, revision);
         return { status: 'committed', mealKey: input.mealKey, preference: saved.preference ?? null, revision: String(saved.revision),
           source: 'daily.nutrition_recommendation_feedback' };
       }, signal, { channel: 'browser', lifetimeSeconds: 120 });
@@ -432,9 +434,11 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       const properties = route.tool.inputSchema.properties as Record<string, unknown>;
       const routeProperties = Object.fromEntries(Object.entries(properties).filter(([key]) => key !== 'operation' && !route.exclude?.includes(key)));
       const required = [...(route.required ?? (route.tool.inputSchema.required as string[] | undefined ?? []).filter(key => key !== 'operation'))];
+      // No additionalProperties:false here: Ajv removes what a failing oneOf branch does not declare, which erased every argument
+      // but `operation`. execute() refuses fields the chosen operation does not take.
       return {
         type: 'object', properties: { operation: { type: 'string', const: route.operation }, ...routeProperties },
-        required: ['operation', ...required], additionalProperties: false,
+        required: ['operation', ...required],
       };
     });
     const routeByOperation = new Map(routes.map(route => [route.operation, route]));
@@ -460,7 +464,7 @@ export function healthSourceTools(data: HealthData, nutrition: NutritionAccess, 
       [{ operation: 'get_health_summary', tool: healthSummaryTool },
         { operation: 'get_health_history', tool: healthHistoryTool }]),
     grouped('health_nutrition_history',
-      'Read canonical named-meal history, analyze nutrition totals/trends, calculate known calorie balance, or set one meal preference. Use operation get_nutrition_history, analyze_nutrition, get_calorie_balance, or set_meal_preference. History reads one bounded window/page per call; replay coverage.continuation with the original explicit startDate/endDate when the requested answer needs more. Never call a first page the full year/history. Disclose actual loaded windows/records and remaining limits; stop at the assistant tool/time budget and label failed, interrupted or budget-limited traversal partial. Retained exhaustion is not source completeness, which stays unknown. Execute requested writes directly. Health nutrient observations are not named meals; unknown values remain null.',
+      'Read canonical named-meal history, analyze nutrition totals/trends, calculate known calorie balance, or set one meal preference. Use operation get_nutrition_history, analyze_nutrition, get_calorie_balance, or set_meal_preference. History reads one bounded window/page per call; replay coverage.continuation with the original explicit startDate/endDate when the requested answer needs more. Never call a first page the full year/history. Disclose actual loaded windows/records and remaining limits; stop at the assistant tool/time budget and label failed, interrupted or budget-limited traversal partial. Retained exhaustion is not source completeness, which stays unknown. To edit or remove a logged meal, find the live row here, then pass its idempotency_key and revision to health_food_review correct or delete. Health nutrient observations are not named meals; unknown values remain null.',
       [{ operation: 'get_nutrition_history', tool: nutritionHistoryTool },
         { operation: 'analyze_nutrition', tool: nutritionAnalyzeTool },
         { operation: 'get_calorie_balance', tool: calorieBalanceTool },

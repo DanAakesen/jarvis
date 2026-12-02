@@ -43,6 +43,15 @@ function same(row: Record<string, unknown>, input: MealInput): boolean {
 }
 export interface HistoryPage { rows: Record<string, unknown>[]; next: { createdAt: string; id: string } | null }
 export interface DaysPage { rows: Record<string, unknown>[]; next: { date: string } | null }
+export interface EstimateResolutionEvidence {
+  /** Snapshot read before interpretation. Only the occurrence and meal slot may change. */
+  expectedMeal: MealInput;
+  scheduledMeal: MealInput;
+  /** Present only for an offer recovered from actual Jarvis text. */
+  conversationOffer?: { text: string; at: Date };
+  /** Unanswered draft observed when the owner chose a newer offer from the conversation. */
+  supersededDraftId?: string;
+}
 
 /** No production registration. Construct only after existing Jarvis authentication. */
 export class NutritionStore {
@@ -100,6 +109,93 @@ export class NutritionStore {
       return result;
     }
   }
+  /** Keep the exact estimate shown in chat across tool calls, restarts and replicas. */
+  async stageEstimate(sessionId: string, messageId: string, meal: MealInput, signal: AbortSignal): Promise<MealInput> {
+    return this.transaction(signal, async transaction => {
+      const req = this.request(transaction, signal).input('session', sql.BigInt, BigInt(sessionId))
+        .input('message', sql.BigInt, BigInt(messageId)).input('meal', sql.NVarChar(sql.MAX), canonicalJson(meal));
+      const result = await this.query(req, `
+        IF NOT EXISTS (SELECT 1 FROM daily.nutrition_estimate_drafts WITH (UPDLOCK,HOLDLOCK) WHERE owner_object_id=@owner AND session_id=@session)
+          INSERT INTO daily.nutrition_estimate_drafts(owner_object_id,session_id,source_message_id,meal_json) VALUES (@owner,@session,@message,@meal);
+        ELSE
+          UPDATE daily.nutrition_estimate_drafts SET source_message_id=@message, meal_json=@meal,
+            proposed_at=SYSUTCDATETIME(), decision=NULL, decision_message_id=NULL
+            WHERE owner_object_id=@owner AND session_id=@session AND source_message_id<@message
+              AND (decision_message_id IS NULL OR decision_message_id<=@message);
+        SELECT meal_json FROM daily.nutrition_estimate_drafts WHERE owner_object_id=@owner AND session_id=@session AND source_message_id=@message AND decision IS NULL;`, signal);
+      const saved = result.recordset[0]?.meal_json;
+      if (typeof saved !== 'string') throw new ToolRefusal('A newer food estimate is pending.');
+      return JSON.parse(saved) as MealInput;
+    });
+  }
+
+  async pendingEstimate(sessionId: string, replyId: string, signal: AbortSignal, includeDeclinedForRevision = false) {
+    const req = this.request(this.pool, signal).input('session', sql.BigInt, BigInt(sessionId))
+      .input('reply', sql.BigInt, BigInt(replyId)).input('includeDeclined', sql.Bit, includeDeclinedForRevision);
+    const result = await this.read(req, `SELECT source_message_id, proposed_at, meal_json, decision FROM daily.nutrition_estimate_drafts
+      WHERE owner_object_id=@owner AND session_id=@session AND (decision IS NULL OR decision_message_id=@reply
+        OR (@includeDeclined=1 AND decision='decline' AND decision_message_id<@reply))`, signal);
+    const row = result.recordset[0];
+    return row ? { messageId: String(row.source_message_id), proposedAt: row.proposed_at as Date,
+      decision: row.decision as 'approve' | 'decline' | null, meal: JSON.parse(String(row.meal_json)) as MealInput } : null;
+  }
+
+  async resolveEstimate(sessionId: string, messageId: string, replyId: string, decision: 'approve' | 'decline', signal: AbortSignal,
+    evidence?: EstimateResolutionEvidence) {
+    const updated = evidence ? { ...evidence.expectedMeal, mealType: evidence.scheduledMeal.mealType,
+      mealDate: evidence.scheduledMeal.mealDate, occurredAt: evidence.scheduledMeal.occurredAt } : null;
+    if (updated) writeMeal(updated, this.now());
+    return this.transaction(signal, async (transaction, changed) => {
+      const req = this.request(transaction, signal).input('session', sql.BigInt, BigInt(sessionId))
+        .input('proposal', sql.BigInt, BigInt(messageId)).input('reply', sql.BigInt, BigInt(replyId))
+        .input('decision', sql.VarChar(7), decision)
+        .input('expected', sql.NVarChar(sql.MAX), evidence ? canonicalJson(evidence.expectedMeal) : null)
+        .input('updated', sql.NVarChar(sql.MAX), updated ? canonicalJson(updated) : null)
+        .input('offer', sql.NVarChar(sql.MAX), evidence?.conversationOffer?.text ?? null)
+        .input('supersededDraft', sql.BigInt, evidence?.supersededDraftId ? BigInt(evidence.supersededDraftId) : null);
+      const result = await this.query(req, `
+        IF @offer IS NOT NULL
+        BEGIN
+          DECLARE @offeredAt datetime2(7) = (
+            SELECT at FROM dbo.messages WITH (HOLDLOCK) WHERE id=@proposal AND jarvis_session_id=@session
+              AND role=N'jarvis' AND text COLLATE Latin1_General_100_BIN2=@offer AND DATALENGTH(text)=DATALENGTH(@offer));
+          IF @offeredAt IS NOT NULL
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM daily.nutrition_estimate_drafts WITH (UPDLOCK,HOLDLOCK) WHERE owner_object_id=@owner AND session_id=@session)
+              INSERT INTO daily.nutrition_estimate_drafts(owner_object_id,session_id,source_message_id,proposed_at,meal_json)
+                VALUES (@owner,@session,@proposal,@offeredAt,@expected);
+            ELSE
+              UPDATE daily.nutrition_estimate_drafts SET source_message_id=@proposal, proposed_at=@offeredAt,
+                meal_json=@expected, decision=NULL, decision_message_id=NULL
+                WHERE owner_object_id=@owner AND session_id=@session AND source_message_id<@proposal
+                  AND (decision_message_id<@proposal OR (decision IS NULL AND source_message_id=@supersededDraft));
+          END;
+        END;
+        UPDATE draft WITH (UPDLOCK,HOLDLOCK)
+        SET decision=@decision, decision_message_id=@reply,
+          meal_json=CASE WHEN draft.decision IS NULL AND @updated IS NOT NULL THEN @updated ELSE draft.meal_json END
+        OUTPUT INSERTED.meal_json
+        FROM daily.nutrition_estimate_drafts AS draft
+        WHERE draft.owner_object_id=@owner AND draft.session_id=@session AND draft.source_message_id=@proposal
+          AND @reply>@proposal AND (
+            (draft.decision=@decision AND draft.decision_message_id=@reply) OR
+            (draft.decision IS NULL AND (@expected IS NULL OR draft.meal_json COLLATE Latin1_General_100_BIN2=@expected) AND EXISTS (
+              SELECT 1 FROM dbo.messages AS m JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
+              WHERE s.id=@session AND s.ended_at IS NULL AND s.channel IN (N'chat',N'voice') AND
+                m.id=@reply AND m.role=N'dan' AND CONVERT(datetime2(3),m.at)>=draft.proposed_at
+            ) AND NOT EXISTS (
+              SELECT 1 FROM dbo.messages WITH (HOLDLOCK) WHERE jarvis_session_id=@session AND role=N'dan' AND id>@reply
+            ))
+          );`, signal);
+      const saved = result.recordset[0]?.meal_json;
+      if (typeof saved !== 'string') throw new ToolRefusal('The food estimate or owner reply has changed. Nothing new was saved.');
+      if (decision === 'decline') return null;
+      const meal = JSON.parse(saved) as MealInput;
+      writeMeal(meal, this.now());
+      return this.logMeal(transaction, changed, meal, undefined, signal);
+    });
+  }
+
   async log(input: MealInput, authority: IntakeAuthority, signal: AbortSignal): Promise<Record<string, unknown>> {
     writeMeal(input, this.now()); input = structuredClone(input); authorizeIntake(input, authority);
     const favoriteReview = authority.favorite ? { ...authority.favorite } : undefined;
@@ -107,26 +203,29 @@ export class NutritionStore {
       text(favoriteReview.id);
       if (!/^[a-f0-9]{64}$/u.test(favoriteReview.fingerprint)) throw new TypeError('Invalid favourite snapshot');
     }
-    return this.transaction(signal, async (transaction, changed) => {
-      const lookup = this.request(transaction, signal).input('key', sql.NVarChar(256), input.idempotencyKey);
-      const existing = (await this.query(lookup, `SELECT ${select} FROM daily.nutrition_meals WITH (UPDLOCK,HOLDLOCK)
-        WHERE owner_object_id=@owner AND idempotency_key=@key;`, signal)).recordset[0];
-      if (existing) {
-        if (!same(existing, input) || existing.deleted_at !== null) throw new ToolRefusal('This operation key already belongs to a different or corrected intake.');
-        return existing;
-      }
-      if (favoriteReview) {
-        const favorite = (await this.query(this.request(transaction, signal).input('favoriteId', sql.NVarChar(256), favoriteReview.id),
-          `SELECT * FROM daily.nutrition_favorites WITH (UPDLOCK,HOLDLOCK) WHERE owner_object_id=@owner AND ${equalKey('id', 'favoriteId')};`, signal)).recordset[0];
-        if (!favorite || favoriteFingerprint(favorite) !== favoriteReview.fingerprint) throw new ToolRefusal('The selected favourite changed before intake logging. Read it again; no new intake was committed.');
-      }
-      const now = this.now(); instant(now);
-      const request = bind(this.request(transaction, signal), input).input('now', sql.NVarChar(64), now);
-      changed();
-      return (await this.query(request, `INSERT daily.nutrition_meals(owner_object_id,${Object.values(fields).map(([c]) => `[${c}]`).join(',')},source,created_at,updated_at)
-        OUTPUT ${select.split(', ').map((c) => `INSERTED.${c}`).join(', ')}
-        VALUES(@owner,${Object.keys(fields).map((key) => `@${key}`).join(',')},N'jarvis',@now,@now);`, signal)).recordset[0]!;
-    });
+    return this.transaction(signal, (transaction, changed) => this.logMeal(transaction, changed, input, favoriteReview, signal));
+  }
+
+  private async logMeal(transaction: sql.Transaction, changed: () => void, input: MealInput,
+    favoriteReview: IntakeAuthority['favorite'], signal: AbortSignal): Promise<Record<string, unknown>> {
+    const lookup = this.request(transaction, signal).input('key', sql.NVarChar(256), input.idempotencyKey);
+    const existing = (await this.query(lookup, `SELECT ${select} FROM daily.nutrition_meals WITH (UPDLOCK,HOLDLOCK)
+      WHERE owner_object_id=@owner AND idempotency_key=@key;`, signal)).recordset[0];
+    if (existing) {
+      if (!same(existing, input) || existing.deleted_at !== null) throw new ToolRefusal('This operation key already belongs to a different or corrected intake.');
+      return existing;
+    }
+    if (favoriteReview) {
+      const favorite = (await this.query(this.request(transaction, signal).input('favoriteId', sql.NVarChar(256), favoriteReview.id),
+        `SELECT * FROM daily.nutrition_favorites WITH (UPDLOCK,HOLDLOCK) WHERE owner_object_id=@owner AND ${equalKey('id', 'favoriteId')};`, signal)).recordset[0];
+      if (!favorite || favoriteFingerprint(favorite) !== favoriteReview.fingerprint) throw new ToolRefusal('The selected favourite changed before intake logging. Read it again; no new intake was committed.');
+    }
+    const now = this.now(); instant(now);
+    const request = bind(this.request(transaction, signal), input).input('now', sql.NVarChar(64), now);
+    changed();
+    return (await this.query(request, `INSERT daily.nutrition_meals(owner_object_id,${Object.values(fields).map(([c]) => `[${c}]`).join(',')},source,created_at,updated_at)
+      OUTPUT ${select.split(', ').map((c) => `INSERTED.${c}`).join(', ')}
+      VALUES(@owner,${Object.keys(fields).map((key) => `@${key}`).join(',')},N'jarvis',@now,@now);`, signal)).recordset[0]!;
   }
   async correct(input: MealInput, expectedRevision: bigint, signal: AbortSignal): Promise<Record<string, unknown>> {
     writeMeal(input, this.now()); input = structuredClone(input); if (typeof expectedRevision !== 'bigint' || expectedRevision < 1n || expectedRevision >= 9223372036854775807n) throw new TypeError('Invalid meal revision');

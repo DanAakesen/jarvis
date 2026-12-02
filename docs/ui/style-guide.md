@@ -1,22 +1,21 @@
 # Jarvis UI style guide
 
-Read this first when you build a new Jarvis surface (first target: a Windows desktop widget, UI only). It is a
-digest. The code and the dated design records stay authoritative; section 9 lists them.
+Read this first when you build a Jarvis surface. The code and [DESIGN.md](../../DESIGN.md) stay authoritative.
+The [UI map](../../ui.md) lists screens in source. The [plan](../../PLAN.md) tracks device acceptance.
 
 Evidence labels: **Token** = a value read from code, with its file. **Decision** = agreed in `DESIGN.md` or
 `docs/decisions.md`, no token. **Suggestion** = this guide's advice for a new platform, not yet agreed.
 
-Two pieces are in open pull requests and are not on `main` yet: the living neural background (#1893) and the
-Notes glass buttons (#1899). They are marked *(pending #1893)* and *(pending #1899)*. Check `main` before you rely
-on their file paths.
-
 ## 1. Principles
 
 - **Dark, calm and quiet.** A near-black navy page, a sparse cyan network, and one bright thing: the orb.
+- **CarPlay.** Use the shared lattice in the Voice shortcut and call state. Selected filters pair a filled symbol with the theme accent. CarPlay draws the system chrome.
 - **The orb is the identity.** Dark glass sphere, cyan edge, amber heart. Nothing else competes with it.
-- **Glass is neutral.** Controls are dark smoked glass. Colour is small: amber text, cyan states, a few semantic hues.
+- **Card period selectors** use a 38 pt visible capsule centered in a 44 pt row at standard text sizes. The entire row height is tappable, and the control can grow with Dynamic Type.
+- **Glass defaults to a neutral tint.** On iPhone, Appearance sets the page, cards, controls, selection and input colors. Individual cards inherit the shared card color until overridden. Keep the orb visible through the material and use the solid fallback with Reduce Transparency.
 - **Show real state.** Every state is honest: working, empty, failed, offline. No invented numbers.
 - **Motion has a job.** It shows what Jarvis is doing, and it stops when nobody is watching.
+- On Proactive, put **My preferences** first for standing interests. Keep the short **Advanced: review routine** collapsed.
 - **One source per look.** Change a shared token or component, never a screen.
 
 Windows refinement (owner, 17 November 2026): charcoal title bar, sidebar and menus with restrained blue-grey widget/composer glass; retain the full Chat blue-black base and the shared orange/orb accents. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. The web/iOS values below remain their platform references.
@@ -29,7 +28,7 @@ Dark is the primary look. Every role has a light twin. Source for web values: `a
 | Role | Dark | Light | Source |
 | --- | --- | --- | --- |
 | Page (web) | `#07090f` | `#f6f0e6` | `--page` |
-| Page under the neural network | `#02070f` | `#f6f0e6` | `neuralBackground`, `JarvisDesignSystem.swift` *(pending #1893)*; `openingBackground` is on `main` |
+| Page under the neural network | `#02070f` | `#f6f0e6` | `neuralBackground`, `JarvisDesignSystem.swift` |
 | Surface | `rgb(16 23 33 / 90%)` | `#fffaf1` | `--surface` |
 | Translucent surface (text over glass) | `rgb(9 16 23 / 90%)` | `rgb(240 245 247 / 92%)` | `--surface-translucent` |
 | Text | `#f3fff9` | `#17202a` | `--text` |
@@ -41,7 +40,7 @@ Dark is the primary look. Every role has a light twin. Source for web values: `a
 | Text on orange | `#1d1200` | `#ffffff` | `--primary-action-text` |
 | Focus ring | `#ffb45c` | `#a65300` | `--focus` |
 
-Orb palette (**Token**, `apps/web/src/jarvis-orb-appearance.ts`, mirrored by `JarvisOrbAppearance` in JarvisCore):
+Default orb palette (**Token**, `apps/web/src/jarvis-orb-appearance.ts`, mirrored by `JarvisOrbAppearance` in JarvisCore):
 cool `#52dcfa`, deep `#247af2`, warm `#ffa62e`, hot `#ffbd4a`. The core is amber and never white-hot.
 
 Semantic colours (**Token**, `styles.css`):
@@ -56,14 +55,19 @@ Semantic colours (**Token**, `styles.css`):
 | Error | `--error` `#ff9690` | `#951f25` |
 | Presence: present / away / on the move | `#3ddc84` / `#ffd23f` / `#3b8bff` | `#2db35d` / `#f2c200` / `#2f80ed` |
 
-- **Decision:** cyan = listening, edge of the glass. Amber = Jarvis working, speaking, attention. Red = errors only.
-  Orange is a small accent: text, strokes, soft tints. Presence keeps green, yellow and blue.
+- **Native appearance.** Settings → General → Appearance sets the primary (default `#FFB45C`) and secondary
+  (default `#52DCFA`) on iPhone and Watch. Primary marks actions and the orb core. Secondary colours the network
+  and orb rim. The shared palette preserves the selected sRGB accent when contrast allows. It adjusts brightness before adding white. The Red preset is `#FF0000`. Use neutral ink for labels and independent colours for alerts.
 - **Decision:** light mode keeps the same states and layout. The page is warm cream, the network lines are deeper teal.
 - The web supports a per-user `--theme-accent` override; defaults above apply otherwise.
 
 ## 3. Glass and surfaces
 
-- **Decision (owner-approved, Notes direction, 15 Nov, *pending #1899*):** every action button is **neutral dark smoked
+**Card headings.** Put the page title in the page header and each section title inside its card. A collapsed card uses its title as the disclosure label.
+
+**Native material ownership.** Settings → General → Appearance has one Gradient, Frost and Glass slider for all app-owned iPhone and Watch surfaces. Use the shared card and control components, backed by `JarvisMaterialSurface` and `JarvisMaterialSettings`. Card glow sets the upper-left highlight for every dashboard card, including Sleep. It follows Primary by default, or Secondary or a custom colour. A role can override its base tint. The renderer alone sets wash strength, backdrop frosting and lens strength. Reduce Transparency uses a solid surface. System-owned menus, keyboard and widget chrome follow the OS. Home Screen widgets use the shared WidgetKit surface. Start with the readings, tasks or current status. Keep the widget name in the picker and let charts and rows use the available height. Use the full widget area for content and omit refresh timestamps on iPhone and Watch. Line up labels and values across rows, and keep list dividers next to the rows they separate.
+
+- **Decision (owner-approved Notes direction, 15 Nov):** every action button is **neutral dark smoked
   glass**. No yellow, orange or gold fill, no warm gradient. Primary labels (Save, Done, Retry) are **amber text**;
   secondary labels are neutral; disabled labels are muted. Orange survives only on task rings, with a label.
 - **Decision (31 Oct):** no solid orange fills anywhere; large orange areas are too harsh. In chat only the user bubble
@@ -94,7 +98,7 @@ Semantic colours (**Token**, `styles.css`):
 ## 5. The orb and the neural background
 
 This is the most reusable part. Neural background source: `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/`
-(`JarvisNeuralNetwork`, `JarvisNeuralScene`, `JarvisNeuralMotion`, `JarvisNeuralBackgroundView`) *(pending #1893)*.
+(`JarvisNeuralNetwork`, `JarvisNeuralScene`, `JarvisNeuralMotion`, `JarvisNeuralBackgroundView`).
 Orb motion model: `apps/web/src/jarvis-orb-motion.ts`, ported to `Orb/JarvisOrbModel.swift`. Orb painter:
 `apps/web/src/jarvis-lattice.ts` and `jarvis-lattice-painter.ts`. The scene is a pure function of (network, layout,
 frame), so any 2D or WebGL painter can draw it.
@@ -176,7 +180,7 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
 | Effects | Where | Max signals | Rate × | Speed × | Brightness | Breathing | Frame rate (quality / cheap) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `full` (alive) | Voice, Chat, opening and loading | 9 | 1 | 1 | 1 | 0.16 | 60 fps / 20 fps |
-| `calm` | every other screen, no orb | 2 | 0.6 | 0.55 | 0.55 (energy ×0.4) | 0.1 | 20 fps / 10 fps |
+| `calm` | every other page (with the orb behind it since 16 Nov, #1923); sheets draw the network without an orb | 2 | 0.6 | 0.55 | 0.55 (energy ×0.4) | 0.1 | 20 fps / 10 fps |
 | `still` | sheets, drawer, privacy cover, Reduce Motion, previews | 0 | 0 | 0 | 0 | 0 | the network is drawn once; no timeline |
 
 - **Calm vs alive (Decision):** the same network everywhere; only the amount of life changes. Calm is "not zero, but
@@ -217,19 +221,15 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
 - **Honour Reduce Motion** by drawing the still pose once, with no timeline running.
 - **Never drive from the microphone** unless Jarvis is truly listening. iOS levels are synthetic; the web uses real ones.
 
-Reference images: [web canvas render](opening-final-2026-11-14/iteration-2026-11-15/web-canvas-render.png),
-[iOS orb gallery](opening-final-2026-11-14/iteration-2026-11-15/ios-orb-gallery-3s.png),
-[approved lattice](opening-final-2026-11-14/approved-cognitive-lattice-reference.png),
-[opening screen](opening-final-2026-11-14/jarvis-opening-selected.png).
-Neural states *(pending #1893)*: `neural-background-2026-11-15/voice-states.png`, `chat-states.png`,
-`opening-and-gate.png`, `calm-and-light.png`.
+Use the shared renderers in section 9 to see the orb and neural states. The network is drawn from fixed routes and
+node positions, not a screenshot.
 
 ## 6. Motion
 
 - **Tokens (web):** `--motion-press` 140ms, `--motion-state` 260ms, `--motion-panel` 420ms, `--motion-fade` 160ms,
   `--motion-ambient` 34s; easing `--ease-standard` `cubic-bezier(.2, .65, .3, 1)`, `--ease-enter` `cubic-bezier(.16, 1, .3, 1)`.
   `data-motion="calm"` slows these by 1.5×; `data-motion="reduced"` sets them to 0.
-- **Tokens (iOS):** filter animation 0.18s, sidebar spring response 0.36 and damping 0.88, opening crossfade 0.3s
+- **Tokens (iOS):** filter animation 0.18s, Voice card transitions `.smooth` 0.55s (`voicePanelMotion`), sidebar spring response 0.36 and damping 0.88, opening crossfade 0.3s
   (0.15s with Reduce Motion), opening bar cycle 1.5s.
 - **Decision:** motion needs a stated purpose: feedback, state change, hierarchy or continuity. Acknowledge a press
   immediately. Prefer transform and opacity. No perpetual decoration and no parallax.
@@ -243,11 +243,18 @@ Neural states *(pending #1893)*: `neural-background-2026-11-15/voice-states.png`
   sheet confirm (check) and sheet close (X). Busy buttons keep their width, show a loader and stay disabled.
 - **Page scaffold:** transparent top bar, bold left-aligned title, trailing glass actions level with it, then content.
   One headline per block.
-- **Opening screen:** orb centred, white **Jarvis** wordmark below, a slim bar near the bottom (40% of the width, 3pt,
-  track `#1d3754`, amber `#fdcd51`, no caption or percentage). Indeterminate work is a moving segment, never a fake percent.
-  Crossfade to Home over 0.3s without shrinking the orb.
+- **Opening screen:** on a cold start, keep the navy background dark in either appearance. Centre the orb and the white
+  **Jarvis** wordmark, and keep the slim bar clear of the bottom safe area (40% of the width, 3pt, track `#1d3754`,
+  amber `#fdcd51`, no caption or percentage). Indeterminate work is a moving segment, never a fake percent.
+  Crossfade to Home over 0.3s without shrinking the orb; do not replay the opening on a warm resume.
 - **Chat:** only the user bubble has a surface. While Jarvis works, show one steady line naming the step ("Searching your
   notes…"), not a canned spinner.
+- **Tool activity:** a running row traces the icon outline and shimmers the action label, without pulsing the icon.
+  Reduce Motion leaves the status readable without animation. Groups reflect the worst child state.
+- **Notes graph:** label the folder clusters. Ring notes with open tasks and show the actual task count in the
+  selected-note preview.
+- **Watch Chat and Voice:** collapse Chat to Reply only when no draft, dictation or call would be interrupted. In
+  focused Voice, replace the composer and start control with Mute and End for the same session.
 - **Status under the orb:** unframed white text with a soft shadow. Transient feedback is a bottom-right smoked-glass toast
   with a dismiss control.
 - **Status chips:** a dot plus a label, so colour never carries the meaning alone (presence, task state).
@@ -273,11 +280,11 @@ Neural states *(pending #1893)*: `neural-background-2026-11-15/voice-states.png`
 | iOS tokens, glass fill, neural page colour | `apps/ios/Jarvis/JarvisDesignSystem.swift` |
 | Shared controls and `jarvisGlassSurface` | `apps/ios/Jarvis/JarvisControls.swift`, `JarvisPageHeader.swift` |
 | Orb colours, motion model, lattice | `apps/web/src/jarvis-orb-appearance.ts`, `jarvis-orb-motion.ts`, `jarvis-lattice.ts`, `jarvis-lattice-painter.ts` |
-| Neural background *(pending #1893)* | `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/`, `DESIGN.md` "One living neural background" |
+| Neural background | `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/`, `DESIGN.md` |
+| Opening layout | `apps/ios/Jarvis/JarvisOpeningView.swift` and `JarvisCore/Opening/JarvisOpening.swift` |
 | Dated design decisions | `DESIGN.md` (newest first; if two conflict, the newer wins), `docs/decisions.md` |
-| UI rules every builder follows | `.agents/skills/product-ui/SKILL.md`, `AGENTS.md` |
-| Approved images | [`opening-final-2026-11-14/`](opening-final-2026-11-14/README.md), [`cognitive-lattice-inventory.md`](cognitive-lattice-inventory.md), [`centred-stage/`](centred-stage/README.md) |
-| Notes glass direction *(pending #1899)* | `docs/ui/notes-subpages-2026-11-15/HANDOFF.md` |
+| UI rules every builder follows | `.agents/skills/product-ui/SKILL.md`, `.github/copilot-instructions.md` |
+| Screens and pending designs | [UI map](../../ui.md) |
 
 ## 10. Platform notes
 
@@ -290,3 +297,7 @@ Neural states *(pending #1893)*: `neural-background-2026-11-15/voice-states.png`
 - Where the web and iOS disagree, the newer decision wins. The web's `.primary-button` still uses a tonal fill (P14-07,
   18 Oct); the newer Notes direction (15 Nov) says neutral smoked glass with amber text. Follow the newer one.
 - A Windows widget has no Live Activity or Dynamic Island. Map them to the still orb for each phase, as iOS does.
+
+### Generated windows on iPhone
+
+Chat gives each generated visual a compact preview with a native expand button. Expand opens that saved visual full screen. Close returns to its position in the transcript. The app owns window sizing, title and navigation. Jarvis starts with the responsive chart, artwork or controls on a transparent page. Use `<main data-jarvis-document-root>` when a layout wrapper is needed. The native host keeps this wrapper transparent and borderless. Use colour, fills and depth within the content where they serve the visual. HTML may mark a repeated standalone report heading with `data-jarvis-standalone-title` so the native viewer displays the title once.

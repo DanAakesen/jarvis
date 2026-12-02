@@ -1,3 +1,4 @@
+import { createXSource } from './x.js';
 import type { ProactiveSource, SourceId } from '../types.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import type { TaskStore } from '../../factory/task-store.js';
@@ -10,7 +11,10 @@ import { createMailSource } from './mail.js';
 import { createNewsSource } from './news.js';
 import { createTodosSource } from './todos.js';
 import { createTravelSource } from './travel.js';
-import { createWeatherSource } from './weather.js';
+import { createDailyWeatherStore } from '../../database/pi-daily-weather.js';
+import { dailyWeatherSource } from './daily-weather.js';
+import { readTripForecast } from './weather.js';
+import { createLocationSource } from './location.js';
 
 type VaultClient = ReturnType<typeof createGitHubVaultClient>;
 
@@ -18,30 +22,26 @@ export interface SourceDependencies extends ContextDependencies {
   googleApiClient?: GoogleApiClient;
   vaultClient?: VaultClient;
   taskStore?: TaskStore;
+  xSource?: ProactiveSource;
   settingsStore?: SettingsStore;
 }
 
-const xSource: ProactiveSource = {
-  id: 'x',
-  label: 'X',
-  async read({ now }) {
-    return { source: 'x', state: 'unavailable', reason: 'no_provider', facts: [], observedAt: now.toISOString() };
-  },
-};
-
 export function buildSourceRegistry(dependencies: SourceDependencies): ProactiveSource[] {
+  const calendar = createCalendarSource(dependencies.googleApiClient);
   const sources: ProactiveSource[] = [
-    createCalendarSource(dependencies.googleApiClient),
+    calendar,
     createFactorySource(dependencies.taskStore),
     createMailSource(dependencies.googleApiClient),
     createNewsSource(),
     createTodosSource(dependencies.vaultClient, true),
     createTravelSource(dependencies.googleApiClient),
-    createWeatherSource(dependencies.settingsStore),
+    dailyWeatherSource(dependencies.pool && dependencies.ownerObjectId
+      ? createDailyWeatherStore(dependencies.pool, dependencies.ownerObjectId) : undefined, readTripForecast, calendar),
+    createLocationSource(dependencies.settingsStore),
   ];
   sources.push(...createContextSources(dependencies));
   sources.sort((left, right) => left.id.localeCompare(right.id));
-  sources.push(xSource);
+  sources.push(dependencies.xSource ?? createXSource());
   return sources;
 }
 

@@ -1,10 +1,11 @@
 import AVFoundation
 import Foundation
 import JarvisCore
+import OSLog
 
 final class VoiceAudioEngine: @unchecked Sendable {
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
         sampleRate: Double(VoiceAudioFormat.sampleRate),
@@ -16,11 +17,64 @@ final class VoiceAudioEngine: @unchecked Sendable {
     private var captureContinuation: AsyncStream<Data>.Continuation?
     private var captureDropped = false
     private var captureDropCount = 0
-    private var playbackProgress: [String: PlaybackProgress] = [:]
+    private var playbackLedger = VoicePlaybackLedger()
     private var playbackFinished: (@Sendable (String, Bool) -> Void)?
+    private var playbackActivityChanged: (@Sendable () -> Void)?
+    var isPlayingSpeech: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return playbackLedger.isPlayingSpeech
+    }
     private var hasCaptureTap = false
     private var hasPlaybackGraph = false
     private var ownsActiveSession = false
+    private let controlLock = NSLock()
+    private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchAudio")
+    private var stats = CaptureStats()
+    private var activeMode: AVAudioSession.Mode = .voiceChat
+    private var activeTolerateDrops = false
+    private var silenceRecovered = false
+    private var generation = WatchCaptureGeneration()
+    private var monoFormat: AVAudioFormat?
+    private var monoScratch: AVAudioPCMBuffer?
+    #if os(watchOS)
+    private var captureRoute: Route?
+    private var requestsVoiceProcessing = false
+    private var pcmBufferCount = 0
+
+    var convertedBuffers: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pcmBufferCount
+    }
+
+    var isVoiceProcessingEnabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stats.voiceProcessing
+    }
+
+    private struct Route: Equatable {
+        let inputs: [String]
+        let outputs: [String]
+
+        init() {
+            // The converter follows the actual buffer format. Session rate and channel count can settle after start.
+            let route = AVAudioSession.sharedInstance().currentRoute
+            inputs = route.inputs.map(\.uid)
+            outputs = route.outputs.map(\.uid)
+        }
+    }
+    #endif
+
+    /// What the microphone tap actually delivered, measured before any conversion.
+    struct CaptureStats {
+        var buffers = 0
+        var channels = 0
+        var sampleRate = 0.0
+        var peak: Float = 0
+        var voiceProcessing = false
+    }
 
     static func requestMicrophonePermission() async -> Bool {
         await withCheckedContinuation { continuation in
@@ -28,10 +82,70 @@ final class VoiceAudioEngine: @unchecked Sendable {
         }
     }
 
-    func startCapture(tolerateDrops: Bool = false) throws -> AsyncStream<Data> {
+    /// `mode` is tried first. With `alternateMode`, a microphone that delivers exact digital silence for the first
+    /// seconds is restarted once in that mode, because a session mode can leave the input dead without any error.
+    func startCapture(
+        tolerateDrops: Bool = false, mode: AVAudioSession.Mode = .voiceChat, alternateMode: AVAudioSession.Mode? = nil,
+        useVoiceProcessing: Bool = false
+    ) throws -> AsyncStream<Data> {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        let token = generation.begin()
+        let stream = AsyncStream<Data>(bufferingPolicy: tolerateDrops ? .bufferingNewest(16) : .bufferingOldest(16)) { continuation in
+            lock.lock()
+            captureDropped = false
+            captureDropCount = 0
+            captureContinuation = continuation
+            stats = CaptureStats()
+            silenceRecovered = false
+            lock.unlock()
+        }
+        activeTolerateDrops = tolerateDrops
+        #if os(watchOS)
+        requestsVoiceProcessing = useVoiceProcessing
+        #endif
+        do {
+            try attachInput(mode: mode)
+        } catch {
+            generation.end()
+            lock.lock()
+            captureContinuation?.finish()
+            captureContinuation = nil
+            lock.unlock()
+            throw error
+        }
+        if let alternateMode { scheduleSilenceCheck(alternate: alternateMode, token: token) }
+        return stream
+    }
+
+    /// Session, graph, tap and engine start. Shared by the first start and the silence recovery, which keeps the
+    /// consumer's stream: it only ever sees audio, never the restart.
+    private func attachInput(mode: AVAudioSession.Mode, configureAudioSession: Bool = true) throws {
         // Activating playAndRecord can change the hardware route on first use.
         // Build the graph only after that, rather than against the previous session.
-        try configureSession()
+        if configureAudioSession { try configureSession(mode: mode) }
+        #if os(watchOS)
+        guard AVAudioSession.sharedInstance().isInputAvailable else { throw VoiceAudioEngineError.captureUnavailable }
+        if requestsVoiceProcessing && mode == .voiceChat {
+            // Switch the stopped I/O graph before connecting the speaker or negotiating the microphone format.
+            try engine.inputNode.setVoiceProcessingEnabled(true)
+        }
+        #elseif os(iOS)
+        if mode == .voiceChat && !engine.inputNode.isVoiceProcessingEnabled {
+            // Chat mode without Voice I/O lowers the system playback level.
+            do {
+                try engine.inputNode.setVoiceProcessingEnabled(true)
+            } catch {
+                log.notice("Voice processing unavailable; continuing on the current audio route")
+            }
+        }
+        // Voice I/O can renegotiate the route. Pick speaker only at call start on the bare handset.
+        let session = AVAudioSession.sharedInstance()
+        if configureAudioSession && session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+            do { try session.overrideOutputAudioPort(.speaker) }
+            catch { log.notice("Built-in speaker override unavailable; using the active call route") }
+        }
+        #endif
         if !hasPlaybackGraph {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: targetFormat)
@@ -39,22 +153,33 @@ final class VoiceAudioEngine: @unchecked Sendable {
         }
         let input = engine.inputNode
         let inputFormat = input.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
-              let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw VoiceAudioEngineError.captureUnavailable
         }
-        self.converter = converter
-        let stream = AsyncStream<Data>(bufferingPolicy: tolerateDrops ? .bufferingNewest(16) : .bufferingOldest(16)) { continuation in
-            lock.lock()
-            captureDropped = false
-            captureDropCount = 0
-            captureContinuation = continuation
-            lock.unlock()
+        #if os(watchOS)
+        let converter: AVAudioConverter? = nil
+        #else
+        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            throw VoiceAudioEngineError.captureUnavailable
         }
-        input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
-            guard let self, let data = self.convert(buffer) else { return }
+        #endif
+        lock.lock()
+        activeMode = mode
+        self.converter = converter
+        stats = CaptureStats()
+        stats.voiceProcessing = input.isVoiceProcessingEnabled
+        lock.unlock()
+        // Use the negotiated format. A route change can change the hardware sample rate.
+        input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { [weak self] buffer, _ in
+            guard let self else { return }
+            self.measure(buffer)
+            guard let data = self.convert(buffer) else { return }
             self.lock.lock()
             let continuation = self.captureContinuation
+            let tolerate = self.activeTolerateDrops
+            #if os(watchOS)
+            if continuation != nil, !data.isEmpty { self.pcmBufferCount += 1 }
+            #endif
             self.lock.unlock()
             #if os(watchOS)
             if let result = continuation?.yield(data), case .dropped = result {
@@ -62,7 +187,7 @@ final class VoiceAudioEngine: @unchecked Sendable {
                 self.captureDropped = true
                 self.captureDropCount += 1
                 self.lock.unlock()
-                if !tolerateDrops { continuation?.finish() }
+                if !tolerate { continuation?.finish() }
             }
             #else
             continuation?.yield(data)
@@ -75,13 +200,153 @@ final class VoiceAudioEngine: @unchecked Sendable {
         } catch {
             input.removeTap(onBus: 0)
             hasCaptureTap = false
+            throw error
+        }
+        #if os(watchOS)
+        captureRoute = Route()
+        #endif
+        log.info("Capture started: \(self.sessionDescription(inputFormat: inputFormat), privacy: .public)")
+    }
+
+    #if os(watchOS)
+    var capturedBuffers: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stats.buffers
+    }
+
+    func needsRouteRecovery(changedEngine: AVAudioEngine? = nil, buffersBeforeSettling: Int? = nil) -> Bool {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        if let changedEngine, changedEngine !== engine { return false }
+        guard hasCaptureTap else { return false }
+        guard engine.isRunning else { return true }
+        let route = Route()
+        guard captureRoute != route else { return false }
+        // watchOS may finish assigning its speaker after the microphone tap is already delivering.
+        if let buffersBeforeSettling, capturedBuffers > buffersBeforeSettling,
+           !route.inputs.isEmpty, !route.outputs.isEmpty {
+            captureRoute = route
+            return false
+        }
+        return true
+    }
+
+    func recoverRoute(attempt: Int, usePlainAudio: Bool = false, forceRestart: Bool = false) throws {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard forceRestart || !engine.isRunning || captureRoute != Route() else { return }
+        if attempt > 1 || usePlainAudio { requestsVoiceProcessing = false }
+        // First rebuild against the route the OS has just activated. Reapplying the session
+        // category here can cause another route-change notification during startup.
+        let mode: AVAudioSession.Mode = attempt >= 3 || usePlainAudio ? .default : activeMode
+        try restartInput(mode: mode, configureAudioSession: attempt > 1 || mode != activeMode)
+    }
+
+    #endif
+
+    private func replaceGraph() {
+        // An engine configuration change can leave the old nodes connected in the old hardware format.
+        engine = AVAudioEngine()
+        player = AVAudioPlayerNode()
+        hasPlaybackGraph = false
+        #if os(watchOS)
+        captureRoute = nil
+        #endif
+    }
+
+    #if os(iOS)
+    /// A headset change can stop the graph. Keep the capture stream and the owner's chosen output.
+    func resumeAfterConfigurationChange(_ changedEngine: AVAudioEngine) throws {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard changedEngine === engine, ownsActiveSession, hasCaptureTap, !engine.isRunning else { return }
+        stopCaptureGraph()
+        drainPlayback()
+        replaceGraph()
+        try attachInput(mode: activeMode, configureAudioSession: false)
+    }
+    #endif
+
+    private func stopCaptureGraph() {
+        if hasCaptureTap {
+            engine.inputNode.removeTap(onBus: 0)
+            hasCaptureTap = false
+        }
+        engine.stop()
+    }
+
+    private func restartInput(mode: AVAudioSession.Mode, configureAudioSession: Bool = true) throws {
+        stopCaptureGraph()
+        #if os(watchOS)
+        drainPlayback()
+        replaceGraph()
+        #endif
+        try attachInput(mode: mode, configureAudioSession: configureAudioSession)
+    }
+
+    private func measure(_ buffer: AVAudioPCMBuffer) {
+        var peak: Float = 0
+        if let channels = buffer.floatChannelData {
+            for channel in 0..<Int(buffer.format.channelCount) {
+                for frame in 0..<Int(buffer.frameLength) { peak = max(peak, abs(channels[channel][frame])) }
+            }
+        }
+        lock.lock()
+        stats.buffers += 1
+        stats.channels = Int(buffer.format.channelCount)
+        stats.sampleRate = buffer.format.sampleRate
+        stats.peak = max(stats.peak, peak)
+        lock.unlock()
+    }
+
+    /// Facts for the log and for an honest silence message: where the signal was lost, never audio or text.
+    var captureSummary: String {
+        lock.lock()
+        let value = stats
+        let mode = activeMode
+        let recovered = silenceRecovered
+        lock.unlock()
+        return "mode=\(mode.rawValue) voice_processing=\(value.voiceProcessing) buffers=\(value.buffers) input_channels=\(value.channels) input_rate=\(Int(value.sampleRate)) input_peak=\(String(format: "%.5f", value.peak)) recovered=\(recovered)"
+    }
+
+    private func sessionDescription(inputFormat: AVAudioFormat) -> String {
+        let session = AVAudioSession.sharedInstance()
+        let inputs = session.currentRoute.inputs.map { "\($0.portType.rawValue)" }.joined(separator: ",")
+        let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let permission = AVAudioApplication.shared.recordPermission
+        return "category=\(session.category.rawValue) mode=\(session.mode.rawValue) input_available=\(session.isInputAvailable) route_inputs=[\(inputs)] route_outputs=[\(outputs)] output_volume=\(session.outputVolume) voice_processing=\(engine.inputNode.isVoiceProcessingEnabled) hw_rate=\(Int(session.sampleRate)) format_channels=\(inputFormat.channelCount) format_rate=\(Int(inputFormat.sampleRate)) permission=\(permission.rawValue)"
+    }
+
+    private func scheduleSilenceCheck(alternate: AVAudioSession.Mode, token: WatchCaptureGeneration.Token) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.recoverIfSilent(alternate: alternate, token: token)
+        }
+    }
+
+    private func recoverIfSilent(alternate: AVAudioSession.Mode, token: WatchCaptureGeneration.Token) {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        // A stop or a newer capture owns the engine now; this check belongs to a capture that no longer exists.
+        guard generation.isCurrent(token) else { return }
+        lock.lock()
+        let live = captureContinuation != nil
+        let silent = stats.peak < 0.000_001
+        let processedSilence = stats.buffers > 0 && stats.voiceProcessing
+        let already = silenceRecovered
+        lock.unlock()
+        guard live, hasCaptureTap, silent, !processedSilence, !already, activeMode != alternate else { return }
+        log.error("Microphone delivered no signal in mode \(self.activeMode.rawValue, privacy: .public): \(self.captureSummary, privacy: .public). Restarting in \(alternate.rawValue, privacy: .public)")
+        lock.lock(); silenceRecovered = true; lock.unlock()
+        do { try restartInput(mode: alternate) }
+        catch {
+            log.error("Microphone restart failed: \(String(describing: error), privacy: .public)")
+            generation.end()
             lock.lock()
             captureContinuation?.finish()
             captureContinuation = nil
             lock.unlock()
-            throw error
         }
-        return stream
     }
 
     var didDropCapture: Bool {
@@ -96,13 +361,19 @@ final class VoiceAudioEngine: @unchecked Sendable {
         return captureDropCount
     }
 
-    func setPlaybackFinishedHandler(_ handler: @escaping @Sendable (String, Bool) -> Void) {
+    func setPlaybackFinishedHandler(activityChanged: (@Sendable () -> Void)? = nil, _ handler: @escaping @Sendable (String, Bool) -> Void) {
         lock.lock()
+        playbackActivityChanged = activityChanged
         playbackFinished = handler
         lock.unlock()
     }
 
     func enqueuePlayback(_ base64: String, responseID: String?) throws {
+        #if os(watchOS)
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        #endif
+        guard engine.isRunning else { return }
         let bytes = try VoiceAudioCodec.decodePCM16(base64)
         let frameCount = AVAudioFrameCount(bytes.count / MemoryLayout<Int16>.size)
         guard let buffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCount),
@@ -110,82 +381,126 @@ final class VoiceAudioEngine: @unchecked Sendable {
             throw VoiceAudioEngineError.playbackUnavailable
         }
         buffer.frameLength = frameCount
+        var peak: UInt16 = 0
         for frame in 0..<Int(frameCount) {
             let offset = frame * 2
             let sample = UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
-            channel[frame] = Float(Int16(bitPattern: sample)) / Float(Int16.max)
+            let pcm = Int16(bitPattern: sample)
+            peak = max(peak, pcm.magnitude)
+            channel[frame] = Float(pcm) / Float(Int16.max)
         }
-        if let responseID {
+        let sequence = responseID.map { responseID in
             lock.lock()
-            var progress = playbackProgress[responseID, default: PlaybackProgress()]
-            progress.pending += 1
-            progress.scheduled = true
-            playbackProgress[responseID] = progress
-            lock.unlock()
+            defer { lock.unlock() }
+            // Ignore digital silence and near-silent PCM below about -60 dBFS for the Speaking indicator.
+            return playbackLedger.bufferScheduled(responseID: responseID, containsSpeech: peak > 32)
         }
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            guard let self, let responseID else { return }
-            self.bufferPlayed(responseID)
+            if let sequence { self?.bufferPlayed(sequence) }
         }
         if !player.isPlaying { player.play() }
     }
 
     func finishPlayback(responseID: String?) {
         guard let responseID else { return }
-        var handler: (@Sendable (String, Bool) -> Void)?
         lock.lock()
-        var progress = playbackProgress[responseID, default: PlaybackProgress()]
-        progress.finished = true
-        if progress.pending == 0 {
-            playbackProgress.removeValue(forKey: responseID)
-            handler = playbackFinished
-        } else {
-            playbackProgress[responseID] = progress
-        }
+        let receipt = playbackLedger.responseFinished(responseID: responseID)
+        let handler = playbackFinished
         lock.unlock()
-        handler?(responseID, progress.scheduled)
+        if let receipt { handler?(receipt.responseID, receipt.audible) }
     }
 
+    /// Silences everything queued. Each response it held is reported as over, so a response that had finished
+    /// but was still draining does not keep the session on Speaking.
     func stopPlayback() {
-        player.stop()
+        #if os(watchOS)
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        #endif
+        drainPlayback()
+    }
+
+    private func drainPlayback() {
+        if hasPlaybackGraph { player.stop() }
         lock.lock()
-        playbackProgress.removeAll()
+        let changed = playbackLedger.isPlayingSpeech ? playbackActivityChanged : nil
+        let receipts = playbackLedger.playbackStopped()
+        let handler = playbackFinished
         lock.unlock()
+        changed?()
+        for receipt in receipts { handler?(receipt.responseID, receipt.audible) }
     }
 
     func stop() {
-        if hasCaptureTap {
-            engine.inputNode.removeTap(onBus: 0)
-            hasCaptureTap = false
-        }
-        engine.stop()
-        player.stop()
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        generation.end()
+        stopCaptureGraph()
+        if hasPlaybackGraph { player.stop() }
         lock.lock()
         captureContinuation?.finish()
         captureContinuation = nil
-        playbackProgress.removeAll()
+        _ = playbackLedger.playbackStopped()
         playbackFinished = nil
+        playbackActivityChanged = nil
         converter = nil
         lock.unlock()
         if ownsActiveSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
             ownsActiveSession = false
         }
+        #if os(watchOS)
+        replaceGraph()
+        #endif
     }
 
-    private func configureSession() throws {
+    private func configureSession(mode: AVAudioSession.Mode) throws {
         let session = AVAudioSession.sharedInstance()
         #if os(watchOS)
-        try session.setCategory(.playAndRecord, mode: .voiceChat)
+        try session.setCategory(.playAndRecord, mode: mode)
         #else
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+        try session.setCategory(.playAndRecord, mode: mode, options: [.allowBluetoothHFP])
         #endif
         try session.setActive(true)
         ownsActiveSession = true
     }
 
-    private func convert(_ input: AVAudioPCMBuffer) -> Data? {
-        guard let converter,
+    // Hardware formats can change after the engine starts (route or voice-processing changes); convert from the buffer's real format.
+    private func captureConverter(for format: AVAudioFormat) -> AVAudioConverter? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard captureContinuation != nil else { return nil }
+        if let converter, converter.inputFormat == format { return converter }
+        converter = AVAudioConverter(from: format, to: targetFormat)
+        return converter
+    }
+
+    /// watchOS: fold several microphone channels to mono explicitly (see `WatchMonoMixer`).
+    private func monoMixed(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+        #if os(watchOS)
+        guard input.format.channelCount > 1, !input.format.isInterleaved,
+              input.format.commonFormat == .pcmFormatFloat32, let source = input.floatChannelData else { return input }
+        if monoFormat?.sampleRate != input.format.sampleRate {
+            monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: input.format.sampleRate, channels: 1, interleaved: false)
+            monoScratch = nil
+        }
+        guard let monoFormat else { return input }
+        if monoScratch == nil || monoScratch!.frameCapacity < input.frameLength {
+            monoScratch = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: max(input.frameCapacity, input.frameLength))
+        }
+        guard let scratch = monoScratch, let destination = scratch.floatChannelData?[0] else { return input }
+        let channels = (0..<Int(input.format.channelCount)).map { UnsafePointer(source[$0]) }
+        WatchMonoMixer.mix(channels: channels, frames: Int(input.frameLength), into: destination)
+        scratch.frameLength = input.frameLength
+        return scratch
+        #else
+        return input
+        #endif
+    }
+
+    private func convert(_ capture: AVAudioPCMBuffer) -> Data? {
+        let input = monoMixed(capture)
+        guard let converter = captureConverter(for: input.format),
               let output = AVAudioPCMBuffer(
                 pcmFormat: targetFormat,
                 frameCapacity: AVAudioFrameCount(
@@ -219,28 +534,15 @@ final class VoiceAudioEngine: @unchecked Sendable {
         return data
     }
 
-    private func bufferPlayed(_ responseID: String) {
-        var handler: (@Sendable (String, Bool) -> Void)?
+    private func bufferPlayed(_ sequence: Int) {
         lock.lock()
-        guard var progress = playbackProgress[responseID] else {
-            lock.unlock()
-            return
-        }
-        progress.pending = max(0, progress.pending - 1)
-        if progress.finished && progress.pending == 0 {
-            playbackProgress.removeValue(forKey: responseID)
-            handler = playbackFinished
-        } else {
-            playbackProgress[responseID] = progress
-        }
+        let wasPlayingSpeech = playbackLedger.isPlayingSpeech
+        let receipts = playbackLedger.bufferPlayed(sequence)
+        let changed = wasPlayingSpeech != playbackLedger.isPlayingSpeech ? playbackActivityChanged : nil
+        let handler = playbackFinished
         lock.unlock()
-        handler?(responseID, progress.scheduled)
-    }
-
-    private struct PlaybackProgress {
-        var pending = 0
-        var finished = false
-        var scheduled = false
+        changed?()
+        for receipt in receipts { handler?(receipt.responseID, receipt.audible) }
     }
 }
 

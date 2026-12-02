@@ -18,6 +18,9 @@ public final class JarvisChatClient: Sendable {
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ]
+    /// The server stops a reply's progress frames at 1 MiB but always sends `done`, which carries the saved reply (its text came
+    /// through those frames, plus at most 8 blocks of 64 KiB). Reading stops only well above both, so a saved reply is never failed for its size.
+    private static let maximumStreamBytes = 4 * 1024 * 1024
 
     private let client: JarvisClient
     private let reattachPolicy: ReattachPolicy
@@ -33,6 +36,18 @@ public final class JarvisChatClient: Sendable {
         self.clock = clock
     }
 
+    public func sharedDraft() async throws -> SharedChatDraftSnapshot {
+        let response = try await client.performAuthenticatedRequest(method: .get, path: ["conversation", "draft"], idempotent: true)
+        return try JSONDecoder().decode(SharedChatDraftSnapshot.self, from: response.body)
+    }
+
+    public func saveDraft(_ text: String, expectedRevision: Int) async throws -> (applied: Bool, draft: SharedChatDraftSnapshot) {
+        struct Edit: Encodable { let text: String; let expectedRevision: Int }
+        let response = try await client.performAuthenticatedRequest(method: .put, path: ["conversation", "draft"],
+            body: try encode(Edit(text: text, expectedRevision: expectedRevision)), idempotent: true, additionalSuccessStatuses: [409])
+        return (response.statusCode == 200, try JSONDecoder().decode(SharedChatDraftSnapshot.self, from: response.body))
+    }
+
     public func runtimeTestAvailability() async throws -> ChatRuntimeAvailability {
         let response = try await client.performAuthenticatedRequest(
             method: .get, path: ["conversation", "runtime-tests"], idempotent: true
@@ -44,46 +59,7 @@ public final class JarvisChatClient: Sendable {
         return availability
     }
 
-    /// TEST-ONLY: live PI engine status for the settings test switch.
-    public func piStatus() async throws -> PiStatus {
-        let response = try await client.performAuthenticatedRequest(
-            method: .get, path: ["pi", "status"], idempotent: true
-        )
-        guard response.statusCode == 200,
-              let status = try? JSONDecoder().decode(PiStatus.self, from: response.body) else {
-            throw JarvisChatClientError.invalidResponse
-        }
-        return status
-    }
-
-    /// TEST-ONLY: the PI brain's status for the settings test switch.
-    public func piBrainStatus() async throws -> PiBrainStatus {
-        let response = try await client.performAuthenticatedRequest(
-            method: .get, path: ["pi", "brain"], idempotent: true
-        )
-        guard response.statusCode == 200,
-              let status = try? JSONDecoder().decode(PiBrainStatus.self, from: response.body) else {
-            throw JarvisChatClientError.invalidResponse
-        }
-        return status
-    }
-
-    /// TEST-ONLY: turns the PI brain on or off. Saved on the backend, so it applies to every device.
-    public func setPiBrain(enabled: Bool) async throws -> PiBrainStatus {
-        let response = try await client.performAuthenticatedRequest(
-            method: .put,
-            path: ["pi", "brain"],
-            body: try encode(PiBrainSwitchBody(enabled: enabled)),
-            idempotent: true
-        )
-        guard response.statusCode == 200,
-              let status = try? JSONDecoder().decode(PiBrainStatus.self, from: response.body) else {
-            throw JarvisChatClientError.invalidResponse
-        }
-        return status
-    }
-
-    /// TEST-ONLY: primes the PI conversation. It costs money when it actually warms, so it is never retried.
+    /// Primes the PI conversation. It costs money when it actually warms, so it is never retried.
     /// A 503 with a body throws `serverEvent` carrying the server's code and message.
     public func piWarm() async throws -> PiWarmResult {
         let response = try await client.performAuthenticatedRequest(
@@ -128,7 +104,7 @@ public final class JarvisChatClient: Sendable {
         attachmentIds: [String] = [],
         screenContext: String? = nil,
         visualContext: ChatVisualContext? = nil,
-        engine: ChatEngine? = nil
+        draftRevision: Int? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -138,7 +114,7 @@ public final class JarvisChatClient: Sendable {
             attachmentIds: attachmentIds.isEmpty ? nil : attachmentIds,
             screenContext: screenContext,
             visualContext: visualContext,
-            engine: engine == .pi ? .pi : nil
+            draftRevision: draftRevision
         ))
         let response = try await client.performChatStream(
             method: .post,
@@ -207,14 +183,15 @@ public final class JarvisChatClient: Sendable {
     /// Adds a follow-up message to the turn that is still running, so the user can steer it mid-answer.
     /// Returns the persisted message so the optimistic row can be replaced by identity.
     /// A nil result means no turn is active any more; it does not resubmit the text.
-    public func steerTurn(sessionId: String, text: String) async throws -> ChatMessage? {
+    public func steerTurn(sessionId: String, text: String, turnId: String? = nil, draftRevision: Int? = nil) async throws -> ChatMessage? {
         guard Self.validID(sessionId) else { throw JarvisChatClientError.invalidResponse }
         try validateTurn(text: text, attachmentIds: [], screenContext: nil)
         do {
             let response = try await client.performAuthenticatedRequest(
                 method: .post,
                 path: ["conversation", "sessions", sessionId, "steer"],
-                body: try encode(SteerTurnRequest(text: text)),
+                headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
+                body: try encode(SteerTurnRequest(draftRevision: draftRevision, text: text)),
                 idempotent: false
             )
             guard response.statusCode == 202 else { throw JarvisChatClientError.invalidResponse }
@@ -237,11 +214,10 @@ public final class JarvisChatClient: Sendable {
                 idempotent: false
             )
             guard response.statusCode == 200,
-                  let result = try? JSONDecoder().decode(CancelTurnResponse.self, from: response.body),
-                  result.cancelled else {
+                  let result = try? JSONDecoder().decode(CancelTurnResponse.self, from: response.body) else {
                 throw JarvisChatClientError.invalidResponse
             }
-            return true
+            return result.cancelled
         } catch let error as JarvisClientError {
             if case .httpStatus(404) = error { return false }
             throw error
@@ -394,7 +370,7 @@ public final class JarvisChatClient: Sendable {
                             for try await chunk in response.body {
                                 try Task.checkCancellation()
                                 receivedBytes += chunk.count
-                                guard receivedBytes <= 1024 * 1024 else {
+                                guard receivedBytes <= Self.maximumStreamBytes else {
                                     throw JarvisChatClientError.responseTooLarge
                                 }
                                 for event in parser.append(chunk) {
@@ -536,8 +512,14 @@ public final class JarvisChatClient: Sendable {
                 throw JarvisChatClientError.invalidResponse
             }
             return .foodInvitation(invitation)
+        case "continued":
+            return .continued(try decodeMessage(data, expectedRole: .jarvis, sessionId: sessionId))
         case "interrupted":
             return .interrupted(try decodeMessage(data, expectedRole: .jarvis, sessionId: sessionId))
+        case "superseded":
+            let payload = try JSONDecoder().decode(SupersededPayload.self, from: data)
+            guard validID(payload.messageId) else { throw JarvisChatClientError.invalidResponse }
+            return .superseded(messageID: payload.messageId)
         case "done":
             return .done(try decodeMessage(data, expectedRole: .jarvis, sessionId: sessionId))
         case "error":
@@ -624,7 +606,7 @@ private struct SendTurnRequest: Encodable {
     let attachmentIds: [String]?
     let screenContext: String?
     let visualContext: ChatVisualContext?
-    let engine: ChatEngine?
+    let draftRevision: Int?
 }
 
 private struct PiFailureBody: Decodable {
@@ -633,6 +615,7 @@ private struct PiFailureBody: Decodable {
 }
 
 private struct SteerTurnRequest: Encodable {
+    let draftRevision: Int?
     let text: String
 }
 
@@ -646,4 +629,8 @@ private struct CancelTurnResponse: Decodable {
 
 private struct TextPayload: Decodable {
     let text: String
+}
+
+private struct SupersededPayload: Decodable {
+    let messageId: String
 }

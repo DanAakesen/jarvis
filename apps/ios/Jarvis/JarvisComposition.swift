@@ -7,6 +7,7 @@ enum JarvisCompositionError: Error {
 
 extension Notification.Name {
     static let jarvisSignInRequired = Notification.Name("JarvisSignInRequired")
+    static let jarvisAccountAccessChanged = Notification.Name("JarvisAccountAccessChanged")
     static let jarvisSessionRevoked = Notification.Name("JarvisSessionRevoked")
 }
 
@@ -16,25 +17,24 @@ struct JarvisUnavailableAccessTokenProvider: AccessTokenProvider {
     }
 
     func requestSignIn() async {
-        NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
+        await MainActor.run {
+            JarvisComposition.setAccountAccessSuspended(true)
+            NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
+        }
     }
 }
 
 enum JarvisComposition {
-    static func makeWebAppURL(bundle: Bundle = .main) -> URL? {
-        guard let value = bundle.object(forInfoDictionaryKey: "JARVIS_WEB_APP_URL") as? String,
-              var components = URLComponents(string: value),
-              components.scheme?.lowercased() == "https",
-              components.host != nil,
-              components.user == nil,
-              components.password == nil,
-              components.query == nil,
-              components.fragment == nil,
-              components.path.isEmpty || components.path == "/" else {
-            return nil
+    @MainActor private(set) static var accountAccessSuspended = false
+
+    @MainActor static func setAccountAccessSuspended(_ suspended: Bool) {
+        if suspended && accountAccessSuspended { return }
+        accountAccessSuspended = suspended
+        if suspended {
+            JarvisWidgetSnapshotPublisher.shared.invalidate()
+            CarScheduleActivityAttributes.clearActivities()
         }
-        components.path = ""
-        return components.url
+        NotificationCenter.default.post(name: .jarvisAccountAccessChanged, object: nil)
     }
 
     static func makeClient(

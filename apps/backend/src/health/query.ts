@@ -10,6 +10,7 @@ import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { AuthenticationDenied } from '../auth/verify.js';
 import { resolveHealthBrowserOwner, resolveHealthOwner } from './owner.js';
 import { HealthReadModel } from './health/read-model.js';
+import type { ReadMealLog } from './routes/meal-log.js';
 import { healthDefinitions } from './health/persistence.js';
 import { SqlHealthProcessor } from './health/processor.js';
 import { NutritionStore } from './nutrition/store.js';
@@ -238,7 +239,7 @@ export type HealthFoodLookup = (input: readonly LookupComponent[], request: Fast
 
 /** Explicit inactive composition: no timer, automatic provider request, route or production registration. */
 export interface HealthGymVault {
-  readonly vault: Pick<ReturnType<typeof createGitHubVaultClient>, 'read' | 'write'>;
+  readonly vault: Pick<ReturnType<typeof createGitHubVaultClient>, 'read' | 'write' | 'tree'>;
   readonly logger?: GymSyncLogger;
 }
 
@@ -286,9 +287,18 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
     : undefined;
   return {
     query: new HealthQueryService(readers, now), changes, trainingTargets, lifts, workouts, deviceSync,
+    mealLog: (request: FastifyRequest, range: Parameters<ReadMealLog>[1], signal: AbortSignal) => {
+      checkOwner(request);
+      return HealthReadModel.forRequest(pool, request).mealLog(range, signal);
+    },
+    dashboardHistory: (request: FastifyRequest, kind: Parameters<HealthReadModel['dashboardHistory']>[0], signal: AbortSignal) => {
+      checkOwner(request);
+      return HealthReadModel.forRequest(pool, request).dashboardHistory(kind, signal);
+    },
     gymTools: {
       lifts: (request: FastifyRequest) => { checkOwner(request); return LiftEntriesStore.forConversation(pool, request, changes, gymSync); },
       workouts: (request: FastifyRequest) => { checkOwner(request); return WorkoutEntriesStore.forConversation(pool, request, changes, gymSync); },
+      ...(gymVault ? { phoneNotes: gymVault.vault } : {}),
     },
     ...(gymSync ? { retryGymVault: (signal: AbortSignal) => gymSync.retryPending(signal) } : {}),
     health: (request: FastifyRequest) => { checkOwner(request); return readers.health(request); },
@@ -299,13 +309,15 @@ export function createHealthData(pool: sql.ConnectionPool, owner: string, now: (
   };
 }
 export interface HealthData {
-  liftCaptureModel?: ApprovalModelPort;
+  mealLog?: ReadMealLog;
+  dashboardHistory?: (request: FastifyRequest, kind: Parameters<HealthReadModel['dashboardHistory']>[0], signal: AbortSignal) => Promise<unknown>;
+  healthTextModel?: ApprovalModelPort;
   query: Pick<HealthQueryService, 'query'>;
   changes: HealthChanges;
   trainingTargets?: TrainingTargetsAccess;
   lifts?: LiftEntriesAccess;
   workouts?: WorkoutEntriesAccess;
-  gymTools?: { lifts: LiftEntriesAccess; workouts: WorkoutEntriesAccess };
+  gymTools?: { lifts: LiftEntriesAccess; workouts: WorkoutEntriesAccess; phoneNotes?: Pick<HealthGymVault['vault'], 'tree' | 'read'> };
   deviceSync?: DeviceSyncAccess;
   retryGymVault?: (signal: AbortSignal) => Promise<{ synced: number; pending: number }>;
   health?: (request: FastifyRequest) => Pick<HealthReadModel, 'history' | 'sync'>;

@@ -3,7 +3,7 @@ import { loadAuthConfig, type AuthConfig } from './auth/config.js';
 import { ConfigurationError } from './configuration-error.js';
 import { loadBackendLogsConfig, type BackendLogsConfig } from './operations/backend-logs.js';
 import { loadBackendLogProbeConfig, type BackendLogProbeConfig } from './operations/backend-log-authorization.js';
-import { normalizeFoundryProjectEndpoint, normalizeVoiceLiveEndpoint } from './voice/relay.js';
+import { JARVIS_VOICE_AGENT_NAME, normalizeFoundryProjectEndpoint } from './voice/live-protocol.js';
 export { ConfigurationError } from './configuration-error.js';
 
 export interface BackendConfig {
@@ -14,7 +14,7 @@ export interface BackendConfig {
   backendLogs?: BackendLogsConfig;
   backendLogProbe?: BackendLogProbeConfig;
   keyVaultUri?: string;
-  voiceLiveEndpoint?: string;
+  foundryVoiceAgentName?: string;
   foundryEndpoints?: {
     admin: string;
     runtime: string;
@@ -26,13 +26,14 @@ export interface BackendConfig {
   foundryChatAgentName?: string;
   foundryCopilot?: { agentName: string; version: string; fingerprint: string };
   foundryCopilotPolicyCompatibility?: string;
-  /** PI chat engine (managed Copilot-harness agent). Present only when its agent name and MCP secret are both set; test-selector only. */
-  pi?: { agentName: string; mcpSecret: string; monthlyCapDkk: number };
+  /** PI chat engine (managed Copilot-harness agent). Present only when its agent name and MCP secret are both set. */
+  pi?: { agentName: string; mcpSecret: string; monthlyCapDkk: number; githubToken?: string; azureMcp?: { url: string; clientId: string } };
   foundryProjectEndpoint?: string;
   foundryMemoryEmbeddingDeploymentName?: string;
   codexToolModel: string;
   githubAppId?: string;
   googleTimeZone?: string;
+  xBearerToken?: string;
   monthlyBudgetResourceId?: string;
   pushEnabled: boolean;
   proactiveEnabled: boolean;
@@ -130,15 +131,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     }
   }
 
-  let voiceLiveEndpoint: string | undefined;
-  if (env.VOICE_LIVE_ENDPOINT !== undefined) {
-    try {
-      voiceLiveEndpoint = normalizeVoiceLiveEndpoint(env.VOICE_LIVE_ENDPOINT.trim());
-    } catch {
-      throw new ConfigurationError('VOICE_LIVE_ENDPOINT must be a secure Azure Voice Live WebSocket URL');
-    }
-  }
-
   let foundryProjectEndpoint: string | undefined;
   if (env.FOUNDRY_PROJECT_ENDPOINT !== undefined) {
     try {
@@ -153,6 +145,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   }
   if (foundryChatAgentName !== undefined && foundryProjectEndpoint === undefined) {
     throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_CHAT_AGENT_NAME is configured');
+  }
+  const foundryVoiceAgentName = env.JARVIS_VOICE_AGENT_NAME || undefined;
+  if (foundryVoiceAgentName !== undefined && foundryVoiceAgentName !== JARVIS_VOICE_AGENT_NAME) {
+    throw new ConfigurationError(`JARVIS_VOICE_AGENT_NAME must be ${JARVIS_VOICE_AGENT_NAME}`);
+  }
+  if (foundryVoiceAgentName !== undefined && foundryProjectEndpoint === undefined) {
+    throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_VOICE_AGENT_NAME is configured');
   }
   const copilotAgentName = env.FOUNDRY_COPILOT_AGENT_NAME || undefined;
   const copilotVersion = env.FOUNDRY_COPILOT_AGENT_VERSION || undefined;
@@ -188,8 +187,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
   if (piAgentName !== undefined && foundryProjectEndpoint === undefined) {
     throw new ConfigurationError('FOUNDRY_PROJECT_ENDPOINT is required when JARVIS_PI_AGENT_NAME is configured');
   }
+  const piGithubToken = env.JARVIS_PI_GITHUB_TOKEN || undefined;
+  if (piGithubToken !== undefined && !/^github_pat_[A-Za-z0-9_]{50,255}$/u.test(piGithubToken)) {
+    throw new ConfigurationError('JARVIS_PI_GITHUB_TOKEN must be a fine-grained GitHub token');
+  }
+  const piAzureMcpUrl = env.JARVIS_PI_AZURE_MCP_URL || undefined;
+  const piAzureMcpClientId = env.JARVIS_PI_AZURE_MCP_CLIENT_ID || undefined;
+  if ((piAzureMcpUrl === undefined) !== (piAzureMcpClientId === undefined) ||
+      (piAzureMcpUrl !== undefined && !/^https:\/\/[A-Za-z0-9.-]+\/?$/u.test(piAzureMcpUrl)) ||
+      (piAzureMcpClientId !== undefined && !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(piAzureMcpClientId))) {
+    throw new ConfigurationError('JARVIS_PI_AZURE_MCP_URL (an https URL) and JARVIS_PI_AZURE_MCP_CLIENT_ID (a GUID) must be set together');
+  }
   const pi = piAgentName !== undefined && piMcpSecret !== undefined
-    ? { agentName: piAgentName, mcpSecret: piMcpSecret, monthlyCapDkk: piMonthlyCapDkk } : undefined;
+    ? {
+      agentName: piAgentName, mcpSecret: piMcpSecret, monthlyCapDkk: piMonthlyCapDkk,
+      ...(piGithubToken ? { githubToken: piGithubToken } : {}),
+      ...(piAzureMcpUrl && piAzureMcpClientId ? { azureMcp: { url: piAzureMcpUrl, clientId: piAzureMcpClientId } } : {}),
+    } : undefined;
   const foundryMemoryEmbeddingDeploymentName = env.JARVIS_MEMORY_EMBEDDING_DEPLOYMENT_NAME;
   if (foundryMemoryEmbeddingDeploymentName !== undefined &&
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(foundryMemoryEmbeddingDeploymentName)) {
@@ -303,7 +317,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     ...(origin === undefined ? {} : { staticWebAppOrigin: origin }),
     ...(connectionString === undefined ? {} : { applicationInsightsConnectionString: connectionString }),
     ...(keyVaultUri === undefined ? {} : { keyVaultUri }),
-    ...(voiceLiveEndpoint === undefined ? {} : { voiceLiveEndpoint }),
+    ...(foundryVoiceAgentName === undefined ? {} : { foundryVoiceAgentName }),
     ...(foundryAdminEndpoint === undefined || foundryRuntimeEndpoint === undefined ? {} : {
       foundryEndpoints: { admin: foundryAdminEndpoint, runtime: foundryRuntimeEndpoint },
     }),
@@ -319,6 +333,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
     imageModel,
     openaiImageSecretName,
     ...(githubAppId === undefined ? {} : { githubAppId }),
+    ...(env.JARVIS_X_BEARER_TOKEN?.trim() ? { xBearerToken: env.JARVIS_X_BEARER_TOKEN.trim() } : {}),
     ...(googleTimeZone === undefined ? {} : { googleTimeZone }),
     ...(monthlyBudgetResourceId === undefined ? {} : { monthlyBudgetResourceId }),
     pushEnabled: env.JARVIS_PUSH_ENABLED === 'true',

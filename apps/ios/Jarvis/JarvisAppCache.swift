@@ -1,6 +1,10 @@
 import Foundation
 import JarvisCore
 
+extension Notification.Name {
+    static let jarvisMemoryChanged = Notification.Name("jarvis.memory-changed")
+}
+
 /// The app-wide on-device cache. Structured data lives as files under the Caches directory; tokens stay in the
 /// Keychain. The cache belongs to the one signed-in owner and is cleared on sign-out and on every new sign-in.
 /// API: FileManager cachesDirectory, ScenePhase (foreground invalidation) in the callers.
@@ -12,13 +16,16 @@ enum JarvisAppCache {
             return JarvisCache(storage: JarvisInMemoryCacheStorage())
         }
         #endif
-        return JarvisCache(storage: JarvisFileCacheStorage(root: JarvisFileCacheStorage.defaultRoot()))
+        let preferences = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("JarvisNotePins", isDirectory: true)
+        return JarvisCache(storage: JarvisFileCacheStorage(root: JarvisFileCacheStorage.defaultRoot(), preferencesRoot: preferences))
     }()
     private static let owner = "owner"
 
     /// Binds the cache to the signed-in owner before the first read or write.
     static func bindIfNeeded() async {
-        if await shared.currentAccount == nil { await shared.bind(account: owner) }
+        let account = await shared.currentAccount
+        if account == nil { await shared.bind(account: owner) }
     }
 
     /// Sign-out and account change: remove every cached entry.
@@ -35,6 +42,18 @@ enum JarvisAppCache {
     ) async -> JarvisRepository<Value> {
         await bindIfNeeded()
         return JarvisRepository(cache: shared, kind: kind, scope: scope, fetch: fetch)
+    }
+
+    static func pinnedSummaries(paths: Set<String>, client: JarvisNotesClient) async -> JarvisRepository<[VaultNoteSummary]> {
+        await repository(.notes, scope: "pins") { _ in
+            .modified(try await client.noteSummaries(paths: paths.sorted()), validator: nil)
+        }
+    }
+
+    static func removeDeletedNote(path: String, client: JarvisNotesClient?) async {
+        await invalidateAll(.notes)
+        await invalidateAll(.tasks)
+        await JarvisSharedNotes.shared.change(.init(.removeNote, path: path), client: client)
     }
 
     /// After a write that changed a cached list, drop that entry so the next open fetches it.

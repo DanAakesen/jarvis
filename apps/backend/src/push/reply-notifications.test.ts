@@ -1,0 +1,691 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import type {
+  ClaimedApprovalNotificationDelivery,
+  ClaimedReplyNotificationDelivery,
+  ReplyNotificationApprovalClaim,
+  ReplyNotificationDiagnostics,
+  ReplyNotificationStore,
+} from '../database/reply-notification-store.js';
+import type { ApprovalNotificationSender } from './approval-notifications.js';
+import { createApprovalNotificationDispatcher } from './approval-notifications.js';
+import {
+  createReplyNotificationWorker,
+  replyNotificationMaxAttempts,
+  replyNotificationPayload,
+  replyNotificationRetryAt,
+  safeReplyNotificationPreview,
+  serializeReplyNotificationEvidence,
+} from './reply-notifications.js';
+
+interface FixtureDelivery extends ClaimedReplyNotificationDelivery {
+  state: 'pending' | 'sending' | 'accepted' | 'failed' | 'expired' | 'invalid_token' | 'suppressed';
+  nextAttemptAt: number;
+  claimToken: string;
+  result: string | null;
+  turnMessageId?: string;
+}
+
+class DurableReplyStoreFixture implements ReplyNotificationStore {
+  readonly approvals = new Set<string>();
+  readonly approvalClaims: ReplyNotificationApprovalClaim[] = [];
+  readonly approvalResults = new Map<string, string>();
+  readonly approvalRecipients: readonly ClaimedApprovalNotificationDelivery[];
+  readonly deliveries: FixtureDelivery[];
+
+  constructor(
+    deliveries: FixtureDelivery[],
+    approvalRecipients: readonly ClaimedApprovalNotificationDelivery[] = [],
+  ) {
+    this.deliveries = deliveries;
+    this.approvalRecipients = approvalRecipients;
+  }
+
+  async claimApproval(input: ReplyNotificationApprovalClaim) {
+    if (this.approvals.has(input.confirmationId)) {
+      return { claimed: false, deliveries: [] };
+    }
+    this.approvals.add(input.confirmationId);
+    this.approvalClaims.push(input);
+    for (const recipient of this.approvalRecipients) {
+      this.approvalResults.set(`${input.confirmationId}:${recipient.registrationId}`, 'sending');
+    }
+    return { claimed: true, deliveries: this.approvalRecipients };
+  }
+
+  async approvalAccepted(
+    _owner: string,
+    confirmationId: string,
+    registrationId: string,
+  ): Promise<void> {
+    this.approvalResults.set(`${confirmationId}:${registrationId}`, 'accepted');
+    const claim = this.approvalClaims.find((candidate) => candidate.confirmationId === confirmationId);
+    for (const delivery of this.deliveries) {
+      if (delivery.registrationId === registrationId && delivery.turnMessageId === claim?.turnMessageId &&
+          delivery.state === 'pending') {
+        delivery.state = 'suppressed';
+        delivery.result = 'approval_delivered';
+      }
+    }
+  }
+
+  async approvalFailed(
+    _owner: string,
+    confirmationId: string,
+    registrationId: string,
+    result: 'provider_rejected' | 'transport_unavailable',
+  ): Promise<void> {
+    this.approvalResults.set(`${confirmationId}:${registrationId}`, result);
+  }
+
+  async approvalInvalidToken(
+    _owner: string,
+    confirmationId: string,
+    registrationId: string,
+  ): Promise<void> {
+    this.approvalResults.set(`${confirmationId}:${registrationId}`, 'invalid_token');
+  }
+
+  async reconciliationComplete(): Promise<boolean> {
+    return [...this.approvalResults.values()].every((result) => result !== 'sending');
+  }
+
+  async claimDue(
+    _owner: string,
+    claimToken: string,
+    now: Date,
+    _leaseUntil: Date,
+    limit = 20,
+  ): Promise<ClaimedReplyNotificationDelivery[]> {
+    for (const delivery of this.deliveries) {
+      if (delivery.state === 'pending' && delivery.expiresAt <= now) {
+        delivery.state = 'expired';
+        delivery.result = 'expired';
+      }
+    }
+    const due = this.deliveries.filter((delivery) =>
+      delivery.state === 'pending' && delivery.nextAttemptAt <= now.getTime());
+    return due.slice(0, limit).map((delivery) => {
+      delivery.state = 'sending';
+      delivery.claimToken = claimToken;
+      delivery.attemptCount += 1;
+      return { ...delivery, claimToken };
+    });
+  }
+
+  async accepted(id: string, claimToken: string): Promise<void> {
+    this.finish(id, claimToken, 'accepted', 'accepted');
+  }
+
+  async retry(id: string, claimToken: string, nextAttemptAt: Date): Promise<void> {
+    const delivery = this.delivery(id, claimToken);
+    delivery.state = 'pending';
+    delivery.nextAttemptAt = nextAttemptAt.getTime();
+    delivery.result = 'transient';
+  }
+
+  async failed(id: string, claimToken: string, result: 'provider_rejected' | 'retry_exhausted'): Promise<void> {
+    this.finish(id, claimToken, 'failed', result);
+  }
+
+  async expired(id: string, claimToken: string): Promise<void> {
+    this.finish(id, claimToken, 'expired', 'expired');
+  }
+
+  async invalidateRegistration(
+    _owner: string,
+    registrationId: string,
+    deliveryId: string,
+    claimToken: string,
+  ): Promise<void> {
+    this.delivery(deliveryId, claimToken);
+    for (const delivery of this.deliveries) {
+      if (delivery.registrationId === registrationId &&
+          (delivery.state === 'pending' || delivery.state === 'sending')) {
+        delivery.state = 'invalid_token';
+        delivery.result = 'apns_invalid_token';
+      }
+    }
+  }
+
+  async diagnostics(): Promise<ReplyNotificationDiagnostics> {
+    return {
+      pending: this.deliveries.filter((row) => row.state === 'pending' || row.state === 'sending').length,
+      accepted: this.deliveries.filter((row) => row.state === 'accepted').length,
+      failed: this.deliveries.filter((row) => row.state === 'failed').length,
+      expired: this.deliveries.filter((row) => row.state === 'expired').length,
+      invalidToken: this.deliveries.filter((row) => row.state === 'invalid_token').length,
+      suppressed: this.deliveries.filter((row) => row.state === 'suppressed').length,
+      lastFailureAt: null,
+    };
+  }
+
+  private delivery(id: string, claimToken: string): FixtureDelivery {
+    const delivery = this.deliveries.find((candidate) =>
+      candidate.id === id && candidate.claimToken === claimToken);
+    if (!delivery) throw new Error('Stale fixture lease');
+    return delivery;
+  }
+
+  private finish(
+    id: string,
+    claimToken: string,
+    state: FixtureDelivery['state'],
+    result: string,
+  ): void {
+    const delivery = this.delivery(id, claimToken);
+    delivery.state = state;
+    delivery.result = result;
+  }
+}
+
+function delivery(overrides: Partial<FixtureDelivery> = {}): FixtureDelivery {
+  return {
+    id: randomUUID(),
+    claimToken: '',
+    registrationId: randomUUID(),
+    deviceToken: 'ab'.repeat(32),
+    sessionId: '41',
+    messageId: '42',
+    notificationId: 'reply-42',
+    preview: 'Design review moved to 10:30',
+    proactiveText: null,
+    subscriptionSummary: null,
+    expiresAt: new Date('2026-11-20T05:00:00.000Z'),
+    attemptCount: 0,
+    state: 'pending',
+    nextAttemptAt: Date.parse('2026-11-20T04:00:00.000Z'),
+    result: null,
+    ...overrides,
+  };
+}
+
+const logger = () => ({ info: vi.fn(), warn: vi.fn() });
+
+describe('reply notification contract', () => {
+  it('cleans and bounds useful lock-screen reply text', () => {
+    expect(safeReplyNotificationPreview('  Design review\n moved\u0081  to 10:30  '))
+      .toBe('Design review moved to 10:30');
+    expect([...safeReplyNotificationPreview('x'.repeat(500))]).toHaveLength(160);
+    expect(serializeReplyNotificationEvidence({ category: 'work', evidenceSources: ['calendar'] }))
+      .toBe('{"category":"work","evidenceSources":["calendar"]}');
+    expect(() => serializeReplyNotificationEvidence({ secret: 'private' })).toThrow('Invalid');
+  });
+
+  it.each([
+    'Your health result is ready',
+    'The medical review is complete',
+    'The diagnosis changed',
+    'Medication was updated',
+    'Your banking balance changed',
+    'Your account settings changed',
+    'The account number is available',
+    'Card number 4242 4242 4242 4242',
+    'SSN 123-45-6789',
+    'Your social security number is available',
+    'Passport number AB123456',
+    'The date of birth is 12 May 1985',
+    'Your medicin needs renewal',
+    'Bankkontoens saldo er opdateret',
+  ])('keeps ordinary personal context visible in preview %s', (text) => {
+    expect(safeReplyNotificationPreview(text)).toBe(text);
+  });
+
+  it.each([
+    `My password is ${'x'.repeat(20)}`,
+    'Your OTP is 123456',
+    'The one-time code is 123456',
+    'Your verification code is 123456',
+    'The security code is 123456',
+    'The two-factor code is 123456',
+    'CVV 123',
+    'CVC 456',
+    'The card verification code is 789',
+    `ghp_${'x'.repeat(24)}`,
+  ])('retains the existing credential fallback for secret preview %s', (text) => {
+    expect(safeReplyNotificationPreview(text)).toBe('New reply from Jarvis');
+  });
+
+  it('keeps ordinary work and accounting language visible', () => {
+    expect(safeReplyNotificationPreview('The accounting model is ready for review.'))
+      .toBe('The accounting model is ready for review.');
+  });
+
+  it('carries the exact session and message identity', () => {
+    const payload = JSON.parse(replyNotificationPayload(delivery()).toString('utf8'));
+    expect(payload).toMatchObject({
+      kind: 'reply',
+      sessionID: '41',
+      messageID: '42',
+      aps: {
+        category: 'jarvis.reply',
+        alert: { title: 'Jarvis', body: 'Design review moved to 10:30' },
+      },
+    });
+  });
+
+  it('previews only the first sentence of a brain message and deep-links to the exact message', () => {
+    const first = 'Snow is expected on the motorway and could delay your drive by an hour.';
+    const messageId = '9007199254740993';
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), messageId, proactiveText: `${first}\n${'Take the train instead. '.repeat(36)}`,
+    }).toString('utf8'));
+    expect(payload).toEqual({
+      kind: 'reply', sessionID: '41', messageID: messageId,
+      aps: {
+        'thread-id': 'jarvis.reply', category: 'jarvis.reply', sound: 'default',
+        alert: { title: 'Snow is expected on the motorway and could delay your dri...', body: first },
+      },
+    });
+  });
+
+  it.each([
+    'Dit fly til London kl. 14.30 er forsinket.',
+    'Du har en tid hos Dr. Hansen i morgen.',
+    'Du kan tage f.eks. Ring 3 i morgen.',
+  ])('keeps the whole first sentence at abbreviation boundaries: %s', (first) => {
+    const proactiveText = `${first} Giv mig besked bagefter.`;
+    const payload = JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText }).toString('utf8'));
+    expect(payload.aps.alert).toEqual({ title: first, body: first });
+  });
+
+  it('bounds both fields even when the first sentence of a brain message is itself long', () => {
+    const text = `Driving conditions: ${'heavy snow '.repeat(30).trim()}. The second sentence is not a preview.`;
+    const payload = JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText: text }).toString('utf8'));
+    const { title, body } = payload.aps.alert;
+    expect(Array.from(title)).toHaveLength(60);
+    expect(Array.from(body)).toHaveLength(180);
+    expect(body.startsWith('Driving conditions: heavy snow')).toBe(true);
+    expect(body).not.toContain('second sentence');
+  });
+
+  it.each([
+    ['title', 57, '\u{1f469}\u200d\u{1f4bb}'],
+    ['body', 177, '\u{1f1e9}\u{1f1f0}'],
+    ['body', 177, 'e\u0301'],
+  ] as const)('only clips between graphemes in the %s (cut point %i, cluster %s)', (field, cut, cluster) => {
+    const prefix = 'x'.repeat(cut - [...cluster].length);
+    const tail = `${cluster}${'x'.repeat(10)}.`;
+    const alert = (proactiveText: string) =>
+      JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText }).toString('utf8')).aps.alert[field];
+    expect(alert(`${prefix}${tail}`)).toBe(`${prefix}${cluster}...`);
+    expect(alert(`${prefix}x${tail}`)).toBe(`${prefix}x...`);
+  });
+
+  it('removes a dangling joiner at the end of a preview or before the ellipsis', () => {
+    const emoji = '\u{1f469}';
+    const alert = (proactiveText: string) =>
+      JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText }).toString('utf8')).aps.alert;
+    expect(alert(`Rejseinfo ${emoji}\u200d`)).toEqual({ title: `Rejseinfo ${emoji}`, body: `Rejseinfo ${emoji}` });
+    const prefix = `${'x'.repeat(55)}${emoji}`;
+    expect(alert(`${prefix}\u200d ${'x'.repeat(20)}.`).title).toBe(`${prefix}...`);
+  });
+
+  it('uses bounded backoff and stops after the attempt limit', () => {
+    expect(replyNotificationRetryAt(1, 1_000, 100_000)).toBe(2_000);
+    expect(replyNotificationRetryAt(4, 1_000, 100_000)).toBe(61_000);
+    expect(replyNotificationRetryAt(1, 1_000, 1_500)).toBe(1_500);
+    expect(replyNotificationRetryAt(replyNotificationMaxAttempts, 1_000, 100_000)).toBeNull();
+  });
+
+  it('claims approval suppression by confirmation and exact turn identity', async () => {
+    const confirmationId = 'a'.repeat(43);
+    const registrationId = randomUUID();
+    const duplicateReply = delivery({ registrationId, turnMessageId: '41' });
+    const store = new DurableReplyStoreFixture([duplicateReply], [{
+      confirmationId,
+      registrationId,
+      deviceToken: 'ab'.repeat(32),
+      showActions: true,
+      timeZone: 'Europe/Copenhagen',
+    }]);
+    const sender: ApprovalNotificationSender = {
+      send: vi.fn(async () => ({ accepted: true, invalidToken: false, statusCode: 200 })),
+    };
+    const dispatch = createApprovalNotificationDispatcher(
+      randomUUID(),
+      {
+        store: {
+          upsert: async () => 'saved',
+          list: async () => [],
+          remove: async () => undefined,
+          invalidate: async () => undefined,
+        },
+        sender,
+        replyNotifications: store,
+      },
+      logger(),
+    );
+    const confirmation = {
+      id: confirmationId,
+      actionKind: 'calendar_change' as const,
+      summary: 'Move design review',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      turnMessageId: '41',
+    };
+
+    await Promise.all([dispatch(confirmation), dispatch(confirmation)]);
+    await vi.waitFor(() => expect(sender.send).toHaveBeenCalledTimes(1));
+    expect(store.approvalClaims).toEqual([{
+      owner: expect.any(String),
+      confirmationId,
+      turnMessageId: '41',
+      expiresAt: expect.any(Date),
+    }]);
+    expect(store.approvalResults.get(`${confirmationId}:${registrationId}`)).toBe('accepted');
+    expect(duplicateReply.state).toBe('suppressed');
+  });
+
+  it('keeps the corresponding reply deliverable when that device approval failed', async () => {
+    const confirmationId = 'b'.repeat(43);
+    const registrationId = randomUUID();
+    const reply = delivery({ registrationId, turnMessageId: '41' });
+    const store = new DurableReplyStoreFixture([reply], [{
+      confirmationId,
+      registrationId,
+      deviceToken: 'ab'.repeat(32),
+      showActions: true,
+      timeZone: 'Europe/Copenhagen',
+    }]);
+    const dispatch = createApprovalNotificationDispatcher(
+      randomUUID(),
+      {
+        store: {
+          upsert: async () => 'saved',
+          list: async () => [],
+          remove: async () => undefined,
+          invalidate: async () => undefined,
+        },
+        sender: { send: async () => ({
+          accepted: false, invalidToken: false, retryable: false, statusCode: 403,
+        }) },
+        replyNotifications: store,
+      },
+      logger(),
+    );
+
+    await dispatch({
+      id: confirmationId,
+      actionKind: 'calendar_change',
+      summary: 'Move design review',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      turnMessageId: '41',
+    });
+    expect(store.approvalResults.get(`${confirmationId}:${registrationId}`)).toBe('provider_rejected');
+    expect(reply.state).toBe('pending');
+  });
+
+  it('waits for the exact turn approval before reply outbox completion', async () => {
+    const confirmationId = 'c'.repeat(43);
+    const registrationId = randomUUID();
+    const store = new DurableReplyStoreFixture([], [{
+      confirmationId,
+      registrationId,
+      deviceToken: 'ab'.repeat(32),
+      showActions: true,
+      timeZone: 'Europe/Copenhagen',
+    }]);
+    let release!: (result: { accepted: boolean; invalidToken: boolean; statusCode: number }) => void;
+    const send = vi.fn(async () => await new Promise<{
+      accepted: boolean;
+      invalidToken: boolean;
+      statusCode: number;
+    }>((resolve) => { release = resolve; }));
+    const dispatch = createApprovalNotificationDispatcher(
+      randomUUID(),
+      {
+        store: {
+          upsert: async () => 'saved',
+          list: async () => [],
+          remove: async () => undefined,
+          invalidate: async () => undefined,
+        },
+        sender: { send },
+        replyNotifications: store,
+      },
+      logger(),
+    );
+    const sending = dispatch({
+      id: confirmationId,
+      actionKind: 'calendar_change',
+      summary: 'Move design review',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      turnMessageId: '41',
+    });
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    let reconciled = false;
+    const waiting = dispatch.waitForTurn('41').then(() => { reconciled = true; });
+    await Promise.resolve();
+    expect(reconciled).toBe(false);
+    release({ accepted: true, invalidToken: false, statusCode: 200 });
+    await sending;
+    await waiting;
+    expect(reconciled).toBe(true);
+  });
+
+  it('does not reinterpret approval-result persistence failure as Apple rejection', async () => {
+    const confirmationId = 'd'.repeat(43);
+    const registrationId = randomUUID();
+    const store = new DurableReplyStoreFixture([], [{
+      confirmationId,
+      registrationId,
+      deviceToken: 'ab'.repeat(32),
+      showActions: true,
+      timeZone: 'Europe/Copenhagen',
+    }]);
+    vi.spyOn(store, 'approvalAccepted').mockRejectedValue(new Error('sql unavailable'));
+    const failedWrite = vi.spyOn(store, 'approvalFailed');
+    const log = logger();
+    const dispatch = createApprovalNotificationDispatcher(
+      randomUUID(),
+      {
+        store: {
+          upsert: async () => 'saved',
+          list: async () => [],
+          remove: async () => undefined,
+          invalidate: async () => undefined,
+        },
+        sender: { send: async () => ({
+          accepted: true, invalidToken: false, statusCode: 200,
+        }) },
+        replyNotifications: store,
+      },
+      log,
+      Date.now,
+      { persistenceRetryDelaysMs: [0], reconciliationAttempts: 1 },
+    );
+
+    await dispatch({
+      id: confirmationId,
+      actionKind: 'calendar_change',
+      summary: 'Move design review',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      turnMessageId: '41',
+    });
+    expect(failedWrite).not.toHaveBeenCalled();
+    expect(store.approvalAccepted).toHaveBeenCalledTimes(2);
+    expect(log.warn).toHaveBeenCalledWith('approval_notification.persistence_unavailable');
+    expect(store.approvalResults.get(`${confirmationId}:${registrationId}`)).toBe('sending');
+    await expect(dispatch.waitForTurn('41')).rejects.toThrow('Approval notification outcome');
+    expect(log.warn).toHaveBeenCalledWith('approval_notification.accepted_outcome_unavailable');
+  });
+
+  it('idempotently retries accepted outcome persistence before unblocking the turn', async () => {
+    const confirmationId = 'e'.repeat(43);
+    const registrationId = randomUUID();
+    const duplicateReply = delivery({ registrationId, turnMessageId: '41' });
+    const store = new DurableReplyStoreFixture([duplicateReply], [{
+      confirmationId,
+      registrationId,
+      deviceToken: 'ab'.repeat(32),
+      showActions: true,
+      timeZone: 'Europe/Copenhagen',
+    }]);
+    const accepted = store.approvalAccepted.bind(store);
+    const acceptedWrite = vi.spyOn(store, 'approvalAccepted')
+      .mockRejectedValueOnce(new Error('temporary sql failure'))
+      .mockImplementation(accepted);
+    const dispatch = createApprovalNotificationDispatcher(
+      randomUUID(),
+      {
+        store: {
+          upsert: async () => 'saved',
+          list: async () => [],
+          remove: async () => undefined,
+          invalidate: async () => undefined,
+        },
+        sender: { send: async () => ({
+          accepted: true, invalidToken: false, statusCode: 200,
+        }) },
+        replyNotifications: store,
+      },
+      logger(),
+      Date.now,
+      { persistenceRetryDelaysMs: [0], reconciliationAttempts: 1 },
+    );
+
+    const confirmation = {
+      id: confirmationId,
+      actionKind: 'calendar_change' as const,
+      summary: 'Move design review',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      turnMessageId: '41',
+    };
+    await dispatch(confirmation);
+    await dispatch.waitForTurn('41');
+    expect(acceptedWrite).toHaveBeenCalledTimes(2);
+    expect(store.approvalResults.get(`${confirmationId}:${registrationId}`)).toBe('accepted');
+    expect(duplicateReply.state).toBe('suppressed');
+  });
+
+  it('survives a worker restart and sends the stable identity only until accepted', async () => {
+    let timestamp = Date.parse('2026-11-20T04:00:00.000Z');
+    const durable = new DurableReplyStoreFixture([delivery()]);
+    const identities: string[] = [];
+    let attempts = 0;
+    const sender: ApprovalNotificationSender = {
+      send: vi.fn(async (_token, _payload, _expiresAt, _signal, notificationId) => {
+        attempts += 1;
+        identities.push(notificationId!);
+        return attempts === 1
+          ? { accepted: false, invalidToken: false, retryable: true, statusCode: 503 }
+          : { accepted: true, invalidToken: false, statusCode: 200 };
+      }),
+    };
+
+    const first = createReplyNotificationWorker(
+      randomUUID(), { store: durable, sender }, logger(), { now: () => timestamp },
+    );
+    expect(await first.runOnce()).toBe(1);
+    expect(durable.deliveries[0]?.state).toBe('pending');
+    expect(durable.deliveries[0]?.attemptCount).toBe(1);
+
+    timestamp += 1_000;
+    const restarted = createReplyNotificationWorker(
+      randomUUID(), { store: durable, sender }, logger(), { now: () => timestamp },
+    );
+    expect(await restarted.runOnce()).toBe(1);
+    expect(durable.deliveries[0]?.state).toBe('accepted');
+    expect(await restarted.runOnce()).toBe(0);
+    expect(identities).toEqual(['reply-42', 'reply-42']);
+  });
+
+  it('invalidates a rejected token and skips queued deliveries for that registration', async () => {
+    const registrationId = randomUUID();
+    const durable = new DurableReplyStoreFixture([
+      delivery({ registrationId }),
+      delivery({ registrationId, messageId: '43', notificationId: 'reply-43' }),
+    ]);
+    const send = vi.fn(async () => ({
+      accepted: false,
+      invalidToken: true,
+      statusCode: 410,
+    }));
+    const worker = createReplyNotificationWorker(
+      randomUUID(),
+      { store: durable, sender: { send } },
+      logger(),
+      { now: () => Date.parse('2026-11-20T04:00:00.000Z') },
+    );
+
+    expect(await worker.runOnce()).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(durable.deliveries.map(({ state }) => state)).toEqual(['invalid_token', 'invalid_token']);
+  });
+
+  it('does not retry permanent Apple rejection or expired rows', async () => {
+    const durable = new DurableReplyStoreFixture([delivery()]);
+    const sender: ApprovalNotificationSender = {
+      send: vi.fn(async () => ({
+        accepted: false,
+        invalidToken: false,
+        retryable: false,
+        statusCode: 403,
+      })),
+    };
+    const worker = createReplyNotificationWorker(
+      randomUUID(),
+      { store: durable, sender },
+      logger(),
+      { now: () => Date.parse('2026-11-20T04:00:00.000Z') },
+    );
+
+    await worker.runOnce();
+    await worker.runOnce();
+    expect(sender.send).toHaveBeenCalledTimes(1);
+    expect(durable.deliveries[0]?.state).toBe('failed');
+
+    const expired = new DurableReplyStoreFixture([
+      delivery({ expiresAt: new Date('2026-11-20T03:59:00.000Z') }),
+    ]);
+    expect(await createReplyNotificationWorker(
+      randomUUID(), { store: expired, sender }, logger(),
+      { now: () => Date.parse('2026-11-20T04:00:00.000Z') },
+    ).runOnce()).toBe(0);
+    expect(expired.deliveries[0]?.state).toBe('expired');
+  });
+
+  it('leaves the leased reply recoverable when accepted-result persistence fails', async () => {
+    const durable = new DurableReplyStoreFixture([delivery()]);
+    const acceptedWrite = vi.spyOn(durable, 'accepted').mockRejectedValue(new Error('sql unavailable'));
+    const terminalWrite = vi.spyOn(durable, 'failed');
+    const log = logger();
+    const worker = createReplyNotificationWorker(
+      randomUUID(),
+      {
+        store: durable,
+        sender: { send: async () => ({
+          accepted: true, invalidToken: false, statusCode: 200,
+        }) },
+      },
+      log,
+      { now: () => Date.parse('2026-11-20T04:00:00.000Z') },
+    );
+
+    expect(await worker.runOnce()).toBe(0);
+    expect(acceptedWrite).toHaveBeenCalledTimes(1);
+    expect(terminalWrite).not.toHaveBeenCalled();
+    expect(durable.deliveries[0]?.state).toBe('sending');
+    expect(log.warn).toHaveBeenCalledWith('reply_notification.persistence_unavailable');
+  });
+
+  it('classifies an APNs transport throw as transient without exposing it as a provider rejection', async () => {
+    const durable = new DurableReplyStoreFixture([delivery()]);
+    const worker = createReplyNotificationWorker(
+      randomUUID(),
+      {
+        store: durable,
+        sender: { send: async () => { throw new Error('connection reset with private response text'); } },
+      },
+      logger(),
+      { now: () => Date.parse('2026-11-20T04:00:00.000Z') },
+    );
+
+    expect(await worker.runOnce()).toBe(1);
+    expect(durable.deliveries[0]).toMatchObject({
+      state: 'pending',
+      result: 'transient',
+      attemptCount: 1,
+    });
+  });
+});

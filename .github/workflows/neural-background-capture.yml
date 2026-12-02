@@ -7,6 +7,10 @@ on:
       - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/**'
       - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Orb/**'
       - 'apps/ios/Jarvis/JarvisDesignSystem.swift'
+      - 'apps/ios/Jarvis/JarvisControls.swift'
+      - 'apps/ios/Jarvis/VoiceContentPanel.swift'
+      - 'apps/ios/Jarvis/VoiceScreen.swift'
+      - 'apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterial*.swift'
       - 'apps/ios/Jarvis/JarvisGateRootView.swift'
       - 'apps/ios/Jarvis/JarvisOpeningView.swift'
       - '.github/workflows/neural-background-capture.yml'
@@ -68,6 +72,11 @@ jobs:
             run --screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=$state
             sleep 3; shot voice-$state-a; sleep 0.7; shot voice-$state-b; sleep 0.7; shot voice-$state-c
           done
+          # The Voice orb stays anchored behind captions and compact or expanded results.
+          VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)
+          run "${VOICE[@]}"; sleep 15; shot voice-window-html
+          run "${VOICE[@]}" --screenshot-voice-chart; sleep 6; shot voice-window-chart
+          run "${VOICE[@]}" --screenshot-voice-fullscreen; sleep 15; shot voice-window-expanded
           # Chat: idle, then the working states over the message window.
           run --screenshot-chat-fixture
           sleep 3; shot chat-idle
@@ -78,9 +87,21 @@ jobs:
           # Calm screens (Settings, Health), dark and light, and a light chat.
           run --screenshot-settings-fixture
           sleep 3; shot calm-settings-dark
+          run --screenshot-settings-fixture --screenshot-surface-appearance
+          sleep 8; shot surface-appearance-dark
+          run --ui-test-navigation --ui-test-today
+          sleep 5; shot surface-home-dark
           run --screenshot-health-fixture
           sleep 3; shot calm-health-dark
+          for page in factory usage status proactive; do
+            run --ui-test-navigation --screenshot-screen="$page"
+            sleep 4; shot "page-$page-dark"
+          done
           xcrun simctl ui "$PHONE_ID" appearance light
+          for page in factory usage status proactive; do
+            run --ui-test-navigation --screenshot-screen="$page"
+            sleep 4; shot "page-$page-light"
+          done
           run --screenshot-settings-fixture
           sleep 3; shot calm-settings-light
           run --screenshot-chat-fixture --screenshot-chat-state=thinking

@@ -1,0 +1,286 @@
+import Foundation
+import XCTest
+@testable import JarvisCore
+
+final class WorkspaceCommandInterpreterTests: XCTestCase {
+    private func command(_ operation: String, _ fields: [String: JSONValue] = [:]) -> WorkspaceCommand {
+        WorkspaceCommand(commandId: "c1", operation: operation, fields: fields)
+    }
+
+    private func intent(_ command: WorkspaceCommand) -> WorkspaceCommandIntent? {
+        if case .supported(let intent) = WorkspaceCommandInterpreter.interpret(command) { return intent }
+        return nil
+    }
+
+    func testVoiceWindowInterpretsRelativeActionsWithoutAViewID() {
+        for action in [VoiceWindowAction.previous, .next, .close] {
+            XCTAssertEqual(intent(command("voice-window", ["action": .string(action.rawValue)])), .voiceWindow(action))
+        }
+        XCTAssertNil(intent(command("voice-window", ["action": .string("end")])))
+    }
+
+    func testGeometryAndPlacementBringTheNamedViewForwardOnAPhone() {
+        for operation in ["place", "move", "resize", "show", "focus", "restore"] {
+            XCTAssertEqual(intent(command(operation, ["viewId": .string("plan")])), .focus(viewId: "plan"), operation)
+        }
+        XCTAssertEqual(
+            intent(command("arrange", ["viewIds": .array([.string("b"), .string("a")]), "layout": .string("cascade")])),
+            .focus(viewId: "b")
+        )
+    }
+
+    func testArrangeWithoutAViewIsRefused() {
+        guard case .refused = WorkspaceCommandInterpreter.interpret(command("arrange", ["viewIds": .array([])])) else {
+            return XCTFail("expected a refusal")
+        }
+    }
+
+    func testBulkOperationsHideOrForgetWhatIsOnScreen() {
+        XCTAssertEqual(intent(command("minimise-all")), .dismissAll(forget: false))
+        XCTAssertEqual(intent(command("close-all")), .dismissAll(forget: true))
+        XCTAssertEqual(intent(command("restore-all")), .restoreLast)
+    }
+
+    func testFactoryNavigationKeepsAValidTaskIdAndDropsAnythingElse() {
+        XCTAssertEqual(
+            intent(command("navigate", ["page": .string("factory"), "taskId": .string("42")])),
+            .navigate(page: "factory", taskId: "42")
+        )
+        XCTAssertEqual(
+            intent(command("navigate", ["page": .string("factory"), "taskId": .string("0042")])),
+            .navigate(page: "factory", taskId: nil)
+        )
+        XCTAssertEqual(
+            intent(command("navigate", ["page": .string("notes"), "taskId": .string("42")])),
+            .navigate(page: "notes", taskId: nil)
+        )
+    }
+
+    func testAnOperationThePhoneDoesNotHaveIsStillRefused() {
+        guard case .refused = WorkspaceCommandInterpreter.interpret(command("pin", ["viewId": .string("plan")])) else {
+            return XCTFail("expected a refusal")
+        }
+    }
+
+    func testAppleMapsInputAndBufferedArrival() throws {
+        var fields: [String: JSONValue] = ["target": .string("phone"), "query": .string("Museum"),
+            "origin": .string("Central Station"), "mode": .string("walking"), "arriveBy": .string("2026-11-23T09:00:00.000+01:00"),
+            "bufferMinutes": .number(10)]
+        let request = try XCTUnwrap(AppleMapsRequest(command: command("apple-maps", fields)))
+        XCTAssertEqual(request.mode, "walking")
+        XCTAssertEqual(request.arrivalDate, ISO8601DateFormatter().date(from: "2026-11-23T07:50:00Z"))
+        fields["arriveBy"] = .string("tomorrow morning")
+        XCTAssertNil(AppleMapsRequest(command: command("apple-maps", fields)))
+        fields["arriveBy"] = nil
+        fields["origin"] = nil
+        fields["searchOnly"] = .bool(true)
+        XCTAssertEqual(AppleMapsRequest(command: command("apple-maps", fields))?.searchOnly, true)
+        fields["target"] = .string("web")
+        XCTAssertNil(AppleMapsRequest(command: command("apple-maps", fields)))
+    }
+
+    func testAppleMapsNeedsAnOriginExceptForAnExplicitNamedSearch() {
+        XCTAssertFalse(AppleMapsRequest(query: "pharmacy nearby").canSearchDestination(hasOrigin: false))
+        let route = AppleMapsRequest(query: "museum", origin: "unresolved address")
+        XCTAssertFalse(route.canSearchDestination(hasOrigin: false))
+        XCTAssertTrue(route.canSearchDestination(hasOrigin: true))
+        XCTAssertTrue(AppleMapsRequest(query: "Tivoli Copenhagen", searchOnly: true).canSearchDestination(hasOrigin: false))
+    }
+
+    func testAppleMapsSelectionUsesTheOriginalOrderAndEstimate() throws {
+        let id = UUID().uuidString.lowercased()
+        var fields: [String: JSONValue] = ["target": .string("phone"), "lookupId": .string(id), "ordinal": .number(2)]
+        let selection = try XCTUnwrap(AppleMapsSelection(command: command("apple-maps", fields)))
+        XCTAssertEqual(selection.lookupId, id)
+        let places = ["First", "Second"].map { AppleMapsPlace(name: $0, address: "", latitude: 0, longitude: 0, travelSeconds: 490) }
+        let original = AppleMapsResult(places: places, mode: "walking", observedAt: "time", bufferMinutes: 5)
+        let chosen = try XCTUnwrap(original.selecting(ordinal: selection.ordinal))
+        XCTAssertEqual(chosen.places, [places[1]])
+        XCTAssertEqual(chosen.places[0].travelMinutes, 9)
+        XCTAssertEqual(chosen.observedAt, original.observedAt)
+        XCTAssertNil(original.selecting(ordinal: 3))
+        fields["query"] = .string("changed search")
+        XCTAssertNil(AppleMapsSelection(command: command("apple-maps", fields)))
+        XCTAssertNil(AppleMapsRequest(command: command("apple-maps", fields)))
+    }
+
+    func testNearbyShopNeedsTheNameOnThePlaceAndADistanceWithinTheSearchRadius() throws {
+        let fields: [String: JSONValue] = ["target": .string("phone"), "query": .string("North Loom"), "nearby": .string("name")]
+        let shop = try XCTUnwrap(AppleMapsRequest(command: command("apple-maps", fields)))
+        XCTAssertFalse(shop.canSearchDestination(hasOrigin: false))
+        XCTAssertTrue(shop.acceptsBusinessPlace(name: "NORTH-LOOM Boutique", distanceMeters: 10_000))
+        XCTAssertFalse(shop.acceptsBusinessPlace(name: "Store Road", distanceMeters: 220))
+        XCTAssertFalse(shop.acceptsBusinessPlace(name: "North Looming", distanceMeters: 220))
+        XCTAssertFalse(shop.acceptsBusinessPlace(name: "North Loom", distanceMeters: 850_000))
+        XCTAssertFalse(shop.acceptsBusinessPlace(name: nil, distanceMeters: 100))
+        var invalid = fields
+        invalid["searchOnly"] = .bool(true)
+        XCTAssertNil(AppleMapsRequest(command: command("apple-maps", invalid)))
+
+        let category = AppleMapsRequest(query: "pharmacy", nearby: .category)
+        XCTAssertTrue(category.acceptsBusinessPlace(name: "Central Apotek", distanceMeters: 100))
+        XCTAssertFalse(category.acceptsBusinessPlace(name: "Central Apotek", distanceMeters: 10_001))
+    }
+
+    func testNearestBusinessRanksAllQualifiedMatchesBeyondNearbyRadius() throws {
+        let fields: [String: JSONValue] = ["target": .string("phone"), "query": .string("North Loom"), "nearest": .bool(true)]
+        let nearest = try XCTUnwrap(AppleMapsRequest(command: command("apple-maps", fields)))
+        XCTAssertFalse(nearest.canSearchDestination(hasOrigin: false))
+        XCTAssertNil(AppleMapsRequest(command: command("apple-maps", fields.merging(["nearby": .string("name")]) { _, value in value })))
+        XCTAssertNil(AppleMapsRequest(command: command("apple-maps", fields.merging(["searchOnly": .bool(true)]) { _, value in value })))
+
+        let candidates: [(name: String?, distanceMeters: Double)] = [
+            ("Store Road", 300), ("North Loom", 190_000), ("North Looming", 250),
+            ("North-Loom Boutique", 65_000), ("North Loom", .nan)
+        ]
+        XCTAssertEqual(nearest.rankedBusinessIndices(candidates), [3])
+        XCTAssertTrue(AppleMapsRequest(query: "North Loom", nearby: .name).rankedBusinessIndices(candidates).isEmpty)
+    }
+
+    @MainActor
+    func testNearestSearchFindsTheLocalBranchBeforeWidening() async throws {
+        let request = AppleMapsRequest(query: "North Loom", nearest: true)
+        var radii: [Int?] = []
+        let matches = try await request.searchBusinesses { radius -> [(String, Double)] in
+            radii.append(radius)
+            return radius == 10_000 ? [("North Loom", 1_200), ("North Loom", 450)] : [("North Loom", 67_000)]
+        } measure: { ($0.0, $0.1) }
+        XCTAssertEqual(radii, [10_000])
+        XCTAssertEqual(matches.map { $0.1 }, [450])
+    }
+
+    @MainActor
+    func testBusinessSearchWidensOnlyAnExplicitNearestRequestAfterCheckingDistanceAndName() async throws {
+        for isNearest in [false, true] {
+            let request = AppleMapsRequest(query: "North Loom", nearby: isNearest ? nil : .name, nearest: isNearest)
+            var radii: [Int?] = []
+            let matches = try await request.searchBusinesses { radius -> [(String, Double)] in
+                radii.append(radius)
+                // A regional result can leak out of the MapKit search rectangle; neither local
+                // pass should accept it. The similarly named local business is unrelated.
+                return [("North Looming", 100), ("North Loom", 67_000)]
+            } measure: { ($0.0, $0.1) }
+            XCTAssertEqual(radii, isNearest ? [10_000, 50_000, nil] : [10_000])
+            XCTAssertEqual(matches.map { $0.1 }, isNearest ? [67_000] : [])
+        }
+    }
+
+    func testPreciseLocationReceiptUsesOriginalMeasurementAndRejectsBadFixes() async throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        func fix(age: TimeInterval = 2, accuracy: Double = 10, latitude: Double = 55.12345678) -> WorkspaceLocationReceipt? {
+            WorkspaceLocationReceipt(latitude: latitude, longitude: 10.12345678, accuracyMeters: accuracy,
+                                     observedAt: now.addingTimeInterval(-age), now: now)
+        }
+        let receipt = try XCTUnwrap(fix())
+        let wire = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(receipt))
+        XCTAssertEqual(wire, ["latitude": .number(55.12345678), "longitude": .number(10.12345678),
+                              "accuracyMeters": .number(10), "observedAt": .string("1970-01-01T00:16:38.000Z")])
+        let withAddress = try await receipt.resolvingStreetAddress(from: AsyncStream { values in
+            values.yield("Examplevej 12\n1234 Eksempelby")
+            values.finish()
+        })
+        let addressWire = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(withAddress))
+        var expected = wire
+        expected["streetAddress"] = .string("Examplevej 12, 1234 Eksempelby")
+        XCTAssertEqual(addressWire, expected)
+        let (silentGeocoder, continuation) = AsyncStream<String>.makeStream()
+        defer { continuation.finish() }
+        let fallback = try await receipt.resolvingStreetAddress(from: silentGeocoder, within: .milliseconds(5))
+        XCTAssertEqual(fallback, receipt)
+        XCTAssertNotNil(fix(age: 10, accuracy: 50))
+        XCTAssertNil(fix(age: 11))
+        XCTAssertNil(fix(age: -1))
+        XCTAssertNil(fix(accuracy: 51))
+        XCTAssertNil(fix(accuracy: -1))
+        XCTAssertNil(fix(latitude: 91))
+    }
+
+    func testCurrentLocationCommandAcceptsOnlyAnExplicitPhoneTarget() {
+        XCTAssertTrue(command("current-location", ["target": .string("phone")]).requestsCurrentLocation)
+        XCTAssertFalse(command("current-location", [:]).requestsCurrentLocation)
+        XCTAssertFalse(command("current-location", ["target": .string("desktop")]).requestsCurrentLocation)
+        XCTAssertFalse(command("current-location", ["target": .string("phone"), "origin": .string("London")]).requestsCurrentLocation)
+        XCTAssertFalse(command("apple-maps", ["target": .string("phone")]).requestsCurrentLocation)
+    }
+
+    func testAppleMapsSamplesOnlyRealIndicesAndCoarsensTheDeviceOrigin() {
+        XCTAssertEqual(AppleMapsRequest.sampleIndices(pointCount: 1), [0])
+        let samples = AppleMapsRequest.sampleIndices(pointCount: 10_000)
+        XCTAssertEqual(Set(samples).count, 64)
+        XCTAssertEqual(samples.first, 0)
+        XCTAssertEqual(samples.last, 9_999)
+        let point = AppleMapsPoint(latitude: 56.12345678, longitude: 10.12345678)
+        let coarse = AppleMapsRequest.approximate(point)
+        XCTAssertEqual(coarse.latitude, 56.123)
+        XCTAssertNotEqual(coarse.longitude, point.longitude)
+        XCTAssertEqual(coarse, AppleMapsRequest.approximate(coarse))
+    }
+
+    func testAppleMapsReceiptContainsOnlyTheCountSpeechFlagAndReason() throws {
+        let receipt = WorkspaceMapReceipt(matches: 2, spoken: true, reason: .needsOrigin)
+        let wire = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(receipt))
+        XCTAssertEqual(wire, ["matches": .number(2), "spoken": .bool(true), "reason": .string("needs_origin")])
+        for (isDevice, expected) in [(true, "precise_iphone"), (false, "provided_address")] {
+            let origin = AppleMapsOrigin(name: "Example", latitude: 1, longitude: 2, isCurrentLocation: isDevice)
+            let located = WorkspaceMapReceipt(matches: 1, spoken: false, nearest: true, origin: origin)
+            let payload = try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(located))
+            XCTAssertEqual(payload, ["matches": .number(1), "spoken": .bool(false), "nearest": .bool(true), "originSource": .string(expected)])
+        }
+    }
+}
+
+final class GeneratedViewPresentationTests: XCTestCase {
+    private func code(_ json: String) throws -> GeneratedCodeData {
+        try JSONDecoder().decode(GeneratedCodeData.self, from: Data(json.utf8))
+    }
+
+    func testCodeLinesCountFromTheStartLineAndMarkTheHighlightedRange() throws {
+        let data = try code(#"{"repo":"o/r","path":"a.swift","content":"one\ntwo\nthree\n","startLine":10,"highlight":[{"from":11,"to":11}]}"#)
+        XCTAssertEqual(data.displayLines.map(\.number), [10, 11, 12])
+        XCTAssertEqual(data.displayLines.map(\.isHighlighted), [false, true, false])
+    }
+
+    func testCodeTurnsTheBackendsEscapesBackIntoCharacters() throws {
+        let data = try code(#"{"repo":"o&amp;r","path":"a.ts","content":"if (a &lt; b &amp;&amp; c) { s = &quot;x&quot; + &#39;y&#39; }"}"#)
+        XCTAssertEqual(data.displayLines.first?.text, #"if (a < b && c) { s = "x" + 'y' }"#)
+        XCTAssertEqual(data.location, "o&r · a.ts")
+    }
+
+    func testWindowsAndOldMacLineEndingsEachMakeOneRow() throws {
+        let data = try code(#"{"repo":"","path":"a","content":"one\r\ntwo\rthree\n"}"#)
+        XCTAssertEqual(data.displayLines.map(\.text), ["one", "two", "three"])
+    }
+
+    func testAnEscapedEscapeIsDecodedOnce() throws {
+        let data = try code(#"{"repo":"","path":"a","content":"&amp;lt;"}"#)
+        XCTAssertEqual(data.displayLines.first?.text, "&lt;")
+    }
+
+    func testForecastDataRowsShowAMissingValueAsMissing() throws {
+        let json = #"{"place":"Copenhagen","date":"2026-11-20","conditions":"Cloudy","symbol":"cloudy","highC":9}"#
+        let forecast = try JSONDecoder().decode(ChatBlockForecast.self, from: Data(json.utf8))
+        let labels = ForecastDataLabels(place: "Place", date: "Date", conditions: "Conditions", high: "High", low: "Low", rainChance: "Rain")
+        let rows = forecast.dataRows(labels: labels, dateText: "Fri 20 Nov", locale: Locale(identifier: "en_GB"), missing: "missing")
+        XCTAssertEqual(rows, [
+            ["Place", "Copenhagen"], ["Date", "Fri 20 Nov"], ["Conditions", "Cloudy"],
+            ["High", "9°C"], ["Low", "missing"], ["Rain", "missing"],
+        ])
+    }
+}
+
+final class GeneratedViewRouteTests: XCTestCase {
+    func testEveryRouteTheContractAllowsIsRecognised() {
+        XCTAssertEqual(GeneratedViewRoute(route: "/"), .home)
+        XCTAssertEqual(GeneratedViewRoute(route: "/usage"), .usage)
+        XCTAssertEqual(GeneratedViewRoute(route: "/settings?section=voice"), .settings)
+        XCTAssertEqual(GeneratedViewRoute(route: "/factory/tasks/42"), .factoryTask("42"))
+        XCTAssertEqual(GeneratedViewRoute(route: "/factory/projects/7"), .factoryProject)
+        XCTAssertEqual(GeneratedViewRoute(route: "/factory/releases/9"), .factoryRelease)
+    }
+
+    func testAnythingElseIsNotARoute() {
+        for route in ["/notes", "/factory/tasks/0", "/factory/tasks/x", "/factory/tasks", "/factory/boards/1", "factory/tasks/1", ""] {
+            XCTAssertNil(GeneratedViewRoute(route: route), route)
+        }
+    }
+}

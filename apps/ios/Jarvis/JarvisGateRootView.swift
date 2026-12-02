@@ -173,7 +173,6 @@ private final class JarvisGateModel: ObservableObject {
                 requestTimeout: JarvisApprovalNotificationCoordinator.requestTimeout
             )
             JarvisApprovalNotificationCoordinator.shared.configure(client: notificationClient ?? client)
-            JarvisWidgetSnapshotPublisher.shared.configure(client: client)
             JarvisWatchBridge.shared.configure(client: client)
             provider.onSignInRequired = { [weak self] in
                 self?.clientRequestedSignIn()
@@ -212,6 +211,7 @@ private final class JarvisGateModel: ObservableObject {
             return
         }
         guard let tokenStore else {
+            JarvisWidgetSnapshotPublisher.shared.invalidate()
             presentation = .signIn(.failed)
             return
         }
@@ -227,10 +227,13 @@ private final class JarvisGateModel: ObservableObject {
                 presentation = .lock(.waiting)
                 await authenticate()
             case .denied:
+                JarvisWidgetSnapshotPublisher.shared.invalidate()
                 presentation = .signIn(.denied)
             case .signIn:
+                JarvisWidgetSnapshotPublisher.shared.invalidate()
                 presentation = .signIn(.idle)
             case .unlocked:
+                if let client { JarvisWidgetSnapshotPublisher.shared.configure(client: client) }
                 presentation = .unlocked
                 await prepareApprovalNotifications()
                 await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
@@ -250,6 +253,7 @@ private final class JarvisGateModel: ObservableObject {
             JarvisTaskActivityBackgroundRefresh.shared.schedule()
         case .active:
             if !Self.isNavigationFixture {
+                CarScheduleActivityAttributes.clearActivities(expiredOnly: true)
                 Task { await JarvisWatchBridge.shared.refreshDictationCredential() }
             }
             let requiresLock = policy.shouldLock(lastBackgroundedAt: backgroundedAt, now: Date())
@@ -337,6 +341,7 @@ private final class JarvisGateModel: ObservableObject {
             watchRevocationNotice = nil
             JarvisWatchBridge.shared.configure(client: client)
             await JarvisAppCache.clear()
+            JarvisComposition.setAccountAccessSuspended(false)
             contentEpoch += 1
             presentation = .lock(.waiting)
             await authenticate()
@@ -352,6 +357,7 @@ private final class JarvisGateModel: ObservableObject {
     func signOut() async {
         guard !Self.isNavigationFixture, !isSigningOut else { return }
         isSigningOut = true
+        JarvisComposition.setAccountAccessSuspended(true)
         defer { isSigningOut = false }
         presentation = .loading
         refreshOverlay()
@@ -363,6 +369,9 @@ private final class JarvisGateModel: ObservableObject {
         do {
             try await tokenStore?.delete()
             try provider?.signOut()
+            JarvisNativeAppearance.shared.resetSession()
+            JarvisSharedChatDraft.clearAccount()
+            JarvisSharedNotes.shared.resetSession()
             await JarvisAppCache.clear()
             contentEpoch += 1
             signOutGeneration += 1
@@ -420,6 +429,7 @@ private final class JarvisGateModel: ObservableObject {
             isLocked: true
         )
         if decision == .signIn {
+            JarvisComposition.setAccountAccessSuspended(true)
             presentation = .lock(.signedOut)
             Task { await JarvisWatchBridge.shared.disconnect() }
         }
@@ -453,7 +463,10 @@ private final class JarvisGateModel: ObservableObject {
             }
             presentation = .unlocked
             isPrivacyCoverVisible = false
-            if let client { JarvisWatchBridge.shared.configure(client: client) }
+            if let client {
+                JarvisWidgetSnapshotPublisher.shared.configure(client: client)
+                JarvisWatchBridge.shared.configure(client: client)
+            }
             await prepareApprovalNotifications()
             await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
         } catch let error as LAError where error.code == .biometryLockout || error.code == .userFallback {

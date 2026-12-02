@@ -4,6 +4,7 @@ import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
+import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
 import type {
   ConversationChannel,
   ConversationHistoryMessage,
@@ -17,9 +18,16 @@ import type {
   ConversationStore,
   ConversationToolCall,
   ConversationAttachmentReference,
+  AddProactiveMessageResult,
 } from '../core/conversation-store.js';
 import { InvalidConversationAttachmentsError } from '../core/conversation-store.js';
+import { chatBlockLimits, isChatBlock, type ChatBlock } from '@jarvis/contracts';
+import { trustedBlobHostFromEnvironment } from '../core/generated-view-validation.js';
 import { normalizeVisualContext, persistedVisualContext } from '../core/visual-context.js';
+import {
+  safeReplyNotificationPreview,
+  serializeReplyNotificationEvidence,
+} from '../push/reply-notifications.js';
 
 const conversationSearchSetupPath = fileURLToPath(
   new URL('../../../../db/migrations/setup/0032_conversation_search.sql', import.meta.url),
@@ -92,10 +100,33 @@ function sessionFromRow(row: SessionRow): ConversationSession {
   };
 }
 
+function validReplyToTurnId(value: unknown): value is string {
+  return typeof value === 'string' && /^[1-9]\d{0,18}$/u.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n;
+}
+
+function restoreArchivedImage(block: ChatBlock, trustedHost?: string): ChatBlock {
+  if (!trustedHost || block.type !== 'voice-window' || !('view' in block.data)) return block;
+  const { view } = block.data;
+  if (view.renderer !== 'image' || view.source.id !== 'image_generation' || view.data.images.length !== 1) return block;
+  const url = new URL(view.data.images[0]!.url);
+  if (url.hostname !== trustedHost) return block;
+  const imageId = /\/workspace-images\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.(?:png|webp|jpe?g)$/iu.exec(url.pathname)?.[1];
+  return imageId ? { ...block, data: { imageArtifactId: imageId } } : block;
+}
+
 function messageFromRow(row: MessageRow): ConversationMessage {
   let visualContext;
+  let replyToTurnId: string | undefined;
+  let blocks: ChatBlock[] = [];
   try {
-    visualContext = row.metadata ? normalizeVisualContext(JSON.parse(row.metadata).visualContext, true) : undefined;
+    const metadata = row.metadata ? JSON.parse(row.metadata) as { visualContext?: unknown; blocks?: unknown; replyToTurnId?: unknown } : undefined;
+    visualContext = metadata?.visualContext === undefined ? undefined : normalizeVisualContext(metadata.visualContext, true);
+    if (row.role === 'jarvis' && validReplyToTurnId(metadata?.replyToTurnId)) replyToTurnId = metadata.replyToTurnId;
+    if (row.role === 'jarvis' && Array.isArray(metadata?.blocks)) {
+      const trustedBlobHost = trustedBlobHostFromEnvironment();
+      blocks = metadata.blocks.filter((block): block is ChatBlock =>
+        isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})).map(block => restoreArchivedImage(block, trustedBlobHost));
+    }
   } catch { /* Ignore malformed legacy metadata. */ }
   return {
     id: row.id,
@@ -104,7 +135,9 @@ function messageFromRow(row: MessageRow): ConversationMessage {
     text: row.text,
     model: row.model,
     at: row.at,
+    ...(replyToTurnId === undefined ? {} : { replyToTurnId }),
     ...(visualContext ? { metadata: { visualContext } } : {}),
+    ...(blocks.length > 0 ? { blocks } : {}),
   };
 }
 
@@ -112,18 +145,18 @@ interface HistoryAttachmentRow extends ConversationAttachmentReference {
   message_id: string;
 }
 
-async function addMessageWithAttachments(
+async function addComposerMessage(
   pool: sql.ConnectionPool,
   input: Parameters<ConversationStore['addMessage']>[0],
 ): Promise<ConversationMessage | null> {
   const ids = input.attachmentIds ?? [];
-  if (input.role !== 'dan' || ids.length > 5 ||
+  if (input.role !== 'dan' || (ids.length > 0 && (ids.length > 5 ||
       new Set(ids).size !== ids.length ||
       ids.some((id) => !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(id)) ||
       !input.attachmentOwnerObjectId ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(input.attachmentOwnerObjectId) ||
       !Number.isInteger(input.attachmentRetentionDays) ||
-      input.attachmentRetentionDays! < 1 || input.attachmentRetentionDays! > 90) {
+      input.attachmentRetentionDays! < 1 || input.attachmentRetentionDays! > 90))) {
     throw new InvalidConversationAttachmentsError();
   }
   const transaction = new sql.Transaction(pool);
@@ -156,36 +189,201 @@ async function addMessageWithAttachments(
       await transaction.commit();
       return null;
     }
-    const attachRequest = transaction.request()
-      .input('messageId', sql.BigInt, BigInt(row.id))
-      .input('owner', sql.UniqueIdentifier, input.attachmentOwnerObjectId)
-      .input('retentionDays', sql.Int, input.attachmentRetentionDays);
-    ids.forEach((id, index) => attachRequest.input(`id${index}`, sql.VarChar(36), id));
-    const linked = await attachRequest.query<{ id: string }>(`UPDATE dbo.conversation_attachments WITH (UPDLOCK, HOLDLOCK)
-      SET message_id = @messageId, expires_at = DATEADD(day, @retentionDays, SYSUTCDATETIME())
-      OUTPUT INSERTED.id
-      WHERE owner_object_id = @owner AND message_id IS NULL
-        AND status IN (N'ready', N'failed') AND expires_at > SYSUTCDATETIME()
-        AND id IN (${ids.map((_, index) => `@id${index}`).join(', ')});`);
-    if (linked.recordset.length !== ids.length) throw new InvalidConversationAttachmentsError();
+    if (ids.length > 0) {
+      const attachRequest = transaction.request()
+        .input('messageId', sql.BigInt, BigInt(row.id))
+        .input('owner', sql.UniqueIdentifier, input.attachmentOwnerObjectId)
+        .input('retentionDays', sql.Int, input.attachmentRetentionDays);
+      ids.forEach((id, index) => attachRequest.input(`id${index}`, sql.VarChar(36), id));
+      const linked = await attachRequest.query<{ id: string }>(`UPDATE dbo.conversation_attachments WITH (UPDLOCK, HOLDLOCK)
+        SET message_id = @messageId, expires_at = DATEADD(day, @retentionDays, SYSUTCDATETIME())
+        OUTPUT INSERTED.id
+        WHERE owner_object_id = @owner AND message_id IS NULL
+          AND status IN (N'ready', N'failed') AND expires_at > SYSUTCDATETIME()
+          AND id IN (${ids.map((_, index) => `@id${index}`).join(', ')});`);
+      if (linked.recordset.length !== ids.length) throw new InvalidConversationAttachmentsError();
+    }
+    if (input.draft) await consumeDraft(transaction, input.draft);
     await transaction.commit();
     return messageFromRow(row);
   } catch (error) {
-    try { await transaction.rollback(); } catch { /* Preserve the original attachment error. */ }
+    try { await transaction.rollback(); } catch { /* Preserve the original message error. */ }
     throw error;
   }
 }
 
 function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]): string | null {
-  if (input.visualContext === undefined) return null;
+  const { replyToTurnId } = input;
+  if (replyToTurnId !== undefined && (input.role !== 'jarvis' || input.interrupted || !validReplyToTurnId(replyToTurnId))) {
+    throw new TypeError('Invalid reply turn ID');
+  }
+  if (input.blocks !== undefined) {
+    const trustedBlobHost = trustedBlobHostFromEnvironment();
+    const options = trustedBlobHost ? { trustedBlobHost } : {};
+    if (input.role !== 'jarvis' || input.visualContext !== undefined || input.blocks.length < 1 ||
+        input.blocks.length > chatBlockLimits.blocksPerMessage || !input.blocks.every((block) => isChatBlock(block, options))) {
+      throw new TypeError('Invalid message blocks');
+    }
+    return JSON.stringify({ blocks: input.blocks, replyToTurnId });
+  }
+  if (input.visualContext === undefined) return replyToTurnId === undefined ? null : JSON.stringify({ replyToTurnId });
   const visualContext = normalizeVisualContext(input.visualContext, true);
   if (input.role !== 'dan' || !visualContext) throw new TypeError('Invalid visual context');
   return JSON.stringify({ visualContext: persistedVisualContext(visualContext) });
 }
 
+async function addMessageWithReplyNotification(
+  pool: sql.ConnectionPool,
+  input: Parameters<ConversationStore['addMessage']>[0],
+): Promise<ConversationMessage | null> {
+  const delivery = input.replyNotification;
+  if (!delivery ||
+      input.role !== 'jarvis' ||
+      input.attachmentIds?.length ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
+      delivery.turnMessageId !== undefined &&
+      (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
+        BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n)) {
+    throw new TypeError('Invalid reply notification message');
+  }
+  const evidenceJson = serializeReplyNotificationEvidence(delivery.evidence);
+  const transaction = new sql.Transaction(pool);
+  await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  try {
+    if (delivery.turnMessageId !== undefined) {
+      await transaction.request()
+        .input('owner', sql.UniqueIdentifier, delivery.ownerObjectId)
+        .input('turnMessageId', sql.BigInt, BigInt(delivery.turnMessageId))
+        .query<{ lock_result: number }>(`DECLARE @lockResult int;
+          DECLARE @resource nvarchar(255) = CONCAT(
+            N'jarvis.reply-notification-turn:',
+            LOWER(CONVERT(nvarchar(36), @owner)),
+            N':',
+            CONVERT(nvarchar(20), @turnMessageId)
+          );
+          EXEC @lockResult = sys.sp_getapplock
+            @Resource=@resource, @LockMode='Exclusive',
+            @LockOwner='Transaction', @LockTimeout=5000;
+          IF @lockResult < 0 THROW 51002, 'Reply notification turn unavailable', 1;
+          SELECT @lockResult AS lock_result;`);
+    }
+    const request = transaction.request()
+      .input('owner', sql.UniqueIdentifier, delivery.ownerObjectId)
+      .input('turnMessageId', sql.BigInt,
+        delivery.turnMessageId === undefined ? null : BigInt(delivery.turnMessageId))
+      .input('sessionId', sql.BigInt, BigInt(input.sessionId))
+      .input('role', sql.NVarChar(16), input.role)
+      .input('text', sql.NVarChar(sql.MAX), input.text)
+      .input('model', sql.NVarChar(100), input.model)
+      .input('language', sql.NVarChar(8), input.language ?? null)
+      .input('interrupted', sql.Bit, input.interrupted ?? false)
+      .input('sourceItemId', sql.NVarChar(128), input.sourceItemId ?? null)
+      .input('allowEndedSession', sql.Bit, input.allowEndedSession ?? false)
+      .input('metadata', sql.NVarChar(sql.MAX), messageMetadata(input))
+      .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
+      .input('evidence', sql.NVarChar(sql.MAX), evidenceJson);
+    const write = () => request.query<MessageRow>(`DECLARE @inserted TABLE (
+        id bigint NOT NULL, session_id bigint NOT NULL, role nvarchar(16), text nvarchar(max),
+        model nvarchar(100), at datetime2(7), metadata nvarchar(max)
+      );
+      INSERT INTO dbo.messages
+        (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
+      OUTPUT CONVERT(bigint, INSERTED.id), CONVERT(bigint, INSERTED.jarvis_session_id),
+        INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
+      INTO @inserted (id, session_id, role, text, model, at, metadata)
+      SELECT id, @role, @text, @model, @language, @interrupted, @sourceItemId, @metadata
+      FROM dbo.jarvis_sessions
+      WHERE id = @sessionId AND (ended_at IS NULL OR @allowEndedSession = 1);
+      DECLARE @messageId bigint = (SELECT TOP (1) id FROM @inserted);
+      IF @messageId IS NOT NULL
+      BEGIN
+        INSERT dbo.reply_notification_deliveries (
+          id, owner_object_id, jarvis_session_id, message_id, turn_message_id,
+          registration_id, device_reference, notification_id, preview, state, last_result,
+          next_attempt_at, expires_at, completed_at, evidence_json
+        )
+        SELECT NEWID(), @owner, @sessionId, @messageId, @turnMessageId,
+          r.registration_id, CONVERT(char(36), r.registration_id),
+          CONCAT(N'reply-', CONVERT(nvarchar(20), @messageId)),
+          @preview,
+          CASE WHEN a.state = N'accepted' THEN N'suppressed' ELSE N'pending' END,
+          CASE WHEN a.state = N'accepted' THEN N'approval_delivered' ELSE NULL END,
+          SYSUTCDATETIME(), DATEADD(hour, 1, SYSUTCDATETIME()),
+          CASE WHEN a.state = N'accepted' THEN SYSUTCDATETIME() ELSE NULL END,
+          @evidence
+        FROM dbo.approval_notification_registrations r
+        OUTER APPLY (
+          SELECT TOP (1) a.state
+          FROM dbo.reply_notification_approval_claims c
+          INNER JOIN dbo.reply_notification_approval_deliveries a
+            ON a.confirmation_id = c.confirmation_id
+            AND a.device_reference = CONVERT(char(36), r.registration_id)
+          WHERE c.owner_object_id = @owner AND c.turn_message_id = @turnMessageId
+            AND a.state = N'accepted'
+          ORDER BY c.created_at DESC
+        ) a
+        WHERE r.owner_object_id = @owner AND r.expires_at > SYSUTCDATETIME()
+          AND NOT EXISTS (
+            SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
+            WHERE tombstone.owner_object_id = r.owner_object_id
+              AND tombstone.device_token_hash = CONVERT(
+                char(64),
+                HASHBYTES(N'SHA2_256', CONVERT(varbinary(512), LOWER(r.device_token))),
+                2
+              )
+          );
+      END;
+      SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), session_id) AS session_id,
+        role, text, model, at, metadata
+      FROM @inserted;`);
+    const result = input.signal ? await execute(request, input.signal, write) : await write();
+    const row = result.recordset[0];
+    await transaction.commit();
+    return row ? messageFromRow(row) : null;
+  } catch (error) {
+    try { await transaction.rollback(); } catch { /* Preserve the original delivery error. */ }
+    throw error;
+  }
+}
+
 export function createConversationStore(pool: sql.ConnectionPool): ConversationStore {
   let initialized = false;
   let fullTextSearchAvailable = false;
+  async function saveWindow(channel: 'voice' | 'chat', owner: string, turnId: string, sourceItemId: string,
+    block: Extract<ChatBlock, { type: 'voice-window' | 'view' }>) {
+    if (!validReplyToTurnId(turnId)) return false;
+    const trustedBlobHost = trustedBlobHostFromEnvironment();
+    if (!isChatBlock(block, trustedBlobHost ? { trustedBlobHost } : {})) throw new TypeError('Invalid conversation window');
+    const result = await pool.request()
+      .input('channel', sql.NVarChar(16), channel)
+      .input('turnId', sql.BigInt, BigInt(turnId))
+      .input('owner', sql.UniqueIdentifier, owner)
+      .input('artifactId', sql.UniqueIdentifier, 'view' in block.data && block.data.view.renderer === 'html-app' ? block.data.view.data.artifactId : null)
+      .input('requestedVersion', sql.Int, block.artifactVersion ?? null)
+      .input('sourceItemId', sql.NVarChar(128), sourceItemId)
+      .input('title', sql.NVarChar(200), block.title)
+      .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ blocks: [block], ...(channel === 'voice' ? { replyToTurnId: turnId } : {}) }))
+      .query<{ id: string }>(`IF @artifactId IS NOT NULL
+        BEGIN
+          DECLARE @version int = (SELECT COALESCE(@requestedVersion, artifact.version_number)
+            FROM dbo.workspace_html_artifacts AS artifact WHERE artifact.id = @artifactId AND artifact.owner_object_id = @owner
+              AND (@requestedVersion IS NULL OR artifact.version_number = @requestedVersion OR EXISTS (
+                SELECT 1 FROM dbo.workspace_html_artifact_versions AS history
+                WHERE history.artifact_id = artifact.id AND history.version_number = @requestedVersion)));
+          IF @version IS NULL THROW 51000, 'Conversation window artifact unavailable', 1;
+          SET @metadata = JSON_MODIFY(@metadata, '$.blocks[0].artifactVersion', @version);
+        END;
+        MERGE dbo.messages WITH (HOLDLOCK) AS target
+        USING (SELECT s.id, s.language FROM dbo.jarvis_sessions s JOIN dbo.messages m ON m.jarvis_session_id = s.id
+               WHERE m.id = @turnId AND m.role = N'dan' AND s.channel = @channel) AS source
+        ON target.jarvis_session_id = source.id AND target.source_item_id = @sourceItemId AND target.role = N'jarvis'
+        WHEN MATCHED THEN UPDATE SET text = @title,
+          metadata = JSON_MODIFY(@metadata, '$.blocks[0].id', JSON_VALUE(target.metadata, '$.blocks[0].id'))
+        WHEN NOT MATCHED THEN INSERT (jarvis_session_id, role, text, language, interrupted, source_item_id, metadata)
+          VALUES (source.id, N'jarvis', @title, source.language, 0, @sourceItemId, @metadata)
+        OUTPUT CONVERT(varchar(20), inserted.id) AS id;`);
+    return result.recordset.length === 1;
+  }
   return {
     async initialize() {
       if (initialized) return;
@@ -230,9 +428,19 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return row ? sessionFromRow(row) : null;
     },
 
-    async endSession(sessionId) {
+    async endSession(sessionId, voiceUsage) {
+      if (voiceUsage?.providerVoiceSeconds !== undefined && (!Number.isFinite(voiceUsage.providerVoiceSeconds) ||
+          voiceUsage.providerVoiceSeconds < 0 || voiceUsage.providerVoiceSeconds > 24 * 60 * 60)) {
+        throw new RangeError('Provider voice usage is invalid');
+      }
       const result = await pool.request()
         .input('sessionId', sql.BigInt, BigInt(sessionId))
+        .input(
+          'providerVoiceMinutes',
+          sql.Decimal(19, 6),
+          voiceUsage?.providerVoiceSeconds === undefined ? null : voiceUsage.providerVoiceSeconds / 60,
+        )
+        .input('allowWallClockFallback', sql.Bit, voiceUsage?.allowWallClockFallback ?? false)
         .query<{ session_exists: number }>(`DECLARE @ended TABLE (
             id bigint NOT NULL,
             channel nvarchar(16) NOT NULL,
@@ -249,10 +457,12 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
             INSERT INTO dbo.usage (jarvis_session_id, source, metric, quantity, source_event_id, at)
             SELECT id, N'voice', N'minutes',
-              CONVERT(decimal(19,6), DATEDIFF_BIG(MILLISECOND, started_at, ended_at)) / 60000.0,
+              COALESCE(@providerVoiceMinutes,
+                CONVERT(decimal(19,6), DATEDIFF_BIG(MILLISECOND, started_at, ended_at)) / 60000.0),
               CONVERT(nvarchar(300), id), ended_at
             FROM @ended
-            WHERE channel = N'voice';
+            WHERE channel = N'voice'
+              AND (@providerVoiceMinutes IS NOT NULL OR @allowWallClockFallback = 1);
 
             DECLARE @session_exists int = CONVERT(int, CASE WHEN EXISTS (
               SELECT 1 FROM dbo.jarvis_sessions WHERE id = @sessionId
@@ -267,8 +477,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset[0]?.session_exists === 1;
     },
 
+    saveVoiceWindow: (owner, turnId, sourceItemId, block) => saveWindow('voice', owner, turnId, sourceItemId, block),
+    saveChatWindow: (owner, turnId, sourceItemId, block) => saveWindow('chat', owner, turnId, sourceItemId, block),
+
+    readDraft: owner => readDraft(pool, owner),
+    writeDraft: (owner, text, revision) => writeDraft(pool, owner, text, revision),
     async addMessage(input) {
-      if (input.attachmentIds?.length) return addMessageWithAttachments(pool, input);
+      if (input.attachmentIds?.length || input.draft) return addComposerMessage(pool, input);
+      if (input.replyNotification) return addMessageWithReplyNotification(pool, input);
       const request = pool.request()
         .input('sessionId', sql.BigInt, BigInt(input.sessionId))
         .input('role', sql.NVarChar(16), input.role)
@@ -296,6 +512,236 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return row ? messageFromRow(row) : null;
     },
 
+    async addProactiveMessage(input): Promise<AddProactiveMessageResult> {
+      input.signal?.throwIfAborted();
+      const delivery = input.replyNotification;
+      if (delivery &&
+          (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
+            delivery.ownerObjectId.toLowerCase() !== input.ownerObjectId.toLowerCase() ||
+            delivery.turnMessageId !== undefined &&
+              (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
+                BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n))) {
+        throw new TypeError('Invalid proactive reply notification');
+      }
+      const transaction = new sql.Transaction(pool);
+      let activeRequest: sql.Request | undefined;
+      const cancel = () => activeRequest?.cancel();
+      input.signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+        activeRequest = new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+          .input('run', sql.Char(36), input.runId)
+          .input('hash', sql.Char(64), input.textHash)
+          .input('dayStart', sql.DateTime2, input.dayStart)
+          .input('sessionId', sql.BigInt, BigInt(input.sessionId));
+        const existing = await activeRequest.query<MessageRow>(`DECLARE @lockResult int;
+          DECLARE @resource nvarchar(255) =
+            CONCAT(N'jarvis.pi.message:', LOWER(CONVERT(nvarchar(36), @owner)));
+          EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+            @LockOwner = 'Transaction', @LockTimeout = 10000;
+          IF @lockResult < 0 THROW 51001, 'Could not acquire PI message admission lock', 1;
+          SELECT CONVERT(varchar(20), receipt.message_id) AS id,
+            CONVERT(varchar(20), receipt.session_id) AS session_id,
+            message.role, message.text, message.model, message.at, message.metadata
+          FROM dbo.pi_message AS receipt
+          INNER JOIN dbo.messages AS message ON message.id = receipt.message_id
+          WHERE receipt.owner_object_id = @owner
+            AND receipt.run_id = @run AND receipt.text_hash = @hash;
+
+          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' THEN 1 END) AS sent_today,
+            MAX(CASE WHEN text_hash = @hash THEN 1 ELSE 0 END) AS duplicate_today
+          FROM dbo.pi_message
+          WHERE owner_object_id = @owner AND at >= @dayStart;
+
+          SELECT CONVERT(bit, CASE WHEN EXISTS (
+            SELECT 1 FROM dbo.jarvis_sessions
+            WHERE id = @sessionId
+          ) THEN 1 ELSE 0 END) AS session_exists;`);
+        const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
+        if (existingRecord?.[0]) {
+          input.signal?.throwIfAborted();
+          await transaction.commit();
+          return { status: 'existing', message: messageFromRow(existingRecord[0]) };
+        }
+        const counts = (existing.recordsets[1] as Array<{
+          sent_today: number;
+          duplicate_today: number | null;
+        }> | undefined)?.[0];
+        const session = (existing.recordsets[2] as Array<{ session_exists: boolean }> | undefined)?.[0];
+        if (!session?.session_exists) {
+          input.signal?.throwIfAborted();
+          await transaction.commit();
+          return { status: 'session_missing', message: null };
+        }
+        if ((counts?.duplicate_today ?? 0) === 1) {
+          input.signal?.throwIfAborted();
+          await transaction.commit();
+          return { status: 'duplicate', message: null };
+        }
+        if (Number(counts?.sent_today ?? 0) >= input.maxMessages) {
+          input.signal?.throwIfAborted();
+          await transaction.commit();
+          return { status: 'daily_limit', message: null };
+        }
+        activeRequest = new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+          .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence));
+        await activeRequest.query(`IF EXISTS (
+            SELECT 1
+            FROM OPENJSON(@evidence) AS evidence
+            WHERE JSON_VALUE(evidence.value, '$.origin') = N'situation'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM dbo.pi_situational_state AS state WITH (UPDLOCK, HOLDLOCK)
+                CROSS APPLY OPENJSON(state.state_json, '$.sources') AS source
+                CROSS APPLY OPENJSON(state.state_json, '$.refs') AS ref
+                INNER JOIN dbo.pi_situation_ref_authority AS authority
+                  WITH (UPDLOCK, HOLDLOCK)
+                  ON authority.owner_object_id = state.owner_object_id
+                  AND authority.source_id =
+                    JSON_VALUE(evidence.value, '$.source') COLLATE Latin1_General_100_BIN2
+                  AND authority.ref_id =
+                    JSON_VALUE(evidence.value, '$.ref') COLLATE Latin1_General_100_BIN2
+                INNER JOIN dbo.proactive_source_status AS status WITH (UPDLOCK, HOLDLOCK)
+                  ON status.owner_object_id = state.owner_object_id
+                  AND status.source_id = JSON_VALUE(evidence.value, '$.source')
+                WHERE state.owner_object_id = @owner
+                  AND JSON_VALUE(source.value, '$.id') = JSON_VALUE(evidence.value, '$.source')
+                  AND JSON_VALUE(source.value, '$.state') = N'fresh'
+                  AND TRY_CONVERT(datetime2(7), JSON_VALUE(source.value, '$.verifiedAt')) =
+                    TRY_CONVERT(datetime2(7), JSON_VALUE(evidence.value, '$.verifiedAt'))
+                  AND JSON_VALUE(ref.value, '$.source') = JSON_VALUE(evidence.value, '$.source')
+                  AND JSON_VALUE(ref.value, '$.id') = JSON_VALUE(evidence.value, '$.ref')
+                  AND JSON_VALUE(ref.value, '$.identity') = JSON_VALUE(evidence.value, '$.identity')
+                  AND JSON_VALUE(ref.value, '$.observedAt') = JSON_VALUE(evidence.value, '$.observedAt')
+                  AND TRY_CONVERT(datetime2(7), JSON_VALUE(ref.value, '$.verifiedAt')) =
+                    TRY_CONVERT(datetime2(7), JSON_VALUE(evidence.value, '$.verifiedAt'))
+                  AND JSON_VALUE(ref.value, '$.materialHash') =
+                    JSON_VALUE(evidence.value, '$.materialHash')
+                  AND authority.activated_at IS NOT NULL
+                  AND authority.invalidated_at IS NULL
+                  AND authority.provider_identity = JSON_VALUE(evidence.value, '$.identity')
+                  AND authority.material_hash =
+                    JSON_VALUE(evidence.value, '$.materialHash') COLLATE Latin1_General_100_BIN2
+                  AND authority.verified_at =
+                    TRY_CONVERT(datetime2(7), JSON_VALUE(evidence.value, '$.verifiedAt'))
+                  AND status.state = N'ok'
+                  AND status.verified_at =
+                    TRY_CONVERT(datetime2(7), JSON_VALUE(evidence.value, '$.verifiedAt'))
+                  AND (status.invalidated_at IS NULL
+                    OR status.verified_at > status.invalidated_at)
+              )
+          ) THROW 51002, 'Proactive situation evidence generation changed before delivery', 1;`);
+        activeRequest = new sql.Request(transaction)
+          .input('sessionId', sql.BigInt, BigInt(input.sessionId))
+          .input('text', sql.NVarChar(sql.MAX), input.text)
+          .input('model', sql.NVarChar(100), input.model)
+          .input('language', sql.NVarChar(8), input.language)
+          .input('at', sql.DateTime2, input.at);
+        const inserted = await activeRequest.query<MessageRow>(`INSERT INTO dbo.messages
+            (jarvis_session_id, role, text, model, language, interrupted, at)
+          OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
+            CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
+            INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
+          SELECT @sessionId, N'jarvis', @text, @model, @language, 0, @at
+          FROM dbo.jarvis_sessions
+          WHERE id = @sessionId;`);
+        const message = inserted.recordset[0];
+        if (!message) {
+          await transaction.commit();
+          return { status: 'session_missing', message: null };
+        }
+        activeRequest = new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+          .input('at', sql.DateTime2, input.at)
+          .input('run', sql.Char(36), input.runId)
+          .input('session', sql.BigInt, BigInt(input.sessionId))
+          .input('message', sql.BigInt, BigInt(message.id))
+          .input('hash', sql.Char(64), input.textHash)
+          .input('text', sql.NVarChar(1500), input.text)
+          .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence))
+          .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds));
+        await activeRequest.query(`INSERT dbo.pi_message (
+            at, run_id, session_id, message_id, text_hash,
+            owner_object_id, message_text, evidence_json, follow_up_ids_json
+          ) VALUES (
+            @at, @run, @session, @message, @hash,
+            @owner, @text, @evidence, @followUps
+          );`);
+        if (delivery) {
+          if (delivery.turnMessageId !== undefined) {
+            activeRequest = new sql.Request(transaction)
+              .input('owner', sql.UniqueIdentifier, delivery.ownerObjectId)
+              .input('turnMessageId', sql.BigInt, BigInt(delivery.turnMessageId));
+            await activeRequest.query(`DECLARE @lockResult int;
+              DECLARE @resource nvarchar(255) = CONCAT(
+                N'jarvis.reply-notification-turn:',
+                LOWER(CONVERT(nvarchar(36), @owner)),
+                N':',
+                CONVERT(nvarchar(20), @turnMessageId)
+              );
+              EXEC @lockResult = sys.sp_getapplock
+                @Resource=@resource, @LockMode='Exclusive',
+                @LockOwner='Transaction', @LockTimeout=5000;
+              IF @lockResult < 0 THROW 51002, 'Reply notification turn unavailable', 1;`);
+          }
+          activeRequest = new sql.Request(transaction)
+            .input('owner', sql.UniqueIdentifier, delivery.ownerObjectId)
+            .input('turnMessageId', sql.BigInt,
+              delivery.turnMessageId === undefined ? null : BigInt(delivery.turnMessageId))
+            .input('session', sql.BigInt, BigInt(input.sessionId))
+            .input('message', sql.BigInt, BigInt(message.id))
+            .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
+            .input('evidence', sql.NVarChar(sql.MAX),
+              serializeReplyNotificationEvidence(delivery.evidence));
+          await activeRequest.query(`INSERT dbo.reply_notification_deliveries (
+              id, owner_object_id, jarvis_session_id, message_id, turn_message_id,
+              registration_id, device_reference, notification_id, preview, state, last_result,
+              next_attempt_at, expires_at, completed_at, evidence_json
+            )
+            SELECT NEWID(), @owner, @session, @message, @turnMessageId,
+              r.registration_id, CONVERT(char(36), r.registration_id),
+              CONCAT(N'reply-', CONVERT(nvarchar(20), @message)),
+              @preview,
+              CASE WHEN a.state = N'accepted' THEN N'suppressed' ELSE N'pending' END,
+              CASE WHEN a.state = N'accepted' THEN N'approval_delivered' ELSE NULL END,
+              SYSUTCDATETIME(), DATEADD(hour, 1, SYSUTCDATETIME()),
+              CASE WHEN a.state = N'accepted' THEN SYSUTCDATETIME() ELSE NULL END,
+              @evidence
+            FROM dbo.approval_notification_registrations r
+            OUTER APPLY (
+              SELECT TOP (1) a.state
+              FROM dbo.reply_notification_approval_claims c
+              INNER JOIN dbo.reply_notification_approval_deliveries a
+                ON a.confirmation_id = c.confirmation_id
+                AND a.device_reference = CONVERT(char(36), r.registration_id)
+              WHERE c.owner_object_id = @owner AND c.turn_message_id = @turnMessageId
+                AND a.state = N'accepted'
+              ORDER BY c.created_at DESC
+            ) a
+            WHERE r.owner_object_id = @owner AND r.expires_at > SYSUTCDATETIME()
+              AND NOT EXISTS (
+                SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
+                WHERE tombstone.owner_object_id = r.owner_object_id
+                  AND tombstone.device_token_hash = CONVERT(
+                    char(64),
+                    HASHBYTES(N'SHA2_256', CONVERT(varbinary(512), LOWER(r.device_token))),
+                    2
+                  )
+              );`);
+        }
+        input.signal?.throwIfAborted();
+        await transaction.commit();
+        return { status: 'stored', message: messageFromRow(message) };
+      } catch (error) {
+        try { await transaction.rollback(); } catch { /* Preserve the message write failure. */ }
+        throw error;
+      } finally {
+        input.signal?.removeEventListener('abort', cancel);
+      }
+    },
+
     async setVisualContext({ sessionId, messageId, visualContext }) {
       const metadata = messageMetadata({ sessionId, role: 'dan', text: '', model: null, visualContext });
       const result = await pool.request()
@@ -307,16 +753,18 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.rowsAffected[0] === 1;
     },
 
-    async updateMessage(messageId, text) {
+    async updateMessage({ messageId, sessionId, role, text }) {
       const result = await pool.request()
         .input('messageId', sql.BigInt, BigInt(messageId))
+        .input('sessionId', sql.BigInt, BigInt(sessionId))
+        .input('role', sql.NVarChar(16), role)
         .input('text', sql.NVarChar(sql.MAX), text)
         .query<MessageRow>(`UPDATE dbo.messages
           SET text = @text
           OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
             CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
             INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
-          WHERE id = @messageId AND role = N'dan';`);
+          WHERE id = @messageId AND jarvis_session_id = @sessionId AND role = @role;`);
       const row = result.recordset[0];
       return row ? messageFromRow(row) : null;
     },
@@ -324,10 +772,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
     async getDanMessageIdBySourceItemId(sourceItemId) {
       const result = await databaseReadRequest(pool)
         .input('sourceItemId', sql.NVarChar(128), sourceItemId)
-        .query<{ id: string }>(`SELECT TOP (1) CONVERT(varchar(20), id) AS id
-          FROM dbo.messages
-          WHERE source_item_id = @sourceItemId AND role = N'dan'
-          ORDER BY id DESC;`);
+        .query<{ id: string }>(`SELECT TOP (1) CONVERT(varchar(20), m.id) AS id
+          FROM dbo.messages AS m
+          WHERE m.source_item_id = @sourceItemId AND m.role = N'dan'
+          ORDER BY m.id DESC;`);
       return result.recordset[0]?.id ?? null;
     },
 
@@ -410,11 +858,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
                 SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = s.id))))
           ORDER BY m.id DESC;
 
-          SELECT CONVERT(varchar(20), id) AS id,
+          SELECT CONVERT(varchar(20), h.id) AS id,
             CONVERT(varchar(20), session_id) AS session_id, channel, language, role, text, model,
             interrupted, voice_minutes, metadata, at
-          FROM @history
-          ORDER BY id;
+          FROM @history AS h
+          ORDER BY h.id;
 
           SELECT CONVERT(varchar(20), tc.id) AS id,
             CONVERT(varchar(20), tc.message_id) AS message_id, tc.tool, tc.outcome,

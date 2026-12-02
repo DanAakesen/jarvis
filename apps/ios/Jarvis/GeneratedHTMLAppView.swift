@@ -7,6 +7,13 @@ struct HTMLAppRenderer: View {
     let artifactId: String
     let runtime: WorkspaceRuntime
     let language: JarvisAppLanguage
+    var artifactVersion: Int? = nil
+    var voiceHeight: CGFloat? = nil
+    var isInlineChat = false
+    var fullScreen = false
+    var revision: String? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var artifact: HtmlArtifact?
     @State private var failedArtifactID: String?
@@ -15,8 +22,32 @@ struct HTMLAppRenderer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
             if let artifact, artifact.id.caseInsensitiveCompare(artifactId) == .orderedSame {
-                SandboxedHTMLApp(artifact: artifact)
-                    .frame(height: 560)
+                let app = SandboxedHTMLApp(
+                    artifact: artifact,
+                    colorScheme: colorScheme,
+                    isVoicePanel: voiceHeight != nil,
+                    compactPreview: isInlineChat,
+                    palette: JarvisPalette.shared.selection
+                )
+                if isInlineChat {
+                    app.containerRelativeFrame(.vertical) { height, _ in
+                        min(height * 0.42, JarvisDesignTokens.chatVisualPreviewMaxHeight)
+                    }
+                    .mask {
+                        VStack(spacing: 0) {
+                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                        }
+                    }
+                } else if fullScreen {
+                    app.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisDesignTokens.controlMinimumHeight,
+                              maxHeight: voiceHeight ?? 560)
+                }
             }
             if failedArtifactID == artifactId {
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
@@ -30,11 +61,11 @@ struct HTMLAppRenderer: View {
                     .frame(maxWidth: .infinity, minHeight: 160)
             }
         }
-        .task(id: "\(artifactId)-\(attempt)") {
+        .task(id: "\(artifactId)-\(revision ?? "")-\(artifactVersion ?? 0)-\(attempt)") {
             if artifact?.id.caseInsensitiveCompare(artifactId) != .orderedSame { artifact = nil }
             failedArtifactID = nil
             do {
-                let loadedArtifact = try await runtime.loadHTMLArtifact(id: artifactId)
+                let loadedArtifact = try await runtime.loadHTMLArtifact(id: artifactId, version: artifactVersion)
                 guard !Task.isCancelled else { return }
                 artifact = loadedArtifact
             } catch is CancellationError {
@@ -52,6 +83,10 @@ struct HTMLAppRenderer: View {
 
 private struct SandboxedHTMLApp: UIViewRepresentable {
     let artifact: HtmlArtifact
+    let colorScheme: ColorScheme
+    let isVoicePanel: Bool
+    let compactPreview: Bool
+    let palette: JarvisPaletteSelection
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -68,31 +103,107 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
+        if isVoicePanel {
+            webView.scrollView.contentInsetAdjustmentBehavior = .never
+            let inset = JarvisDesignTokens.voicePanelEdgeInset
+            webView.scrollView.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
+            webView.scrollView.verticalScrollIndicatorInsets = webView.scrollView.contentInset
+            webView.scrollView.setContentOffset(CGPoint(x: 0, y: -inset), animated: false)
+        }
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        guard context.coordinator.loadedArtifactID != artifact.id else { return }
-        context.coordinator.loadedArtifactID = artifact.id
-        webView.loadHTMLString(Self.sandboxedDocument(artifact.html), baseURL: nil)
+        let allowsInternalScrolling = !compactPreview
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = !compactPreview
+        if webView.scrollView.isScrollEnabled != allowsInternalScrolling {
+            webView.scrollView.isScrollEnabled = allowsInternalScrolling
+            if compactPreview {
+                webView.scrollView.setContentOffset(CGPoint(x: 0, y: -webView.scrollView.adjustedContentInset.top), animated: false)
+            }
+        }
+        let appearance: UIUserInterfaceStyle = colorScheme == .dark ? .dark : .light
+        if webView.overrideUserInterfaceStyle != appearance {
+            webView.overrideUserInterfaceStyle = appearance
+        }
+        let coordinator = context.coordinator
+        let theme = Self.windowAppearance(palette, scheme: colorScheme)
+        let themeChanged = coordinator.theme != theme
+        coordinator.theme = theme
+        if coordinator.loadedArtifact != artifact {
+            coordinator.loadedArtifact = artifact
+            webView.loadHTMLString(Self.sandboxedDocument(artifact.html, theme: theme), baseURL: nil)
+        } else if themeChanged {
+            coordinator.updateTheme(in: webView)
+        }
     }
 
-    private static func sandboxedDocument(_ html: String) -> String {
+    private static func sandboxedDocument(_ html: String, theme: String?) -> String {
         let policy = """
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: https:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none'">
         <meta name="referrer" content="no-referrer">
         """
+        let appearance = theme.map {
+            """
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <style id="jarvis-voice-theme">\($0)</style>
+            """
+        } ?? ""
         guard let doctype = html.range(
             of: #"^\s*<!doctype[^>]*>"#,
             options: [.regularExpression, .caseInsensitive]
         ) else {
-            return policy + html
+            return policy + appearance + html
         }
-        return String(html[..<doctype.upperBound]) + policy + String(html[doctype.upperBound...])
+        return String(html[..<doctype.upperBound]) + policy + appearance + String(html[doctype.upperBound...])
+    }
+
+    private static func windowAppearance(_ palette: JarvisPaletteSelection, scheme: ColorScheme) -> String {
+        func color(_ value: UIColor) -> String {
+            func rgb(in style: UIUserInterfaceStyle) -> String {
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                _ = value.resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+                    .getRed(&r, green: &g, blue: &b, alpha: &a)
+                return "rgb(\(Int((r * 255).rounded())) \(Int((g * 255).rounded())) \(Int((b * 255).rounded()))"
+            }
+            return "light-dark(\(rgb(in: .light)), \(rgb(in: .dark)))"
+        }
+        return """
+        :root {
+            color-scheme: \(scheme == .dark ? "dark" : "light") !important;
+            --jarvis-text: \(color(.label));
+            --jarvis-muted: \(color(.secondaryLabel));
+            --jarvis-background: \(color(UIColor(JarvisDesignTokens.glassSolid)));
+            --jarvis-accent: \(color(UIColor(palette.primaryColor)));
+            --jarvis-accent-warm: var(--jarvis-accent);
+            --jarvis-accent-secondary: \(color(UIColor(palette.secondaryColor)));
+            --jarvis-error: \(color(.systemRed));
+        }
+        html, body, [data-jarvis-document-root] { background: transparent !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
+        :where(body) { margin: 0; color: var(--jarvis-text); font-family: system-ui, sans-serif; }
+        [data-jarvis-standalone-title] { display: none !important; }
+        body { overflow-wrap: anywhere; }
+        :where(img, svg, canvas, video) { max-inline-size: 100%; }
+        :where(pre) { white-space: pre-wrap; }
+        :where(a) { color: var(--jarvis-accent); }
+        """
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
-        var loadedArtifactID: String?
+        var loadedArtifact: HtmlArtifact?
+        var theme: String?
+
+        func updateTheme(in webView: WKWebView) {
+            guard let theme else { return }
+            webView.callAsyncJavaScript(
+                "const style = document.getElementById('jarvis-voice-theme'); if (style) style.textContent = css;",
+                arguments: ["css": theme], in: nil, in: .page, completionHandler: nil
+            )
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            updateTheme(in: webView)
+        }
 
         func webView(
             _ webView: WKWebView,

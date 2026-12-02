@@ -19,18 +19,10 @@ struct JarvisSidebarMenuButton: View {
 }
 
 enum JarvisDesignTokens {
-    static let primaryAccent = adaptiveColor(
-        light: UIColor(red: 180.0 / 255, green: 95.0 / 255, blue: 6.0 / 255, alpha: 1),
-        dark: UIColor(red: 1, green: 180.0 / 255, blue: 92.0 / 255, alpha: 1)
-    )
-    static let primaryAccentForeground = adaptiveColor(
-        light: .white,
-        dark: UIColor(red: 29.0 / 255, green: 18.0 / 255, blue: 0, alpha: 1)
-    )
-    static let secondaryAccent = adaptiveColor(
-        light: UIColor(red: 111.0 / 255, green: 101.0 / 255, blue: 81.0 / 255, alpha: 1),
-        dark: UIColor(red: 201.0 / 255, green: 191.0 / 255, blue: 174.0 / 255, alpha: 1)
-    )
+    static var primaryAccent: Color { JarvisPalette.shared.primaryColor }
+    static var primaryAccentForeground: Color { JarvisPalette.shared.onPrimaryColor }
+    static var secondaryAccent: Color { JarvisPalette.shared.secondaryColor }
+    static let controlInk = Color.primary.opacity(0.82)
     static let pageBackground = adaptiveColor(
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
         dark: UIColor(red: 7.0 / 255, green: 9.0 / 255, blue: 15.0 / 255, alpha: 1)
@@ -40,14 +32,8 @@ enum JarvisDesignTokens {
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
         dark: UIColor(red: 2.0 / 255, green: 7.0 / 255, blue: 15.0 / 255, alpha: 1)
     )
-    static let ambientCool = adaptiveColor(
-        light: UIColor(red: 20.0 / 255, green: 118.0 / 255, blue: 141.0 / 255, alpha: 1),
-        dark: UIColor(red: 82.0 / 255, green: 220.0 / 255, blue: 250.0 / 255, alpha: 1)
-    )
-    static let ambientWarm = adaptiveColor(
-        light: UIColor(red: 232.0 / 255, green: 162.0 / 255, blue: 58.0 / 255, alpha: 1),
-        dark: UIColor(red: 1, green: 180.0 / 255, blue: 92.0 / 255, alpha: 1)
-    )
+    static var ambientCool: Color { secondaryAccent }
+    static var ambientWarm: Color { primaryAccent }
     static let ambientGreen = adaptiveColor(
         light: UIColor(red: 45.0 / 255, green: 179.0 / 255, blue: 93.0 / 255, alpha: 1),
         dark: UIColor(red: 61.0 / 255, green: 220.0 / 255, blue: 132.0 / 255, alpha: 1)
@@ -66,10 +52,9 @@ enum JarvisDesignTokens {
     static let liveActivityWaveformHeight: CGFloat = 28
     static let liveActivityInset: CGFloat = 12
     static let liveActivitySpacing: CGFloat = 8
-    static let liveActivityAccent = Color(red: 1, green: 180 / 255, blue: 92 / 255)
-    static let liveActivityStone = Color(red: 201 / 255, green: 191 / 255, blue: 174 / 255)
     static let contentInset: CGFloat = 20
     static let contentSpacing: CGFloat = 16
+    static let voicePanelEdgeInset: CGFloat = 14
     static let rowSpacing: CGFloat = 12
     static let compactSpacing: CGFloat = 4
     static let iconLabelSpacing: CGFloat = 6
@@ -85,7 +70,7 @@ enum JarvisDesignTokens {
     static let chartMinimumPointSpacing: CGFloat = 40
     static let chartMaximumWidth: CGFloat = 1_200
     static let timelineMarkerSize: CGFloat = 8
-    static let chartSeriesColors: [Color] = [primaryAccent, .blue, .green, .orange, .purple]
+    static var chartSeriesColors: [Color] { [primaryAccent, secondaryAccent, .green, .pink, .purple] }
     static let iconSize: CGFloat = 20
     static let sidebarWidthFraction: CGFloat = 0.74
     static let sidebarMaximumWidth: CGFloat = 320
@@ -158,6 +143,8 @@ enum JarvisDesignTokens {
     static let chatPlusMenuRowHeight: CGFloat = 44
     static let chatPlusMenuRadius: CGFloat = surfaceRadius
     static let chatLivePreviewHeight: CGFloat = 126
+    static let chatVisualPreviewMaxHeight: CGFloat = 280
+    static let chatVisualFadeDepth: CGFloat = 14
     static let chatGlassInset: CGFloat = 12
     static let chatGlassOpacity: CGFloat = 0.16
     static let chatBadgeInset: CGFloat = 6
@@ -187,15 +174,20 @@ enum JarvisDesignTokens {
     static let voiceCameraJPEGQuality = VoiceScreenShareContract.jpegQuality
     static let voiceScreenShareBarHeight: CGFloat = 58
     static let voiceScreenShareBarSpacing: CGFloat = 14
-    static let voiceCaptionMaximumHeight: CGFloat = 132
-    static let voiceAccessibilityCaptionMaximumHeight: CGFloat = 288
+    static let voiceIdleCaptionReservation: CGFloat = 132
+    static let voiceCaptionMaximumHeight: CGFloat = 236
+    static let voiceAccessibilityCaptionMaximumHeight: CGFloat = 360
+    static let voiceCaptionFadeDepth: CGFloat = 16
     static let voiceCaptionSpeakerSpacing: CGFloat = 6
     static let voiceCaptionLineSpacing: CGFloat = 4
-    static let voiceStatusFontSize: CGFloat = 17
+    static let voiceStatusFontSize: CGFloat = 24
     static let voiceContentSpacing: CGFloat = 14
-    static let voiceMinimizeDragDistance: CGFloat = 32
+    static let voiceVerticalSwipeDistance: CGFloat = 32
     static let voiceMinimizeSpringResponse: CGFloat = 0.38
     static let voiceMinimizeSpringDamping: CGFloat = 0.9
+    /// The orb stepping back for generated content and returning: one eased, critically damped spring, never linear.
+    /// It keeps its velocity when interrupted, and Reduce Motion replaces it with no animation.
+    static let voicePanelMotion: Animation = .smooth(duration: 0.55)
     static let voiceStatusSpacing: CGFloat = 12
     static let voiceEndActionColor = Color.red
     static let notesHorizontalInset: CGFloat = 16
@@ -209,18 +201,21 @@ enum JarvisDesignTokens {
         light: UIColor(red: 45.0 / 255, green: 179.0 / 255, blue: 93.0 / 255, alpha: 1),
         dark: UIColor(red: 61.0 / 255, green: 220.0 / 255, blue: 132.0 / 255, alpha: 1)
     )
-    /// Open task circles keep a warm orange ring that reads on both appearances; meaning is also in the label.
-    static let notesTaskRing = adaptiveColor(
-        light: UIColor(red: 200.0 / 255, green: 90.0 / 255, blue: 0, alpha: 1),
-        dark: UIColor(red: 1, green: 149.0 / 255, blue: 10.0 / 255, alpha: 1)
+    /// The General folder's muted violet; the graph labels every cluster by name as well.
+    static let notesFolderGeneral = adaptiveColor(
+        light: UIColor(red: 111.0 / 255, green: 79.0 / 255, blue: 214.0 / 255, alpha: 1),
+        dark: UIColor(red: 182.0 / 255, green: 156.0 / 255, blue: 1, alpha: 1)
     )
+    /// Open task circles use the owner’s accent. The label also conveys the task state.
+    static var notesTaskRing: Color { primaryAccent }
+    static let notesHighlight = Color(uiColor: .systemYellow).opacity(0.32)
     /// Tighter rows in forms and sheets, which open at half height.
     static let sheetRowMinimumHeight: CGFloat = 40
     static let labelledHorizontalPadding: CGFloat = 16
     static let labelledVerticalPadding: CGFloat = 10
     static let periodSelectorHorizontalInset: CGFloat = 10
-    static let notesGraphNodeRadius: CGFloat = 5
-    static let notesGraphEdgeWidth: CGFloat = 1
+    static let periodLensVerticalMargin: CGFloat = 6
+    static let periodLensMinimumHeight = controlMinimumHeight - 2 * periodLensVerticalMargin
     static let notesInlineSpacing: CGFloat = 4
     static let segmentedBarSpacing: CGFloat = 12
     static let segmentedSelectionInset: CGFloat = 3
@@ -238,15 +233,6 @@ enum JarvisDesignTokens {
     static let notesEditorMinimumHeight: CGFloat = 120
     static let notesConflictPreviewMaximumHeight: CGFloat = 120
     static let notesConflictPanelRadius: CGFloat = 16
-    static let notesGraphSelectionStroke: CGFloat = 2
-    static let notesGraphNodeLabelWidth: CGFloat = 96
-    static let notesGraphLabelOffset: CGFloat = 18
-    static let notesGraphMinimumZoom: CGFloat = 0.65
-    static let notesGraphMaximumZoom: CGFloat = 4
-    static let notesGraphEmphasizedOpacity: Double = 0.38
-    static let notesGraphDimmedOpacity: Double = 0.12
-    static let notesGraphNeighbourOpacity: Double = 0.72
-    static let notesGraphNodeOpacity: Double = 0.46
     static let notesSearchSnippetLineLimit = 2
     static let settingsHorizontalInset = notesHorizontalInset
     static let settingsSectionSpacing = notesSectionSpacing
@@ -254,8 +240,8 @@ enum JarvisDesignTokens {
     static let settingsRowMinimumHeight = notesRowMinimumHeight
     static let settingsIconSize = notesIconSize
     static let settingsSearchRadius: CGFloat = 20
-    static let settingsAccent = primaryAccent
-    static let settingsSecondaryAccent = secondaryAccent
+    static var settingsAccent: Color { primaryAccent }
+    static var settingsSecondaryAccent: Color { secondaryAccent }
     static let healthHorizontalInset: CGFloat = 16
     static let healthSectionSpacing: CGFloat = 16
     static let healthRowSpacing: CGFloat = 12
@@ -274,11 +260,10 @@ enum JarvisDesignTokens {
     static let healthChartLineWidth: CGFloat = 2
     static let healthTargetLineWidth: CGFloat = 1
     static let healthTargetLineDash: [CGFloat] = [4, 3]
-    static let healthPanelRadius: CGFloat = surfaceRadius
-    static let healthAccent = primaryAccent
-    static let healthAccentForeground = primaryAccentForeground
-    static let accentSecondary = secondaryAccent
-    static let healthAccentSecondary = secondaryAccent
+    static var healthAccent: Color { primaryAccent }
+    static var healthAccentForeground: Color { primaryAccentForeground }
+    static var accentSecondary: Color { secondaryAccent }
+    static var healthAccentSecondary: Color { secondaryAccent }
     static let factoryHorizontalInset: CGFloat = 16
     static let factorySectionSpacing: CGFloat = 12
     static let factoryControlHeight: CGFloat = 44
@@ -293,9 +278,9 @@ enum JarvisDesignTokens {
     static let factorySkeletonSecondaryHeight: CGFloat = 12
     static let factoryMultilineMinimumLines = 4
     static let factoryMultilineMaximumLines = 10
-    static let factoryAccent = primaryAccent
-    static let factoryAccentForeground = primaryAccentForeground
-    static let factorySecondaryAccent = secondaryAccent
+    static var factoryAccent: Color { primaryAccent }
+    static var factoryAccentForeground: Color { primaryAccentForeground }
+    static var factorySecondaryAccent: Color { secondaryAccent }
     static let gateContentInset: CGFloat = 32
     static let gateOrbSize: CGFloat = 250
     static let gateOrbCenterTop: CGFloat = 296
@@ -306,25 +291,25 @@ enum JarvisDesignTokens {
     static let gateControlSpacing: CGFloat = 24
     static let gateBackgroundBlurRadius: CGFloat = 36
     static let gateStateFadeDuration: Double = 0.3
-    static let gateActionAccent = primaryAccent
-    static let gateActionForeground = primaryAccent
+    static var gateActionAccent: Color { primaryAccent }
+    static var gateActionForeground: Color { primaryAccent }
     static let gateFaceIDSymbolSize: CGFloat = 44
     /// The board's light glass fill (`--g-fill-bar`): white in light, deep blue-grey in dark.
+    static let dashboardCardTone = adaptiveColor(
+        light: UIColor(red: 0.93, green: 0.95, blue: 0.97, alpha: 1),
+        dark: UIColor(red: 0.11, green: 0.16, blue: 0.20, alpha: 1)
+    )
     static let glassFill = adaptiveColor(
         light: UIColor(white: 1, alpha: 0.44),
         dark: UIColor(red: 16.0 / 255, green: 22.0 / 255, blue: 30.0 / 255, alpha: 0.36)
     )
-    /// The warm glint at the end of the composer rim's sweep.
-    static let rimGlint = adaptiveColor(
-        light: UIColor(red: 1, green: 150.0 / 255, blue: 40.0 / 255, alpha: 1),
-        dark: UIColor(red: 1, green: 205.0 / 255, blue: 120.0 / 255, alpha: 1)
-    )
+    /// The accent glint at the end of the composer rim's sweep.
+    static var rimGlint: Color { primaryAccent }
 
-    // The cold-start opening screen is always dark, whatever the theme (docs/ui/opening-final-2026-11-14).
+    // The cold-start opening screen is always dark, whatever the theme.
     static let openingBackground = Color(red: 2.0 / 255, green: 7.0 / 255, blue: 15.0 / 255)
-    static let openingTrack = Color(red: 29.0 / 255, green: 55.0 / 255, blue: 84.0 / 255)
-    static let openingAmber = Color(red: 253.0 / 255, green: 205.0 / 255, blue: 81.0 / 255)
-    static let openingLine = Color(red: 82.0 / 255, green: 220.0 / 255, blue: 250.0 / 255)
+    static var openingTrack: Color { JarvisPalette.shared.secondaryDarkColor.opacity(0.25) }
+    static var openingAccent: Color { JarvisPalette.shared.primaryDarkColor }
     static let openingFadeDuration: Double = 0.3
     static let openingReducedFadeDuration: Double = 0.15
     static let openingBarCycle: Double = 1.5
@@ -386,6 +371,7 @@ struct JarvisNeuralBackground: View {
     var body: some View {
         ZStack {
             JarvisDesignTokens.neuralBackground
+                .overlay(JarvisSurfacePalette.shared.color("page")?.opacity(0.32) ?? .clear)
             GeometryReader { proxy in
                 JarvisNeuralBackgroundView(
                     activity: activity, effects: effects, orb: resolvedOrb(in: proxy),
@@ -414,27 +400,41 @@ struct JarvisNeuralBackground: View {
     }
 }
 
-/// The living background with its orb placed in it, for a screen whose window and composer overlay the orb (chat):
-/// the same network and states as Voice, a little quieter so text stays legible on top.
+/// The living background with its orb placed in it, behind every page: the same network and states as Voice, a
+/// little quieter so text stays legible on top. Chat passes `.full` effects; every other page `.calm`, so the orb
+/// and the signals are slower and rarer. Reduce Motion, the Background motion switch and Low Power Mode are
+/// honoured here for the orb as well as the network.
 struct JarvisNeuralStage: View {
     var activity: JarvisOrbActivity
+    var effects: JarvisNeuralEffects = .full
     var intensity = 0.7
     /// The dark glass orb turns muddy on the light page when it is thin, so light mode keeps it denser.
     var orbOpacity: (dark: Double, light: Double) = (0.42, 0.62)
 
     @Environment(\.jarvisBackgroundPaused) private var isCovered
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var motionEnabled = true
+
+    static func orbFrame(in size: CGSize) -> CGRect {
+        let diameter = min(size.width * 0.54, 240)
+        return CGRect(x: (size.width - diameter) / 2, y: size.height * 0.3 - diameter / 2,
+                      width: diameter, height: diameter)
+    }
 
     var body: some View {
         GeometryReader { proxy in
-            let diameter = min(proxy.size.width * 0.54, 240)
-            let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height * 0.3)
+            let frame = Self.orbFrame(in: proxy.size)
+            let diameter = frame.width
+            let center = CGPoint(x: frame.midX, y: frame.midY)
             ZStack {
                 JarvisNeuralBackground(
-                    activity: activity, effects: .full, orb: .local(center: center, radius: diameter / 2),
+                    activity: activity, effects: effects, orb: .local(center: center, radius: diameter / 2),
                     intensity: intensity
                 )
-                JarvisOrb(activity: activity, size: diameter, isPaused: isCovered)
+                JarvisOrb(
+                    activity: activity, size: diameter, isStatic: !motionEnabled, isPaused: isCovered,
+                    adaptsToLowPower: true
+                )
                     .opacity(colorScheme == .dark ? orbOpacity.dark : orbOpacity.light)
                     .position(center)
             }
@@ -454,14 +454,15 @@ struct JarvisScreenBackground: View {
 }
 
 struct JarvisGlassSurface: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
     var body: some View {
-        if reduceTransparency {
-            JarvisDesignTokens.glassSolid
-        } else {
-            Rectangle().fill(.ultraThinMaterial)
-        }
+        Color.clear.jarvisGlassSurface(in: Rectangle())
+    }
+}
+
+/// The background of a row in a native List or Form: the shared row surface (the glass of the glass buttons).
+struct JarvisGlassRowBackground: View {
+    var body: some View {
+        Color.clear.jarvisGlassSurface(in: Rectangle())
     }
 }
 
@@ -474,7 +475,7 @@ struct JarvisForm<Content: View>: View {
 
     var body: some View {
         Form {
-            content.listRowBackground(JarvisGlassSurface())
+            content.listRowBackground(JarvisGlassRowBackground())
         }
         .environment(\.defaultMinListRowHeight, JarvisDesignTokens.sheetRowMinimumHeight)
         .jarvisAmbientBackground()
@@ -502,7 +503,7 @@ struct JarvisList<Head: View, Content: View>: View {
             if customRowBackgrounds {
                 content
             } else {
-                content.listRowBackground(JarvisGlassSurface())
+                content.listRowBackground(JarvisGlassRowBackground())
             }
         }
         .scrollContentBackground(.hidden)
@@ -516,7 +517,15 @@ extension JarvisList where Head == EmptyView {
 }
 
 extension View {
-    /// The page's background: the neural network, calm unless the screen passes a `stage` (chat's live orb).
+    /// A page's background: the neural network with the orb behind the content, the same on every page. The page
+    /// chrome owns this, so no screen draws its own orb. Sheets and forms use `jarvisAmbientBackground()`, which
+    /// has no orb.
+    func jarvisPageBackground(activity: JarvisOrbActivity = .calm) -> some View {
+        jarvisAmbientBackground(stage: JarvisNeuralStage(activity: activity, effects: .calm))
+    }
+
+    /// The background of a sheet or form: the neural network without the orb, calm unless the screen passes a
+    /// `stage` (chat's live orb).
     func jarvisAmbientBackground(
         transparentNavigationBar: Bool = true,
         stage: JarvisNeuralStage? = nil

@@ -1,30 +1,37 @@
 import { backendLogAuthorizationSchema } from '../operations/backend-log-authorization.js';
 import { randomUUID } from 'node:crypto';
 import { generatedViewSchema, isGeneratedView } from '@jarvis/contracts';
+import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
-import { confirmToolCall, type ToolCallOutcome } from './tool-calls.js';
-import { isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
+import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
+import { effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import { setThemeTool } from './theme.js';
 import { registerNowRoutes } from './now.js';
 import { getUsageTool, registerUsageRoutes } from './usage.js';
 import { setJarvisModelTool } from './model-tools.js';
-import { getSettingsTool, updateSettingsTool } from './settings-tools.js';
+import { getCurrentLocationTool, getSettingsTool, updateSettingsTool } from './settings-tools.js';
 import { renewCredentialTool } from './credential-tools.js';
+import { manageFoundryAgentTool } from './foundry-agents.js';
 import { manageModelDeploymentTool, registerModelDeploymentRoutes } from './model-deployments.js';
 import { setAwayModeTool, setPresenceModeTool } from './away-mode.js';
 import { getStatusSummaryTool } from './status.js';
 import { getSystemHealthTool } from './system-health.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
+import { appleMapsTool } from './apple-maps.js';
 import { registerWorkspaceCommandRoutes, workspaceCommandTool } from './workspace-commands.js';
 import { readWindowTool } from './read-window.js';
 import { cancelJobTool, getJobTool, listJobsTool, registerJobRoutes } from './jobs.js';
 import { findChatReflexReplay } from './reflex.js';
+import { windowsOriginForMessage, windowsTurn } from './windows-origin.js';
+import { sharedScreenForMessage } from './shared-screen.js';
 import { executePhoneTool } from '../phone/approval.js';
 import { systemSmokeHttpResponse, systemSmokeResponseSchema, systemStatusResponseSchema } from '../system-status.js';
 import { toolArgumentRefusal, unexpectedToolArgument } from './tool-arguments.js';
 import { startWorkPresentation } from './work-presentation.js';
-import { brainMayRun } from '../pi/brain/policy.js';
+import { voiceWindowTurn } from './chat-blocks.js';
+import { withConfirmationTurn } from './owner-interactions.js';
+import { safeErrorFields } from '../logging.js';
 
 const readOnlyToolsWithoutMessage = new Set(['memory_search', 'vault_search', 'vault_read']);
 const smokeTools = new Set(['get_system_health', 'github_read', 'list_jobs', 'workspace_command']);
@@ -74,7 +81,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getSettingsTool, updateSettingsTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, setPresenceModeTool, setAwayModeTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, setPresenceModeTool, setAwayModeTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerModelDeploymentRoutes(app);
@@ -203,12 +210,13 @@ export const coreModule: BackendModule = {
         if (smoke && (!request.agentPrincipal || !smokeToolAllowed(tool.name, request.body))) {
           return reply.code(403).send({ error: 'Tool is unavailable to the read-only smoke role' });
         }
-        // A PI brain wake has no owner message. Only the agent principal may say so, and only its read-only tools and its
-        // own message, note and trail tools run; those prove the wake themselves.
+        // A PI brain wake has no owner message. Only the agent principal may say so; the brain's own tools prove the wake themselves.
         const brain = typeof request.headers['x-jarvis-brain'] === 'string';
-        if (brain && (!request.agentPrincipal || !brainMayRun(tool, request.body))) {
+        const piHeader = request.headers['x-jarvis-pi'];
+        if ((brain || piHeader !== undefined) && !isPiDispatch(request)) {
           return reply.code(403).send({ error: 'Tool is unavailable to a background wake' });
         }
+        if (piHeader === 'turn' || piHeader === 'wake') request.jarvisPi = piHeader;
         const messageHeader = request.headers['x-jarvis-message-id'];
         const voiceItemHeader = request.headers['x-jarvis-voice-item-id'];
         const phoneSessionHeader = request.headers['x-jarvis-phone-session-id'];
@@ -234,6 +242,12 @@ export const coreModule: BackendModule = {
         if (messageHeader === undefined && messageId !== undefined && validMessageId) {
           request.jarvisMemorySourceMessageId = messageId;
         }
+        // The page Dan shares with a chat message belongs to the PI turn for that message, never to anything a caller sends.
+        const sharedScreen = request.jarvisPi === 'turn' && validMessageId ? sharedScreenForMessage(messageId!) : undefined;
+        if (sharedScreen) {
+          request.requireSharedScreenContext = true;
+          request.sharedScreenContext = sharedScreen;
+        }
         if (validMessageId && !app.toolCallStore) return reply.code(503).send({ error: 'Tool execution unavailable' });
         if (validMessageId && phoneSessionId === undefined && voiceItemHeader === undefined &&
             (tool.reflexSafe || tool.name === 'workspace_command')) {
@@ -249,7 +263,8 @@ export const coreModule: BackendModule = {
         }
 
         const activityId = randomUUID();
-        const source = voiceItemHeader === undefined ? 'chat' : 'voice';
+        // The PI door says a call belongs to a spoken turn; only its in-process identity gets this far with a PI header.
+        const source = voiceItemHeader !== undefined || (piHeader === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice') ? 'voice' : 'chat';
         const activityMessage = validMessageId ? { messageId: messageId! } : {};
         const activity = (type: 'tool-call-started' | 'tool-call-finished' | 'failed', outcome?: ToolCallOutcome) => {
           if (type === 'tool-call-started') {
@@ -268,15 +283,18 @@ export const coreModule: BackendModule = {
         };
         request.raw.once('aborted', abortOnRequest);
         reply.raw.once('close', abortOnClose);
-        const presentation = smoke || brain ? undefined : startWorkPresentation(tool.name, request.body, request, activityId,
+        const carPlay = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' &&
+          request.headers['x-jarvis-voice-surface'] === 'carplay';
+        const windowsOrigin = request.jarvisPi === 'turn' && validMessageId ? windowsOriginForMessage(app.ownerObjectId, messageId!) : undefined;
+        const presentation = smoke || brain ? undefined : windowsTurn.run(windowsOrigin, () => startWorkPresentation(tool.name, request.body, request, activityId,
           messageId ?? (typeof voiceItemHeader === 'string' ? voiceItemHeader : activityId), controller.signal,
-          voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat');
+          carPlay ? 'carplay' : voiceItemHeader !== undefined || phoneSessionId !== undefined ? 'voice' : 'chat'));
         let outcome: ToolCallOutcome = 'ok';
         let result: unknown;
         try {
-          result = phoneSessionId === undefined
-            ? await tool.execute(request.body, request, controller.signal)
-            : await executePhoneTool({
+          const execute = async () => phoneSessionId === undefined
+            ? tool.execute(request.body, request, controller.signal)
+            : executePhoneTool({
               tool,
               sessionId: phoneSessionId,
               callerId: app.ownerObjectId,
@@ -285,6 +303,11 @@ export const coreModule: BackendModule = {
               signal: controller.signal,
               execute: () => tool.execute(request.body, request, controller.signal),
             });
+          const run = request.jarvisPi === 'turn' && request.headers['x-jarvis-pi-channel'] === 'voice' && validMessageId
+            ? () => voiceWindowTurn.run({ app, turnId: messageId!, carPlay }, execute) : execute;
+          result = validMessageId
+            ? await windowsTurn.run(windowsOrigin, () => withConfirmationTurn(messageId!, run))
+            : await run();
           if (smoke && tool.name === 'github_read') {
             const issue = isObject(result) ? result : {};
             result = {
@@ -308,10 +331,12 @@ export const coreModule: BackendModule = {
             result = { refused: error.message };
           } else if (error instanceof ToolFailure && !controller.signal.aborted) {
             outcome = 'error';
-            result = { error: error.message };
+            result = { error: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
           } else {
+            const unexpected = unexpectedToolFailure(error, controller.signal.aborted, effectOf(tool, request.body));
             outcome = 'error';
-            result = { error: 'Tool execution failed' };
+            result = unexpected.result;
+            request.log.warn({ tool: tool.name, ...unexpected.log }, 'tool.execution_failed');
           }
         } finally {
           if (outcome === 'error') app.systemHealthDiagnostics.record('failed');
@@ -331,8 +356,9 @@ export const coreModule: BackendModule = {
               outcome,
             });
           } catch (error) {
-            activity('failed');
-            throw error;
+            // The tool has already run. Failing the reply now would tell the caller that nothing happened and invite a retry of a
+            // write that went through, so the reply stays what the tool made it and the lost audit row is reported here.
+            request.log.error({ tool: tool.name, outcome, ...safeErrorFields(error) }, 'tool.audit_failed');
           }
           activity('tool-call-finished', outcome);
         }

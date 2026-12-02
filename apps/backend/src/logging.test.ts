@@ -1,7 +1,10 @@
+import { readdirSync, readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { ownerSessionAuditReasons } from './auth/session/audit.js';
-import { createLogger, createTelemetry, safeErrorFields } from './logging.js';
+import {
+  createLogger, createTelemetry, errorClassName, isRegisteredLogEvent, safeErrorFields, safeHistoricalLogFields,
+} from './logging.js';
 
 const sdk = vi.hoisted(() => ({
   config: { enableUseDiskRetryCaching: true }, initialize: vi.fn(),
@@ -24,8 +27,10 @@ describe('structured log export', () => {
     logger.info({ stage: 'deadline_exceeded', lastStage: 'recognizer_started', audioBytes: 96_000, audioMs: 2_000,
       errorCode: 4, durationMs: 20_000, transcript: 'private' }, 'watch_transcription.stage');
     logger.info({ stage: 'audio_received', lastStage: 'private', audioBytes: -1, audioMs: 1.5 }, 'watch_transcription.stage');
+    logger.info({ stage: 'recognizer_start_timeout', lastStage: 'service_connected', durationMs: 6_000 }, 'watch_transcription.stage');
     expect(JSON.parse(records[2]!)).toMatchObject({ stage: 'deadline_exceeded', lastStage: 'recognizer_started',
       audioBytes: 96_000, audioMs: 2_000, errorCode: 4, durationMs: 20_000 });
+    expect(JSON.parse(records[4]!)).toMatchObject({ stage: 'recognizer_start_timeout', lastStage: 'service_connected' });
     expect(JSON.parse(records[3]!)).not.toHaveProperty('audioBytes');
     expect(JSON.parse(records[3]!)).not.toHaveProperty('lastStage');
     expect(JSON.parse(records[0]!)).toMatchObject({ msg: 'watch_transcription.stage', stage: 'completed',
@@ -47,7 +52,7 @@ describe('structured log export', () => {
       stages: [{ stage: 'proactive_context_loaded', elapsedMs: 5, instructions: 'private' },
         { stage: 'upstream_open', elapsedMs: 10, instructions: 'private' },
         { stage: 'private', elapsedMs: 20 }, { stage: 'session_updated', elapsedMs: -1 }],
-      events: ['session.created', 'private', 'session.created', 'error'],
+      events: ['session.started', 'private', 'session.started', 'error'],
       largestTools: [{ name: 'list_projects', bytes: 300, parameters: 'private' },
         { name: 'private tool content', bytes: 20 }, { name: 'invalid', bytes: Infinity }],
       transcript: 'private', instructions: 'private', arguments: 'private', payload: 'private',
@@ -56,7 +61,7 @@ describe('structured log export', () => {
       language: 'en', closedBy: 'relay', closeCode: 4010, durationMs: 15_000,
       toolCount: 2, totalBytes: 4096,
       stages: [{ stage: 'proactive_context_loaded', elapsedMs: 5 }, { stage: 'upstream_open', elapsedMs: 10 }],
-      events: ['session.created', 'error'], largestTools: [{ name: 'list_projects', bytes: 300 }],
+      events: ['session.started', 'error'], largestTools: [{ name: 'list_projects', bytes: 300 }],
     };
     expect(JSON.parse(records[0]!)).toMatchObject({ msg: 'voice.session_summary', ...expected });
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
@@ -132,6 +137,70 @@ describe('structured log export', () => {
       expect.objectContaining({ msg: 'voice.session_summary', toolBudgetRung: null, toolBudgetAttempts: 5 }),
     ]);
     expect(JSON.parse(records[1]!)).not.toHaveProperty('rung');
+    expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports voice request tracing as ids and lengths and never the transcript', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    const text = { transcript: 'private words', text: 'private words', delta: 'private' };
+    logger.info({
+      ...text, delegationId: 'delegate_1', groupId: 'input_abc', offsetMs: 900, textLength: 31,
+      reusedGroup: true, outcome: 'attached', language: 'en',
+    }, 'voice.delegation_received');
+    logger.info({
+      ...text, groupId: 'input_abc', delegationId: 'delegate_1', textLength: 31, quietMs: 640,
+      reason: 'delegated', language: 'en',
+    }, 'voice.owner_group_persisted');
+    logger.info({ ...text, delegationId: 'delegate_1', groupId: 'input_abc', waitedMs: 3_001 }, 'voice.did_not_catch');
+    logger.info({ ...text, delegationId: 'delegate 1', groupId: 'input_abc', textLength: 31 }, 'voice.pi_turn_started');
+    const [received, persisted, missed, started] = records.map((record) => JSON.parse(record));
+    expect(received).toMatchObject({
+      msg: 'voice.delegation_received', delegationId: 'delegate_1', groupId: 'input_abc', offsetMs: 900,
+      textLength: 31, reusedGroup: true, outcome: 'attached', language: 'en',
+    });
+    expect(persisted).toMatchObject({ msg: 'voice.owner_group_persisted', reason: 'delegated', quietMs: 640 });
+    expect(missed).toMatchObject({ msg: 'voice.did_not_catch', waitedMs: 3_001 });
+    expect(started).toMatchObject({ msg: 'voice.pi_turn_started', textLength: 31 });
+    expect(started).not.toHaveProperty('delegationId');
+    expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports the activity trail and the upstream error code and never the words or message', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    const text = { transcript: 'private words', text: 'private words', delta: 'private', message: 'private words' };
+    logger.info({
+      ...text, state: 'speaking', reason: 'output_audio', sinceLastMs: 1_250, outputActive: true, piBusy: false,
+      delegationPending: false, language: 'en',
+    }, 'voice.activity_published');
+    logger.info({ ...text, state: 'listening', reason: 'delegation_settled' }, 'voice.activity_published');
+    logger.info({ ...text, state: 'private', reason: 'private', sinceLastMs: -1 }, 'voice.activity_published');
+    logger.warn({
+      ...text, failure: 'provider_error', errorType: 'server_error', errorCode: 'rate_limit_exceeded',
+      param: 'session.audio[0]', upstreamMessage: 'private words', language: 'en',
+    }, 'voice.upstream_event_error');
+    logger.warn({ errorType: 'private words', errorCode: 'private words', param: 'private words' },
+      'voice.upstream_event_error');
+    const [published, settled, rejected, error, rejectedError] = records.map((record) => JSON.parse(record));
+    expect(published).toMatchObject({
+      msg: 'voice.activity_published', state: 'speaking', reason: 'output_audio', sinceLastMs: 1_250,
+      outputActive: true, piBusy: false, delegationPending: false, language: 'en',
+    });
+    expect(settled).toMatchObject({ msg: 'voice.activity_published', state: 'listening', reason: 'delegation_settled' });
+    expect(rejected).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.activity_published',
+    });
+    expect(error).toMatchObject({
+      msg: 'voice.upstream_event_error', failure: 'provider_error', errorType: 'server_error',
+      errorCode: 'rate_limit_exceeded', param: 'session.audio[0]',
+    });
+    expect(error).not.toHaveProperty('upstreamMessage');
+    expect(rejectedError).toEqual({
+      level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'voice.upstream_event_error',
+    });
     expect(records.join('')).not.toContain('private');
   });
 
@@ -216,7 +285,6 @@ describe('structured log export', () => {
   });
 
   it.each([
-    { event: 'proactive.model_failed', fields: { reason: 'completion_incomplete', outputTokens: 2048 } },
     { event: 'image_generation.failed', fields: { reason: 'provider_http_error', status: 429 } },
   ])('exports only safe generation diagnostics for $event', ({ event, fields }) => {
     const records: string[] = [];
@@ -231,15 +299,324 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
-  it.each(['internal_error', 'hook_failed', 'job_update_failed', 'private-provider-text'])(
-    'exports only allowlisted proactive reason codes and run IDs: %s', (reason) => {
+  it.each([
+    ['pi.stream_failed', { reason: 'http_rate_limited', code: 'http_429', status: 429, round: 2, attempt: 3, providerMessage: 'Token rate limit reached.', retryAfterMs: 7000 }],
+    ['pi.stream_retry', { reason: 'foundry_response_failed', event: 'response.failed', code: 'rate_limit_exceeded', round: 2, attempt: 1, retryAfterMs: 10, delayMs: 750 }],
+    ['pi.stream_failed', { reason: 'foundry_response_failed', event: 'response.failed', code: 'server_error', attempt: 2, elapsedMs: 3960, firstEventMs: 120, sawText: false, sawTool: false, sawOutput: false, previousCancelled: true }],
+    ['pi.stream_failed', { reason: 'stream_broke', attempt: 1, elapsedMs: 32_000, firstEventMs: 80, sawText: true, sawTool: false, sawOutput: true, previousCancelled: false }],
+    ['pi.stream_failed', { reason: 'cancel_no_response_id', attempt: 1, elapsedMs: 900, sawText: false, sawTool: false, sawOutput: false, previousCancelled: false }],
+    ['pi.stream_retry', { reason: 'stream_ended_without_completed', attempt: 1, elapsedMs: 900, sawText: false, sawTool: false, sawOutput: false, previousCancelled: false }],
+    ['pi.mcp_list_failed', { server: 'azure', code: 'unreachable', status: 503, elapsedMs: 1200 }],
+    ['pi.mcp_call_failed', { server: 'github', tool: 'get_issue', code: 'tool_user_error', elapsedMs: 2500 }],
+  ])('exports only the safe fields of %s and strips everything else', (event, fields) => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    logger.info({
+      ...fields, prompt: 'private prompt', text: 'private reply', arguments: { q: 'private' }, token: 'private token', message: 'private provider message',
+    }, event);
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event, ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: event, properties: { service: 'jarvis-backend', ...fields } }));
+    logger.info({
+      reason: 'private reason', event: 'private event', code: 'not a code!', server: 'bad server', tool: 'bad/tool', status: 99,
+      attempt: 4, round: 9, providerMessage: 'private provider text', retryAfterMs: -1, delayMs: Infinity,
+      elapsedMs: -1, firstEventMs: Infinity, sawText: 'yes', previousCancelled: 1,
+    }, event);
+    expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it('exports only the bounded shape of a pi.harness_item and drops everything else', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const fields = {
+      trigger: 'rejected_item', attempt: 1, itemType: 'mcp_approval_request', name: 'read_file', serverLabel: 'jarvis', itemStatus: 'in_progress',
+      hasCallId: false, hasId: true, argumentsLength: 17, eventTypes: ['response.created', 'response.output_item.added'], itemTypes: ['mcp_approval_request'],
+      elapsedMs: 661, firstEventMs: 120, sawText: true, sawTool: true, sawOutput: true, previousCancelled: true,
+    };
+    logger.info({ ...fields, arguments: '{"q":"private"}', output: 'private output', id: 'private id', url: 'https://private.example' }, 'pi.harness_item');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.harness_item', ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'pi.harness_item', properties: { service: 'jarvis-backend', ...fields } }));
+    logger.info({
+      trigger: 'private trigger', itemType: 'Has Spaces', name: 'https://private.example/x', serverLabel: 'a'.repeat(65), itemStatus: 'UPPER',
+      hasCallId: 'yes', hasId: 1, argumentsLength: -1, attempt: 4, elapsedMs: Infinity,
+      eventTypes: ['ok.type', 'private event', 'https://private.example', 'x'.repeat(65), 42, ...Array.from({ length: 40 }, () => 'fine')],
+      itemTypes: 'private',
+    }, 'pi.harness_item');
+    const dropped = JSON.parse(records[1]!);
+    expect(dropped).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.harness_item',
+      eventTypes: ['ok.type', ...Array.from({ length: 24 }, () => 'fine')],
+    });
+    expect(records[1]).not.toContain('private');
+    logger.info({ argumentsLength: 1.5, itemType: '' }, 'pi.harness_item');
+    expect(JSON.parse(records[2]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.harness_item' });
+  });
+
+  it('exports a pi.harness_item harness_call with owner, rule and key names only, and the rounds and native calls of pi.turn', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const fields = {
+      trigger: 'harness_call', attempt: 1, round: 2, classification: 'client_owned', rule: 'last_item_unanswered', outcome: 'answered_task_client_owned', argumentKeys: ['description', 'agent_type', 'prompt.v-2'],
+      itemType: 'function_call', name: 'task', hasCallId: true, hasId: true, argumentsLength: 40,
+    };
+    logger.info({ ...fields, arguments: '{"prompt":"private"}', output: 'private output', call_id: 'private id' }, 'pi.harness_item');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.harness_item', ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'pi.harness_item', properties: { service: 'jarvis-backend', ...fields } }));
+    logger.info({
+      trigger: 'harness_call', round: 9, outcome: 'executed shell', classification: 'executed', rule: 'because',
+      argumentKeys: ['ok_key', 'has space', 'https://private.example/x', 'Upper', 'k'.repeat(33), '', 7, null, ...Array.from({ length: 20 }, (_, index) => `k${index}`)],
+    }, 'pi.harness_item');
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.harness_item', trigger: 'harness_call',
+      argumentKeys: ['ok_key', ...Array.from({ length: 11 }, (_, index) => `k${index}`)],
+    });
+    logger.info({ trigger: 'harness_call', argumentKeys: 'private', round: 0 }, 'pi.harness_item');
+    expect(JSON.parse(records[2]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.harness_item', trigger: 'harness_call' });
+    expect(records.slice(1).join('')).not.toContain('private');
+    logger.info({ channel: 'chat', outcome: 'ok', rounds: 3, clientItems: 2, nativeCalls: 1, azureCatalogue: 'idle' }, 'pi.turn');
+    logger.info({ channel: 'chat', outcome: 'ok', rounds: 9, clientItems: -1, nativeCalls: 1.5 }, 'pi.turn');
+    logger.info({ reason: 'client_tool_round_limit', attempt: 1 }, 'pi.stream_failed');
+    expect(JSON.parse(records[3]!)).toMatchObject({ rounds: 3, clientItems: 2, nativeCalls: 1 });
+    expect(JSON.parse(records[4]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok' });
+    expect(JSON.parse(records[5]!)).toMatchObject({ reason: 'client_tool_round_limit' });
+  });
+
+  it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const fields = { phase: 'forecast', outcome: 'http_status', status: 429, attempt: 2, elapsedMs: 3012, host: 'open-meteo-forecast' };
+    logger.info({
+      ...fields, location: 'Private Town', name: 'private', latitude: 55.1, longitude: 12.3, url: 'https://private.example/?q=private', body: 'private body', reqId: 'private',
+    }, 'weather.phase');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'weather.phase', ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'weather.phase', properties: { service: 'jarvis-backend', ...fields } }));
+    logger.info({ phase: 'Private Town', outcome: 'private', status: 99, attempt: 3, elapsedMs: -1, host: 'private.example' }, 'weather.phase');
+    logger.info({ phase: 'home_location', outcome: 'ok', status: 200.5, elapsedMs: Infinity }, 'weather.phase');
+    expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'weather.phase' });
+    expect(JSON.parse(records[2]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'weather.phase', phase: 'home_location', outcome: 'ok' });
+    expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports only the bounded fields of a pi.mcp_tool and never arguments, results or the turn reference', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const fields = {
+      tool: 'calendar_create_event', outcome: 'ok', elapsedMs: 8012, resultBytes: 1234, truncated: false, duplicate: true,
+      sameArgsRepeat: true, replayCheck: 'id_reused', metaKeys: ['progressToken', 'x-ms/call-id.v2:a'], turnHash: '0a1b2c3d',
+      channel: 'voice', provider: 'az_',
+    };
+    logger.info({
+      ...fields, arguments: { title: 'private' }, result: 'private result', text: 'private text', turn: 'jt-AAAAAAAAAAAAAAAAAAAAAA', reqId: 'private',
+      requestId: 17, callId: 'private-call', meta: { call_id: 'private-call' },
+    }, 'pi.mcp_tool');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.mcp_tool', ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'pi.mcp_tool', properties: { service: 'jarvis-backend', ...fields } }));
+    for (const channel of ['chat', 'wake', 'smoke']) for (const provider of ['local', 'gh_']) for (const replayCheck of ['on', 'no_id']) {
+      logger.info({ ...fields, channel, provider, replayCheck }, 'pi.mcp_tool');
+      expect(JSON.parse(records.at(-1)!)).toMatchObject({ channel, provider, replayCheck });
+    }
+    const before = records.length;
+    logger.info({
+      tool: 'bad/tool', outcome: 'private outcome', elapsedMs: -1, resultBytes: 1.5, truncated: 'yes', duplicate: 1, sameArgsRepeat: 'true',
+      replayCheck: 'private check', metaKeys: 'private', turnHash: 'jt-AAAAAAAAAAAAAAAAAAAAAA', channel: 'private channel', provider: 'private provider',
+    }, 'pi.mcp_tool');
+    logger.info({
+      tool: 'x'.repeat(65), turnHash: '0A1B2C3D', elapsedMs: Infinity, resultBytes: 2 ** 40, provider: 'github', replayCheck: 'off',
+      metaKeys: ['has space', 'private value!', 'k'.repeat(65), '', 7, null, { a: 1 }],
+    }, 'pi.mcp_tool');
+    for (const record of records.slice(before)) {
+      expect(JSON.parse(record)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.mcp_tool' });
+    }
+    // Only well-formed key names stay, and at most twelve of them.
+    logger.info({
+      metaKeys: ['ok-key', 'has space', ...Array.from({ length: 20 }, (_, index) => `k${index}`)],
+    }, 'pi.mcp_tool');
+    expect(JSON.parse(records.at(-1)!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.mcp_tool',
+      metaKeys: ['ok-key', ...Array.from({ length: 11 }, (_, index) => `k${index}`)],
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|jt-/u);
+  });
+
+  it('keeps the tool count and Azure catalogue on pi.turn and drops an unknown catalogue state', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, undefined, output);
+    logger.info({ channel: 'chat', outcome: 'failed', totalMs: 3960, toolCount: 0, azureCatalogue: 'not_searched', actionCount: 2, prompt: 'private prompt' }, 'pi.turn');
+    logger.info({ channel: 'chat', outcome: 'ok', toolCount: -1, azureCatalogue: 'private state' }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'chat', outcome: 'failed', totalMs: 3960, toolCount: 0, azureCatalogue: 'not_searched',
+    });
+    expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok' });
+    expect(records.join('')).not.toContain('private');
+  });
+
+  it('exports where a proactive check failed and the class of what was thrown, and never the message', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const runId = '11111111-1111-4111-8111-111111111111';
+    const fields = { runId, reason: 'internal_error', stage: 'run_finish', errorClass: 'RequestError' };
+    logger.warn({ ...fields, message: 'private message', stack: 'private stack', err: new Error('private error') }, 'proactive.failed');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'proactive.failed', ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'proactive.failed', properties: { service: 'jarvis-backend', ...fields } }));
+    logger.warn({ reason: 'internal_error', stage: 'private stage', errorClass: 'Private message with spaces' }, 'proactive.failed');
+    logger.warn({ reason: 'internal_error', stage: 'event_tick', errorClass: `${'A'.repeat(65)}` }, 'proactive.failed');
+    expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'proactive.failed', reason: 'internal_error' });
+    expect(JSON.parse(records[2]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'proactive.failed', reason: 'internal_error', stage: 'event_tick' });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it('names a thrown value by its class and nothing else', () => {
+    class RequestError extends Error {}
+    class Odd extends Error { constructor() { super('private'); this.name = 'Private message'; } }
+    expect(errorClassName(new RequestError('private text'))).toBe('RequestError');
+    expect(errorClassName(new TypeError('private'))).toBe('TypeError');
+    expect(errorClassName(new DOMException('private', 'AbortError'))).toBe('DOMException');
+    expect(errorClassName(new Odd())).toBe('Odd');
+    expect(errorClassName(new (class { })() as never)).toBe('Object');
+    expect(errorClassName('private string')).toBe('string');
+    expect(errorClassName(undefined)).toBe('undefined');
+    expect(errorClassName(null)).toBe('null');
+    expect(errorClassName(Object.assign(new Error('x'), { constructor: { name: 'not an identifier!' } }))).toBe('Error');
+  });
+
+  it.each([
+    ['pi.brain_tick', { outcome: 'daily_cap', queued: 7, wakesToday: 12, nextDueInSec: 129_600, spendMonthDkk: 14.2 }],
+    ['pi.brain_state', { enabled: false, paused: true }],
+    ['pi.brain_state', { reason: 'unreadable' }],
+    ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
+    ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
+    ['pi.brain_run', {
+      outcome: 'ok', firstTextMs: 900, totalMs: 4000, inputTokens: 12_000, cachedTokens: 9_000, outputTokens: 300, estimated: false, costDkk: 0.12,
+      tools: 3, activationId: '11111111-1111-4111-8111-111111111111', activationType: 'event', activationSource: 'watch', stateRevision: 7,
+      staleSourceCount: 0, actionCount: 1, pushCount: 1,
+    }],
+  ])('exports only the fixed words and numbers of %s and strips everything else', (event, fields) => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    logger.info({
+      ...fields, summary: 'private summary', title: 'private title', text: 'private message to Dan', error: 'private error', arguments: { q: 'private' },
+    }, event);
+    expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event, ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: event, properties: { service: 'jarvis-backend', ...fields } }));
+    logger.info({
+      outcome: 'private outcome', reason: 'private reason', trigger: 'private', enabled: 'yes', paused: 1, queued: -1, wakesToday: 1.5,
+      nextDueInSec: Infinity, spendMonthDkk: Number.NaN, events: -1, sent: 1.5, tools: 'many', pending: -2, costDkk: Infinity,
+      firstTextMs: -1, totalMs: Number.NaN, inputTokens: 1.5, cachedTokens: -1, outputTokens: 'x', estimated: 'no', activationId: 'private id',
+      activationType: 'private', activationSource: 'Private Source!', stateRevision: -1, staleSourceCount: 1e9, actionCount: 1.5, pushCount: -1,
+    }, event);
+    expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it.each([
+    ['pi.turn_record_failed', { kind: 'brain' }],
+    ['pi.usage_record_failed', { kind: 'warm' }],
+    ['pi.situation_stale_failed', { activationId: '11111111-1111-4111-8111-111111111111' }],
+    ['pi.mark_warm_failed', {}],
+    ['pi.conversation_cleanup_failed', { kind: 'brain', reason: 'timeout' }],
+    ['pi.smoke_failed', { code: 'pi_timeout' }],
+    ['pi.watches', { reason: 'watch_index_refresh_failed' }],
+    ['proactive.reminder_tick', { reason: 'provider_unavailable', count: 3, durationMs: 840 }],
+    ['proactive.reminder_tick', { reason: 'delivery_failed_event_unavailable', durationMs: 12 }],
+    ['proactive.alert', {
+      runId: '11111111-1111-4111-8111-111111111111', reason: 'daily_cap', count: 2, classes: 'calendar_clash,deadline_24h', durationMs: 12,
+    }],
+    ['proactive.events', { reason: 'delivery_failed', events: 3, outreach: 0, dropped: 1 }],
+    ['proactive.events', { reason: 'event_enqueue_failed', source: 'alert' }],
+    ['proactive.events_disabled', { reason: 'model_not_configured' }],
+    ['proactive.event_model_failed', { reason: 'invalid_json', outputTokens: 120 }],
+    ['proactive.event_producer', { reason: 'source_poll_failed', source: 'weather' }],
+    ['proactive.event_source', { reason: 'timeout', source: 'mail' }],
+  ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    logger.warn({
+      ...fields, prompt: 'private prompt', text: 'private reply', title: 'private title', endpoint: 'private endpoint',
+      message: 'private message', error: 'private error',
+    }, event);
+    expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event, ...fields });
+    expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: event, properties: { service: 'jarvis-backend', ...fields } }));
+    logger.warn({
+      kind: 'private kind', activationId: 'private id', code: 'private code', reason: 'private reason', source: 'Private Source',
+      classes: 'private,deadline_24h', runId: 'private run', count: -1, events: 1.5, outreach: Infinity, dropped: Number.NaN,
+      outputTokens: 'x', durationMs: -5,
+    }, event);
+    expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it('keeps the error class, trigger, alert classes and activation of a log read back, and still drops other identifiers and text', () => {
+    const activationId = '22222222-2222-4222-8222-222222222222';
+    const runId = '11111111-1111-4111-8111-111111111111';
+    expect(safeHistoricalLogFields({
+      msg: 'proactive.failed', runId, reason: 'internal_error', stage: 'run_finish', errorClass: 'RequestError', message: 'private',
+    })).toEqual({ reason: 'internal_error', stage: 'run_finish', errorClass: 'RequestError' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain', reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2, text: 'private',
+    })).toEqual({ reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2 });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain_run', outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch', text: 'private',
+    })).toEqual({ outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.situation_stale_failed', activationId,
+    })).toEqual({ activationId });
+    expect(safeHistoricalLogFields({
+      msg: 'proactive.alert', runId, reason: 'daily_cap', classes: 'calendar_clash,deadline_24h', count: 2, durationMs: 12,
+    })).toEqual({ reason: 'daily_cap', classes: 'calendar_clash,deadline_24h', count: 2, durationMs: 12 });
+  });
+
+  it.each(['github', 'reminder', 'calendar', 'alert', 'worker', 'mail', 'timer', 'manual', 'watch', 'mixed'])(
+    'keeps %s as the activation source of a wake, in the export and in a log read back', (source) => {
+      const records: string[] = [];
+      const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+      const logger = createLogger({ logLevel: 'info' }, undefined, output);
+      const fields = { outcome: 'ok', activationType: 'event', activationSource: source };
+      logger.info(fields, 'pi.brain_run');
+      expect(JSON.parse(records[0]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.brain_run', ...fields });
+      expect(safeHistoricalLogFields({ msg: 'pi.brain_run', ...fields })).toEqual(fields);
+    },
+  );
+
+  it('registers every pi.* and proactive.* event the backend emits, so none is exported as a bare backend.event', () => {
+    const root = new URL('.', import.meta.url);
+    const literal = /['"`]((?:pi|proactive)\.[a-z][a-z0-9_]*)['"`]/gu;
+    const unregistered = new Set<string>();
+    for (const file of readdirSync(root, { recursive: true }) as string[]) {
+      if (!file.endsWith('.ts') || /\.(?:test|testkit)\.ts$/u.test(file)) continue;
+      for (const [, event] of readFileSync(new URL(file, root), 'utf8').matchAll(literal)) {
+        if (!isRegisteredLogEvent(event!)) unregistered.add(event!);
+      }
+    }
+    expect([...unregistered]).toEqual([]);
+  });
+
+  it.each(['internal_error', 'hook_failed', 'private-provider-text'])(
+    'exports only the allowlisted proactive reason code and run ID: %s', (reason) => {
       const records: string[] = [];
       const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
       const sink = { ...sdk, trackTrace: vi.fn() };
       const logger = createLogger({ logLevel: 'info' }, sink, output);
       const runId = '11111111-1111-4111-8111-111111111111';
       logger.warn({ runId, reason, text: 'private-source', title: 'private-title', guidance: 'private-guidance' }, 'proactive.failed');
-      const fields = { runId, ...(reason.startsWith('private') ? {} : { reason }) };
+      const fields = { runId, ...(reason === 'internal_error' ? { reason } : {}) };
       expect(JSON.parse(records[0]!)).toEqual({
         level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'proactive.failed', ...fields,
       });
@@ -512,6 +889,27 @@ describe('structured log export', () => {
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
+  it('exports reply delivery outcome without message, preview or device identifiers', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    createLogger({ logLevel: 'info' }, sink, output).info({
+      outcome: 'retry',
+      attempt: 2,
+      statusCode: 503,
+      sessionId: '41',
+      messageId: '42',
+      preview: 'private preview',
+      deviceToken: 'private-device-token',
+    }, 'reply_notification.delivery_outcome');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend',
+      msg: 'reply_notification.delivery_outcome',
+      outcome: 'retry', attempt: 2, statusCode: 503,
+    });
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
   it.each([
     'image_attached', 'image_request_accepted', 'image_context_limit',
     'image_accepted', 'image_rejected', 'image_timeout', 'image_unavailable',
@@ -576,6 +974,28 @@ describe('structured log export', () => {
     expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({
       message: 'tool.invalid_arguments', properties: { service: 'jarvis-backend' },
     }));
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
+  });
+
+  it('exports a failed tool call as its error class only, never its message', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({ logLevel: 'info' }, sink, output);
+    const fields = {
+      tool: 'calendar_create', failureClass: 'dropped', effect: 'action',
+      errorName: 'TypeError', causeName: 'SocketError', causeCode: 'UND_ERR_SOCKET',
+    };
+    logger.warn({ ...fields, message: 'private-message', arguments: { title: 'private-title' }, error: new Error('private-error') }, 'tool.execution_failed');
+    expect(JSON.parse(records[0]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'tool.execution_failed', ...fields });
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'tool.execution_failed', properties: { service: 'jarvis-backend', ...fields },
+    }));
+    logger.warn({
+      tool: 'private/tool', failureClass: 'private', effect: 'private', errorName: 'Bearer secret', errorCode: 'has spaces',
+      causeName: 'private-name', causeCode: 'private-code',
+    }, 'tool.execution_failed');
+    expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: 'tool.execution_failed' });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
 
@@ -815,11 +1235,16 @@ describe('structured log export', () => {
     logger.info({
       outcome: 'ok', folder: 'Customers', path: 'Customers/private-note.md', content: 'note-secret',
     }, 'vault.write');
+    logger.info({ outcome: 'error', failed: 2, path: 'Work/private-note.md', content: 'note-secret' }, 'vault.title_backfill');
 
     expect(JSON.parse(records[0]!)).toMatchObject({
       outcome: 'ok', added: 3, changed: 1, removed: 2, folders: ['Work', 'other'], msg: 'vault.index',
     });
     expect(JSON.parse(records[1]!)).toMatchObject({ outcome: 'ok', folder: 'other', msg: 'vault.write' });
+    expect(JSON.parse(records[2]!)).toMatchObject({ outcome: 'error', failed: 2, msg: 'vault.title_backfill' });
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'vault.title_backfill', properties: { service: 'jarvis-backend', outcome: 'error', failed: 2 },
+    }));
     expect(records.join('')).not.toContain('private-note');
     expect(records.join('')).not.toContain('note-secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('note-secret');

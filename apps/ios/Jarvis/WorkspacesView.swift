@@ -29,7 +29,7 @@ struct WorkspacesView: View {
     var body: some View {
         results
         .jarvisPageHeader { JarvisPageHeader(title: text(.title), language: language) }
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             searchField
@@ -127,7 +127,7 @@ struct WorkspacesView: View {
         .padding(.leading, JarvisDesignTokens.contentInset)
         .padding(.trailing, query.isEmpty ? JarvisDesignTokens.contentInset : 4)
         .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
-        .background(.ultraThinMaterial, in: Capsule())
+        .jarvisGlassSurface()
         .padding(.horizontal, JarvisDesignTokens.contentInset)
         .padding(.bottom, JarvisDesignTokens.contentSpacing / 2)
     }
@@ -629,6 +629,6 @@ private enum LoadState: Equatable {
 
 #Preview {
     NavigationStack {
-        WorkspacesView(runtime: WorkspaceRuntime(client: nil, webAppURL: nil))
+        WorkspacesView(runtime: WorkspaceRuntime(client: nil))
     }
 }

@@ -1,0 +1,215 @@
+import { isNowSseEvent } from '@jarvis/contracts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
+import { loadConfig } from '../config.js';
+import { coreModule } from '../core/index.js';
+import { createConversationModule } from '../core/conversation.js';
+import type { ConversationStore } from '../core/conversation-store.js';
+import { createPiRoutes } from './routes.js';
+import { createPiTurnRegistry } from './turns.js';
+
+const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+const secret = 'A'.repeat(43);
+const apps: ReturnType<typeof buildApp>[] = [];
+afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = Record<string, any>;
+
+function setup(channel: 'chat' | 'voice' = 'chat') {
+  const registry = createPiTurnRegistry();
+  const auth = createPiAuth(config.auth.tenantId, secret);
+  const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(false);
+  const store = { saveVoiceWindow, getMessageSessionId: async () => '7', getSession: async () => ({ channel }) } as unknown as ConversationStore;
+  const app = buildApp(config, undefined, {
+    modules: [coreModule, createConversationModule(),
+      { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250 }) }],
+    auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+    conversationStore: store,
+    toolCallStore: { record: async () => {} },
+    piAuth: auth,
+  });
+  apps.push(app);
+  let id = 0;
+  const tool = async (name: string, args: Record<string, unknown>) => {
+    id += 1;
+    const response = await app.inject({
+      method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
+      headers: {
+        'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18',
+        authorization: `Bearer jp.${secret}`,
+      },
+      payload: { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } },
+    });
+    const body = response.body.includes('data:')
+      ? response.body.split('\n').find((line) => line.startsWith('data:'))!.slice(5) : response.body;
+    const json = JSON.parse(body) as Json;
+    const text = json.result?.content?.[0]?.text as string | undefined;
+    return text?.startsWith('{') ? JSON.parse(text) as Json : json;
+  };
+  return { app, registry, tool, saveVoiceWindow };
+}
+
+const forecast = {
+  version: 1, type: 'forecast', title: 'Copenhagen · Fri 20 Nov', source: { label: 'Open-Meteo' },
+  summary: 'Friday 20 November in Copenhagen: mostly cloudy, high 9 °C, low 5 °C.',
+  data: { place: 'Copenhagen', date: '2026-11-20', conditions: 'Mostly cloudy', symbol: 'cloudy', highC: 9, lowC: 5 },
+};
+
+const chart = {
+  version: 1, type: 'chart', title: 'Copenhagen through Friday', source: { label: 'Open-Meteo', url: 'https://open-meteo.com/', issuedAt: '2026-11-17T08:00:00Z', status: 'complete' },
+  summary: 'Temperature 5 to 9 °C; rain chance 10 to 60 %.',
+  data: { xLabel: 'Hour', panels: [
+    { title: 'Temperature', unit: '°C', kind: 'line', series: [{ name: 'Temperature', points: [{ x: '08:00', y: 5 }, { x: '09:00', y: 6.5 }, { x: '10:00', y: null }] }] },
+    { title: 'Rain probability', unit: '%', kind: 'bar', series: [{ name: 'Rain', points: [{ x: '08:00', y: 10 }, { x: '09:00', y: 60 }] }] },
+  ] },
+};
+const view = {
+  version: 1, type: 'view', title: 'Next steps', source: { label: 'Jarvis tasks' }, summary: 'Two open tasks.',
+  data: { view: { version: 1, title: 'Next steps', renderer: 'list', source: { id: 'now', status: 'complete' },
+    data: { items: [{ title: 'Book transport', description: 'Due Friday' }, { title: 'Update address' }] } } },
+};
+const table = {
+  version: 1, type: 'view', title: 'Lifts', source: { label: 'Gym log' }, summary: 'Three lifts.',
+  data: { view: { version: 1, title: 'Lifts', renderer: 'table', source: { id: 'now', status: 'complete' },
+    data: { columns: ['Lift', 'kg'], rows: [['Squat', 100], ['Bench', 80]] } } },
+};
+
+describe('show_in_chat through the PI door', () => {
+  it.each([['chart', chart], ['list', view], ['table', table]])('accepts a %s block', async (_name, block) => {
+    const { app, registry, tool } = setup();
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
+    const called = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: block });
+    expect(called).toMatchObject({ tool: 'show_in_chat', outcome: 'ok' });
+    expect(app.chatBlocks.take('7')).toHaveLength(1);
+  });
+
+  it('finds the tool, accepts a forecast, and queues it for the turn', async () => {
+    const { app, registry, tool } = setup();
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    const found = await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
+    expect(found.result.tools.map((entry: { name: string }) => entry.name)).toContain('show_in_chat');
+    const called = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: forecast });
+    expect(called).toMatchObject({ tool: 'show_in_chat', outcome: 'ok' });
+    expect(app.chatBlocks.take('7')).toHaveLength(1);
+  });
+
+  it('refuses in a voice conversation and says to use the screen', async () => {
+    const { app, registry, tool } = setup('voice');
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
+    const called = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: forecast });
+    expect(called).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('workspace_command') } });
+    expect(app.chatBlocks.take('7')).toEqual([]);
+  });
+});
+
+describe('Apple Maps through the shared PI door', () => {
+  it.each(['chat', 'voice'] as const)('shows the phone lookup in %s and returns only the receipt', async channel => {
+    const { app, registry, tool, saveVoiceWindow } = setup(channel);
+    const owner = config.auth.ownerObjectId;
+    const activation = { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1,
+      stateHash: null, policyRevision: '1', staleSources: 0, disabledSources: [] } as const;
+    const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: new AbortController().signal, activation });
+    const commands: Json[] = [];
+    let searchReceipt: { matches: number; nearest?: true; nearbyRadiusMeters?: number; originSource?: 'precise_iphone'; reason?: 'no_matches' } = { matches: 2, nearbyRadiusMeters: 10_000 };
+    const post = (url: string, payload: Record<string, unknown>) => app.inject({
+      method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'content-type': 'application/json' }, payload,
+    });
+    const phone = app.workspaceCommands.connect(owner, (event, data) => {
+      if (!isNowSseEvent({ event, data })) return false;
+      if (event === 'workspace-command') {
+        const { command } = data;
+        commands.push(command);
+        const mapReceipt = command.operation === 'apple-maps'
+          ? { ...searchReceipt, matches: 'ordinal' in command ? 1 : searchReceipt.matches, spoken: channel === 'voice' } : undefined;
+        queueMicrotask(() => {
+          void post('/now/workspace/commands/' + command.commandId + '/ack', { sessionId: phone.sessionId, applied: true, mapReceipt });
+        });
+      }
+      return true;
+    });
+    const state = await post('/now/workspace/state', {
+      sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true },
+    });
+    expect(state.statusCode).toBe(204);
+    expect((await post('/now/workspace/commands/pending/ack', {
+      sessionId: phone.sessionId, applied: true, mapReceipt: { matches: 1, address: 'private provider content' },
+    })).statusCode).toBe(400);
+    await tool('find_tools', { turn: grant.turn, query: 'apple maps' });
+    const query = { query: 'North Loom', nearby: 'name', mode: 'walking' };
+    const oldClient = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: query });
+    expect(oldClient).toMatchObject({ outcome: 'refused' });
+    expect(commands).toHaveLength(0);
+    expect((await post('/now/workspace/state', {
+      sessionId: phone.sessionId, windows: [], contextPanelOpen: false, device: { kind: 'phone', appleMaps: true, appleMapsNearby: true },
+    })).statusCode).toBe(204);
+    const result = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: query });
+    expect(result).toMatchObject({ outcome: 'ok', result: { matches: 2, nearbyRadiusMeters: 10_000, spoken: channel === 'voice' } });
+    expect(commands[0]).toMatchObject({ ...query, commandId: expect.any(String), operation: 'apple-maps', target: 'phone',
+      ...(channel === 'voice' ? { speakResult: true } : {}) });
+    expect(result.result.lookupId).toBe(commands[0]!.commandId);
+    const expectedData = { lookupId: commands[0]!.commandId, request: query };
+    const blocks = app.chatBlocks.take('7');
+    if (channel === 'voice') {
+      expect(result.result.cardDisplay).toBe('displayed_archive_unconfirmed');
+      expect(commands[1]).toMatchObject({ operation: 'create', target: 'phone',
+        viewId: 'map-' + expectedData.lookupId, view: { renderer: 'map', data: expectedData } });
+      expect(blocks).toEqual([]);
+    } else {
+      expect(blocks).toMatchObject([{ type: 'view', data: { view: { renderer: 'map', data: expectedData } } }]);
+      expect(commands).toHaveLength(1);
+      await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
+      const replay = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments:
+        { ...view, data: { view: { ...view.data.view, renderer: 'map', data: expectedData } } } });
+      expect(replay).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('apple_maps') } });
+    }
+    const selected = await tool('call_tool', { turn: grant.turn, name: 'apple_maps',
+      arguments: { lookupId: result.result.lookupId, ordinal: 2 } });
+    expect(selected).toMatchObject({ outcome: 'ok', result: { matches: 1, spoken: channel === 'voice' } });
+    const selectedCommand = commands.find(command => command.ordinal === 2)!;
+    const selectedCard = channel === 'voice' ? commands.at(-1)?.view :
+      (app.chatBlocks.take('7')[0]?.data as { view?: unknown })?.view;
+    expect(selectedCard).toHaveProperty('renderer', 'map');
+    expect(selectedCard).toHaveProperty('data', { lookupId: selectedCommand.commandId });
+
+    const nearestQuery = { query: 'North Loom', nearest: true };
+    const unsupported = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
+    expect(unsupported).toMatchObject({ outcome: 'refused' });
+    expect((await post('/now/workspace/state', {
+      sessionId: phone.sessionId, windows: [], contextPanelOpen: false,
+      device: { kind: 'phone', appleMaps: true, appleMapsNearby: true, appleMapsNearest: true },
+    })).statusCode).toBe(204);
+    searchReceipt = { matches: 1 };
+    const unranked = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
+    expect(unranked).toMatchObject({ outcome: 'refused' });
+    saveVoiceWindow.mockResolvedValue(true);
+    searchReceipt = { matches: 1, nearest: true, originSource: 'precise_iphone' };
+    const nearest = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: nearestQuery });
+    expect(nearest).toMatchObject({ outcome: 'ok', result: searchReceipt });
+    if (channel === 'chat') {
+      expect(nearest.result.cardDisplay).toBe('attached');
+      expect(nearest.confirmation).toBe('Apple Maps used your precise iPhone location to find the closest match it returned. A map card is attached to this reply.');
+      expect(app.chatBlocks.take('7')).toMatchObject([{ summary: 'Apple Maps used your precise iPhone location to find the closest match it returned.' }]);
+    } else {
+      expect(nearest.result.cardDisplay).toBe('displayed');
+      expect(nearest.confirmation).toBe('Apple Maps used your precise iPhone location to find the closest match it returned. See the map on your iPhone.');
+      const map = commands.at(-1)!.view;
+      expect(map.data).toMatchObject({ lookupId: commands.at(-2)!.commandId, request: nearestQuery });
+      expect(saveVoiceWindow).toHaveBeenLastCalledWith(owner, '42', expect.any(String),
+        expect.objectContaining({ type: 'voice-window', data: { view: map } }));
+    }
+
+    searchReceipt = { matches: 0, reason: 'no_matches', nearbyRadiusMeters: 10_000 };
+    const noPlaces = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Unlisted Shop', nearby: 'name' } });
+    expect(noPlaces).toMatchObject({ outcome: 'ok', result: { ...searchReceipt, presentation: 'No places to show.' } });
+    expect(app.chatBlocks.take('7')).toEqual([]);
+
+    searchReceipt = { matches: 1 };
+    const unverified = await tool('call_tool', { turn: grant.turn, name: 'apple_maps', arguments: { query: 'Missing Evidence', nearby: 'name' } });
+    expect(unverified).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('did not verify') } });
+    expect(app.chatBlocks.take('7')).toEqual([]);
+  });
+});

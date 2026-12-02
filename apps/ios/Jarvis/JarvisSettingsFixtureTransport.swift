@@ -39,6 +39,14 @@ actor JarvisSettingsFixtureTransport: HTTPTransport {
                 "items": items, "count": items.count, "limit": 50, "offset": 0, "hasMore": false,
             ]))
         }
+        if request.url.path == "/api/settings/appearance" {
+            let root = try JSONSerialization.jsonObject(with: settings) as! [String: Any]
+            let values = root["settings"] as! [String: Any]
+            let appearance = values["appearance"] as? [String: Any] ?? [:]
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: [
+                "appearance": appearance, "effective": appearance, "options": [:] as [String: Any]
+            ]))
+        }
         if request.url.path == "/api/settings" {
             if request.method == .patch, let data = request.body,
                let patch = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -52,6 +60,10 @@ actor JarvisSettingsFixtureTransport: HTTPTransport {
                         } else { result[key] = value }
                     }
                     return result
+                }
+                if let initial = patch["initializeAppearance"] as? [String: Any] {
+                    let appearance = values["appearance"] as? [String: Any] ?? [:]
+                    values["appearance"] = initial.merging(appearance) { _, existing in existing }
                 }
                 if let areas = patch["settings"] as? [String: Any] {
                     values = merged(values, areas)

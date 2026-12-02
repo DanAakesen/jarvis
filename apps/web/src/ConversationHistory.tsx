@@ -5,6 +5,7 @@ import { copySendDiagnostic, observeSendDiagnostic } from './send-diagnostic';
 import { ReviewSummary } from './ReviewSummary';
 import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { failureCopy } from '@jarvis/contracts';
 import type { PublicClientApplication } from '@azure/msal-browser';
 import { useLocation } from 'react-router-dom';
 import { TaskWindowLink } from './TaskWindowLink';
@@ -367,6 +368,8 @@ export function ConversationHistory({
   useEffect(() => { writeDraft(draft); }, [draft]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
   const turnController = useRef<AbortController | null>(null);
+  const steeringWrite = useRef(Promise.resolve());
+  const turnRoot = useRef<string | null>(null);
   const turnSession = useRef<ChatSession | null>(null);
 
   useEffect(() => () => { turnController.current?.abort(); }, []);
@@ -791,11 +794,18 @@ export function ConversationHistory({
     revealHistory();
     const queued: QueuedMessage = { id: ++nextQueueId.current, text, ...(files.length ? { attachments: files } : {}) };
     const activeSession = turnSession.current;
+    const rootId = turnRoot.current;
     // Steering carries text only, so a message with files waits in the queue instead.
     const visualRequest = cameraRequest || screenRequest || (screenShare?.sharing && isSharedBrowserRequest(text));
-    if (sending && !queueOnly && activeSession && files.length === 0 && !visualRequest) {
+    if (sending && !queueOnly && activeSession && rootId && files.length === 0 && !visualRequest) {
       setSteering(true);
-      void steerChatTurn(tokenProvider, config, activeSession, text).then((message) => {
+      const target = turnController.current;
+      steeringWrite.current = steeringWrite.current.then(async () => {
+        if (target !== turnController.current) {
+          setQueue((current) => [...current, queued]);
+          return;
+        }
+        const message = await steerChatTurn(tokenProvider, config, activeSession, text, rootId);
         setMessages((current) => mergeMessages(current, [asHistoryMessage(message)]));
       }).catch((reason: unknown) => {
         setSteering(false);
@@ -836,6 +846,7 @@ export function ConversationHistory({
     const queuedFiles = queued.attachments ?? [];
     const controller = new AbortController();
     turnController.current = controller;
+    turnRoot.current = queued.recovery?.messageId ?? null;
     turnSession.current = null;
     turnInFlight.current = true;
     setSending(true);
@@ -892,6 +903,7 @@ export function ConversationHistory({
         (message) => {
           userMessageSaved = true;
           messageId = message.id;
+          turnRoot.current = message.id;
           setActiveMessage(null);
           setMessages((current) => current.some(saved => saved.id === message.id) ? current
             : mergeMessages(current, [asHistoryMessage(message, queuedFiles)]));
@@ -906,13 +918,13 @@ export function ConversationHistory({
         contextForTurn,
         sharedContextForTurn,
         controller.signal,
-        (message) => {
+        (message, interrupted) => {
           partialReply = '';
           acknowledgment = '';
           setStreamedAcknowledgment('');
           setMessages((current) => mergeMessages(current, [{
             ...asHistoryMessage(message),
-            interrupted: true,
+            interrupted,
           }]));
           setStreamedText('');
           setSteering(false);
@@ -942,8 +954,8 @@ export function ConversationHistory({
       setReload((value) => value + 1);
     } catch (reason) {
       const message = controller.signal.aborted
-        ? 'Reply stopped. A task action may still have completed; check its status before trying again.'
-        : reason instanceof Error ? reason.message : 'Jarvis could not finish the reply.';
+        ? failureCopy.stopped.chat
+        : reason instanceof Error ? reason.message : failureCopy.cut_off.chat;
       setFailedTurns((current) => [...current, {
         ...queued,
         ...(messageId ? { messageId } : {}),
@@ -965,6 +977,7 @@ export function ConversationHistory({
 
     } finally {
       turnController.current = null;
+      turnRoot.current = null;
       turnSession.current = null;
       setActiveMessage(null);
       setFoodInvitation(null);
@@ -1007,6 +1020,8 @@ export function ConversationHistory({
   }, [tokenProvider, config, runTurn]);
 
   function failedTurnFeedback(turn: FailedTurn) {
+    // Dan's own Stop ends a turn; it is not a failure, so it is a status and not an alert.
+    const stopped = turn.error === failureCopy.stopped.chat;
     return (
       <li className="conversation-message" data-speaker="jarvis" key={turn.id} tabIndex={0}>
         <strong className="message-author visually-hidden">Jarvis</strong>
@@ -1015,7 +1030,9 @@ export function ConversationHistory({
           <p>Partial reply, interrupted:</p>
           <MarkdownContent source={turn.partialReply} gfm />
         </div>}
-        <p className="chat-error" role="alert">{turn.error}</p>
+        {stopped
+          ? <p className="chat-status" role="status">{turn.error}</p>
+          : <p className="chat-error" role="alert">{turn.error}</p>}
       </li>
     );
   }

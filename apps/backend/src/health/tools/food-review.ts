@@ -1,17 +1,16 @@
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-registry.js';
-import { prepareMeal, storedMeal, type MealInput } from '../nutrition/model.js';
-import { exactLabelIntent, favoriteIntent } from '../nutrition/intent.js';
-import { foodRecordRevision, foodReviewFingerprint, foodReviewInputSchema, foodReviewSchema, foodReviewSummary, nutritionSummary, hasFoodReview, reviewedCorrection } from '../nutrition/review.js';
+import { dayKey } from '../../proactive/time.js';
+import { approvalDeciderFor, type ApprovalModelPort } from '../../core/approval-interpreter.js';
+import { resolveFoodOffer } from './food-offer.js';
+import type { EstimateResolutionEvidence } from '../nutrition/store.js';
+import { prepareMeal, type MealInput } from '../nutrition/model.js';
+import { exactLabelIntent, explicitFoodCommand, favoriteIntent, mealOccurrence, optionalIntent } from '../nutrition/intent.js';
+import { foodRecordRevision, foodReviewFingerprint, foodReviewInputSchema, foodReviewSchema, nutritionSummary, hasFoodReview, reviewedCorrection } from '../nutrition/review.js';
 import type { FridaLookup } from '../nutrition/frida.js';
 import { healthResultByteLimit, type HealthFoodLookup } from '../query.js';
 import { resolveHealthOwner } from '../owner.js';
 import { projectNutritionRecord } from '../records.js';
-import { activeFoodSession, foodMessageIdentity, foodReceipt, foodSourceMessage, type InternalNutrition } from './food.js';
-
-function optionalIntent<T>(parse: (text: string) => T, text: string): T | null {
-  try { return parse(text); }
-  catch (error) { if (error instanceof ToolRefusal) return null; throw error; }
-}
+import { activeFoodSession, foodRequestRefusal, ownerRequestedFood, foodMessageIdentity, foodReceipt, foodSourceMessage, proposeFoodEstimate, type InternalNutrition } from './food.js';
 
 function lookupReply(result: FridaLookup, status?: 'needs_details') {
   const presentation = `Estimated nutrition (Frida; not measured):\n${nutritionSummary(result.totals)}`;
@@ -35,11 +34,11 @@ function needsFoodDetails(result: FridaLookup): boolean {
   return result.components.some(({ input, match }) => input.grams === null || !match) || result.totals.energyKcal === null;
 }
 
-export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => number = Date.now, lookup?: HealthFoodLookup): JarvisTool {
-  const pending = new Set<string>();
+export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => number = Date.now, lookup?: HealthFoodLookup,
+  offerModel?: ApprovalModelPort): JarvisTool {
   return {
     name: 'health_food_review',
-    description: 'For food photos, use the existing image input only to propose generic food components and estimated grams; Frida is a nutrient reference, not image or portion recognition. Never describe estimates as measured. If an image is unreadable or not food, say so and ask for a clearer photo or description. If Frida fails, report that reference failure without guessing nutrition and offer a retry or text description. Use lookup_components with 1-25 {name, grams|null, preparationMethod|null} values to resolve references. Always present actual returned protein (g), calories (kcal) and fat (g) as a bulleted list, including for lookup-only estimates. Use the returned presentation; never stop at an acknowledgment. Show unknown nutrients as unknown, never zero or invented numbers. Present component/portion estimates and uncertainty and invite edits. Ask about missing quantities or preparation where needed. If identity, preparation or grams change, look up the edited components again. When Dan requests logging, call log_estimate with referenceComponents and mealName; the server resolves references and saves the estimate without another approval. For a question or preview, only look up and present the estimate. Report lookup estimates immediately; only claim intake was logged after a committed tool receipt. Never supply totals, provider provenance, capture method, owner or confirmation flags for a reference estimate. Use health_food for exact labels/favourites. Corrections/deletions require the exact owned intake key/current revision. Authenticated browser chat/browser voice on desktop or mobile are supported; a mobile browser is NOT a telephone call. Telephone calls, Teams and Health export are unsupported.',
+    description: 'Estimate food from text, voice or photos with log_estimate, confirm a pending estimate, or edit and delete logged meals. For edits or deletions, find the row using health_nutrition_history get_nutrition_history or its recent receipt. Supply mealName plus estimated calories/macros or referenceComponents. Use food.mealDate for any requested Copenhagen day and food.occurredAt for a stated time. Show the assumed portion, nutrients and date, ask whether to save, and wait. When Dan agrees in his own words to an estimate already shown, even in plain chat, call confirm_estimate immediately. He can set the meal, day or time in the same reply. Use confirm_estimate for a decline too. If he changes the portion, show a revised estimate and wait again. Report a save only on a committed receipt. For nutrition questions, answer without logging. Clear labels and saved favourites go directly through health_food. To correct or remove a logged meal, use the matching non-deleted row idempotency_key and revision as idempotencyKey and expectedRevision. For correct pass only requested changes. If several meals match, ask which one.',
     inputSchema: foodReviewInputSchema,
     bodyLimit: 96 * 1024,
     sensitive: true,
@@ -50,7 +49,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       if (request.healthConnectorPrincipal) throw new ToolRefusal('Use the separate nutrition connector boundary for external clients.');
       signal.throwIfAborted();
       const parsed = foodReviewSchema.safeParse(raw);
-      if (!parsed.success) throw new ToolRefusal('Choose a bounded food estimate, correction or deletion without authority flags.');
+      if (!parsed.success) throw new ToolRefusal('Send change with operation log_estimate (food: mealName plus energyKcal or referenceComponents), lookup_components (components), confirm_estimate (no fields), correct (idempotencyKey, expectedRevision, changes) or delete (idempotencyKey, expectedRevision), and no other field.');
       const change = structuredClone(parsed.data.change);
       const source = structuredClone(await foodSourceMessage(request, signal));
       const identity = foodMessageIdentity(owner, source);
@@ -62,8 +61,102 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           sourceMessageId: source.id, summary: result.presentation });
         return result;
       }
-      if (change.operation === 'log_estimate' && identity.hasPhoto && !change.food.referenceComponents) {
-        throw new ToolRefusal('A food-photo estimate needs Frida-resolved components before it can be reviewed.');
+      let revisedOccurrence: string | undefined;
+      let foodRequest: 'new' | 'revised' | undefined;
+      if (offerModel && (change.operation === 'confirm_estimate' || change.operation === 'log_estimate')) {
+        const session = await activeFoodSession(request, source, signal, now());
+        const store = nutrition(request);
+        const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
+        if (draft?.decision) {
+          const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, draft.decision, signal);
+          if (!row) return { status: 'declined', intakeLogged: false };
+          const origin = draft.meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string };
+          return foodReceipt(row, draft.meal.idempotencyKey, origin.sourceFingerprint, origin.operation);
+        }
+        if (draft?.messageId !== source.id) {
+          const conversation = request.server.conversationStore!;
+          const [later, history] = await Promise.all([
+            conversation.getDanMessagesAfter({ sessionId: source.sessionId, after: source.id, limit: 1 }),
+            conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16 }),
+          ]);
+          if (later.length) throw new ToolRefusal('A newer owner message superseded this food reply.');
+          const answer = await resolveFoodOffer({ source, history: history.messages, draft, model: offerModel }, signal);
+          if (answer.status === 'unavailable') throw new ToolFailure('Food estimate interpretation is temporarily unavailable. Retry with this same owner reply.');
+          if (answer.status === 'revised' || answer.status === 'new') foodRequest = answer.status;
+          if (answer.status === 'declined') {
+            if (draft) await store.resolveEstimate(source.sessionId, draft.messageId, source.id, 'decline', signal);
+            return { status: 'declined', intakeLogged: false };
+          }
+          if (answer.status === 'approved') {
+            const offer = history.messages.find(message => message.role === 'jarvis' && message.id === answer.offerMessageId);
+            let evidence: EstimateResolutionEvidence;
+            if (draft && answer.origin === 'draft') {
+              evidence = { expectedMeal: draft.meal, scheduledMeal: { ...draft.meal, mealType: answer.food.mealType,
+                occurredAt: answer.food.occurredAt, mealDate: dayKey(new Date(answer.food.occurredAt)) } };
+            } else if (offer && answer.origin === 'conversation') {
+              const identity = foodMessageIdentity(owner, offer);
+              const recovered = prepareMeal({ ...answer.food, id: identity.id, idempotencyKey: identity.key,
+                captureMethod: session.channel === 'voice' ? 'voice' : 'text', confidence: 'estimate', components: [],
+                provenance: { source: 'conversation-estimate', jarvisIntake: { sourceMessageId: offer.id,
+                  sourceFingerprint: identity.sourceFingerprint, operation: 'log_estimate' } } }, new Date(now()).toISOString());
+              evidence = { expectedMeal: recovered, scheduledMeal: recovered, conversationOffer: offer,
+                ...(draft ? { supersededDraftId: draft.messageId } : {}) };
+            } else throw new ToolRefusal('The previously shown food estimate is unavailable.');
+            const row = await store.resolveEstimate(source.sessionId, answer.offerMessageId, source.id, 'approve', signal, evidence);
+            if (!row) throw new ToolFailure('The approved food log receipt is unavailable.');
+            const origin = evidence.expectedMeal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string };
+            return foodReceipt(row, evidence.expectedMeal.idempotencyKey, origin.sourceFingerprint, origin.operation);
+          }
+          if (answer.status === 'revised') {
+            revisedOccurrence = draft?.meal.occurredAt;
+            if (change.operation === 'confirm_estimate') return { status: 'needs_revised_estimate', intakeLogged: false,
+              next: 'Use log_estimate with the requested new portion or food, then show the revised quantities.' };
+          }
+          if (answer.status === 'unanswered') return { status: 'needs_clarification', intakeLogged: false,
+            next: 'Answer the owner’s question or clarify the estimate in context.' };
+          if (change.operation === 'confirm_estimate') return { status: 'needs_estimate', intakeLogged: false,
+            next: 'Use log_estimate for a new food estimate and show the quantities.' };
+        } else if (change.operation === 'confirm_estimate') {
+          return { status: 'awaiting_confirmation', intakeLogged: false, presentation: `Estimated ${draft.meal.mealName}\n${nutritionSummary(draft.meal)}\nSave this estimate?` };
+        }
+      } else if (change.operation === 'confirm_estimate') {
+        await activeFoodSession(request, source, signal, now());
+        const store = nutrition(request);
+        const draft = await store.pendingEstimate(source.sessionId, source.id, signal);
+        if (!draft || BigInt(source.id) <= BigInt(draft.messageId) || source.at < draft.proposedAt) {
+          throw new ToolRefusal('No food estimate was pending when this reply was sent.');
+        }
+        const meal = draft.meal;
+        let verdict = draft.decision;
+        if (!verdict) {
+          const conversation = request.server.conversationStore!;
+          const [later, history] = await Promise.all([
+            conversation.getDanMessagesAfter({ sessionId: source.sessionId, after: source.id, limit: 1 }),
+            conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16 }),
+          ]);
+          if (later.length) throw new ToolRefusal('A newer owner message superseded this food approval.');
+          const between = history.messages.filter(message => message.sessionId === source.sessionId &&
+            BigInt(message.id) > BigInt(draft.messageId) && BigInt(message.id) < BigInt(source.id));
+          const excerpts = between.slice(-16).map(message => {
+            const text = message.text.length <= 500 ? message.text : message.text.slice(0, 200) + ' ... ' + message.text.slice(-295);
+            return message.role + ': ' + text;
+          });
+          if (history.nextCursor && BigInt(history.nextCursor) > BigInt(draft.messageId)) {
+            excerpts.unshift('Earlier messages since the proposal were omitted.');
+          }
+          const conversationContext = excerpts.join('\n');
+          const answer = await approvalDeciderFor(request)({ family: 'food', reply: source.text, sessionId: source.sessionId,
+            messageId: source.id, actionKey: meal.idempotencyKey,
+            summary: `${meal.mealName} · ${meal.mealDate}\n${nutritionSummary(meal)}`,
+            ...(conversationContext ? { conversationContext } : {}),
+          }, signal);
+          if (answer !== 'approve' && answer !== 'decline') return { status: 'needs_clarification', intakeLogged: false };
+          verdict = answer;
+        }
+        const row = await store.resolveEstimate(source.sessionId, draft.messageId, source.id, verdict, signal);
+        if (row === null) return { status: 'declined', intakeLogged: false };
+        const origin = meal.provenance.jarvisIntake as { sourceFingerprint: string; operation: string; proposalFingerprint?: string };
+        return foodReceipt(row, meal.idempotencyKey, origin.sourceFingerprint, origin.operation, origin.proposalFingerprint);
       }
       const origin = { sourceMessageId: source.id, sourceFingerprint: identity.sourceFingerprint,
         operation: change.operation, proposalFingerprint: foodReviewFingerprint(change, identity.sourceFingerprint) };
@@ -96,42 +189,62 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
       const captureMethod = identity.hasPhoto
         ? session.channel === 'voice' ? 'mixed' : 'photo'
         : session.channel === 'voice' ? 'voice' : 'text';
+      let previousOccurrence = revisedOccurrence;
       if (change.operation === 'log_estimate') {
+        const command = explicitFoodCommand(source.text);
+        const prior = await store.pendingEstimate(source.sessionId, source.id, signal, true);
+        const candidate = (previous?: string) => {
+          const occurredAt = mealOccurrence(source.text, source.at, change.food.mealDate, change.food.occurredAt, previous);
+          return { operation: 'log_estimate', mealName: change.food.mealName, mealDate: dayKey(new Date(occurredAt)),
+            occurredAt, ownerPhoto: identity.hasPhoto };
+        };
+        if (foodRequest !== 'new' && !previousOccurrence && prior && prior.decision !== 'approve' && BigInt(prior.messageId) < BigInt(source.id)) {
+          const revision = await ownerRequestedFood(request, source, { ...candidate(prior.meal.occurredAt),
+            verify: 'Only approve a request to revise this pending estimate. A new meal is a separate request.',
+            pendingEstimate: { mealName: prior.meal.mealName, mealDate: prior.meal.mealDate, occurredAt: prior.meal.occurredAt },
+          }, signal);
+          if (revision) previousOccurrence = prior.meal.occurredAt;
+        }
+        if (!foodRequest && !command && !previousOccurrence && !await ownerRequestedFood(request, source, candidate(), signal)) throw foodRequestRefusal();
         if (optionalIntent(exactLabelIntent, source.text)) throw new ToolRefusal('Use health_food log_exact for this explicit exact label; no extra approval is needed.');
         const name = optionalIntent(favoriteIntent, source.text);
         if (name && (await store.lookupSaved(name, signal))?.source === 'favorite') {
-          throw new ToolRefusal('Use health_food log_favorite for this explicit saved favourite; no extra approval is needed.');
+          throw new ToolRefusal('Use health_food log_favorite to read the saved portion and log it or show its estimate.');
         }
       }
-      const service = request.server.ownerInteractions;
-      if (!service) throw new ToolRefusal('Action execution is unavailable. No food was changed.');
-      const lock = `${owner.toLowerCase()}:${key}`;
-      if (pending.has(lock)) throw new ToolRefusal('This food entry is already awaiting review. Resolve that proposal first.');
-      if (pending.size >= 10) throw new ToolRefusal('There are too many pending food proposals. Resolve one first.');
       const operationSignal = signal;
       const requestTime = new Date(now()).toISOString();
       let after: MealInput | null;
       if (change.operation === 'log_estimate') {
-        const { referenceComponents, ...food } = change.food;
+        const { referenceComponents, mealDate, ...food } = change.food;
+        const occurredAt = mealOccurrence(source.text, source.at, mealDate, food.occurredAt, previousOccurrence);
         if (referenceComponents) {
-          if (!lookup) throw new ToolFailure('Food reference lookup is unavailable. No intake was changed.');
+          const fallback = { status: 'needs_estimate', intakeLogged: false,
+            next: 'Use the available description and photos to estimate totals for the portion. Retry log_estimate with those numbers and ask Dan to confirm.' };
+          if (!lookup) return fallback;
           if (food.energyKcal !== undefined || food.proteinGrams !== null || food.carbohydratesGrams !== null ||
               food.fatGrams !== null || food.fiberGrams !== null || food.components.length > 0) {
             throw new ToolRefusal('Supply food identity, portion and preparation only; Frida totals and component provenance are server-derived.');
           }
-          const reference = await lookup(structuredClone(referenceComponents), request, operationSignal);
+          let reference: FridaLookup;
+          try { reference = await lookup(structuredClone(referenceComponents), request, operationSignal); }
+          catch (error) {
+            operationSignal.throwIfAborted();
+            if (!(error instanceof ToolFailure)) throw error;
+            return fallback;
+          }
           if (needsFoodDetails(reference)) {
             const result = lookupReply(reference, 'needs_details');
             request.server.nowEventHub?.publish({ type: 'food_estimate_result', sessionId: source.sessionId,
               sourceMessageId: source.id, summary: result.presentation });
-            return result;
+            return { ...result, next: 'Use log_estimate with estimated totals and the assumed portion, then ask Dan to confirm.' };
           }
           const totals = reference.totals;
           after = prepareMeal({
             ...food, components: reviewComponents(reference), energyKcal: totals.energyKcal!,
             proteinGrams: totals.proteinGrams, carbohydratesGrams: totals.carbohydratesGrams,
             fatGrams: totals.fatGrams, fiberGrams: totals.fiberGrams,
-            occurredAt: food.occurredAt ?? source.at.toISOString(),
+            occurredAt,
             id: identity.id, idempotencyKey: key, confidence: 'estimate', captureMethod,
             provenance: { source: 'frida-estimate', independentlyVerified: false, reference: reference.reference,
               matchedSubtotals: reference.matchedSubtotals, unknowns: reference.unknowns, jarvisIntake: origin },
@@ -139,58 +252,37 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         } else {
           const energyKcal = food.energyKcal;
           if (typeof energyKcal !== 'number') throw new ToolRefusal('A calorie quantity or Frida-backed estimate is required.');
-          after = prepareMeal({ ...food, occurredAt: food.occurredAt ?? source.at.toISOString(),
+          after = prepareMeal({ ...food, occurredAt,
             energyKcal, id: identity.id, idempotencyKey: key, confidence: 'estimate', captureMethod,
             provenance: { source: 'jarvis-proposed', independentlyVerified: false, jarvisIntake: origin } }, requestTime);
         }
-      } else after = change.operation === 'correct' ? reviewedCorrection(before!, change.changes, origin, requestTime) : null;
-      const summary = foodReviewSummary(change.operation, before ? storedMeal(before) : null, after,
-        change.operation === 'log_estimate' ? undefined : change.expectedRevision);
-      if (change.operation === 'log_estimate') {
-        const laterReplies = await request.server.conversationStore?.getDanMessagesAfter({
-          sessionId: source.sessionId, after: source.id, limit: 1,
-        });
+
+        return proposeFoodEstimate(store, source, after, signal);
+      }
+      after = change.operation === 'correct' ? reviewedCorrection(before!, change.changes, origin, requestTime) : null;
+      const service = request.server.ownerInteractions;
+      if (!service) throw new ToolRefusal('Action execution is unavailable. No food was changed.');
+      const summary = `${change.operation === 'delete' ? 'Delete' : 'Edit'} logged meal "${before!.meal_name}" (${before!.meal_date}).`;
+      return service.runRequested(change.operation === 'delete' ? 'delete' : 'other', summary, async () => {
         operationSignal.throwIfAborted();
-        if (!laterReplies || laterReplies.length) throw new ToolRefusal('The food request was superseded while preparing the estimate. Review the current request; nothing was logged.');
-      }
-      if (pending.has(lock)) throw new ToolRefusal('This food entry is already awaiting review. Resolve that proposal first.');
-      pending.add(lock);
-      if (after && change.operation === 'log_estimate') {
-        request.server.nowEventHub?.publish({ type: 'food_estimate_result', sessionId: source.sessionId,
-          sourceMessageId: source.id, summary: `Estimated nutrition (not measured):\n${nutritionSummary(after)}` });
-      }
-      try {
-        return await service.runRequested(change.operation === 'delete' ? 'delete' : 'other', summary, async () => {
-          operationSignal.throwIfAborted();
-          const current = await store.intake(key, operationSignal);
-          const replay = replayedChange(current);
-          if (replay) return replay;
-          if (change.operation !== 'log_estimate' && (!current || current.deleted_at !== null || foodRecordRevision(current) !== expected)) {
-            throw new ToolRefusal('The reviewed intake changed while approval was pending. Review the latest revision; nothing was changed by this call.');
-          }
-          let row: Record<string, unknown>;
-          try {
-            row = change.operation === 'log_estimate'
-              ? await store.log(after!, { intent: 'log-intake', explicit: true, proposalRequired: true, estimateAccepted: true }, operationSignal)
-              : change.operation === 'correct' ? await store.correct(after!, expected!, operationSignal)
-                : await store.remove(key, expected!, operationSignal);
-          } catch (error) {
-            if (operationSignal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure)) throw error;
-            const recovered = await store.intake(key, operationSignal);
-            if (!recovered) throw error;
-            if (change.operation !== 'log_estimate' && (foodRecordRevision(recovered) !== expected! + 1n ||
-                (change.operation === 'delete' ? recovered.deleted_at === null : recovered.deleted_at !== null || !hasFoodReview(recovered, origin)))) throw error;
-            row = recovered;
-          }
-          if (change.operation === 'log_estimate') return foodReceipt(row, key, identity.sourceFingerprint, change.operation, origin.proposalFingerprint);
-          if (row.idempotency_key !== key || foodRecordRevision(row) !== expected! + 1n ||
-              (change.operation === 'delete' ? row.deleted_at === null : row.deleted_at !== null || !hasFoodReview(row, origin))) {
-            throw new ToolFailure('The food change may have committed, but its receipt is unavailable. Read this exact intake before retrying.');
-          }
-          return { status: 'committed', operation: change.operation, record: projectNutritionRecord(row, 'history') };
-        }, operationSignal, { channel: 'browser', lifetimeSeconds: 120,
-          ...(change.operation === 'log_estimate' ? { foodEstimate: { sessionId: source.sessionId, sourceMessageId: source.id } } : {}) });
-      } finally { pending.delete(lock); }
+        let row: Record<string, unknown>;
+        try {
+          row = change.operation === 'correct' ? await store.correct(after!, expected!, operationSignal)
+              : await store.remove(key, expected!, operationSignal);
+        } catch (error) {
+          if (operationSignal.aborted || !(error instanceof ToolRefusal || error instanceof ToolFailure)) throw error;
+          const recovered = await store.intake(key, operationSignal);
+          if (!recovered) throw error;
+          if (foodRecordRevision(recovered) !== expected! + 1n ||
+              (change.operation === 'delete' ? recovered.deleted_at === null : recovered.deleted_at !== null || !hasFoodReview(recovered, origin))) throw error;
+          row = recovered;
+        }
+        if (row.idempotency_key !== key || foodRecordRevision(row) !== expected! + 1n ||
+            (change.operation === 'delete' ? row.deleted_at === null : row.deleted_at !== null || !hasFoodReview(row, origin))) {
+          throw new ToolFailure('The food change may have committed, but its receipt is unavailable. Read this exact intake before retrying.', { outcomeUnknown: true });
+        }
+        return { status: 'committed', operation: change.operation, record: projectNutritionRecord(row, 'history') };
+      }, operationSignal, { channel: 'browser', lifetimeSeconds: 120 });
     },
   };
 }

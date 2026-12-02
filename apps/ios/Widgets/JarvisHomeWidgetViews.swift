@@ -2,11 +2,7 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-private func freshness(_ data: JarvisHomeWidgetData, stale: Bool, language: JarvisAppLanguage) -> String? {
-    stale ? JarvisWidgetFormat.updated(data.generatedAt, language: language) : nil
-}
-
-/// The Now phrase beside the orb: the approvals needed, runs in progress or "All quiet". Orange when Dan is needed.
+/// The Now phrase beside the orb: the approvals needed, runs in progress or "All quiet". Uses the primary accent when Dan is needed.
 private struct JarvisHomeNowPhrase: View {
     let data: JarvisHomeWidgetData
     let language: JarvisAppLanguage
@@ -15,13 +11,13 @@ private struct JarvisHomeNowPhrase: View {
     var body: some View {
         Text(JarvisWidgetPhrase.now(data, language: language))
             .font(font.weight(.semibold))
-            .foregroundStyle(data.approvals > 0 ? Color.orange : Color.primary)
+            .foregroundStyle(data.approvals > 0 ? JarvisPalette.shared.primaryColor : Color.primary)
             .lineLimit(2)
             .minimumScaleFactor(0.8)
     }
 }
 
-/// A count tile: bordered, the number in orange when it is above zero. Nothing is tappable inside the widget.
+/// A count tile: bordered, the number accented when it is above zero. Nothing is tappable inside the widget.
 private struct JarvisHomeTile: View {
     let value: String
     let title: String
@@ -31,7 +27,7 @@ private struct JarvisHomeTile: View {
         VStack(spacing: 1) {
             Text(value)
                 .font(.title3.weight(.bold))
-                .foregroundStyle(isAccent ? Color.orange : Color.primary)
+                .foregroundStyle(isAccent ? JarvisPalette.shared.primaryColor : Color.primary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(title)
@@ -40,11 +36,11 @@ private struct JarvisHomeTile: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.vertical, 6)
         .overlay {
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(isAccent ? Color.orange : Color.secondary.opacity(0.35), lineWidth: 1)
+                .strokeBorder(isAccent ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.35), lineWidth: 1)
         }
         .accessibilityElement(children: .combine)
     }
@@ -61,7 +57,6 @@ struct JarvisHomeSmallWidgetView: View {
                 JarvisWidgetOrb(size: 36)
                 Spacer(minLength: 0)
                 JarvisHomeNowPhrase(data: data, language: language, font: .title3)
-                JarvisWidgetFreshnessLine(text: freshness(data, stale: stale, language: language))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)
@@ -96,8 +91,6 @@ struct JarvisHomeMediumWidgetView: View {
                         isAccent: (tasks ?? 0) > 0
                     )
                 }
-                Spacer(minLength: 0)
-                JarvisWidgetFreshnessLine(text: freshness(data, stale: stale, language: language))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)
@@ -136,8 +129,6 @@ struct JarvisHomeLargeWidgetView: View {
                         rows(language: language)
                     }
                 }
-                Spacer(minLength: 0)
-                JarvisWidgetFreshnessLine(text: freshness(data, stale: stale, language: language))
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .jarvisWidgetStaleAppearance(stale)
@@ -171,7 +162,7 @@ struct JarvisHomeLargeWidgetView: View {
         }
         if let task = firstTask {
             JarvisWidgetListRow(
-                dot: JarvisWidgetPalette.stone, title: task.title,
+                dot: JarvisWidgetPalette.secondaryAccent, title: task.title,
                 detail: JarvisWidgetPhrase.when(task, language: language)
             )
         }

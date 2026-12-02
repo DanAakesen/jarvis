@@ -85,17 +85,24 @@ public struct VaultTask: Codable, Equatable, Sendable, Identifiable {
     public let notes: String?
     public let timeZone: String?
     public let remindAtDue: Bool?
+    private let savedScope: VaultTaskScope?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, done, dueDate, dueTime, dueAt, priority, path, line, heading, version, notes, timeZone, remindAtDue
+        case savedScope = "scope"
+    }
 
     public init(
         id: String, text: String, done: Bool, dueDate: String?, dueTime: String?, dueAt: String?,
         priority: Priority, path: String, line: Int, heading: String?, version: String,
-        notes: String? = nil, timeZone: String? = nil, remindAtDue: Bool? = nil
+        notes: String? = nil, timeZone: String? = nil, remindAtDue: Bool? = nil, scope: VaultTaskScope? = nil
     ) {
         self.id = id; self.text = text; self.done = done
         self.dueDate = dueDate; self.dueTime = dueTime; self.dueAt = dueAt
         self.priority = priority; self.path = path; self.line = line
         self.heading = heading; self.version = version; self.notes = notes; self.timeZone = timeZone
         self.remindAtDue = remindAtDue
+        self.savedScope = scope
     }
 
     public enum Priority: String, Codable, Equatable, Sendable {
@@ -105,6 +112,7 @@ public struct VaultTask: Codable, Equatable, Sendable, Identifiable {
     }
 
     public var scope: VaultTaskScope {
+        if let savedScope { return savedScope }
         let root = path.split(separator: "/").first.map(String.init) ?? ""
         if root.caseInsensitiveCompare("Work") == .orderedSame { return .work }
         if root.caseInsensitiveCompare("Personal") == .orderedSame { return .personal }
@@ -122,6 +130,7 @@ public struct VaultTaskList: Codable, Equatable, Sendable {
 }
 
 public struct VaultTaskWrite: Codable, Equatable, Sendable {
+    public let scope: VaultTaskScope?
     public let id: String
     public let path: String
     public let line: Int
@@ -177,6 +186,7 @@ public enum JarvisNotesClientError: Error, Equatable, Sendable {
     case noteNotFound
     case noteConflict(currentSha: String?, content: String?)
     case taskConflict
+    case destinationExists
     case folderAlreadyExists
     case writeOutcomeUnknown
 }
@@ -198,8 +208,10 @@ public enum JarvisNotesLogic {
     public static let pinSwipeDistance = 72.0
     public static let deleteSwipeDistance = 160.0
 
-    public static func swipeAction(distance: Double) -> SwipeAction {
-        if distance >= deleteSwipeDistance { return .delete }
+    /// A pinned row has one swipe action, unpin, at any length past the short detent: overshooting it must never
+    /// ask to delete the note (`allowsDelete` is false there).
+    public static func swipeAction(distance: Double, allowsDelete: Bool = true) -> SwipeAction {
+        if allowsDelete, distance >= deleteSwipeDistance { return .delete }
         if distance >= pinSwipeDistance { return .pin }
         return .none
     }
@@ -283,6 +295,25 @@ public final class JarvisNotesClient: Sendable {
     /// Today's calendar, read through the same authenticated backend client.
     public var calendarSource: JarvisBackendCalendarSource { JarvisBackendCalendarSource(client: client) }
 
+    public func preferences(validator: String?) async throws -> JarvisFetchResult<JarvisNotesPreferences> {
+        try await client.conditionalGet(path: ["notes", "preferences"], validator: validator) {
+            try JSONDecoder().decode(JarvisNotesPreferences.self, from: $0.body)
+        }
+    }
+
+    public func updatePreferences(clientId: UUID, sequence: Int, change: NotePreferenceChange) async throws -> JarvisNotesPreferences {
+        struct Write: Encodable {
+            let clientId: String
+            let sequence: Int
+            let operations: [NotePreferenceChange]
+        }
+        let body = try JSONEncoder().encode(Write(clientId: clientId.uuidString.lowercased(), sequence: sequence, operations: [change]))
+        let response = try await request(method: .patch, path: ["notes", "preferences"], body: body, idempotent: true)
+        let result = try JSONDecoder().decode(JarvisNotesPreferences.self, from: response.body)
+        guard result.appliedSequence == sequence else { throw JarvisNotesClientError.invalidResponse }
+        return result
+    }
+
     public func folderTree() async throws -> VaultNoteTree {
         let response = try await request(method: .get, path: ["notes", "tree"], idempotent: true)
         return try Self.parseTree(response.body)
@@ -317,29 +348,38 @@ public final class JarvisNotesClient: Sendable {
         directory: String? = nil,
         query: String? = nil,
         folder: String? = nil,
-        offset: Int = 0
+        offset: Int = 0,
+        recentFirst: Bool = false
     ) async throws -> VaultNotePage {
-        let items = try Self.noteQuery(directory: directory, query: query, folder: folder, offset: offset)
-        let response = try await request(
-            method: .get, path: ["notes"], query: items, idempotent: true
+        let items = try Self.noteQuery(directory: directory, query: query, folder: folder, offset: offset, recentFirst: recentFirst)
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["notes"], queryItems: items, headers: ["Cache-Control": "no-cache"], idempotent: true
         )
         return try Self.parseNotePage(response.body, directory: directory, offset: offset)
+    }
+
+    /// Keeps the last rendered page for fast open, but always fetches the current first page without a validator.
+    public func directoryRepository(cache: JarvisCache, directory: String) -> JarvisRepository<VaultNotePage> {
+        JarvisRepository(cache: cache, kind: .notes, scope: "dir:\(directory)") { _ in
+            .modified(try await self.notes(directory: directory, recentFirst: true), validator: nil)
+        }
     }
 
     /// Conditional read of the first page of a folder for the repository layer.
     public func fetchNotes(
         directory: String? = nil,
         folder: String? = nil,
+        recentFirst: Bool = false,
         validator: String?
     ) async throws -> JarvisFetchResult<VaultNotePage> {
-        let items = try Self.noteQuery(directory: directory, query: nil, folder: folder, offset: 0)
+        let items = try Self.noteQuery(directory: directory, query: nil, folder: folder, offset: 0, recentFirst: recentFirst)
         return try await client.conditionalGet(path: ["notes"], queryItems: items, validator: validator) {
             try Self.parseNotePage($0.body, directory: directory, offset: 0)
         }
     }
 
     private static func noteQuery(
-        directory: String?, query: String?, folder: String?, offset: Int
+        directory: String?, query: String?, folder: String?, offset: Int, recentFirst: Bool
     ) throws -> [URLQueryItem] {
         guard (directory.map(JarvisNotesLogic.validFolder) ?? true),
               (folder.map(JarvisNotesLogic.validFolder) ?? true),
@@ -350,6 +390,7 @@ public final class JarvisNotesClient: Sendable {
         var items = [URLQueryItem(name: "limit", value: "50"), URLQueryItem(name: "offset", value: String(offset))]
         if let directory { items.append(URLQueryItem(name: "directory", value: directory)) }
         if let folder { items.append(URLQueryItem(name: "folder", value: folder)) }
+        if recentFirst { items.append(URLQueryItem(name: "sort", value: "updated")) }
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             items.append(URLQueryItem(name: "query", value: query))
         }
@@ -364,18 +405,43 @@ public final class JarvisNotesClient: Sendable {
         }
         // The Notes page used to fail as a whole when a single note had an unusable path or date. The remaining
         // notes are still valid, so skip the odd ones and keep the page.
+        let valid = validSummaries(decoded.notes)
+        return VaultNotePage(
+            notes: directory.map { expected in valid.filter { $0.directory == expected } } ?? valid,
+            limit: decoded.limit, offset: decoded.offset, hasMore: decoded.hasMore
+        )
+    }
+
+    /// Resolves pins by exact path, independently of the folder pages and the bounded graph.
+    public func noteSummaries(paths: [String]) async throws -> [VaultNoteSummary] {
+        struct Summaries: Decodable { let notes: [VaultNoteSummary] }
+        guard paths.allSatisfy(JarvisNotesLogic.validNotePath) else { throw JarvisNotesClientError.invalidRequest }
         var seen = Set<String>()
-        let valid = decoded.notes.filter {
+        let unique = paths.filter { seen.insert($0).inserted }
+        var summaries: [VaultNoteSummary] = []
+        for start in stride(from: 0, to: unique.count, by: 50) {
+            try Task.checkCancellation()
+            let batch = Array(unique.dropFirst(start).prefix(50))
+            let response = try await request(
+                method: .post, path: ["notes", "summaries"], body: JSONEncoder().encode(["paths": batch]), idempotent: true
+            )
+            guard response.body.count <= 1024 * 1024,
+                  let decoded = try? JSONDecoder().decode(Summaries.self, from: response.body),
+                  decoded.notes.count <= batch.count else { throw JarvisNotesClientError.invalidResponse }
+            let paths = Set(batch)
+            summaries += Self.validSummaries(decoded.notes).filter { paths.contains($0.path) }
+        }
+        return summaries
+    }
+
+    private static func validSummaries(_ notes: [VaultNoteSummary]) -> [VaultNoteSummary] {
+        var seen = Set<String>()
+        return notes.filter {
             JarvisNotesLogic.validNotePath($0.path) && !$0.title.isEmpty &&
                 $0.title.utf16.count <= 200 && $0.folder == Self.topFolder($0.path) &&
                 $0.directory == Self.directory($0.path) && JarvisNotesLogic.isISODateTime($0.updatedAt) &&
                 seen.insert($0.path).inserted
         }
-        let page = VaultNotePage(
-            notes: directory.map { expected in valid.filter { $0.directory == expected } } ?? valid,
-            limit: decoded.limit, offset: decoded.offset, hasMore: decoded.hasMore
-        )
-        return page
     }
 
     public func readNote(path: String) async throws -> VaultNote {
@@ -404,9 +470,9 @@ public final class JarvisNotesClient: Sendable {
         try await writeNote(path: path, content: content, sha: nil)
     }
 
-    public func saveNote(path: String, content: String, sha: String) async throws -> VaultNoteWrite {
+    public func saveNote(path: String, content: String, sha: String, destination: String? = nil) async throws -> VaultNoteWrite {
         guard Self.validGitSHA(sha) else { throw JarvisNotesClientError.invalidRequest }
-        return try await writeNote(path: path, content: content, sha: sha)
+        return try await writeNote(path: path, content: content, sha: sha, destination: destination)
     }
 
     public func deleteNote(path: String, sha: String) async throws {
@@ -472,6 +538,37 @@ public final class JarvisNotesClient: Sendable {
             throw JarvisNotesClientError.writeOutcomeUnknown
         } catch JarvisClientError.responseDecodingFailure {
             throw JarvisNotesClientError.writeOutcomeUnknown
+        }
+    }
+
+    /// The owner's manual folder order. Display metadata stored by the backend; no vault file is touched.
+    public func folderOrder() async throws -> JarvisFolderOrder {
+        let response = try await request(method: .get, path: ["notes", "folder-order"], idempotent: true)
+        guard response.body.count <= 512 * 1024,
+              let decoded = try? JSONDecoder().decode(JarvisFolderOrderResponse.self, from: response.body),
+              decoded.orders.count <= 10_000 else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        var order = JarvisFolderOrder()
+        for entry in decoded.orders {
+            guard order.byParent[entry.parent] == nil, JarvisFolderOrder.isValid(entry.folders, in: entry.parent) else {
+                throw JarvisNotesClientError.invalidResponse
+            }
+            order.set(entry.folders, in: entry.parent)
+        }
+        return order
+    }
+
+    /// Replaces the order of one parent's child folders. `folders` must be all the children the owner now sees.
+    public func setFolderOrder(parent: String, folders: [String]) async throws {
+        guard JarvisFolderOrder.isValid(folders, in: parent) else { throw JarvisNotesClientError.invalidRequest }
+        let response = try await request(
+            method: .put, path: ["notes", "folder-order"],
+            body: try JSONEncoder().encode(JarvisFolderOrderRequest(parent: parent, folders: folders)), idempotent: true
+        )
+        guard let saved = try? JSONDecoder().decode(JarvisFolderOrderResponse.Entry.self, from: response.body),
+              saved.parent == parent, saved.folders == folders else {
+            throw JarvisNotesClientError.invalidResponse
         }
     }
 
@@ -561,7 +658,8 @@ public final class JarvisNotesClient: Sendable {
         text: String,
         due: String?,
         time: String?,
-        priority: VaultTask.Priority
+        priority: VaultTask.Priority,
+        scope: VaultTaskScope? = nil
     ) async throws -> VaultTaskWrite {
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.validTask(task),
@@ -573,7 +671,7 @@ public final class JarvisNotesClient: Sendable {
         }
         let body = TaskEditRequest(
             path: task.path, line: task.line, text: task.text, version: task.version,
-            newText: cleanText, due: due, time: time, priority: priority
+            newText: cleanText, due: due, time: time, priority: priority, scope: scope
         )
         do {
             let response = try await request(
@@ -584,7 +682,10 @@ public final class JarvisNotesClient: Sendable {
                 additionalSuccessStatuses: [409]
             )
             if response.statusCode == 409 { throw JarvisNotesClientError.taskConflict }
-            return try decodeTaskWrite(response.body)
+            let write = try decodeTaskWrite(response.body)
+            guard write.id == task.id, write.path == task.path, write.line == task.line,
+                  scope == nil || write.scope == scope else { throw JarvisNotesClientError.writeOutcomeUnknown }
+            return write
         } catch JarvisClientError.serviceUnavailable {
             throw JarvisNotesClientError.writeOutcomeUnknown
         } catch JarvisClientError.networkFailure {
@@ -667,12 +768,13 @@ public final class JarvisNotesClient: Sendable {
         return KnowledgeGraphSearch(graph: graph, hits: result.hits.filter { nodeIDs.contains($0.nodeId) })
     }
 
-    private func writeNote(path: String, content: String, sha: String?) async throws -> VaultNoteWrite {
+    private func writeNote(path: String, content: String, sha: String?, destination: String? = nil) async throws -> VaultNoteWrite {
         guard JarvisNotesLogic.validNotePath(path), !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               JarvisNotesLogic.validNoteText(content) else {
             throw JarvisNotesClientError.invalidRequest
         }
-        let body = NoteWriteRequest(path: path, content: content, sha: sha)
+        guard destination.map(JarvisNotesLogic.validNotePath) ?? true else { throw JarvisNotesClientError.invalidRequest }
+        let body = NoteWriteRequest(path: path, content: content, sha: sha, destination: destination)
         do {
             let response = try await request(
                 method: sha == nil ? .post : .put,
@@ -686,10 +788,12 @@ public final class JarvisNotesClient: Sendable {
             }
             guard response.body.count <= 1024 * 1024,
                   let write = try? JSONDecoder().decode(VaultNoteWrite.self, from: response.body),
-                  write.path == path, Self.validGitSHA(write.commit), Self.validGitHubURL(write.url) else {
+                  write.path == (destination ?? path), Self.validGitSHA(write.commit), Self.validGitHubURL(write.url) else {
                 throw JarvisNotesClientError.writeOutcomeUnknown
             }
             return write
+        } catch JarvisClientError.httpStatus(422) {
+            throw JarvisNotesClientError.destinationExists
         } catch JarvisClientError.httpStatus(404) {
             throw JarvisNotesClientError.noteNotFound
         } catch JarvisClientError.serviceUnavailable {
@@ -818,6 +922,7 @@ private struct NoteWriteRequest: Encodable {
     let path: String
     let content: String
     let sha: String?
+    let destination: String?
 }
 
 private struct NoteConflictResponse: Decodable {
@@ -849,9 +954,10 @@ private struct TaskEditRequest: Encodable {
     let due: String?
     let time: String?
     let priority: VaultTask.Priority
+    let scope: VaultTaskScope?
 
     private enum CodingKeys: String, CodingKey {
-        case path, line, text, version, newText, due, time, priority
+        case path, line, text, version, newText, due, time, priority, scope
     }
 
     func encode(to encoder: Encoder) throws {
@@ -864,6 +970,7 @@ private struct TaskEditRequest: Encodable {
         try container.encode(due, forKey: .due)
         try container.encode(time, forKey: .time)
         try container.encode(priority, forKey: .priority)
+        try container.encodeIfPresent(scope, forKey: .scope)
     }
 }
 

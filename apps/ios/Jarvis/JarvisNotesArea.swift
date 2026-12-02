@@ -16,7 +16,8 @@ enum JarvisNotesSheet: Identifiable {
     case newFolder
     case task(VaultTask)
     case folderScope
-    case reorderPins
+    case reorderPins, reorderTaskPins
+    case reorderFolders
     case graphList
 
     var id: String {
@@ -27,6 +28,8 @@ enum JarvisNotesSheet: Identifiable {
         case let .task(task): "task-\(task.id)"
         case .folderScope: "folderScope"
         case .reorderPins: "reorderPins"
+        case .reorderTaskPins: "reorderTaskPins"
+        case .reorderFolders: "reorderFolders"
         case .graphList: "graphList"
         }
     }
@@ -45,13 +48,14 @@ enum JarvisNotesPendingDeletion: Identifiable {
 }
 
 enum JarvisNotesReadSection: CaseIterable, Hashable, Sendable {
-    case graph, tasks, tree, directory
+    case graph, tasks, tree, directory, folderOrder, pins
 }
 
 /// Notes, Tasks and Graph: one simple, fast page structure like Apple Notes and Reminders. A page title with its
 /// header menu, the content, and a fixed dock with the Notes / Tasks / Graph switch, Search and a separate plus.
 /// State lives here; the page views, header and dock are in the `JarvisNotesArea+…` extensions.
 struct JarvisNotesArea: View {
+    @Environment(\.dynamicTypeSize) var libraryTypeSize
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -60,13 +64,21 @@ struct JarvisNotesArea: View {
     @State var selectedFolder = ""
     @State var searchText = ""
     @State var searchScope: JarvisNotesSearchScope = .all
-    @State var noteSort: JarvisNoteSort = .updated
-    @State var taskSort: JarvisTaskSort = .due
+    var preferences: JarvisSharedNotes { .shared }
+    var noteSort: JarvisNoteSort { preferences.current.noteSort }
+    var taskSort: JarvisTaskSort { preferences.current.taskSort }
     @State var taskScope: JarvisTaskScopeFilter = .all
     @State var refreshVersion = 0
     @State var tree: VaultNoteTree?
-    @State var pinnedPaths: [String] = []
-    @State var pinnedTaskIDs: [String] = []
+    @State var folderOrder = JarvisFolderOrder()
+    @State var folderOrderSave: Task<Void, Never>?
+    @State var folderOrderRevision = 0
+    @State var pendingFolderOrderSaves = 0
+    @State var folderOrderSaveFailed = false
+    @State var folderOrderStale = false
+    var pinnedPaths: [String] { preferences.current.pinnedNotePaths }
+    @State var pinnedSummaries: [String: VaultNoteSummary] = [:]
+    var pinnedTaskIDs: [String] { preferences.current.pinnedTaskIds }
     @State var directoryNotes: [String: [VaultNoteSummary]] = [:]
     @State var directoryHasMore: [String: Bool] = [:]
     @State var directoryLoading = Set<String>()
@@ -116,14 +128,19 @@ struct JarvisNotesArea: View {
             }
         }
         .jarvisPageHeader { header }
+        .jarvisEdgeSwipeBack(isEnabled: canNavigateUp) { navigateUp() }
         .jarvisSuccessFeedback($successConfirmation)
         .environment(\.locale, language.locale)
         .jarvisPageFooter { dock }
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .toolbarBackground(.hidden, for: .bottomBar)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task(id: "\(selectedTab.rawValue)-\(refreshVersion)") {
             await loadSelectedTab(force: refreshVersion > 0)
+        }
+        .task(id: Set(pinnedPaths)) {
+            guard selectedTab == .notes, let client else { return }
+            await loadSection(.pins, client: client, force: true, request: loadRequest, tab: .notes)
         }
         .task(id: searchKey) {
             await search()
@@ -140,23 +157,12 @@ struct JarvisNotesArea: View {
             sheetContent(presented)
         }
         .navigationDestination(isPresented: $readerPresented) {
-            if let current = reader {
-                JarvisNoteReaderView(
-                    client: client, copy: copy, language: language, note: current, graph: graph,
-                    isPinned: pinnedPaths.contains(current.path),
-                    onPin: { pinned in Task { await setPinned(current.path, pinned: pinned) } },
-                    onDeleted: { path in
-                        readerPresented = false
-                        Task { await noteDeleted(path) }
-                    },
-                    onNoteChanged: { refreshed in
-                        reader = refreshed
-                        refreshVersion += 1
-                    },
-                    onOpenPath: { path in Task { await openNote(path: path) } },
-                    onRetryGraph: { refreshVersion += 1 },
-                    onClose: { readerPresented = false }
-                )
+            if let current = reader, let client {
+                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(current), graph: graph) { refreshed in
+                    applyReadTitle(refreshed)
+                    reader = refreshed
+                    refreshVersion += 1
+                }
                 .id(current.path)
             }
         }
@@ -185,19 +191,13 @@ struct JarvisNotesArea: View {
         if let client {
             switch presented {
             case let .newNote(folder, staged):
-                JarvisNoteEditorSheet(client: client, copy: copy, mode: .create(folder: folder, staged: staged)) { path, note in
+                JarvisNoteEditorSheet(client: client, copy: copy, mode: .create(folder: folder, staged: staged)) { _ in
                     sheet = nil
                     successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
                     refreshVersion += 1
-                    if let note {
-                        reader = note
-                        readerPresented = true
-                    } else {
-                        Task { await openNote(path: path) }
-                    }
                 }
             case .newTask:
-                JarvisTaskEditorSheet(client: client, copy: copy, mode: .create(scope: .work)) {
+                JarvisTaskEditorSheet(client: client, copy: copy, scope: .work) {
                     sheet = nil
                     successConfirmation = JarvisSuccessConfirmation(message: copy.saved)
                     refreshVersion += 1
@@ -224,12 +224,20 @@ struct JarvisNotesArea: View {
                     navigateToFolder(folder)
                 }
             case .reorderPins:
-                JarvisReorderPinsSheet(
-                    copy: copy, items: pinnedItems,
-                    onChanged: { order in
-                        pinnedPaths = order
-                        Task { await JarvisAppCache.shared.setPinnedNotePaths(order) }
-                    },
+                JarvisReorderSheet(
+                    title: copy[.reorderPins], identifierPrefix: "pins", copy: copy, items: pinnedItems,
+                    onChanged: { order in Task { await preferences.change(.init(.orderNotes, paths: order), client: client) } },
+                    onClose: { sheet = nil }
+                )
+            case .reorderTaskPins:
+                JarvisReorderSheet(title: copy[.reorderPins], identifierPrefix: "taskPins", copy: copy,
+                    items: taskPinItems,
+                    onChanged: { order in Task { await preferences.change(.init(.orderTasks, ids: order), client: client) } },
+                    onClose: { sheet = nil })
+            case .reorderFolders:
+                JarvisReorderSheet(
+                    title: copy[.reorderFolders], identifierPrefix: "folders", copy: copy, items: folderItems,
+                    onChanged: { saveFolderOrder($0) },
                     onClose: { sheet = nil }
                 )
             case .graphList:
@@ -274,27 +282,7 @@ struct JarvisNotesArea: View {
         refreshVersion += 1
     }
 
-    func message(for error: Error) -> String {
-        if let error = error as? JarvisClientError {
-            switch error {
-            case .signInRequired: return copy.signIn
-            case .notOwner: return copy.notOwner
-            case .networkFailure, .timedOut: return copy.offline
-            default: return copy.unavailable
-            }
-        }
-        if let error = error as? JarvisNotesClientError {
-            switch error {
-            case .noteConflict: return copy.conflict
-            case .writeOutcomeUnknown: return copy.unknownWrite
-            case .taskConflict: return copy.taskChanged
-            case .folderAlreadyExists: return copy.folderAlreadyExists
-            case .noteNotFound: return copy.noteMissing
-            case .invalidRequest, .invalidResponse: return copy.unavailable
-            }
-        }
-        return copy.unavailable
-    }
+    func message(for error: Error) -> String { copy.message(for: error) }
 
     func authorizationUnavailable(_ error: Error) -> Bool {
         guard let error = error as? JarvisClientError else { return false }
@@ -312,15 +300,15 @@ struct JarvisNotesArea: View {
         }
         await JarvisAppCache.bindIfNeeded()
         guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
-        pinnedPaths = await JarvisAppCache.shared.pinnedNotePaths()
-        pinnedTaskIDs = await JarvisAppCache.shared.pinnedTaskIDs()
+        await preferences.prepare()
+        if force { await preferences.refresh(client) }
         guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
         loadError = nil
         loadRetryUnavailable = false
         signInUnavailable = false
         let sections: [JarvisNotesReadSection]
         switch tab {
-        case .notes: sections = [.graph, .tree, .directory]
+        case .notes: sections = [.graph, .tree, .directory, .folderOrder, .pins]
         case .tasks: sections = [.tasks]
         case .graph: sections = [.graph]
         }
@@ -349,7 +337,7 @@ struct JarvisNotesArea: View {
                 let repository = await treeRepository(client)
                 if !force, tree == nil, let cachedTree = await repository.resolve(cacheOnly: true).value {
                     guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
-                    applyTree(cachedTree)
+                    tree = cachedTree
                 }
                 let resolved = await repository.resolve(force: force)
                 guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
@@ -357,6 +345,26 @@ struct JarvisNotesArea: View {
                 if let error = resolved.error { throw error }
             case .directory:
                 await loadDirectory(selectedFolder, offset: 0, force: force)
+            case .folderOrder:
+                try await readFolderOrder(client)
+            case .pins:
+                let paths = Set(pinnedPaths)
+                guard !paths.isEmpty else { pinnedSummaries = [:]; return }
+                let repository = await JarvisAppCache.pinnedSummaries(paths: paths, client: client)
+                for await update in repository.updates(force: force) {
+                    guard !Task.isCancelled, loadRequest == request, selectedTab == tab,
+                          Set(pinnedPaths) == paths else { return }
+                    switch update {
+                    case .cached(let value, _):
+                        if pinnedSummaries.isEmpty {
+                            pinnedSummaries = Dictionary(value.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+                        }
+                    case .fresh(let value):
+                        pinnedSummaries = Dictionary(value.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+                    case .failed(let error, _): throw error
+                    case .refreshing: break
+                    }
+                }
             case .tasks:
                 let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
                     try await client.fetchOpenTasks(validator: $0)
@@ -399,7 +407,61 @@ struct JarvisNotesArea: View {
         tree = nextTree
         if !selectedFolder.isEmpty,
            !nextTree.directories.contains(where: { $0 == selectedFolder || $0.hasPrefix(selectedFolder + "/") }) {
-            selectedFolder = ""
+            navigateToFolder("")
+        }
+    }
+
+    /// A read never overwrites a move made while it was in flight: it is dropped and read again once the saves are done.
+    @MainActor
+    func readFolderOrder(_ client: JarvisNotesClient) async throws {
+        let revision = folderOrderRevision
+        let loaded = try await client.folderOrder()
+        if folderOrderRevision == revision && pendingFolderOrderSaves == 0 {
+            folderOrder = loaded
+        } else if pendingFolderOrderSaves > 0 {
+            folderOrderStale = true
+        } else {
+            try await readFolderOrder(client)
+        }
+    }
+
+    /// Shows the new order at once and stores it on the backend, one save after another so the last move wins. When
+    /// a save fails, the saves queued behind it are skipped, and once the queue is empty the stored order is read back,
+    /// shown, and the failure is reported.
+    func saveFolderOrder(_ paths: [String]) {
+        guard let client else { return }
+        let parent = selectedFolder
+        folderOrder.set(paths, in: parent)
+        Task { await preferences.change(.init(.noteSort, value: JarvisNoteSort.manual.rawValue), client: client) }
+        folderOrderRevision += 1
+        pendingFolderOrderSaves += 1
+        let previous = folderOrderSave
+        folderOrderSave = Task {
+            await previous?.value
+            if !folderOrderSaveFailed {
+                do {
+                    try await client.setFolderOrder(parent: parent, folders: paths)
+                } catch {
+                    folderOrderSaveFailed = true
+                }
+            }
+            pendingFolderOrderSaves -= 1
+            guard pendingFolderOrderSaves == 0 else { return }
+            let failed = folderOrderSaveFailed
+            folderOrderSaveFailed = false
+            guard failed || folderOrderStale else { return }
+            folderOrderStale = false
+            var report: String? = failed ? copy[.folderOrderFailed] : nil
+            do {
+                try await readFolderOrder(client)
+            } catch {
+                report = message(for: error)
+            }
+            if failed { sheet = nil }
+            if let report {
+                notice = report
+                noticePresented = true
+            }
         }
     }
 
@@ -420,9 +482,8 @@ struct JarvisNotesArea: View {
         do {
             if offset == 0 {
                 let retainedCount = directoryNotes[directory]?.count ?? 0
-                let repository: JarvisRepository<VaultNotePage> = await JarvisAppCache.repository(.notes, scope: "dir:\(directory)") {
-                    try await client.fetchNotes(directory: directory, validator: $0)
-                }
+                await JarvisAppCache.bindIfNeeded()
+                let repository = client.directoryRepository(cache: JarvisAppCache.shared, directory: directory)
                 for await update in repository.updates(force: force) {
                     guard !Task.isCancelled, directoryRequests[directory] == request else { return }
                     switch update {
@@ -435,7 +496,7 @@ struct JarvisNotesArea: View {
                         var notes = page.notes
                         var hasMore = page.hasMore
                         while hasMore, notes.count < retainedCount {
-                            let next = try await client.notes(directory: directory, offset: notes.count)
+                            let next = try await client.notes(directory: directory, offset: notes.count, recentFirst: true)
                             guard !Task.isCancelled, directoryRequests[directory] == request else { return }
                             guard !next.notes.isEmpty else { break }
                             notes += next.notes
@@ -448,7 +509,7 @@ struct JarvisNotesArea: View {
                     }
                 }
             } else {
-                let page = try await client.notes(directory: directory, offset: offset)
+                let page = try await client.notes(directory: directory, offset: offset, recentFirst: true)
                 guard !Task.isCancelled, directoryRequests[directory] == request else { return }
                 directoryNotes[directory] = (directoryNotes[directory] ?? []) + page.notes
                 directoryHasMore[directory] = page.hasMore
@@ -553,6 +614,7 @@ struct JarvisNotesArea: View {
         do {
             let note = try await client.readNote(path: path)
             guard !Task.isCancelled, openingNoteRequest == request else { return }
+            applyReadTitle(note)
             reader = note
             readerPresented = true
         } catch {
@@ -564,19 +626,29 @@ struct JarvisNotesArea: View {
     }
 
     func setPinned(_ path: String, pinned: Bool) async {
-        await JarvisAppCache.shared.setNotePinned(path: path, pinned: pinned)
-        pinnedPaths = await JarvisAppCache.shared.pinnedNotePaths()
+        await preferences.change(.init(pinned ? .pinNote : .unpinNote, path: path), client: client)
+    }
+
+    /// Replace the visible snapshots after a direct read; later server refreshes can overwrite them.
+    private func applyReadTitle(_ note: VaultNote) {
+        let title = JarvisNoteTitle.title(content: note.content, path: note.path)
+        func updated(_ row: VaultNoteSummary) -> VaultNoteSummary {
+            VaultNoteSummary(path: row.path, title: title, folder: row.folder, directory: row.directory, updatedAt: row.updatedAt)
+        }
+        let directory = note.path.split(separator: "/").dropLast().joined(separator: "/")
+        if let rows = directoryNotes[directory], let index = rows.firstIndex(where: { $0.path == note.path }) {
+            directoryNotes[directory]?[index] = updated(rows[index])
+        }
+        if let row = pinnedSummaries[note.path] { pinnedSummaries[note.path] = updated(row) }
     }
 
     func setTaskPinned(_ id: String, pinned: Bool) async {
-        await JarvisAppCache.shared.setTaskPinned(id: id, pinned: pinned)
-        pinnedTaskIDs = await JarvisAppCache.shared.pinnedTaskIDs()
+        await preferences.change(.init(pinned ? .pinTask : .unpinTask, id: id), client: client)
     }
 
     func noteDeleted(_ path: String) async {
-        await JarvisAppCache.invalidateAll(.notes)
-        await JarvisAppCache.invalidateAll(.tasks)
-        await setPinned(path, pinned: false)
+        await JarvisAppCache.removeDeletedNote(path: path, client: client)
+        pinnedSummaries.removeValue(forKey: path)
         for directory in Array(directoryNotes.keys) {
             directoryNotes[directory]?.removeAll { $0.path == path }
         }
@@ -614,7 +686,7 @@ struct JarvisNotesArea: View {
                 noticePresented = true
                 refreshVersion += 1
             } catch {
-                notice = copy[.deleteFailed]
+                notice = copy.message(for: error)
                 noticePresented = true
                 refreshVersion += 1
             }
@@ -646,6 +718,7 @@ struct JarvisNotesArea: View {
         defer { _ = pendingTaskIDs.remove(task.id) }
         do {
             _ = try await client.setTaskDone(task, done: true)
+            await preferences.change(.init(.unpinTask, id: task.pinKey), client: client)
             successConfirmation = JarvisSuccessConfirmation(message: copy.completed)
             await JarvisAppCache.invalidateAll(.tasks)
             refreshVersion += 1

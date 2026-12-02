@@ -1,9 +1,11 @@
 import type { FastifyRequest } from 'fastify';
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import type { FoundryModelUsage } from '../core/usage.js';
-import type { FindingsStoredContext } from '../proactive/engine.js';
+import type { FindingsStoredContext } from '../proactive/types.js';
+import { createMemoryProactiveStore } from '../proactive/store.js';
 import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../vault/github-client.js';
 import { createMissedCaptureAudit, parseAudit, quotedWords } from './audit.js';
 import { createInboxIndex, type InboxIndexRow, type InboxIndexStore } from './item-index.js';
@@ -193,24 +195,24 @@ describe('weekly review and nudge style', () => {
 
 describe('inbox work in the proactive run', () => {
   function proactive(spent = 0) {
-    const recorded: unknown[] = [];
+    const ledger = createMemoryProactiveStore(owner).spend;
     const store = {
       settings: { read: async () => ({ paused: false, monthlyBudgetDkk: 100, sources: { notes: true } }) },
-      spend: { monthTotal: async () => spent, record: async (value: unknown) => { recorded.push(value); } },
+      spend: { monthTotal: async (month: string) => spent + await ledger.monthTotal(month), record: ledger.record },
     };
     const context = { runId: 'run-1', trigger: 'scheduled', now: sundayEvening, signal, findings: [], facts: [], sources: [] } as unknown as FindingsStoredContext;
-    return { store, recorded, context };
+    return { store, ledger, context };
   }
 
   type PassOutcome = { status: 'done'; nudged: { itemId: string; tier: string } | null; rewrites: number } | { status: 'skipped'; reason: string };
 
   function harness(options: { spent?: number; at?: Date; slot?: PassOutcome; weekly?: PassOutcome; audit?: { status: 'done' | 'skipped'; captured: number } } = {}) {
-    const { store, recorded, context } = proactive(options.spent);
+    const { store, ledger, context } = proactive(options.spent);
     const { ops, state, spend } = memoryOps();
     const usage: FoundryModelUsage[] = [];
     const calls: string[] = [];
     const take = () => usage.splice(0);
-    const used = () => usage.push({ role: 'chat', model: 'gpt-5.6-luna', inputTokens: 10_000, outputTokens: 1_000, eventId: 'e' });
+    const used = () => usage.push({ role: 'chat', model: 'gpt-5.6-luna', inputTokens: 10_000, outputTokens: 1_000, eventId: randomUUID() });
     const hook = createInboxNudgeHook({
       store: store as never, ops, takeUsage: take, now: () => options.at ?? sundayEvening,
       pass: () => ({ run: async (_signal: AbortSignal, mode: string, allow?: { nudge?: boolean }) => {
@@ -219,17 +221,19 @@ describe('inbox work in the proactive run', () => {
       } }) as never,
       audit: { run: async () => { calls.push('audit'); used(); return options.audit ?? { status: 'done', captured: 0 }; } } as never,
     });
-    return { hook, context, calls, state, spend, recorded };
+    return { hook, context, calls, state, spend, ledger };
   }
 
   it('runs the review, then the daily audit at the evening run and the weekly review on Sunday, each once a day', async () => {
-    const { hook, context, calls, state, spend, recorded } = harness();
+    const { hook, context, calls, state, spend, ledger } = harness();
+    await ledger.record({ runId: context.runId, month: '2026-11', inputTokens: 100, outputTokens: 20,
+      estimatedDkk: 0.2, createdAt: sundayEvening });
     await hook(context);
     expect(calls).toEqual(['pass:slot', 'audit', 'pass:weekly']);
     expect(state.get(AUDIT_DAY_KEY)).toBe('2026-11-15');
     expect(state.get(WEEKLY_WEEK_KEY)).toBe('2026-11-15');
     expect(spend.map((row) => [row.kind, row.calls])).toEqual([['review', 1], ['audit', 1], ['weekly', 1]]);
-    expect(recorded).toHaveLength(3);
+    expect(await ledger.monthTotal('2026-11')).toBeCloseTo(0.2 + spend.reduce((sum, row) => sum + row.estimatedDkk, 0), 8);
     calls.length = 0;
     await hook(context);
     expect(calls).toEqual(['pass:slot']);
@@ -283,9 +287,14 @@ describe('inbox status and nudge-style tool', () => {
     state.set(AUDIT_DAY_KEY, '2026-11-14');
     spend.push({ day: '2026-11-15', kind: 'review', calls: 2, inputTokens: 100, outputTokens: 10, estimatedDkk: 0.05 },
       { day: '2026-11-10', kind: 'triage', calls: 1, inputTokens: 10, outputTokens: 5, estimatedDkk: 0.02 });
-    const files = new Map([['Inbox/2026-11-01 Padel.md', note('Padel', '11111111')]]);
+    const files = new Map([
+      ['Inbox/2026-11-01 Padel.md', note('Padel', '11111111')],
+      ['Inbox/2026-11-15 Imported.md', note('Imported', '22222222')],
+    ]);
     const { rows, store } = indexStoreFor(files);
-    rows.set('11111111', { ...rows.get('11111111')!, lastNudgedAt: new Date('2026-11-14T06:00:00Z'), lastFeedback: 'up' });
+    rows.set('11111111', { ...rows.get('11111111')!, lastNudgedAt: new Date('2026-11-14T06:00:00Z'), lastNudgeItemId: randomUUID(), lastFeedback: 'up' });
+    // The initial vault import starts this item's cooldown before any proactive card has been issued.
+    rows.set('22222222', { ...rows.get('22222222')!, lastNudgedAt: sundayEvening });
     const memory = memoryVault();
     const inbox = createInboxStore({ vault: memory.vault });
     const index = createInboxIndex({ store, inbox });
@@ -301,7 +310,7 @@ describe('inbox status and nudge-style tool', () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({
         nudgesEnabled: true,
-        items: { live: 1, nudgedLast7Days: 1, thumbsUp: 1, thumbsDown: 0 },
+        items: { live: 2, nudgedLast7Days: 1, thumbsUp: 1, thumbsDown: 0 },
         spend: { dailyCeiling: 1, today: 0.05, last30Days: 0.07, byKindLast30Days: { review: { calls: 2, dkk: 0.05 }, triage: { calls: 1, dkk: 0.02 } } },
         nudgeStyleSet: true, lastAuditDay: '2026-11-14', lastWeeklyReviewDay: null,
       });

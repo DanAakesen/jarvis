@@ -11,13 +11,13 @@ enum JarvisPageHeaderMetrics {
     static let actionSize = JarvisDesignTokens.iconButtonDiameter
     static let actionIconSize = JarvisDesignTokens.iconButtonGlyphSize
     static let inset: CGFloat = 16
-    static let heroInset: CGFloat = 16
-    static let spacing: CGFloat = 12
+    static let heroInset = inset
+    static let spacing = JarvisDesignTokens.rowSpacing
     static let actionSpacing: CGFloat = 8
     static let statMinimumWidth: CGFloat = 72
     static let dockSpacing: CGFloat = 16
     static let groupRadius: CGFloat = 14
-    static let rowInset: CGFloat = 16
+    static let rowInset = inset
     static let rowVerticalInset: CGFloat = 10
     static let rowLineSpacing: CGFloat = 4
     static let skeletonLineHeight: CGFloat = 18
@@ -181,13 +181,21 @@ extension View {
     }
 }
 
+extension View {
+    /// The one row surface: the clear glass of the glass buttons, in the row's own corner pattern. Every list row in
+    /// the app takes its background from here (`JarvisRowGroup`, `jarvisLazyRowSurface`, task and agenda rows and the
+    /// native lists), so a change to this look changes every list.
+    func jarvisRowSurface<S: Shape>(_ shape: S) -> some View {
+        clipShape(shape).jarvisGlassSurface(in: shape)
+    }
+}
+
 struct JarvisRowGroup<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(spacing: 0, content: content)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
-            .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+            .jarvisRowSurface(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
     }
 }
 
@@ -210,10 +218,16 @@ struct JarvisHeroHeader<Accessory: View>: View {
                 accessory.frame(maxWidth: .infinity, alignment: .trailing)
             }
         } else {
-            HStack(alignment: .top, spacing: JarvisPageHeaderMetrics.actionSpacing) {
-                heading.layoutPriority(1)
-                Spacer(minLength: 0)
-                accessory
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.actionSpacing) {
+                    heading.fixedSize()
+                    Spacer(minLength: 0)
+                    accessory.fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.actionSpacing) {
+                    heading
+                    accessory.frame(maxWidth: .infinity, alignment: .trailing)
+                }
             }
         }
     }
@@ -224,6 +238,27 @@ struct JarvisHeroHeader<Accessory: View>: View {
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("hero.title")
+    }
+}
+
+/// Role colours can vary; all material intensities come from the shared renderer.
+struct JarvisDashboardCardFill<S: Shape>: View {
+    let shape: S
+    var horizontal = false
+    @Environment(\.jarvisCardRole) private var role
+
+    var body: some View {
+        let tone = JarvisSurfacePalette.shared.color(role, inherit: "card") ?? JarvisDesignTokens.dashboardCardTone
+        JarvisMaterialSurface(in: shape, style: horizontal ? .joinedRow : .card, tint: tone,
+                              solid: JarvisDesignTokens.glassSolid)
+    }
+}
+
+extension View {
+    func jarvisDashboardSurface() -> some View {
+        background {
+            JarvisDashboardCardFill(shape: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous))
+        }
     }
 }
 
@@ -256,10 +291,7 @@ struct JarvisPageHeroCard<Accessory: View, Content: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
         .padding(JarvisPageHeaderMetrics.heroInset)
-        .background(
-            .regularMaterial,
-            in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous)
-        )
+        .jarvisDashboardSurface()
         .accessibilityElement(children: .contain)
     }
 
@@ -371,7 +403,7 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
                 JarvisPageHeader(title: title, language: language) { actions }
             }
         }
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
     }
 }
@@ -474,14 +506,34 @@ private struct JarvisLazyRowSurface: ViewModifier {
             bottomTrailingRadius: last ? radius : 0,
             topTrailingRadius: first ? radius : 0
         )
-        content
-            .background(.regularMaterial, in: shape)
-            .clipShape(shape)
+        content.jarvisRowSurface(shape)
     }
 }
 
 extension View {
     func jarvisLazyRowSurface(first: Bool, last: Bool) -> some View {
         modifier(JarvisLazyRowSurface(first: first, last: last))
+    }
+}
+
+
+/// A disclosure inside an existing card shares its surface and spans the available touch width.
+struct JarvisDashboardDisclosure: View {
+    let title: String
+    let expanded: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(title)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(JarvisDesignTokens.primaryAccent)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .overlay(alignment: .top) { Divider().allowsHitTesting(false) }
     }
 }

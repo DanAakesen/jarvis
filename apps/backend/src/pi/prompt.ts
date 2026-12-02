@@ -1,10 +1,19 @@
-/** Trusted note the voice relay adds to a turn: the reply is read aloud by Voice Live, word for word. */
+/** This guidance is shared by delegated turns on both Voice surfaces. PI resolves intent in conversation. */
+const voiceVisualGuidance =
+  'When Dan asks to see a visual, create something he can see. “Show me a visual” can be open-ended: choose a subject if he leaves it to you. “One more” after a visual means another distinct view on the same topic unless he changes it. Discover the tool with find_tools and execute it with call_tool: create_html_view for a creative or interactive demo, workspace_command (operation create, fresh commandId and viewId) for a native chart or list, image_generation for an explicitly requested generated image. Each creation tool delivers its own result. If he asks to picture a scene in words, describe it aloud.';
+
+/** Trusted note the voice relay adds to a turn: GPT-Live speaks the returned commentary. */
 export const voiceChannelNote =
-  '[Channel: voice. Dan hears this reply spoken and can interrupt it. Answer in one to three short spoken sentences: plain words, no markdown, lists, tables, links or code, and say numbers, dates and times the way a person says them. Anything long goes to chat; offer that instead of reading it out.]';
+  `[Channel: voice. Dan hears this reply spoken and can interrupt it. Answer in one to three short spoken sentences: plain words, no markdown, lists, tables, links or code, and say numbers, dates and times the way a person says them. Anything long goes to chat; offer that instead of reading it out. ${voiceVisualGuidance} When a list, table, chart, forecast, timeline or status is easier to see than hear, show it on his screen. Describe the outcome in one short sentence using the tool receipt.]`;
+
+export const carPlayVoiceNote =
+  `[Channel: CarPlay voice. Answer aloud in one to three short sentences in Dan’s language. Give the useful answer aloud even if there is a visual. The car shows call controls. ${voiceVisualGuidance} For workspace_command visuals use target "phone". After the tool confirms the visual was saved to Chat, say once, in his language, that it is in Chat for when he is parked. Never promise delivery before confirmation or say it is on the car display. If refused, failed or unconfirmed, explain the actual outcome briefly. These instructions apply only to this turn.]`;
 
 export function formatLocalTime(now: Date, timeZone: string): string {
   return `${now.toLocaleString('sv-SE', { timeZone, hour12: false }).slice(0, 16)} ${timeZone}`;
 }
+
+export const chatSteeringNote = '[Chat follow-up to the active request. Apply this addition or correction in context and carry forward completed work.]';
 
 export interface PiTurnText {
   /** Sent with the first turn of a conversation and again when it changes. */
@@ -24,8 +33,8 @@ export interface PiTurnText {
  */
 export function formatTurn(input: PiTurnText): string {
   return [
-    ...(input.context ? [input.context, ''] : []),
     `[Turn ${input.turn} | ${formatLocalTime(input.now, input.timeZone)}]`,
+    ...(input.context ? [input.context, ''] : []),
     ...(input.notes ?? []).flatMap(note => [note, '']),
     input.text,
   ].join('\n');

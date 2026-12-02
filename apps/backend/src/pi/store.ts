@@ -16,6 +16,16 @@ export interface PiTurnRecord {
   readonly firstTextMs: number | null;
   readonly totalMs: number;
   readonly outcome: 'ok' | 'failed' | 'cancelled' | 'timeout';
+  readonly activationId?: string | undefined;
+  readonly activationType?: 'chat' | 'voice' | 'scheduled' | 'event' | undefined;
+  readonly activationSource?: string | null | undefined;
+  readonly slotKey?: string | null | undefined;
+  readonly stateRevision?: number | null | undefined;
+  readonly staleSourceCount?: number | undefined;
+  readonly toolCount?: number | undefined;
+  readonly actionCount?: number | undefined;
+  readonly pushCount?: number | undefined;
+  readonly activationResult?: 'action' | 'push' | 'silence' | 'failed' | undefined;
 }
 
 export interface PiStoredTurn extends PiTurnRecord { readonly at: Date }
@@ -24,13 +34,48 @@ export type PiTurnKind = PiTurnRecord['kind'];
 /** The chat engine's own turns. The brain's wakes are a separate budget and never count against the chat cap. */
 export const chatTurnKinds: readonly PiTurnKind[] = ['chat', 'warm', 'smoke'];
 export const brainTurnKinds: readonly PiTurnKind[] = ['brain'];
+/** Everything in the ledger. A watch look is not a kind of its own: it rides inside a `brain` wake. */
+export const allTurnKinds: readonly PiTurnKind[] = [...chatTurnKinds, ...brainTurnKinds];
 
 export interface PiMessageRecord {
+  readonly ownerObjectId?: string;
   readonly runId: string;
   readonly sessionId: string;
   readonly messageId: string;
   /** SHA-256 of the text, so a repeat can be refused without keeping a second copy of Dan's chat. */
   readonly textHash: string;
+  readonly text?: string;
+  readonly evidence?: readonly PiProactiveEvidence[];
+  readonly followUpIds?: readonly string[];
+}
+
+export interface PiProactiveEvidence {
+  readonly source: string;
+  readonly ref: string | null;
+  readonly identity: string | null;
+  readonly label: string;
+  readonly observedAt: string | null;
+  readonly verifiedAt: string;
+  readonly origin?: 'event' | 'situation';
+  readonly materialHash?: string | null;
+}
+
+export interface PiProactiveMessageContext {
+  readonly ownerObjectId: string;
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly textHash: string;
+  readonly text: string;
+  readonly evidence: readonly PiProactiveEvidence[];
+  readonly followUpIds: readonly string[];
+  readonly at: Date;
+}
+
+export interface PiProactiveMessageFeedback {
+  readonly messageId: string;
+  readonly rating: 'useful' | 'wrong';
+  readonly text: string;
 }
 
 export interface PiStore {
@@ -47,12 +92,18 @@ export interface PiStore {
   lastTurn(kinds: readonly PiTurnKind[], signal: AbortSignal): Promise<PiStoredTurn | null>;
   /** Newest first; used to pause background warm-ups after repeated failures, so the pause survives a restart. */
   recentTurns(limit: number, kinds: readonly PiTurnKind[], signal: AbortSignal): Promise<readonly PiStoredTurn[]>;
-  /** The owner's test switch for the brain: it wakes only while this is on. Off until the owner turns it on. */
+  /** The owner's Background PI switch: it wakes only while this is on. Off until the owner turns it on. */
   readBrainSwitch(owner: string, signal: AbortSignal): Promise<{ readonly enabled: boolean; readonly updatedAt: Date | null }>;
   writeBrainSwitch(owner: string, enabled: boolean, at: Date, signal: AbortSignal): Promise<void>;
   /** A chat message the brain sent: the daily limit and the repeat check read these. */
   recordMessage(message: PiMessageRecord, at: Date, signal: AbortSignal): Promise<void>;
-  messagesSince(from: Date, signal: AbortSignal): Promise<{ readonly count: number; readonly textHashes: readonly string[] }>;
+  messagesSince(from: Date, signal: AbortSignal, ownerObjectId?: string): Promise<{
+    readonly count: number;
+    readonly textHashes: readonly string[];
+  }>;
+  latestProactiveMessage(owner: string, since: Date, signal: AbortSignal): Promise<PiProactiveMessageContext | undefined>;
+  recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
+  latestProactiveMessageFeedback(owner: string, signal: AbortSignal): Promise<PiProactiveMessageFeedback | undefined>;
   /** One look at a standing watch, recorded when the wake records it. The cost is filled in when the wake ends. */
   recordLook(watch: string, runId: string, at: Date, signal: AbortSignal): Promise<void>;
   /** Gives every look of a wake its share of what the wake cost. */
@@ -65,6 +116,7 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
   const conversations = new Map<string, PiConversationRow>();
   const turns: PiStoredTurn[] = [];
   const messages: (PiMessageRecord & { at: Date })[] = [];
+  const feedback = new Map<string, PiProactiveMessageFeedback & { at: Date; owner: string }>();
   const switches = new Map<string, { enabled: boolean; updatedAt: Date }>();
   const looks: { watch: string; runId: string; at: Date; costDkk: number }[] = [];
   return {
@@ -95,9 +147,34 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
     },
     async writeBrainSwitch(owner, enabled, at) { switches.set(owner, { enabled, updatedAt: at }); },
     async recordMessage(message, at) { messages.push({ ...message, at }); },
-    async messagesSince(from) {
-      const inRange = messages.filter(message => message.at >= from);
+    async messagesSince(from, _signal, ownerObjectId) {
+      const inRange = messages.filter(message =>
+        message.at >= from && (ownerObjectId === undefined ||
+          message.ownerObjectId?.toLowerCase() === ownerObjectId.toLowerCase()));
       return { count: inRange.length, textHashes: inRange.map(message => message.textHash) };
+    },
+    async latestProactiveMessage(owner, since) {
+      const record = [...messages].reverse().find((message) =>
+        message.ownerObjectId?.toLowerCase() === owner.toLowerCase() && message.at >= since);
+      return record ? {
+        ...structuredClone(record),
+        ownerObjectId: owner.toLowerCase(),
+        text: record.text ?? '',
+        evidence: [...(record.evidence ?? [])],
+        followUpIds: [...(record.followUpIds ?? [])],
+      } : undefined;
+    },
+    async recordProactiveMessageFeedback(owner, messageId, rating, at) {
+      owner = owner.toLowerCase();
+      const message = messages.find(entry => entry.ownerObjectId?.toLowerCase() === owner && entry.messageId === messageId && entry.text);
+      if (!message?.text) return false;
+      feedback.set(`${owner}:${messageId}`, { owner, messageId, rating, text: message.text, at });
+      return true;
+    },
+    async latestProactiveMessageFeedback(owner) {
+      const latest = [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())
+        .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
+      return latest ? { messageId: latest.messageId, rating: latest.rating, text: latest.text } : undefined;
     },
     async recordLook(watch, runId, at) { looks.push({ watch, runId, at, costDkk: 0 }); },
     async allocateRunCost(runId, perLookDkk) { for (const look of looks) if (look.runId === runId) look.costDkk = perLookDkk; },

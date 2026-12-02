@@ -26,8 +26,62 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertEqual(parts.content, "# Title\nBody")
     }
 
+    func testRenamingAHeadinglessNotePreservesItsFirstLineAndProperties() {
+        let path = "Personal/weekend-plan.md"
+        let properties = "---\r\ntags: [personal]\r\n---\r\n"
+        let body = "The first line belongs to the body.\r\n\r\n# A later section\r\n- [ ] Pack"
+        let parts = JarvisNoteParts(properties + body)
+        XCTAssertEqual(parts.displayedTitle(path: path), "Weekend plan")
+        XCTAssertEqual(parts.content(editedTitle: "Weekend plan", path: path), properties + body)
+
+        let renamed = parts.content(editedTitle: "  Packing list  ", path: path)
+        XCTAssertEqual(renamed, properties + "# Packing list\r\n\r\n" + body)
+        XCTAssertEqual(JarvisNoteTitle.title(content: renamed, path: path), "Packing list")
+        XCTAssertEqual(JarvisNoteParts(renamed).readableBody.trimmingCharacters(in: .newlines), body)
+    }
+
+    func testRenamingAnExistingHeadingChangesOnlyTheHeading() {
+        let path = "old-name.md"
+        let parts = JarvisNoteParts("\n# Original title\n\nBody")
+        XCTAssertEqual(parts.displayedTitle(path: path), "Original title")
+        XCTAssertEqual(parts.content(editedTitle: "New title", path: path), "\n# New title\n\nBody")
+        XCTAssertEqual(parts.content(editedTitle: " ", path: path), parts.content)
+    }
+
+    func testRenamingAHeadinglessNoteDoesNotAddAnotherBlankLine() {
+        let properties = "---\r\nflag: true\r\n---\r\n"
+        for body in ["\r\nOriginal body", " \t\r\nOriginal body", "\r\n\r\nOriginal body"] {
+            let source = properties + body
+            let renamed = JarvisNoteParts(source).content(editedTitle: "New title", path: "old-name.md")
+            XCTAssertEqual(renamed, properties + "# New title\r\n" + body)
+            XCTAssertEqual(JarvisNoteParts(renamed).readableBody, body)
+        }
+    }
+
+    func testEditingOnlyTheBodyDoesNotPromoteTheFallbackTitle() {
+        var parts = JarvisNoteParts("Original body")
+        parts.body = "New body"
+        XCTAssertEqual(parts.content(editedTitle: "Old name", path: "old-name.md"), "New body")
+        XCTAssertEqual(
+            JarvisNoteParts("---\nflag: true\n---").content(editedTitle: "New title", path: "old-name.md"),
+            "---\nflag: true\n---\n# New title"
+        )
+    }
+
     func testNewNoteGetsARealTitleHeading() {
         XCTAssertEqual(JarvisNoteParts(newTitle: " Plan ", body: "Body").content, "# Plan\n\nBody")
+    }
+
+    func testReaderDoesNotRenderARepeatedLeadingH1BelowItsTitle() {
+        let body = "\r\nThe test word is cobalt.\r\n\r\n# Build 122\r\nThis later heading stays."
+        let source = "---\r\ntags: [test]\r\n---\r\n# Build 122\r\n\r\n# Build 122  \r\n\r\n# Build 122\r\n" + body
+        let parts = JarvisNoteParts(source)
+        XCTAssertEqual(parts.displayedTitle(path: "Personal/build.md"), "Build 122")
+        XCTAssertEqual(parts.readableBody, body)
+        XCTAssertEqual(parts.content, source)
+        for firstLine in ["## Build 122", "Build 122", "# Another heading", "```\n# Build 122\n```"] {
+            XCTAssertEqual(JarvisNoteParts("# Build 122\n\n\(firstLine)").readableBody, "\n\(firstLine)")
+        }
     }
 
     func testRecoveryNeverOverwritesANewerVersion() throws {
@@ -41,10 +95,48 @@ final class JarvisNotesRedesignTests: XCTestCase {
 
     func testPinReorderingMatchesOnMoveSemantics() {
         let pins = ["a", "b", "c", "d"]
-        XCTAssertEqual(JarvisPinOrder.moved(pins, "c", by: -1), ["a", "c", "b", "d"])
-        XCTAssertEqual(JarvisPinOrder.moved(pins, "a", by: -1), pins)
-        XCTAssertEqual(JarvisPinOrder.moved(pins, from: IndexSet(integer: 0), to: 3), ["b", "c", "a", "d"])
-        XCTAssertEqual(JarvisPinOrder.moved(pins, from: IndexSet(integer: 3), to: 0), ["d", "a", "b", "c"])
+        XCTAssertEqual(JarvisManualOrder.moved(pins, "c", by: -1), ["a", "c", "b", "d"])
+        XCTAssertEqual(JarvisManualOrder.moved(pins, "a", by: -1), pins)
+        XCTAssertEqual(JarvisManualOrder.moved(pins, from: IndexSet(integer: 0), to: 3), ["b", "c", "a", "d"])
+        XCTAssertEqual(JarvisManualOrder.moved(pins, from: IndexSet(integer: 3), to: 0), ["d", "a", "b", "c"])
+    }
+
+    func testManualFolderOrderPutsListedFoldersFirstAndNewOnesLast() {
+        let folders = JarvisNotesPresentation.childFolders(in: "", paths: ["Archive", "General", "Personal", "Work", "Ideas"])
+        var order = JarvisFolderOrder()
+        XCTAssertEqual(order.ordered(folders, in: "").map(\.path), ["Archive", "General", "Ideas", "Personal", "Work"])
+        // "Gone" was deleted or renamed; "Archive" and "Ideas" are new since the order was saved.
+        order.set(["Work", "Personal", "Gone", "General"], in: "")
+        XCTAssertEqual(order.ordered(folders, in: "").map(\.path), ["Work", "Personal", "General", "Archive", "Ideas"])
+        order.set([], in: "")
+        XCTAssertEqual(order.ordered(folders, in: "").map(\.path), ["Archive", "General", "Ideas", "Personal", "Work"])
+    }
+
+    func testManualFolderOrderIsPerParent() {
+        let nested = JarvisNotesPresentation.childFolders(in: "Work", paths: ["Work/A", "Work/B", "Work/C", "Personal/X"])
+        var order = JarvisFolderOrder()
+        order.set(["Work/C", "Work/A"], in: "Work")
+        XCTAssertEqual(order.ordered(nested, in: "Work").map(\.path), ["Work/C", "Work/A", "Work/B"])
+        XCTAssertEqual(order.ordered(nested, in: "Personal").map(\.path), ["Work/A", "Work/B", "Work/C"])
+    }
+
+    func testFolderOrderOnlyStoresUniqueDirectChildren() {
+        XCTAssertTrue(JarvisFolderOrder.isValid(["Work", "Personal"], in: ""))
+        XCTAssertTrue(JarvisFolderOrder.isValid(["Work/A"], in: "Work"))
+        XCTAssertFalse(JarvisFolderOrder.isValid(["Work/A"], in: ""))
+        XCTAssertFalse(JarvisFolderOrder.isValid(["Personal"], in: "Work"))
+        XCTAssertFalse(JarvisFolderOrder.isValid(["Work", "Work"], in: ""))
+        XCTAssertFalse(JarvisFolderOrder.isValid([".hidden"], in: ""))
+        XCTAssertFalse(JarvisFolderOrder.isValid((0...JarvisFolderOrder.maximumFolders).map { "f\($0)" }, in: ""))
+    }
+
+    func testManualSortListsNotesByTitle() {
+        let notes = [
+            VaultNoteSummary(path: "b.md", title: "B", folder: "", directory: "", updatedAt: "2026-11-02T00:00:00Z"),
+            VaultNoteSummary(path: "a.md", title: "A", folder: "", directory: "", updatedAt: "2026-11-01T00:00:00Z"),
+        ]
+        XCTAssertEqual(JarvisNotesPresentation.sorted(notes, by: .manual).map(\.title), ["A", "B"])
+        XCTAssertEqual(JarvisNotesPresentation.sorted(notes, by: .updated).map(\.title), ["B", "A"])
     }
 
     func testFolderPickerListsNestedFoldersAndSearchesThem() {
@@ -65,6 +157,27 @@ final class JarvisNotesRedesignTests: XCTestCase {
         XCTAssertTrue(line.contains("[Moving plan](jarvis-note:///Moving%20plan)"))
         XCTAssertTrue(line.contains("[web](https://example.com)"))
         XCTAssertEqual(JarvisNoteLinks.target(of: try XCTUnwrap(URL(string: "jarvis-note:///Moving%20plan"))), "Moving plan")
+    }
+
+    func testGeneratedWikiLabelFollowsRenamedHeadingButAuthoredLinkLabelsStay() {
+        let path = "Work/Events/old-title.md"
+        let note = "---\r\ntags: [work]\r\n...\r\n\r\n# New > schedule\r\n# Later heading\r\nBody."
+        let title = JarvisNoteTitle.title(content: note, path: path)
+        XCTAssertEqual(title, "New > schedule")
+        let line = JarvisNoteLinks.rewriteInternalLinks("[[old-title]] [[old-title|Agenda]] [Read more](old-title.md)") {
+            JarvisNoteLinks.resolve($0, from: "Work/Events/index.md", paths: [path]).map { _ in title }
+        }
+        XCTAssertTrue(line.contains(#"[New \> schedule](jarvis-note:///old-title)"#))
+        XCTAssertTrue(line.contains("[Agenda](jarvis-note:///old-title)"))
+        XCTAssertTrue(line.contains("[Read more](jarvis-note:///old-title.md)"))
+    }
+
+    func testReaderUsesSameDisplayLimitAsSummariesWithoutCuttingUnicodePair() {
+        let prefix = String(repeating: "a", count: 199)
+        let title = prefix + "\u{1F4D3}"
+        let document = "# " + title
+        XCTAssertEqual(JarvisNoteTitle.title(content: document, path: "example.md"), prefix)
+        XCTAssertEqual(JarvisNoteParts(document).displayedTitle(path: "example.md"), title)
     }
 
     func testLineDiffMarksOnlyRealDifferences() throws {

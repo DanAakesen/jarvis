@@ -1,5 +1,9 @@
 import Foundation
 
+public extension Notification.Name {
+    static let jarvisNotePinsChanged = Notification.Name("jarvis.note-pins-changed")
+}
+
 extension JarvisNotesPresentation {
     /// Direct child folders come from the complete inventory, including implicit ancestors and empty-note folders.
     public static func childFolders(in directory: String, paths: [String]) -> [VaultFolderNode] {
@@ -85,6 +89,17 @@ extension JarvisCache {
         return paths.filter { JarvisNotesLogic.validNotePath($0) && seen.insert($0).inserted }
     }
 
+    public func remapPinnedNote(from source: String, to destination: String) async {
+        guard source != destination, JarvisNotesLogic.validNotePath(destination),
+              let originalSession = session() else { return }
+        let paths = await pinnedNotePaths()
+        guard isCurrent(originalSession), paths.contains(source) else { return }
+        let moved = paths.filter { $0 != destination }.map { $0 == source ? destination : $0 }
+        guard let data = try? JSONEncoder().encode(moved) else { return }
+        await write(data: data, validator: nil, key: "pinnedNotePaths", session: originalSession)
+        if isCurrent(originalSession) { NotificationCenter.default.post(name: .jarvisNotePinsChanged, object: nil) }
+    }
+
     public func setNotePinned(path: String, pinned: Bool) async {
         guard JarvisNotesLogic.validNotePath(path), let originalSession = session() else { return }
         var paths = await pinnedNotePaths().filter { $0 != path }
@@ -92,6 +107,7 @@ extension JarvisCache {
         if pinned { paths.insert(path, at: 0) }
         guard let data = try? JSONEncoder().encode(paths) else { return }
         await write(data: data, validator: nil, key: "pinnedNotePaths", session: originalSession)
+        if isCurrent(originalSession) { NotificationCenter.default.post(name: .jarvisNotePinsChanged, object: nil) }
     }
 }
 
@@ -104,6 +120,7 @@ extension JarvisCache {
         let clean = paths.filter { JarvisNotesLogic.validNotePath($0) && seen.insert($0).inserted }
         guard isCurrent(originalSession), let data = try? JSONEncoder().encode(clean) else { return }
         await write(data: data, validator: nil, key: "pinnedNotePaths", session: originalSession)
+        if isCurrent(originalSession) { NotificationCenter.default.post(name: .jarvisNotePinsChanged, object: nil) }
     }
 
     /// Task pins are local preferences too, keyed by `VaultTask.pinKey`.

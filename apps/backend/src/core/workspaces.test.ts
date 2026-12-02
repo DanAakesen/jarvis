@@ -1,0 +1,54 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { FastifyRequest } from 'fastify';
+import { WorkspaceHtmlArtifactNotFound, type WorkspaceHtmlArtifactStore } from '../database/workspace-html-artifact-store.js';
+import { WorkspaceItemNotFound, type WorkspaceItemsStore } from '../database/workspace-items-store.js';
+import type { WorkspacePinStore } from '../database/workspace-pin-store.js';
+import { voiceWindowTurn } from './chat-blocks.js';
+import { createWorkspacePinsModule } from './workspace-pins.js';
+import { WorkspaceCommandBroker } from './workspace-commands.js';
+import { createWorkspacesModule } from './workspaces.js';
+
+const itemId = 'html_app:5eed0000-0000-4000-8000-000000000001';
+const request = { agentPrincipal: { objectId: 'agent' }, server: { ownerObjectId: '12bcfab7-49ba-4cf7-8be7-780a13911f93' } } as unknown as FastifyRequest;
+const notFound = { name: 'ToolRefusal', message: 'That Workspaces item was not found.' };
+
+function open(name: string, store: Partial<WorkspaceItemsStore>, htmlArtifacts: Partial<WorkspaceHtmlArtifactStore> = {}) {
+  const tool = createWorkspacesModule(store as WorkspaceItemsStore, htmlArtifacts as WorkspaceHtmlArtifactStore).tools.find((entry) => entry.name === name)!;
+  return tool.execute({ id: itemId }, request, new AbortController().signal);
+}
+
+describe('opening a saved Workspaces item that is gone', () => {
+  it.each(['workspaces_open', 'folio_open'])('%s says the item was not found instead of failing', async (name) => {
+    await expect(open(name, { get: async () => { throw new WorkspaceItemNotFound(); } })).rejects.toMatchObject(notFound);
+  });
+
+  it('says so too when the item is listed but its saved page is gone', async () => {
+    const store = { get: async () => ({ item: { id: itemId, kind: 'html_app', title: 'Spending', promptSummary: 'Spending', createdAt: '2026-11-20T09:00:00.000Z', pinned: false }, sourceId: itemId.slice(9) }) };
+    await expect(open('workspaces_open', store as unknown as Partial<WorkspaceItemsStore>, { read: async () => { throw new WorkspaceHtmlArtifactNotFound(); } }))
+      .rejects.toMatchObject(notFound);
+  });
+});
+
+it('reopens saved items and pins in CarPlay Chat without issuing a follow-up focus command', async () => {
+  const broker = new WorkspaceCommandBroker();
+  const execute = vi.spyOn(broker, 'execute');
+  const save = vi.fn(async () => true);
+  const req = { ...request, server: { ...request.server, workspaceCommands: broker, jarvisTools: { list: () => [] },
+    conversationStore: { saveVoiceWindow: save }, nowEventHub: { publish: () => {} } } } as unknown as FastifyRequest;
+  const item = { id: itemId, kind: 'html_app', title: 'Saved report', promptSummary: 'Report',
+    createdAt: '2026-11-20T09:00:00.000Z', pinned: false };
+  const store = { get: async () => ({ item, sourceId: itemId.slice(9) }) };
+  const saved = createWorkspacesModule(store as unknown as WorkspaceItemsStore, { read: async () => ({}) } as WorkspaceHtmlArtifactStore);
+  const pins = createWorkspacePinsModule({ list: async () => [{ viewId: 'forecast', pinnedAt: item.createdAt,
+    view: { version: 1, title: 'Forecast', renderer: 'text', source: { id: 'now', status: 'complete' }, data: { format: 'plain', content: 'Cloudy.' } },
+  }] } as unknown as WorkspacePinStore);
+  await voiceWindowTurn.run({ app: req.server, turnId: '42', carPlay: true }, async () => {
+    const signal = new AbortController().signal;
+    expect(await saved.tools.find(tool => tool.name === 'workspaces_open')!.execute({ id: itemId }, req, signal))
+      .toMatchObject({ attached: true, confirmation: 'Visual saved in Chat.' });
+    expect(await pins.tools.find(tool => tool.name === 'pin_restore')!.execute({ viewId: 'forecast' }, req, signal))
+      .toMatchObject({ attached: true, confirmation: 'Visual saved in Chat.' });
+  });
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(execute.mock.calls.map(([, command]) => command.operation)).toEqual(['create', 'create']);
+});

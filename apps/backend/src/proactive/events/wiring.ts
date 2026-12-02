@@ -16,13 +16,19 @@ import { createFoundryEventReasoner } from './reasoner.js';
 import { createSourceChangePoller, createTimerProducer } from './scheduled-producers.js';
 import { ConfigurationError } from '../../configuration-error.js';
 import type { EventQueueStore } from './event-queue.js';
-import type { OutreachChannel, ProactiveEventSink } from './types.js';
+import { eventSourceSwitches, contextOnlyReason, type OutreachChannel, type ProactiveEventSink } from './types.js';
+import type { PiSituationService } from '../../pi/situation.js';
 
 /** What reads the queue: the old one-shot pipeline, or the PI brain. */
 export interface EventConsumer {
   wake(): void;
   start(): Promise<void>;
   tick(signal: AbortSignal): Promise<unknown>;
+  enabled?(signal: AbortSignal): Promise<boolean>;
+  runScheduled?(
+    claim: { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number },
+    signal?: AbortSignal,
+  ): Promise<void>;
 }
 
 export interface EventPathOptions {
@@ -34,6 +40,7 @@ export interface EventPathOptions {
   pool?: sql.ConnectionPool | undefined;
   store: ProactiveStore;
   sources: readonly ProactiveSource[];
+  situation?: PiSituationService | undefined;
   modelCatalogue?: ModelCatalogueReader | undefined;
   getCredentialToken?: ((scope: string, signal?: AbortSignal) => Promise<string | undefined>) | undefined;
   foundryProjectEndpoint?: string | undefined;
@@ -51,6 +58,7 @@ export interface EventPath {
   tick(signal: AbortSignal): Promise<unknown>;
   start(): Promise<void>;
   stop(): Promise<void>;
+  runScheduled?: EventConsumer['runScheduled'];
 }
 
 /** The queue, rules, reasoner, tiers and producers, assembled. Undefined when switched off or not configured. */
@@ -95,8 +103,18 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       ...(options.logger ? { logger: options.logger } : {}),
     });
   }
+  options.situation?.attachEvents(queue, () => pipeline.wake());
+  // The queue's one entrance. An event is not queued while a Proactive source it rests on is switched off: the one its own
+  // source follows (GitHub and Worker results follow Factory) or one it declares as evidence (a failed reminder follows
+  // Todos). One already queued when the switch goes off is settled by the reader.
   const sink: ProactiveEventSink = {
     async enqueue(event) {
+      if (contextOnlyReason(event)) return;
+      const resting = eventSourceSwitches(event);
+      if (resting.length > 0) {
+        const { sources } = await options.store.settings.read();
+        if (resting.some((source) => !sources[source])) return;
+      }
       const result = await queue.enqueue(event, options.now());
       if (result.inserted && event.baseline !== true) pipeline.wake();
     },
@@ -104,16 +122,28 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   const timer = createTimerProducer({
     sink, now: options.now, ...(options.usageStore ? { usageStore: options.usageStore } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
+    ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
   });
   const poller = createSourceChangePoller({
-    sources: options.sources.filter(({ id }) => id === 'mail' || id === 'calendar'),
-    sink, queue, now: options.now, ...(options.logger ? { logger: options.logger } : {}),
+    sources: options.sources,
+    sink, queue, now: options.now,
+    settings: () => options.store.settings.read(),
+    ...(options.situation ? {
+      observe: (source, result, signal) => options.situation!.observe(source, result, signal),
+    } : {}),
+    ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
+    ...(options.logger ? { logger: options.logger } : {}),
   });
   const unsubscribe = options.store.settings.subscribePreferencesChanged(() => pipeline.wake());
   return {
-    sink, outreach,
-    tick: (signal) => pipeline.tick(signal),
+    sink, outreach, runScheduled: pipeline.runScheduled,
+    tick: async (signal) => {
+      const reconciled = await options.situation?.synchronizeFollowUps(signal);
+      if (reconciled?.changed) pipeline.wake();
+      return pipeline.tick(signal);
+    },
     async start() {
+      await options.situation?.synchronizeFollowUps(AbortSignal.timeout(30_000));
       await pipeline.start();
       timer.start();
       poller.start();

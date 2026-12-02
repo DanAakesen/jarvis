@@ -4,11 +4,139 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testNotePreferenceReorderKeepsUnseenPinsAndRemapsTasksAndVisits() throws {
+        var preferences = JarvisNotesPreferences()
+        for path in ["B.md", "A.md", "New.md"] { preferences.apply(.init(.pinNote, path: path)) }
+        preferences.apply(.init(.orderNotes, paths: ["B.md", "A.md"]))
+        XCTAssertEqual(preferences.pinnedNotePaths, ["New.md", "B.md", "A.md"])
+        preferences.apply(.visit("A.md", at: Date(timeIntervalSince1970: 10)))
+        preferences.apply(.visit("B.md", at: Date(timeIntervalSince1970: 20)))
+        preferences.apply(.visit("A.md", at: Date(timeIntervalSince1970: 5)))
+        preferences.apply(.init(.pinTask, id: "A.md#original"))
+        preferences.apply(.init(.renameNote, from: "A.md", to: "C.md"))
+        XCTAssertEqual(preferences.recentVisits.map(\.path), ["B.md", "C.md"])
+        XCTAssertEqual(preferences.pinnedTaskIds, ["C.md#original"])
+        preferences.apply(.init(.replaceTask, from: "C.md#original", to: "C.md#revised"))
+        XCTAssertEqual(preferences.pinnedTaskIds, ["C.md#revised"])
+        preferences.apply(.init(.removeNote, path: "C.md"))
+        XCTAssertEqual(preferences.pinnedNotePaths, ["New.md", "B.md"])
+        XCTAssertEqual(preferences.recentVisits.map(\.path), ["B.md"])
+        XCTAssertEqual(preferences.pinnedTaskIds, [])
+    }
+
+    func testNotePreferenceWriteUsesTheExplicitOperationAndChecksItsReceipt() async throws {
+        let response = jsonResponse(status: 200, body: [
+            "pinnedNotePaths": ["Sample.md"], "pinnedTaskIds": [], "recentVisits": [],
+            "taskSort": "due", "noteSort": "updated", "appliedSequence": 7
+        ] as [String: Any])
+        let transport = FakeHTTPTransport([.response(response), .response(response)])
+        let api = JarvisNotesClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "owner.fixture.token")))
+        let id = UUID()
+        let result = try await api.updatePreferences(clientId: id, sequence: 7, change: .init(.pinNote, path: "Sample.md"))
+        XCTAssertEqual(result.pinnedNotePaths, ["Sample.md"])
+        do {
+            _ = try await api.updatePreferences(clientId: id, sequence: 8, change: .init(.unpinNote, path: "Sample.md"))
+            XCTFail("An acknowledgement of an older write must leave this write pending")
+        } catch JarvisNotesClientError.invalidResponse {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.first?.url.path, "/api/notes/preferences")
+        let data = try XCTUnwrap(requests.first?.body)
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["clientId"] as? String, id.uuidString.lowercased())
+        XCTAssertEqual(object["sequence"] as? Int, 7)
+        XCTAssertEqual(object["operations"] as? [[String: String]], [["op": "pinNote", "path": "Sample.md"]])
+    }
+
+    func testTodayBudgetKeepsVisibleTargetsWhenActiveEnergyIsUnknown() throws {
+        let data = Data(#"{"localDate":"2026-05-02","kcal":{"restingKcal":1950,"activeKcal":null,"deficitKcal":0,"remainingKcal":null}}"#.utf8)
+        let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: data)
+        XCTAssertEqual(budget.kcal.restingKcal, 1950)
+        XCTAssertNil(budget.kcal.activeKcal)
+        XCTAssertEqual(budget.kcal.deficitKcal, 0)
+        XCTAssertNil(budget.kcal.remainingKcal)
+    }
+
+    func testLocationObservationsAndPermissionUpdatesReachSettingsTransport() async throws {
+        let fix = try XCTUnwrap(DeviceLocationSettings.patch(city: "Copenhagen", latitude: 55.676, longitude: 12.568))
+        let patches = try [fix] + ["not_determined", "denied", "restricted"].map {
+            try XCTUnwrap(DeviceLocationSettings.permissionPatch($0))
+        }
+        let response = jsonResponse(status: 200, body: ["settings": [:], "options": [:], "credentials": []])
+        let transport = FakeHTTPTransport(patches.map { _ in .response(response) })
+        let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        for patch in patches { _ = try await settings.saveSettings(patch) }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, patches.count)
+        for (request, patch) in zip(requests, patches) {
+            XCTAssertEqual(request.method, .patch)
+            XCTAssertEqual(request.url.path, "/api/settings")
+            XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: XCTUnwrap(request.body)), patch)
+        }
+    }
+
+    func testOwnerCanReadEditAndReopenBothTargetPages() async throws {
+        for training in [true, false] {
+            let kind = training ? "training" : "nutrition"
+            let keys = training ? ["gymSessionsPerWeek", "runSessionsPerWeek", "dailySteps"] : ["deficitKcal", "restingKcal", "proteinGrams"]
+            let values = training ? [(0, 21, "sessions/week"), (0, 21, "sessions/week"), (0, 100_000, "steps/day")] :
+                [(0, 2000, "kcal"), (1000, 4000, "kcal"), (30, 400, "g")]
+            let bounds: [String: [String: Any]] = Dictionary(uniqueKeysWithValues: zip(keys, values).map { key, value in
+                (key, ["label": key, "min": value.0, "max": value.1, "unit": value.2])
+            })
+            var targets: [String: Any] = Dictionary(uniqueKeysWithValues: keys.map { ($0, NSNull()) })
+            let empty = jsonResponse(status: 200, body: ["targets": targets, "bounds": bounds, "missing": keys, "updatedAt": NSNull()])
+            targets[keys[0]] = 0
+            let saved = jsonResponse(status: 200, body: ["targets": targets, "bounds": bounds, "missing": Array(keys.dropFirst()), "updatedAt": "2026-11-22T18:05:43.917Z"])
+            let transport = FakeHTTPTransport([.response(empty), .response(saved), .response(saved)])
+            let settings = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+            let initial = training ? try await settings.loadTrainingTargets() : try await settings.loadNutritionTargets()
+            let changes: [String: Int?] = [keys[0]: 0]
+            let written = training ? try await settings.saveTrainingTargets(changes, bounds: initial.bounds) :
+                try await settings.saveNutritionTargets(changes, bounds: initial.bounds)
+            let reopened = training ? try await settings.loadTrainingTargets() : try await settings.loadNutritionTargets()
+            XCTAssertEqual(initial.missing, keys)
+            XCTAssertEqual(written, reopened)
+            XCTAssertEqual(reopened.targets[keys[0]], .integer(0))
+            let requests = await transport.recordedRequests()
+            XCTAssertEqual(requests.map(\.method), [.get, .patch, .get])
+            XCTAssertTrue(requests.allSatisfy { $0.url.path == "/api/health/\(kind)-targets" && $0.headers["Authorization"] == authorization("js.fixture") })
+            XCTAssertEqual(try JSONDecoder().decode([String: Int].self, from: XCTUnwrap(requests[1].body)), [keys[0]: 0])
+        }
+    }
+
+    func testTargetPagesDistinguishEmptyWebAndMalformedRepliesFromRouteErrors() async throws {
+        let cases: [(HTTPResponse, JarvisSettingsClientError)] = [
+            (HTTPResponse(statusCode: 200), .emptyResponse),
+            (HTTPResponse(statusCode: 200, headers: ["content-type": "text/html; charset=utf-8"],
+                          body: Data("<!doctype html>".utf8)), .webPageResponse),
+            (jsonResponse(status: 200, body: ["targets": [:]]), .invalidResponse),
+            (HTTPResponse(statusCode: 404), .notFound),
+        ]
+        for (reply, expected) in cases {
+            let transport = FakeHTTPTransport([.response(reply), .response(reply)])
+            let settings = JarvisSettingsClient(client: try makeClient(transport: transport))
+            for isTraining in [true, false] {
+                do {
+                    _ = isTraining ? try await settings.loadTrainingTargets() : try await settings.loadNutritionTargets()
+                    XCTFail("Expected target load failure")
+                } catch {
+                    XCTAssertEqual(error as? JarvisSettingsClientError, expected)
+                }
+            }
+        }
+    }
+
     func testNoteSwipeThresholds() {
         XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 71), .none)
         XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 72), .pin)
         XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 159), .pin)
         XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 160), .delete)
+    }
+
+    func testPinnedRowSwipeUnpinsAtAnyLengthAndNeverDeletes() {
+        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 71, allowsDelete: false), .none)
+        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 72, allowsDelete: false), .pin)
+        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 400, allowsDelete: false), .pin)
     }
 
     func testNoteDeletionUsesExactVersionAndDoesNotRetryUnknownOutcome() async throws {
@@ -61,6 +189,41 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(object["text"] as? String, "Pay rent")
     }
 
+    func testScopeEditPreservesTaskIdentityAndReopensWithSavedScope() async throws {
+        let path = "Personal/Review.md"
+        let task = VaultTask(id: String(repeating: "1", count: 64), text: "Review plan", done: false,
+                             dueDate: nil, dueTime: nil, dueAt: nil, priority: .normal, path: path,
+                             line: 4, heading: nil, version: String(repeating: "2", count: 64))
+        let confirmation: [String: Any] = ["id": task.id, "path": path, "line": 4, "done": false,
+                                          "version": String(repeating: "3", count: 64)]
+        let updated = confirmation.merging(["scope": "work", "text": task.text, "priority": "normal"]) { _, new in new }
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: updated)),
+            .response(jsonResponse(status: 200, body: ["items": [updated], "total": 1, "truncated": false,
+                                                      "today": "2026-12-01", "readAt": "2026-12-01T10:00:00Z"])),
+            .response(jsonResponse(status: 200, body: confirmation)),
+        ])
+        let client = JarvisNotesClient(client: try makeClient(transport: transport))
+        XCTAssertEqual(task.scope, .personal)
+        let saved = try await client.editTask(task, text: task.text, due: nil, time: nil, priority: .normal, scope: .work)
+        let list = try await client.tasks()
+        let reopened = try XCTUnwrap(list.items.first)
+        XCTAssertEqual(saved.scope, .work)
+        XCTAssertEqual(reopened.scope, .work)
+        XCTAssertEqual(reopened.path, path)
+        XCTAssertEqual(reopened.id, task.id)
+        do {
+            _ = try await client.editTask(reopened, text: task.text, due: nil, time: nil, priority: .normal, scope: .personal)
+            XCTFail("An older server did not confirm the requested scope")
+        } catch { XCTAssertEqual(error as? JarvisNotesClientError, .writeOutcomeUnknown) }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.put, .get, .put])
+        let first = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(requests[0].body)) as? [String: Any])
+        XCTAssertEqual(first["scope"] as? String, "work")
+        XCTAssertEqual(first["version"] as? String, task.version)
+        XCTAssertEqual(first["path"] as? String, path)
+    }
+
     func testNoteDeletionRejectsUnsafePathAndReportsConflict() async throws {
         let transport = FakeHTTPTransport([.response(jsonResponse(status: 409, body: ["error": "changed"]))])
         let client = JarvisNotesClient(client: try makeClient(transport: transport))
@@ -81,6 +244,41 @@ final class JarvisClientTransportTests: XCTestCase {
         }
         let requests = await transport.recordedRequests()
         XCTAssertEqual(requests.count, 1)
+    }
+
+    func testFolderOrderIsReadAndReplacedPerParentThroughTheBackend() async throws {
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["orders": [
+                ["parent": "", "folders": ["Work", "Personal"]], ["parent": "Work", "folders": ["Work/Projects"]],
+            ]])),
+            .response(jsonResponse(status: 200, body: ["parent": "", "folders": ["Personal", "Work"]])),
+            .response(jsonResponse(status: 200, body: ["orders": [["parent": "", "folders": ["Work", "Work"]]]])),
+        ])
+        let client = JarvisNotesClient(client: try makeClient(transport: transport))
+        let order = try await client.folderOrder()
+        XCTAssertEqual(order.byParent, ["": ["Work", "Personal"], "Work": ["Work/Projects"]])
+        try await client.setFolderOrder(parent: "", folders: ["Personal", "Work"])
+        do {
+            _ = try await client.folderOrder()
+            XCTFail("Expected an invalid response")
+        } catch {
+            XCTAssertEqual(error as? JarvisNotesClientError, .invalidResponse)
+        }
+        do {
+            try await client.setFolderOrder(parent: "Work", folders: ["Personal"])
+            XCTFail("Expected an invalid request")
+        } catch {
+            XCTAssertEqual(error as? JarvisNotesClientError, .invalidRequest)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests[0].method, .get)
+        XCTAssertEqual(requests[0].url.path, "/api/notes/folder-order")
+        XCTAssertEqual(requests[1].method, .put)
+        XCTAssertEqual(requests[1].url.path, "/api/notes/folder-order")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests[1].body)) as? [String: Any])
+        XCTAssertEqual(body["parent"] as? String, "")
+        XCTAssertEqual(body["folders"] as? [String], ["Personal", "Work"])
     }
 
     func testSessionLifecycleUsesBearerTokensAndPersistsSessionToken() async throws {
@@ -275,6 +473,102 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.first?.method, .delete)
     }
 
+    func testReopeningWarmPersonalFolderShowsAnOutsideWriteWithoutPullToRefresh() async throws {
+        let item = ["path": "Personal/Test 2.md", "title": "Test 2", "folder": "Personal",
+                    "directory": "Personal", "updatedAt": "2026-11-22T10:00:00.000Z"]
+        func page(_ items: [[String: String]]) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["notes": items, "limit": 50, "offset": 0, "hasMore": false])
+        }
+        let transport = FakeHTTPTransport([.response(page([])), .response(page([item]))])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let now = Date(timeIntervalSince1970: 1_795_344_000)
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { now })
+        await cache.bind(account: "fixture-owner")
+        let folder = notes.directoryRepository(cache: cache, directory: "Personal")
+        let before = await folder.resolve()
+        XCTAssertEqual(before.value?.notes, [])
+        var showedCache = false
+        var freshTitles: [String]?
+        // The two opens share the same clock and warm cache; the only change was in the vault.
+        for await update in folder.updates() {
+            switch update {
+            case .cached(let page, _): showedCache = page.notes.isEmpty
+            case .fresh(let page): freshTitles = page.notes.map(\.title)
+            default: break
+            }
+        }
+        XCTAssertTrue(showedCache)
+        XCTAssertEqual(freshTitles, ["Test 2"])
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertTrue(requests.allSatisfy { $0.url.query?.contains("sort=updated") == true })
+    }
+
+    func testPullToRefreshReplacesWarmRootAndPersonalPagesWithoutValidators() async throws {
+        func page(path: String, title: String, directory: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: [
+                "notes": [["path": path, "title": title, "folder": directory,
+                           "directory": directory, "updatedAt": "2026-11-22T10:01:00.000Z"]],
+                "limit": 50, "offset": 0, "hasMore": false
+            ])
+        }
+        let transport = FakeHTTPTransport([
+            .response(page(path: "New root.md", title: "New root", directory: "")),
+            .response(page(path: "Personal/Build 122.md", title: "Build 122", directory: "Personal"))
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let now = Date(timeIntervalSince1970: 1_795_344_000)
+        let account = "fixture-owner"
+        let storage = JarvisInMemoryCacheStorage()
+        let cache = JarvisCache(storage: storage, now: { now })
+        await cache.bind(account: account)
+        for (directory, freshTitle) in [("", "New root"), ("Personal", "Build 122")] {
+            let oldPath = directory.isEmpty ? "Old.md" : "\(directory)/Old.md"
+            let oldPage = page(path: oldPath, title: "Old", directory: directory)
+            await storage.write(JarvisCacheEntry(data: oldPage.body, fetchedAt: now, validator: "\"old-page\""),
+                                account: account, key: JarvisRepositoryKind.notes.key(scope: "dir:\(directory)"))
+            let repository = notes.directoryRepository(cache: cache, directory: directory)
+            let cached = await repository.cachedValue()
+            XCTAssertEqual(cached?.notes.map(\.title), ["Old"])
+            let refreshed = await repository.resolve(force: true)
+            XCTAssertNil(refreshed.error)
+            XCTAssertEqual(refreshed.value?.notes.map(\.title), [freshTitle])
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 2)
+        for (request, directory) in zip(requests, ["", "Personal"]) {
+            XCTAssertEqual(request.method, .get)
+            XCTAssertEqual(request.url.path, "/api/notes")
+            XCTAssertEqual(request.headers["Cache-Control"], "no-cache")
+            XCTAssertNil(request.headers["If-None-Match"])
+            let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems
+            XCTAssertEqual(query?.first(where: { $0.name == "directory" })?.value, directory)
+            XCTAssertTrue(query?.contains(URLQueryItem(name: "sort", value: "updated")) == true)
+            XCTAssertTrue(query?.contains(URLQueryItem(name: "offset", value: "0")) == true)
+        }
+    }
+
+    func testPinSummariesResolveByExactPathWithoutUsingGraphOrFolderPages() async throws {
+        let path = "Work/Events/old-title.md"
+        let item = ["path": path, "title": "New > schedule", "folder": "Work",
+                    "directory": "Work/Events", "updatedAt": "2026-11-22T10:00:00.000Z"]
+        let other = ["path": "Personal/other.md", "title": "Other", "folder": "Personal",
+                     "directory": "Personal", "updatedAt": "2026-11-22T10:00:00.000Z"]
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: ["notes": [other, item]]))])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let missing = "Work/Events/missing.md"
+        let summaries = try await notes.noteSummaries(paths: [path, missing, path])
+        XCTAssertEqual(summaries.map(\.path), [path])
+        XCTAssertEqual(summaries.map(\.title), ["New > schedule"])
+        let requests = await transport.recordedRequests()
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(request.method, .post)
+        XCTAssertEqual(request.url.path, "/api/notes/summaries")
+        let body = try JSONDecoder().decode([String: [String]].self, from: XCTUnwrap(request.body))
+        XCTAssertEqual(body["paths"], [path, missing])
+    }
+
     private var sessionJSON: [String: String] {
         [
             "sessionId": "session-fixture",
@@ -298,6 +592,27 @@ final class JarvisClientTransportTests: XCTestCase {
         let requests = await transport.recordedRequests()
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(requests.first?.body)) as? [String: String])
         XCTAssertEqual(body["path"], "Personal/Health/Gym log/2026-11-16-1000-legs.md")
+    }
+
+    func testReopeningSavedImageResolvesANewOwnerURLAndRejectsAnotherStorageHost() async throws {
+        let id = "13fce7d7-065f-4b24-abdb-55198659207b"
+        let host = "fixture.blob.core.windows.net"
+        let locations = ["https://\(host)/\(id).png?sig=one", "https://\(host)/\(id).png?sig=two",
+                         "https://other.blob.core.windows.net/\(id).png?sig=three"]
+        let transport = FakeHTTPTransport(locations.map { location in
+            .response(jsonResponse(status: 200, body: ["url": location, "trustedBlobHost": host]))
+        })
+        let client = JarvisWorkspaceClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "session.fixture.token")))
+        let first = try await client.imageArtifactURL(id: id)
+        let reopened = try await client.imageArtifactURL(id: id)
+        XCTAssertEqual(first.absoluteString, locations[0])
+        XCTAssertEqual(reopened.absoluteString, locations[1])
+        do {
+            _ = try await client.imageArtifactURL(id: id)
+            XCTFail("Accepted another storage host")
+        } catch JarvisWorkspaceClientError.invalidResponse {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), Array(repeating: "/api/factory/workspace-artifacts/images/\(id)", count: 3))
     }
 
     private func makeClient(

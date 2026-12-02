@@ -64,6 +64,7 @@ from jarvis_tools import (
     current_turn,
     model_tools,
 )
+from managed_provider_cause import CODES as PROVIDER_ERROR_CODES
 from model_contract import (
     MAX_ACKNOWLEDGMENT_CHARACTERS,
     AcknowledgmentBoundary,
@@ -167,6 +168,15 @@ IMAGE_REQUEST_MAX_TEXT_BYTES = 400_000
 
 _tracer = trace.get_tracer("VoiceHostedAgent.Model")
 logger = logging.getLogger("model_client")
+
+
+def stream_failure_code(event: Any) -> str:
+    """A failed stream event's provider error code, only when it is a known content-free one."""
+    error = getattr(event, "error", None)
+    if error is None:
+        error = getattr(getattr(event, "response", None), "error", None)
+    code = getattr(error, "code", None)
+    return code if isinstance(code, str) and code in PROVIDER_ERROR_CODES else "other"
 
 
 class SummaryUnavailable(RuntimeError):
@@ -285,8 +295,15 @@ def runtime_instructions(instructions: str, role: str, *, phone: bool = False) -
             "For every meal estimate, "
             "show actual returned protein (g), calories (kcal) and fat (g) as a "
             "bulleted list; unknown stays unknown. When Dan asks to log an estimate, "
-            "use health_food_review log_estimate directly. Questions or previews alone "
-            "do not request a write. Never claim a write without a committed tool receipt."
+            "use health_food_review log_estimate, show the estimate and ask whether to save. "
+            "When Dan naturally agrees to save numbers already shown, call confirm_estimate "
+            "immediately, including if the earlier estimate was shown in plain conversation "
+            "or he specifies lunch, a date or time. "
+            "Keep the accepted quantities; only a changed portion or food needs a new estimate. "
+            "Clear product labels, including photos, "
+            "go straight to health_food log_exact for the consumed portion. "
+            "Questions or previews alone do not request a write. "
+            "Never claim a write without a committed tool receipt."
         )
     instructions += (
         "\n\nFor an overall capability overview, after get_system_health with "
@@ -1385,6 +1402,10 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                                                 raise RuntimeError(
                                                     "Model response content filtered"
                                                 )
+                                        logger.warning(
+                                            "Foundry stream did not complete; event=%s code=%s",
+                                            event.type, stream_failure_code(event),
+                                        )
                                         raise RuntimeError(
                                             "Foundry model response did not complete"
                                         )

@@ -1,5 +1,7 @@
 import sql from 'mssql';
-import type { PiConversationRow, PiStore, PiStoredTurn, PiTurnKind } from '../pi/store.js';
+import type {
+  PiConversationRow, PiProactiveMessageContext, PiProactiveMessageFeedback, PiStore, PiStoredTurn, PiTurnKind,
+} from '../pi/store.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
@@ -8,6 +10,18 @@ async function query<T>(request: sql.Request, statement: string, signal: AbortSi
   signal.addEventListener('abort', cancel, { once: true });
   try { return await request.query<T>(statement); }
   finally { signal.removeEventListener('abort', cancel); }
+}
+
+function proactiveEvidence(value: unknown): value is PiProactiveMessageContext['evidence'][number] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  return typeof entry.source === 'string' &&
+    (entry.ref === null || typeof entry.ref === 'string') &&
+    (entry.identity === null || typeof entry.identity === 'string') &&
+    typeof entry.label === 'string' &&
+    (entry.observedAt === null || typeof entry.observedAt === 'string') &&
+    typeof entry.verifiedAt === 'string' &&
+    Number.isFinite(Date.parse(entry.verifiedAt));
 }
 
 interface ConversationRecord {
@@ -20,12 +34,26 @@ interface ConversationRecord {
 interface TurnRecord {
   at: Date; kind: PiTurnKind; message_id: string | null; model: string; input_tokens: number; cached_tokens: number;
   output_tokens: number; cost_dkk: number; first_text_ms: number | null; total_ms: number; outcome: PiStoredTurn['outcome'];
+  activation_id: string | null; activation_type: PiStoredTurn['activationType'] | null;
+  activation_source: string | null; slot_key: string | null; state_revision: string | number | null;
+  stale_source_count: number; tool_count: number; action_count: number; push_count: number;
+  activation_result: PiStoredTurn['activationResult'] | null;
 }
 
 const toTurn = (row: TurnRecord): PiStoredTurn => ({
   at: row.at, kind: row.kind, messageId: row.message_id, model: row.model, inputTokens: row.input_tokens,
   cachedTokens: row.cached_tokens, outputTokens: row.output_tokens, costDkk: Number(row.cost_dkk),
   firstTextMs: row.first_text_ms, totalMs: row.total_ms, outcome: row.outcome,
+  ...(row.activation_id ? { activationId: row.activation_id.toLowerCase() } : {}),
+  ...(row.activation_type ? { activationType: row.activation_type } : {}),
+  activationSource: row.activation_source,
+  slotKey: row.slot_key,
+  stateRevision: row.state_revision === null ? null : Number(row.state_revision),
+  staleSourceCount: Number(row.stale_source_count),
+  toolCount: Number(row.tool_count),
+  actionCount: Number(row.action_count),
+  pushCount: Number(row.push_count),
+  ...(row.activation_result ? { activationResult: row.activation_result } : {}),
 });
 
 const toRow = (row: ConversationRecord): PiConversationRow => ({
@@ -82,9 +110,26 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         .input('input', sql.Int, turn.inputTokens).input('cached', sql.Int, turn.cachedTokens)
         .input('output', sql.Int, turn.outputTokens).input('cost', sql.Decimal(12, 6), turn.costDkk)
         .input('first', sql.Int, turn.firstTextMs).input('total', sql.Int, turn.totalMs)
-        .input('outcome', sql.VarChar(12), turn.outcome),
-      `INSERT dbo.pi_turn (kind, message_id, model, input_tokens, cached_tokens, output_tokens, cost_dkk, first_text_ms, total_ms, outcome)
-        VALUES (@kind, @message, @model, @input, @cached, @output, @cost, @first, @total, @outcome);`, signal);
+        .input('outcome', sql.VarChar(12), turn.outcome)
+        .input('activationId', sql.UniqueIdentifier, turn.activationId ?? null)
+        .input('activationType', sql.VarChar(10), turn.activationType ?? null)
+        .input('activationSource', sql.NVarChar(64), turn.activationSource ?? null)
+        .input('slotKey', sql.NVarChar(32), turn.slotKey ?? null)
+        .input('stateRevision', sql.BigInt, turn.stateRevision ?? null)
+        .input('staleSources', sql.Int, turn.staleSourceCount ?? 0)
+        .input('toolCount', sql.Int, turn.toolCount ?? 0)
+        .input('actionCount', sql.Int, turn.actionCount ?? 0)
+        .input('pushCount', sql.Int, turn.pushCount ?? 0)
+        .input('activationResult', sql.VarChar(8), turn.activationResult ?? null),
+      `INSERT dbo.pi_turn (
+          kind, message_id, model, input_tokens, cached_tokens, output_tokens, cost_dkk, first_text_ms, total_ms, outcome,
+          activation_id, activation_type, activation_source, slot_key, state_revision, stale_source_count,
+          tool_count, action_count, push_count, activation_result
+        ) VALUES (
+          @kind, @message, @model, @input, @cached, @output, @cost, @first, @total, @outcome,
+          @activationId, @activationType, @activationSource, @slotKey, @stateRevision, @staleSources,
+          @toolCount, @actionCount, @pushCount, @activationResult
+        );`, signal);
     },
     async spendSince(from, kinds, signal) {
       const result = await query<{ cost: number | null; turns: number }>(
@@ -97,14 +142,19 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
     async recentTurns(limit, kinds, signal) {
       const result = await query<TurnRecord>(databaseReadRequest(pool).input('limit', sql.Int, limit).input('kinds', sql.VarChar(64), kinds.join(',')),
         `SELECT TOP (@limit) at, kind, CONVERT(varchar(19), message_id) AS message_id, model, input_tokens, cached_tokens,
-          output_tokens, cost_dkk, first_text_ms, total_ms, outcome FROM dbo.pi_turn
+          output_tokens, cost_dkk, first_text_ms, total_ms, outcome, CONVERT(varchar(36), activation_id) AS activation_id,
+          activation_type, activation_source, slot_key, CONVERT(varchar(19), state_revision) AS state_revision,
+          stale_source_count, tool_count, action_count, push_count, activation_result FROM dbo.pi_turn
           WHERE kind IN (SELECT value FROM STRING_SPLIT(@kinds, ',')) ORDER BY id DESC;`, signal);
       return result.recordset.map(toTurn);
     },
     async lastTurn(kinds, signal) {
       const result = await query<TurnRecord>(databaseReadRequest(pool).input('kinds', sql.VarChar(64), kinds.join(',')), `SELECT TOP (1) at, kind,
         CONVERT(varchar(19), message_id) AS message_id, model, input_tokens, cached_tokens, output_tokens, cost_dkk,
-        first_text_ms, total_ms, outcome FROM dbo.pi_turn WHERE kind IN (SELECT value FROM STRING_SPLIT(@kinds, ',')) ORDER BY id DESC;`, signal);
+      first_text_ms, total_ms, outcome, CONVERT(varchar(36), activation_id) AS activation_id,
+      activation_type, activation_source, slot_key, CONVERT(varchar(19), state_revision) AS state_revision,
+      stale_source_count, tool_count, action_count, push_count, activation_result
+      FROM dbo.pi_turn WHERE kind IN (SELECT value FROM STRING_SPLIT(@kinds, ',')) ORDER BY id DESC;`, signal);
       const row = result.recordset[0];
       return row ? toTurn(row) : null;
     },
@@ -122,8 +172,46 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
     },
     async recordMessage(message, at, signal) {
       await query(pool.request().input('at', sql.DateTime2, at).input('run', sql.Char(36), message.runId)
-        .input('session', sql.BigInt, message.sessionId).input('message', sql.BigInt, message.messageId).input('hash', sql.Char(64), message.textHash),
-      `INSERT dbo.pi_message (at, run_id, session_id, message_id, text_hash) VALUES (@at, @run, @session, @message, @hash);`, signal);
+        .input('owner', sql.UniqueIdentifier, message.ownerObjectId ?? null)
+        .input('session', sql.BigInt, message.sessionId).input('message', sql.BigInt, message.messageId)
+        .input('hash', sql.Char(64), message.textHash)
+        .input('text', sql.NVarChar(1500), message.text ?? null)
+        .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(message.evidence ?? []))
+        .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(message.followUpIds ?? [])),
+      `INSERT dbo.pi_message (
+          at, run_id, session_id, message_id, text_hash, owner_object_id, message_text, evidence_json, follow_up_ids_json
+        ) VALUES (
+          @at, @run, @session, @message, @hash, @owner, @text, @evidence, @followUps
+        );`, signal);
+    },
+    async recordProactiveMessageFeedback(owner, messageId, rating, at, signal) {
+      const result = await query(pool.request()
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('message', sql.BigInt, BigInt(messageId))
+        .input('feedback', sql.NVarChar(128), JSON.stringify({ rating, at: at.toISOString() })),
+      `UPDATE message SET metadata = JSON_MODIFY(COALESCE(message.metadata, N'{}'), '$.piFeedback', JSON_QUERY(@feedback))
+        FROM dbo.messages AS message
+        WHERE message.id = @message AND EXISTS (
+          SELECT 1 FROM dbo.pi_message AS receipt
+          WHERE receipt.owner_object_id = @owner AND receipt.message_id = message.id
+            AND receipt.session_id = message.jarvis_session_id AND receipt.message_text IS NOT NULL
+        );`, signal);
+      return result.rowsAffected[0] === 1;
+    },
+    async latestProactiveMessageFeedback(owner, signal) {
+      const result = await query<PiProactiveMessageFeedback>(databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner),
+      `SELECT TOP (1) CONVERT(varchar(19), receipt.message_id) AS messageId, receipt.message_text AS text, feedback.rating
+        FROM dbo.pi_message AS receipt
+        INNER JOIN dbo.messages AS message ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
+        CROSS APPLY (VALUES (
+          JSON_VALUE(message.metadata, '$.piFeedback.rating'),
+          TRY_CONVERT(datetime2(7), JSON_VALUE(message.metadata, '$.piFeedback.at'), 127)
+        )) AS feedback(rating, rated_at)
+        WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
+          AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
+        ORDER BY feedback.rated_at DESC, receipt.id DESC;`, signal);
+      return result.recordset[0];
     },
     async recordLook(watch, runId, at, signal) {
       await query(pool.request().input('watch', sql.NVarChar(120), watch).input('run', sql.Char(36), runId).input('at', sql.DateTime2, at),
@@ -138,10 +226,49 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         `SELECT watch, COUNT(*) AS looks, COALESCE(SUM(cost_dkk), 0) AS cost, MAX(at) AS last FROM dbo.pi_watch_look WHERE at >= @from GROUP BY watch;`, signal);
       return result.recordset.map(row => ({ watch: row.watch, looks: Number(row.looks), costDkk: Number(row.cost), lastLookAt: row.last }));
     },
-    async messagesSince(from, signal) {
-      const result = await query<{ text_hash: string }>(databaseReadRequest(pool).input('from', sql.DateTime2, from),
-        `SELECT text_hash FROM dbo.pi_message WHERE at >= @from;`, signal);
+    async messagesSince(from, signal, ownerObjectId) {
+      const result = await query<{ text_hash: string }>(databaseReadRequest(pool)
+        .input('from', sql.DateTime2, from)
+        .input('owner', sql.UniqueIdentifier, ownerObjectId ?? null),
+        `SELECT text_hash FROM dbo.pi_message
+          WHERE at >= @from AND (@owner IS NULL OR owner_object_id = @owner);`
+          , signal);
       return { count: result.recordset.length, textHashes: result.recordset.map(row => row.text_hash.trim()) };
+    },
+    async latestProactiveMessage(owner, since, signal) {
+      const result = await query<{
+        run_id: string; session_id: string | number; message_id: string | number; text_hash: string;
+        message_text: string | null; evidence_json: string; follow_up_ids_json: string; at: Date;
+      }>(databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('since', sql.DateTime2, since),
+      `SELECT TOP (1) run_id, CONVERT(varchar(19), session_id) AS session_id,
+          CONVERT(varchar(19), message_id) AS message_id, text_hash, message_text, evidence_json,
+          follow_up_ids_json, at
+        FROM dbo.pi_message
+        WHERE owner_object_id = @owner AND at >= @since
+        ORDER BY at DESC, id DESC;`, signal);
+      const row = result.recordset[0];
+      if (!row) return undefined;
+      let evidence: unknown = [];
+      let followUpIds: unknown = [];
+      try { evidence = JSON.parse(row.evidence_json); } catch { /* Invalid JSON cannot make a delivery current. */ }
+      try { followUpIds = JSON.parse(row.follow_up_ids_json); } catch { /* Same for follow-up identities. */ }
+      return {
+        ownerObjectId: owner.toLowerCase(),
+        runId: row.run_id.trim(),
+        sessionId: String(row.session_id),
+        messageId: String(row.message_id),
+        textHash: row.text_hash.trim(),
+        text: row.message_text ?? '',
+        evidence: Array.isArray(evidence)
+          ? evidence.filter(proactiveEvidence).slice(0, 8)
+          : [],
+        followUpIds: Array.isArray(followUpIds)
+          ? followUpIds.filter((value): value is string => typeof value === 'string').slice(0, 16)
+          : [],
+        at: row.at,
+      };
     },
   };
 }

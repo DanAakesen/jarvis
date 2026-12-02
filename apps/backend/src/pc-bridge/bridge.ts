@@ -12,7 +12,7 @@ import {
   type JarvisVoiceWakeEvent,
 } from '@jarvis/contracts';
 import { defaultSettings, readSettings } from '../core/settings.js';
-import { ToolRefusal } from '../core/tool-registry.js';
+import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { BackendModule } from '../modules.js';
 import {
   isIrreversibleKeySequence,
@@ -20,6 +20,7 @@ import {
   type KeySequence,
 } from '../core/keyboard-actions.js';
 import {
+  checkPcActGoal,
   runPcAct,
   type PcActBridge,
   type PcActOptions,
@@ -35,6 +36,19 @@ const MAX_MESSAGE_BYTES = 128 * 1024;
 const MAX_CAPTURE_RESPONSE_BYTES = MAX_WEBSOCKET_PAYLOAD_BYTES;
 const DEFAULT_TIMEOUT_MS = 15_000;
 export const DEFAULT_STARTUP_GRACE_MS = 2 * 60_000;
+// Transport failures reach Dan through the tool result; an untyped Error would only ever show as "Tool execution failed".
+const pcDisconnected = 'The PC bridge disconnected before it answered; the action may not have happened.';
+const pcCommandFailed = 'The PC bridge could not complete that command.';
+const pcTimedOut = 'The PC bridge did not answer in time; the action may not have happened.';
+const pcUnreadable = 'The PC bridge answered in a way Jarvis could not read; the action may not have happened.';
+// The three texts above that say "may not have happened": the PC may have acted, so they are shown without "Not done." in front.
+const mayHaveHappened = { outcomeUnknown: true } as const;
+
+/** A deadline that ran out is a failure Dan should hear about; a caller that went away needs no answer. */
+function cancellation(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  return reason instanceof Error && reason.name === 'TimeoutError' ? new ToolFailure(pcTimedOut, mayHaveHappened) : new Error('PC bridge command was cancelled');
+}
 const idPattern = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
 const controlActions = new Set<PcCommand['name']>([
   'open_url', 'open_app', 'close_app', 'open_folder', 'focus_window', 'uia_act', 'browser_act', 'media',
@@ -141,6 +155,8 @@ type PcCommand =
 
 interface PendingCommand {
   command: PcCommand['name'];
+  /** Keys or text typed into Chrome's focused field: the bridge's `blocked` answer then has two possible causes. */
+  keyboard: boolean;
   resolve: (result: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -308,7 +324,7 @@ export class PcBridgeConnection {
     const socket = this.socket;
     this.socket = undefined;
     if (socket && socket.readyState === WebSocket.OPEN) socket.close(1001, 'Backend shutting down');
-    this.rejectPending(new Error('PC bridge disconnected'));
+    this.rejectPending(new ToolFailure(pcDisconnected, mayHaveHappened));
     await this.statusUpdate;
   }
 
@@ -354,8 +370,8 @@ export class PcBridgeConnection {
     if (this.controlPaused && controlActions.has(command.name)) {
       throw new ToolRefusal('Jarvis control is paused in the PC bridge. Resume it from the tray menu to act on the PC.');
     }
-    if (signal.aborted) throw new Error('PC bridge command was cancelled');
-    if (this.pending.size >= 16) throw new Error('PC bridge is busy');
+    if (signal.aborted) throw cancellation(signal);
+    if (this.pending.size >= 16) throw new ToolFailure('The PC bridge is busy with other commands. Try again in a moment.');
 
     const id = randomUUID();
     const envelope = JSON.stringify({ id, type: 'command', command: command.name, arguments: command.arguments });
@@ -364,17 +380,19 @@ export class PcBridgeConnection {
     return new Promise((resolve, reject) => {
       const pending: PendingCommand = {
         command: command.name,
+        keyboard: command.name === 'browser_act' &&
+          (command.arguments.action === 'keys' || command.arguments.action === 'type_focused'),
         resolve,
         reject,
         signal,
-        timer: setTimeout(() => this.finish(id, new Error('PC bridge command timed out')), this.timeoutMs),
-        abort: () => this.finish(id, new Error('PC bridge command was cancelled')),
+        timer: setTimeout(() => this.finish(id, new ToolFailure(pcTimedOut, mayHaveHappened)), this.timeoutMs),
+        abort: () => this.finish(id, cancellation(signal)),
       };
       pending.timer.unref();
       this.pending.set(id, pending);
       signal.addEventListener('abort', pending.abort, { once: true });
       socket.send(envelope, (error) => {
-        if (error) this.finish(id, new Error('PC bridge command failed'));
+        if (error) this.finish(id, new ToolFailure(pcCommandFailed));
       });
     });
   }
@@ -448,7 +466,9 @@ export class PcBridgeConnection {
           ? 'That Windows control is sensitive or unsupported; no action was performed.'
           : pending.command === 'window_capture' || pending.command === 'click_point' || pending.command === 'scroll_point'
             ? 'Screen capture or visual control is blocked while a sensitive field is focused.'
-            : 'Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.',
+            : pending.keyboard
+              ? 'Nothing was typed or pressed: Chrome has to be the window in front, and the focused field must not be a sensitive one.'
+              : 'Typing into a password, payment-card, one-time-code, or other sensitive field is blocked.',
       ));
       else if (error === 'stale') this.finish(response.id, new ToolRefusal(
         pending.command.startsWith('uia_') || pending.command === 'click_point' || pending.command === 'scroll_point'
@@ -472,11 +492,11 @@ export class PcBridgeConnection {
           ? 'The foreground Windows app or requested control was not found.'
           : 'The requested app, folder, or window was not found.',
       ));
-      else this.finish(response.id, new Error('PC bridge command failed'));
+      else this.finish(response.id, new ToolFailure(pcCommandFailed));
       return;
     }
     if (response.type !== 'result' || !validResult(pending.command, response.result)) {
-      this.finish(response.id, new Error('Invalid PC bridge result'));
+      this.finish(response.id, new ToolFailure(pcUnreadable, mayHaveHappened));
       return;
     }
     this.finish(response.id, undefined, response.result);
@@ -508,7 +528,7 @@ export class PcBridgeConnection {
     this.onWakeWord = undefined;
     this.wakeWordListening = false;
     this.wakeWordEnabled = undefined;
-    this.rejectPending(new Error('PC bridge disconnected'));
+    this.rejectPending(new ToolFailure(pcDisconnected, mayHaveHappened));
     this.setStatus(false);
   }
 
@@ -542,7 +562,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
     tools: [
       {
         name: 'pc_open',
-        description: 'Open a website (target url with the full https address; it always opens in Dan’s Chrome, never Edge), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. Use browser_do for work on a website.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open a website (target url with the full https address; it always opens in Dan’s Chrome, never Edge), any installed app by name (target app, e.g. spotify), a folder or file under C:\\Repo in VS Code, or a window on Dan’s PC. Use browser_do for work on a website.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -561,7 +581,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
       },
       {
         name: 'pc_close',
-        description: 'Close an app on Dan’s PC by its name (e.g. Visual Studio Code - Insiders, Spotify). The app is asked to close normally, so it can still offer to save unsaved work; no confirmation is needed.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Close an app on Dan’s PC by its name (e.g. Visual Studio Code - Insiders, Spotify). The app is asked to close normally, so it can still offer to save unsaved work; no confirmation is needed.',
         inputSchema: {
           type: 'object',
           properties: { app: { type: 'string', minLength: 1, maxLength: 128 } },
@@ -572,7 +592,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
       },
       {
         name: 'pc_media',
-        description: 'Control Windows media playback or volume with play_pause, next, previous, volume_up, volume_down, or mute.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Control Windows media playback or volume with play_pause, next, previous, volume_up, volume_down, or mute.',
         inputSchema: {
           type: 'object',
           properties: { action: { type: 'string', enum: mediaActions } },
@@ -584,7 +604,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
       },
       {
         name: 'pc_active_window',
-        description: 'Return the title of the active window on Dan’s PC.',
+        description: 'Return the title of the active window on Dan’s PC. Use when Dan asks which window or app is in front on his PC.',
         inputSchema: { type: 'object', properties: {}, additionalProperties: false },
         execute: async (_input, request, signal) => {
           const before = await readWindowsObservation(bridge, 'uia_snapshot', signal, request.log);
@@ -607,7 +627,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
             signal,
             request.log,
           );
-          if (!isClipboardReadResult(result)) throw new Error('Invalid clipboard read response');
+          if (!isClipboardReadResult(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
           const after = await readWindowsObservation(bridge, 'uia_snapshot', signal, request.log);
           if (after.application !== before.application)
             throw new ToolRefusal('The foreground Windows application changed before clipboard export.');
@@ -634,7 +654,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
             signal,
             request.log,
           );
-          if (!isClipboardWriteResult(result)) throw new Error('Invalid clipboard write response');
+          if (!isClipboardWriteResult(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
           return result;
         },
       },
@@ -656,7 +676,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
           const result = await bridge.execute({
             name: 'browser_tabs', arguments: offset === undefined ? {} : { offset },
           }, signal, request.log);
-          if (!validBrowserTabs(result)) throw new Error('Invalid browser tab response');
+          if (!validBrowserTabs(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
           return result;
         },
       },
@@ -679,14 +699,14 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
           const result = await bridge.execute({
             name: 'browser_snapshot', arguments: { tabId: input.tabId },
           }, signal, request.log);
-          if (!validBrowserSnapshot(result, input.tabId)) throw new Error('Invalid browser snapshot response');
+          if (!validBrowserSnapshot(result, input.tabId)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
           refuseGmailComputerAccess(result.url, result.title);
           return result;
         },
       },
       {
         name: 'pc_browser_act',
-        description: 'Act on a fresh Chrome snapshot with click, type, select, scroll, wait, a bounded keys sequence, or explicit type_focused text. Keyboard input goes only to the focused Chrome window, never sensitive fields; execute requested actions without asking for another approval.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Act on a fresh Chrome snapshot with click, type, select, scroll, wait, a bounded keys sequence, or explicit type_focused text. Keyboard input goes only to the focused Chrome window, never sensitive fields; execute requested actions without asking for another approval.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -725,7 +745,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
       },
       ...(options.pcActPlanner ? [{
         name: 'pc_act',
-        description: 'Control any foreground Windows app with one Jev decision per fresh snapshot. Sparse UI Automation trees use transient visual targets for clicks or scrolling, never typing; UI Automation typing is limited to explicit quoted, non-sensitive values. Website tasks use Chrome through browser_do, never Edge. Execute requested actions without another approval.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Control any foreground Windows app with one Jev decision per fresh snapshot. Sparse UI Automation trees use transient visual targets for clicks or scrolling, never typing; UI Automation typing is limited to explicit quoted, non-sensitive values. Website tasks use Chrome through browser_do, never Edge. Execute requested actions without another approval.',
         inputSchema: {
           type: 'object',
           properties: { goal: { type: 'string', minLength: 1, maxLength: 4_000 } },
@@ -793,7 +813,7 @@ export function createPcBridgeModule(options: PcBridgeModuleOptions = {}): PcBri
       }] : []),
       ...(options.pcActPlanner ? [{
         name: 'codex_prompt',
-        description: 'Open the installed Codex desktop app, enter the exact non-sensitive prompt, and submit it through the existing PC control flow. The owner request authorizes submission without another approval.',
+        description: 'Use when Dan asks to use his PC; questions about Azure, GitHub, notes or Jarvis are answered with their own tools instead. Open the installed Codex desktop app, enter the exact non-sensitive prompt, and submit it through the existing PC control flow. The owner request authorizes submission without another approval.',
         inputSchema: {
           type: 'object',
           properties: { prompt: { type: 'string', minLength: 1, maxLength: 3_000 } },
@@ -855,7 +875,7 @@ async function runBrowserAction(
         name: 'browser_act',
         arguments: { ...bridgeAction, confirmed: true },
       }, signal, logger);
-      if (!validBrowserActionFor(approved, bridgeAction.action)) throw new Error('Invalid browser action response');
+      if (!validBrowserActionFor(approved, bridgeAction.action)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
       return approved;
     }, signal);
   }
@@ -865,16 +885,16 @@ async function runBrowserAction(
   };
   const result = await executeBrowserAction(bridge, command, signal, logger);
   if (!isConfirmationRequired(result)) {
-    if (!validBrowserActionFor(result, action.action)) throw new Error('Invalid browser action response');
+    if (!validBrowserActionFor(result, action.action)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
     return result;
   }
-  if (bridgeAction.action !== 'click' && bridgeAction.action !== 'keys') throw new Error('Invalid browser confirmation response');
+  if (bridgeAction.action !== 'click' && bridgeAction.action !== 'keys') throw new ToolFailure(pcUnreadable, mayHaveHappened);
   return executeRequested(result.summary, async () => {
     const approved = await executeBrowserAction(bridge, {
       name: 'browser_act',
       arguments: { ...bridgeAction, confirmed: true },
     }, signal, logger);
-    if (!validBrowserActionFor(approved, bridgeAction.action)) throw new Error('Invalid browser action response');
+    if (!validBrowserActionFor(approved, bridgeAction.action)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
     return approved;
   }, signal);
 }
@@ -889,7 +909,7 @@ async function readBrowserTarget(
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   while (offset <= 5000) {
     const result = await bridge.execute({ name: 'browser_tabs', arguments: { offset } }, deadline, logger);
-    if (!validBrowserTabs(result)) throw new Error('Invalid browser tab response');
+    if (!validBrowserTabs(result)) throw new ToolFailure(pcUnreadable, mayHaveHappened);
     const tabs = result.tabs as { id: string; title: string; url: string; focused: boolean }[];
     const target = tabs.find((tab) => tabId === undefined ? tab.focused : tab.id === tabId);
     if (target) {
@@ -899,7 +919,7 @@ async function readBrowserTarget(
     }
     if (result.nextOffset === null) break;
     const next = result.nextOffset as number;
-    if (next <= offset) throw new Error('Invalid browser tab pagination');
+    if (next <= offset) throw new ToolFailure(pcUnreadable, mayHaveHappened);
     offset = next;
   }
   throw new ToolRefusal('The current Chrome target cannot be verified. List the tabs again before acting.');
@@ -1170,6 +1190,11 @@ async function runCodexPrompt(
     throw new ToolRefusal('Provide one non-empty Codex prompt of at most 3,000 characters without control characters.');
   }
 
+  const goal = `In the Codex desktop app, enter the exact prompt ${JSON.stringify(input.prompt)} in the prompt field and submit it.`;
+  if (goal.length > 4_000) throw new ToolRefusal('That Codex prompt is too long to enter safely.');
+  // A prompt the PC goal rules refuse must not leave Codex open.
+  checkPcActGoal({ goal }, request);
+
   try {
     await runPcOpen(bridge, { target: 'app', value: 'Codex' }, signal, request.log);
   } catch (error) {
@@ -1179,8 +1204,6 @@ async function runCodexPrompt(
     throw error;
   }
 
-  const goal = `In the Codex desktop app, enter the exact prompt ${JSON.stringify(input.prompt)} in the prompt field and submit it.`;
-  if (goal.length > 4_000) throw new ToolRefusal('That Codex prompt is too long to enter safely.');
   const completedActions = new Set<PcActOperation>();
   const result = await runPcAct({ goal }, request, signal, guardedPcActBridge(bridge, request.log), {
     planner: options.pcActPlanner!,

@@ -6,9 +6,10 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case steps, workouts, ofGoal, thisWeek, lift, run, kilometers, calories, average
     case factory, softwareFactory, running, awaiting, review, failed, done
     case approve, pause, resume, retry
-    case loading, emptyGym, emptyFactory, emptyTasks, error, offline, updated, noTasks
+    case loading, emptyGym, emptyFactory, emptyTasks, error, offline, noTasks
     case displayNameGym, displayNameFactory
     case expiresAt, sessionEnded, checksRunning, checksPassed, checksFailed, pullRequest
+    case upcoming, upToDate, anyTime
     case displayNameNotes, displayNameHome, notes, tasks, approvals, health
     case taskTodayOne, taskTodayMany, noTasksTodayAccent, noTasksTodayRest, latestNote, latestNotes, edited, emptyNotes
     case approvalOne, approvalMany, runOne, runMany, allQuiet
@@ -45,7 +46,6 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .emptyTasks: "No tasks today",
         .error: "Couldn't load data",
         .offline: "Offline",
-        .updated: "Updated %@",
         .noTasks: "No active tasks",
         .displayNameGym: "Gym",
         .displayNameFactory: "Factory",
@@ -59,6 +59,9 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .displayNameHome: "Home",
         .notes: "Notes",
         .tasks: "Tasks",
+        .upcoming: "Upcoming",
+        .upToDate: "You\u{2019}re up to date",
+        .anyTime: "Any time",
         .approvals: "Approvals",
         .health: "Health",
         .taskTodayOne: "task today",
@@ -108,15 +111,6 @@ public enum JarvisWidgetFormat {
             let day = calendar.date(byAdding: .day, value: -offset, to: lastDay) ?? lastDay
             return symbols[calendar.component(.weekday, from: day) - 1]
         }
-    }
-
-    public static func updated(_ date: Date, language: JarvisAppLanguage, calendar: Calendar = .current) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = language.locale
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "HH:mm"
-        return JarvisWidgetCopy.updated.formatted(formatter.string(from: date), language: language)
     }
 }
 
@@ -186,6 +180,12 @@ public enum JarvisWidgetPhrase {
         if let time = task.time { return time }
         guard let date = task.dueDate else { return nil }
         return shortDate(date, language: language, calendar: calendar)
+    }
+
+    public static func due(_ task: JarvisNotesWidgetData.Task, future: Bool, language: JarvisAppLanguage) -> String {
+        guard future, let date = task.dueDate else { return task.time ?? JarvisWidgetCopy.anyTime.text(language: language) }
+        let day = shortDate(date, language: language, calendar: .current)
+        return [day, task.time].compactMap { $0 }.joined(separator: " \u{00b7} ")
     }
 
     /// When a note was last edited: the time today, the date otherwise.

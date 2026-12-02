@@ -2,16 +2,14 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-/// The one document editor, used to create a note and to edit one. Title and body are editable at once, Cancel and
-/// Save sit in the accessory above the keyboard, and the draft is never replaced or lost: a conflict or a failed
-/// write keeps it on screen and offers a way forward the owner chooses.
+/// Edits the title and body together. Failed writes and conflicts preserve the local draft.
 struct JarvisNoteEditorSheet: View {
     enum Mode: Equatable {
         case create(folder: String, staged: [String])
         case edit(VaultNote)
     }
 
-    private enum Field: Hashable { case title, body }
+    private enum Field: Hashable { case title, body(UUID) }
 
     private enum Failure: Equatable {
         case failed, unconfirmed, exists, missing, notSignedIn(String)
@@ -20,36 +18,50 @@ struct JarvisNoteEditorSheet: View {
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
     let mode: Mode
-    let onSaved: (String, VaultNote?) -> Void
+    let onSaved: (VaultNote) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
     @State private var parts: JarvisNoteParts
-    @State private var newTitle = ""
+    @State private var draftTitle: String
     @State private var folder: String
     @State private var stagedFolders: [String]
     @State private var baseline: VaultNote?
-    @State private var selection: TextSelection?
+    @State private var blocks: [JarvisMarkdownBlock]
+    @State private var activeBlock: UUID?
+    @State private var selections: [UUID: NSRange] = [:]
+    @State private var graph: KnowledgeGraph?
+    @State private var linkedExpanded = false
+    @State private var showWikiPicker = false
+    @State private var linkedNote: VaultNote?
+    @State private var linkError: String?
+    @State private var linkSearch = ""
     @State private var saving = false
     @State private var failure: Failure?
     @State private var conflict: VaultNote?
     @State private var discardPresented = false
     @State private var folderPickerPresented = false
 
-    init(client: JarvisNotesClient, copy: JarvisNotesCopy, mode: Mode, onSaved: @escaping (String, VaultNote?) -> Void) {
+    init(client: JarvisNotesClient, copy: JarvisNotesCopy, mode: Mode, graph: KnowledgeGraph? = nil, onSaved: @escaping (VaultNote) -> Void) {
         self.client = client
         self.copy = copy
         self.mode = mode
+        _graph = State(initialValue: graph)
         self.onSaved = onSaved
         switch mode {
         case let .create(folder, staged):
+            _blocks = State(initialValue: JarvisMarkdownBlock.parse(""))
             _parts = State(initialValue: JarvisNoteParts(newTitle: "", body: ""))
+            _draftTitle = State(initialValue: "")
             _folder = State(initialValue: folder)
             _stagedFolders = State(initialValue: staged)
             _baseline = State(initialValue: nil)
         case let .edit(note):
-            _parts = State(initialValue: JarvisNoteParts(note.content))
-            _folder = State(initialValue: "")
+            let parts = JarvisNoteParts(note.content)
+            _blocks = State(initialValue: JarvisMarkdownBlock.parse(parts.body))
+            _parts = State(initialValue: parts)
+            _draftTitle = State(initialValue: parts.displayedTitle(path: note.path))
+            _folder = State(initialValue: note.path.split(separator: "/").dropLast().joined(separator: "/"))
             _stagedFolders = State(initialValue: [])
             _baseline = State(initialValue: note)
         }
@@ -60,128 +72,121 @@ struct JarvisNoteEditorSheet: View {
         return false
     }
 
-    private var bodyBinding: Binding<String> {
-        Binding(get: { parts.body }, set: { parts.body = $0; failure = nil })
+    private var bodyText: String { JarvisMarkdownBlock.document(blocks) }
+
+    private func focusBody() {
+        if let id = activeBlock ?? blocks.first(where: { $0.table == nil })?.id {
+            focus = .body(id)
+        }
     }
 
     private var titleBinding: Binding<String> {
         Binding(
-            get: { isCreating ? newTitle : parts.title ?? "" },
+            get: { draftTitle },
             set: { value in
-                if value.contains("\n") { focus = .body }
-                let clean = value.replacingOccurrences(of: "\n", with: " ")
-                if isCreating { newTitle = clean } else { parts.title = clean }
+                if value.contains(where: \.isNewline) { focusBody() }
+                draftTitle = value.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: " ")
                 failure = nil
             }
         )
     }
 
     private var draftContent: String {
-        isCreating ? JarvisNoteParts(newTitle: newTitle, body: parts.body).content : parts.content
+        var parts = self.parts
+        parts.body = bodyText
+        if let baseline { return parts.content(editedTitle: draftTitle, path: baseline.path) }
+        return JarvisNoteParts(newTitle: draftTitle, body: parts.body).content
     }
 
     private var isDirty: Bool {
         isCreating
-            ? !newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || !parts.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            : draftContent != baseline?.content
+            ? !draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            : draftContent != baseline?.content || notePath != baseline?.path
     }
 
     private var notePath: String? {
-        isCreating
-            ? JarvisNotesLogic.notePath(folder: folder, title: newTitle)
-            : baseline?.path
+        if isCreating { return JarvisNotesLogic.notePath(folder: folder, title: draftTitle) }
+        guard let filename = baseline?.path.split(separator: "/").last else { return nil }
+        return folder.isEmpty ? String(filename) : folder + "/" + filename
     }
 
     private var blockedReason: String? {
         if isCreating {
             if notePath == nil { return copy[.saveNeedsTitle] }
-        } else if !isDirty {
-            return copy[.saveNothingChanged]
-        } else if parts.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+        } else if draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return copy[.saveNeedsTitle]
         }
         return JarvisNotesLogic.validNoteText(draftContent) ? nil : copy.unavailable
     }
 
     private var location: String {
-        let value = isCreating ? folder : JarvisNoteTitle.location(path: baseline?.path ?? "")
+        let value = folder
         return value.isEmpty ? copy.vaultRoot : value.replacingOccurrences(of: "/", with: " / ")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
-            if isCreating {
-                HStack {
-                    Text(copy.newNote)
-                        .font(.title2.weight(.bold))
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving) { cancel() }
-                }
-                JarvisRowGroup {
-                    JarvisDetailRow(
-                        title: location, systemImage: "folder", identifier: "editor.destination",
-                        isDisabled: saving, action: { folderPickerPresented = true }
-                    )
-                }
-                .accessibilityLabel(copy[.destination])
-            } else {
-                Label(location, systemImage: "folder")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("editor.location")
-            }
-            if isCreating || parts.title != nil {
-                TextField(copy.titleField, text: titleBinding, axis: .vertical)
-                    .font(.title.weight(.bold))
-                    .lineLimit(1...3)
-                    .submitLabel(.next)
-                    .focused($focus, equals: .title)
-                    .onSubmit { focus = .body }
-                    .disabled(saving)
-                    .accessibilityIdentifier("editor.title")
-            } else {
-                Text(JarvisNoteTitle.fileTitle(path: baseline?.path ?? ""))
-                    .font(.title.weight(.bold))
-                    .accessibilityAddTraits(.isHeader)
-            }
-            ZStack(alignment: .topLeading) {
-                TextEditor(text: bodyBinding, selection: $selection)
-                    .scrollContentBackground(.hidden)
-                    .focused($focus, equals: .body)
-                    .disabled(saving)
-                    .accessibilityLabel(copy.contentField)
-                    .accessibilityIdentifier("editor.body")
-                if parts.body.isEmpty {
-                    Text(copy[.startWriting])
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 8)
-                        .padding(.leading, 5)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+            HStack {
+                Text(isCreating ? copy.newNote : copy.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving, action: cancel)
+                JarvisIconButton(title: copy.done, systemImage: "checkmark", identifier: "sheet.confirm", isBusy: saving,
+                                 isDisabled: blockedReason != nil, tint: JarvisDesignTokens.primaryAccent) {
+                    if isDirty { Task { await save() } } else { dismiss() }
                 }
             }
-            .frame(maxHeight: .infinity)
-            if let blockedReason {
-                Text(blockedReason)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("editor.blocked")
+            HStack(alignment: .center) {
+                TextField(copy.titleField, text: titleBinding)
+                    .font(.title.bold()).focused($focus, equals: .title).submitLabel(.next)
+                    .onSubmit { focusBody() }.accessibilityIdentifier("editor.title")
+                Spacer(minLength: 4)
+                JarvisLabelledButton(title: location, systemImage: "folder", isCompact: true) { folderPickerPresented = true }
             }
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach($blocks) { $block in
+                        if block.table != nil {
+                            JarvisNoteTableGrid(block: $block)
+                        } else {
+                            JarvisNoteBodyEditor(text: $block.text, selection: $selections[block.id],
+                                focused: Binding(get: { focus == .body(block.id) }, set: { editing in
+                                    if editing { focus = .body(block.id) }
+                                    else if focus == .body(block.id) { focus = nil }
+                                }), label: copy.contentField)
+                            .focused($focus, equals: .body(block.id))
+                            .frame(minHeight: blocks.count == 1 ? 150 : 44, alignment: .top)
+                        }
+                    }
+                }
+            }.frame(maxHeight: .infinity)
+            if let blockedReason, !draftTitle.isEmpty { Text(blockedReason).font(.footnote) }
             if let failure { banner(failure) }
         }
         .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
         .padding(.top, JarvisDesignTokens.notesSectionSpacing)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            JarvisEditorAccessory(
-                cancelTitle: copy.cancel, saveTitle: copy.save,
-                isSaveDisabled: blockedReason != nil, isSaving: saving, isCancelDisabled: saving,
-                saveHint: blockedReason ?? "",
-                onCancel: cancel, onSave: { Task { await save() } }
-            ) { tools }
+            VStack(spacing: 6) {
+                if !isCreating { linkedNotes }
+                HStack(spacing: 0) { tools }
+                    .frame(maxWidth: .infinity)
+                    .jarvisGlassSurface()
+            }.padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
         }
-        .jarvisAmbientBackground()
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden()
+        .onChange(of: focus) { _, next in
+            if case let .body(id) = next { activeBlock = id }
+        }
+        .disabled(saving)
+        .sheet(isPresented: $showWikiPicker) { linkPicker }
+        .sheet(item: $linkedNote) { next in
+            NavigationStack {
+                JarvisNoteEditorSheet(client: client, copy: copy, mode: .edit(next), graph: graph) { _ in }
+            }
+        }
+        .jarvisPageBackground()
         .interactiveDismissDisabled(isDirty || saving)
         .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
             Button(copy.discard, role: .destructive) { dismiss() }
@@ -206,13 +211,19 @@ struct JarvisNoteEditorSheet: View {
             )
         }
         .task {
+            if case .edit(let opened) = mode {
+                await JarvisSharedNotes.shared.change(.visit(opened.path), client: client)
+            }
+        }
+        .task {
             try? await Task.sleep(for: .milliseconds(300))
-            focus = isCreating ? .title : .body
+            if isCreating { focus = .title }
+            if graph == nil { graph = try? await client.graph() }
 #if targetEnvironment(simulator)
             // CI captures only: type a change and save, to show the conflict or failed-save recovery states.
             if !isCreating, ProcessInfo.processInfo.arguments.contains("--screenshot-notes-edit-save") {
                 try? await Task.sleep(for: .seconds(1))
-                parts.body += "\nEdited in the fixture.\n"
+                insertAtCursor("\nEdited in the fixture.\n")
                 try? await Task.sleep(for: .seconds(1))
                 await save()
             }
@@ -222,16 +233,59 @@ struct JarvisNoteEditorSheet: View {
 
     @ViewBuilder
     private var tools: some View {
-        JarvisAccessoryToolMenu(title: copy[.formatting], systemImage: "textformat", identifier: "editor.format") {
-            Button(copy.heading) { prefixLine("## ") }
-            Button(copy[.bulletList]) { prefixLine("- ") }
-            Button(copy[.quote]) { prefixLine("> ") }
-        }
-        JarvisAccessoryToolButton(title: copy.checklist, systemImage: "checkmark.square", identifier: "editor.checklist", isDisabled: saving) {
-            prefixLine("- [ ] ")
-        }
-        JarvisAccessoryToolButton(title: copy.addLink, systemImage: "link", identifier: "editor.link", isDisabled: saving) {
-            insertAtCursor("[link](https://)")
+        JarvisAccessoryToolButton(title: copy.heading, systemImage: "textformat.size", identifier: "editor.heading", glyph: "H₂") { prefixLine("## ") }
+        JarvisAccessoryToolButton(title: "Bold", systemImage: "bold", identifier: "editor.bold") { wrap("**") }
+        JarvisAccessoryToolButton(title: "Italic", systemImage: "italic", identifier: "editor.italic") { wrap("*") }
+        JarvisAccessoryToolButton(title: copy.checklist, systemImage: "checkmark.square", identifier: "editor.checklist") { prefixLine("- [ ] ") }
+        JarvisAccessoryToolButton(title: copy.addLink, systemImage: "link", identifier: "editor.link", glyph: "[[ ]]") { showWikiPicker = true }
+        JarvisAccessoryToolMenu(title: copy[.formatting], systemImage: "ellipsis", identifier: "editor.format") {
+            Button(copy[.bulletList], systemImage: "list.bullet") { prefixLine("- ") }
+            Button("Numbered list", systemImage: "list.number") { prefixLine("1. ") }
+            Button(copy[.quote], systemImage: "text.quote") { prefixLine("> ") }
+            Button("Highlight", systemImage: "highlighter") { wrap("==") }
+            Button("Inline code", systemImage: "chevron.left.forwardslash.chevron.right") { wrap("`") }
+            Button("Web link", systemImage: "link") { wrap("[", "](https://)") }
+            Button("Insert table", systemImage: "tablecells", action: insertTable)
+        }.menuOrder(.fixed)
+    }
+
+    private var linkedNotes: some View {
+        let connections = baseline.flatMap { note in graph.map { JarvisNoteLinks.connections(of: note.path, in: $0) } }
+        let nodes = (connections?.outgoing ?? []) + (connections?.incoming ?? [])
+        let unique = Dictionary(grouping: nodes, by: \.path).compactMap { $0.value.first }.sorted { $0.title < $1.title }
+        return DisclosureGroup(isExpanded: $linkedExpanded) {
+            ScrollView {
+                VStack(alignment: .leading) {
+                    if graph == nil { Text(copy[.graphUnavailable]) }
+                    else if unique.isEmpty { Text(copy[.noConnections]) }
+                    if let linkError { Text(linkError).font(.caption) }
+                    ForEach(unique) { node in
+                        JarvisDetailRow(title: node.title, subtitle: node.path, identifier: "link." + node.path) {
+                            Task {
+                                do { linkedNote = try await client.readNote(path: node.path); linkError = nil }
+                                catch { linkError = copy.unavailable }
+                            }
+                        }
+                    }
+                }
+            }.frame(maxHeight: 120)
+        } label: { Label(copy[.linkedNotes] + "  " + String(unique.count), systemImage: "link").foregroundStyle(.primary) }
+            .padding(.horizontal).padding(.vertical, 10).jarvisDashboardSurface()
+    }
+
+    private var linkPicker: some View {
+        NavigationStack {
+            List {
+                if graph == nil { Text(copy[.graphUnavailable]) }
+                ForEach((graph?.nodes ?? []).filter { linkSearch.isEmpty || $0.path.localizedCaseInsensitiveContains(linkSearch) || $0.title.localizedCaseInsensitiveContains(linkSearch) }) { node in
+                    Button(node.title) {
+                        let path = (node.path as NSString).deletingPathExtension
+                        insertAtCursor("[[" + path + "]]")
+                        showWikiPicker = false
+                    }
+                }
+            }.searchable(text: $linkSearch).navigationTitle(copy.addLink)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { JarvisSheetCloseButton(title: copy.cancel) { showWikiPicker = false } } }
         }
     }
 
@@ -267,34 +321,64 @@ struct JarvisNoteEditorSheet: View {
         if isDirty { discardPresented = true } else { dismiss() }
     }
 
-    private func cursorIndex(in text: String) -> String.Index {
-        if let selection, case let .selection(range) = selection.indices {
-            return min(range.lowerBound, text.endIndex)
-        }
-        return text.endIndex
+    private var activeIndex: Int {
+        blocks.firstIndex(where: { $0.id == activeBlock && $0.table == nil }) ?? blocks.lastIndex(where: { $0.table == nil }) ?? 0
+    }
+
+    private func editRange(_ index: Int) -> Range<String.Index> {
+        let text = blocks[index].text
+        if let selection = selections[blocks[index].id], let range = Range(selection, in: text) { return range }
+        return text.endIndex..<text.endIndex
+    }
+
+    private func replace(_ range: Range<String.Index>, with value: String, caret: Int? = nil) {
+        let index = activeIndex
+        var text = blocks[index].text
+        let offset = text.distance(from: text.startIndex, to: range.lowerBound) + (caret ?? value.count)
+        text.replaceSubrange(range, with: value)
+        blocks[index].text = text
+        let insertion = text.index(text.startIndex, offsetBy: offset)
+        selections[blocks[index].id] = NSRange(insertion..<insertion, in: text)
+        focus = .body(blocks[index].id)
+    }
+
+    private func wrap(_ start: String, _ end: String? = nil) {
+        let selected = editRange(activeIndex)
+        let value = String(blocks[activeIndex].text[selected])
+        replace(selected, with: start + value + (end ?? start), caret: start.count + value.count)
     }
 
     private func prefixLine(_ prefix: String) {
-        let text = parts.body
-        let insertion = cursorIndex(in: text)
-        let lineStart = text[..<insertion].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
-        let offset = text.distance(from: text.startIndex, to: lineStart) + prefix.count
-        parts.body.insert(contentsOf: prefix, at: lineStart)
-        selection = TextSelection(insertionPoint: parts.body.index(parts.body.startIndex, offsetBy: offset))
-        focus = .body
+        let text = blocks[activeIndex].text
+        let caret = editRange(activeIndex).lowerBound
+        let start = text[..<caret].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+        replace(start..<start, with: prefix)
     }
 
-    private func insertAtCursor(_ value: String) {
-        let text = parts.body
-        let insertion = cursorIndex(in: text)
-        let offset = text.distance(from: text.startIndex, to: insertion) + value.count
-        parts.body.insert(contentsOf: value, at: insertion)
-        selection = TextSelection(insertionPoint: parts.body.index(parts.body.startIndex, offsetBy: offset))
-        focus = .body
+    private func insertAtCursor(_ value: String) { replace(editRange(activeIndex), with: value) }
+
+    private func insertTable() {
+        let index = activeIndex
+        let text = blocks[index].text
+        let caret = editRange(index).lowerBound
+        let before = String(text[..<caret])
+        let after = String(text[caret...])
+        blocks[index].text = before + (before.isEmpty || before.hasSuffix("\n") ? "" : "\n")
+        let table = JarvisMarkdownTable()
+        let tail = JarvisMarkdownBlock(text: (after.hasPrefix("\n") ? "" : "\n") + after)
+        blocks.insert(contentsOf: [.init(text: table.markdown, table: table), tail], at: index + 1)
+        activeBlock = tail.id
+        selections = [:]
+        focus = nil
     }
 
     private func applyLatest(_ latest: VaultNote) {
         parts = JarvisNoteParts(latest.content)
+        blocks = JarvisMarkdownBlock.parse(parts.body)
+        selections = [:]
+        activeBlock = nil
+        draftTitle = parts.displayedTitle(path: latest.path)
+        folder = latest.path.split(separator: "/").dropLast().joined(separator: "/")
         baseline = latest
         conflict = nil
         failure = nil
@@ -304,40 +388,52 @@ struct JarvisNoteEditorSheet: View {
     private func save() async {
         guard !saving, blockedReason == nil, let path = notePath else { return }
         saving = true
+        defer { saving = false }
         failure = nil
         focus = nil
         let submitted = draftContent
         do {
             if isCreating {
                 _ = try await client.createNote(path: path, content: submitted)
-            } else if let sha = baseline?.sha {
-                _ = try await client.saveNote(path: path, content: submitted, sha: sha)
+            } else if let baseline {
+                _ = try await client.saveNote(path: baseline.path, content: submitted, sha: baseline.sha,
+                                              destination: path == baseline.path ? nil : path)
             }
             await finish(path: path)
         } catch {
-            saving = false
             await handle(error, path: path, submitted: submitted)
         }
     }
 
     @MainActor
-    private func finish(path: String) async {
+    private func finish(path: String, confirmed: VaultNote? = nil) async {
+        // The write landed even if the follow-up read fails.
         await JarvisAppCache.invalidateAll(.notes)
         await JarvisAppCache.invalidateAll(.tasks)
-        let refreshed = try? await client.readNote(path: path)
-        saving = false
-        onSaved(path, refreshed)
+        if let previous = baseline?.path, previous != path {
+            await JarvisSharedNotes.shared.change(.init(.renameNote, from: previous, to: path), client: client)
+        }
+        let refreshed: VaultNote
+        do {
+            if let confirmed { refreshed = confirmed } else { refreshed = try await client.readNote(path: path) }
+        } catch {
+            failure = .unconfirmed
+            return
+        }
+        onSaved(refreshed)
         dismiss()
     }
 
     @MainActor
     private func handle(_ error: Error, path: String, submitted: String) async {
+        if (error as? JarvisNotesClientError) == .destinationExists { failure = .exists; return }
         switch JarvisNoteSaveFailure.classify(error) {
         case .conflict:
             if isCreating {
                 failure = .exists
             } else {
-                await presentConflict(path: path, submitted: submitted, reported: Self.reportedLatest(error, path: path, url: baseline?.url))
+                let source = baseline?.path ?? path
+                await presentConflict(path: source, submitted: submitted, reported: Self.reportedLatest(error, path: source, url: baseline?.url))
             }
         case .outcomeUnknown: failure = .unconfirmed
         case .notFound: failure = .missing
@@ -354,8 +450,8 @@ struct JarvisNoteEditorSheet: View {
             // The vault's own conflict reply carries the newer version; a fresh read is the fallback.
             let latest: VaultNote
             if let reported { latest = reported } else { latest = try await client.readNote(path: path) }
-            if latest.content == submitted {
-                await finish(path: path)
+            if latest.content == submitted, notePath == latest.path {
+                await finish(path: path, confirmed: latest)
             } else {
                 conflict = latest
             }
@@ -374,14 +470,14 @@ struct JarvisNoteEditorSheet: View {
     private func retry() async {
         guard !saving, let path = notePath else { return }
         saving = true
+        defer { saving = false }
         failure = nil
         let submitted = draftContent
         do {
             if isCreating {
                 do {
                     let existing = try await client.readNote(path: path)
-                    saving = false
-                    if existing.content == submitted { await finish(path: path) } else { failure = .exists }
+                    if existing.content == submitted { await finish(path: path, confirmed: existing) } else { failure = .exists }
                     return
                 } catch JarvisNotesClientError.noteNotFound {
                     _ = try await client.createNote(path: path, content: submitted)
@@ -389,18 +485,30 @@ struct JarvisNoteEditorSheet: View {
                     return
                 }
             }
+            if let baseline, baseline.path != path {
+                let original: VaultNote
+                do { original = try await client.readNote(path: baseline.path) }
+                catch JarvisNotesClientError.noteNotFound {
+                    let moved = try await client.readNote(path: path)
+                    if moved.content == submitted { await finish(path: path, confirmed: moved) }
+                    else { failure = .unconfirmed }
+                    return
+                }
+                guard original.sha == baseline.sha else { conflict = original; return }
+                _ = try await client.saveNote(path: original.path, content: submitted, sha: original.sha, destination: path)
+                await finish(path: path)
+                return
+            }
             let latest = try await client.readNote(path: path)
             switch JarvisNoteSaveRecovery.decide(draft: submitted, baselineSha: baseline?.sha ?? "", latest: latest) {
-            case .alreadySaved: await finish(path: path)
+            case .alreadySaved: await finish(path: path, confirmed: latest)
             case .writeAgain:
                 _ = try await client.saveNote(path: path, content: submitted, sha: latest.sha)
                 await finish(path: path)
             case .conflict:
-                saving = false
                 conflict = latest
             }
         } catch {
-            saving = false
             await handle(error, path: path, submitted: submitted)
         }
     }
@@ -479,7 +587,7 @@ struct JarvisNoteConflictSheet: View {
         }
         .padding(JarvisDesignTokens.notesSectionSpacing)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
         .accessibilityElement(children: .combine)
     }
 

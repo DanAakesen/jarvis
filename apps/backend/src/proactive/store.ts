@@ -25,12 +25,14 @@ export const sourceLabels: Record<SourceId, string> = {
   nutrition: 'Nutrition',
   notes: 'Notes',
   memory: 'Memory',
+  location: 'Location',
 };
 
 export function defaultProactiveSettings(): ProactiveSettings {
   return {
     paused: false,
     monthlyBudgetDkk: 100,
+    backgroundTurnsPerDay: 12,
     sources: {
       todos: true,
       calendar: true,
@@ -44,6 +46,7 @@ export function defaultProactiveSettings(): ProactiveSettings {
       nutrition: true,
       notes: true,
       memory: true,
+      location: true,
     },
     categories: Object.fromEntries(findingCategories.map((category) => [category, true])) as Record<FindingCategory, boolean>,
     suggestionScope: 'all',
@@ -52,15 +55,17 @@ export function defaultProactiveSettings(): ProactiveSettings {
   };
 }
 
-export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'newsFeeds' | 'guidance'>> & {
+export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'guidance' | 'brainInstructions'>> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;
 };
-export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong';
+export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong' | 'fewer' | 'undo_fewer';
 export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | 'title' | 'body' | 'dueAt' | 'urgency'>;
 export interface FindingInput {
   dedupeKey: string;
+  /** Reuse a pre-upgrade Inbox card whose key ended in its Copenhagen review date. */
+  adoptDatedInboxKey?: true;
   title: string;
   body: string;
   category: NonNullable<Item['category']>;
@@ -89,7 +94,7 @@ export interface ProactiveSettingsStore {
   subscribePreferencesChanged(listener: () => void): () => void;
 }
 export interface ProactiveItemsStore {
-  list(state: 'new' | 'seen' | 'open' | 'all', limit: number, now: Date): Promise<Item[]>;
+  list(state: 'new' | 'seen' | 'open' | 'earlier' | 'all' | 'fewer', limit: number, now: Date): Promise<Item[]>;
   get(id: string, markLoaded?: boolean): Promise<Item | undefined>;
   getMany(ids: readonly string[]): Promise<Pick<Item, 'id' | 'state'>[]>;
   applyFeedback(id: string, action: FeedbackAction, snoozeUntil?: string, expected?: FeedbackGuard): Promise<Item | undefined>;
@@ -143,7 +148,10 @@ function runSummary(run: RunSummary & { generation: number; leaseUntil: number }
   };
 }
 
-export function createMemoryProactiveStore(ownerObjectId: string = randomUUID()): ProactiveStore {
+export function createMemoryProactiveStore(
+  ownerObjectId: string = randomUUID(),
+  current: () => Date = () => new Date(),
+): ProactiveStore {
   void ownerObjectId;
   let settings = defaultProactiveSettings();
   const preferenceListeners = new Set<() => void>();
@@ -152,7 +160,7 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { month: string; estimatedDkk: number }[] = [];
+  const spend: { month: string; estimatedDkk: number; runId: string }[] = [];
 
   return {
     settings: {
@@ -169,6 +177,7 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
         const previousCategories = { ...settings.categories };
         const previousScope = settings.suggestionScope;
         const previousPaused = settings.paused;
+        const previousTurns = settings.backgroundTurnsPerDay;
         const previousSources = { ...settings.sources };
         settings = {
           ...settings,
@@ -177,7 +186,30 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
           categories: { ...settings.categories, ...patch.categories },
           newsFeeds: patch.newsFeeds === undefined ? [...settings.newsFeeds] : [...patch.newsFeeds],
         };
+        for (const source of sourceIds) {
+          if (previousSources[source] && !settings.sources[source]) {
+            const previous = sources.get(source);
+            const changedAt = current().getTime();
+            const invalidatedAt = new Date(Math.max(
+              changedAt,
+              previous?.verifiedAt
+                ? Date.parse(previous.verifiedAt)
+                : previous?.observedAt ? Date.parse(previous.observedAt) : 0,
+            )).toISOString();
+            sources.set(source, {
+              id: source,
+              label: sourceLabels[source],
+              enabled: true,
+              state: 'stale',
+              reason: 'source_disabled',
+              observedAt: previous?.observedAt ?? invalidatedAt,
+              verifiedAt: previous?.verifiedAt ?? previous?.observedAt ?? invalidatedAt,
+              invalidatedAt,
+            });
+          }
+        }
         if (previousPaused !== settings.paused ||
+            previousTurns !== settings.backgroundTurnsPerDay ||
             sourceIds.some((source) => previousSources[source] !== settings.sources[source]) ||
             previousScope !== settings.suggestionScope ||
             findingCategories.some((category) => previousCategories[category] !== settings.categories[category])) {
@@ -199,9 +231,11 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
       async list(state, limit, now) {
         const visible = [...items.values()].filter((item) => itemAllowed(settings, item)).filter((item) => {
           if (state === 'all') return true;
+          if (state === 'fewer') return item.fewerLikeThis === true;
           if (state === 'new' || state === 'seen') return item.state === state;
-          return item.state === 'new' || item.state === 'seen' ||
+          const isOpen = item.state === 'new' || item.state === 'seen' ||
             (item.state === 'snoozed' && item.snoozedUntil !== null && Date.parse(item.snoozedUntil) <= now.getTime());
+          return state === 'earlier' ? !isOpen : isOpen;
         });
         return visible.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit).map(copyItem);
       },
@@ -230,6 +264,7 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
           state,
           snoozedUntil: action === 'snooze' ? snoozeUntil! : item.snoozedUntil,
           feedback,
+          fewerLikeThis: action === 'fewer' || (action !== 'undo_fewer' && item.fewerLikeThis === true),
         };
         items.set(key, updated);
         return copyItem(updated);
@@ -240,7 +275,18 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
             !findingAllowed(settings, input.category, input.suggestionScope ?? 'unknown', input.relatedCategories)) {
           throw new Error('finding_not_allowed');
         }
-        const existingId = findings.get(input.dedupeKey);
+        let existingKey = input.dedupeKey;
+        let datedKeys: string[] = [];
+        if (input.adoptDatedInboxKey) {
+          const prefix = existingKey + ':';
+          datedKeys = [...findings.keys()].filter(key => key.startsWith(prefix) &&
+            /^\d{4}-\d{2}-\d{2}$/u.test(key.slice(prefix.length))).sort().reverse();
+          if (!findings.has(existingKey)) {
+            existingKey = datedKeys.find(key => items.get(findings.get(key)!)?.state === 'dismissed') ??
+              datedKeys[0] ?? existingKey;
+          }
+        }
+        const existingId = findings.get(existingKey);
         const existing = existingId ? items.get(existingId) : undefined;
         const material = JSON.stringify([input.dueAt, input.eventStartAt ?? null, input.eventEndAt ?? null]);
         const changed = existing !== undefined && (materials.get(existing.id) !== material ||
@@ -260,6 +306,7 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
           state: existing ? (existing.state === 'dismissed' && changed ? 'new' : existing.state) : 'new',
           snoozedUntil: existing?.snoozedUntil ?? null,
           feedback: existing?.feedback ?? null,
+          fewerLikeThis: existing?.fewerLikeThis ?? false,
           runId: input.runId,
           todoAdded: existing?.todoAdded ?? false,
           createdAt: existing?.createdAt ?? new Date().toISOString(),
@@ -274,6 +321,13 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
           }
         }
         items.set(item.id, item);
+        for (const key of datedKeys) {
+          const duplicate = items.get(findings.get(key)!);
+          if (duplicate && duplicate.id !== item.id && duplicate.state !== 'dismissed') {
+            items.set(duplicate.id, { ...duplicate, state: 'dismissed' });
+          }
+        }
+        if (existingKey !== input.dedupeKey) findings.delete(existingKey);
         findings.set(input.dedupeKey, item.id);
         materials.set(item.id, material);
         return copyItem(item);
@@ -360,10 +414,28 @@ export function createMemoryProactiveStore(ownerObjectId: string = randomUUID())
     },
     sources: {
       async list() { return sourceIds.flatMap((id) => sources.has(id) ? [sources.get(id)!] : []); },
-      async upsert(status) { sources.set(status.id, { ...status }); },
+      async upsert(status) {
+        const previous = sources.get(status.id);
+        const verifiedAt = status.verifiedAt ?? status.observedAt ?? current().toISOString();
+        const previousVerified = previous?.verifiedAt ?? previous?.observedAt;
+        if (previousVerified && Date.parse(previousVerified) > Date.parse(verifiedAt)) return;
+        if (previous?.invalidatedAt &&
+            Date.parse(verifiedAt) <= Date.parse(previous.invalidatedAt)) {
+          return;
+        }
+        sources.set(status.id, {
+          ...status,
+          observedAt: status.observedAt ?? previous?.observedAt ?? verifiedAt,
+          verifiedAt,
+          invalidatedAt: previous?.invalidatedAt ?? null,
+        });
+      },
     },
     spend: {
-      async record(input) { spend.push({ month: input.month, estimatedDkk: input.estimatedDkk }); },
+      async record(input) {
+        if (spend.some((entry) => entry.runId === input.runId)) return;
+        spend.push({ month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId });
+      },
       async monthTotal(month) { return spend.filter((entry) => entry.month === month).reduce((total, entry) => total + entry.estimatedDkk, 0); },
     },
   };

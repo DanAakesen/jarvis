@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from pipeline_evidence import ci_evidence
 from hermetic import setUpModule  # noqa: F401
-from pipeline_impact import CHECKS, PARTS, require_results, selection, workflow_recipe
+from pipeline_impact import CHECKS, PARTS, deploy_parts, require_results, selection, workflow_recipe
 from release_state import (
     budget_contacts_match, component_selection, prepare, qualify, record, select,
 )
@@ -48,6 +48,21 @@ def smoke():
 
 
 class QualificationTests(unittest.TestCase):
+    def test_daily_reference_change_only_runs_the_default_python_checks(self):
+        selected = selection(["docs/reference/daily-v182/daily-source-schema.sql"])
+        self.assertEqual({check for check, needed in selected.items() if needed}, {"python"})
+
+    def test_agent_manifest_change_still_qualifies_the_live_agent(self):
+        selected = selection(["agents/jarvis/requirements.txt"])
+        self.assertTrue(selected["jarvis-agent"])
+        self.assertTrue(selected["python"])
+
+    def test_retired_proactive_mockup_is_not_a_deployment_input(self):
+        self.assertEqual(deploy_parts("idea.proactive.html"), set())
+        self.assertEqual(deploy_parts("apps/web/index.html"), {"web"})
+        selected = selection(["idea.proactive.html"])
+        self.assertEqual({check for check, needed in selected.items() if needed}, {"python"})
+
     def test_missing_recipe_fails_closed(self):
         for source in ("nothing", "jobs:\n  smoke:\n    run: true"):
             with self.assertRaises(ValueError):
@@ -239,6 +254,8 @@ class ReleaseStateTests(unittest.TestCase):
                     "RESULTS": json.dumps(results), "VERSIONS": json.dumps(VERSIONS),
                     "APPLY_ATTEMPTS": json.dumps(dict.fromkeys(PARTS, "1")),
                     "AGENT_BACKEND_REVISION": "",
+                    "PI_BACKEND_REVISION": "",
+                    "PI_APPLY_ATTEMPT": "",
                     "GITHUB_STEP_SUMMARY": "summary",
                 }), patch("release_state.identity", return_value=CONTEXT)):
                     code = record()
@@ -247,7 +264,8 @@ class ReleaseStateTests(unittest.TestCase):
                 os.chdir(previous_cwd)
 
     def test_applied_and_accepted_are_distinct_and_original_failure_remains(self):
-        results = {key: {"result": "success"} for key in ("plan", *PARTS, "smoke", "acceptance")}
+        results = {key: {"result": "success"}
+                   for key in ("plan", *PARTS, "smoke", "pi-agent", "acceptance")}
         results["acceptance"]["result"] = "failure"
         code, receipt = self.record_fixture(dict.fromkeys(PARTS, True), results, evidence=smoke())
         self.assertEqual(code, 1)
@@ -257,7 +275,8 @@ class ReleaseStateTests(unittest.TestCase):
         self.assertFalse(any(component_selection(INPUTS, receipt, True).values()))
 
     def test_missing_acceptance_evidence_and_failed_or_cancelled_jobs_block(self):
-        results = {key: {"result": "success"} for key in ("plan", *PARTS, "smoke", "acceptance")}
+        results = {key: {"result": "success"}
+                   for key in ("plan", *PARTS, "smoke", "pi-agent", "acceptance")}
         self.assertEqual(self.record_fixture(dict.fromkeys(PARTS, True), results)[0], 1)
         for key in results:
             for status in ("failure", "cancelled", "skipped"):
@@ -269,7 +288,8 @@ class ReleaseStateTests(unittest.TestCase):
                                                      evidence=smoke())[0], 1)
 
     def test_manual_only_live_acceptance_is_not_run_and_does_not_block_release(self):
-        results = {key: {"result": "success"} for key in ("plan", *PARTS, "smoke")}
+        results = {key: {"result": "success"}
+                   for key in ("plan", *PARTS, "smoke", "pi-agent")}
         results["acceptance"] = {"result": "skipped"}
         code, receipt = self.record_fixture(dict.fromkeys(PARTS, True), results)
         self.assertEqual(code, 0)
@@ -280,8 +300,38 @@ class ReleaseStateTests(unittest.TestCase):
         results["smoke"]["result"] = "failure"
         self.assertEqual(self.record_fixture(dict.fromkeys(PARTS, True), results)[0], 1)
 
+    def test_pi_revision_is_the_backend_receipt_after_provisioning(self):
+        results = {key: {"result": "success"}
+                   for key in ("plan", *PARTS, "smoke", "pi-agent")}
+        results["acceptance"] = {"result": "skipped"}
+        with tempfile.TemporaryDirectory() as folder:
+            previous_cwd = os.getcwd()
+            os.chdir(folder)
+            try:
+                plan = {
+                    **CONTEXT, "selected": dict.fromkeys(PARTS, True), "inputs": INPUTS,
+                    "superseded": False, "applied_head": CONTEXT["source"],
+                    "previous": None, "qualification": {"pull_request": 9, "run": 40},
+                }
+                Path("release-plan.json").write_text(json.dumps(plan))
+                with patch.dict(os.environ, ENV | {
+                    "RESULTS": json.dumps(results), "VERSIONS": json.dumps(VERSIONS),
+                    "APPLY_ATTEMPTS": json.dumps(dict.fromkeys(PARTS, "1")),
+                    "AGENT_BACKEND_REVISION": "ca-backend--agent",
+                    "PI_BACKEND_REVISION": "ca-backend--pi",
+                    "PI_APPLY_ATTEMPT": "1",
+                    "GITHUB_STEP_SUMMARY": "summary",
+                }), patch("release_state.identity", return_value=CONTEXT):
+                    self.assertEqual(record(), 0)
+                receipt = json.loads(Path("release-evidence.json").read_text())
+                self.assertEqual(receipt["components"]["backend"]["version"]["revision"], "ca-backend--pi")
+                self.assertEqual(receipt["components"]["backend"]["revision_origin"]["job"], "pi-agent")
+            finally:
+                os.chdir(previous_cwd)
+
     def test_known_or_unknown_functional_failure_cannot_become_accepted(self):
-        results = {key: {"result": "success"} for key in ("plan", *PARTS, "smoke", "acceptance")}
+        results = {key: {"result": "success"}
+                   for key in ("plan", *PARTS, "smoke", "pi-agent", "acceptance")}
         for status in ("down", "degraded", "unknown"):
             report = smoke()
             next(entry for entry in report["entries"]
@@ -299,11 +349,40 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.live_acceptance == true", deploy)
         self.assertNotIn('cat "$response"', deploy)
         self.assertNotIn("RELEASE_BUDGET:", deploy)
+        self.assertIn("needs: [plan, infra, backend, web, agent, smoke, pi-agent, acceptance]", deploy)
+        self.assertIn("Verify the latest scheduled Vault Mirror execution", deploy)
+        self.assertIn("--wait-seconds 1200", deploy)
         qualification = deploy.index("run: python .github/scripts/release_state.py plan")
         readback = deploy.index("name: Authenticate only after exact qualification")
         selected = deploy.index("run: python .github/scripts/release_state.py select")
         self.assertLess(qualification, readback)
         self.assertLess(readback, selected)
+        pi_start = deploy.index("  pi-agent:")
+        smoke_start = deploy.index("  smoke:")
+        pi_block = deploy[pi_start:deploy.index("  acceptance:")]
+        self.assertIn("needs: [plan, infra, backend, agent]", pi_block)
+        smoke_block = deploy[smoke_start:deploy.index("  managed-chat-comparison:")]
+        self.assertIn("needs: [plan, infra, backend, web, agent, pi-agent]", smoke_block)
+        self.assertIn("Wait for the exact PI-configured backend revision", pi_block)
+        self.assertIn("needs.pi-agent.outputs.backend-revision", deploy)
+        self.assertNotIn("if: ${{ inputs.measure_pi == true }}\n        run: |\n          for _ in $(seq 1 20);", deploy)
+
+    def test_enabled_vault_mirror_cannot_silently_fall_back(self):
+        script = (ROOT / ".github/scripts/deploy_bicep.sh").read_text()
+        self.assertIn("vault_mirror_required_failure", script)
+        self.assertNotIn("keeping the mirror disabled", script)
+        self.assertNotIn("skipping the image build", script)
+
+    def test_bicep_preserves_pi_configuration_and_secure_secrets(self):
+        script = (ROOT / ".github/scripts/deploy_bicep.sh").read_text()
+        bicep = (ROOT / "infra/main.bicep").read_text()
+        self.assertIn("umask 077", script)
+        self.assertIn("pi_backend_configuration.py", script)
+        self.assertIn("--show-values", script)
+        self.assertIn("piAgentConfiguration", bicep)
+        self.assertIn("@secure()", bicep)
+        self.assertIn("JARVIS_PI_MCP_SECRET", bicep)
+        self.assertIn("JARVIS_PI_AZURE_MCP_URL", bicep)
 
 
 if __name__ == "__main__":

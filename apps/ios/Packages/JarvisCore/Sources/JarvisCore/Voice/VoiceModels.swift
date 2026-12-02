@@ -1,9 +1,10 @@
 import Foundation
 
 public enum VoiceEndpoint {
-    public static let subprotocol = "jarvis.voice.v1"
+    public static let subprotocol = "jarvis.voice.v2"
 
-    public static func url(baseURL: URL, engine: ChatEngine = .current) throws -> URL {
+    /// Normal voice always connects to the PI route; isolated runtime tests use their separate endpoints.
+    public static func url(baseURL: URL) throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
               components.host != nil,
@@ -21,15 +22,22 @@ public enum VoiceEndpoint {
             options: .regularExpression
         )
         components.path = "\(basePath)/voice"
-        // TEST-ONLY: the engine test switch. Only PI is named; the current engine is the route's default.
-        if engine == .pi { components.queryItems = [URLQueryItem(name: "engine", value: "pi")] }
         guard let url = components.url else { throw JarvisClientError.invalidBaseURL }
         return url
     }
 }
 
+public enum VoiceActivityState: String, Decodable, Equatable, Sendable {
+    case listening
+    case thinking
+    case speaking
+    case reconnecting
+    case failed
+    case ended
+}
+
 public enum VoiceClientMessage: Equatable, Sendable {
-    case appendAudio(String)
+    case appendAudio(String, carPlay: Bool = false)
     case microphoneActive
     case microphoneMuted
     case sessionEnd
@@ -53,6 +61,7 @@ extension VoiceClientMessage: Encodable {
     private enum CodingKeys: String, CodingKey {
         case type
         case audio
+        case surface
         case on
         case responseId
         case audible
@@ -69,8 +78,9 @@ extension VoiceClientMessage: Encodable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .appendAudio(let audio):
-            try container.encode("input_audio_buffer.append", forKey: .type)
+        case .appendAudio(let audio, let carPlay):
+            if carPlay { try container.encode("carplay", forKey: .surface) }
+            try container.encode("jarvis.voice.input_audio.append", forKey: .type)
             try container.encode(audio, forKey: .audio)
         case .microphoneActive:
             try container.encode("jarvis.microphone.active", forKey: .type)
@@ -105,14 +115,15 @@ extension VoiceClientMessage: Encodable {
 public enum VoiceServerMessage: Equatable, Sendable {
     case sessionReady(sessionID: UInt64)
     case sessionEnded
-    case transcriptionCompleted(transcript: String, itemID: String?)
-    case speechStarted
-    case responseCreated(responseID: String?)
-    case audioDelta(type: String, delta: String)
-    case transcriptionDelta(delta: String, itemID: String?)
-    case assistantTranscriptDelta(String)
-    case responseDone
-    case responseCancelled
+    case sessionFailed(retryable: Bool, closeCode: Int)
+    case activity(VoiceActivityState)
+    case transcriptionCompleted(transcript: String, itemID: String)
+    case responseCreated(responseID: String, delegationID: String?)
+    case audioDelta(type: String, delta: String, responseID: String, eventID: String?)
+    case transcriptionDelta(delta: String, itemID: String, eventID: String?)
+    case assistantTranscriptDelta(delta: String, responseID: String, eventID: String?)
+    case responseDone(responseID: String)
+    case responseCancelled(responseID: String)
     case visualContext(itemID: String?, path: String, reason: String?)
     case screenContextUnavailable(itemID: String?, reason: String?)
     case unknown(type: String?, raw: String)
@@ -134,35 +145,60 @@ public enum VoiceServerMessage: Equatable, Sendable {
             return .sessionReady(sessionID: payload.sessionID.value)
         case "jarvis.session.ended":
             return .sessionEnded
-        case "conversation.item.input_audio_transcription.completed":
+        case "jarvis.session.failed":
+            guard let payload = try? JSONDecoder().decode(SessionFailedPayload.self, from: data) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .sessionFailed(retryable: payload.retryable, closeCode: payload.closeCode)
+        case "jarvis.voice.activity":
+            guard let payload = try? JSONDecoder().decode(ActivityPayload.self, from: data) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .activity(payload.state)
+        case "jarvis.voice.input_transcript.completed":
             guard let payload = try? JSONDecoder().decode(TranscriptionPayload.self, from: data) else {
                 return .unknown(type: type, raw: raw)
             }
             return .transcriptionCompleted(transcript: payload.transcript, itemID: payload.itemID)
-        case "conversation.item.input_audio_transcription.delta":
+        case "jarvis.voice.input_transcript.delta":
             guard let payload = try? JSONDecoder().decode(TranscriptionDeltaPayload.self, from: data) else {
                 return .unknown(type: type, raw: raw)
             }
-            return .transcriptionDelta(delta: payload.delta, itemID: payload.itemID)
-        case "input_audio_buffer.speech_started", "speech_started":
-            return .speechStarted
-        case "response.created":
-            let payload = try? JSONDecoder().decode(ResponseCreatedPayload.self, from: data)
-            return .responseCreated(responseID: payload?.response?.id)
-        case "response.audio.delta", "response.output_audio.delta":
+            return .transcriptionDelta(delta: payload.delta, itemID: payload.itemID, eventID: payload.eventID)
+        case "jarvis.voice.response.started":
+            guard let payload = try? JSONDecoder().decode(ResponseCreatedPayload.self, from: data) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .responseCreated(responseID: payload.responseID, delegationID: payload.delegationID)
+        case "jarvis.voice.audio.delta":
             guard let payload = try? JSONDecoder().decode(AudioDeltaPayload.self, from: data) else {
                 return .unknown(type: type, raw: raw)
             }
-            return .audioDelta(type: type, delta: payload.delta)
-        case "response.audio_transcript.delta", "response.output_audio_transcript.delta":
+            return .audioDelta(
+                type: type,
+                delta: payload.delta,
+                responseID: payload.responseID,
+                eventID: payload.eventID
+            )
+        case "jarvis.voice.output_transcript.delta":
             guard let payload = try? JSONDecoder().decode(TextDeltaPayload.self, from: data) else {
                 return .unknown(type: type, raw: raw)
             }
-            return .assistantTranscriptDelta(payload.delta)
-        case "response.done":
-            return .responseDone
-        case "response.cancelled":
-            return .responseCancelled
+            return .assistantTranscriptDelta(
+                delta: payload.delta,
+                responseID: payload.responseID,
+                eventID: payload.eventID
+            )
+        case "jarvis.voice.response.completed":
+            guard let payload = try? JSONDecoder().decode(ResponseCompletionPayload.self, from: data) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .responseDone(responseID: payload.responseID)
+        case "jarvis.voice.response.cancelled":
+            guard let payload = try? JSONDecoder().decode(ResponseCompletionPayload.self, from: data) else {
+                return .unknown(type: type, raw: raw)
+            }
+            return .responseCancelled(responseID: payload.responseID)
         case "jarvis.visual_context":
             guard let payload = try? JSONDecoder().decode(VisualContextPayload.self, from: data),
                   payload.visualPath == "image" || payload.visualPath == "caption" else {
@@ -176,6 +212,17 @@ public enum VoiceServerMessage: Equatable, Sendable {
             return .unknown(type: type, raw: raw)
         }
     }
+
+    public var eventID: String? {
+        switch self {
+        case .audioDelta(_, _, _, let eventID),
+             .transcriptionDelta(_, _, let eventID),
+             .assistantTranscriptDelta(_, _, let eventID):
+            return eventID
+        default:
+            return nil
+        }
+    }
 }
 
 public enum VoiceProtocolError: Error, Equatable, Sendable {
@@ -183,6 +230,8 @@ public enum VoiceProtocolError: Error, Equatable, Sendable {
     case invalidToken
     case invalidState
     case invalidScreenContext
+    case endFailed
+    case endTimedOut
 }
 
 private struct SessionReadyPayload: Decodable {
@@ -191,6 +240,16 @@ private struct SessionReadyPayload: Decodable {
     enum CodingKeys: String, CodingKey {
         case sessionID = "sessionId"
     }
+
+}
+
+private struct SessionFailedPayload: Decodable {
+    let retryable: Bool
+    let closeCode: Int
+}
+
+private struct ActivityPayload: Decodable {
+    let state: VoiceActivityState
 }
 
 private struct SessionID: Decodable {
@@ -212,38 +271,66 @@ private struct SessionID: Decodable {
 
 private struct TranscriptionPayload: Decodable {
     let transcript: String
-    let itemID: String?
+    let itemID: String
 
     enum CodingKeys: String, CodingKey {
         case transcript
-        case itemID = "item_id"
+        case itemID = "itemId"
     }
 }
 
 private struct TranscriptionDeltaPayload: Decodable {
     let delta: String
-    let itemID: String?
+    let itemID: String
+    let eventID: String?
 
     enum CodingKeys: String, CodingKey {
         case delta
-        case itemID = "item_id"
+        case itemID = "itemId"
+        case eventID = "eventId"
     }
 }
 
 private struct ResponseCreatedPayload: Decodable {
-    let response: Response?
+    let responseID: String
+    let delegationID: String?
 
-    struct Response: Decodable {
-        let id: String?
+    enum CodingKeys: String, CodingKey {
+        case responseID = "responseId"
+        case delegationID = "delegationId"
     }
 }
 
 private struct AudioDeltaPayload: Decodable {
     let delta: String
+    let responseID: String
+    let eventID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case delta
+        case responseID = "responseId"
+        case eventID = "eventId"
+    }
 }
 
 private struct TextDeltaPayload: Decodable {
     let delta: String
+    let responseID: String
+    let eventID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case delta
+        case responseID = "responseId"
+        case eventID = "eventId"
+    }
+}
+
+private struct ResponseCompletionPayload: Decodable {
+    let responseID: String
+
+    enum CodingKeys: String, CodingKey {
+        case responseID = "responseId"
+    }
 }
 
 private struct VisualContextPayload: Decodable {

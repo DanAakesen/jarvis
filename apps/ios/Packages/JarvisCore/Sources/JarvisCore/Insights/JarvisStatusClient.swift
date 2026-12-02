@@ -24,6 +24,8 @@ public enum JarvisStatusValue: String, Codable, CaseIterable, Sendable {
         case .unknown: .statusUnknown
         }
     }
+
+    public var isIssue: Bool { self == .down || self == .degraded }
 }
 
 public enum JarvisStatusCheckID: String, CaseIterable, Sendable {
@@ -170,6 +172,16 @@ public struct JarvisVaultMirrorCounts: Codable, Equatable, Sendable {
 public struct JarvisVaultMirror: Codable, Equatable, Sendable {
     public let state: JarvisVaultMirrorState
     public let lastSuccessAt: String?
+    public let lastRunAt: String?
+    public let outcome: String?
+    public let readReason: String?
+    public let guardReasons: [String]?
+    public let changedOnGitHub: Int?
+    public let changedOnObsidian: Int?
+    public let deletedOnGitHub: Int?
+    public let deletedOnObsidian: Int?
+    public let deferredOnGitHub: Int?
+    public let deferredOnObsidian: Int?
     public let writeBack: String?
     public let reason: String?
     public let counts: JarvisVaultMirrorCounts?
@@ -178,6 +190,16 @@ public struct JarvisVaultMirror: Codable, Equatable, Sendable {
     public init(
         state: JarvisVaultMirrorState,
         lastSuccessAt: String? = nil,
+        lastRunAt: String? = nil,
+        outcome: String? = nil,
+        readReason: String? = nil,
+        guardReasons: [String]? = nil,
+        changedOnGitHub: Int? = nil,
+        changedOnObsidian: Int? = nil,
+        deletedOnGitHub: Int? = nil,
+        deletedOnObsidian: Int? = nil,
+        deferredOnGitHub: Int? = nil,
+        deferredOnObsidian: Int? = nil,
         writeBack: String? = nil,
         reason: String? = nil,
         counts: JarvisVaultMirrorCounts? = nil,
@@ -185,6 +207,16 @@ public struct JarvisVaultMirror: Codable, Equatable, Sendable {
     ) {
         self.state = state
         self.lastSuccessAt = lastSuccessAt
+        self.lastRunAt = lastRunAt
+        self.outcome = outcome
+        self.readReason = readReason
+        self.guardReasons = guardReasons
+        self.changedOnGitHub = changedOnGitHub
+        self.changedOnObsidian = changedOnObsidian
+        self.deletedOnGitHub = deletedOnGitHub
+        self.deletedOnObsidian = deletedOnObsidian
+        self.deferredOnGitHub = deferredOnGitHub
+        self.deferredOnObsidian = deferredOnObsidian
         self.writeBack = writeBack
         self.reason = reason
         self.counts = counts
@@ -255,48 +287,100 @@ public enum JarvisStatusReason: Equatable, Sendable {
 
 public enum JarvisStatusLogic {
     public static let staleAfter: TimeInterval = 5 * 60
+    /// Older snapshots used unknown for idle services and kept the actual outcome in lastRuntimeStatus.
+    public static func displayStatus(for entry: JarvisStatusEntry, now: Date? = nil) -> JarvisStatusValue {
+        let details = entry.details ?? [:]
+        if text(details["runtimeProbe"]) == "runtime", let now,
+           let checkedAt = JarvisInsightsDates.parse(entry.checkedAt), checkedAt.timeIntervalSince(now) > 30 { return .unknown }
+        guard entry.status == .unknown, isRuntimeService(entry.check) else { return entry.status }
+        guard flag(details["configured"]) != false else { return .unknown }
+        if text(details["runtimeProbe"]) == "stale" {
+            guard let checkedAt = JarvisInsightsDates.parse(entry.checkedAt),
+                  now.map({ checkedAt.timeIntervalSince($0) <= 30 }) ?? true else { return .unknown }
+            return text(details["lastRuntimeStatus"]).flatMap(JarvisStatusValue.init(rawValue:)) ?? .unknown
+        }
+        guard flag(details["configured"]) == true, details["reason"] == nil else { return .unknown }
+        if text(details["runtimeProbe"]) == "not_run" || text(details["healthProbe"]) == "not_run" ||
+            (text(details["catalogue"]) == "live" && flag(details["deploymentAvailable"]) == true) { return .ok }
+        return .unknown
+    }
 
-    /// Problems first, then by the backend's own order.
-    public static func ordered(_ entries: [JarvisStatusEntry]) -> [JarvisStatusEntry] {
+    private static func isRuntimeService(_ check: JarvisStatusCheckID?) -> Bool {
+        check == .foundryChat || check == .foundryVoice || check == .foundryEmbeddings || check == .runner
+    }
+
+    public static func ordered(_ entries: [JarvisStatusEntry], now: Date? = nil) -> [JarvisStatusEntry] {
         entries.enumerated()
-            .sorted { ($0.element.status.rank, $0.offset) < ($1.element.status.rank, $1.offset) }
+            .sorted { (displayStatus(for: $0.element, now: now).rank, $0.offset)
+                < (displayStatus(for: $1.element, now: now).rank, $1.offset) }
             .map(\.element)
     }
 
-    public static func visible(_ entries: [JarvisStatusEntry], filter: JarvisStatusFilter) -> [JarvisStatusEntry] {
-        let ordered = ordered(entries)
-        return filter == .issues ? ordered.filter { $0.status != .ok } : ordered
+    public static func visible(
+        _ entries: [JarvisStatusEntry], filter: JarvisStatusFilter, now: Date? = nil
+    ) -> [JarvisStatusEntry] {
+        let ordered = ordered(entries, now: now)
+        return filter == .issues ? ordered.filter { reportedIssue(for: $0, now: now) != nil } : ordered
     }
 
     public static func isStale(checkedAt: String, now: Date) -> Bool {
         guard let date = JarvisInsightsDates.parse(checkedAt) else { return false }
-        return now.timeIntervalSince(date) >= staleAfter
+        return date.timeIntervalSince(now) > 30 || now.timeIntervalSince(date) >= staleAfter
     }
 
-    public static func issueCount(_ entries: [JarvisStatusEntry]) -> Int {
-        entries.filter { $0.status != .ok }.count
+    public static func issueCount(_ entries: [JarvisStatusEntry], now: Date? = nil) -> Int {
+        entries.filter { reportedIssue(for: $0, now: now) != nil }.count
+    }
+
+    public static func reportedIssue(for entry: JarvisStatusEntry, now: Date? = nil) -> JarvisStatusValue? {
+        let status = displayStatus(for: entry, now: now)
+        return status.isIssue ? status : nil
+    }
+
+    public static func smokeStatus(_ smoke: JarvisStatusSmoke?, now: Date) -> JarvisStatusValue {
+        guard let smoke, !smoke.entries.isEmpty,
+              !isStale(checkedAt: smoke.checkedAt, now: now) else { return .unknown }
+        if smoke.entries.contains(where: { $0.status == .down }) { return .down }
+        if smoke.entries.contains(where: { $0.status == .degraded }) { return .degraded }
+        return smoke.okCount == smoke.entries.count ? .ok : .unknown
     }
 
     /// The plain reason sentence for a check, or `nil` when the check needs none.
-    public static func reason(for entry: JarvisStatusEntry) -> JarvisStatusReason? {
+    public static func reason(for entry: JarvisStatusEntry, now: Date? = nil) -> JarvisStatusReason? {
         let details = entry.details ?? [:]
+        if text(details["reason"]) == "status_history_unavailable" { return .key(.statusReasonHistoryUnavailable) }
+        if text(details["reason"]) == "active_engine_unconfigured" { return .key(.statusReasonActiveEngineMissing) }
         if flag(details["configured"]) == false { return .key(.statusReasonNotConfigured) }
+        if entry.check == .lastError {
+            if flag(details["recent"]) == true { return .key(.statusReasonLastErrorRecent) }
+            if text(details["occurredAt"]) != nil { return .key(.statusReasonLastErrorHistorical) }
+            return .key(.statusReasonNoBackendError)
+        }
+        if text(details["reason"]) == "embedding_request_failed" {
+            return .key(.statusReasonEmbeddingFailed)
+        }
+        if text(details["reason"]) == "budget_exhausted" { return .key(.statusReasonPiBudgetExhausted) }
+        if text(details["reason"]) == "busy" { return .key(.statusReasonPiBusy) }
+        if text(details["reason"]) == "preflight_failed" { return .key(.statusReasonPiPreflightFailed) }
         if let reason = text(details["reason"]),
            !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return .text(readable(reason))
         }
+        if ["runtime-turn", "voice-turn"].contains(text(details["evidence"]) ?? ""), text(details["outcome"]) != "ok" {
+            let interrupted = ["cancelled", "superseded"].contains(text(details["outcome"]) ?? "")
+            return .key(interrupted ? .statusReasonNotEstablished : .statusReasonPiFailed)
+        }
         let id = entry.check
-        if id == .foundryChat || id == .foundryVoice || id == .foundryEmbeddings {
+        let status = displayStatus(for: entry, now: now)
+        if isRuntimeService(id), status == .ok { return nil }
+        if (id == .foundryChat || id == .foundryVoice || id == .foundryEmbeddings),
+           details["evidence"] == nil, text(details["runtimeProbe"]) != "stale" {
             let catalogue = text(details["catalogue"])
             let available = flag(details["deploymentAvailable"])
             if catalogue == "fallback" { return .key(.statusReasonCatalogueFallback) }
             if catalogue == "live", available == false { return .key(.statusReasonNoDeployment) }
             if catalogue == "live", available == true { return .key(.statusReasonDeploymentListed) }
             if flag(details["configured"]) == true { return .key(.statusReasonDeploymentUnconfirmed) }
-        }
-        if id == .runner, flag(details["configured"]) == true,
-           text(details["healthProbe"]) == "not_run" {
-            return .key(.statusReasonRunnerNotProbed)
         }
         if id == .vaultIndex {
             let outcome = text(details["syncOutcome"])
@@ -309,7 +393,7 @@ public enum JarvisStatusLogic {
                 return .key(.statusReasonVaultSyncStale)
             }
         }
-        switch entry.status {
+        switch displayStatus(for: entry, now: now) {
         case .unknown: return .key(.statusReasonNotEstablished)
         case .down:
             if id == .pcBridge, flag(details["connected"]) == false {
@@ -319,6 +403,25 @@ public enum JarvisStatusLogic {
         case .degraded: return .key(.statusReasonDegraded)
         case .ok: return nil
         }
+    }
+
+    /// A short detail for an expanded row. It describes evidence rather than repeating the row's reason/subtitle.
+    public static func detailEvidence(for entry: JarvisStatusEntry) -> String? {
+        let details = entry.details ?? [:]
+        if let evidence = text(details["evidence"]) {
+            return readable(evidence)
+        }
+        if let runtimeProbe = text(details["runtimeProbe"]),
+           runtimeProbe != "runtime" && runtimeProbe != "stale" && runtimeProbe != "not_run" {
+            return readable(runtimeProbe)
+        }
+        if let syncOutcome = text(details["syncOutcome"]) {
+            return "Vault sync " + syncOutcome
+        }
+        if let healthProbe = text(details["healthProbe"]), healthProbe != "not_run" {
+            return "Runner health " + readable(healthProbe)
+        }
+        return nil
     }
 
     private static func flag(_ value: JSONValue?) -> Bool? {
@@ -342,7 +445,7 @@ public enum JarvisStatusLogic {
         var previous: Character?
         for character in key {
             if let previous, previous.isLowercase, character.isUppercase { text.append(" ") }
-            text.append(character == "_" || character == "." ? " " : character)
+            text.append(character == "_" || character == "." || character == "-" ? " " : character)
             previous = character
         }
         return text.prefix(1).uppercased() + text.dropFirst()

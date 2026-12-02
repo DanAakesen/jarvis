@@ -2,10 +2,10 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { piMcpPath } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
-import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
+import { PI_GITHUB_MCP_URL, PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 
 const spec = JSON.parse(readFileSync(new URL('../../../../agents/pi/definition.json', import.meta.url), 'utf8')) as {
-  agentName: string; model: string; reasoningEffort: string; mcp: { serverLabel: string; path: string; requireApproval: string; connection: string };
+  github: { url: string }; agentName: string; model: string; reasoningEffort: string; mcp: { serverLabel: string; path: string; requireApproval: string; connection: string };
 };
 const base = { STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', FOUNDRY_PROJECT_ENDPOINT: 'https://a.services.ai.azure.com/api/projects/p' };
 
@@ -14,6 +14,7 @@ describe('PI definition', () => {
     expect(PI_MODEL).toBe(spec.model);
     expect(PI_REASONING_EFFORT).toBe(spec.reasoningEffort);
     expect(PI_MCP_SERVER_LABEL).toBe(spec.mcp.serverLabel);
+    expect(PI_GITHUB_MCP_URL).toBe(spec.github.url);
     expect(piMcpPath).toBe(spec.mcp.path);
     expect(spec.mcp.requireApproval).toBe('never');
     // The MCP secret reaches the harness through a project connection; the tool itself carries no headers.
@@ -29,6 +30,17 @@ describe('PI definition', () => {
 describe('PI instructions', () => {
   const instructions = readFileSync(new URL('../../../../agents/pi/instructions.md', import.meta.url), 'utf8');
 
+  it('seeds the live voice front end to delegate display requests and repeat visuals', () => {
+    const voice = JSON.parse(readFileSync(new URL('../../../../agents/pi/voice-definition.json', import.meta.url), 'utf8')) as {
+      delegation: { type: string }; instructionsFile: string;
+    };
+    expect(voice.delegation.type).toBe('client');
+    const seed = readFileSync(new URL('../../../../agents/pi/' + voice.instructionsFile, import.meta.url), 'utf8');
+    expect(seed).toContain('delegate requests to show, draw or make an on-screen visual');
+    expect(seed).toContain('Delegate follow-ups such as “one more”');
+    expect(seed).toContain('in words calls for a spoken description');
+  });
+
   it('send the capability overview through discovery, not the smoke-only operation', () => {
     expect(instructions).not.toContain('list_capabilities');
     expect(instructions).toContain('capability overview');
@@ -42,6 +54,14 @@ describe('PI configuration', () => {
     expect(loadConfig({ ...base, JARVIS_PI_AGENT_NAME: spec.agentName }).pi).toBeUndefined();
     expect(loadConfig({ ...base, JARVIS_PI_AGENT_NAME: spec.agentName, JARVIS_PI_MCP_SECRET: 'a'.repeat(64) }).pi)
       .toEqual({ agentName: spec.agentName, mcpSecret: 'a'.repeat(64), monthlyCapDkk: 100 });
+    const env = { ...base, JARVIS_PI_AGENT_NAME: spec.agentName, JARVIS_PI_MCP_SECRET: 'a'.repeat(64) };
+    const azure = { JARVIS_PI_AZURE_MCP_URL: 'https://az.example.io', JARVIS_PI_AZURE_MCP_CLIENT_ID: '3e94b90c-3e35-4187-8f08-9bba23bc8886' };
+    expect(loadConfig({ ...env, ...azure }).pi?.azureMcp).toEqual({ url: 'https://az.example.io', clientId: '3e94b90c-3e35-4187-8f08-9bba23bc8886' });
+    expect(() => loadConfig({ ...env, JARVIS_PI_AZURE_MCP_URL: azure.JARVIS_PI_AZURE_MCP_URL })).toThrow('JARVIS_PI_AZURE_MCP_URL');
+    expect(() => loadConfig({ ...env, ...azure, JARVIS_PI_AZURE_MCP_URL: 'http://az.example.io' })).toThrow('JARVIS_PI_AZURE_MCP_URL');
+    const token = `github_pat_${'A'.repeat(60)}`;
+    expect(loadConfig({ ...base, JARVIS_PI_AGENT_NAME: spec.agentName, JARVIS_PI_MCP_SECRET: 'a'.repeat(64), JARVIS_PI_GITHUB_TOKEN: token }).pi?.githubToken).toBe(token);
+    expect(() => loadConfig({ ...base, JARVIS_PI_AGENT_NAME: spec.agentName, JARVIS_PI_MCP_SECRET: 'a'.repeat(64), JARVIS_PI_GITHUB_TOKEN: `ghp_${'A'.repeat(36)}` })).toThrow('JARVIS_PI_GITHUB_TOKEN');
   });
 
   it('takes the monthly cap from the environment and refuses unsafe values', () => {

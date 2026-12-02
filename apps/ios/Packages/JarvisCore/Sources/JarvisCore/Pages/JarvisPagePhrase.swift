@@ -252,18 +252,19 @@ public enum JarvisHealthPagePhrase {
 /// Status header phrase, written from the check results.
 public enum JarvisStatusPagePhrase {
     public static func make(_ snapshot: JarvisStatusSnapshot, language: JarvisAppLanguage, now: Date? = nil) -> JarvisPagePhrase {
-        let healthy = snapshot.entries.filter { $0.status == .ok }.count
+        let healthy = snapshot.entries.filter { JarvisStatusLogic.displayStatus(for: $0, now: now) == .ok }.count
         let total = snapshot.entries.count
         guard total > 0 else { return JarvisPagePhrase(markup: "Dan, there are {no checks yet}.") }
         if let now, JarvisStatusLogic.isStale(checkedAt: snapshot.checkedAt, now: now) {
             return JarvisPagePhrase(markup: "Dan, the numbers are {stale}. {\(healthy) of \(total) checks} were healthy.")
         }
-        let issues = JarvisStatusLogic.ordered(snapshot.entries).filter { $0.status != .ok }.prefix(3)
+        let issues = JarvisStatusLogic.ordered(snapshot.entries, now: now)
+            .filter { JarvisStatusLogic.displayStatus(for: $0, now: now) != .ok }.prefix(3)
         if !issues.isEmpty {
             let clauses = issues.map { entry in
                 let name = entry.check.map { JarvisInsightsLocalization.string($0.localizationKey, language: language) }
                     ?? JarvisStatusLogic.readable(entry.id)
-                let state: String = switch entry.status {
+                let state: String = switch JarvisStatusLogic.displayStatus(for: entry, now: now) {
                 case .down: "is down"
                 case .degraded: "is degraded"
                 case .unknown: "is unconfirmed"
@@ -284,15 +285,21 @@ public enum JarvisUsagePagePhrase {
             return JarvisPagePhrase(markup: "Dan, here is your {usage}.")
         }
         let amount = JarvisNumberFormat.compact(summary.totalValue, language: language)
-        return JarvisPagePhrase(markup: "Dan, your usage is {\(amount) DKK}.")
+        let period = summary.period.days.map { "in the last \($0) days" } ?? "across all recorded usage"
+        let cost = summary.hasEstimates ? "estimated cost" : "recorded cost"
+        return JarvisPagePhrase(markup: "Dan, your \(cost) \(period) is {\(amount) DKK}.")
     }
 }
 
 /// Proactive header phrase, written from the open suggestions and the next check.
 public enum JarvisProactivePagePhrase {
     public static func make(status: JarvisProactiveStatus, openItems: Int, language: JarvisAppLanguage, firstTitle: String? = nil) -> JarvisPagePhrase {
-        if status.paused {
-            return JarvisPagePhrase(markup: "Dan, proactive is {paused}.")
+        switch JarvisProactiveLogic.statusLine(status) {
+        case .off:
+            return JarvisPagePhrase(markup: "Dan, proactive suggestions are {off}.")
+        case .unavailable:
+            return JarvisPagePhrase(markup: "Dan, proactive suggestions are {unavailable}.")
+        default: break
         }
         if let firstTitle, openItems > 0 {
             let safeTitle = firstTitle.replacingOccurrences(of: "{", with: "(").replacingOccurrences(of: "}", with: ")")

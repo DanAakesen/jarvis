@@ -110,9 +110,19 @@ public struct WatchVoiceSequence: Sendable {
 public struct WatchVoiceBackpressure: Sendable {
     public private(set) var drops = 0
     private var lastProgress: Date
+    private var probedStall = false
     public init(now: Date) { lastProgress = now }
     public mutating func progressed(at now: Date) { lastProgress = now }
     public mutating func dropped() { drops += 1 }
+    public mutating func acknowledgedAudio(at now: Date) {
+        progressed(at: now)
+        probedStall = false
+    }
+    public mutating func beginStallProbe() -> Bool {
+        guard !probedStall else { return false }
+        probedStall = true
+        return true
+    }
     public func stalled(at now: Date) -> Bool { now.timeIntervalSince(lastProgress) >= 5 }
 }
 
@@ -146,35 +156,75 @@ public struct WatchReply: Codable, Sendable {
 }
 
 public struct WatchEvent: Codable, Sendable {
-    public var version = 1
+    public var version = 2
     public enum Kind: String, Codable, Sendable { case chatDelta, chatDone, chatError, voiceState, voiceAudio, voiceTranscript, voiceUserTranscript, voiceUserTranscriptDelta, interrupt }
+    public var deliveryID: UUID
     public var kind: Kind
     public var requestID: UUID
     public var text: String?
     public var responseID: String?
     public var muted: Bool?
-    public init(_ kind: Kind, requestID: UUID, text: String? = nil, responseID: String? = nil, muted: Bool? = nil) {
-        self.kind = kind; self.requestID = requestID; self.text = text; self.responseID = responseID; self.muted = muted
+    public var marksPlaybackEnd: Bool { kind == .voiceState && text == "Playback finished" }
+
+    public init(
+        _ kind: Kind,
+        requestID: UUID,
+        text: String? = nil,
+        responseID: String? = nil,
+        muted: Bool? = nil,
+        deliveryID: UUID = UUID()
+    ) {
+        self.deliveryID = deliveryID
+        self.kind = kind
+        self.requestID = requestID
+        self.text = text
+        self.responseID = responseID
+        self.muted = muted
     }
 }
 
 public enum WatchEventScheduling {
-    public static func isBarrier(_ event: WatchEvent) -> Bool {
-        [.chatDelta, .chatDone, .chatError, .interrupt].contains(event.kind) ||
-            (event.kind == .voiceState &&
-             ["Playback finished", "Ended", "Disconnected", "Audio connection unavailable"].contains(event.text ?? ""))
+    /// Pack adjacent unsent fragments without crossing a response, caption or playback boundary.
+    public static func appendVoiceFragment(_ next: WatchEvent, to last: inout WatchEvent) -> Bool {
+        guard last.kind == next.kind, last.requestID == next.requestID, last.responseID == next.responseID,
+              let first = last.text, let second = next.text else { return false }
+        switch next.kind {
+        case .voiceAudio:
+            guard var pcm = Data(base64Encoded: first), let more = Data(base64Encoded: second),
+                  pcm.count + more.count <= 24_000 else { return false }
+            pcm.append(more)
+            last.text = pcm.base64EncodedString()
+        case .voiceTranscript, .voiceUserTranscriptDelta:
+            guard next.responseID != nil, first.utf8.count + second.utf8.count <= 4_000 else { return false }
+            last.text = first + second
+        default:
+            return false
+        }
+        return true
     }
 
-    public static func insertionIndex(for event: WatchEvent, in queue: [WatchEvent]) -> Int {
-        guard event.kind == .voiceAudio else { return queue.count }
-        var index = queue.count
-        while index > 0 {
-            let previous = queue[index - 1]
-            guard previous.requestID == event.requestID, !isBarrier(previous),
-                  previous.kind != .voiceAudio else { break }
-            index -= 1
+    public static func isBarrier(_ event: WatchEvent) -> Bool {
+        event.kind != .voiceAudio && event.kind != .voiceTranscript
+    }
+
+    public static func isCancelledFragment(_ event: WatchEvent, by interrupt: WatchEvent) -> Bool {
+        interrupt.kind == .interrupt && !isBarrier(event) && event.requestID == interrupt.requestID &&
+            (interrupt.responseID == nil || event.responseID == interrupt.responseID)
+    }
+
+    /// Audio and its own captions can travel together. Only one caption is awaiting a receipt,
+    /// so a lost receipt can be retried before the next text fragment is applied.
+    public static func nextDeliveryIndex(in queue: [WatchEvent], inFlight: [WatchEvent]) -> Int? {
+        guard !queue.isEmpty else { return nil }
+        guard let active = inFlight.first else { return 0 }
+        guard !isBarrier(active) else { return nil }
+        let sendingCaption = inFlight.contains { $0.kind == .voiceTranscript }
+        for (index, event) in queue.enumerated() {
+            guard !isBarrier(event), event.requestID == active.requestID,
+                  event.responseID == active.responseID else { break }
+            if event.kind == .voiceAudio || !sendingCaption { return index }
         }
-        return index
+        return nil
     }
 }
 
@@ -248,7 +298,9 @@ public struct WatchComposer: Equatable, Sendable {
     public var draft = ""
     public private(set) var sending = false
     public init() {}
-    public mutating func dictate(_ text: String) { draft = text }
+    public mutating func appendDictation(_ text: String) {
+        draft = draft.isEmpty ? text : draft + " " + text
+    }
     public mutating func beginSend() -> String? {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending, !text.isEmpty, text.utf8.count <= 8_000 else { return nil }
@@ -267,10 +319,12 @@ public struct WatchComposer: Equatable, Sendable {
 
 public struct WatchHistoryMessage: Codable, Sendable {
     public var id: String
-    public var user: Bool
+    public var role: ConversationRole
     public var text: String
-    public init(id: String, user: Bool, text: String) {
-        self.id = id; self.user = user; self.text = WatchLimits.displayText(text, maximumBytes: 3_000)
+    public init(id: String, role: ConversationRole, text: String) {
+        self.id = id
+        self.role = role
+        self.text = WatchLimits.displayText(text, maximumBytes: WatchLimits.payloadBytes / 2)
     }
 }
 

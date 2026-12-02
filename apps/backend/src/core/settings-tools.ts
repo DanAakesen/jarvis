@@ -5,11 +5,12 @@ import {
   validateSettingsPatch, type SettingsPatch,
 } from './settings.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { readDeviceLocation } from '../proactive/sources/location.js';
 
 const getSettingsSchema = {
   type: 'object',
   properties: {
-    area: { type: 'string', enum: ['identity', 'roles', 'voice', 'research', 'memory', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief'] },
+    area: { type: 'string', enum: ['identity', 'roles', 'voice', 'research', 'memory', 'timeouts', 'appearance', 'personality', 'decisions', 'homeBrief', 'location'] },
   },
   additionalProperties: false,
 } as const;
@@ -70,22 +71,35 @@ export async function applySettingsPatch(
   return notifications.runRequested('other', summary, save, signal);
 }
 
+export const getCurrentLocationTool: JarvisTool = {
+  name: 'get_current_location',
+  description: 'Answer an owner request for their current location using a fresh, precise fix from the connected iPhone. Give the returned street address when available, otherwise give the coordinates. Use accuracyMeters to express the uncertainty. If the phone cannot get a fix, explain the reported reason. For nearby places or directions, use apple_maps.',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  sensitive: true,
+  execution: { defaultEffect: 'read' },
+  async execute(_input, request, signal) {
+    if (request.jarvisPi !== 'turn') throw new ToolRefusal('Request your current location in chat or voice.');
+    return request.server.workspaceCommands.currentLocation(request.server.ownerObjectId, signal);
+  },
+};
+
 export const getSettingsTool: JarvisTool = {
   name: 'get_settings',
-  description: 'Read non-secret settings and valid options/constraints before updates. Optionally select an area. Secrets are never available.',
+  description: 'Read non-secret settings and valid options before updates. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
   inputSchema: getSettingsSchema,
   sensitive: true,
-  async execute(input, request) {
+  async execute(input, request, signal) {
     const store = request.server.settingsStore;
+    const area = isObject(input) ? input.area : undefined;
+    if (area === 'location') return readDeviceLocation(store ?? undefined, new Date(), signal);
     if (!store) throw new ToolRefusal('Settings are unavailable.');
     const catalogue = await request.server.modelCatalogue.read();
     const settings = await readSettings(store, catalogue);
     const options = settingsOptionsForCatalogue(catalogue);
     const fields = settingsFieldsForCatalogue(catalogue, settings);
-    const area = isObject(input) ? input.area : undefined;
     const optionKeys = {
       roles: ['roles', 'reasoningEfforts', 'jarvisModels', 'codexModels', 'codexReasoningEfforts', 'copilotModels', 'copilotReasoningEfforts'],
-      voice: ['speechToTextModels', 'voiceTuning'],
+      voice: [],
       research: ['researchDepths', 'researchSettings'],
       memory: ['memorySettings'],
       timeouts: ['timeoutSettings'],

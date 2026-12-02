@@ -7,6 +7,8 @@ import { PendingAction } from '../core/pending-action.js';
 import type { JarvisTool } from '../core/tool-registry.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
+import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
+import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
@@ -20,6 +22,7 @@ import {
   createJarvisIssue,
   createLinkedTaskFromPrompt,
   IssueCreationPartialError,
+  IssueDraftValidationError,
   IssueTaskCodeConflictError,
   IssueWriteUncertainError,
   LinkedIssueTaskCreationError,
@@ -97,16 +100,23 @@ const requestedIssues = new WeakMap<FastifyInstance, Map<string, {
   fingerprint: string; expiresAt: number; result: Promise<unknown>;
 }>>();
 
+interface InstructionReceiptOptions {
+  /** One instruction may make several different requests (the PI agent, a comment): only an identical repeat is answered from the first. */
+  readonly byDraft?: boolean;
+  /** The write has its own durable check, so a failed attempt is not remembered: a retry looks again and writes only if nothing landed. */
+  readonly forgetFailures?: boolean;
+}
+
 function oncePerIssueInstruction(
   server: FastifyInstance, source: ConversationMessage, draft: Record<string, unknown>,
-  work: () => Promise<unknown>,
+  work: () => Promise<unknown>, options: InstructionReceiptOptions = {},
 ): Promise<unknown> {
   let requests = requestedIssues.get(server);
   if (!requests) { requests = new Map(); requestedIssues.set(server, requests); }
   const now = Date.now();
   for (const [key, entry] of requests) if (entry.expiresAt <= now) requests.delete(key);
-  const key = `${source.sessionId}:${source.id}`;
   const fingerprint = issueRequestFingerprint(draft);
+  const key = options.byDraft ? `${source.sessionId}:${source.id}:${fingerprint}` : `${source.sessionId}:${source.id}`;
   const existing = requests.get(key);
   if (existing) {
     if (existing.fingerprint !== fingerprint) throw new ToolRefusal('This instruction already has an issue request. Check its saved proposal or work status before changing the scope.');
@@ -114,12 +124,28 @@ function oncePerIssueInstruction(
   }
   if (requests.size >= 100) throw new ToolFailure('Too many recent issue requests; check work status before retrying.');
   const result = Promise.resolve().then(work).catch((error: unknown) => {
-    // Refusal before a write is correctable; uncertain write failures remain cached.
-    if (error instanceof ToolRefusal) requests.delete(key);
+    // Refusal before a write is correctable; uncertain write failures remain cached unless the write can be looked up again.
+    if (error instanceof ToolRefusal || options.forgetFailures) requests.delete(key);
     throw error;
   });
   requests.set(key, { fingerprint, expiresAt: now + issueCreationTtlMs, result });
   return result;
+}
+
+/** What a comment Jarvis posts for one instruction ends with: invisible on GitHub, and the receipt a repeat of that instruction finds. */
+function commentMarker(source: ConversationMessage, draft: Record<string, unknown>): string {
+  return `<!-- jarvis-comment:${source.sessionId}:${source.id}:${issueRequestFingerprint(draft).slice(0, 16)} -->`;
+}
+
+/** The issue itself is the receipt, so it survives a restart and a reply that never arrived. Not being able to look is not a reason to refuse. */
+async function commentAlreadyPosted(
+  client: NonNullable<FastifyInstance['githubIssueClient']>, repository: string, issueNumber: number, marker: string,
+): Promise<boolean> {
+  try {
+    return (await client.readComments(repository, issueNumber)).some(({ body }) => body.includes(marker));
+  } catch {
+    return false;
+  }
 }
 
 declare module 'fastify' {
@@ -160,7 +186,7 @@ interface SetTaskModelInput {
 }
 
 function requireStore<T>(store: T | null, name: string): T {
-  if (!store) throw new Error(`${name} unavailable`);
+  if (!store) throw new ToolFailure(`${name} cannot be reached right now, so nothing was done. Try again shortly.`);
   return store;
 }
 
@@ -205,6 +231,7 @@ function projectSummary(project: Project) {
 }
 
 async function currentDanMessage(request: FastifyRequest, operation = 'project archive'): Promise<ConversationMessage> {
+  if (isPiWake(request)) return piWakeSource(request);
   const voiceMessage = request.jarvisConversationMessage;
   if (voiceMessage) {
     if (request.principal === null || voiceMessage.role !== 'dan' || !hasSession(voiceMessage)) {
@@ -217,9 +244,8 @@ async function currentDanMessage(request: FastifyRequest, operation = 'project a
       BigInt(id) > maxSqlBigInt || !request.agentPrincipal || !request.server.conversationStore) {
     throw new ToolRefusal(`A verified Dan message is required to confirm this ${operation}.`);
   }
-  const page = await request.server.conversationStore.getHistory({ limit: 1 });
-  const message = page.messages[0];
-  if (!message || message.id !== id || message.role !== 'dan' || !hasSession(message)) {
+  const message = await readAttachedOwnerMessage(request, AbortSignal.timeout(10_000));
+  if (!message || message.id !== id || !hasSession(message)) {
     throw new ToolRefusal(`A verified Dan message is required to confirm this ${operation}.`);
   }
   return message;
@@ -359,6 +385,8 @@ async function resolveCreateIssueProject(
   input: Record<string, unknown> & { project?: string },
   source: ConversationMessage,
 ): Promise<Project | undefined> {
+  // The PI agent picks the project itself; there is no owner message to match the name against.
+  if (isPiCall(request)) return input.project ? resolveProject(input.project, request.server.projectStore ?? null) : undefined;
   const pending = pendingProjectClarifications.get(request.server);
   const action = pending?.get(source.sessionId);
   if (action) {
@@ -544,15 +572,17 @@ async function stageIssueCreation(
   source: ConversationMessage,
   signal: AbortSignal,
   resolvedProject?: Project,
+  pi = false,
 ) {
   if (!/^[1-9]\d{0,18}$/u.test(source.id) || BigInt(source.id) > maxSqlBigInt) {
     throw new ToolRefusal('A verified Dan message is required to confirm this issue creation.');
   }
-  if (!resolvedProject && input.project === undefined && input.repository === undefined && requiresProjectSelector(source.text)) {
+  if (!pi && !resolvedProject && input.project === undefined && input.repository === undefined && requiresProjectSelector(source.text)) {
     throw new ToolRefusal('Which active project do you mean? I will not use Jarvis’s repository for a named project. No changes were made.');
   }
   const selectedProject = resolvedProject ?? (!input.repository && input.project
-    ? await resolveProjectForMessage(input.project, source.text, server.projectStore ?? null)
+    ? await (pi ? resolveProject(input.project, server.projectStore ?? null)
+      : resolveProjectForMessage(input.project, source.text, server.projectStore ?? null))
     : undefined);
   const preview = input.issueNumber === undefined ? await previewP11TaskCode({
     ...(selectedProject ? { project: selectedProject.id } : {}),
@@ -749,7 +779,7 @@ async function confirmIssueCreation(
         title: action.title,
         body: action.body,
         executor: action.executor,
-        ...(action.confirmation.proposal.sourceMessageId ? { originMessageId: action.confirmation.proposal.sourceMessageId } : {}),
+        ...(action.confirmation.proposal.sourceMessageId && !isPiWake(request) ? { originMessageId: action.confirmation.proposal.sourceMessageId } : {}),
         tasks: request.server.taskStore,
         ...(action.taskCode ? { expectedTaskCode: action.taskCode } : {}),
         expectedRepository: action.repository,
@@ -768,7 +798,7 @@ async function confirmIssueCreation(
           }
           await request.server.githubIssueClient!.createComment(action.repository, created.number, image, signal);
         } catch {
-          throw new ToolFailure(`Issue ${created.url} was created, but image publication or embedding could not be confirmed. Check the issue and attachment branch before retrying.`);
+          throw new ToolFailure(`Issue ${created.url} was created, but image publication or embedding could not be confirmed. Check the issue and attachment branch before retrying.`, { outcomeUnknown: true });
         }
       }
       return created;
@@ -779,12 +809,12 @@ async function confirmIssueCreation(
       throw new ToolRefusal(`${action.taskCode} was taken before confirmation; nothing was created. Draft the issue again to review the next available code.`);
     }
     if (error instanceof IssueCreationPartialError) {
-      throw new ToolFailure(`Issue ${error.issue.url} was created as ${error.taskCode}, but its ${error.executor} handoff could not be confirmed. Check the issue before retrying.`);
+      throw new ToolFailure(`Issue ${error.issue.url} was created as ${error.taskCode}, but its ${error.executor} handoff could not be confirmed. Check the issue before retrying.`, { outcomeUnknown: true });
     }
     if (error instanceof IssueWriteUncertainError) {
-      throw new ToolFailure('Could not confirm whether the issue was created. Check the repository before retrying.');
+      throw new ToolFailure('Could not confirm whether the issue was created. Check the repository before retrying.', { outcomeUnknown: true });
     }
-    throw new ToolFailure('The GitHub write could not be confirmed. Check the issue and attachment branch before retrying.');
+    throw new ToolFailure('The GitHub write could not be confirmed. Check the issue and attachment branch before retrying.', { outcomeUnknown: true });
   }
 }
 
@@ -807,7 +837,7 @@ function taskListFilters(input: TaskListInput): TaskListFilters {
   if (input.projectId !== undefined) assertSqlBigInt(input.projectId);
   if (input.createdAfter && input.createdBefore &&
     Date.parse(input.createdAfter) >= Date.parse(input.createdBefore)) {
-    throw new Error('Invalid task filters');
+    throw new ToolRefusal('The created-after time must be earlier than the created-before time.');
   }
   return {
     ...(input.projectId ? { projectId: input.projectId } : {}),
@@ -821,12 +851,17 @@ function taskListFilters(input: TaskListInput): TaskListFilters {
   };
 }
 
+/** A task row leaves out the request: it is the whole task prompt, often over 10 KB, and get_task returns it. */
+function withoutRequest(task: TaskRecord): Omit<TaskRecord, 'request'> {
+  return Object.fromEntries(Object.entries(task).filter(([key]) => key !== 'request')) as Omit<TaskRecord, 'request'>;
+}
+
 async function controlTask(
   taskId: string,
   action: 'steer' | 'pause' | 'resume' | 'cancel',
   request: import('fastify').FastifyRequest,
   message?: string,
-): Promise<TaskRecord> {
+): Promise<Omit<TaskRecord, 'request'>> {
   assertSqlBigInt(taskId);
   if (action === 'steer' && !message?.trim()) throw new Error('Invalid steering message');
   const controller = requireStore(request.server.taskController, 'Task controls');
@@ -842,7 +877,7 @@ async function controlTask(
   if (result.kind === 'invalid-transition') throw new ToolRefusal(result.reason ?? 'Task state does not allow this action.');
   if (result.kind === 'unavailable') throw new ToolFailure(result.reason ?? 'Task runtime is unavailable');
   if (result.kind === 'failed') throw new ToolFailure(result.reason ?? 'Task control could not be completed');
-  return result.task;
+  return withoutRequest(result.task);
 }
 
 async function executeStartIssue(request: FastifyRequest, issue: number, project?: string) {
@@ -903,11 +938,12 @@ export const factoryTools: readonly JarvisTool[] = [
         validateIssueDraft(draft.title, draft.body);
         const targetRepository = selectedProject?.repo ?? JARVIS_REPOSITORY;
         return await oncePerIssueInstruction(request.server, source, { repository: targetRepository, ...draft }, async () => {
-          const staged = await stageIssueCreation(request.server, draft, source, signal, selectedProject);
+          const staged = await stageIssueCreation(request.server, draft, source, signal, selectedProject, isPiCall(request));
           return confirmIssueCreation(request, staged.confirmationCode, signal, true);
-        });
+        }, { byDraft: isPiCall(request) });
       } catch (error) {
         if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
+        if (error instanceof IssueDraftValidationError) throw new ToolRefusal(error.message);
         throw new ToolFailure('The GitHub issue draft could not be prepared.');
       }
     },
@@ -933,51 +969,66 @@ export const factoryTools: readonly JarvisTool[] = [
       try {
         if (!input.attachmentIds?.length && input.publish !== 'public') {
           const source = await currentDanMessage(request, 'issue comment');
-          if (input.repository === undefined && input.project === undefined && requiresProjectSelector(source.text)) {
+          if (!isPiCall(request) && input.repository === undefined && input.project === undefined && requiresProjectSelector(source.text)) {
             throw new ToolRefusal('Which active project do you mean? I will not use Jarvis’s repository for a named project. No changes were made.');
           }
+          if (!input.text.trim()) throw new ToolRefusal('The comment has no words to post. Nothing was posted.');
           if (containsLikelySecret(input.text)) throw new ToolRefusal('I can’t send this comment; it may contain a secret or credential.');
           const selectedProject = !input.repository && input.project
-            ? await resolveProjectForMessage(input.project, source.text, request.server.projectStore ?? null)
+            ? await (isPiCall(request) ? resolveProject(input.project, request.server.projectStore ?? null)
+              : resolveProjectForMessage(input.project, source.text, request.server.projectStore ?? null))
             : undefined;
           const repository = input.repository ?? selectedProject?.repo ??
             await resolveRepository(undefined, request.server.projectStore ?? null);
           if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(repository)) {
             throw new ToolRefusal('That repository name is invalid.');
           }
-          const issuer = request.server.githubAppTokenIssuer;
-          if (!issuer?.readInstallationPermissions) throw new ToolFailure('I can’t verify my GitHub App permissions.');
-          let permissions: Readonly<Record<string, 'read' | 'write' | 'admin'>>;
-          try {
-            permissions = await issuer.readInstallationPermissions(repository);
-          } catch {
-            throw new ToolFailure('I couldn’t read my GitHub App permissions.');
-          }
-          if (permissions.issues !== 'write' && permissions.issues !== 'admin') {
-            throw new ToolRefusal('I can’t; my GitHub App lacks Issues: write.');
-          }
-          if (selectedProject) await revalidateProject(selectedProject.id, repository, request.server.projectStore ?? null);
-          const issue = await request.server.githubIssueClient?.readIssue(repository, input.issueNumber);
-          if (!issue || issue.isPullRequest) throw new ToolRefusal('I couldn’t find that GitHub issue.');
-          try {
-            if (selectedProject) await revalidateProject(selectedProject.id, repository, request.server.projectStore ?? null);
-            await request.server.githubIssueClient!.createComment(repository, input.issueNumber, input.text, signal);
-          } catch (error) {
-            if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
-            if (typeof error === 'object' && error !== null && 'status' in error && error.status === 403) {
+          const draft = { repository, issueNumber: input.issueNumber, text: input.text };
+          const marker = commentMarker(source, draft);
+          // The same instruction asking for the same comment again (a retry, a replay, a restart) is answered from the first
+          // attempt: from this process while it remembers it, and from the marker on the issue after that.
+          return await oncePerIssueInstruction(request.server, source, draft, async () => {
+            const issuer = request.server.githubAppTokenIssuer;
+            if (!issuer?.readInstallationPermissions) throw new ToolFailure('I can’t verify my GitHub App permissions.');
+            let permissions: Readonly<Record<string, 'read' | 'write' | 'admin'>>;
+            try {
+              permissions = await issuer.readInstallationPermissions(repository);
+            } catch {
+              throw new ToolFailure('I couldn’t read my GitHub App permissions.');
+            }
+            if (permissions.issues !== 'write' && permissions.issues !== 'admin') {
               throw new ToolRefusal('I can’t; my GitHub App lacks Issues: write.');
             }
-            throw new ToolFailure('I couldn’t post the GitHub issue comment.');
-          }
-          return { status: 'commented', number: input.issueNumber, url: issue.url };
+            if (selectedProject) await revalidateProject(selectedProject.id, repository, request.server.projectStore ?? null);
+            const issue = await request.server.githubIssueClient?.readIssue(repository, input.issueNumber);
+            if (!issue || issue.isPullRequest) throw new ToolRefusal('I couldn’t find that GitHub issue.');
+            if (await commentAlreadyPosted(request.server.githubIssueClient!, repository, input.issueNumber, marker)) {
+              return { status: 'commented', number: input.issueNumber, url: issue.url, alreadyPosted: true };
+            }
+            try {
+              if (selectedProject) await revalidateProject(selectedProject.id, repository, request.server.projectStore ?? null);
+              await request.server.githubIssueClient!.createComment(repository, input.issueNumber, input.text, signal, marker);
+            } catch (error) {
+              if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
+              const status = typeof error === 'object' && error !== null && 'status' in error ? error.status : undefined;
+              if (status === 403) throw new ToolRefusal('I can’t; my GitHub App lacks Issues: write.');
+              // A 4xx answer means nothing was posted. A 5xx, or no answer at all, can come after GitHub stored the comment; the next try looks first.
+              const refused = typeof status === 'number' && status < 500;
+              throw new ToolFailure(refused
+                ? 'I couldn’t post the GitHub issue comment.'
+                : 'I couldn’t confirm whether the GitHub issue comment was posted. Asking again checks the issue first, so it is not posted twice.',
+              refused ? {} : { outcomeUnknown: true });
+            }
+            return { status: 'commented', number: input.issueNumber, url: issue.url };
+          }, { byDraft: true, forgetFailures: true });
         }
         const source = await currentDanMessage(request, 'issue comment');
         return await oncePerIssueInstruction(request.server, source, input, async () => {
           const staged = await stageIssueCreation(request.server, {
             ...input, title: 'Issue comment', body: input.text,
-          }, source, signal);
+          }, source, signal, undefined, isPiCall(request));
           return confirmIssueCreation(request, staged.confirmationCode, signal, true);
-        });
+        }, { byDraft: isPiCall(request) });
       } catch (error) {
         if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
         throw new ToolRefusal('The issue comment is invalid, contains a secret, or could not be prepared.');
@@ -1025,31 +1076,40 @@ export const factoryTools: readonly JarvisTool[] = [
       additionalProperties: false,
     },
     execute: async (input, request, signal) => {
-      const message = await currentDanMessage(request);
+      const message = await currentDanMessage(request, 'issue start');
       const { project, issue } = input as StartIssueToolInput;
-      if (project === undefined && requiresProjectSelector(message.text)) {
+      const pi = isPiCall(request);
+      if (!pi && project === undefined && requiresProjectSelector(message.text)) {
         throw new ToolRefusal('Which active project do you mean? I will not use Jarvis’s repository for a named project. No task was created.');
       }
-      if (project !== undefined) {
-        await resolveProjectForMessage(project, message.text, request.server.projectStore ?? null);
-      }
       const selectedProject = project !== undefined
-        ? await resolveProjectForMessage(project, message.text, request.server.projectStore ?? null)
+        ? await (pi ? resolveProject(project, request.server.projectStore ?? null)
+          : resolveProjectForMessage(project, message.text, request.server.projectStore ?? null))
         : undefined;
       const repository = selectedProject?.repo ?? JARVIS_REPOSITORY;
       if (repository.toLowerCase() === JARVIS_REPOSITORY.toLowerCase()) {
-        const existing = await request.server.githubIssueClient?.readIssue(repository, issue);
-        if (!existing || existing.isPullRequest || existing.state !== 'open') {
-          throw new ToolRefusal('Only an open GitHub issue can be started.');
+        let staged: Awaited<ReturnType<typeof stageIssueCreation>>;
+        // Only the steps before any write are covered by "nothing was started"; confirming below can have written.
+        try {
+          const existing = await request.server.githubIssueClient?.readIssue(repository, issue);
+          if (!existing || existing.isPullRequest || existing.state !== 'open') {
+            throw new ToolRefusal('Only an open GitHub issue can be started.');
+          }
+          const ownProject = selectedProject ?? await resolveProject(JARVIS_REPOSITORY, request.server.projectStore ?? null);
+          if (await request.server.taskStore?.findActiveByIssue?.(ownProject.id, issue)) {
+            return await executeStartIssue(request, issue, ownProject.id);
+          }
+          staged = await stageIssueCreation(request.server, {
+            ...(selectedProject ? { project: selectedProject.id } : {}),
+            issueNumber: issue, startExisting: true, title: existing.title, body: existing.body ?? '',
+          }, message, signal, selectedProject, pi);
+        } catch (error) {
+          // The caller's own cancel is not an outage.
+          if (signal.aborted || error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
+          // A secret-like word or an empty or oversized text is a refusal with its reason, not an outage.
+          if (error instanceof IssueDraftValidationError) throw new ToolRefusal(error.message);
+          throw new ToolFailure('I couldn’t start that issue because GitHub or the task store did not answer. Nothing was started; try again shortly.');
         }
-        const ownProject = selectedProject ?? await resolveProject(JARVIS_REPOSITORY, request.server.projectStore ?? null);
-        if (await request.server.taskStore?.findActiveByIssue?.(ownProject.id, issue)) {
-          return executeStartIssue(request, issue, ownProject.id);
-        }
-        const staged = await stageIssueCreation(request.server, {
-          ...(selectedProject ? { project: selectedProject.id } : {}),
-          issueNumber: issue, startExisting: true, title: existing.title, body: existing.body ?? '',
-        }, message, signal, selectedProject);
         return confirmIssueCreation(request, staged.confirmationCode, signal, true);
       }
       return executeStartIssue(request, issue, project);
@@ -1057,7 +1117,7 @@ export const factoryTools: readonly JarvisTool[] = [
   },
   {
     name: 'list_projects',
-    description: 'List active Software Factory projects and their IDs for selecting a project.',
+    description: 'List active Software Factory projects and their IDs for selecting a project. Use when Dan asks which projects exist.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     reflexSafe: true,
     execute: async (_input, request) => {
@@ -1131,12 +1191,13 @@ export const factoryTools: readonly JarvisTool[] = [
     execute: async (input, request) => {
       const store = requireStore(request.server.taskStore, 'Task service');
       const filters = taskListFilters(input as TaskListInput);
-      return { tasks: await store.list(filters), limit: filters.limit, offset: filters.offset };
+      const tasks = (await store.list(filters)).map(withoutRequest);
+      return { tasks, limit: filters.limit, offset: filters.offset };
     },
   },
   {
     name: 'get_task',
-    description: 'Get a task and bounded event summaries without exposing event payloads.',
+    description: 'Get a task and bounded event summaries without exposing event payloads. Use when Dan asks how a worker or task is doing.',
     execution: { defaultEffect: 'read' },
     inputSchema: {
       type: 'object',
@@ -1162,7 +1223,7 @@ export const factoryTools: readonly JarvisTool[] = [
   },
   {
     name: 'list_releases',
-    description: 'List the recorded releases for an active Software Factory project.',
+    description: 'List the recorded releases for an active Software Factory project. Use for Factory release history. For the latest Jarvis iOS release, read PLAN.md with repo_read for the recorded TestFlight build and receipt.',
     inputSchema: {
       type: 'object',
       properties: { projectId: idSchema },
@@ -1182,7 +1243,7 @@ export const factoryTools: readonly JarvisTool[] = [
   },
   {
     name: 'get_release',
-    description: 'Get a recorded release and its linked workflow and deployment status.',
+    description: 'Get a recorded release and its linked workflow and deployment status. Use when Dan asks about one release or whether it is deployed.',
     inputSchema: {
       type: 'object',
       properties: { releaseId: idSchema },
@@ -1257,8 +1318,10 @@ export const factoryTools: readonly JarvisTool[] = [
         (typeof request.headers['x-jarvis-message-id'] === 'string'
           ? request.headers['x-jarvis-message-id']
           : undefined);
-      if (!originMessageId || !/^[1-9][0-9]{0,18}$/u.test(originMessageId) ||
-        BigInt(originMessageId) > 9_223_372_036_854_775_807n) {
+      // A wake has no conversation message: its task is a board task without an origin.
+      const wake = isPiWake(request);
+      if (!wake && (!originMessageId || !/^[1-9][0-9]{0,18}$/u.test(originMessageId) ||
+        BigInt(originMessageId) > 9_223_372_036_854_775_807n)) {
         throw new ToolRefusal('Task creation needs a valid conversation message.');
       }
       if (agent !== undefined && !isOption(agent, settingsOptions.projectAgents)) {
@@ -1290,19 +1353,19 @@ export const factoryTools: readonly JarvisTool[] = [
         projects: request.server.projectStore,
         tasks: store,
         github: request.server.githubIssueClient,
-        originMessageId,
+        ...(wake ? {} : { originMessageId: originMessageId! }),
         ...(agent ? { agent } : {}),
         ...(model ? { modelOverride: model } : {}),
         ...(reasoning ? { reasoningOverride: reasoning } : {}),
       }).catch((error: unknown) => {
         if (error instanceof LinkedIssueTaskCreationError) {
-          throw new ToolFailure(`GitHub issue #${error.issue.number} was created, but its Factory task could not be queued.`);
+          throw new ToolFailure(`GitHub issue #${error.issue.number} was created, but its Factory task could not be queued.`, { outcomeUnknown: true });
         }
         throw new ToolFailure('The GitHub issue or linked Factory task could not be created.');
       });
       if (!linked) throw new ToolRefusal('Active project not found.');
       if ('kind' in linked) {
-        throw new ToolFailure(`GitHub issue #${linked.issue.number} was created, but its Factory task could not be queued.`);
+        throw new ToolFailure(`GitHub issue #${linked.issue.number} was created, but its Factory task could not be queued.`, { outcomeUnknown: true });
       }
       return {
         task: { id: linked.task.id, title: linked.task.title, state: linked.task.state, agent: linked.task.agent },
@@ -1312,7 +1375,7 @@ export const factoryTools: readonly JarvisTool[] = [
   },
   {
     name: 'set_task_model',
-    description: 'Set the coding agent, model, or reasoning for a Ready task; running tasks are not changed.',
+    description: 'Set the coding agent, model, or reasoning for a Ready task; running tasks are not changed. Use when Dan asks to change a task’s model or agent.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1402,7 +1465,7 @@ export const factoryTools: readonly JarvisTool[] = [
   },
   {
     name: 'steer_task',
-    description: 'Send a correction to the current turn of a running task.',
+    description: 'Send a correction to the current turn of a running task. Use when Dan wants to redirect a running worker.',
     inputSchema: {
       type: 'object',
       properties: {

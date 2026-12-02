@@ -50,7 +50,7 @@ struct JarvisLockScreenTasksPreview: View {
                         startedAt: startedAt,
                         language: language
                     )
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
+                    .jarvisGlassSurface(cornerRadius: 28)
 
                     approvalNotification
                 }
@@ -90,7 +90,7 @@ struct JarvisLockScreenTasksPreview: View {
                 Text(JarvisApprovalLocalization.string(.decline, language: language))
             }
             .font(.body.weight(.medium))
-            .foregroundStyle(.orange)
+            .foregroundStyle(JarvisDesignTokens.primaryAccent)
             .padding(.top, 10)
             .overlay(alignment: .top) {
                 Rectangle()
@@ -99,6 +99,6 @@ struct JarvisLockScreenTasksPreview: View {
             }
         }
         .padding(16)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
+        .jarvisGlassSurface(cornerRadius: 28)
     }
 }

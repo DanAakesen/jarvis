@@ -1,0 +1,44 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+
+export const draftRevisionSchema = { type: 'integer', minimum: 0, maximum: 2_147_483_646 } as const;
+
+// Fastify normally coerces a JSON null to 0 or an empty string. Both are meaningful draft values.
+export function rejectCoercedDraftRevision(request: FastifyRequest, reply: FastifyReply) {
+  const body = request.body;
+  if (body && typeof body === 'object' && 'draftRevision' in body && typeof body.draftRevision !== 'number') {
+    return reply.code(400).send({ error: 'Invalid submitted draft revision.' });
+  }
+}
+
+export function draftOwner(request: FastifyRequest): string | undefined {
+  const owner = request.principal?.objectId;
+  return owner?.toLowerCase() === request.server.ownerObjectId.toLowerCase() ? owner : undefined;
+}
+
+export function registerConversationDraftRoutes(app: FastifyInstance): void {
+  app.get('/conversation/draft', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const owner = draftOwner(request);
+    if (!owner) return reply.code(403).send({ error: 'Only the owner can read a chat draft.' });
+    if (!app.conversationStore?.readDraft) return reply.code(503).send({ error: 'Chat draft storage unavailable.' });
+    return app.conversationStore.readDraft(owner);
+  });
+  app.put<{ Body: { expectedRevision: number; text: string } }>('/conversation/draft', {
+    preValidation: async (request, reply) => {
+      if (typeof request.body?.expectedRevision !== 'number' || typeof request.body?.text !== 'string') {
+        return reply.code(400).send({ error: 'A draft needs text and a numeric revision.' });
+      }
+    },
+    schema: { body: {
+      type: 'object', additionalProperties: false, required: ['expectedRevision', 'text'],
+      properties: { expectedRevision: draftRevisionSchema, text: { type: 'string', maxLength: 20_000 } },
+    } },
+  }, async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const owner = draftOwner(request);
+    if (!owner) return reply.code(403).send({ error: 'Only the owner can change a chat draft.' });
+    if (!app.conversationStore?.writeDraft) return reply.code(503).send({ error: 'Chat draft storage unavailable.' });
+    const result = await app.conversationStore.writeDraft(owner, request.body.text, request.body.expectedRevision);
+    return reply.code(result.applied ? 200 : 409).send(result.draft);
+  });
+}

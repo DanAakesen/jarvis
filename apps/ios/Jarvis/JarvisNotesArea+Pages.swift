@@ -15,35 +15,38 @@ extension JarvisNotesArea {
 
     // MARK: Notes
 
-    private func summary(for path: String) -> VaultNoteSummary {
-        if let node = graph?.nodes.first(where: { $0.path == path }) {
-            return VaultNoteSummary(
-                path: node.path, title: node.title, folder: node.folder, directory: node.directory, updatedAt: node.updatedAt
-            )
-        }
-        let directory = path.split(separator: "/").dropLast().joined(separator: "/")
-        return VaultNoteSummary(
-            path: path, title: JarvisNoteTitle.fileTitle(path: path),
-            folder: directory.split(separator: "/").first.map(String.init) ?? "", directory: directory, updatedAt: ""
-        )
-    }
-
     /// Pins inside the folder being browsed; at the vault root every pin shows.
-    var scopedPinnedNotes: [VaultNoteSummary] {
-        pinnedPaths
-            .filter { selectedFolder.isEmpty || $0.hasPrefix(selectedFolder + "/") }
-            .map(summary(for:))
+    private var scopedPinnedPaths: [String] {
+        pinnedPaths.filter { selectedFolder.isEmpty || $0.hasPrefix(selectedFolder + "/") }
     }
 
-    var pinnedItems: [JarvisPinnedItem] {
-        pinnedPaths.map {
-            let note = summary(for: $0)
-            return JarvisPinnedItem(path: note.path, title: note.title, location: JarvisNoteTitle.location(path: note.path))
+    var pinnedItems: [JarvisReorderItem] {
+        pinnedPaths.map { path in
+            guard let note = pinnedSummaries[path] else {
+                return JarvisReorderItem(path: path, title: path, location: "")
+            }
+            return JarvisReorderItem(path: path, title: note.title, location: JarvisNoteTitle.location(path: path))
         }
     }
 
-    private var childFolders: [VaultFolderNode] {
-        JarvisNotesPresentation.childFolders(in: selectedFolder, paths: tree?.directories ?? [])
+    var taskPinItems: [JarvisReorderItem] {
+        let tasks = Dictionary((taskList?.items ?? []).map { ($0.pinKey, $0) }, uniquingKeysWith: { first, _ in first })
+        return pinnedTaskIDs.compactMap { key in
+            guard let task = tasks[key] else { return nil }
+            return JarvisReorderItem(path: key, title: JarvisTaskTitle.plain(task.text), location: JarvisNoteTitle.fileTitle(path: task.path))
+        }
+    }
+
+    /// Manual sort lists the folders in the owner's order; every other sort keeps them alphabetical.
+    var childFolders: [VaultFolderNode] {
+        let folders = JarvisNotesPresentation.childFolders(in: selectedFolder, paths: tree?.directories ?? [])
+        return noteSort == .manual ? folderOrder.ordered(folders, in: selectedFolder) : folders
+    }
+
+    var folderItems: [JarvisReorderItem] {
+        let location = selectedFolder.isEmpty ? copy.vaultRoot : selectedFolder.replacingOccurrences(of: "/", with: " / ")
+        let folders = JarvisNotesPresentation.childFolders(in: selectedFolder, paths: tree?.directories ?? [])
+        return folderOrder.ordered(folders, in: selectedFolder).map { JarvisReorderItem(path: $0.path, title: $0.name, location: location) }
     }
 
     private var listedNotes: [VaultNoteSummary] {
@@ -59,7 +62,8 @@ extension JarvisNotesArea {
     }
 
     private var notesPage: some View {
-        let pinned = scopedPinnedNotes
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: libraryTypeSize.isAccessibilitySize ? 1 : 2)
+        let pinned = scopedPinnedPaths
         let folders = childFolders
         let notes = listedNotes
         let isLoadingNotes = directoryNotes[selectedFolder] == nil && !failedReads.contains(.directory)
@@ -71,21 +75,40 @@ extension JarvisNotesArea {
                 }
                 if !pinned.isEmpty {
                     sectionHeader(copy.pinned)
-                    ForEach(pinned) { note in
-                        noteRow(note, first: note.id == pinned.first?.id, last: note.id == pinned.last?.id)
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(pinned, id: \.self) { path in
+                            if let note = pinnedSummaries[path] {
+                                noteRow(note, first: true, last: true, tile: true)
+                            } else {
+                                unresolvedPinTile(path)
+                            }
+                        }
                     }
+                }
+                if selectedFolder.isEmpty, !preferences.current.recentVisits.isEmpty {
+                    DisclosureGroup("Recently opened") {
+                        ForEach(preferences.current.recentVisits, id: \.path) { visit in
+                            JarvisDetailRow(title: pinnedSummaries[visit.path]?.title ?? JarvisNoteTitle.fileTitle(path: visit.path),
+                                            subtitle: JarvisNoteTitle.location(path: visit.path), identifier: "recent." + visit.path) {
+                                Task { await openNote(path: visit.path) }
+                            }
+                        }
+                    }
+                    .padding().jarvisDashboardSurface()
                 }
                 if !folders.isEmpty {
                     sectionHeader(copy[.folders])
-                    ForEach(folders) { folder in
-                        folderRow(folder, first: folder.id == folders.first?.id, last: folder.id == folders.last?.id)
-                    }
+                    LazyVGrid(columns: columns, spacing: 0) {
+                        ForEach(folders) { folder in folderRow(folder) }
+                    }.padding(.vertical, 4).jarvisDashboardSurface()
                 }
                 if !notes.isEmpty {
                     sectionHeader(copy.notes)
-                    ForEach(notes) { note in
-                        noteRow(note, first: note.id == notes.first?.id, last: note.id == notes.last?.id)
-                    }
+                    LazyVStack(spacing: 0) {
+                        ForEach(notes) { note in
+                            noteRow(note, first: note.id == notes.first?.id, last: note.id == notes.last?.id, grouped: true)
+                        }
+                    }.jarvisDashboardSurface()
                 }
                 if isLoadingNotes && loadError == nil {
                     JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, 24).frame(maxWidth: .infinity)
@@ -114,10 +137,37 @@ extension JarvisNotesArea {
         JarvisHairline().padding(.leading, 52).opacity(last ? 0 : 1)
     }
 
-    func noteRow(_ note: VaultNoteSummary, first: Bool, last: Bool) -> some View {
+    private func unresolvedPinTile(_ path: String) -> some View {
+        let location = JarvisNoteTitle.location(path: path)
+        return JarvisPinnedNoteTile(title: JarvisNoteTitle.fileTitle(path: path),
+                                    location: location.isEmpty ? copy.vaultRoot : location,
+                                    opening: openingNotePaths.contains(path), showsPin: false)
+        .overlay(alignment: .topTrailing) {
+            Button {
+                Task { await setPinned(path, pinned: false) }
+            } label: {
+                Image(systemName: "pin.slash")
+                    .font(.caption)
+                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(copy.unpin)
+            .accessibilityIdentifier("notes.unpin.\(path)")
+        }
+        .jarvisDashboardSurface()
+        .contentShape(Rectangle())
+        .jarvisPinnedNoteMenu(copy: copy,
+            onUnpin: { Task { await setPinned(path, pinned: false) } },
+            onDelete: { Task { await requestDeleteNote(path: path, title: path) } })
+        .disabled(openingNotePaths.contains(path))
+    }
+
+    @ViewBuilder func noteRow(_ note: VaultNoteSummary, first: Bool, last: Bool, tile: Bool = false, grouped: Bool = false) -> some View {
         let isPinned = pinnedPaths.contains(note.path)
         let location = JarvisNoteTitle.location(path: note.path)
-        return JarvisPinDeleteSwipeRow(
+        let row = JarvisPinDeleteSwipeRow(
             title: note.title,
             accessibilityValue: [location.isEmpty ? copy.vaultRoot : location, isPinned ? copy.pinned : ""]
                 .filter { !$0.isEmpty }.joined(separator: ", "),
@@ -125,60 +175,68 @@ extension JarvisNotesArea {
             pinTitle: isPinned ? copy.unpin : copy.pin,
             pinImage: isPinned ? "pin.slash" : "pin",
             deleteTitle: copy[.deleteNote],
+            isPinned: isPinned,
             isDisabled: openingNotePaths.contains(note.path),
             onOpen: { Task { await openNote(path: note.path) } },
             onPin: { Task { await setPinned(note.path, pinned: !isPinned) } },
             onDelete: { Task { await requestDeleteNote(path: note.path, title: note.title) } }
         ) {
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
-                if openingNotePaths.contains(note.path) {
-                    JarvisLoadingView(size: .inline)
-                        .frame(width: JarvisDesignTokens.notesIconSize + 6, height: JarvisDesignTokens.notesIconSize + 6)
-                } else {
-                    Image(systemName: "doc.text")
-                        .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
-                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                        .frame(width: JarvisDesignTokens.notesIconSize + 6)
+            if tile {
+                JarvisPinnedNoteTile(title: note.title, location: location.isEmpty ? copy.vaultRoot : location,
+                                     opening: openingNotePaths.contains(note.path))
+            } else {
+                HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+                    if openingNotePaths.contains(note.path) {
+                        JarvisLoadingView(size: .inline)
+                            .frame(width: JarvisDesignTokens.notesIconSize + 6, height: JarvisDesignTokens.notesIconSize + 6)
+                    } else {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
+                            .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                            .frame(width: JarvisDesignTokens.notesIconSize + 6)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(note.title).font(.headline).lineLimit(2).foregroundStyle(.primary)
+                        Text(location.isEmpty ? copy.vaultRoot : location)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: isPinned ? "pin.fill" : "chevron.right")
+                        .font(isPinned ? .body : .footnote.weight(.semibold))
+                        .foregroundStyle(isPinned ? JarvisDesignTokens.primaryAccent : Color.secondary.opacity(0.7))
+                        .accessibilityHidden(true)
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(note.title).font(.headline).lineLimit(2).foregroundStyle(.primary)
-                    Text(location.isEmpty ? copy.vaultRoot : location)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: isPinned ? "pin.fill" : "chevron.right")
-                    .font(isPinned ? .body : .footnote.weight(.semibold))
-                    .foregroundStyle(isPinned ? JarvisDesignTokens.primaryAccent : Color.secondary.opacity(0.7))
-                    .accessibilityHidden(true)
+                .frame(minHeight: JarvisDesignTokens.notesRowMinimumHeight - 20)
+                .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
+                .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+                .overlay(alignment: .bottom) { rowDivider(last) }
             }
-            .frame(minHeight: JarvisDesignTokens.notesRowMinimumHeight - 20)
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
-            .overlay(alignment: .bottom) { rowDivider(last) }
         }
-        .jarvisLazyRowSurface(first: first, last: last)
+        if tile {
+            row.jarvisDashboardSurface()
+                .jarvisPinnedNoteMenu(copy: copy,
+                    onUnpin: { Task { await setPinned(note.path, pinned: false) } },
+                    onDelete: { Task { await requestDeleteNote(path: note.path, title: note.title) } })
+                .disabled(openingNotePaths.contains(note.path))
+        } else if grouped { row }
+        else { row.jarvisLazyRowSurface(first: first, last: last) }
     }
 
-    private func folderRow(_ folder: VaultFolderNode, first: Bool, last: Bool) -> some View {
+    private func folderRow(_ folder: VaultFolderNode) -> some View {
         JarvisRowButton(identifier: "notes.folder.\(folder.path)", action: { navigateToFolder(folder.path) }) {
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            HStack(spacing: 8) {
                 Image(systemName: "folder")
                     .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                     .foregroundStyle(JarvisNotesFolderPalette.color(folder.path))
                     .frame(width: JarvisDesignTokens.notesIconSize + 6)
                     .accessibilityHidden(true)
-                Text(folder.name).font(.headline).foregroundStyle(.primary).lineLimit(2)
+                Text(folder.name).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2).layoutPriority(1)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(Color.secondary.opacity(0.7))
-                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
+            .padding(.horizontal, 10)
             .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset - 2)
-            .overlay(alignment: .bottom) { rowDivider(last) }
+            .frame(minHeight: 44)
         }
-        .jarvisLazyRowSurface(first: first, last: last)
     }
 
     // MARK: Tasks
@@ -244,6 +302,7 @@ extension JarvisNotesArea {
             pinTitle: pinnedTaskIDs.contains(task.pinKey) ? copy.unpin : copy.pin,
             pinImage: pinnedTaskIDs.contains(task.pinKey) ? "pin.slash" : "pin",
             deleteTitle: copy[.deleteTask],
+            isPinned: pinnedTaskIDs.contains(task.pinKey),
             isDisabled: isBusy,
             extraActionTitle: task.done ? nil : copy.complete,
             onExtra: { Task { await completeTask(task) } },
@@ -280,13 +339,15 @@ extension JarvisNotesArea {
                             graph: scoped,
                             copy: copy,
                             onOpen: { node in await openNote(path: node.path) },
-                            searchMatches: Set(graphSearch?.hits.map(\.nodeId) ?? [])
+                            onShowList: { sheet = .graphList },
+                            searchMatches: Set(graphSearch?.hits.map(\.nodeId) ?? []),
+                            recenterToken: graphResetVersion
                         )
-                        .id(graphResetVersion)
                         if isSearching, let hits = graphSearch?.hits, !hits.isEmpty { graphSearchRows(hits) }
                     }
                     .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-                    .padding(.bottom, JarvisDesignTokens.notesSectionSpacing)
+                    // The dock's own top padding is the gap, so the results sit as far above the dock's first row as
+                    // its two rows sit apart.
                 }
             } else if failedReads.contains(.graph) {
                 stateView(
@@ -324,8 +385,10 @@ extension JarvisNotesArea {
                     }
                 }
             }
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+            .jarvisRowSurface(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
         }
+        // Few results sit against the dock, not at the top of the 220 pt window.
+        .defaultScrollAnchor(.bottom, for: .alignment)
         .frame(maxHeight: 220)
     }
 
@@ -445,5 +508,30 @@ extension JarvisNotesArea {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .accessibilityElement(children: .contain)
+    }
+}
+
+struct JarvisPinnedNoteTile: View {
+    let title: String
+    let location: String
+    let opening: Bool
+    var showsPin = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: opening ? "hourglass" : "doc.text")
+                Spacer()
+                if showsPin { Image(systemName: "pin.fill").font(.caption) }
+            }.foregroundStyle(JarvisDesignTokens.primaryAccent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(2, reservesSpace: true)
+                    .truncationMode(.tail)
+                Text(location)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }.padding(12).frame(maxWidth: .infinity, minHeight: 85, alignment: .topLeading)
     }
 }

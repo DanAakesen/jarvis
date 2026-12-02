@@ -46,18 +46,21 @@ enum JarvisNotesPreview {
 private actor JarvisNotesPreviewTransport: HTTPTransport {
     private struct Note {
         let path: String
-        let title: String
         var content: String
         var sha = String(repeating: "a", count: 40)
+        var title: String { JarvisNoteTitle.title(content: content, path: path) }
         var directory: String { path.split(separator: "/").dropLast().joined(separator: "/") }
         var folder: String { directory.split(separator: "/").first.map(String.init) ?? "" }
     }
     private var notes: [Note] = [
-        Note(path: "welcome.md", title: "Welcome — synthetic", content: "# Welcome\n\nSynthetic root note."),
-        Note(path: "Work/Projects/release.md", title: "Release plan — synthetic", content: "# Release plan\n\nSynthetic project note. See [[weekend]].\n"),
-        Note(path: "Personal/weekend.md", title: "Weekend — synthetic", content: "---\ntags: [synthetic]\n---\n# Weekend\n\nKeep decisions and next steps together.\n\n## Plan\n\n- [ ] Check the list\n- [ ] Plan the day\n\nSee also [[release]].\n"),
+        Note(path: "welcome.md", content: "Synthetic root note with no title heading."),
+        Note(path: "Work/Projects/release.md", content: "# Release plan\n\nSynthetic project note. See [[weekend]].\n"),
+        Note(path: "Personal/weekend.md", content: "---\ntags: [synthetic]\n---\n# Weekend\n\nKeep decisions and next steps together.\n\n## Plan\n\n- [ ] Check the list\n- [ ] Plan the day\n\nSee also [[release]].\n"),
     ]
     private var inventory = ["Work", "Work/Projects", "Personal", "Attachments/Scans"]
+    private var preferences = JarvisNotesPreferences()
+    private var preferenceSequences: [UUID: Int] = [:]
+    private var folderOrder: [String: [String]] = [:]
     private let timestamp = "2026-11-05T09:00:00Z"
     private var readCounts: [String: Int] = [:]
     private var conflictApplied = false
@@ -73,7 +76,7 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
             // Synthetic inventory: exercise a real, growing library without owner data or network writes.
             notes += (0..<1_000).map { index in
                 let name = String(format: "note-%04d", index)
-                return Note(path: "Personal/\(name).md", title: "Synthetic library note \(index)",
+                return Note(path: "Personal/\(name).md",
                             content: "# Synthetic library note \(index)\n\nNavigation regression fixture.")
             }
         }
@@ -124,19 +127,45 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
         let query = Dictionary((URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, last in last })
         let body = request.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         switch (request.method, request.url.path) {
+        case (.get, "/api/notes/preferences"):
+            return HTTPResponse(statusCode: 200, body: try JSONEncoder().encode(preferences))
+        case (.patch, "/api/notes/preferences"):
+            struct Changes: Decodable { let clientId: UUID; let sequence: Int; let operations: [NotePreferenceChange] }
+            let change = try JSONDecoder().decode(Changes.self, from: request.body ?? Data())
+            if change.sequence > preferenceSequences[change.clientId, default: 0] {
+                for operation in change.operations { preferences.apply(operation) }
+                preferenceSequences[change.clientId] = change.sequence
+            }
+            var receipt = preferences
+            receipt.appliedSequence = change.sequence
+            return HTTPResponse(statusCode: 200, body: try JSONEncoder().encode(receipt))
         case (.get, "/api/notes/tree"):
             return try json(["directories": inventory, "rootNoteCount": notes.filter { $0.directory.isEmpty }.count,
                              "truncated": false, "updatedAt": timestamp])
+        case (.get, "/api/notes/folder-order"):
+            return try json(["orders": folderOrder.map { ["parent": $0.key, "folders": $0.value] }])
+        case (.put, "/api/notes/folder-order"):
+            guard let parent = body["parent"] as? String, let folders = body["folders"] as? [String],
+                  JarvisFolderOrder.isValid(folders, in: parent) else {
+                return try json(["error": "Synthetic folder order refused"], status: 400)
+            }
+            folderOrder[parent] = folders.isEmpty ? nil : folders
+            return try json(["parent": parent, "folders": folders])
         case (.get, "/api/notes"):
-            let matches = notes.filter {
+            var matches = notes.filter {
                 if let directory = query["directory"] { return $0.directory == directory }
                 if let folder = query["folder"] { return $0.folder == folder }
                 return true
             }
+            // Every fixture note has the same timestamp.
+            if query["sort"] == "updated" { matches.sort { $0.path < $1.path } }
             let offset = Int(query["offset"] ?? "0") ?? 0
             let limit = Int(query["limit"] ?? "50") ?? 50
             return try json(["notes": matches.dropFirst(max(0, offset)).prefix(max(0, limit)).map(summary),
                              "limit": limit, "offset": offset, "hasMore": offset + limit < matches.count])
+        case (.post, "/api/notes/summaries"):
+            let paths = Set(body["paths"] as? [String] ?? [])
+            return try json(["notes": notes.filter { paths.contains($0.path) }.map(summary)])
         case (.post, "/api/notes/folders"):
             guard let path = body["path"] as? String, !path.isEmpty, JarvisNotesLogic.validFolder(path),
                   !inventory.contains(where: { $0 == path || $0.hasPrefix(path + "/") }) else {
@@ -152,8 +181,7 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
                   JarvisNotesLogic.validNotePath(path), !notes.contains(where: { $0.path == path }) else {
                 return try json(["error": "Synthetic note conflict"], status: 409)
             }
-            let title = path.split(separator: "/").last.map(String.init)?.replacingOccurrences(of: ".md", with: "") ?? path
-            let note = Note(path: path, title: title, content: content)
+            let note = Note(path: path, content: content)
             notes.append(note)
             if !note.directory.isEmpty, !inventory.contains(note.directory) { inventory.append(note.directory) }
             return try json(["path": path, "commit": String(repeating: "b", count: 40), "url": noteURL(path)])
@@ -214,6 +242,20 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
                 "line": tasks.count + 1, "heading": NSNull(), "version": String(repeating: "a", count: 64)]
             tasks.append(item)
             return try json(item.merging(["commit": String(repeating: "b", count: 40)]) { _, new in new })
+        case (.put, "/api/vault/tasks"):
+            guard let index = tasks.firstIndex(where: { ($0["path"] as? String) == (body["path"] as? String) && ($0["line"] as? Int) == (body["line"] as? Int) }),
+                  tasks[index]["version"] as? String == body["version"] as? String,
+                  tasks[index]["text"] as? String == body["text"] as? String else {
+                return try json(["error": "Synthetic task conflict"], status: 409)
+            }
+            tasks[index]["text"] = body["newText"]
+            tasks[index]["dueDate"] = body["due"]
+            tasks[index]["dueTime"] = body["time"]
+            tasks[index]["priority"] = body["priority"]
+            if let scope = body["scope"] { tasks[index]["scope"] = scope }
+            tasks[index]["version"] = tasks[index]["version"] as? String == String(repeating: "b", count: 64)
+                ? String(repeating: "c", count: 64) : String(repeating: "b", count: 64)
+            return try json(tasks[index].merging(["commit": String(repeating: "b", count: 40)]) { _, new in new })
         case (.patch, "/api/vault/tasks"):
             guard let index = tasks.firstIndex(where: { ($0["path"] as? String) == (body["path"] as? String) && ($0["line"] as? Int) == (body["line"] as? Int) }) else {
                 return try json(["error": "Synthetic task conflict"], status: 409)

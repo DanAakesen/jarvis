@@ -3,20 +3,75 @@ import SwiftUI
 
 /// Watch-specific equivalents of the iOS shared controls; UIKit-backed controls cannot link into watchOS.
 enum WatchStyle {
-    static let amber = Color(red: 1, green: 180 / 255, blue: 92 / 255)
-    static let stone = Color(red: 201 / 255, green: 191 / 255, blue: 174 / 255)
+    static var accent: Color { JarvisPalette.shared.primaryDarkColor }
+    static var secondaryAccent: Color { JarvisPalette.shared.secondaryDarkColor }
+    static let cardRadius: CGFloat = 16
+    static let cardInset: CGFloat = 9
+    static let controlHeight: CGFloat = 44
     static let surface = Color(white: 0.10)
 }
-struct WatchSurface: ViewModifier {
-    var radius: CGFloat = 22
+/// Neutral dark smoked glass for floating Watch controls. Reduce Transparency swaps the blur for a solid fill.
+struct WatchGlass<S: Shape>: ViewModifier {
+    var shape: S
     func body(content: Content) -> some View {
         content.background {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(LinearGradient(colors: [Color(white: 0.18), .black], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay {
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .stroke(LinearGradient(colors: [WatchStyle.amber.opacity(0.65), .white.opacity(0.12), .clear], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.7)
+            JarvisMaterialSurface(in: shape, style: .control, tint: .black.opacity(0.40), solid: WatchStyle.surface)
+        }
+    }
+}
+extension View {
+    func watchGlass<S: Shape>(in shape: S) -> some View { modifier(WatchGlass(shape: shape)) }
+}
+/// Round glass icon button with an accent symbol and a native-size hit target.
+struct WatchIconButton: View {
+    var systemName: String
+    var label: String
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName).font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(WatchStyle.accent)
+                .frame(width: WatchStyle.controlHeight, height: WatchStyle.controlHeight).watchGlass(in: Circle()).contentShape(Circle())
+        }.buttonStyle(.plain).accessibilityLabel(label)
+    }
+}
+/// Glass capsule button with an icon and a label; the label drops out at accessibility text sizes so the icon keeps a native hit target.
+struct WatchLabelledButton: View {
+    var title: String
+    var systemName: String
+    var tint: Color?
+    var action: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemName).font(.system(size: 16, weight: .semibold))
+                if !typeSize.isAccessibilitySize {
+                    Text(title).font(.system(.footnote, design: .rounded, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
                 }
+            }
+            .foregroundStyle(tint ?? WatchStyle.accent)
+            .frame(maxWidth: .infinity, minHeight: WatchStyle.controlHeight).watchGlass(in: Capsule()).contentShape(Capsule())
+        }.buttonStyle(.plain).accessibilityLabel(title)
+    }
+}
+/// Soft black scrim that keeps floating controls readable over scrolling text; solid when transparency is reduced.
+struct WatchEdgeFade: View {
+    var edge: VerticalEdge
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var body: some View {
+        LinearGradient(colors: [.black.opacity(reduceTransparency ? 1 : 0), .black.opacity(reduceTransparency ? 1 : 0.88)],
+                       startPoint: edge == .bottom ? .top : .bottom, endPoint: edge == .bottom ? .bottom : .top)
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+struct WatchSurface: ViewModifier {
+    var radius: CGFloat = WatchStyle.cardRadius
+    func body(content: Content) -> some View {
+        content.background {
+            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: radius, style: .continuous),
+                                  style: .card, tint: WatchStyle.surface,
+                                  solid: WatchStyle.surface)
         }
     }
 }
@@ -34,7 +89,7 @@ struct WatchOrb: View {
     }
 }
 struct WatchGlyph: View {
-    enum Kind { case voice, dictate, tasks, factory, logLift }
+    enum Kind { case voice, dictate, chat, tasks, factory, logLift }
     var kind: Kind
     var body: some View {
         Group {
@@ -46,6 +101,7 @@ struct WatchGlyph: View {
                     Image(systemName: "mic.fill").resizable().scaledToFit().frame(width: 12)
                     WatchMiniWave()
                 }
+            case .chat: Image(systemName: "ellipsis.bubble").resizable().scaledToFit()
             case .tasks: Image(systemName: "checklist").resizable().scaledToFit()
             case .factory: Image(systemName: "chevron.left.forwardslash.chevron.right").resizable().scaledToFit()
             case .logLift:
@@ -54,7 +110,7 @@ struct WatchGlyph: View {
                     Image(systemName: "dumbbell.fill").font(.system(size: 18, weight: .semibold))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }.foregroundStyle(WatchStyle.amber).accessibilityHidden(true)
+        }.foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
     }
 }
 struct JarvisWatchAction: View {
@@ -67,7 +123,7 @@ struct JarvisWatchAction: View {
                 WatchGlyph(kind: kind).frame(width: 34, height: 26)
                 Text(title).font(.system(.body, design: .rounded, weight: .semibold))
                 Spacer(minLength: 0)
-            }.padding(.horizontal, 14).frame(minHeight: 46).modifier(WatchSurface())
+            }.padding(.horizontal, 14).frame(minHeight: WatchStyle.controlHeight).modifier(WatchSurface())
         }.buttonStyle(.plain).accessibilityLabel(title)
     }
 }
@@ -76,7 +132,6 @@ struct JarvisWatchAction: View {
 struct WatchLogLiftComplicationView: View {
     var body: some View {
         WatchGlyph(kind: .logLift).padding(5).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .modifier(WatchSurface(radius: 50)).clipShape(Circle())
             .accessibilityElement(children: .ignore).accessibilityLabel("Log lift")
     }
 }
@@ -87,8 +142,8 @@ struct WatchPrimaryAction: View {
     var body: some View {
         Button(action: action) {
             Text(title).font(.system(.body, design: .rounded, weight: .semibold))
-                .frame(maxWidth: .infinity, minHeight: 44)
-        }.buttonStyle(.borderedProminent).tint(WatchStyle.amber).foregroundStyle(.black)
+                .frame(maxWidth: .infinity, minHeight: WatchStyle.controlHeight)
+        }.buttonStyle(.borderedProminent).tint(WatchStyle.accent).foregroundStyle(.black)
     }
 }
 

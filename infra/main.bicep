@@ -24,6 +24,10 @@ param foundryCopilotDefinitionSha256 string = ''
 @description('Receipt from an exact-target complete-policy canary. Empty keeps Copilot unavailable.')
 param foundryCopilotPolicyCompatibility string = ''
 
+@description('PI backend configuration captured from the existing app by the deploy workflow. Secure values are restored in Bicep so an ordinary revision cannot remove PI.')
+@secure()
+param piAgentConfiguration object
+
 @description('The non-secret GitHub App ID used by the backend to mint installation tokens.')
 param githubAppId string = ''
 
@@ -36,21 +40,38 @@ param nativePushEnabled bool = false
 @description('Loose Ends inbox tools, capture endpoint and MCP server. Owner switch-on; apply migrations 0081 to 0085 first (docs/inbox-loop/acceptance.md).')
 param inboxEnabled bool = false
 
-@description('Loose Ends follow-up nudges, daily missed-capture audit and weekly review inside the proactive slots. Needs inboxEnabled and proactive checks.')
+@description('Loose Ends follow-up nudges, daily missed-capture audit and weekly review at eligible Background PI slots. Requires inboxEnabled and proactive checks.')
 param inboxNudgesEnabled bool = false
 
 @description('The public client ID reserved for Dan’s local PC bridge. Empty disables bridge sign-in.')
 param pcBridgeClientId string = ''
 
-@description('Client ID of the Entra app that guards the read-only Azure MCP server of the PI agent (created by infra/setup-azure-mcp.ps1). Empty leaves the server out.')
+@description('Client ID of the Entra app that guards the Azure MCP server of the PI agent (created by infra/setup-azure-mcp.ps1). Empty leaves the server out.')
 param azureMcpClientId string = ''
 
-@description('Azure MCP Server image. Pinned, so an update is a reviewed change. The server is started read-only.')
+@description('Azure MCP Server image. Pinned, so an update is a reviewed change.')
 param azureMcpImage string = 'mcr.microsoft.com/azure-sdk/azure-mcp:3.0.0'
 
-@description('Azure MCP namespaces to expose; the server advises at most three.')
-@maxLength(3)
-param azureMcpNamespaces array = ['group', 'monitor', 'containerapps']
+// Exact Azure MCP 3.0.0 tools exposed by the Jarvis server. Keep this list reviewed against the pinned image.
+var azureMcpTools = [
+  'subscription_list'
+  'group_list'
+  'group_resource_list'
+  'containerapps_list'
+  'storage_account_get'
+  'storage_blob_container_get'
+  'storage_blob_get'
+  'storage_blob_container_create'
+  'monitor_metrics_query'
+  'monitor_metrics_batchquery'
+  'monitor_metrics_definitions'
+  'resourcehealth_availability-status_get'
+  'resourcehealth_health-events_list'
+  'workbooks_list'
+  'workbooks_show'
+  'workbooks_create'
+  'workbooks_update'
+]
 @description('Dan’s IANA time zone used for Google Calendar day boundaries. Empty disables Google mail and calendar tools.')
 param jarvisGoogleTimeZone string = ''
 
@@ -87,6 +108,10 @@ param proactiveEventsEnabled bool = false
 @minValue(1)
 param terraChatCapacity int
 
+@description('Read access to retained backend diagnostics. Grant prepares the scoped role alone; enabled also configures the PI reader.')
+@allowed(['off', 'grant', 'enabled'])
+param backendLogAccess string = 'off'
+
 @description('Private main-preflight inputs for fixed backend-identity authorization observations. Empty keeps probes off; these never enable log reads or assign roles.')
 param backendLogProbeWorkspaceId string = ''
 param backendLogProbePrincipalId string = ''
@@ -110,6 +135,7 @@ param foundryNameTimestamp string
 var suffix = uniqueString(resourceGroup().id)
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var blobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+var queueDataContributorRoleId = '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
 var blobUserDelegatorRoleId = 'db58b8e5-c6ad-4a2a-8342-4190687cbf4a'
 var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
 var monitoringMetricsPublisherRoleId = '3913510d-42f4-4e42-8a64-420c390055eb'
@@ -120,26 +146,25 @@ var foundryUserRoleId = '53ca6127-db72-4b80-b1b0-d745d6d5456d'
 var cognitiveServicesUserRoleId = 'a97b65f3-24c7-4388-baec-2e87135dc908'
 var cognitiveServicesContributorRoleId = '25fbc0a9-bd7c-42a3-aa1a-3b75d497ee68'
 var foundryDeploymentReaderRoleId = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
-var readerRoleId = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
+var contributorRoleId = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
 var foundryAccountName = 'jarvis-${foundryNameTimestamp}-${suffix}'
 var backendAppName = 'ca-jarvis-backend-${suffix}'
 var deployBackendApp = !empty(backendImage)
 var deployAzureMcp = !empty(azureMcpClientId)
 var azureMcpAppName = 'ca-jarvis-azmcp-${suffix}'
-var azureMcpNamespaceArgs = [for namespace in azureMcpNamespaces: ['--namespace', namespace]]
+var azureMcpToolArgs = [for tool in azureMcpTools: ['--tool', tool]]
 var azureMcpArgs = flatten(concat([
   [
     '--transport'
     'http'
     '--outgoing-auth-strategy'
     'UseHostingEnvironmentIdentity'
-    '--mode'
-    'all'
-    '--read-only'
   ]
-], azureMcpNamespaceArgs))
+], azureMcpToolArgs))
 var deployVaultMirror = vaultMirrorEnabled && !empty(vaultMirrorImage)
-var nativePushSecretNames = nativePushEnabled ? ['apns-team-id', 'apns-key-id', 'apns-signing-key'] : []
+var piAgentConfigured = !empty(piAgentConfiguration.agentName) && !empty(piAgentConfiguration.mcpSecret)
+var piGithubConfigured = !empty(piAgentConfiguration.githubToken) && !empty(piAgentConfiguration.githubFingerprint)
+var piAzureConfigured = !empty(piAgentConfiguration.azureMcpUrl) && !empty(piAgentConfiguration.azureMcpClientId)
 
 resource backendIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
   name: last(split(backendIdentityResourceId, '/'))
@@ -166,6 +191,20 @@ resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
     retentionInDays: 30
     publicNetworkAccessForIngestion: 'Enabled'
     publicNetworkAccessForQuery: 'Enabled'
+  }
+}
+
+// Restrict the data action to the backend's console rows. Other actions on this role read workspace metadata.
+var logDataReaderRoleId = '3b03c2da-16b3-4a49-8834-0f8130efdd3b'
+resource backendLogReaderAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (backendLogAccess != 'off') {
+  name: guid(logAnalytics.id, backendIdentity.id, logDataReaderRoleId)
+  scope: logAnalytics
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', logDataReaderRoleId)
+    principalId: backendIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    conditionVersion: '2.0'
+    condition: '(!(ActionMatches{\'Microsoft.OperationalInsights/workspaces/tables/data/read\'}) OR (@Resource[Microsoft.OperationalInsights/workspaces/tables:name] StringEquals \'ContainerAppConsoleLogs_CL\' AND @Resource[Microsoft.OperationalInsights/workspaces/tables/record:ContainerAppName_s<$key_case_sensitive$>] StringEquals \'${backendAppName}\'))'
   }
 }
 
@@ -263,6 +302,11 @@ resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01'
   name: 'default'
 }
 
+resource queueService 'Microsoft.Storage/storageAccounts/queueServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+
 resource artifactsContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
   parent: blobService
   name: 'artifacts'
@@ -308,6 +352,16 @@ resource blobDataAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01'
   scope: storage
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobDataContributorRoleId)
+    principalId: backendIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource backendQueueDataAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(queueService.id, backendIdentity.id, queueDataContributorRoleId)
+  scope: queueService
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueDataContributorRoleId)
     principalId: backendIdentity.properties.principalId
     principalType: 'ServicePrincipal'
   }
@@ -484,41 +538,21 @@ resource gpt56LunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2
   }
 }
 
-resource gptRealtime21Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+resource gptLive1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
-  name: 'gpt-realtime-2.1'
+  name: 'gpt-live-1'
   dependsOn: [
     gpt56LunaDeployment
   ]
   sku: {
     name: 'GlobalStandard'
-    // Regional quota maximum for gpt-realtime-2.1 Global Standard (L91).
     capacity: 10
   }
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-realtime-2.1'
-      version: '2026-07-07'
-    }
-  }
-}
-
-resource gptRealtime21MiniDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundryAccount
-  name: 'gpt-realtime-2.1-mini'
-  dependsOn: [
-    gptRealtime21Deployment
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    capacity: 10
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-realtime-2.1-mini'
-      version: '2026-07-07'
+      name: 'gpt-live-1'
+      version: '2026-09-10'
     }
   }
 }
@@ -527,7 +561,7 @@ resource memoryEmbeddingDeployment 'Microsoft.CognitiveServices/accounts/deploym
   parent: foundryAccount
   name: 'text-embedding-3-small'
   dependsOn: [
-    gptRealtime21MiniDeployment
+    gptLive1Deployment
   ]
   sku: {
     name: 'GlobalStandard'
@@ -841,11 +875,33 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
           identity: backendIdentity.id
         }
       ]
-      secrets: [for name in nativePushSecretNames: {
-        name: name
-        keyVaultUrl: '${keyVault.properties.vaultUri}secrets/${name}'
-        identity: backendIdentity.id
-      }]
+      secrets: concat(nativePushEnabled ? [
+        {
+          name: 'apns-team-id'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/apns-team-id'
+          identity: backendIdentity.id
+        }
+        {
+          name: 'apns-key-id'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/apns-key-id'
+          identity: backendIdentity.id
+        }
+        {
+          name: 'apns-signing-key'
+          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/apns-signing-key'
+          identity: backendIdentity.id
+        }
+      ] : [], piAgentConfigured ? [
+        {
+          name: 'pi-mcp-secret'
+          value: piAgentConfiguration.mcpSecret
+        }
+      ] : [], piGithubConfigured ? [
+        {
+          name: 'pi-github-token'
+          value: piAgentConfiguration.githubToken
+        }
+      ] : [])
     }
     template: {
       scale: {
@@ -870,6 +926,14 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
               value: 'true'
             }
             {
+              name: 'JARVIS_BILLING_SUBSCRIPTION'
+              value: subscription().subscriptionId
+            }
+            {
+              name: 'JARVIS_BILLING_RESOURCE_GROUP'
+              value: resourceGroup().name
+            }
+            {
               name: 'JARVIS_PROACTIVE_ENABLED'
               value: 'true'
             }
@@ -891,7 +955,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             }
             {
               name: 'JARVIS_PROACTIVE_EVENTS_ENABLED'
-              value: string(proactiveEventsEnabled)
+              value: proactiveEventsEnabled ? 'true' : 'false'
             }
             {
               name: 'APPLICATIONINSIGHTS_CONNECTION_STRING'
@@ -904,6 +968,18 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'FOUNDRY_RUNTIME_ENDPOINT'
               value: 'https://${foundryAccount.name}.cognitiveservices.azure.com/api/projects/${foundryProject.name}'
+            }
+            {
+              name: 'JARVIS_BACKEND_LOGS_ENABLED'
+              value: backendLogAccess == 'enabled' ? 'true' : 'false'
+            }
+            {
+              name: 'JARVIS_BACKEND_LOGS_WORKSPACE_ID'
+              value: logAnalytics.properties.customerId
+            }
+            {
+              name: 'JARVIS_BACKEND_LOGS_APP_NAME'
+              value: backendAppName
             }
             {
               name: 'JARVIS_BACKEND_LOGS_PROBE_WORKSPACE_ID'
@@ -996,12 +1072,39 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
               name: 'JARVIS_OWNER_SESSION_ENABLED'
               value: 'true'
             }
+          ], piAgentConfigured ? [
             {
-              // English voice route; without it /voice is never registered (L102).
-              name: 'VOICE_LIVE_ENDPOINT'
-              value: 'wss://${foundryAccount.name}.services.ai.azure.com/voice-live/realtime?api-version=2026-07-15'
+              name: 'JARVIS_PI_AGENT_NAME'
+              value: piAgentConfiguration.agentName
             }
-          ], empty(foundryCopilotAgentName) ? [] : [
+            {
+              name: 'JARVIS_PI_MCP_SECRET'
+              secretRef: 'pi-mcp-secret'
+            }
+          ] : [], piGithubConfigured ? [
+            {
+              name: 'JARVIS_PI_GITHUB_TOKEN'
+              secretRef: 'pi-github-token'
+            }
+            {
+              name: 'JARVIS_PI_GITHUB_FP'
+              value: piAgentConfiguration.githubFingerprint
+            }
+          ] : [], piAzureConfigured ? [
+            {
+              name: 'JARVIS_PI_AZURE_MCP_URL'
+              value: piAgentConfiguration.azureMcpUrl
+            }
+            {
+              name: 'JARVIS_PI_AZURE_MCP_CLIENT_ID'
+              value: piAgentConfiguration.azureMcpClientId
+            }
+          ] : [], !empty(piAgentConfiguration.monthlyCapDkk) ? [
+            {
+              name: 'JARVIS_PI_MONTHLY_CAP_DKK'
+              value: piAgentConfiguration.monthlyCapDkk
+            }
+          ] : [], empty(foundryCopilotAgentName) ? [] : [
             {
               name: 'FOUNDRY_COPILOT_AGENT_NAME'
               value: foundryCopilotAgentName
@@ -1088,6 +1191,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
     blobDataAssignment
     blobUserDelegatorAssignment
     taskEventsContainer
+    backendLogReaderAssignment
     backendFoundrySpeechUserAssignment
     backendFoundryDeploymentReaderAssignment
     backendFoundryDeploymentContributorAssignment
@@ -1104,15 +1208,15 @@ resource backendAppScaleAssignment 'Microsoft.Authorization/roleAssignments@2022
   }
 }
 
-// Read-only Azure MCP server for the PI agent. Scales to zero, so it costs nothing while PI does not look at Azure. Incoming
-// calls need an Entra token with the app role only the Foundry project's identity holds; outgoing calls use this app's own
-// identity, which has the Reader role on this resource group and nothing else, and the server itself refuses writes.
+// Azure MCP server for the PI agent. Scales to zero, so it costs nothing while PI does not use Azure. Incoming calls need an
+// Entra token with the app role only the Foundry project's identity holds; outgoing calls use this app's own identity, which
+// has the Contributor role on this resource group. Widening beyond this resource group is the owner's call.
 resource azureMcpApp 'Microsoft.App/containerApps@2024-03-01' = if (deployAzureMcp) {
   name: azureMcpAppName
   location: resourceGroup().location
   tags: {
     project: 'jarvis'
-    purpose: 'azure-mcp-read-only'
+    purpose: 'azure-mcp'
   }
   identity: {
     type: 'SystemAssigned'
@@ -1208,11 +1312,21 @@ resource azureMcpApp 'Microsoft.App/containerApps@2024-03-01' = if (deployAzureM
   }
 }
 
-resource azureMcpReaderAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployAzureMcp) {
-  name: guid(resourceGroup().id, azureMcpAppName, readerRoleId)
+resource azureMcpContributorAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployAzureMcp) {
+  name: guid(resourceGroup().id, azureMcpAppName, contributorRoleId)
   scope: resourceGroup()
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', readerRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', contributorRoleId)
+    principalId: azureMcpApp!.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource azureMcpBlobDataAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployAzureMcp) {
+  name: guid(storage.id, azureMcpApp!.id, blobDataContributorRoleId)
+  scope: storage
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobDataContributorRoleId)
     principalId: azureMcpApp!.identity.principalId
     principalType: 'ServicePrincipal'
   }
@@ -1355,7 +1469,10 @@ output applicationInsightsConnectionString string = appInsights.properties.Conne
 output containerRegistryName string = registry.name
 output containerRegistryLoginServer string = registry.properties.loginServer
 output azureMcpUrl string = deployAzureMcp ? 'https://${azureMcpApp!.properties.configuration.ingress.fqdn}' : ''
+output azureMcpPrincipalId string = deployAzureMcp ? azureMcpApp!.identity.principalId : ''
 output foundryProjectPrincipalId string = foundryProject.identity.principalId
+// The backend calls the Azure MCP server with this identity (setup-azure-mcp.ps1 grants it the server's app role).
+output backendIdentityPrincipalId string = backendIdentity.properties.principalId
 output foundryAccountName string = foundryAccount.name
 output foundryProjectName string = foundryProject.name
 output foundryAdminEndpoint string = 'https://${foundryAccount.name}.services.ai.azure.com/api/projects/${foundryProject.name}'

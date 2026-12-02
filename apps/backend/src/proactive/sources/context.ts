@@ -11,6 +11,7 @@ import { WorkoutEntriesStore } from '../../health/gym/workouts-store.js';
 import { LiftEntriesStore } from '../../health/lifts/lifts-store.js';
 import { createHealthChanges } from '../../health/revisions.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
+import { memoryContainsCredential } from '../../core/memory-policy.js';
 import { dayKey } from '../time.js';
 import type { ProactiveSource, SourceFact, SourceId } from '../types.js';
 
@@ -151,7 +152,9 @@ export function createContextSources(dependencies: ContextDependencies): Proacti
       let paths: { path: string }[];
       try {
         signal.throwIfAborted();
-        paths = (await request.query<{ path: string }>(`SELECT TOP(@take) path FROM dbo.vault_chunks GROUP BY path ORDER BY MAX(indexed_at) DESC,path;`)).recordset;
+        paths = (await request.query<{ path: string }>(`SELECT TOP(@take) path FROM dbo.vault_chunks
+          WHERE path NOT LIKE N'PI/Log/%' AND path NOT LIKE N'PI/Notes/%'
+          GROUP BY path ORDER BY CASE WHEN path=N'p0.md' THEN 0 ELSE 1 END, MAX(indexed_at) DESC, path;`)).recordset;
       } finally { signal.removeEventListener('abort', cancel); }
       const notes = await Promise.all(paths.map(async ({ path }) => {
         const note = await dependencies.vaultClient!.read(path, signal);
@@ -162,8 +165,10 @@ export function createContextSources(dependencies: ContextDependencies): Proacti
     }),
     source('memory', 'Memory', Boolean(dependencies.memoryStore), async (now, signal) => {
       const page = await dependencies.memoryStore!.list(25, signal);
-      return page.memories.map(row => fact('memory', `memory:${row.id}`, { category: row.category, key: row.key,
-        content: row.content, revision: row.revision, updatedAt: stamp(row.updatedAt), partial: page.hasMore }, now.toISOString(), false));
+      const safe = page.memories.filter((row) => !memoryContainsCredential(row));
+      return safe.map(row => fact('memory', `memory:${row.id}`, { category: row.category, key: row.key,
+        content: row.content, revision: row.revision, updatedAt: stamp(row.updatedAt),
+        partial: page.hasMore || safe.length !== page.memories.length }, now.toISOString(), false));
     }),
   ];
 }

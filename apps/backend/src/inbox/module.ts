@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
+import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import {
   InboxCaptureCredentialLimit, InboxCaptureCredentialUnavailable, maxInboxCaptureCredentials,
   type InboxCaptureCredentials,
@@ -109,6 +110,7 @@ export function createInboxModule(options: {
   const { store, index } = options;
 
   async function ownerMessage(request: FastifyRequest, signal: AbortSignal): Promise<{ id: string; text: string }> {
+    if (isPiWake(request)) return { id: piWakeSource(request).sessionId, text: '' };
     const header = request.headers['x-jarvis-message-id'] ??
       request.jarvisConversationMessage?.id ?? request.jarvisMemorySourceMessageId;
     if (typeof header !== 'string' || !messageIdPattern.test(header) || BigInt(header) > maxSqlMessageId) {
@@ -294,7 +296,7 @@ export function createInboxModule(options: {
           if (error instanceof ToolRefusal || error instanceof InboxError) refusal(error);
           if (signal.aborted) throw error;
           request.log.warn({ msg: 'inbox.tool', tool: 'inbox_close', outcome: 'error' }, 'inbox.tool');
-          throw new ToolFailure('The inbox item could not be closed. Check the inbox before trying again.');
+          throw new ToolFailure('The inbox item could not be closed. Check the inbox before trying again.', { outcomeUnknown: true });
         }
       },
     },

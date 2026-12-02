@@ -1,4 +1,5 @@
 import type { RuntimeTest } from './runtime-session.js';
+import type { ChatBlock } from '@jarvis/contracts';
 import type { VisualContext } from './visual-context.js';
 
 export type ConversationChannel = 'chat' | 'voice' | 'phone';
@@ -21,8 +22,28 @@ export interface ConversationMessage {
   readonly text: string;
   readonly model: string | null;
   readonly at: Date;
+  /** The accepted message that opened the typed turn, even if a follow-up steered its answer. */
+  readonly replyToTurnId?: string;
   readonly metadata?: { readonly visualContext: VisualContext };
+  /** Structured content saved with an assistant reply; never changes after the reply is stored. */
+  readonly blocks?: readonly ChatBlock[];
 }
+
+export interface ProactiveConversationEvidence {
+  readonly source: string;
+  readonly ref: string | null;
+  readonly identity: string | null;
+  readonly label: string;
+  readonly observedAt: string | null;
+  readonly verifiedAt: string;
+  readonly origin?: 'event' | 'situation';
+  readonly materialHash?: string | null;
+}
+
+export type AddProactiveMessageResult =
+  | { readonly status: 'stored'; readonly message: ConversationMessage }
+  | { readonly status: 'existing'; readonly message: ConversationMessage }
+  | { readonly status: 'daily_limit' | 'duplicate' | 'session_missing'; readonly message: null };
 
 export interface ConversationToolCall {
   readonly id: string;
@@ -66,7 +87,14 @@ export interface ConversationSearchInput {
   readonly limit: number;
 }
 
+export interface ConversationDraft {
+  readonly text: string;
+  readonly revision: number;
+}
+
 export interface ConversationStore {
+  readDraft?(owner: string): Promise<ConversationDraft>;
+  writeDraft?(owner: string, text: string, expectedRevision: number): Promise<{ applied: boolean; draft: ConversationDraft }>;
   initialize?(): Promise<void>;
   createSession(input: {
     readonly channel: ConversationChannel;
@@ -75,8 +103,19 @@ export interface ConversationStore {
     readonly ownerObjectId?: string;
   }): Promise<ConversationSession>;
   getSession(sessionId: string): Promise<ConversationSession | null>;
-  endSession(sessionId: string): Promise<boolean>;
+  endSession(sessionId: string, voiceUsage?: {
+    /** Cumulative provider-reported live audio duration. */
+    readonly providerVoiceSeconds?: number;
+    /** Opt in only after a clean provider-confirmed voice terminal. Defaults to false. */
+    readonly allowWallClockFallback?: boolean;
+  }): Promise<boolean>;
+  /** Upserts the window in the voice session that owns the authoritative user turn. */
+  saveVoiceWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'voice-window' }>): Promise<boolean>;
+  /** Updates the originating typed chat's background window, including after the reply finishes. */
+  saveChatWindow?(owner: string, turnId: string, sourceItemId: string, block: Extract<ChatBlock, { type: 'view' }>): Promise<boolean>;
   addMessage(input: {
+    /** Only an explicit send from the shared composer may consume its last observed revision. */
+    readonly draft?: { readonly owner: string; readonly revision: number };
     /** Cancels an uncommitted plain-text write; already committed messages remain history. */
     readonly signal?: AbortSignal;
     readonly sessionId: string;
@@ -91,13 +130,47 @@ export interface ConversationStore {
     readonly attachmentOwnerObjectId?: string;
     readonly attachmentRetentionDays?: number;
     readonly visualContext?: VisualContext;
+    readonly blocks?: readonly ChatBlock[];
+    readonly replyToTurnId?: string;
+    readonly replyNotification?: {
+      readonly ownerObjectId: string;
+      readonly turnMessageId?: string;
+      /** Bounded source/policy evidence for proactive continuity; never enters the APNs payload. */
+      readonly evidence?: Readonly<Record<string, unknown>>;
+    };
   }): Promise<ConversationMessage | null>;
+  /** Atomically stores a proactive chat message and its durable continuation receipt. */
+  addProactiveMessage?(input: {
+    readonly signal?: AbortSignal;
+    readonly sessionId: string;
+    readonly text: string;
+    readonly model: string;
+    readonly language: ConversationLanguage;
+    readonly ownerObjectId: string;
+    readonly runId: string;
+    readonly textHash: string;
+    readonly evidence: readonly ProactiveConversationEvidence[];
+    readonly followUpIds: readonly string[];
+    readonly replyNotification?: {
+      readonly ownerObjectId: string;
+      readonly turnMessageId?: string;
+      readonly evidence?: Readonly<Record<string, unknown>>;
+    };
+    readonly at: Date;
+    readonly dayStart: Date;
+    readonly maxMessages: number;
+  }): Promise<AddProactiveMessageResult>;
   setVisualContext?(input: {
     readonly sessionId: string;
     readonly messageId: string;
     readonly visualContext: VisualContext;
   }): Promise<boolean>;
-  updateMessage?(messageId: string, text: string): Promise<ConversationMessage | null>;
+  updateMessage?(input: {
+    readonly messageId: string;
+    readonly sessionId: string;
+    readonly role: ConversationRole;
+    readonly text: string;
+  }): Promise<ConversationMessage | null>;
   getDanMessageIdBySourceItemId(sourceItemId: string): Promise<string | null>;
   getMessageSessionId?(messageId: string): Promise<string | null>;
   getLatestDanMessageText?(sessionId: string): Promise<string | null>;

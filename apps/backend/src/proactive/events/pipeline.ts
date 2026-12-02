@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { UsageStore } from '../../core/usage.js';
-import { canRunWithinBudget, estimateCost } from '../budget.js';
+import { canRunWithinBudget, effectiveProactiveBudget, estimateCost } from '../budget.js';
 import { automaticProactiveWorkAllowed } from '../policy.js';
 import type { ProactiveStore } from '../store.js';
-import { copenhagenDayStart, monthKey } from '../time.js';
+import { copenhagenDayStart, monthKey, nextCopenhagenDayStart } from '../time.js';
 import { sourceIds, type ProactiveSettings, type ProactiveSource, type SourceId } from '../types.js';
 import { deliverThroughChannels } from './channels.js';
 import type { FeedbackLine } from './event-prompt.js';
@@ -81,8 +81,9 @@ export function createEventPipeline(options: EventPipelineOptions) {
           return result.state === 'ok' ? result.facts.map((fact) => ({ ...fact, source: source.id })) : [];
         } catch { return []; }
       }));
-    return results.flat().map((fact, index) => ({
-      ref: `${fact.source}:${index}`, source: fact.source, label: fact.label, text: fact.text,
+    return results.flat().map((fact) => ({
+      ref: fact.ref, identity: fact.identity ?? fact.ref,
+      source: fact.source, label: fact.label, text: fact.text,
     }));
   }
 
@@ -100,12 +101,13 @@ export function createEventPipeline(options: EventPipelineOptions) {
       return result('empty');
     }
     if (await queue.modelBatchesSince(copenhagenDayStart(current)) >= MAX_MODEL_BATCHES_PER_DAY) {
-      wake(copenhagenDayStart(new Date(copenhagenDayStart(current).getTime() + 36 * HOUR_MS)));
+      wake(nextCopenhagenDayStart(current));
       return result('daily_cap');
     }
     const worstCase = reasoner.worstCaseDkk();
-    const withinBudget = async () => settings.monthlyBudgetDkk > 0 && canRunWithinBudget(
-      settings.monthlyBudgetDkk, await store.spend.monthTotal(monthKey(now())), worstCase);
+    const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+    const withinBudget = async () => budgetLimit > 0 && canRunWithinBudget(
+      budgetLimit, await store.spend.monthTotal(monthKey(now())), worstCase);
     if (!await withinBudget()) {
       wake(new Date(current.getTime() + HOUR_MS));
       return result('budget_exhausted');
@@ -116,7 +118,7 @@ export function createEventPipeline(options: EventPipelineOptions) {
     if (claimed.length === BATCH_SIZE) wake(current);
     const escalated = new Map<string, number>();
     const survivors: QueuedEvent[] = [];
-    const settled: { id: string; outcome: string }[] = [];
+    const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of claimed) {
       if (!escalated.has(event.source)) {
         escalated.set(event.source, await queue.escalatedSince(event.source, new Date(current.getTime() - HOUR_MS)));
@@ -127,7 +129,11 @@ export function createEventPipeline(options: EventPipelineOptions) {
         escalatedLastHour: escalated.get(event.source)! + survivors.filter(({ source }) => source === event.source).length,
       });
       if (verdict.keep) survivors.push(event);
-      else settled.push({ id: event.id, outcome: `rule: ${verdict.reason}` });
+      else settled.push({
+        id: event.id,
+        outcome: `rule: ${verdict.reason}`,
+        reopenable: ['source_disabled', 'stale', 'calendar_too_far_ahead'].includes(verdict.reason),
+      });
     }
     const dropped = settled.length;
     if (settled.length) await queue.settle(settled, current);

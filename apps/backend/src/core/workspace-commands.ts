@@ -1,6 +1,9 @@
+import { WindowsBrowserChannel, registerWindowsBrowserReceipt, type WindowsBrowserRequest } from './windows-browser.js';
+import { isWindowsClientId, isWindowsOriginInput, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifySchemaValidationError } from 'fastify';
 import {
+  type AppleMapsQuery,
   htmlArtifactFrameSchema,
   isWorkspaceCommand,
   isWorkspaceSnapshot,
@@ -14,12 +17,14 @@ import {
   type GeneratedView,
 } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
-import { generatedViewValidationOptions } from './generated-view-validation.js';
+import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
+import { appleMapsGuidance, generatedViewValidationOptions } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isJarvisToolCall } from './tool-origin.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const commandTimeoutMs = 10_000;
+const phoneLookupTimeoutMs = 30_000;
 const maxPendingCommands = 8;
 const maxCachedCommands = 128;
 
@@ -37,21 +42,25 @@ type WorkspaceEventSender = (...args: WorkspaceEventArgs) => boolean;
 interface WorkspaceConnection {
   readonly sessionId: string;
   readonly send: WorkspaceEventSender;
+  readonly browser: boolean;
+  readonly windowsClientId?: string;
   snapshot?: WorkspaceSnapshot;
   snapshotAt?: number;
 }
 
 interface CommandRecord {
+  archive?: Promise<void>;
   view?: { viewId: string; view: GeneratedView };
   readonly fingerprint: string;
+  readonly receiptKind: 'map' | 'location' | undefined;
   readonly htmlView?: { viewId: string; artifactId: string };
   /** Every tab the command was delivered to; the first tab that applies it settles the command. */
   readonly sessionIds: Set<string>;
   /** Tabs that refused, failed, or disconnected; once all have, the command is refused. */
   readonly declined: Map<string, { outcome: 'refused' | 'error'; reason: string }>;
   readonly acknowledgements: Map<string, string>;
-  readonly promise: Promise<void>;
-  readonly resolve: () => void;
+  readonly promise: Promise<AppleMapsReceipt | undefined>;
+  readonly resolve: (result?: AppleMapsReceipt) => void;
   readonly reject: (error: Error) => void;
   readonly signal: AbortSignal;
   state: 'pending' | 'applied' | 'refused' | 'error';
@@ -59,20 +68,91 @@ interface CommandRecord {
   abort?: () => void;
 }
 type WorkspaceCommandOutcome = 'refused' | 'error';
+const chatDeliveryReceipts = {
+  chat: 'Visual saved in Chat.',
+  chatAndDesktop: 'Visual saved in Chat. A desktop workspace also confirmed display.',
+  chatWithoutDesktop: 'Visual saved in Chat. Display on a desktop was not confirmed.',
+} as const;
+
+
+const mapReceiptReasons = ['needs_origin', 'no_matches', 'partial', 'unavailable', 'expired_lookup', 'invalid_choice'] as const;
+const mapOriginSources = ['precise_iphone', 'provided_address'] as const;
+export interface AppleMapsReceipt {
+  matches: number;
+  spoken?: boolean;
+  nearbyRadiusMeters?: number;
+  nearest?: true;
+  originSource?: typeof mapOriginSources[number];
+  reason?: typeof mapReceiptReasons[number];
+}
+
+const mapReceiptSchema = {
+  type: 'object', additionalProperties: false, required: ['matches'],
+  properties: {
+    matches: { type: 'integer', minimum: 0, maximum: 3 },
+    spoken: { type: 'boolean' },
+    nearest: { const: true, type: 'boolean' },
+    originSource: { type: 'string', enum: mapOriginSources },
+    nearbyRadiusMeters: { type: 'integer', minimum: 1, maximum: 100_000 },
+    reason: { type: 'string', enum: mapReceiptReasons },
+  },
+};
+function isAppleMapsReceipt(value: unknown): value is AppleMapsReceipt {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const receipt = value as Record<string, unknown>;
+  return Object.keys(receipt).every(key => Object.hasOwn(mapReceiptSchema.properties, key)) &&
+    Number.isInteger(receipt.matches) && Number(receipt.matches) >= 0 && Number(receipt.matches) <= 3 &&
+    (receipt.nearest === undefined || (receipt.nearest === true && receipt.matches === 1)) &&
+    (receipt.originSource === undefined || mapOriginSources.some(source => source === receipt.originSource)) &&
+    (receipt.spoken === undefined || typeof receipt.spoken === 'boolean') &&
+    (receipt.nearbyRadiusMeters === undefined || (Number.isInteger(receipt.nearbyRadiusMeters) &&
+      Number(receipt.nearbyRadiusMeters) >= 1 && Number(receipt.nearbyRadiusMeters) <= 100_000)) &&
+    (receipt.reason === undefined || mapReceiptReasons.some(reason => reason === receipt.reason));
+}
 
 function safeReason(reason: string): boolean {
   return reason.trim().length > 0 && reason.length <= 300 &&
     !Array.from(reason).some((character) => {
       const code = character.charCodeAt(0);
-      return code < 32 || code === 127;
+      return code < 32 || (code >= 127 && code <= 159);
     });
+}
+
+export interface CurrentLocationReceipt {
+  latitude: number;
+  longitude: number;
+  accuracyMeters: number;
+  observedAt: string;
+  streetAddress?: string;
+}
+
+const locationReceiptSchema = {
+  type: 'object', additionalProperties: false, required: ['latitude', 'longitude', 'accuracyMeters', 'observedAt'],
+  properties: {
+    latitude: { type: 'number', minimum: -90, maximum: 90 },
+    longitude: { type: 'number', minimum: -180, maximum: 180 },
+    accuracyMeters: { type: 'number', minimum: 0, maximum: 50 },
+    observedAt: { type: 'string', format: 'date-time', maxLength: 40 },
+    streetAddress: { type: 'string', minLength: 1, maxLength: 300 },
+  },
+};
+
+function isLocationReceipt(value: unknown): value is CurrentLocationReceipt {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const fix = value as Record<string, unknown>;
+  const bounded = (n: unknown, min: number, max: number) => typeof n === 'number' && n >= min && n <= max;
+  return Object.keys(fix).every(key => Object.hasOwn(locationReceiptSchema.properties, key)) &&
+    bounded(fix.latitude, -90, 90) && bounded(fix.longitude, -180, 180) && bounded(fix.accuracyMeters, 0, 50) &&
+    typeof fix.observedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u.test(fix.observedAt) &&
+    Number.isFinite(Date.parse(fix.observedAt)) &&
+    (fix.streetAddress === undefined || (typeof fix.streetAddress === 'string' && safeReason(fix.streetAddress) && fix.streetAddress === fix.streetAddress.trim()));
 }
 
 export type WorkspaceAcknowledgement =
   | { status: 'accepted' | 'duplicate' }
   | { status: 'unknown' | 'stale' };
 
-function fingerprint(command: WorkspaceCommand): string {
+function fingerprint(command: unknown): string {
   const canonical = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(canonical);
     if (typeof value !== 'object' || value === null) return value;
@@ -96,22 +176,51 @@ export class WorkspaceCommandBroker {
   /** Every open signed-in tab per owner. */
   private readonly connections = new Map<string, Map<string, WorkspaceConnection>>();
   private readonly records = new Map<string, Map<string, CommandRecord>>();
+  /** One-shot consumers. Command replay records must never retain the owner's coordinates or address. */
+  private readonly locationReplies = new Map<string, (receipt: CurrentLocationReceipt) => void>();
   private snapshotClock = 0;
+  readonly windowsBrowser = new WindowsBrowserChannel();
+
+  requestWindowsBrowser(origin: WindowsTurnOrigin, request: WindowsBrowserRequest, signal: AbortSignal) {
+    const connection = this.originatingConnection(origin);
+    if (!connection?.snapshot || (origin.tabId && request.tabId !== origin.tabId)) {
+      throw new ToolRefusal('The originating Windows browser tab is unavailable.');
+    }
+    return this.windowsBrowser.request(origin.ownerId, connection.sessionId, request, signal, origin.grant);
+  }
 
   isConnected(ownerId: string): boolean {
     return (this.connections.get(ownerId)?.size ?? 0) > 0;
   }
 
-  updateSnapshot(ownerId: string, sessionId: string, snapshot: WorkspaceSnapshot): boolean {
+  updateSnapshot(ownerId: string, sessionId: string, snapshot: WorkspaceSnapshot, windowsClientId?: string): boolean {
     const connection = this.connections.get(ownerId)?.get(sessionId);
     if (!connection) return false;
+    if (windowsClientId && (!isWindowsClientId(windowsClientId) || snapshot.device?.kind !== 'desktop' || connection.browser)) return false;
+    if (windowsClientId !== connection.windowsClientId) return false;
     connection.snapshot = snapshot;
     connection.snapshotAt = ++this.snapshotClock;
     return true;
   }
 
+  resolveWindowsOrigin(ownerId: string, value: unknown): WindowsTurnOrigin | undefined {
+    if (!isWindowsOriginInput(value)) return undefined;
+    const client = this.connections.get(ownerId)?.get(value.sessionId);
+    if (!client?.windowsClientId || !client.snapshot) return undefined;
+    if ([...(this.connections.get(ownerId)?.values() ?? [])].some(other => other !== client && other.windowsClientId === client.windowsClientId)) return undefined;
+    if (value.tabId && !client.snapshot.windows.some(w => w.viewId === value.tabId && w.state !== 'minimised')) return undefined;
+    return { clientId: client.windowsClientId, ownerId, surface: value.surface, ...(value.tabId ? {tabId:value.tabId} : {}) };
+  }
+
+  private originatingConnection(origin: WindowsTurnOrigin) {
+    const matches = [...(this.connections.get(origin.ownerId)?.values() ?? [])].filter(c => c.windowsClientId === origin.clientId);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   /** The most recently reported tab layout, which is the tab Dan is most likely looking at. */
   snapshot(ownerId: string): WorkspaceSnapshot | undefined {
+    const origin = windowsTurn.getStore();
+    if (origin && origin.ownerId === ownerId) return this.originatingConnection(origin)?.snapshot;
     return this.latestConnection(this.connections.get(ownerId)?.values() ?? [])?.snapshot;
   }
 
@@ -119,6 +228,8 @@ export class WorkspaceCommandBroker {
     const connections = [...(this.connections.get(ownerId)?.values() ?? [])];
     if (!connections.length) return undefined;
     const kinds = [...new Set(connections.map((connection) => connection.snapshot?.device?.kind ?? 'unknown device'))];
+    const origin = windowsTurn.getStore();
+    if (origin?.ownerId === ownerId) return `${kinds.join(' and ')} connected; active commands target the originating Windows ${origin.surface}`;
     const active = this.latestConnection(connections)?.snapshot?.device?.kind ?? 'unknown device';
     return `${kinds.join(' and ')} connected; commands go to the ${active}`;
   }
@@ -151,21 +262,79 @@ export class WorkspaceCommandBroker {
     return undefined;
   }
 
-  connect(ownerId: string, send: WorkspaceEventSender): { sessionId: string; close: () => void } {
+  connect(ownerId: string, send: WorkspaceEventSender, browser = false, windowsClientId?: string): { sessionId: string; close: () => void } {
     const sessionId = randomUUID();
     let ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections) {
       ownerConnections = new Map();
       this.connections.set(ownerId, ownerConnections);
     }
-    ownerConnections.set(sessionId, { sessionId, send });
+    ownerConnections.set(sessionId, { sessionId, send, browser, ...(windowsClientId ? { windowsClientId } : {}) });
     return { sessionId, close: () => this.disconnect(ownerId, sessionId) };
   }
 
-  async execute(ownerId: string, command: WorkspaceCommand, signal: AbortSignal): Promise<void> {
+  async execute(ownerId: string, command: WorkspaceCommand, signal: AbortSignal): Promise<keyof typeof chatDeliveryReceipts | void> {
+    if (command.operation === 'current-location') throw new ToolRefusal('Use the location tool to request a current fix.');
+    const turn = voiceWindowTurn.getStore();
+    const window = 'view' in command && command.view && (command.operation === 'create' || command.operation === 'update' ||
+      (command.operation === 'context-panel' && command.action === 'open'))
+      ? { id: 'viewId' in command ? command.viewId : command.commandId, view: command.view } : undefined;
+    if (turn?.carPlay && window && command.target !== 'desktop') {
+      signal.throwIfAborted();
+      await archiveVoiceWindow(turn, window.id, window.view);
+      if (command.target !== 'all') return 'chat';
+      try {
+        await this.dispatch(ownerId, command, signal, 'desktops');
+        return 'chatAndDesktop';
+      } catch {
+        return 'chatWithoutDesktop';
+      }
+    }
+    await this.dispatch(ownerId, command, signal);
+    const record = this.records.get(ownerId)?.get(command.commandId);
+    if (turn && record && window) {
+      record.archive ??= archiveVoiceWindow(turn, window.id, window.view)
+        .catch(() => {
+          delete record.archive;
+          throw new VoiceWindowArchiveFailure();
+        });
+      await record.archive;
+    }
+  }
+
+  async appleMaps(ownerId: string, query: AppleMapsQuery, speakResult: boolean, signal: AbortSignal) {
+    const lookupId = randomUUID();
+    const receipt = await this.dispatch(ownerId, {
+      ...query, operation: 'apple-maps', target: 'phone', commandId: lookupId, ...(speakResult ? { speakResult } : {}),
+    }, signal);
+    if (!receipt) throw new ToolFailure('Apple Maps did not acknowledge the lookup.');
+    return { lookupId, ...receipt };
+  }
+
+  async currentLocation(ownerId: string, signal: AbortSignal): Promise<CurrentLocationReceipt> {
+    const commandId = randomUUID();
+    let fix: CurrentLocationReceipt | undefined;
+    this.locationReplies.set(commandId, receipt => { fix = receipt; });
+    try {
+      await this.dispatch(ownerId, { operation: 'current-location', commandId, target: 'phone' }, signal);
+      if (!fix) throw new ToolFailure('The iPhone did not return a current location.');
+      return fix;
+    } finally {
+      this.locationReplies.delete(commandId);
+    }
+  }
+
+  async displayChatWindowInBrowser(ownerId: string, command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>,
+    signal: AbortSignal): Promise<void> {
+    const origin = windowsTurn.getStore();
+    await this.dispatch(ownerId, command, signal, origin?.ownerId === ownerId ? 'desktops' : 'browsers');
+  }
+
+  private async dispatch(ownerId: string, command: WorkspaceCommand, signal: AbortSignal, recipientsOnly?: 'browsers' | 'desktops'): Promise<AppleMapsReceipt | undefined> {
     if (signal.aborted) throw new ToolFailure('Workspace command was cancelled before delivery.');
     const ownerConnections = this.connections.get(ownerId);
     if (!ownerConnections || ownerConnections.size === 0) {
+      if (recipientsOnly === 'browsers') return;
       throw new ToolRefusal(command.target === 'desktop' || command.target === 'phone'
         ? `No ${command.target} workspace is connected. Connected devices: none.`
         : 'No active signed-in workspace is connected.');
@@ -176,19 +345,51 @@ export class WorkspaceCommandBroker {
       ownerRecords = new Map();
       this.records.set(ownerId, ownerRecords);
     }
-    const digest = fingerprint(command);
+    const origin = windowsTurn.getStore();
+    const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : command);
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
       if (existing.fingerprint !== digest) throw new ToolRefusal('This command ID was already used for a different workspace operation.');
       return this.waitFor(existing.promise, signal);
     }
 
-    const target = command.target ?? 'active';
-    const candidates = [...ownerConnections.values()].filter((connection) =>
-      target === 'active' || target === 'all' || connection.snapshot?.device?.kind === target);
+    const target = command.operation === 'voice-window' ? 'phone' : command.target ?? 'active';
+    const mapSession = command.operation === 'create' && command.view.renderer === 'map'
+      ? ownerRecords.get(command.view.data.lookupId)?.sessionIds : undefined;
+    const selection = command.operation === 'apple-maps' && 'lookupId' in command ? command : undefined;
+    const prior = selection && ownerRecords.get(selection.lookupId);
+    if (selection && !(prior?.receiptKind === 'map' && prior.state === 'applied')) {
+      return { matches: 0, reason: 'expired_lookup' };
+    }
+    const needsNearest = command.operation === 'apple-maps' && 'nearest' in command && command.nearest === true;
+    const needsNearby = command.operation === 'apple-maps' && 'nearby' in command && command.nearby !== undefined;
+    const bound = origin?.ownerId === ownerId && (target === 'active' || target === 'desktop') &&
+      command.operation !== 'current-location' && command.operation !== 'apple-maps' ? origin : undefined;
+    const originating = bound ? this.originatingConnection(bound) : undefined;
+    if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
+    const candidates = [...ownerConnections.values()].filter((connection) => {
+      if (originating && connection !== originating) return false;
+      if (command.operation === 'current-location') {
+        return !connection.browser && connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.preciseLocation === true;
+      }
+      return command.operation === 'apple-maps'
+        ? connection.snapshot?.device?.kind === 'phone' && connection.snapshot.device.appleMaps === true &&
+          (!needsNearest || connection.snapshot.device.appleMapsNearest === true) &&
+          (!needsNearby || connection.snapshot.device.appleMapsNearby === true) && (!prior || prior.sessionIds.has(connection.sessionId))
+        : (recipientsOnly !== 'browsers' || connection.browser) &&
+          (recipientsOnly !== 'desktops' || connection.snapshot?.device?.kind === 'desktop') &&
+          (!mapSession || mapSession.has(connection.sessionId)) &&
+          (target === 'active' || target === 'all' || connection.snapshot?.device?.kind === target);
+    });
     const latest = this.latestConnection(candidates);
     const recipients = target === 'all' ? candidates : latest ? [latest] : [];
     if (!recipients.length) {
+      if (recipientsOnly === 'browsers') return;
+      if (selection) return { matches: 0, reason: 'expired_lookup' };
+      if (command.operation === 'current-location') throw new ToolRefusal('Open an updated Jarvis iPhone app to get the current location.');
+      if (needsNearest) throw new ToolRefusal('Open an updated Jarvis iPhone app to find the closest matching business.');
+      if (needsNearby) throw new ToolRefusal('Open an updated Jarvis iPhone app to check nearby places.');
+      if (command.operation === 'apple-maps') throw new ToolRefusal('Open Jarvis on an iPhone with Apple Maps support, then ask again.');
       const kinds = [...new Set([...ownerConnections.values()]
         .map((connection) => connection.snapshot?.device?.kind ?? 'unknown device'))];
       throw new ToolRefusal(`No ${target} workspace is connected. Connected devices: ${kinds.join(', ')}.`);
@@ -204,11 +405,12 @@ export class WorkspaceCommandBroker {
       ownerRecords.delete(oldestSettled);
     }
 
-    let resolve!: () => void;
+    let resolve!: (result?: AppleMapsReceipt) => void;
     let reject!: (error: Error) => void;
-    const promise = new Promise<void>((accept, decline) => { resolve = accept; reject = decline; });
+    const promise = new Promise<AppleMapsReceipt | undefined>((accept, decline) => { resolve = accept; reject = decline; });
     const record: CommandRecord = {
       fingerprint: digest,
+      receiptKind: command.operation === 'apple-maps' ? 'map' : command.operation === 'current-location' ? 'location' : undefined,
       ...((command.operation === 'create' || command.operation === 'update') && command.view.renderer === 'html-app'
         ? { htmlView: { viewId: command.viewId, artifactId: command.view.data.artifactId.toLowerCase() } }
         : {}),
@@ -232,21 +434,25 @@ export class WorkspaceCommandBroker {
       signal.removeEventListener('abort', onAbort);
       record.reject(error);
     };
-    record.abort = onAbort;
     onAbort = () => {
       if (record.state !== 'pending') return;
       for (const sessionId of record.sessionIds) {
         this.connections.get(ownerId)?.get(sessionId)?.send('workspace-cancel', { commandId: command.commandId });
       }
-      settleError(new ToolFailure('Workspace command was cancelled; the client may already have applied it.'), 'error');
+      settleError(new ToolFailure('Workspace command was cancelled; the client may already have applied it.', { outcomeUnknown: true }), 'error');
     };
 
+    record.abort = onAbort;
+    const timeoutMs = record.receiptKind ? phoneLookupTimeoutMs : commandTimeoutMs;
     record.timer = setTimeout(() => {
-      settleError(new ToolFailure('The workspace did not acknowledge the command within 10 seconds; it may already have been applied.'), 'error');
-    }, commandTimeoutMs);
+      const error = record.receiptKind === 'map' ? new ToolFailure('Apple Maps did not return a result within 30 seconds.')
+        : record.receiptKind === 'location' ? new ToolFailure('The iPhone did not return a current location within 30 seconds.')
+        : new ToolFailure('The workspace did not acknowledge the command within 10 seconds; it may already have been applied.', { outcomeUnknown: true });
+      settleError(error, 'error');
+    }, timeoutMs);
     signal.addEventListener('abort', onAbort, { once: true });
 
-    const expiresAt = Date.now() + commandTimeoutMs;
+    const expiresAt = Date.now() + timeoutMs;
     const frame = JSON.stringify({ command, expiresAt });
     if (Buffer.byteLength(frame) > 300 * 1024) {
       settleError(new ToolFailure('The workspace could not accept the command for delivery.'), 'error');
@@ -269,15 +475,30 @@ export class WorkspaceCommandBroker {
     commandId: string,
     applied: boolean,
     reason?: string,
-    outcome: WorkspaceCommandOutcome = 'refused',
+    outcome?: WorkspaceCommandOutcome,
+    mapReceipt?: AppleMapsReceipt,
+    locationReceipt?: CurrentLocationReceipt,
   ): WorkspaceAcknowledgement {
     if (!this.connections.get(ownerId)?.has(sessionId)) return { status: 'stale' };
     const record = this.records.get(ownerId)?.get(commandId);
     if (!record) return { status: 'unknown' };
     if (!record.sessionIds.has(sessionId)) return { status: 'stale' };
-    const acknowledgement = JSON.stringify({ applied, reason: reason ?? null, outcome });
+    if (mapReceipt !== undefined && !(record.receiptKind === 'map' && applied && isAppleMapsReceipt(mapReceipt))) return { status: 'unknown' };
+    if (record.receiptKind === 'map' && applied && mapReceipt === undefined) return { status: 'unknown' };
+    if (locationReceipt !== undefined && (reason !== undefined || outcome !== undefined)) return { status: 'unknown' };
+    if (locationReceipt !== undefined && !(record.receiptKind === 'location' && applied && isLocationReceipt(locationReceipt))) return { status: 'unknown' };
+    if (record.receiptKind === 'location' && applied && locationReceipt === undefined) return { status: 'unknown' };
+    // MapKit errors may include provider content. The location client instead supplies a user-facing permission or availability message.
+    if (record.receiptKind === 'map') reason = undefined;
+    outcome ??= 'refused';
+    const acknowledgement = fingerprint({ applied, reason: reason ?? null, outcome, mapReceipt, locationReceipt });
     const previous = record.acknowledgements.get(sessionId);
     if (previous !== undefined) return previous === acknowledgement ? { status: 'duplicate' } : { status: 'stale' };
+    if (record.receiptKind && record.state !== 'pending') return { status: 'stale' };
+    if (locationReceipt) {
+      const age = Date.now() - Date.parse(locationReceipt.observedAt);
+      if (age < -5_000 || age > 30_000) return { status: 'unknown' };
+    }
     if (!applied && reason !== undefined && !safeReason(reason)) {
       return { status: 'unknown' };
     }
@@ -287,7 +508,12 @@ export class WorkspaceCommandBroker {
       record.state = 'applied';
       clearTimeout(record.timer);
       if (record.abort) record.signal.removeEventListener('abort', record.abort);
-      record.resolve();
+      if (locationReceipt) this.locationReplies.get(commandId)?.(locationReceipt);
+      record.resolve(mapReceipt);
+    } else if (record.receiptKind === 'location') {
+      this.decline(record, sessionId, outcome, reason ?? 'The iPhone could not get a fresh precise location. Try again.');
+    } else if (record.receiptKind === 'map') {
+      this.decline(record, sessionId, outcome, 'Apple Maps was unavailable on the iPhone.');
     } else {
       this.decline(record, sessionId, outcome, reason ?? (outcome === 'error'
         ? 'The workspace failed while applying the command.'
@@ -304,8 +530,11 @@ export class WorkspaceCommandBroker {
     this.records.clear();
   }
 
-  /** One tab declined; the command fails only when every tab it went to has declined. */
-  private decline(record: CommandRecord, sessionId: string, outcome: 'refused' | 'error', reason: string): void {
+  /**
+   * One tab declined; the command fails only when every tab it went to has declined. `mayHaveApplied` is for a tab that went away
+   * without answering: the text then says the command may already have been applied, and the failure is marked so it is read as written.
+   */
+  private decline(record: CommandRecord, sessionId: string, outcome: 'refused' | 'error', reason: string, mayHaveApplied = false): void {
     if (record.state !== 'pending' || !record.sessionIds.has(sessionId)) return;
     record.declined.set(sessionId, { outcome, reason });
     if (record.declined.size < record.sessionIds.size) return;
@@ -313,7 +542,7 @@ export class WorkspaceCommandBroker {
     record.state = refusal ? 'refused' : 'error';
     clearTimeout(record.timer);
     if (record.abort) record.signal.removeEventListener('abort', record.abort);
-    record.reject(refusal ? new ToolRefusal(refusal.reason) : new ToolFailure(reason));
+    record.reject(refusal ? new ToolRefusal(refusal.reason) : new ToolFailure(reason, mayHaveApplied ? { outcomeUnknown: true } : {}));
   }
 
   private disconnect(ownerId: string, sessionId: string): void {
@@ -322,19 +551,19 @@ export class WorkspaceCommandBroker {
     if (ownerConnections.size === 0) this.connections.delete(ownerId);
     for (const record of this.records.get(ownerId)?.values() ?? []) {
       this.decline(record, sessionId, 'error',
-        'The active workspace disconnected before acknowledging the command; it may already have been applied.');
+        'The active workspace disconnected before acknowledging the command; it may already have been applied.', true);
     }
   }
-  private waitFor(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  private waitFor<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
     if (signal.aborted) return Promise.reject(new ToolFailure('Workspace command was cancelled.'));
     return new Promise((resolve, reject) => {
       const onAbort = () => {
         signal.removeEventListener('abort', onAbort);
-        reject(new ToolFailure('Workspace command was cancelled; the client may already have applied it.'));
+        reject(new ToolFailure('Workspace command was cancelled; the client may already have applied it.', { outcomeUnknown: true }));
       };
       signal.addEventListener('abort', onAbort, { once: true });
       promise.then(
-        () => { signal.removeEventListener('abort', onAbort); resolve(); },
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
         (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error); },
       );
     });
@@ -342,6 +571,7 @@ export class WorkspaceCommandBroker {
 }
 
 export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
+  registerWindowsBrowserReceipt(app);
   app.post<{ Body: WorkspaceSnapshot & { sessionId: string } }>('/now/workspace/state', {
     schema: {
       body: {
@@ -372,6 +602,10 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
             properties: {
               kind: { type: 'string', enum: workspaceDeviceKinds },
               label: { type: 'string', minLength: 1, maxLength: 60 },
+              appleMaps: { type: 'boolean' },
+              appleMapsNearby: { type: 'boolean' },
+              appleMapsNearest: { type: 'boolean' },
+              preciseLocation: { const: true, type: 'boolean' },
             },
             required: ['kind'], additionalProperties: false,
           },
@@ -389,15 +623,27 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
     if (!isWorkspaceSnapshot(snapshot)) {
       return reply.code(400).send({ error: 'Invalid workspace snapshot' });
     }
-    if (!app.workspaceCommands.updateSnapshot(request.principal.objectId, sessionId, snapshot)) {
+    const clientId = request.headers['x-jarvis-windows-client'];
+    if (clientId !== undefined && !isWindowsClientId(clientId)) return reply.code(400).send({error:'Invalid Windows client ID'});
+    if (!app.workspaceCommands.updateSnapshot(request.principal.objectId, sessionId, snapshot, clientId)) {
       return reply.code(409).send({ error: 'Workspace connection is stale' });
     }
     return reply.code(204).send();
   });
   app.post<{
     Params: { commandId: string };
-    Body: { sessionId: string; applied: boolean; outcome?: WorkspaceCommandOutcome; reason?: string };
+    Body: { sessionId: string; applied: boolean; outcome?: WorkspaceCommandOutcome; reason?: string; mapReceipt?: AppleMapsReceipt; locationReceipt?: CurrentLocationReceipt };
   }>('/now/workspace/commands/:commandId/ack', {
+    preValidation: async (request, reply) => {
+      const body = request.body;
+      if (body && typeof body === 'object' && 'locationReceipt' in body && !isLocationReceipt(body.locationReceipt)) {
+        return reply.code(400).send({ error: 'Expected a bounded iPhone location receipt' });
+      }
+      if (body && typeof body === 'object' && ('mapResult' in body ||
+          ('mapReceipt' in body && !isAppleMapsReceipt(body.mapReceipt)))) {
+        return reply.code(400).send({ error: 'Expected a bounded Apple Maps receipt' });
+      }
+    },
     schema: {
       params: {
         type: 'object',
@@ -413,6 +659,8 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
           sessionId: { type: 'string', pattern: '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$', maxLength: 36 },
           applied: { type: 'boolean' },
           outcome: { type: 'string', enum: ['refused', 'error'] },
+          mapReceipt: mapReceiptSchema,
+          locationReceipt: locationReceiptSchema,
           reason: { type: 'string', minLength: 1, maxLength: 300, pattern: '^[^\u0000-\u001f\u007f]+$' },
         },
         required: ['sessionId', 'applied'],
@@ -431,6 +679,8 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
       request.body.applied,
       request.body.reason,
       request.body.outcome,
+      request.body.mapReceipt,
+      request.body.locationReceipt,
     );
     if (result.status === 'accepted' || result.status === 'duplicate') return reply.code(204).send();
     return reply.code(result.status === 'stale' ? 409 : 404).send({
@@ -443,7 +693,7 @@ export function isWorkspaceReflexOperation(args: Readonly<Record<string, unknown
   return ['show', 'focus', 'minimise', 'restore', 'close', 'resize', 'place', 'arrange', 'minimise-all',
     'restore-all', 'close-all', 'pin', 'unpin'].includes(String(args.operation)) ||
     args.operation === 'conversation' && ['show', 'hide'].includes(String(args.action)) ||
-    args.operation === 'session' && ['language', 'voice', 'camera'].includes(String(args.action)) ||
+    args.operation === 'session' && ['voice', 'camera'].includes(String(args.action)) ||
     args.operation === 'layout' ||
     args.operation === 'context-panel' && (args.action === 'close' ||
       args.action === 'open' && args.view === undefined);
@@ -458,6 +708,8 @@ const maxExplainedProblemCharacters = 356;
  * characters explainedArgumentsMessage allows, and is undefined when nothing concrete can be named.
  */
 export function explainWorkspaceCommand(input: unknown, app: FastifyInstance): string | undefined {
+  const guidance = appleMapsGuidance(input);
+  if (guidance) return guidance;
   let text = '';
   for (const { path, problem } of workspaceCommandProblems(input, generatedViewValidationOptions(app))) {
     const fragment = `${path}: ${problem}`;
@@ -474,9 +726,11 @@ export function explainWorkspaceCommand(input: unknown, app: FastifyInstance): s
 
 export const workspaceCommandTool: BackendModule['tools'][number] = {
   name: 'workspace_command',
-  description: 'Target defaults to active: the tab with the latest snapshot, or the first connected tab if none has reported. Use desktop or phone for the latest-reporting tab of that kind, or all to broadcast. An unavailable kind is refused with the connected devices. ' +
+  description: 'Show and control temporary windows. In Voice, create a titled view on the phone using commandId, viewId and view. In typed chat use show_in_chat. ' +
+    'Target defaults to active (latest snapshot, otherwise first connected tab). desktop or phone selects the latest of that kind; all broadcasts. ' +
+    'iPhone Voice: voice-window previous, next or close acts on the selected result without ending the call. Set action, omit viewId. ' +
     'For window requests, act by intent rather than coordinates: resolve names and "that one" from snapshot titles and front, then use their viewIds. Place a window in a named region; arrange with auto ("tidy up"), side-by-side (left to right; "X right, Y left" uses viewIds [Y, X]), grid, or cascade ("stack"; viewIds are front-to-back, first frontmost—put the desired top window first). On phones, geometry requests focus the named window. Minimise, restore or close everything with minimise-all, restore-all or close-all. Pin or unpin on request; report it applied only when the result confirms storage succeeded, otherwise relay the result. ' +
-    'Show or hide Dan’s conversation transcript, navigate his visible shell page (home, factory board or task/issue, settings section, usage, notes, knowledge, Workspaces (legacy page key "folio"), status, or Health when both module and client are enabled; legacy page "daily" is an alias), create, update, show, close, minimise, restore, focus, move, resize, or arrange a temporary workspace view, or change its context panel. Use operation session to change the current session, not saved defaults: action language with value da or en, action voice with value end, or action camera with value front, rear or off. The page applies session changes; the backend never requests browser permissions. For video, applied confirms capture started, not frame delivery; only claim receiving sampled updates after delivery is confirmed. If the page refuses for missing camera or microphone permission, relay its reason and tell Dan to grant permission in the browser. For readable summaries or dates, reuse the matching existing window or create a text view: {"version":1,"title":"Summary","renderer":"text","source":{"id":"now","status":"complete"},"data":{"format":"plain","content":"Actual returned summary"}}. To show a set of results such as bookings, emails or events, create a clean list view, one item per result with only what Dan needs, never raw JSON or full message bodies: {"commandId":"hotels-1","operation":"create","viewId":"hotels-found","view":{"version":1,"title":"Hotels found","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"Hotel Alpha","description":"Booked 12 Nov, 3 nights"}]}}}; create and update both need viewId and view, and view is a JSON object, never a string of JSON. A create command takes only those (plus commandId and target), so position a new view with a separate place, arrange, move or resize command. When a command is refused, the reason names the field to fix: correct it and retry once, and say a view was or was not shown only as the result reports. For chart or timeline requests, create a view with renderer chart or timeline; chart data uses kind line, bar or area and 1–5 named series of x/y points, up to 1,000 points total. Timeline views use data.events in the given order; each event needs a title and at or label (or both), with optional description. Use label (1–40 characters) for seasons or periods such as "2009/10"; use at (RFC 3339 date-time or YYYY-MM-DD) for precise dates. Use an HTML view for richer visuals. Conversation visibility is reversible and needs no confirmation. Supply a unique commandId. Navigation section is settings-only; taskId and positive integer issueNumber are factory-only. Success requires a tab to acknowledge applying the command; relay its refusal reason.',
+    'Show or hide Dan’s conversation transcript, navigate his visible shell page (home, factory board or task/issue, settings section, usage, notes, knowledge, Workspaces (legacy page key "folio"), status, or Health when both module and client are enabled; legacy page "daily" is an alias), create, update, show, close, minimise, restore, focus, move, resize, or arrange a temporary workspace view, or change its context panel. Use operation session to change the current session, not saved defaults: action voice with value end, or action camera with value front, rear or off. The page applies session changes; the backend never requests browser permissions. For video, applied confirms capture started, not frame delivery; only claim receiving sampled updates after delivery is confirmed. If the page refuses for missing camera or microphone permission, relay its reason and tell Dan to grant permission in the browser. For readable summaries or dates, reuse the matching existing window or create a text view: {"version":1,"title":"Summary","renderer":"text","source":{"id":"now","status":"complete"},"data":{"format":"plain","content":"Actual returned summary"}}. To show a set of results such as bookings, emails or events, create a clean list view, one item per result with only what Dan needs, never raw JSON or full message bodies: {"commandId":"hotels-1","operation":"create","viewId":"hotels-found","view":{"version":1,"title":"Hotels found","renderer":"list","source":{"id":"now","status":"complete"},"data":{"items":[{"title":"Hotel Alpha","description":"Booked 12 Nov, 3 nights"}]}}}; create and update both need viewId and view, and view is a JSON object, never a string of JSON. A create command takes only those (plus commandId and target), so position a new view with a separate place, arrange, move or resize command. When a command is refused, the reason names the field to fix: correct it and retry once, and say a view was or was not shown only as the result reports. For chart or timeline requests, create a view with renderer chart or timeline; chart data uses kind line, bar or area and 1–5 named series of x/y points, up to 1,000 points total. Timeline views use data.events in the given order; each event needs a title and at or label (or both), with optional description. Use label (1–40 characters) for seasons or periods such as "2009/10"; use at (RFC 3339 date-time or YYYY-MM-DD) for precise dates. Use an HTML view for richer visuals. Supply a unique commandId. Navigation section is settings-only; taskId and positive integer issueNumber are factory-only. Success requires a tab to acknowledge applying the command; relay its refusal reason.',
   inputSchema: workspaceCommandSchema,
   sensitive: true,
   explainInvalidInput: explainWorkspaceCommand,
@@ -499,6 +753,8 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         throw new ToolRefusal('A browser session can only control existing windows, the conversation, the session and the layout. Creating, updating or navigating views is done by Jarvis. Nothing was changed or shown.');
       }
     }
+    const guidance = appleMapsGuidance(input);
+    if (guidance) throw new ToolRefusal(guidance);
     if (!isWorkspaceCommand(input, generatedViewValidationOptions(request.server))) {
       if (typeof input === 'object' && input !== null && !Array.isArray(input) &&
           (input as Record<string, unknown>).operation === 'conversation') {
@@ -522,10 +778,20 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         request.server.jarvisTools.get('health_query')?.moduleId !== 'health') {
       throw new ToolRefusal('Health services are not enabled. No page was opened.');
     }
-    await request.server.workspaceCommands.execute(request.server.ownerObjectId, input, signal);
+    if ((input.operation === 'create' || input.operation === 'update') && input.target !== 'desktop' && input.target !== 'all') {
+      const sessionId = await chatReplySession(request);
+      if (sessionId) {
+        const view = input.view;
+        const version = view.renderer === 'html-app'
+          ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(view.data.artifactId, request.server.ownerObjectId, signal))?.version
+          : undefined;
+        return { type: 'generated-view', view, ...await deliverChatWindow(request.server, sessionId, input, signal, version) };
+      }
+    }
+    const delivery = await request.server.workspaceCommands.execute(request.server.ownerObjectId, input, signal);
     if (input.operation === 'create' || input.operation === 'update' ||
         (input.operation === 'context-panel' && input.action === 'open' && input.view !== undefined)) {
-      return { type: 'generated-view', view: input.view };
+      return { type: 'generated-view', view: input.view, ...(delivery ? { confirmation: chatDeliveryReceipts[delivery] } : {}) };
     }
     if (input.operation === 'navigate') return { applied: true, ...input };
     if (input.operation === 'conversation' || input.operation === 'session') return { applied: true, ...input };

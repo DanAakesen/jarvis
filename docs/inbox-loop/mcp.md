@@ -28,9 +28,9 @@ Assistants that let you send a request header:
 
 These client settings follow each product's documented options but were not run against this server.
 
-## Not supported yet: ChatGPT and claude.ai custom connectors
+## OAuth-only connectors are not supported
 
-Those connectors authenticate with OAuth (or not at all) and cannot send a fixed bearer header. Connecting them needs an OAuth authorization server in front of this route. The planned route is an Entra app registration with `inbox.read` and `inbox.write` scopes, like the Health connector. Creating an Entra registration is an owner action and has not been done, so this is **not built**. Until then, ChatGPT and claude.ai can still capture by the iPhone Shortcut path or by the vault `AGENTS.md` convention.
+`/inbox/mcp` requires an Inbox bearer credential and does not provide an OAuth flow. Use a client that can send the header, or capture through the [iPhone Shortcut](shortcut.md).
 
 ## Safety notes
 

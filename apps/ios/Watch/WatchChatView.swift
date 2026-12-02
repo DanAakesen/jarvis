@@ -6,51 +6,45 @@ struct WatchChatView: View {
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var editingDraft = false
+    /// The reader reopened the composer while browsing history; any new scroll away from the end clears it.
+    @State private var reopened = false
+    @State private var reading = false
+    @FocusState private var editingDraft: Bool
+    @AccessibilityFocusState private var messageFocused: Bool
+    @State private var composerHeight: CGFloat = 52
+    @State private var safeAreaBottom: CGFloat = 0
     var dictate: () -> Void
     @Binding var pendingDictation: Bool
+
+    /// Real content after the newest message, so scrolling to the end brings it fully above the composer.
+    private var clearance: CGFloat {
+        CGFloat(WatchChatLayout.endClearance(composerHeight: Double(composerHeight), safeAreaBottom: Double(safeAreaBottom)))
+    }
+
+    /// Drafting, dictation and voice keep their controls on screen; only an idle composer may shrink.
+    private var composerBusy: Bool {
+        editingDraft || !model.draft.isEmpty || model.startingVoice || model.dictationState != .idle
+    }
+    private var expanded: Bool { !reading || reopened || composerBusy }
+    private var composerDisabled: Bool {
+        model.busy || model.startingVoice || model.voiceID != nil || model.dictationState != .idle
+    }
+
     var body: some View {
-        VStack(spacing: 3) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        if !connection.reachable {
-                            Text("iPhone unavailable. Voice and sending need a connection.").font(.caption).foregroundStyle(.secondary)
-                        } else if let error = model.historyError {
-                            Text(error).font(.caption).foregroundStyle(.secondary)
-                                .accessibilityIdentifier("watch.history.error")
-                        }
-                        ForEach(model.messages) { message in
-                            HStack {
-                                if message.user { Spacer(minLength: 12) }
-                                Text(message.text).font(.body)
-                                    .padding(message.user ? 7 : 0)
-                                    .background {
-                                        if message.user {
-                                            RoundedRectangle(cornerRadius: 15).fill(WatchStyle.amber.opacity(0.12))
-                                                .overlay { RoundedRectangle(cornerRadius: 15).stroke(WatchStyle.amber.opacity(0.34), lineWidth: 0.5) }
-                                        }
-                                    }
-                                    .accessibilityLabel("\(message.user ? "You" : "Jarvis"): \(message.text)")
-                                if !message.user { Spacer(minLength: 0) }
-                            }.id(message.id)
-                        }
-                        Color.clear.frame(height: 1).id("latest")
-                    }
+        Group {
+            if model.voiceID != nil {
+                WatchVoiceView()
+            } else {
+                ZStack(alignment: .bottom) {
+                    conversation
+                    composerLayer
                 }
-                .defaultScrollAnchor(.bottom)
-                .onChange(of: model.messages.last?.text) { _, _ in
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { proxy.scrollTo("latest", anchor: .bottom) }
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
-            composer
+                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { safeAreaBottom = $0 }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle("Jarvis").navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $editingDraft) {
-            NavigationStack { WatchTextEditor(title: "Message", text: $model.draft) }
-        }
-         .task {
+        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .task {
             beginPendingDictation()
             await model.history()
         }
@@ -59,81 +53,237 @@ struct WatchChatView: View {
             if phase == .active { Task { await model.history() } }
             else if phase == .background { model.interruptDictation() }
         }
-        .onDisappear { model.interruptDictation() }
+        .onDisappear {
+            model.interruptDictation()
+            model.leaveReplyDeepLink()
+        }
         .onChange(of: connection.reachable) { _, reachable in if reachable && !model.busy { Task { await model.history() } } }
     }
+
+    /// One continuous scroll view; the system navigation bar and the floating composer sit above it.
+    private var conversation: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if !connection.reachable {
+                        Text("iPhone unavailable. Voice and sending need a connection.").font(.caption).foregroundStyle(.secondary)
+                    } else if let error = model.historyError {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("watch.history.error")
+                    }
+                    ForEach(model.messages) { message in
+                        HStack {
+                            if message.user { Spacer(minLength: 12) }
+                            Text(message.text).font(.body)
+                                .padding(message.user ? 7 : 0)
+                                .background {
+                                    if message.user {
+                                        RoundedRectangle(cornerRadius: 15).fill(WatchStyle.accent.opacity(0.12))
+                                            .overlay { RoundedRectangle(cornerRadius: 15).stroke(WatchStyle.accent.opacity(0.34), lineWidth: 0.5) }
+                                    }
+                                }
+                                .accessibilityLabel("\(message.user ? "You" : "Jarvis"): \(message.text)")
+                            if !message.user { Spacer(minLength: 0) }
+                        }.id(message.id)
+                    }
+                    if let failure = model.audioFailure {
+                        Text(failure.message).font(.caption).fixedSize(horizontal: false, vertical: true)
+                        WatchLabelledButton(title: "Retry", systemName: "arrow.clockwise") {
+                            Task { await model.retryAudio() }
+                        }
+                        .disabled(composerDisabled)
+                        .accessibilityHint(failure.action == .dictation ? "Try dictation again" : "Start voice again")
+                    }
+                    Color.clear.frame(height: clearance).id("latest").accessibilityHidden(true)
+                }
+            }
+            .defaultScrollAnchor(.bottom)
+            .task(id: model.replyTargetMessageID) {
+                guard let messageID = model.replyTargetMessageID else { return }
+                await Task.yield()
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    proxy.scrollTo(messageID, anchor: .center)
+                }
+            }
+            .task {
+                #if DEBUG
+                // Simulator capture of the reading-history state from synthetic messages.
+                if ProcessInfo.processInfo.arguments.contains("--watch-chat-reading"), model.messages.count > 1 {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    proxy.scrollTo(model.messages[1].id, anchor: .top)
+                }
+                #endif
+            }
+            // The clearance is real content, not a margin: scrolling anchors ignore margins, which left the last lines behind the composer.
+            .ignoresSafeArea(.container, edges: .bottom)
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                max(0, geometry.contentSize.height - geometry.visibleRect.maxY)
+            } action: { _, distance in
+                let next = WatchChatLayout.isReading(distanceFromEnd: Double(distance), wasReading: reading, clearance: Double(clearance))
+                guard next != reading else { return }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                    reading = next
+                    if !next { reopened = false }
+                }
+            }
+            .onScrollPhaseChange { _, phase in
+                // A new scroll while reading history collapses a composer the reader had reopened.
+                if phase.isScrolling, reading, reopened {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { reopened = false }
+                }
+            }
+            .onChange(of: clearance) { _, _ in
+                // A taller composer (status row) must not slide the newest message back under it.
+                guard !reading else { return }
+                proxy.scrollTo("latest", anchor: .bottom)
+            }
+            .onChange(of: model.audioFailure) { _, failure in
+                guard failure != nil else { return }
+                reopened = true
+                proxy.scrollTo("latest", anchor: .bottom)
+            }
+            .onChange(of: model.messages.last?.text) { _, _ in
+                guard !reading else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { proxy.scrollTo("latest", anchor: .bottom) }
+            }
+            .onChange(of: model.messages.last?.id) { _, _ in
+                // Sending always returns to the conversation's end; incoming text never moves a reader.
+                guard model.messages.last?.user == true else { return }
+                reopened = true
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { proxy.scrollTo("latest", anchor: .bottom) }
+            }
+        }
+    }
+
+    private func reopenComposer() {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { reopened = true }
+        Task { await Task.yield(); messageFocused = true }
+    }
+
     private func beginPendingDictation() {
         guard pendingDictation else { return }
         pendingDictation = false
         Task { await Task.yield(); dictate() }
     }
-    private var composer: some View {
-        VStack(spacing: 3) {
-            if model.startingVoice {
-                HStack {
-                    Text(model.waitingForVoiceConnection ? "Connecting to iPhone…" : "Starting voice…")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Cancel") { Task { await model.cancelVoiceStart() } }
-                        .frame(minHeight: 32)
-                        .accessibilityLabel("Cancel voice start")
-                }.font(.caption2).buttonStyle(.plain)
-            }
-            if model.dictationState != .idle {
-                HStack {
-                    if model.dictationState == .connecting {
-                        Text("Preparing microphone…")
-                    } else if model.dictationState == .listening {
-                        Text("Listening…")
+
+    private var composerLayer: some View {
+        VStack(spacing: 0) {
+            if expanded {
+                Group {
+                    if model.dictationState == .idle {
+                        composer
                     } else {
-                        Text("Transcribing…")
+                        dictationControls
                     }
-                    Spacer()
-                    if model.dictationState == .listening {
-                        Button("Stop") { Task { await model.stopDictation() } }
-                    } else {
-                        Button("Cancel") { model.cancelDictation() }
-                            .frame(minHeight: 32)
-                            .accessibilityLabel("Cancel dictation")
-                    }
-                }.font(.caption2).buttonStyle(.plain)
-            }
-            if model.voiceID != nil {
+                }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
+                    .background(alignment: .bottom) { WatchEdgeFade(edge: .bottom).frame(height: composerHeight + 24).offset(y: 8) }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
+            } else {
                 HStack {
-                    WatchOrb(activity: JarvisOrbActivity(watchVoiceStatus: model.voiceState, isMuted: model.muted), isAnimated: true)
-                        .frame(width: 30, height: 30)
-                    Text(model.voiceState).font(.caption2)
-                    Spacer()
-                    Button { Task { await model.setMuted() } } label: {
-                        Image(systemName: model.muted ? "mic.slash" : "mic").frame(width: 30, height: 32)
-                    }.accessibilityLabel(model.muted ? "Unmute" : "Mute")
-                    Button("End") { Task { await model.endVoice() } }.foregroundStyle(.red).frame(minHeight: 32)
-                }.buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                    WatchIconButton(systemName: "ellipsis.bubble", label: "Reply", action: reopenComposer)
+                }.padding(.horizontal, 6)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.8, anchor: .bottomTrailing)))
             }
-            HStack(spacing: 2) {
-                Button { editingDraft = true } label: {
-                    Text(model.draft.isEmpty ? "Message" : model.draft)
-                        .foregroundStyle(model.draft.isEmpty ? Color.secondary : Color.primary)
-                        .font(.caption).lineLimit(1)
-                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .disabled(model.voiceID != nil || model.busy || model.startingVoice || model.dictationState != .idle)
-                .accessibilityLabel("Message draft")
-                .accessibilityValue(model.draft.isEmpty ? "Empty" : model.draft)
-                if !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill") }
-                        .foregroundStyle(WatchStyle.amber)
-                        .disabled(model.busy || model.startingVoice || model.voiceID != nil || model.dictationState != .idle).accessibilityLabel("Send message")
-                }
-                Button(action: dictate) { Image(systemName: "mic.fill").frame(width: 32, height: 38) }
-                    .foregroundStyle(WatchStyle.amber)
-                    .disabled(model.busy || model.startingVoice || model.voiceID != nil || model.dictationState != .idle).accessibilityLabel("Dictate into draft")
-                Button { Task { await model.startVoice() } } label: { WatchOrb().frame(width: 26, height: 26).frame(width: 32, height: 38) }
-                    .disabled(model.busy || model.startingVoice || model.dictationState != .idle).accessibilityLabel("Start voice session")
-            }.buttonStyle(.plain).padding(.horizontal, 8)
-                .background(WatchStyle.surface, in: Capsule())
-                .overlay { Capsule().stroke(.white.opacity(0.2), lineWidth: 0.5) }
         }
+    }
+
+    private var composer: some View {
+        let hasDraft = !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 4) {
+            if model.startingVoice {
+                voiceStartStatus
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .watchGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.horizontal, 4)
+            }
+            HStack(alignment: .bottom, spacing: 0) {
+                // The preview sizes the glass row. The native field still handles the tap and opens the keyboard.
+                Text(verbatim: model.draft.isEmpty ? "Message" : model.draft)
+                    .font(.callout)
+                    .foregroundStyle(model.draft.isEmpty ? Color.secondary : Color.primary)
+                    .lineLimit(model.draft.isEmpty ? 1 : 3)
+                    .minimumScaleFactor(model.draft.isEmpty ? 0.8 : 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .accessibilityHidden(true)
+                    .overlay {
+                        TextField("Message", text: $model.draft, axis: .vertical)
+                            .textFieldStyle(.plain)
+                            .focused($editingDraft)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .mask { Color.clear }
+                            .contentShape(Rectangle())
+                            .disabled(composerDisabled)
+                            .accessibilityLabel("Edit message")
+                            .accessibilityFocused($messageFocused)
+                            .accessibilityIdentifier("watch.chat.editDraft")
+                    }
+                if hasDraft {
+                    Button { Task { await model.send() } } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .foregroundStyle(WatchStyle.accent)
+                    .disabled(composerDisabled)
+                    .accessibilityLabel("Send message")
+                } else {
+                    Button(action: dictate) {
+                        Image(systemName: "mic.fill")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .foregroundStyle(WatchStyle.accent)
+                    .disabled(composerDisabled).accessibilityLabel("Dictate")
+                    Button { Task { await model.startVoice() } } label: {
+                        WatchOrb().frame(width: 26, height: 26)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(composerDisabled).accessibilityLabel("Start voice")
+                }
+            }.buttonStyle(.plain).padding(.leading, 6)
+                .watchGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .padding(.horizontal, 4)
+        }
+    }
+
+    private var voiceStartStatus: some View {
+        HStack {
+            Text(model.waitingForVoiceConnection ? "Connecting to iPhone…" : "Starting voice…")
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Cancel") { Task { await model.cancelVoiceStart() } }
+                .frame(minHeight: 32)
+                .accessibilityLabel("Cancel voice start")
+        }.font(.caption2).buttonStyle(.plain)
+    }
+
+    private var dictationControls: some View {
+        VStack(spacing: 4) {
+            switch model.dictationState {
+            case .listening:
+                Text(model.repairingAudio ? "Audio changed. Reconnecting…" : "Listening…")
+                    .font(.caption2)
+                WatchLabelledButton(title: "Stop", systemName: "stop.fill") {
+                    Task { await model.stopDictation() }
+                }
+                .accessibilityHint("Finish dictation and add the words to your draft")
+                .accessibilityIdentifier("watch.dictation.stop")
+            case .connecting, .finishing:
+                Text(model.dictationState == .connecting ? "Preparing microphone…" : "Transcribing…")
+                    .font(.caption2)
+                WatchLabelledButton(title: "Cancel", systemName: "xmark") { model.cancelDictation() }
+                    .accessibilityLabel("Cancel dictation")
+            case .idle:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 4)
     }
 }

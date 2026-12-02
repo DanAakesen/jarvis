@@ -43,7 +43,7 @@ final class JarvisTodayModel: ObservableObject {
     @Published private(set) var brief = JarvisTodaySection<JarvisHomeBrief>()
     private var briefGeneration = 0
     @Published private(set) var now: Date
-    @Published var activity = JarvisTodayActivityState()
+    @Published var activity = JarvisTodayActivityState(range: .week)
 
     private let dependencies: JarvisTodayDependencies
     private let timeCalendar = JarvisHealthSyncWindow.calendar
@@ -53,8 +53,48 @@ final class JarvisTodayModel: ObservableObject {
         now = dependencies.now()
     }
 
+    var healthClient: JarvisHealthClient? { dependencies.healthClient }
     var notesClient: JarvisNotesClient? { dependencies.notes }
     var isFixture: Bool { dependencies.fixture != nil }
+
+    @Published private(set) var pinnedNotePaths: [String] = []
+    @Published private(set) var pinnedNoteTitles: [String: String] = [:]
+    private var pinRequest = UUID()
+
+    func refreshPinnedNotes(force: Bool = false) async {
+        let request = UUID()
+        pinRequest = request
+        await JarvisAppCache.bindIfNeeded()
+        await JarvisSharedNotes.shared.prepare()
+        let paths = JarvisSharedNotes.shared.current.pinnedNotePaths
+        guard pinRequest == request, !Task.isCancelled else { return }
+        let changed = Set(paths) != Set(pinnedNotePaths)
+        pinnedNotePaths = paths
+        guard !paths.isEmpty, let client = notesClient else { pinnedNoteTitles = [:]; return }
+        let repository = await JarvisAppCache.pinnedSummaries(paths: Set(paths), client: client)
+        for await update in repository.updates(force: force || changed) {
+            guard pinRequest == request, !Task.isCancelled else { return }
+            switch update {
+            case .cached(let notes, _), .fresh(let notes):
+                pinnedNoteTitles = Dictionary(notes.map { ($0.path, $0.title) }, uniquingKeysWith: { first, _ in first })
+            case .failed, .refreshing: break // Paths remain usable when summaries are unavailable.
+            }
+        }
+    }
+
+    @Published private var trainingTargets: JarvisHealthTargets?
+    var periodWorkoutTarget: Double? {
+        if let fixture = dependencies.fixture {
+            return JarvisHealthLogic.sessionTarget(fixture.weeklyTrainingTarget, days: activity.range.dayCount)
+        }
+        guard let targets = trainingTargets?.targets,
+              let gym = targets.gymSessionsPerWeek, let run = targets.runSessionsPerWeek else { return nil }
+        return JarvisHealthLogic.sessionTarget(gym + run, days: activity.range.dayCount)
+    }
+    var periodWorkouts: [JarvisGymLogEntry] {
+        JarvisTodayActivity.entriesInRange(workouts.value ?? [], range: activity.range, now: now, calendar: timeCalendar)
+            .sorted { $0.performedAt > $1.performedAt }
+    }
 
     // MARK: Derived
 
@@ -118,39 +158,6 @@ final class JarvisTodayModel: ObservableObject {
         JarvisTodayCorrelation.notes(for: entry, in: notes.value ?? [])
     }
 
-    /// "Chest · 2 d ago", or nil while there is nothing true to say yet.
-    func lastWorkoutText(language: JarvisAppLanguage) -> String? {
-        guard let entries = workouts.value else { return nil }
-        guard let last = entries.max(by: { $0.performedAt < $1.performedAt }) else {
-            return JarvisTodayLocalization.string(.noWorkoutYet, language: language)
-        }
-        let days = timeCalendar.dateComponents(
-            [.day],
-            from: timeCalendar.startOfDay(for: last.performedAt),
-            to: timeCalendar.startOfDay(for: now)
-        ).day ?? 0
-        let ago: String
-        switch days {
-        case ...0: ago = JarvisTodayLocalization.string(.agoToday, language: language)
-        case 1: ago = JarvisTodayLocalization.string(.agoYesterday, language: language)
-        default: ago = JarvisTodayLocalization.string(.agoDays, count: days, language: language)
-        }
-        let name = last.healthActivity.map { JarvisHealthLocalization.workoutName($0, language: language) }
-            ?? last.session.shortTitle(language: language)
-        return name + " · " + ago
-    }
-
-    /// "Bench press · 80 kg", or nil while there is nothing true to say yet.
-    func lastLiftText(language: JarvisAppLanguage) -> String? {
-        guard let entries = workouts.value else { return nil }
-        let lifts = entries.compactMap { entry in entry.lift.map { (entry.performedAt, $0) } }
-        guard let last = lifts.max(by: { $0.0 < $1.0 })?.1 else {
-            return JarvisTodayLocalization.string(.noLiftYet, language: language)
-        }
-        let weight = last.weightKg.rounded() == last.weightKg ? String(Int(last.weightKg)) : String(last.weightKg)
-        return last.exercise + " · " + weight + " kg"
-    }
-
     /// True when a block failed because the phone is offline but still shows what it loaded earlier.
     var isShowingOfflineCopy: Bool {
         (calendar.failure == .offline && calendar.value != nil)
@@ -174,6 +181,7 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedSteps: Void = loadSteps()
         async let loadedWorkouts: Void = loadWorkouts()
         async let loadedActivity: Void = loadActivity()
+        trainingTargets = try? await dependencies.healthClient?.trainingTargets()
         _ = await (loadedCalendar, loadedTasks, loadedSteps, loadedWorkouts, loadedActivity)
     }
 
@@ -197,6 +205,7 @@ final class JarvisTodayModel: ObservableObject {
         guard let client = dependencies.notes else { throw JarvisTodayFailure.unavailable }
         do {
             _ = try await client.setTaskDone(task, done: true)
+            await JarvisSharedNotes.shared.change(.init(.unpinTask, id: task.pinKey), client: client)
         } catch {
             // A conflict or uncertain write needs fresh versions before another attempt.
             await JarvisAppCache.invalidateAll(.tasks)
@@ -241,11 +250,11 @@ final class JarvisTodayModel: ObservableObject {
 
     private func loadCalendar(force: Bool) async {
         let start = timeCalendar.startOfDay(for: now)
-        let end = timeCalendar.date(byAdding: .day, value: 2, to: start) ?? start
+        let end = timeCalendar.date(byAdding: .day, value: 30, to: start) ?? start
         let source = dependencies.calendar
         let currentNow = now
         await load(
-            .calendar, scope: String(Int(start.timeIntervalSince1970)), force: force, into: \.calendar,
+            .calendar, scope: "month-" + String(Int(start.timeIntervalSince1970)), force: force, into: \.calendar,
             fetch: { _ in .modified(try await source.entries(from: start, to: end), validator: nil) },
             map: { JarvisTodayAgenda.upcoming($0, now: currentNow) }
         )

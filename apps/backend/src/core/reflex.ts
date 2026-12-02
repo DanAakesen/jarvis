@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import type { WorkspaceSnapshot } from '@jarvis/contracts';
-import { confirmToolCall, type ToolCallOutcome } from './tool-calls.js';
-import { ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
+import { confirmToolCall, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
+import { effectOf, ToolFailure, ToolRefusal, type RegisteredTool } from './tool-registry.js';
 import { isWorkspaceReflexOperation } from './workspace-commands.js';
 import { startWorkPresentation } from './work-presentation.js';
 import {
@@ -14,6 +14,7 @@ import {
   type JevFailure,
 } from './jev.js';
 import type { DecisionProviderId, DecisionTarget, DecisionTargetResolver } from './decision-provider.js';
+import { withConfirmationTurn } from './owner-interactions.js';
 
 const requestTimeoutMs = 1_200;
 const maxResponseBytes = 256 * 1024;
@@ -436,7 +437,11 @@ export async function executeReflexAction(
     request.routeOptions.url?.includes('/voice') ? 'voice' : 'chat',
   );
   try {
-    result = await target.tool.execute(target.arguments, request, signal);
+    const execute = () => target.tool.execute(target.arguments, request, signal);
+    result = /^[1-9][0-9]{0,18}$/u.test(messageId) &&
+        BigInt(messageId) <= 9223372036854775807n
+      ? await withConfirmationTurn(messageId, execute)
+      : await execute();
     const serialized = JSON.stringify(result);
     if (serialized === undefined || Buffer.byteLength(serialized) > 1024 * 1024) {
       throw new Error('Invalid tool result');
@@ -447,10 +452,12 @@ export async function executeReflexAction(
       result = { refused: error.message };
     } else if (error instanceof ToolFailure && !signal.aborted) {
       outcome = 'error';
-      result = { failure: error.message };
+      result = { failure: error.message, ...(error.outcomeUnknown ? { outcomeUnknown: true } : {}) };
     } else {
+      const unexpected = unexpectedToolFailure(error, signal.aborted, effectOf(target.tool, target.arguments));
       outcome = 'error';
-      result = { error: 'Tool execution failed' };
+      result = unexpected.result;
+      request.log.warn({ tool: target.tool.name, ...unexpected.log }, 'tool.execution_failed');
     }
   } finally {
     if (outcome === 'error') request.server.systemHealthDiagnostics.record('failed');

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { sanitizeManagedProviderCause, type ManagedProviderCause } from '../managed-provider-cause.js';
-import { normalizeFoundryProjectEndpoint } from '../voice/relay.js';
+import { normalizeFoundryProjectEndpoint } from '../voice/live-protocol.js';
 import type { VisualContext } from './visual-context.js';
 
 export const CHAT_AGENT_PHASES = [
@@ -38,12 +38,15 @@ export interface FoundryAgentSessionTelemetry {
 
 export interface ConversationAgentInput {
   readonly messageId: string;
+  readonly requestId?: string;
   readonly sessionId?: string;
   readonly agentSessionId?: string;
   readonly turnId?: string;
   readonly text: string;
   /** Set by the voice relay on the PI engine: the reply is spoken aloud, so the agent keeps it short and plain. */
   readonly channel?: 'voice';
+  readonly voiceSurface?: 'carplay';
+  readonly windowsSurface?: import('./windows-origin.js').WindowsSurface;
   readonly smoke?: boolean;
   readonly smokeHistory?: readonly { readonly role: 'user' | 'assistant'; readonly text: string }[];
   readonly smokeApproval?: boolean;

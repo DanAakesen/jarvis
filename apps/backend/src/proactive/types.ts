@@ -1,4 +1,4 @@
-export const sourceIds = ['todos', 'calendar', 'mail', 'weather', 'factory', 'news', 'travel', 'x', 'health', 'nutrition', 'notes', 'memory'] as const;
+export const sourceIds = ['todos', 'calendar', 'mail', 'weather', 'factory', 'news', 'travel', 'x', 'health', 'nutrition', 'notes', 'memory', 'location'] as const;
 export type SourceId = typeof sourceIds[number];
 export const findingCategories = [
   'deadline', 'clash', 'travel', 'todo', 'prep', 'news', 'weather', 'status', 'suggestion',
@@ -25,6 +25,8 @@ export type SourceStatus = {
   state: 'ok' | 'unavailable' | 'stale' | 'disabled' | 'not_run';
   reason: string | null;
   observedAt: string | null;
+  verifiedAt?: string | null;
+  invalidatedAt?: string | null;
 };
 
 export type Item = {
@@ -42,6 +44,7 @@ export type Item = {
   state: 'new' | 'seen' | 'dismissed' | 'snoozed';
   snoozedUntil: string | null;
   feedback: 'useful' | 'wrong' | null;
+  fewerLikeThis?: boolean;
   runId: string | null;
   todoAdded: boolean;
   createdAt: string;
@@ -52,7 +55,7 @@ export interface SourceFact {
   identity?: string;
   taskScope?: 'personal' | 'work';
   projectRelated?: boolean;
-  kind: 'todo' | 'event' | 'mail' | 'weather' | 'factory' | 'news' | 'travel' | 'health' | 'nutrition' | 'note' | 'memory' | 'commitment';
+  kind: 'todo' | 'event' | 'mail' | 'weather' | 'factory' | 'news' | 'travel' | 'health' | 'nutrition' | 'note' | 'memory' | 'commitment' | 'location';
   label: string;
   text: string;
   observedAt: string;
@@ -62,6 +65,8 @@ export interface SourceFact {
   allDay?: boolean;
   dueHasTime?: boolean;
   remindAtDue?: boolean;
+  weatherDestination?: string;
+  weatherEventRef?: string;
   highPriority?: boolean;
 }
 
@@ -76,14 +81,18 @@ export interface SourceResult {
 export interface ProactiveSettings {
   paused: boolean;
   monthlyBudgetDkk: number;
+  backgroundTurnsPerDay: number;
   sources: Record<SourceId, boolean>;
   categories: Record<FindingCategory, boolean>;
   suggestionScope: SuggestionScopePreference;
   newsFeeds: string[];
   guidance: string;
+  brainInstructions?: string;
 }
 
 export interface SourceContext {
+  admittedWake?: boolean;
+  calendarFacts?: readonly SourceFact[];
   now: Date;
   signal: AbortSignal;
   settings: ProactiveSettings;
@@ -93,4 +102,30 @@ export interface ProactiveSource {
   id: SourceId;
   label: string;
   read(context: SourceContext): Promise<SourceResult>;
+}
+
+/** Evidence shared by Inbox review and alert delivery for a claimed PI review slot. */
+export interface FindingsStoredContext {
+  runId: string;
+  trigger: RunSummary['trigger'];
+  now: Date;
+  signal: AbortSignal;
+  findings: {
+    modelGenerated?: boolean;
+    itemId: string;
+    dedupeKey: string;
+    evidenceRefs: string[];
+    category: NonNullable<Item['category']>;
+    suggestionScope: Item['suggestionScope'];
+    relatedCategories?: Item['relatedCategories'];
+    urgency: Item['urgency'];
+    dueAt: string | null;
+    dueHasTime: boolean;
+    highPriority: boolean;
+    suggestedTodo?: string;
+  }[];
+  facts: Pick<SourceFact & { source: SourceId },
+    'ref' | 'identity' | 'taskScope' | 'projectRelated' | 'source' | 'kind' | 'text' |
+    'dueAt' | 'dueHasTime' | 'remindAtDue' | 'highPriority' | 'startsAt' | 'endsAt' | 'allDay'>[];
+  sources: { id: SourceId; state: 'ok' | 'unavailable'; reason?: string }[];
 }

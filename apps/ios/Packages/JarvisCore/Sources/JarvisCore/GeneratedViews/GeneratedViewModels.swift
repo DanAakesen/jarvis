@@ -11,6 +11,7 @@ public enum GeneratedViewRenderer: String, CaseIterable, Codable, Equatable, Sen
     case table
     case list
     case detail
+    case map
     case text
     case timeline
     case chart
@@ -306,6 +307,11 @@ public struct GeneratedStatusData: Codable, Equatable, Sendable {
 public struct GeneratedImage: Codable, Equatable, Sendable {
     public let url: String
     public let alt: String
+
+    static func permitsURL(_ value: String, trustedBlobHost: String?) -> Bool {
+        GeneratedViewValidator.safeHTTPS(value, hosts: ["github.com", "raw.githubusercontent.com", "avatars.githubusercontent.com"],
+                                         allowAzureSubdomains: false, trustedBlobHost: trustedBlobHost)
+    }
 }
 
 public struct GeneratedImageData: Codable, Equatable, Sendable {
@@ -350,6 +356,7 @@ public enum GeneratedView: Codable, Equatable, Sendable {
     case table(GeneratedViewEnvelope<GeneratedTableData>)
     case list(GeneratedViewEnvelope<GeneratedListData>)
     case detail(GeneratedViewEnvelope<GeneratedDetailData>)
+    case map(GeneratedViewEnvelope<AppleMapsViewData>)
     case text(GeneratedViewEnvelope<GeneratedTextData>)
     case timeline(GeneratedViewEnvelope<GeneratedTimelineData>)
     case chart(GeneratedViewEnvelope<GeneratedChartData>)
@@ -398,6 +405,8 @@ public enum GeneratedView: Codable, Equatable, Sendable {
             self = .table(try Self.decodeEnvelope(GeneratedTableData.self, from: raw))
         case .list:
             self = .list(try Self.decodeEnvelope(GeneratedListData.self, from: raw))
+        case .map:
+            self = .map(try Self.decodeEnvelope(AppleMapsViewData.self, from: raw))
         case .detail:
             self = .detail(try Self.decodeEnvelope(GeneratedDetailData.self, from: raw))
         case .text:
@@ -427,6 +436,8 @@ public enum GeneratedView: Codable, Equatable, Sendable {
             try Self.encodeEnvelope(envelope, renderer: "table", to: encoder)
         case .list(let envelope):
             try Self.encodeEnvelope(envelope, renderer: "list", to: encoder)
+        case .map(let envelope):
+            try Self.encodeEnvelope(envelope, renderer: "map", to: encoder)
         case .detail(let envelope):
             try Self.encodeEnvelope(envelope, renderer: "detail", to: encoder)
         case .text(let envelope):
@@ -878,6 +889,16 @@ private enum GeneratedViewValidator {
                     )
                 }
             }
+        case "map":
+            try checkKeys(data, path: path, allowed: ["lookupId", "request"], required: ["lookupId"])
+            guard let id = data["lookupId"]?.stringValue, UUID(uuidString: id) != nil else {
+                throw invalid(path, "requires a lookup identifier")
+            }
+            guard let rawQuery = data["request"] else { return }
+            let query = try object(rawQuery, path: "\(path).request")
+            guard AppleMapsRequest(searchFields: query) != nil else {
+                throw invalid(path, "contains an invalid Apple Maps request")
+            }
         case "detail":
             try checkKeys(data, path: path, allowed: ["fields"], required: ["fields"])
             let fields = try array(data["fields"], path: "\(path).fields", min: 0, max: 100)
@@ -971,12 +992,7 @@ private enum GeneratedViewValidator {
                 let image = try object(imageValue, path: imagePath)
                 try checkKeys(image, path: imagePath, allowed: ["url", "alt"], required: ["url", "alt"])
                 let url = try string(image["url"], path: "\(imagePath).url", min: 1, max: 2_000)
-                guard safeHTTPS(
-                    url,
-                    hosts: ["github.com", "raw.githubusercontent.com", "avatars.githubusercontent.com"],
-                    allowAzureSubdomains: false,
-                    trustedBlobHost: trustedBlobHost
-                ) else {
+                guard GeneratedImage.permitsURL(url, trustedBlobHost: trustedBlobHost) else {
                     throw invalid("\(imagePath).url", "must be a safe HTTPS image URL")
                 }
                 _ = try string(image["alt"], path: "\(imagePath).alt", min: 1, max: 500)
@@ -1158,7 +1174,7 @@ private enum GeneratedViewValidator {
         _ = try dateTime(.string(value), path: path)
     }
 
-    private static func safeHTTPS(
+    fileprivate static func safeHTTPS(
         _ value: String,
         hosts: Set<String>,
         allowAzureSubdomains: Bool,

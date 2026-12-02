@@ -2,23 +2,6 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-/// Render vault emphasis as text without changing the task's stored Markdown or write identity.
-enum JarvisTaskTitle {
-    static func formatted(_ source: String) -> AttributedString {
-        var title = (try? AttributedString(
-            markdown: source,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(source)
-        // The row opens task details; links in a title must not create nested navigation actions.
-        title.link = nil
-        return title
-    }
-
-    static func plain(_ source: String) -> String {
-        String(formatted(source).characters)
-    }
-}
-
 /// Shared task anatomy, inside a native List so swipe completion remains available.
 struct JarvisTaskListRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -112,8 +95,7 @@ struct JarvisTaskListRow: View {
         }
         .accessibilityLabel(JarvisTaskTitle.plain(task.text))
         .accessibilityValue([scope, priority, due].compactMap { $0 }.joined(separator: ", "))
-        .background(.regularMaterial, in: shape)
-        .clipShape(shape)
+        .jarvisRowSurface(shape)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("\(accessibilityPrefix).row.\(task.id)")
     }

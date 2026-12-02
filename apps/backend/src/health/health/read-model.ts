@@ -6,6 +6,7 @@ import { healthInboxByteLimit, healthInboxRowLimit } from '../health-upload/sql-
 import { healthSqlQuery, healthSqlTransaction } from '../health-upload/sql-transaction.js';
 import { healthDefinitions } from './persistence.js';
 import { dateOnly, instant, key } from './value.js';
+import type { MealLogRange } from '../routes/meal-log.js';
 
 type HistoryKind = 'metrics' | 'sleep' | 'workouts';
 export interface HealthCursor { date: string; key: string }
@@ -70,12 +71,142 @@ function withoutReadColumns(row: Record<string, unknown>) {
   return Object.fromEntries(Object.entries(row).filter(([field]) => !field.startsWith('read_')));
 }
 
+interface HistoricalWorkout {
+  manual: boolean; day: string; started: Date | null; kind: string | null; activeKcal: number | null;
+}
+
+const workoutMatchWindow = 2 * 60 * 60 * 1000;
+const strengthKinds = new Set(['20', '50', '11', '59', '63', 'gym', 'strengthtraining', 'traditionalstrengthtraining',
+  'functionalstrengthtraining', 'highintensityintervaltraining', 'hiit', 'crosstraining', 'coretraining']);
+
+/** Count each synced workout once, matching the nearest compatible unused manual log within two hours. */
+export function monthlyTraining(rows: HistoricalWorkout[]) {
+  const months = new Map<string, { days: Set<string>; total: number; kcal: number; measured: number }>();
+  const manual = new Map<number, HistoricalWorkout[]>();
+  const used = new Set<HistoricalWorkout>();
+  function count(day: string, activeKcal: number | null) {
+    const key = day.slice(0, 7);
+    const month = months.get(key) ?? { days: new Set<string>(), total: 0, kcal: 0, measured: 0 };
+    month.days.add(day);
+    month.total++;
+    if (activeKcal !== null) {
+      month.kcal += activeKcal;
+      month.measured++;
+    }
+    months.set(key, month);
+  }
+  for (const row of rows.filter(row => row.manual)) {
+    if (!row.started) continue;
+    const bucket = Math.floor(row.started.getTime() / workoutMatchWindow);
+    const group = manual.get(bucket) ?? [];
+    group.push(row); manual.set(bucket, group);
+  }
+  for (const row of rows.filter(row => !row.manual)) {
+    if (!row.started) { count(row.day, row.activeKcal); continue; }
+    const kind = (row.kind ?? '').toLowerCase().replace(/^hkworkoutactivitytype/, '').replace(/[^a-z0-9]/g, '')
+      .replace(/^(?:rawvalue|healthkit)(\d+)$/, '$1').replace('strenght', 'strength');
+    const group = strengthKinds.has(kind) ? 'strength' : ['run', 'running', '37'].includes(kind) ? 'cardio' : 'other';
+    const start = row.started.getTime(), bucket = Math.floor(start / workoutMatchWindow);
+    let nearest: HistoricalWorkout | undefined;
+    let distance = workoutMatchWindow;
+    for (const key of [bucket - 1, bucket, bucket + 1]) {
+      for (const candidate of manual.get(key) ?? []) {
+        const compatible = group === 'strength' ? candidate.kind !== 'cardio' && candidate.kind !== 'other' : candidate.kind === group;
+        const delta = Math.abs(candidate.started!.getTime() - start);
+        if (!used.has(candidate) && compatible && delta < distance) { nearest = candidate; distance = delta; }
+      }
+    }
+    if (nearest) used.add(nearest);
+    count(nearest?.day ?? row.day, row.activeKcal);
+  }
+  for (const row of rows) {
+    if (row.manual && !used.has(row)) count(row.day, row.activeKcal);
+  }
+  return Array.from(months, ([month, data]) => ({
+    month, days: data.days.size, total: data.total, activeKcal: data.measured ? data.kcal : null, measuredWorkouts: data.measured,
+  }))
+    .sort((a, b) => a.month.localeCompare(b.month));
+}
+
 /** Read-only, unregistered boundary. Existing root auth resolves owner; no owner argument or raw-inbox reads. */
 export class HealthReadModel {
   private constructor(private readonly pool: sql.ConnectionPool, private readonly owner: string) {}
   static forRequest(pool: sql.ConnectionPool, request: FastifyRequest) { return new HealthReadModel(pool, ownerId(resolveHealthOwner(request))); }
   /** Server-owned background reads; never pass an owner from request input. */
   static forOwner(pool: sql.ConnectionPool, owner: string) { return new HealthReadModel(pool, ownerId(owner)); }
+
+  async mealLog(range: MealLogRange, signal: AbortSignal) {
+    const request = this.pool.request().input('owner', sql.UniqueIdentifier, this.owner)
+      .input('start', sql.Date, range.startDate ? new Date(range.startDate) : null)
+      .input('end', sql.Date, range.endDate ? new Date(range.endDate) : null)
+      .input('beforeAt', sql.NVarChar(64), range.beforeAt ?? null)
+      .input('beforeId', sql.NVarChar(256), range.beforeId ?? null);
+    const pageSize = 10;
+    request.input('limit', sql.Int, pageSize + 1);
+    const result = await healthSqlQuery<{ id: string; occurredAt: string }>(request, `
+      SELECT TOP (@limit) id, meal_name AS name, meal_type AS mealType, occurred_at AS occurredAt,
+        energy_kcal AS kcal, protein_grams AS protein, carbohydrates_grams AS carbs,
+        fat_grams AS fat, fiber_grams AS fiber, confidence
+      FROM daily.nutrition_meals
+      CROSS APPLY (VALUES (CONVERT(datetimeoffset, occurred_at))) t(occurred)
+      WHERE owner_object_id=@owner AND deleted_at IS NULL
+        AND (@start IS NULL OR meal_date>=@start) AND (@end IS NULL OR meal_date<=@end)
+        AND (@beforeAt IS NULL OR t.occurred<CONVERT(datetimeoffset,@beforeAt)
+          OR (t.occurred=CONVERT(datetimeoffset,@beforeAt) AND id<@beforeId))
+      ORDER BY t.occurred DESC, id DESC;`, signal);
+    const items = result.recordset.slice(0, pageSize);
+    const last = items.at(-1);
+    return { items, next: last && result.recordset.length > pageSize ? { occurredAt: last.occurredAt, id: last.id } : null };
+  }
+
+  /** Return monthly totals, or occupied measurement ranges for body trends. */
+  async dashboardHistory(kind: 'training' | 'steps' | 'sleep' | 'nutrition' | 'body', signal: AbortSignal) {
+    const daily = {
+      steps: `SELECT metric_date AS day, value AS amount FROM daily.health_daily_metrics
+        WHERE owner_object_id=@owner AND metric_name='step_count' AND unit='count' AND value IS NOT NULL`,
+      sleep: `SELECT sleep_date AS day, COALESCE(total_sleep_hours,asleep_hours) AS amount FROM daily.health_sleep_daily
+        WHERE owner_object_id=@owner AND COALESCE(total_sleep_hours,asleep_hours)>0`,
+      nutrition: `SELECT meal_date AS day, SUM(energy_kcal) AS amount FROM daily.nutrition_meals
+        WHERE owner_object_id=@owner AND deleted_at IS NULL GROUP BY meal_date HAVING COUNT(energy_kcal)=COUNT(*)`,
+    };
+    return healthSqlTransaction(this.pool, this.owner, signal, async (tx, bounded) => {
+      const request = new sql.Request(tx).input('owner', sql.UniqueIdentifier, this.owner);
+      if (kind === 'body') {
+        // Only occupied years are read by the phone, through the existing paged metrics query.
+        const result = await healthSqlQuery(request, `SELECT metric_name,
+          CONVERT(char(10), MIN(metric_date), 23) AS first_date,
+          CONVERT(char(10), MAX(metric_date), 23) AS last_date
+          FROM daily.health_daily_metrics
+          WHERE owner_object_id=@owner AND metric_name IN
+            ('weight_body_mass','body_mass','body_weight','weight','body_fat_percentage','lean_body_mass')
+            AND metric_date<=CONVERT(date,SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Romance Standard Time')
+          GROUP BY metric_name, YEAR(metric_date) ORDER BY MAX(metric_date) DESC, metric_name;`, bounded);
+        return { ranges: result.recordset };
+      }
+      if (kind === 'training') {
+        const result = await healthSqlQuery<HistoricalWorkout>(request, `SELECT manual, CONVERT(char(10),day,126) AS day, started, kind, activeKcal
+          FROM (
+            SELECT CAST(0 AS bit) AS manual, workout_date AS day,
+                   CONVERT(datetime2, SWITCHOFFSET(TRY_CONVERT(datetimeoffset,start_at), '+00:00')) AS started, workout_type AS kind, id AS row_id,
+                   CASE LOWER(active_energy_unit)
+                     WHEN 'kcal' THEN active_energy_value WHEN 'kilocalories' THEN active_energy_value
+                     WHEN 'kj' THEN active_energy_value / 4.184 WHEN 'j' THEN active_energy_value / 4184.0
+                   END AS activeKcal
+              FROM daily.health_workouts WHERE owner_object_id=@owner
+            UNION ALL
+            SELECT CAST(1 AS bit), CONVERT(date,gym_day), started_at, session_type, CONVERT(nvarchar(36),id), NULL
+              FROM daily.workout_entries WHERE owner_object_id=@owner AND deleted_at IS NULL
+          ) workouts WHERE day<=CONVERT(date,SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Romance Standard Time')
+          ORDER BY day,row_id;`, bounded);
+        return { months: monthlyTraining(result.recordset) };
+      }
+      const result = await healthSqlQuery(request, `WITH recorded AS (${daily[kind]})
+        SELECT CONVERT(char(7),day,126) AS month, COUNT(*) AS days, SUM(CAST(amount AS float)) AS total
+        FROM recorded WHERE day<=CONVERT(date,SYSUTCDATETIME() AT TIME ZONE 'UTC' AT TIME ZONE 'Romance Standard Time')
+        GROUP BY CONVERT(char(7),day,126) ORDER BY month;`, bounded);
+      return { months: result.recordset };
+    });
+  }
 
   async sync(signal: AbortSignal) {
     return healthSqlTransaction(this.pool, this.owner, signal, async (tx, bounded) => {

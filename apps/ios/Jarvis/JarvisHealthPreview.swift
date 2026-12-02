@@ -29,6 +29,16 @@ import SwiftUI
 }
 
 enum JarvisHealthPreview {
+    static var nightStages: [JarvisHealthSleepSegment] {
+        var cursor = now.addingTimeInterval(-14 * 3600)
+        let stages = [("core", 45), ("deep", 35), ("core", 75), ("rem", 40), ("awake", 8),
+                      ("core", 90), ("deep", 22), ("rem", 55), ("core", 67)]
+        return stages.enumerated().map { index, item in
+            let end = cursor.addingTimeInterval(Double(item.1) * 60)
+            defer { cursor = end }
+            return .init(id: "fixture-\(index)", stage: item.0, start: cursor, end: end)
+        }
+    }
     static let now = ISO8601DateFormatter().date(from: "2026-10-31T12:00:00Z")!
 
     static func makeClient() -> JarvisHealthClient? {
@@ -70,6 +80,17 @@ enum JarvisHealthPreview {
                         "runSessionsPerWeek": 2,
                         "dailySteps": 8000
                       }
+                    }
+                  }
+                },
+                {
+                  "method": "GET",
+                  "path": "/api/health/nutrition-budget",
+                  "response": {
+                    "statusCode": 200,
+                    "body": {
+                      "localDate": "2026-10-31",
+                      "kcal": { "restingKcal": 2200, "activeKcal": 310, "deficitKcal": 400, "eatenKcal": 1450, "allowanceKcal": 2110, "remainingKcal": 660 }
                     }
                   }
                 },
@@ -428,6 +449,16 @@ private actor JarvisHealthPreviewTransport: HTTPTransport {
         try Task.checkCancellation()
         let body = try request.body.map { try JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? nil
         let source = body?["source"] as? String
+        if request.method == .get, request.url.path == "/api/health/meals" {
+            let query = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let start = query.first { $0.name == "startDate" }?.value ?? ""
+            let end = query.first { $0.name == "endDate" }?.value ?? "9999-12-31"
+            let meal: [String: Any] = ["id": "synthetic-meal-1", "name": "Yogurt with berries",
+                "mealType": "breakfast", "occurredAt": "2026-10-31T08:00:00Z", "confidence": "estimate",
+                "kcal": 450, "protein": 32, "carbs": 48, "fat": 14]
+            return try response(["items": start <= "2026-10-31" && "2026-10-31" <= end ? [meal] : [],
+                                 "next": NSNull()])
+        }
         let readKey = [request.url.path, source ?? "", body?["metric"] as? String ?? "",
                        body?["startDate"] as? String ?? "", body?["endDate"] as? String ?? "",
                        body?["lastPerExercise"] as? Bool == true ? "last" : "history"].joined(separator: ":")

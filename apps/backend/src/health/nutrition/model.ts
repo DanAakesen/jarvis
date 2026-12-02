@@ -23,12 +23,12 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(visit(value, 0));
 }
 /** Explicit quantities (including an explicit unknown) outrank estimated values. */
-export function resolveNutrients(exact: Partial<Nutrients>, estimate: Nutrients | null): { values: Nutrients; confidence: 'accurate' | 'estimate'; provenance: Record<string, { source: 'user-exact' | 'estimate' | 'unknown'; unit: 'kcal' | 'g' }> } {
+export function resolveNutrients(exact: { [K in keyof Nutrients]?: Nutrients[K] | undefined }, estimate: Nutrients | null, exactSource: 'user-exact' | 'photo-label' = 'user-exact'): { values: Nutrients; confidence: 'accurate' | 'estimate'; provenance: Record<string, { source: 'user-exact' | 'photo-label' | 'estimate' | 'unknown'; unit: 'kcal' | 'g' }> } {
   const keys = ['energyKcal', 'proteinGrams', 'carbohydratesGrams', 'fatGrams', 'fiberGrams'] as const;
   if (!exact || Object.keys(exact).some((key) => !(keys as readonly string[]).includes(key))) throw new TypeError('Invalid exact nutrient fields');
   if (estimate) nutrients(estimate);
   const values = {} as Nutrients;
-  const provenance: Record<string, { source: 'user-exact' | 'estimate' | 'unknown'; unit: 'kcal' | 'g' }> = {};
+  const provenance: Record<string, { source: 'user-exact' | 'photo-label' | 'estimate' | 'unknown'; unit: 'kcal' | 'g' }> = {};
   let estimated = false;
   for (const key of keys) {
     const provided = Object.hasOwn(exact, key);
@@ -36,7 +36,7 @@ export function resolveNutrients(exact: Partial<Nutrients>, estimate: Nutrients 
     if (provided && value === undefined) throw new TypeError('Invalid exact nutrient quantity');
     if (key === 'energyKcal' && value === null) throw new ToolRefusal('A calorie quantity or accepted estimate is required.');
     (values as unknown as Record<string, unknown>)[key] = value;
-    const source = provided ? 'user-exact' : value === null ? 'unknown' : 'estimate';
+    const source = value === null && exactSource === 'photo-label' ? 'unknown' : provided ? exactSource : value === null ? 'unknown' : 'estimate';
     estimated ||= source === 'estimate';
     provenance[key] = { source, unit: key === 'energyKcal' ? 'kcal' : 'g' };
   }
@@ -109,7 +109,6 @@ export function writeDefinition(input: FoodDefinition): void {
 }
 export function writeMeal(input: MealInput, requestTime: string): void {
   meal(input); writeDefinition(input); instant(requestTime);
-  if (Date.parse(input.occurredAt) > Date.parse(requestTime) + 5 * 60_000) throw new TypeError('Meal occurrence exceeds trusted time');
   if (input.mealDate !== copenhagenDate(input.occurredAt)) throw new TypeError('Meal date disagrees with Copenhagen occurrence');
 }
 export interface FavoriteInput {

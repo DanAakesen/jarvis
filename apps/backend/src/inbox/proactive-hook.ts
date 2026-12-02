@@ -1,6 +1,8 @@
 import type { FoundryModelUsage } from '../core/usage.js';
-import { budgetState, canRunWithinBudget, estimateCost } from '../proactive/budget.js';
-import type { FindingsStoredContext } from '../proactive/engine.js';
+import {
+  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+} from '../proactive/budget.js';
+import type { FindingsStoredContext } from '../proactive/types.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey } from '../proactive/time.js';
 import { highestFoundryTokenCosts } from '../core/usage-pricing.js';
@@ -23,9 +25,10 @@ export function createProactiveNudgeDelivery(
     async deliver(nudge, signal) {
       signal.throwIfAborted();
       const at = now();
-      const dedupeKey = `inbox:${nudge.id}:${dayKey(at)}`;
+      const dedupeKey = `inbox:${nudge.id}`;
       const item = await store.items.upsertFinding({
         dedupeKey,
+        adoptDatedInboxKey: true,
         title: nudge.title,
         body: nudge.body,
         category: 'suggestion',
@@ -35,6 +38,7 @@ export function createProactiveNudgeDelivery(
         evidence: [{ source: 'notes', label: 'Inbox', observedAt: at.toISOString() }],
         runId: context.runId,
       });
+      if (item.state === 'dismissed' || (item.state === 'snoozed' && item.snoozedUntil && Date.parse(item.snoozedUntil) > at.getTime())) return null;
       if (nudge.tier !== 'low') {
         // Low is a card only. Medium and high join this run's findings ahead of the others, so the existing alert hook
         // (which runs after this one) sends them as the run's one insight push within the daily push cap.
@@ -116,7 +120,8 @@ export function createInboxNudgeHook(options: {
     // ok is false when the budget or the daily ceiling says stop; otherwise value is what the work returned.
     const stage = async <T>(kind: InboxSpendKind, work: () => Promise<T>): Promise<{ ok: boolean; value?: T }> => {
       if (spentToday >= INBOX_DAILY_CEILING_DKK) { log({ outcome: 'daily_ceiling' }); return { ok: false }; }
-      if (settings.monthlyBudgetDkk === 0 || !canRunWithinBudget(settings.monthlyBudgetDkk, spentMonth, worstCaseDkk)) {
+      const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+      if (budgetLimit === 0 || !canRunWithinBudget(budgetLimit, spentMonth, worstCaseDkk)) {
         log({ outcome: 'budget_exhausted' });
         return { ok: false };
       }
@@ -134,7 +139,8 @@ export function createInboxNudgeHook(options: {
           dkk += cost.estimatedDkk; input += usage.inputTokens; output += usage.outputTokens;
           try {
             await options.store.spend.record({
-              runId: context.runId, month, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+              // The shared ledger charges one row per ID. The parent PI wake already has its own row.
+              runId: usage.eventId, month, inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
               estimatedDkk: cost.estimatedDkk, createdAt: options.now(),
             });
           } catch { log({ outcome: 'spend_not_recorded' }); }
@@ -155,7 +161,7 @@ export function createInboxNudgeHook(options: {
     const slot = await stage('review', () => options.pass(context).run(signal, 'slot'));
     if (!slot.ok) return;
     const nudgedThisRun = slot.value?.status === 'done' && slot.value.nudged !== null;
-    if (budgetState(settings.monthlyBudgetDkk, spentMonth) !== 'ok' || !options.ops) return;
+    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok' || !options.ops) return;
 
     const { hour, sunday } = copenhagenHourAndWeekday(at);
     if (options.audit && hour >= 18 && await options.ops.getState(AUDIT_DAY_KEY, signal).catch(() => today) !== today) {
@@ -163,7 +169,7 @@ export function createInboxNudgeHook(options: {
       if (!audit.ok) return;
       if (finished(audit.value)) await options.ops.setState(AUDIT_DAY_KEY, today, signal).catch(() => undefined);
     }
-    if (budgetState(settings.monthlyBudgetDkk, spentMonth) !== 'ok') return;
+    if (budgetState(effectiveProactiveBudget(settings.monthlyBudgetDkk), spentMonth) !== 'ok') return;
     if (sunday && await options.ops.getState(WEEKLY_WEEK_KEY, signal).catch(() => today) !== today) {
       // One nudge per run: if the slot review already reached Dan, the weekly review only tidies and learns.
       const weekly = await stage('weekly', () => options.pass(context).run(signal, 'weekly', { nudge: !nudgedThisRun }));

@@ -95,13 +95,14 @@ public final class JarvisWorkspaceClient: Sendable {
         }
     }
 
-    public func htmlArtifact(id: String) async throws -> HtmlArtifact {
+    public func htmlArtifact(id: String, version: Int? = nil) async throws -> HtmlArtifact {
         guard Self.validArtifactID(id) else {
             throw JarvisWorkspaceClientError.invalidResponse
         }
         let response = try await client.performAuthenticatedRequest(
             method: .get,
             path: ["factory", "workspace-artifacts", "html", id],
+            queryItems: version.map { [URLQueryItem(name: "version", value: String($0))] } ?? [],
             idempotent: true
         )
         guard response.statusCode == 200,
@@ -113,16 +114,32 @@ public final class JarvisWorkspaceClient: Sendable {
         return artifact
     }
 
+    public func imageArtifactURL(id: String) async throws -> URL {
+        struct ImageLocation: Decodable { let url: String; let trustedBlobHost: String? }
+        guard Self.validArtifactID(id) else { throw JarvisWorkspaceClientError.invalidResponse }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["factory", "workspace-artifacts", "images", id], idempotent: true
+        )
+        guard response.statusCode == 200, response.body.count <= 8_192,
+              let location = try? JSONDecoder().decode(ImageLocation.self, from: response.body),
+              GeneratedImage.permitsURL(location.url, trustedBlobHost: location.trustedBlobHost),
+              let url = URL(string: location.url) else { throw JarvisWorkspaceClientError.invalidResponse }
+        return url
+    }
+
     public func acknowledge(
         commandId: String,
         expiresAtMilliseconds: Int64,
         applied: Bool,
         outcome: WorkspaceCommandOutcome? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        mapReceipt: WorkspaceMapReceipt? = nil,
+        locationReceipt: WorkspaceLocationReceipt? = nil
     ) async throws {
         guard Self.validCommandID(commandId),
               expiresAtMilliseconds > 0,
-              reason.map(Self.validReason) ?? true else {
+              reason.map(Self.validReason) ?? true,
+              locationReceipt == nil || (applied && outcome == nil && reason == nil && mapReceipt == nil) else {
             throw JarvisWorkspaceClientError.invalidAcknowledgement
         }
         guard let sessionId = await connection.currentSessionID() else {
@@ -142,7 +159,9 @@ public final class JarvisWorkspaceClient: Sendable {
                 sessionId: sessionId,
                 applied: applied,
                 outcome: outcome,
-                reason: reason
+                reason: reason,
+                mapReceipt: mapReceipt,
+                locationReceipt: locationReceipt
             ))
         } catch {
             throw JarvisClientError.responseEncodingFailure
@@ -327,6 +346,8 @@ private struct WorkspaceAcknowledgementRequest: Encodable {
     let applied: Bool
     let outcome: WorkspaceCommandOutcome?
     let reason: String?
+    let mapReceipt: WorkspaceMapReceipt?
+    let locationReceipt: WorkspaceLocationReceipt?
 }
 
 private struct WorkspaceReadyEvent: Decodable {

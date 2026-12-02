@@ -1,7 +1,7 @@
 import Foundation
 
 public enum JarvisProactiveSourceID: String, CaseIterable, Codable, Sendable, Identifiable {
-    case todos, calendar, mail, weather, factory, news, travel, x, health, nutrition, notes, memory
+    case todos, calendar, mail, weather, factory, news, travel, x, health, nutrition, notes, memory, location
 
     public var id: String { rawValue }
 
@@ -19,6 +19,7 @@ public enum JarvisProactiveSourceID: String, CaseIterable, Codable, Sendable, Id
         case .nutrition: .proactiveSourceNutrition
         case .notes: .proactiveSourceNotes
         case .memory: .proactiveSourceMemory
+        case .location: .proactiveSourceLocation
         }
     }
 }
@@ -69,6 +70,8 @@ public struct JarvisProactiveEvidence: Codable, Equatable, Sendable {
 
 public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
     public let id: String
+    public let fewerLikeThis: Bool?
+    public let feedback: String?
     public let kind: String
     public let title: String
     public let body: String
@@ -83,13 +86,15 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
     public let createdAt: String
 
     public init(
-        id: String, kind: String = "finding", title: String, body: String,
+        id: String, kind: String = "finding", title: String, body: String, fewerLikeThis: Bool? = nil, feedback: String? = nil,
         category: JarvisProactiveCategory? = nil, urgency: JarvisProactiveUrgency = .normal,
         dueAt: String? = nil, evidence: [JarvisProactiveEvidence] = [], state: JarvisProactiveItemState = .new,
         snoozedUntil: String? = nil, todoAdded: Bool = false, language: String? = nil, createdAt: String
     ) {
         self.id = id
         self.kind = kind
+        self.fewerLikeThis = fewerLikeThis
+        self.feedback = feedback
         self.title = title
         self.body = body
         self.category = category
@@ -111,7 +116,7 @@ public struct JarvisProactiveItem: Codable, Equatable, Sendable, Identifiable {
 
     func with(state: JarvisProactiveItemState? = nil, todoAdded: Bool? = nil) -> JarvisProactiveItem {
         JarvisProactiveItem(
-            id: id, kind: kind, title: title, body: body, category: category, urgency: urgency, dueAt: dueAt,
+            id: id, kind: kind, title: title, body: body, fewerLikeThis: fewerLikeThis, feedback: feedback, category: category, urgency: urgency, dueAt: dueAt,
             evidence: evidence, state: state ?? self.state, snoozedUntil: snoozedUntil,
             todoAdded: todoAdded ?? self.todoAdded, language: language, createdAt: createdAt
         )
@@ -221,10 +226,12 @@ public struct JarvisProactiveStatus: Codable, Equatable, Sendable {
     public let lastRun: JarvisProactiveRun?
     public let budget: JarvisProactiveBudget
     public let sources: [JarvisProactiveSourceStatus]
+    public let background: PiBrainStatus?
 
     public init(
         paused: Bool, quietNow: Bool, nextSlotAt: String?, lastRun: JarvisProactiveRun?,
-        budget: JarvisProactiveBudget, sources: [JarvisProactiveSourceStatus]
+        budget: JarvisProactiveBudget, sources: [JarvisProactiveSourceStatus],
+        background: PiBrainStatus? = nil
     ) {
         self.paused = paused
         self.quietNow = quietNow
@@ -232,6 +239,7 @@ public struct JarvisProactiveStatus: Codable, Equatable, Sendable {
         self.lastRun = lastRun
         self.budget = budget
         self.sources = sources
+        self.background = background
     }
 
     var isValid: Bool {
@@ -270,38 +278,46 @@ public struct JarvisProactiveToggle<ID: Codable & Hashable & Sendable>: Codable,
 public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let paused: Bool
     public let monthlyBudgetDkk: Int
+    public let backgroundTurnsPerDay: Int
     public let sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]
     public let categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public let suggestionScope: JarvisProactiveScope
     public let newsFeeds: [String]
     public let guidance: String
+    public let brainInstructions: String?
     public let revision: String
     public let preferences: [String]
 
     public init(
         paused: Bool = false,
         monthlyBudgetDkk: Int = 50,
+        backgroundTurnsPerDay: Int = 12,
         sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]? = nil,
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
         suggestionScope: JarvisProactiveScope = .all,
         newsFeeds: [String] = [],
         guidance: String = "",
+        brainInstructions: String? = nil,
         revision: String = String(repeating: "a", count: 64),
         preferences: [String] = []
     ) {
         self.paused = paused
         self.monthlyBudgetDkk = monthlyBudgetDkk
+        self.backgroundTurnsPerDay = backgroundTurnsPerDay
         self.sources = sources ?? JarvisProactiveSourceID.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.categories = categories ?? JarvisProactiveCategory.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.suggestionScope = suggestionScope
         self.newsFeeds = newsFeeds
         self.guidance = guidance
+        self.brainInstructions = brainInstructions
         self.revision = revision
         self.preferences = preferences
     }
 
     var isValid: Bool {
         JarvisProactiveLimits.budgetRange.contains(monthlyBudgetDkk)
+            && JarvisProactiveLimits.backgroundTurnsRange.contains(backgroundTurnsPerDay)
+            && sources.count == JarvisProactiveSourceID.allCases.count
             && Set(sources.map(\.id)).count == sources.count
             && categories.count == JarvisProactiveCategory.allCases.count
             && Set(categories.map(\.id)).count == categories.count
@@ -314,34 +330,39 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
 }
 
 public enum JarvisProactiveLimits {
-    public static let budgetRange = 0...1_000
+    public static let budgetRange = 0...100
+    public static let brainInstructionsLength = 16_000
     public static let guidanceLength = 1_000
     public static let preferenceCount = 12
     public static let preferenceLength = 300
     public static let feedCount = 10
     public static let feedLength = 300
+    public static let backgroundTurnsRange = 1...12
 }
 
 /// Only the fields that changed. Fields left `nil` are not sent, so the backend keeps its values.
 public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var paused: Bool?
     public var monthlyBudgetDkk: Int?
+    public var backgroundTurnsPerDay: Int?
     public var sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]?
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]?
     public var suggestionScope: JarvisProactiveScope?
     public var newsFeeds: [String]?
     public var guidance: String?
+    public var brainInstructions: String?
     public let expectedRevision: String
 
     public var isEmpty: Bool {
         paused == nil && monthlyBudgetDkk == nil && sources == nil && categories == nil
-            && suggestionScope == nil && newsFeeds == nil && guidance == nil
+            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && guidance == nil && brainInstructions == nil
     }
 }
 
 public enum JarvisProactiveIssue: Equatable, Sendable {
     case budgetOutOfRange
     case guidanceTooLong
+    case invalidBrainInstructions
     case invalidFeed
     case tooManyFeeds
     case tooManyPreferences
@@ -349,6 +370,7 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
     public var localizationKey: JarvisInsightsLocalizationKey {
         switch self {
         case .budgetOutOfRange: .editorIssueBudget
+        case .invalidBrainInstructions: .editorIssueBrainInstructions
         case .guidanceTooLong: .editorIssueGuidance
         case .invalidFeed, .tooManyFeeds: .editorIssueFeeds
         case .tooManyPreferences: .editorIssuePreferences
@@ -358,23 +380,25 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
 
 /// The values being edited. Budget and feeds stay as text while typing and are checked before they are saved.
 public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
-    public var paused: Bool
     public var budgetText: String
+    public var backgroundTurnsPerDay: Int
     public var sources: [JarvisProactiveToggle<JarvisProactiveSourceID>]
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public var scope: JarvisProactiveScope
     public var feedsText: String
     public var guidance: String
+    public var brainInstructions: String?
     public var preferences: [String]
 
     public init(_ settings: JarvisProactiveConfig) {
-        paused = settings.paused
         budgetText = String(settings.monthlyBudgetDkk)
+        backgroundTurnsPerDay = settings.backgroundTurnsPerDay
         sources = settings.sources
         categories = settings.categories
         scope = settings.suggestionScope
         feedsText = settings.newsFeeds.joined(separator: "\n")
         guidance = settings.guidance
+        brainInstructions = settings.brainInstructions
         preferences = settings.preferences
     }
 
@@ -402,6 +426,8 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public var issues: [JarvisProactiveIssue] {
         var result: [JarvisProactiveIssue] = []
         if budget == nil { result.append(.budgetOutOfRange) }
+        if let brainInstructions, brainInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || brainInstructions.utf16.count > JarvisProactiveLimits.brainInstructionsLength { result.append(.invalidBrainInstructions) }
         if guidance.count > JarvisProactiveLimits.guidanceLength { result.append(.guidanceTooLong) }
         let feeds = feeds
         if feeds.count > JarvisProactiveLimits.feedCount { result.append(.tooManyFeeds) }
@@ -416,8 +442,10 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public func patch(from settings: JarvisProactiveConfig) -> JarvisProactiveSettingsPatch? {
         guard isValid, let budget else { return nil }
         var patch = JarvisProactiveSettingsPatch(expectedRevision: settings.revision)
-        if paused != settings.paused { patch.paused = paused }
         if budget != settings.monthlyBudgetDkk { patch.monthlyBudgetDkk = budget }
+        if backgroundTurnsPerDay != settings.backgroundTurnsPerDay {
+            patch.backgroundTurnsPerDay = backgroundTurnsPerDay
+        }
         let changedSources = sources.filter { toggle in
             settings.sources.first { $0.id == toggle.id }?.enabled != toggle.enabled
         }
@@ -428,6 +456,7 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if !changedCategories.isEmpty { patch.categories = changedCategories }
         if scope != settings.suggestionScope { patch.suggestionScope = scope }
         if feeds != settings.newsFeeds { patch.newsFeeds = feeds }
+        if brainInstructions != settings.brainInstructions { patch.brainInstructions = brainInstructions }
         if guidance != settings.guidance { patch.guidance = guidance }
         return patch
     }
@@ -477,7 +506,26 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
 
     /// After a conflict: adopt the newer saved values and revision but keep what was typed.
     public mutating func rebase(onto settings: JarvisProactiveConfig) {
+        let prior = JarvisProactiveSettingsDraft(saved)
+        var merged = JarvisProactiveSettingsDraft(settings)
+        if draft.budgetText != prior.budgetText { merged.budgetText = draft.budgetText }
+        if draft.backgroundTurnsPerDay != prior.backgroundTurnsPerDay { merged.backgroundTurnsPerDay = draft.backgroundTurnsPerDay }
+        if draft.scope != prior.scope { merged.scope = draft.scope }
+        if draft.feedsText != prior.feedsText { merged.feedsText = draft.feedsText }
+        if draft.brainInstructions != prior.brainInstructions { merged.brainInstructions = draft.brainInstructions }
+        if draft.guidance != prior.guidance { merged.guidance = draft.guidance }
+        for index in merged.sources.indices {
+            let id = merged.sources[index].id
+            if let edited = draft.sources.first(where: { $0.id == id }),
+               edited != prior.sources.first(where: { $0.id == id }) { merged.sources[index] = edited }
+        }
+        for index in merged.categories.indices {
+            let id = merged.categories[index].id
+            if let edited = draft.categories.first(where: { $0.id == id }),
+               edited != prior.categories.first(where: { $0.id == id }) { merged.categories[index] = edited }
+        }
         saved = settings
+        draft = merged
         if case .failed(.conflict) = state { state = .idle }
     }
 
@@ -489,7 +537,8 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
 
 public enum JarvisProactiveStatusLine: Equatable, Sendable {
     case checking
-    case paused
+    case off
+    case unavailable
     case quietHours(next: Date?)
     case nextCheck(Date)
     case none
@@ -499,11 +548,12 @@ public enum JarvisProactiveLogic {
     /// Status and open items refresh this often while the page is visible.
     public static let refreshInterval = Duration.seconds(10)
 
-    /// The next-check sentence: a running check wins, then paused, then quiet hours, then the next slot.
+    /// Use the same wake eligibility as the Settings switch before showing any schedule.
     public static func statusLine(_ status: JarvisProactiveStatus) -> JarvisProactiveStatusLine {
+        guard let background = status.background, background.available else { return .unavailable }
+        guard background.allowsProactiveWakes else { return .off }
         if status.lastRun?.status == .running { return .checking }
         let next = status.nextSlotAt.flatMap(JarvisInsightsDates.parse)
-        if status.paused { return .paused }
         if status.quietNow { return .quietHours(next: next) }
         if let next { return .nextCheck(next) }
         return .none
@@ -511,7 +561,8 @@ public enum JarvisProactiveLogic {
 
     /// "Check now" is refused by the backend while paused or out of budget, so the button follows suit.
     public static func canCheckNow(_ status: JarvisProactiveStatus) -> Bool {
-        !status.paused && status.budget.state != .exhausted && status.lastRun?.status != .running
+        !status.paused && status.background?.allowsProactiveWakes == true
+            && status.budget.state != .exhausted && status.lastRun?.status != .running
     }
 
     /// Tomorrow 07:00 Danish time, the only snooze the page offers.
@@ -537,6 +588,11 @@ public enum JarvisProactiveLogic {
         case "read_failed": .proactiveReasonReadFailed
         case "too_large": .proactiveReasonTooLarge
         case "no_location": .proactiveReasonNoLocation
+        case "location_permission_not_granted", "location_permission_denied",
+            "location_permission_restricted": .proactiveReasonLocationPermission
+        case "location_permission_unknown": .proactiveReasonLocationPermissionUnknown
+        case "location_permission_not_determined": .proactiveReasonLocationPermissionUndecided
+        case "location_observation_stale": .proactiveReasonLocationStale
         case "todo_file_missing": .proactiveReasonTodoMissing
         case "todo_file_ambiguous": .proactiveReasonTodoAmbiguous
         case "no_provider": .proactiveReasonNoProvider
@@ -568,6 +624,8 @@ public enum JarvisProactiveItemAction: Sendable {
     case seen
     case dismiss
     case snooze(until: String)
+    case fewer(Bool)
+    case useful
 }
 
 public final class JarvisProactiveClient: Sendable {
@@ -638,9 +696,17 @@ public final class JarvisProactiveClient: Sendable {
     }
 
     public func items(all: Bool) async throws -> [JarvisProactiveItem] {
+        try await items(state: all ? "all" : "open")
+    }
+
+    public func earlierItems() async throws -> [JarvisProactiveItem] {
+        try await items(state: "earlier")
+    }
+
+    private func items(state: String) async throws -> [JarvisProactiveItem] {
         let envelope: ItemsEnvelope = try await get(
             ["proactive", "items"],
-            query: [URLQueryItem(name: "state", value: all ? "all" : "open")]
+            query: [URLQueryItem(name: "state", value: state)]
         )
         guard envelope.items.count <= 100, envelope.items.allSatisfy(\.isValid) else {
             throw JarvisInsightsError.invalidResponse
@@ -668,6 +734,38 @@ public final class JarvisProactiveClient: Sendable {
         )
     }
 
+    public func backgroundStatus() async throws -> PiBrainStatus {
+        let value: PiBrainStatus = try await get(["pi", "brain"])
+        return value
+    }
+
+    public func setBackgroundEnabled(_ enabled: Bool) async throws -> PiBrainStatus {
+        if enabled {
+            let status = try await backgroundStatus()
+            guard status.available else { throw JarvisInsightsError.invalidResponse }
+            if status.paused {
+                // Resume an existing pause before enabling the wake switch. Only patch pause, at its current revision.
+                let current = try await settings()
+                if current.paused {
+                    var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
+                    patch.paused = false
+                    _ = try await updateSettings(patch)
+                }
+            }
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .put,
+            path: ["pi", "brain"],
+            body: try JSONEncoder().encode(PiBrainSwitchBody(enabled: enabled)),
+            idempotent: false
+        )
+        let status: PiBrainStatus = try decode(response)
+        guard status.available, status.enabled == enabled, status.allowsProactiveWakes == enabled else {
+            throw JarvisInsightsError.invalidResponse
+        }
+        return status
+    }
+
     public func settings() async throws -> JarvisProactiveConfig {
         let value: JarvisProactiveConfig = try await get(["proactive", "settings"])
         guard value.isValid else { throw JarvisInsightsError.invalidResponse }
@@ -691,6 +789,8 @@ public final class JarvisProactiveClient: Sendable {
         let body: [String: String]
         switch action {
         case .seen: body = ["action": "seen"]
+        case .fewer(let enabled): body = ["action": enabled ? "fewer" : "undo_fewer"]
+        case .useful: body = ["action": "useful"]
         case .dismiss: body = ["action": "dismiss"]
         case .snooze(let until): body = ["action": "snooze", "snoozeUntil": until]
         }

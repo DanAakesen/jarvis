@@ -1,19 +1,20 @@
 import JarvisCore
 import SwiftUI
 
-/// Home: the greeting, activity overview, quick actions and a native swipeable agenda.
+/// Home: next appointment, activity overview, quick actions and a native swipeable agenda.
 /// The pinned composer carries the same draft into Chat and Voice.
 struct JarvisTodayScreen: View {
     private enum Tab: Hashable { case today, due }
 
     private enum Sheet: Identifiable {
-        case task, taskDetail(VaultTask), note, workout, lift
+        case task, taskDetail(VaultTask), note, pinnedNote(VaultNote), workout, lift
 
         var id: String {
             switch self {
             case .task: "task"
             case .taskDetail(let task): "task.detail.\(task.id)"
             case .note: "note"
+            case .pinnedNote(let note): "note." + note.path
             case .workout: "workout"
             case .lift: "lift"
             }
@@ -22,17 +23,18 @@ struct JarvisTodayScreen: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var briefVersion = 0
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
     let fixtureMode: Bool
     let onChat: (JarvisChatHandoff) -> Void
     let onVoice: () -> Void
+    var onCalendar: () -> Void = {}
     var onSyncAppleHealth: (() async -> JarvisHealthSyncState?)? = nil
 
     @State private var healthSyncState: JarvisHealthSyncState?
     @State private var tab: Tab = .today
+    @State private var nextDetailID: String?
+    @State private var nextExpanded = false
     @State private var listExpanded = false
     @State private var sheet: Sheet?
     @State private var composerDraft = ComposerDraft()
@@ -48,8 +50,20 @@ struct JarvisTodayScreen: View {
     @State private var pendingTaskIDs = Set<String>()
     @State private var taskCompletionFailed = false
     @State private var taskCompletionError = ""
-    @ScaledMetric(relativeTo: .largeTitle) private var greetingSize: CGFloat = 25
-    @ScaledMetric(relativeTo: .body) private var agendaIconSize: CGFloat = 20
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private enum PinAction: Equatable {
+        case open(String), delete(String)
+
+        var path: String {
+            switch self {
+            case .open(let path), .delete(let path): path
+            }
+        }
+    }
+    @State private var pinAction: PinAction?
+    @State private var pendingPinDeletion: VaultNote?
+    @State private var deletingPin: String?
+    @State private var pinError: String?
     @State private var composerFocused = false
 
     private func copy(_ key: JarvisTodayLocalizationKey) -> String {
@@ -59,10 +73,8 @@ struct JarvisTodayScreen: View {
     var body: some View {
         JarvisList(customRowBackgrounds: true) {
             VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
-                greeting
                 JarvisHealthSyncIssue(state: healthSyncState, language: language)
-                JarvisSectionHeadline(copy(.page))
-                    .accessibilityIdentifier("today.section.home")
+                upNext
                 JarvisTodayActivityCard(model: model, language: language, fixtureMode: fixtureMode)
                 if model.isShowingOfflineCopy {
                     Label(copy(.offline), systemImage: "wifi.slash")
@@ -70,12 +82,6 @@ struct JarvisTodayScreen: View {
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("today.offline")
                 }
-                JarvisSectionHeadline(copy(.quickActions))
-                    .accessibilityIdentifier("today.section.quickActions")
-                quickActions
-                JarvisSectionHeadline(copy(.upcoming))
-                    .accessibilityIdentifier("today.section.upcoming")
-                agendaControls
             }
             .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
             .padding(.bottom, JarvisPageHeaderMetrics.spacing)
@@ -87,31 +93,52 @@ struct JarvisTodayScreen: View {
                     .accessibilityHidden(true)
             }
         } content: {
-            dayRows
+            dayRows.environment(\.jarvisCardRole, "schedule")
+            pinnedNotes
         }
         .listStyle(.plain)
         .listRowSpacing(0)
         .contentMargins(.top, 0, for: .scrollContent)
         .contentMargins(.bottom, JarvisPageHeaderMetrics.spacing, for: .scrollContent)
-        .scrollEdgeEffectHidden()
+        .jarvisPageHeader { JarvisPageHeader(title: JarvisDestination.today.localizedTitle(language: language), language: language) }
+        .environment(\.timeZone, JarvisHealthSyncWindow.calendar.timeZone)
         .accessibilityIdentifier("today.list")
         .refreshable {
+            async let pins: Void = model.refreshPinnedNotes(force: true)
             healthSyncState = await onSyncAppleHealth?()
             guard !Task.isCancelled else { return }
             await model.refresh(force: true)
-            briefVersion += 1
+            await pins
         }
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .toolbar(.hidden, for: .navigationBar)
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .jarvisSuccessFeedback($successConfirmation)
         .alert(JarvisNotesCopy(language: language).tasks, isPresented: $taskCompletionFailed) {
             Button(JarvisNotesCopy(language: language).ok, role: .cancel) {}
         } message: {
             Text(taskCompletionError)
         }
-        .onDisappear { dictation.stop() }
+        .onDisappear { dictation.stop(); pinAction = nil; pendingPinDeletion = nil }
+        .task(id: JarvisSharedNotes.shared.current.pinnedNotePaths) {
+            await model.refreshPinnedNotes()
+        }
+        .task(id: pinAction) {
+            guard let action = pinAction, let client = model.notesClient else { return }
+            do {
+                let note = try await client.readNote(path: action.path)
+                guard !Task.isCancelled, pinAction == action else { return }
+                switch action {
+                case .open: if sheet == nil { sheet = .pinnedNote(note) }
+                case .delete: pendingPinDeletion = note
+                }
+            } catch {
+                guard !Task.isCancelled, pinAction == action else { return }
+                pinError = JarvisNotesCopy(language: language).message(for: error)
+            }
+            if pinAction == action { pinAction = nil }
+        }
         .task {
             await model.refresh()
 #if targetEnvironment(simulator)
@@ -122,13 +149,8 @@ struct JarvisTodayScreen: View {
             }
 #endif
         }
-        .task(id: "\(language.rawValue)-\(briefVersion)") {
-            await model.refreshBrief(force: briefVersion > 0)
-        }
-        .onChange(of: model.taskData.value) { _, _ in briefVersion += 1 }
-        .onChange(of: model.calendar.value) { _, _ in briefVersion += 1 }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await model.refresh(); briefVersion += 1 } }
+            if phase == .active { Task { await model.refresh() } }
         }
         .task {
             guard !fixtureMode else { return }
@@ -136,7 +158,6 @@ struct JarvisTodayScreen: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 guard scenePhase == .active else { continue }
                 await model.refresh()
-                briefVersion += 1
             }
         }
         .sheet(item: $sheet) { presented in
@@ -144,35 +165,73 @@ struct JarvisTodayScreen: View {
         }
     }
 
-    // MARK: Greeting
-
-    private var greeting: some View {
-        let value = model.greeting(language: language)
-        return JarvisTodayShimmer(isAnimated: !fixtureMode && !reduceMotion) {
-            Text(attributedGreeting(value))
-                .font(.system(size: greetingSize, weight: .semibold))
-                .lineSpacing(4)
-                .lineLimit(model.briefMaxVisibleLines)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder private var pinnedNotes: some View {
+        if !model.pinnedNotePaths.isEmpty, model.notesClient != nil {
+            let strings = JarvisNotesCopy(language: language)
+            VStack(alignment: .leading, spacing: 8) {
+                JarvisSectionHeadline(copy(.pinnedNotes))
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8),
+                                         count: typeSize.isAccessibilitySize ? 1 : 2), spacing: 8) {
+                    ForEach(model.pinnedNotePaths, id: \.self) { path in
+                        let location = JarvisNoteTitle.location(path: path)
+                        Button {
+                            pinError = nil
+                            pinAction = .open(path)
+                        } label: {
+                            JarvisPinnedNoteTile(title: model.pinnedNoteTitles[path] ?? JarvisNoteTitle.fileTitle(path: path),
+                                                 location: location.isEmpty ? strings.vaultRoot : location,
+                                                 opening: pinAction?.path == path || deletingPin == path)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .jarvisDashboardSurface()
+                        .jarvisPinnedNoteMenu(copy: strings, onUnpin: {
+                            pinError = nil
+                            Task {
+                                await JarvisSharedNotes.shared.change(.init(.unpinNote, path: path), client: model.notesClient)
+                                await model.refreshPinnedNotes()
+                            }
+                        }, onDelete: {
+                            pinError = nil
+                            pinAction = .delete(path)
+                        })
+                        .disabled(deletingPin != nil || pinAction?.path == path)
+                        .accessibilityIdentifier("today.pin." + path)
+                    }
+                }
+                if let pinError { Text(pinError).font(.footnote).foregroundStyle(.secondary) }
+            }
+            .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
+                get: { pendingPinDeletion != nil }, set: { if !$0 { pendingPinDeletion = nil } }
+            ), titleVisibility: .visible, presenting: pendingPinDeletion) { note in
+                Button(strings[.deleteNote], role: .destructive) { Task { await deletePin(note) } }
+                Button(strings.cancel, role: .cancel) {}
+            } message: { note in
+                Text(JarvisNoteTitle.title(content: note.content, path: note.path) + "\n" + strings[.deleteNoteMessage])
+            }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 8, leading: JarvisDesignTokens.notesHorizontalInset,
+                                      bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
         }
-        .padding(.top, 12)
-        .padding(.bottom, JarvisPageHeaderMetrics.rowLineSpacing)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(value.plainText)
-        .accessibilityAddTraits(.isHeader)
-        .accessibilityIdentifier("today.greeting")
     }
 
-    private func attributedGreeting(_ greeting: JarvisTodayGreeting) -> AttributedString {
-        var result = AttributedString()
-        for segment in greeting.segments {
-            var part = AttributedString(segment.text)
-            part.foregroundColor = segment.isKey ? JarvisDesignTokens.primaryAccent : Color.primary
-            result.append(part)
+    private func deletePin(_ note: VaultNote) async {
+        guard let client = model.notesClient, deletingPin == nil else { return }
+        deletingPin = note.path
+        defer { deletingPin = nil }
+        let strings = JarvisNotesCopy(language: language)
+        do {
+            try await client.deleteNote(path: note.path, sha: note.sha)
+            await JarvisAppCache.removeDeletedNote(path: note.path, client: model.notesClient)
+            successConfirmation = JarvisSuccessConfirmation(message: strings[.noteDeleted])
+            await model.refreshPinnedNotes()
+            await model.refreshTasks()
+        } catch JarvisNotesClientError.noteConflict {
+            pinError = strings[.deleteChanged]
+        } catch {
+            pinError = strings.message(for: error)
         }
-        return result
     }
 
     // MARK: Day list and tasks
@@ -195,8 +254,11 @@ struct JarvisTodayScreen: View {
 
     private var agendaControls: some View {
         HStack(spacing: JarvisDesignTokens.segmentedBarSpacing) {
+            Text("Schedule").font(.headline).accessibilityAddTraits(.isHeader).accessibilityIdentifier("today.section.upcoming")
+            Spacer(minLength: 0)
             tabControl
-            plusMenu
+            JarvisIconButton(title: "Calendar", systemImage: "calendar", identifier: "today.calendar",
+                             tint: JarvisDesignTokens.primaryAccent, action: onCalendar)
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: tab)
         .accessibilityElement(children: .contain)
@@ -205,18 +267,12 @@ struct JarvisTodayScreen: View {
     }
 
     private var tabControl: some View {
-        let today = taskLists?.today.count
-        let due = taskLists?.upcoming.count
-        return JarvisSegmentedBar(
+        JarvisPeriodSelector(
             title: copy(.agendaAndTasks),
             identifierPrefix: "today.tab",
             items: [
-                JarvisTabItem(tag: Tab.today, title: today.map { "\(copy(.tabToday)) \($0)" } ?? copy(.tabToday), identifier: "today.tab.today"),
-                JarvisTabItem(
-                    tag: Tab.due,
-                    title: due.map { "\(copy(.tabDue)) \($0)" } ?? copy(.tabDue),
-                    identifier: "today.tab.due"
-                ),
+                JarvisTabItem(tag: Tab.today, title: "Today", identifier: "today.tab.today"),
+                JarvisTabItem(tag: Tab.due, title: "Later", identifier: "today.tab.due"),
             ],
             selection: $tab
         )
@@ -224,115 +280,220 @@ struct JarvisTodayScreen: View {
     }
 
     private func rows(for value: Tab) -> [DayRow] {
-        switch value {
-        case .today:
-            let entries = JarvisTodayAgenda.upcoming(calendarSection.value ?? [], now: model.now).map(DayRow.entry)
-            return entries + (taskLists?.today ?? []).map(DayRow.task)
-        case .due:
-            return (taskLists?.upcoming ?? []).map(DayRow.task)
+        let calendar = JarvisHealthSyncWindow.calendar
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: model.now))!
+        let entries = JarvisTodayAgenda.upcoming(calendarSection.value ?? [], now: model.now)
+            .filter { value == .today ? $0.start < tomorrow : $0.start >= tomorrow }
+        let tasks = value == .today ? taskLists?.today : taskLists?.upcoming
+        return (entries.map(DayRow.entry) + (tasks ?? []).map(DayRow.task)).sorted {
+            (rowDate($0), $0.id) < (rowDate($1), $1.id)
         }
+    }
+
+    private func rowDate(_ row: DayRow) -> Date {
+        switch row {
+        case .entry(let entry): return entry.start
+        case .task(let task):
+            if let due = task.dueAt.flatMap(parseDate) { return due }
+            guard let day = task.dueDate else { return .distantFuture }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = JarvisHealthSyncWindow.calendar.timeZone
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            return formatter.date(from: day + " " + (task.dueTime ?? "23:59")) ?? .distantFuture
+        }
+    }
+
+    @ViewBuilder private var upNext: some View {
+        let upcoming = (rows(for: .today) + rows(for: .due)).filter { row in
+            switch row {
+            case .entry(let entry): return entry.end > model.now
+            case .task: return rowDate(row) >= model.now && rowDate(row) != .distantFuture
+            }
+        }
+        if let first = upcoming.first {
+            let next = rowDate(first)
+            let rest = upcoming.dropFirst().filter { JarvisHealthSyncWindow.calendar.isDate(rowDate($0), inSameDayAs: max(model.now, next)) }
+            let following = upcoming.dropFirst().first { rowDate($0) != .distantFuture && !JarvisHealthSyncWindow.calendar.isDate(rowDate($0), inSameDayAs: max(model.now, next)) }
+            let hasDisclosure = !rest.isEmpty || following != nil
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Up Next").font(.headline)
+                    Spacer()
+                    if next <= model.now {
+                        Text("Now").font(.caption).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    } else {
+                        Text(countdown(next)).font(.caption).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    }
+                }
+                nextRow(first)
+                if hasDisclosure {
+                    if nextExpanded {
+                        if !rest.isEmpty {
+                            Divider()
+                            Text("Later that day").font(.subheadline.weight(.semibold))
+                            ForEach(rest) { nextRow($0) }
+                        }
+                        if let following {
+                            Divider()
+                            Text("Next up").font(.subheadline.weight(.semibold))
+                            nextRow(following)
+                        }
+                    }
+                    JarvisDashboardDisclosure(title: nextExpanded ? "Show less" : "Show more", expanded: nextExpanded) { nextExpanded.toggle() }
+                }
+            }
+            .padding([.horizontal, .top], JarvisPageHeaderMetrics.heroInset)
+            .padding(.bottom, hasDisclosure ? JarvisPageHeaderMetrics.rowLineSpacing : JarvisPageHeaderMetrics.heroInset)
+            .jarvisDashboardSurface().environment(\.jarvisCardRole, "next")
+        }
+    }
+
+    private func countdown(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = language.locale
+        formatter.unitsStyle = .short
+        return formatter.localizedString(for: date, relativeTo: model.now)
+    }
+
+    private func open(_ row: DayRow) {
+        switch row {
+        case .entry: onCalendar()
+        case .task(let task): present(.taskDetail(task))
+        }
+    }
+
+    private func title(_ row: DayRow) -> String {
+        switch row {
+        case .entry(let event): event.title
+        case .task(let task): JarvisTaskTitle.plain(task.text)
+        }
+    }
+
+    private func time(_ row: DayRow) -> String {
+        switch row {
+        case .entry(let event):
+            if event.allDay == true { return "All day" }
+            return [event.start, event.end].map { JarvisTodayGreeting.timeText($0, language: language, calendar: JarvisHealthSyncWindow.calendar) }.joined(separator: " – ")
+        case .task(let task):
+            if let value = task.dueTime { return JarvisNotesLocalization.formattedDueTime(value, language: language) }
+            if task.dueAt != nil, rowDate(row) != .distantFuture {
+                return JarvisTodayGreeting.timeText(rowDate(row), language: language, calendar: JarvisHealthSyncWindow.calendar)
+            }
+            return task.dueDate == nil ? "—" : "Any time"
+        }
+    }
+
+    private func nextRow(_ row: DayRow) -> some View {
+        let date = rowDate(row)
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if case .entry = row { nextDetailID = nextDetailID == row.id ? nil : row.id }
+                else { open(row) }
+            } label: {
+                HStack(spacing: 12) {
+                    VStack(spacing: 0) {
+                        Text(date, format: .dateTime.month(.abbreviated)).textCase(.uppercase).font(.caption2.bold())
+                        Text(date, format: .dateTime.day()).font(.title2.bold())
+                    }.frame(minWidth: 46, minHeight: 52)
+                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        .background(JarvisDesignTokens.primaryAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title(row)).font(.headline)
+                        Text(time(row)).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: nextDetailID == row.id ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(.secondary)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if nextDetailID == row.id, case .entry(let event) = row {
+                Text([event.start.formatted(.dateTime.weekday(.wide).day().month(.wide)), event.location].compactMap { $0 }.joined(separator: " · "))
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Slices of one card keep the list's native swipe and accessibility actions on each task.
+    private func scheduleSlice<Content: View>(first: Bool = false, last: Bool = false, @ViewBuilder content: () -> Content) -> some View {
+        let radius = JarvisDesignTokens.surfaceRadius
+        let shape = UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0, bottomLeadingRadius: last ? radius : 0,
+                                           bottomTrailingRadius: last ? radius : 0, topTrailingRadius: first ? radius : 0)
+        return VStack(alignment: .leading, spacing: 0) { content() }.padding(.horizontal, JarvisPageHeaderMetrics.heroInset)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background { JarvisDashboardCardFill(shape: shape, horizontal: true) }
+            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: JarvisDesignTokens.notesHorizontalInset, bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
     }
 
     @ViewBuilder
     private var dayRows: some View {
-        let visibleRows = rows(for: tab)
-        let expansion = JarvisTodayExpansion(total: visibleRows.count, isExpanded: listExpanded)
+        let all = rows(for: tab)
+        let expansion = JarvisTodayExpansion(total: all.count, isExpanded: listExpanded)
+        scheduleSlice(first: true) { agendaControls.padding(.top, 8).padding(.bottom, 4) }
         if isLoadingRows || hasRowIssue {
-            JarvisRowGroup {
-                if tab == .today { calendarIssue }
-                taskIssue
-            }
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .listRowInsets(agendaInsets)
+            scheduleSlice(last: all.isEmpty) { VStack { calendarIssue; taskIssue } }
         }
-        if visibleRows.isEmpty {
-            if !isLoadingRows, !hasRowIssue {
-                JarvisRowGroup {
-                    statusRow(
-                        copy(tab == .today ? .nothingToday : .nothingDue),
-                        systemImage: tab == .today ? "calendar" : "checklist"
-                    )
-                    .jarvisListRow(separator: false)
-                }
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(agendaInsets)
+        if all.isEmpty && !isLoadingRows && !hasRowIssue {
+            scheduleSlice(last: true) {
+                statusRow(copy(tab == .today ? .nothingToday : .nothingDue), systemImage: "calendar").padding(.vertical, 8)
             }
-        } else {
-            ForEach(Array(visibleRows.prefix(expansion.visible).enumerated()), id: \.element.id) { index, row in
-                let shape = UnevenRoundedRectangle(
-                    topLeadingRadius: index == 0 ? JarvisDesignTokens.surfaceRadius : 0,
-                    bottomLeadingRadius: index == expansion.visible - 1 ? JarvisDesignTokens.surfaceRadius : 0,
-                    bottomTrailingRadius: index == expansion.visible - 1 ? JarvisDesignTokens.surfaceRadius : 0,
-                    topTrailingRadius: index == 0 ? JarvisDesignTokens.surfaceRadius : 0
-                )
-                Group {
-                    switch row {
-                    case .entry(let entry):
-                        calendarRow(entry)
-                            .jarvisListRow(separator: index < expansion.visible - 1)
-                            .background(.regularMaterial, in: shape)
-                            .clipShape(shape)
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(agendaInsets)
-                    case .task(let task):
-                        taskRow(
-                            task,
-                            isFirst: index == 0,
-                            isLast: index == expansion.visible - 1
-                        )
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(agendaInsets)
-                    }
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    if case .task(let task) = row {
-                        Button {
-                            Task { await completeTask(task) }
-                        } label: {
-                            Label(copy(.markDone), systemImage: "checkmark")
+        }
+        ForEach(Array(all.prefix(expansion.visible).enumerated()), id: \.element.id) { index, row in
+            scheduleSlice(last: expansion.hidden == 0 && index == expansion.visible - 1) {
+                Divider()
+                Button { open(row) } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if case .entry(let event) = row, event.allDay != true {
+                                Text(JarvisTodayGreeting.timeText(event.start, language: language, calendar: JarvisHealthSyncWindow.calendar))
+                            } else { Text(time(row)) }
+                            if rowDate(row) != .distantFuture && !JarvisHealthSyncWindow.calendar.isDate(rowDate(row), inSameDayAs: model.now) {
+                                Text(rowDate(row), format: .dateTime.month(.abbreviated).day()).font(.caption2)
+                            }
+                        }.font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        .frame(minWidth: 48, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title(row)).font(.body.weight(.semibold))
+                            switch row {
+                            case .entry(let event):
+                                Text(event.location ?? copy(.calendarEvent)).font(.caption).foregroundStyle(.secondary)
+                                ForEach(model.correlatedNotes(for: event)) { note in
+                                    Label(note.title, systemImage: "note.text").font(.caption).foregroundStyle(.secondary)
+                                }
+                            case .task(let task):
+                                let strings = JarvisNotesCopy(language: language)
+                                let scope = task.scope == .work ? strings.work : strings.personal
+                                let priority = task.priority == .high ? strings.priorityHigh : task.priority == .medium ? strings.priorityMedium : nil
+                                Text([scope, priority].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
-                        .tint(JarvisDesignTokens.primaryAccent)
-                        .disabled(pendingTaskIDs.contains(task.id))
+                        Spacer(minLength: 0)
+                    }.padding(.vertical, 8).frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityIdentifier("today." + row.id)
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                if case .task(let task) = row {
+                    Button { Task { await completeTask(task) } } label: { Label(copy(.markDone), systemImage: "checkmark") }
+                        .tint(JarvisDesignTokens.primaryAccent).disabled(pendingTaskIDs.contains(task.id))
                         .accessibilityIdentifier("today.task.done.\(task.id)")
-                    }
                 }
             }
-            expandButton(
-                expansion: expansion,
-                isExpanded: listExpanded,
-                identifier: "today.list.expand"
-            ) { listExpanded.toggle() }
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .listRowInsets(agendaInsets)
         }
-    }
-
-    private var agendaInsets: EdgeInsets {
-        EdgeInsets(top: 0, leading: JarvisDesignTokens.notesHorizontalInset,
-                   bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset)
-    }
-
-    private func agendaIcon(_ name: String) -> some View {
-        Image(systemName: name)
-            .font(.system(size: agendaIconSize, weight: .regular))
-            .foregroundStyle(JarvisDesignTokens.primaryAccent)
-            .frame(width: agendaIconSize + JarvisPageHeaderMetrics.rowLineSpacing,
-                   height: agendaIconSize + JarvisPageHeaderMetrics.rowLineSpacing)
-            .accessibilityHidden(true)
+        if expansion.hidden > 0 {
+            scheduleSlice(last: true) {
+                JarvisDashboardDisclosure(title: listExpanded ? copy(.showLess) : "Show more", expanded: listExpanded) { listExpanded.toggle() }
+                    .accessibilityIdentifier("today.list.expand")
+            }
+        }
     }
 
     private var isLoadingRows: Bool {
-        (tab == .today && calendarSection.value == nil && calendarSection.isLoading)
+        (calendarSection.value == nil && calendarSection.isLoading)
             || (model.taskData.value == nil && model.taskData.isLoading)
     }
 
     private var hasRowIssue: Bool {
-        (tab == .today && calendarSection.value == nil && !calendarSection.isLoading)
+        (calendarSection.value == nil && !calendarSection.isLoading)
             || (model.taskData.value == nil && !model.taskData.isLoading)
     }
 
@@ -353,7 +514,7 @@ struct JarvisTodayScreen: View {
 
     @ViewBuilder
     private var taskIssue: some View {
-        if model.taskData.value == nil, !(tab == .today && calendarSection.value == nil && calendarSection.isLoading) {
+        if model.taskData.value == nil, !(calendarSection.value == nil && calendarSection.isLoading) {
             if model.taskData.isLoading {
                 loadingRow.jarvisListRow(separator: false)
             } else {
@@ -366,64 +527,17 @@ struct JarvisTodayScreen: View {
         }
     }
 
-    private func calendarRow(_ entry: JarvisTodayCalendarEntry) -> some View {
-        let notes = model.correlatedNotes(for: entry)
-        return HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.spacing) {
-            agendaIcon("calendar")
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                Text(entry.title).font(.body).fixedSize(horizontal: false, vertical: true)
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline) {
-                        eventTime(entry)
-                        Spacer(minLength: JarvisPageHeaderMetrics.actionSpacing)
-                        Text(relativeStart(entry)).font(.footnote).foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                        eventTime(entry)
-                        Text(relativeStart(entry)).font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                if let location = entry.location {
-                    Text(location).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                }
-                ForEach(notes) { note in
-                    Label(note.title, systemImage: "note.text")
-                        .font(.footnote)
-                        .foregroundStyle(JarvisDesignTokens.secondaryAccent)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(copy(.calendarEvent)): \(entry.title)")
-        .accessibilityValue(([JarvisTodayGreeting.timeText(entry.start, language: language), relativeStart(entry)]
-            + [entry.location].compactMap { $0 } + notes.map(\.title)).joined(separator: ", "))
-        .accessibilityIdentifier("today.entry.\(entry.id)")
-    }
-
-    private func eventTime(_ entry: JarvisTodayCalendarEntry) -> some View {
-        Text(JarvisTodayGreeting.timeText(entry.start, language: language))
-            .font(.footnote.weight(.medium))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .fixedSize()
-    }
-
-    private func relativeStart(_ entry: JarvisTodayCalendarEntry) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = language.locale
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: entry.start, relativeTo: model.now)
-    }
-
     private var plusMenu: some View {
-        JarvisMenuButton(title: copy(.add), systemImage: "plus", identifier: "today.plus") {
+        JarvisMenuButton(title: copy(.add), systemImage: "plus", identifier: "today.plus", tint: JarvisDesignTokens.primaryAccent) {
             Button(copy(.newTask), systemImage: "checklist") { present(.task) }
                 .accessibilityIdentifier("today.plus.task")
             Button(copy(.newNote), systemImage: "note.text") { present(.note) }
                 .accessibilityIdentifier("today.plus.note")
+            Divider()
+            Button(copy(.logWorkout), systemImage: "figure.strengthtraining.traditional") { present(.workout) }
+                .accessibilityIdentifier("today.plus.workout")
+            Button(copy(.logLift), systemImage: "dumbbell") { present(.lift) }
+                .accessibilityIdentifier("today.plus.lift")
         }
     }
 
@@ -432,18 +546,6 @@ struct JarvisTodayScreen: View {
             await Task.yield()
             sheet = value
         }
-    }
-
-    private func taskRow(_ task: VaultTask, isFirst: Bool, isLast: Bool) -> some View {
-        JarvisTaskListRow(
-            task: task,
-            copy: JarvisNotesCopy(language: language),
-            today: model.taskData.value?.today ?? "",
-            isFirst: isFirst,
-            isLast: isLast,
-            accessibilityPrefix: "today.task",
-            onOpen: { sheet = .taskDetail(task) }
-        )
     }
 
     private func completeTask(_ task: VaultTask) async {
@@ -464,33 +566,6 @@ struct JarvisTodayScreen: View {
             default: taskCompletionError = copy(.saveFailed)
             }
             taskCompletionFailed = true
-        }
-    }
-
-    private func expandButton(
-        expansion: JarvisTodayExpansion,
-        isExpanded: Bool,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Group {
-            if expansion.hidden > 0 {
-                JarvisLabelledButton(
-                    title: isExpanded
-                        ? copy(.showLess)
-                        : JarvisTodayLocalization.string(.showMore, count: expansion.hidden, language: language),
-                    trailingSystemImage: isExpanded ? "chevron.up" : "chevron.down",
-                    identifier: identifier,
-                    isFullWidth: true
-                ) {
-                    if reduceMotion {
-                        action()
-                    } else {
-                        withAnimation(.snappy(duration: 0.3), action)
-                    }
-                }
-                .padding(JarvisPageHeaderMetrics.rowInset)
-            }
         }
     }
 
@@ -522,30 +597,6 @@ struct JarvisTodayScreen: View {
         }
         .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
         .accessibilityElement(children: .contain)
-    }
-
-    // MARK: Quick actions
-
-    private var quickActions: some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(spacing: JarvisPageHeaderMetrics.spacing))
-            : AnyLayout(HStackLayout(spacing: 10))
-        return layout {
-            JarvisTileButton(
-                title: copy(.logWorkout),
-                subtitle: model.lastWorkoutText(language: language),
-                systemImage: "figure.strengthtraining.traditional",
-                identifier: "today.logWorkout"
-            ) { sheet = .workout }
-            JarvisTileButton(
-                title: copy(.logLift),
-                subtitle: model.lastLiftText(language: language),
-                systemImage: "dumbbell",
-                identifier: "today.logLift"
-            ) { sheet = .lift }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(copy(.quickActions))
     }
 
     // MARK: Composer
@@ -648,6 +699,7 @@ struct JarvisTodayScreen: View {
                 draft: $composerDraft,
                 isFocused: $composerFocused,
                 inputIdentifier: "today.input",
+                collapsesWhenUnfocused: true,
                 rimState: dictation.isListening ? .listening : (canSend ? .typing : .idle),
                 isRimAnimated: !fixtureMode,
                 waveformLevels: dictation.isListening ? dictation.levels : nil,
@@ -695,7 +747,8 @@ struct JarvisTodayScreen: View {
                             }
                         )
                     }
-                }
+                },
+                compactAccessory: { plusMenu }
             )
         }
         .overlay(alignment: .top) { flyingBubble }
@@ -708,7 +761,7 @@ struct JarvisTodayScreen: View {
         switch presented {
         case .task:
             if let client = model.notesClient {
-                JarvisTaskEditorSheet(client: client, copy: JarvisNotesCopy(language: language), mode: .create(scope: .work)) {
+                JarvisTaskEditorSheet(client: client, copy: JarvisNotesCopy(language: language), scope: .work) {
                     sheet = nil
                     Task { await model.refreshTasks() }
                 }
@@ -728,17 +781,22 @@ struct JarvisTodayScreen: View {
                 JarvisNoteEditorSheet(
                     client: client, copy: JarvisNotesCopy(language: language),
                     mode: .create(folder: "", staged: [])
-                ) { _, _ in
+                ) { _ in
                     sheet = nil
                     successConfirmation = JarvisSuccessConfirmation(message: JarvisNotesCopy(language: language).saved)
+                }
+            }
+        case .pinnedNote(let note):
+            if let client = model.notesClient {
+                JarvisNoteEditorSheet(client: client, copy: JarvisNotesCopy(language: language), mode: .edit(note)) { _ in
+                    sheet = nil
+                    Task { await model.refreshPinnedNotes(force: true) }
                 }
             }
         case .workout, .lift:
             JarvisTodayGymSheet(
                 model: model, language: language, kind: presented.id == "lift" ? .lift : .workout
             )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
         }
     }
 }

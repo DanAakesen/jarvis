@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isBrainOnlyTool } from '../pi/brain/policy.js';
 import { gmailAccessGuard } from './gmail-access-policy.js';
+import { writingTools } from './tool-effects.js';
 
 // Kept as HTTP compatibility endpoints for older clients, but no longer
 // advertised to the assistant as part of normal owner-request execution.
@@ -8,9 +9,18 @@ const legacyConfirmationTools = new Set([
   'get_pending_issue', 'confirm_create_issue', 'confirm_project_archive',
   'calendar_get_pending_change', 'calendar_confirm_change', 'mail_confirm_action',
 ]);
+const situationActivationTools = new Set(['situation_read', 'situation_lookup', 'situation_commit', 'situation_patch']);
+export function isSituationActivationTool(name: string): boolean {
+  return situationActivationTools.has(name);
+}
 export function isCurrentAssistantTool(name: string): boolean {
   // The brain's own tools exist for background wakes only; chat and voice never see them.
-  return !legacyConfirmationTools.has(name) && !isBrainOnlyTool(name);
+  return !legacyConfirmationTools.has(name) && !isBrainOnlyTool(name) && !isSituationActivationTool(name);
+}
+
+/** A fresh precise iPhone location is requested during an interactive turn. Wakes use passive observations. */
+export function isWakeTool(name: string): boolean {
+  return !legacyConfirmationTools.has(name) && name !== 'get_current_location';
 }
 
 export interface JarvisTool {
@@ -51,6 +61,21 @@ export interface ToolExecutionMetadata {
 }
 
 /**
+ * What one call of a tool does. An operation can be named by a string or a boolean flag. An unmatched operation is
+ * `unclassified` unless the declaration sets an explicit `*` effect; a tool without operations uses its default effect.
+ */
+export function effectOf(tool: Pick<JarvisTool, 'execution'>, input: unknown): ToolEffect {
+  const execution = tool.execution;
+  if (!execution) return 'unclassified';
+  const { operation } = execution;
+  if (!operation) return execution.defaultEffect;
+  const named = input !== null && typeof input === 'object' ? (input as Record<string, unknown>)[operation.field] : undefined;
+  const key = typeof named === 'boolean' ? String(named) : named;
+  return typeof key === 'string' && Object.hasOwn(operation.effects, key)
+    ? operation.effects[key]! : operation.effects['*'] ?? 'unclassified';
+}
+
+/**
  * Thrown by a tool that deliberately declines an action. The reason is shown to
  * Dan, so it must be safe to expose; any other thrown error is reported as a failure.
  */
@@ -65,11 +90,19 @@ export class ToolRefusal extends Error {
 
 /** A sanitized failure detail that is safe to show the user without provider internals. */
 export class ToolFailure extends Error {
-  constructor(reason: string) {
+  /**
+   * True when the text itself says what is and is not known: the call may or may not have done its work, or only part of it did
+   * ("created, but the handoff could not be confirmed"). It is then shown as written, without "Not done." in front, and a repeat
+   * of the call is not blindly run again. False means the tool claims nothing happened.
+   */
+  readonly outcomeUnknown: boolean;
+
+  constructor(reason: string, options: { readonly outcomeUnknown?: true } = {}) {
     const trimmed = typeof reason === 'string' ? reason.trim() : '';
     if (!trimmed || trimmed.length > 500) throw new TypeError('Invalid tool failure reason');
     super(trimmed);
     this.name = 'ToolFailure';
+    this.outcomeUnknown = options.outcomeUnknown === true;
   }
 }
 
@@ -105,7 +138,7 @@ function validExecutionMetadata(value: unknown): value is ToolExecutionMetadata 
       !operation.effects || typeof operation.effects !== 'object' || Array.isArray(operation.effects)) return false;
   const effects = Object.entries(operation.effects);
   return effects.length > 0 && effects.every(([name, effect]) =>
-    /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(name) && (effect === 'read' || effect === 'action'));
+    (name === '*' || /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(name)) && (effect === 'read' || effect === 'action'));
 }
 
 /** agents/jarvis/limits.json is the single source; a test fails if these limits drift from it. */
@@ -131,7 +164,8 @@ export function createToolRegistry(modules: readonly { id: string; tools: readon
       }
       const inputSchema = structuredClone(tool.inputSchema);
       freezeSchema(inputSchema);
-      const execution = tool.execution === undefined ? undefined : structuredClone(tool.execution);
+      const declared = tool.execution ?? (Object.hasOwn(writingTools, tool.name) ? writingTools[tool.name] : undefined);
+      const execution = declared === undefined ? undefined : structuredClone(declared);
       if (execution) freezeSchema(execution);
       tools.set(tool.name, Object.freeze({
         ...tool, execute: guardGmailAccess(tool), inputSchema, ...(execution ? { execution } : {}),

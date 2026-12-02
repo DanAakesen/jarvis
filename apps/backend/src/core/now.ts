@@ -1,3 +1,4 @@
+import { isWindowsClientId } from './windows-origin.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -260,7 +261,7 @@ export function registerNowRoutes(app: FastifyInstance) {
     return { dismissed };
   });
 
-  app.get('/now/events', async (request, reply) => {
+  app.get<{ Querystring: { client?: string } }>('/now/events', async (request, reply) => {
     const principal = request.principal;
     if (!principal || principal.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
       return reply.code(403).send({ error: 'Forbidden' });
@@ -322,6 +323,12 @@ export function registerNowRoutes(app: FastifyInstance) {
     });
     response.flushHeaders();
     const viewValidation = generatedViewValidationOptions(app);
+    // Older web bundles also identify their fetch through browser-supplied headers.
+    const windowsClientId = request.headers['x-jarvis-windows-client'];
+    const windows = isWindowsClientId(windowsClientId) && !request.headers.origin &&
+      request.query.client !== 'browser';
+    const browser = !windows && (request.query.client === 'browser' || typeof request.headers.origin === 'string' ||
+      typeof request.headers['sec-fetch-mode'] === 'string');
     const workspaceConnection = app.workspaceCommands.connect(principal.objectId, (event, data) => {
       const candidate = { event, data };
       if (!isNowSseEvent(candidate, viewValidation)) return false;
@@ -329,11 +336,19 @@ export function registerNowRoutes(app: FastifyInstance) {
       const frame = formatSseEvent(workspaceEvent);
       if (response.writableLength + Buffer.byteLength(frame) > 1024 * 1024) return false;
       return writeSseEvent(response, workspaceEvent);
-    });
-    closeWorkspace = workspaceConnection.close;
+    }, browser, windows ? windowsClientId : undefined);
+    const detachBrowser = windows && request.headers['x-jarvis-panel-browser'] === '1' ?
+      app.workspaceCommands.windowsBrowser.connect(principal.objectId, workspaceConnection.sessionId, frame => {
+        if (closed || response.destroyed || response.writableEnded || response.writableLength > 512 * 1024) return false;
+        const event = frame.kind === 'cancel' ? 'windows-browser-cancel' : 'windows-browser';
+        response.write(`event: ${event}\ndata: ${JSON.stringify(frame)}\n\n`);
+        return true;
+      }) : undefined;
+    closeWorkspace = () => { detachBrowser?.(); workspaceConnection.close(); };
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready = {
       sessionId: workspaceConnection.sessionId,
+      ...(windows ? {windowsTurnOrigin: true} : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
     };
     if (!writeSseEvent(response, { event: 'workspace-ready', data: ready })) {

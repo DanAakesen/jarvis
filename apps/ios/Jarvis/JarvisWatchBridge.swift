@@ -2,6 +2,7 @@ import Foundation
 import HealthKit
 import JarvisCore
 import OSLog
+import UIKit
 import WatchConnectivity
 
 /// Owner authentication stays on iPhone; Watch receives only a scoped transcription credential.
@@ -19,6 +20,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var voiceID: UUID?
     private var lastVoiceContact = Date.distantPast
     private var voiceWatchdog: Task<Void, Never>?
+    private var replyBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var replyBackgroundTurn: UUID?
     private var voiceResponseID: String?
     private lazy var liveActivity = VoiceLiveActivityController()
     private var voiceMuted = false
@@ -48,7 +51,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     func performLiveActivityCommand(_ command: VoiceLiveActivityCommand) async throws {
         guard let voice, let id = voiceID else { throw VoiceLiveActivityError.unavailable }
         switch command {
-        case .end: await stopVoice()
+        case .end:
+            if let error = await stopVoice() { throw error }
         case .setMuted(let muted):
             try await voice.setMuted(muted); voiceMuted = muted
             emit(.init(.voiceState, requestID: id, text: muted ? "Muted" : "Listening", muted: muted))
@@ -59,9 +63,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var running = Set<UUID>()
     private var generation = UUID()
     private var eventQueue: [WatchEvent] = []
-    private var voiceUserTranscriptID = UUID().uuidString
-    private var voiceCaptionResponseID = UUID().uuidString
     private var eventInFlight: [UUID: (event: WatchEvent, started: Date, timeout: Task<Void, Never>)] = [:]
+    private var eventDeliveryAttempts: [UUID: Int] = [:]
     private var playbackFailureSince: Date?
     private var lastPlaybackFailure: Date?
     private var lastPlaybackLog = Date()
@@ -115,6 +118,27 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         await credentialRefresh?.value
     }
 
+    private var paletteContext: [String: String] {
+        let palette = JarvisPalette.shared
+        let finish = JarvisMaterialPreferences.shared.current
+        return ["primary": palette.primaryHex, "secondary": palette.secondaryHex,
+                "cardGlow": finish.glow.rawValue, "customGlow": finish.customHex]
+    }
+
+    /// Latest-only delivery also reaches the paired Watch after it comes back in range.
+    func syncPalette() {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isPaired, session.isWatchAppInstalled else { return }
+        var context = session.applicationContext
+        let colors = paletteContext
+        let finish = JarvisMaterialPreferences.shared.current.percentages
+        guard context["appearancePalette"] as? [String: String] != colors || context["surfaceMaterial"] as? [String: Int] != finish else { return }
+        context["surfaceMaterial"] = finish
+        context["appearancePalette"] = colors
+        try? session.updateApplicationContext(context)
+    }
+
     func activate() {
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self
@@ -132,7 +156,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         pendingCredentialRefresh?.cancel(); credentialRefresh = nil; credential = nil
         credentialRenewal?.cancel(); credentialRenewal = nil
         connectivityGrace?.cancel(); connectivityGrace = nil
-        let cleared: [String: Any] = ["clearCredentials": true, "credentialRevision": Date().timeIntervalSince1970]
+        let cleared: [String: Any] = ["clearCredentials": true, "credentialRevision": Date().timeIntervalSince1970,
+                                      "appearancePalette": paletteContext, "surfaceMaterial": JarvisMaterialPreferences.shared.current.percentages]
         try? WCSession.default.updateApplicationContext(cleared)
         if WCSession.default.isReachable {
             WCSession.default.sendMessage(cleared, replyHandler: nil, errorHandler: { _ in })
@@ -141,7 +166,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         dashboardSnapshot = nil; dashboardBrief = nil
         chatTask?.cancel(); chatTask = nil
         for item in eventInFlight.values { item.timeout.cancel() }
-        eventInFlight.removeAll(); eventQueue.removeAll()
+        eventInFlight.removeAll(); eventQueue.removeAll(); eventDeliveryAttempts.removeAll()
         resetInboundAudio()
         await stopVoice(); replies.removeAll(); running.removeAll()
         await pendingCredentialRefresh?.value
@@ -152,7 +177,13 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         } catch { return false }
     }
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
-        Task { @MainActor in await self.refreshDictationCredential() }
+        Task { @MainActor in
+            self.syncPalette()
+            await self.refreshDictationCredential()
+        }
+    }
+    nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
+        Task { @MainActor in self.syncPalette() }
     }
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
         Task { @MainActor in
@@ -170,6 +201,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             self.connectivityGrace?.cancel()
             if WCSession.default.isReachable {
                 self.deliverEvents()
+                self.syncPalette()
                 await self.refreshDictationCredential()
             } else {
                 if self.voiceID != nil {
@@ -232,34 +264,67 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private func emit(_ original: WatchEvent) {
         var event = original
         if event.kind != .voiceAudio, let text = event.text { event.text = WatchLimits.displayText(text) }
-        guard WCSession.default.isReachable || [.chatDelta, .chatDone, .chatError].contains(event.kind) else { return }
-        guard eventQueue.count < 128 else {
+        let recoverableText = [
+            WatchEvent.Kind.voiceState,
+            .voiceTranscript,
+            .voiceUserTranscript,
+            .voiceUserTranscriptDelta,
+            .interrupt,
+        ].contains(event.kind)
+        guard WCSession.default.isReachable ||
+                [.chatDelta, .chatDone, .chatError].contains(event.kind) ||
+                recoverableText else { return }
+        let interruptIndex = event.kind == .interrupt ? discardCancelledFragments(for: event) : nil
+        if var last = eventQueue.last, eventDeliveryAttempts[last.deliveryID] == nil,
+           WatchEventScheduling.appendVoiceFragment(event, to: &last) {
+            eventQueue[eventQueue.count - 1] = last
+            deliverEvents()
+            return
+        }
+        if eventQueue.count >= 128 {
             if event.kind == .voiceAudio {
                 playbackDrops += 1
                 return
             }
-            eventQueue.removeAll()
-            eventQueue.append(.init(.chatError, requestID: event.requestID, text: "Connection too slow. Reopen history on iPhone."))
-            Task { await self.stopVoice() }
-            return
+            if let audio = eventQueue.lastIndex(where: { $0.kind == .voiceAudio && $0.requestID == event.requestID }) {
+                eventQueue.remove(at: audio)
+                playbackDrops += 1
+            } else {
+                eventQueue.removeAll()
+                eventQueue.append(.init(.chatError, requestID: event.requestID, text: "Connection too slow. Reopen history on iPhone."))
+                Task { await self.stopVoice() }
+                return
+            }
         }
-        let index = WatchEventScheduling.insertionIndex(for: event, in: eventQueue)
-        eventQueue.insert(event, at: index)
+        eventQueue.insert(event, at: min(interruptIndex ?? eventQueue.endIndex, eventQueue.endIndex))
         deliverEvents()
+    }
+
+    private func discardCancelledFragments(for interrupt: WatchEvent) -> Int {
+        // WCSession delivers in send order. The interrupt can follow already-sent fragments
+        // without waiting for their acknowledgements or replaying stale captions.
+        let cancelled = { (event: WatchEvent) in WatchEventScheduling.isCancelledFragment(event, by: interrupt) }
+        let index = eventQueue.firstIndex(where: cancelled) ?? eventQueue.endIndex
+        eventQueue.removeAll {
+            guard cancelled($0) else { return false }
+            eventDeliveryAttempts.removeValue(forKey: $0.deliveryID)
+            return true
+        }
+        for (token, item) in eventInFlight.filter({ cancelled($0.value.event) }) {
+            item.timeout.cancel()
+            eventDeliveryAttempts.removeValue(forKey: item.event.deliveryID)
+            eventInFlight.removeValue(forKey: token)
+        }
+        return index
     }
     private func deliverEvents() {
         guard WCSession.default.isReachable else { return }
-        while !eventQueue.isEmpty, eventInFlight.count < (voicePlaybackPipelined ? 4 : 1) {
-            if eventInFlight.values.contains(where: { WatchEventScheduling.isBarrier($0.event) }) { return }
-            if WatchEventScheduling.isBarrier(eventQueue[0]), !eventInFlight.isEmpty { return }
-            var next = eventQueue.removeFirst()
-            if next.kind == .voiceAudio, var pcm = Data(base64Encoded: next.text ?? "") {
-                while let following = eventQueue.first, following.kind == .voiceAudio,
-                      following.requestID == next.requestID, following.responseID == next.responseID,
-                      let more = Data(base64Encoded: following.text ?? ""), pcm.count + more.count <= 24_000 {
-                    pcm.append(more); eventQueue.removeFirst()
-                }
-                next.text = pcm.base64EncodedString()
+        while eventInFlight.count < (voicePlaybackPipelined ? 4 : 1),
+              let index = WatchEventScheduling.nextDeliveryIndex(in: eventQueue, inFlight: eventInFlight.values.map(\.event)) {
+            var next = eventQueue.remove(at: index)
+            while next.kind == .voiceAudio, index < eventQueue.count,
+                  WatchEventScheduling.appendVoiceFragment(eventQueue[index], to: &next) {
+                eventQueue.remove(at: index)
             }
             guard let data = try? encode(WatchWire.event(next)) else { continue }
             let token = UUID()
@@ -280,6 +345,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         guard let item = eventInFlight.removeValue(forKey: token) else { return }
         item.timeout.cancel()
         if success {
+            eventDeliveryAttempts.removeValue(forKey: item.event.deliveryID)
             if item.event.kind == .voiceAudio { playbackFailureSince = nil; lastPlaybackFailure = nil }
             if item.event.kind == .voiceAudio, Date().timeIntervalSince(lastPlaybackLog) >= 5 {
                 let milliseconds = Int(Date().timeIntervalSince(item.started) * 1_000)
@@ -289,6 +355,28 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         } else if item.event.kind == .chatDone || item.event.kind == .chatError {
             eventQueue.insert(item.event, at: 0)
             return
+        } else if [
+            WatchEvent.Kind.voiceState,
+            .voiceTranscript,
+            .voiceUserTranscript,
+            .voiceUserTranscriptDelta,
+        ].contains(item.event.kind) {
+            let attempts = eventDeliveryAttempts[item.event.deliveryID, default: 0] + 1
+            eventDeliveryAttempts[item.event.deliveryID] = attempts
+            if attempts <= 3 {
+                eventQueue.insert(item.event, at: 0)
+                deliverEvents()
+                return
+            }
+            eventDeliveryAttempts.removeValue(forKey: item.event.deliveryID)
+            // Only the playback boundary needs its receipt to advance the audio protocol.
+            // A missing Connecting/Listening label must not tear down a working call.
+            if item.event.marksPlaybackEnd, let id = voiceID, item.event.requestID == id {
+                Task { if self.voiceID == id { await self.stopVoice(audioLinkStalled: true) } }
+            } else if item.event.kind != .voiceState {
+                // The saved turn replaces partial captions when the Watch reloads history.
+                voiceLogger.notice("Voice caption delivery exhausted retries")
+            }
         } else if item.event.kind == .voiceAudio, item.event.requestID == voiceID {
             playbackDrops += 1
             if playbackFailureSince == nil || Date().timeIntervalSince(lastPlaybackFailure ?? Date()) > 5 {
@@ -417,9 +505,41 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                 try await reader.nutrition(carbsGoalGrams: goals.carbs, fatGoalGrams: goals.fat, proteinGoalGrams: goals.protein)
             })
         case .history:
-            let history = try await JarvisChatClient(client: client).history(limit: 20).messages
-            var compact = history.sorted { $0.at < $1.at }.suffix(6).map {
-                WatchHistoryMessage(id: $0.id, user: $0.role == .dan, text: $0.text)
+            let chat = JarvisChatClient(client: client)
+            if let data = r.data {
+                guard let decoded = try? JSONDecoder().decode(JarvisReplyNotificationTarget.self, from: data),
+                      let target = JarvisReplyNotificationTarget(
+                        sessionID: decoded.sessionID, messageID: decoded.messageID
+                      ) else {
+                    throw WatchFailure.invalidRequest
+                }
+                var before: String?
+                var history: [ChatHistoryMessage] = []
+                var pages = 0
+                var found = false
+                repeat {
+                    let page = try await chat.history(limit: 100, before: before, sessionId: target.sessionID)
+                    history += page.messages
+                    pages += 1
+                    found = page.messages.contains { $0.id == target.messageID }
+                    before = page.nextCursor
+                } while !found && before != nil && pages < 100
+                let unique = history.reduce(into: [String: ChatHistoryMessage]()) { result, message in
+                    result[message.id] = message
+                }
+                let ordered = ChatHistoryOrdering.ordered(Array(unique.values))
+                guard found, let index = ordered.firstIndex(where: { $0.id == target.messageID }) else {
+                    return try encode([WatchHistoryMessage]())
+                }
+                let start = max(0, index - 3)
+                let end = min(ordered.count, index + 4)
+                return try encode(ordered[start..<end].map {
+                    WatchHistoryMessage(id: $0.id, role: $0.role, text: $0.text)
+                })
+            }
+            let history = try await chat.history(limit: 20).messages
+            var compact = ChatHistoryOrdering.ordered(history).suffix(6).map {
+                WatchHistoryMessage(id: $0.id, role: $0.role, text: $0.text)
             }
             while !compact.isEmpty {
                 let data = try encode(compact)
@@ -533,30 +653,27 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             guard !stoppingVoice,
                   VoiceLiveActivityActions.session?.liveActivitySessionID == nil else { throw WatchFailure.busy }
             guard cancelledVoiceStarts.remove(r.id) == nil else { throw WatchFailure.unavailable }
-            let id = r.id; voiceID = id; lastVoiceContact = Date()
+            let id = r.id; voiceID = id
             voicePlaybackPipelined = r.flag == true
             voiceAudioSequence = WatchVoiceSequence(streamID: r.flag == true ? r.id : nil)
             voiceSequenceDrops = 0; voiceSequenceGaps = 0; voiceSequenceLog = Date()
             playbackFailureSince = nil; lastPlaybackFailure = nil; lastPlaybackLog = Date(); playbackDrops = 0
-            voiceWatchdog = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(5))
-                    guard let self, !Task.isCancelled, self.voiceID == id else { return }
-                    if Date().timeIntervalSince(self.lastVoiceContact) > 15 { await self.stopVoice(); return }
-                }
-            }
             let session = VoiceSessionClient(
                 baseURL: try JarvisComposition.apiBaseURL(),
                 transport: URLSessionWebSocketTransport(),
                 onMessage: { [weak self] message in
                     Task { @MainActor in self?.receiveVoice(message, id: id) }
                 },
-                onAction: { [weak self] _ in
-                    Task { @MainActor in self?.emit(.init(.interrupt, requestID: id)) }
-                },
                 onStateChange: { [weak self] state in
                     Task { @MainActor in
                         guard let self, self.voiceID == id else { return }
+                        switch state {
+                        case .thinking, .speaking:
+                            self.beginReplyBackgroundTime()
+                        case .listening, .ended, .failed:
+                            self.endReplyBackgroundTime()
+                        default: break
+                        }
                         if state == .ended || state == .failed {
                             await self.stopVoice()
                             return
@@ -565,7 +682,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                         switch state {
                         case .listening: label = "Listening"
                         case .speaking: label = "Speaking"
-                        case .ready: label = "Thinking"
+                        case .thinking: label = "Thinking"
+                        case .reconnecting: label = "Reconnecting"
                         case .ended: label = "Ended"
                         case .failed: label = "Disconnected"
                         default: label = "Connecting"
@@ -579,11 +697,20 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             VoiceLiveActivityActions.session = self
             do { try await session.start(accessToken: token)
                 guard voiceEpoch == generation, voiceID == id else {
-                    try? await session.end(); throw WatchFailure.unavailable
+                    throw WatchFailure.unavailable
                 }
                 try? liveActivity.start(sessionID: id)
             }
             catch { await stopVoice(); throw error }
+            // The Watch starts sending audio and heartbeats only after it receives this reply.
+            lastVoiceContact = Date()
+            voiceWatchdog = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(5))
+                    guard let self, !Task.isCancelled, self.voiceID == id else { return }
+                    if Date().timeIntervalSince(self.lastVoiceContact) > WatchVoiceRecovery.phoneGraceSeconds { await self.stopVoice(); return }
+                }
+            }
             return try encode(id)
         case .voiceHeartbeat:
             guard let id = r.itemID.flatMap(UUID.init(uuidString:)),
@@ -626,7 +753,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             guard r.itemID == voiceID?.uuidString, let voice else { throw WatchFailure.invalidRequest }
             try await performLiveActivityCommand(.setMuted(r.flag ?? true)); return nil
         case .playbackCompleted:
-            guard let voice, r.text == voiceID?.uuidString, let id = r.itemID else { throw WatchFailure.invalidRequest }
+            guard let voice, let voiceID, r.text == voiceID.uuidString, let id = r.itemID else { throw WatchFailure.invalidRequest }
+            lastVoiceContact = Date()
             try await voice.playbackCompleted(responseID: id, audible: r.flag ?? false); return nil
         case .endVoice:
             if startingVoice, voiceID == nil, let value = r.itemID.flatMap(UUID.init(uuidString:)) {
@@ -635,7 +763,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                 return nil
             }
             guard r.itemID == voiceID?.uuidString else { throw WatchFailure.invalidRequest }
-            await stopVoice(); return nil
+            if let error = await stopVoice() { throw error }
+            return nil
         case .startDictation:
             guard !startingVoice, voiceID == nil, VoiceLiveActivityActions.session?.liveActivitySessionID == nil else { throw WatchFailure.busy }
             pruneInvalidatedDictations()
@@ -739,64 +868,110 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         voiceSequenceLog = Date()
     }
 
-    private func stopVoice(audioLinkStalled: Bool = false) async {
-        guard !stoppingVoice else { return }
+    @discardableResult
+    private func stopVoice(audioLinkStalled: Bool = false) async -> (any Error)? {
+        guard !stoppingVoice else { return VoiceProtocolError.endFailed }
         stoppingVoice = true
-        defer { stoppingVoice = false }
+        defer { stoppingVoice = false; endReplyBackgroundTime() }
         let previous = voice; let id = voiceID
         voiceWatchdog?.cancel(); voiceWatchdog = nil
         resetInboundAudio()
         voiceAudioTail?.cancel(); voiceAudioTail = nil; voiceAudioPending = 0
+        var endError: (any Error)?
+        if let previous {
+            do {
+                try await previous.end()
+            } catch {
+                endError = error
+            }
+        } else if id != nil {
+            endError = VoiceProtocolError.endFailed
+        }
         voice = nil; voiceID = nil; voiceResponseID = nil
         if VoiceLiveActivityActions.session === self { VoiceLiveActivityActions.session = nil }
         if let id {
-            eventQueue.removeAll { $0.requestID == id }
-            let ended = WatchEvent(.voiceState, requestID: id, text: audioLinkStalled ? "Audio connection unavailable" : "Ended")
+            eventQueue.removeAll { $0.requestID == id && $0.kind == .voiceAudio }
+            let state = audioLinkStalled
+                ? "Audio connection unavailable"
+                : endError == nil ? "Ended" : "End failed"
+            let terminal = WatchEvent(.voiceState, requestID: id, text: state)
             var context = WCSession.default.applicationContext
-            context["voice"] = try? encode(ended)
+            context["voice"] = try? encode(terminal)
             try? WCSession.default.updateApplicationContext(context)
-            emit(ended)
+            emit(terminal)
         }
-        try? await previous?.end()
         await liveActivity.end()
+        return endError
+    }
+    // Watch owns the audio route. Give the phone time to finish an in-flight reply
+    // when iOS backgrounds its relay between WatchConnectivity messages.
+    private func beginReplyBackgroundTime() {
+        guard replyBackgroundTurn == nil, !stoppingVoice else { return }
+        let turn = UUID()
+        replyBackgroundTurn = turn
+        replyBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Watch voice reply") { [weak self] in
+            guard let self, self.replyBackgroundTurn == turn else { return }
+            self.releaseReplyBackgroundTask()
+        }
+    }
+
+    private func endReplyBackgroundTime() {
+        replyBackgroundTurn = nil
+        releaseReplyBackgroundTask()
+    }
+
+    private func releaseReplyBackgroundTask() {
+        guard replyBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(replyBackgroundTask)
+        replyBackgroundTask = .invalid
     }
     private func receiveVoice(_ message: VoiceServerMessage, id: UUID) {
         guard voiceID == id else { return }
         switch message {
-        case .sessionReady:
-            voiceCaptionResponseID = UUID().uuidString
-            emit(.init(.voiceState, requestID: id, text: "Listening"))
-        case .speechStarted: voiceUserTranscriptID = UUID().uuidString
-        case .responseCreated(let response):
+        case .responseCreated(let response, _):
             voiceResponseID = response
-            voiceCaptionResponseID = response ?? UUID().uuidString
-        case .audioDelta(_, let base64):
+        case .audioDelta(_, let base64, let responseID, _):
             // WCSession caps messages at 64 KB; retain PCM16 alignment across fragments.
             guard let data = Data(base64Encoded: base64) else { return }
             for start in stride(from: 0, to: data.count, by: 24_000) {
                 let part = data.subdata(in: start..<min(start + 24_000, data.count))
-                emit(.init(.voiceAudio, requestID: id, text: part.base64EncodedString(), responseID: voiceResponseID))
+                emit(.init(.voiceAudio, requestID: id, text: part.base64EncodedString(), responseID: responseID))
             }
-        case .assistantTranscriptDelta(let text):
+        case .assistantTranscriptDelta(let text, let responseID, _):
             for chunk in WatchLimits.voiceTextChunks(text) {
-                emit(.init(.voiceTranscript, requestID: id, text: chunk, responseID: voiceCaptionResponseID))
+                emit(.init(.voiceTranscript, requestID: id, text: chunk, responseID: responseID))
             }
-        case .transcriptionDelta(let text, let itemID):
+        case .transcriptionDelta(let text, let itemID, _):
             for chunk in WatchLimits.voiceTextChunks(text) {
-                emit(.init(.voiceUserTranscriptDelta, requestID: id, text: chunk, responseID: itemID ?? voiceUserTranscriptID))
+                emit(.init(.voiceUserTranscriptDelta, requestID: id, text: chunk, responseID: itemID))
             }
         case .transcriptionCompleted(let text, let itemID):
             let final = WatchEvent(.voiceUserTranscript, requestID: id, text: text,
-                                   responseID: itemID ?? voiceUserTranscriptID)
+                                   responseID: itemID)
             if text.utf8.count <= 16_000, (try? encode(WatchWire.event(final))) != nil {
                 emit(final)
                 break
             }
             for (index, chunk) in WatchLimits.voiceTextChunks(text).enumerated() {
                 emit(.init(index == 0 ? .voiceUserTranscript : .voiceUserTranscriptDelta,
-                           requestID: id, text: chunk, responseID: itemID ?? voiceUserTranscriptID))
+                           requestID: id, text: chunk, responseID: itemID))
             }
-        case .responseDone: emit(.init(.voiceState, requestID: id, text: "Playback finished", responseID: voiceResponseID))
+        case .responseDone(let responseID):
+            emit(.init(.voiceState, requestID: id, text: "Playback finished", responseID: responseID))
+        case .responseCancelled(let responseID):
+            emit(.init(.interrupt, requestID: id, responseID: responseID))
+            if voiceResponseID == responseID { voiceResponseID = nil }
+        case .sessionFailed(let retryable, _):
+            emit(.init(.interrupt, requestID: id, responseID: voiceResponseID))
+            voiceResponseID = nil
+            if retryable {
+                emit(.init(.voiceState, requestID: id, text: "Reconnecting"))
+            } else {
+                Task {
+                    guard voiceID == id else { return }
+                    await stopVoice()
+                }
+            }
         case .sessionEnded:
             Task {
                 guard voiceID == id else { return }

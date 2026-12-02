@@ -2,6 +2,8 @@ import type { FastifyRequest } from 'fastify';
 import { createHash } from 'node:crypto';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { attachedOwnerMessageId, messageIdPattern, readAttachedOwnerMessage } from '../core/owner-message.js';
+import type { PiProactiveMessageFeedback, PiStore } from '../pi/store.js';
 import { itemFeedback, itemIdPattern } from './feedback.js';
 import { dayKey, localDateTimeInstant, localTimeLabel } from './time.js';
 import type { FeedbackAction, ProactiveStore } from './store.js';
@@ -22,15 +24,10 @@ async function ownerMessage(request: FastifyRequest, owner: string, signal: Abor
   if (!authorized(request, owner)) throw new ToolRefusal('Proactive feedback is not authorized.');
   const store = request.server?.conversationStore;
   if (!store) throw new ToolRefusal('A current owner chat or voice request is required. Nothing was changed.');
-  const direct = request.jarvisConversationMessage;
-  const id = direct?.id ?? request.jarvisMemorySourceMessageId ?? request.headers['x-jarvis-message-id'];
-  if (typeof id !== 'string' || !/^[1-9]\d{0,18}$/u.test(id) || BigInt(id) > 9_223_372_036_854_775_807n) {
-    throw new ToolRefusal('A current owner chat or voice request is required. Nothing was changed.');
-  }
-  const page = await store.getHistory({ limit: 1 });
-  signal.throwIfAborted();
-  const message = page.messages[0];
-  if (!message || message.id !== id || message.role !== 'dan') {
+  const id = attachedOwnerMessageId(request);
+  if (!id) throw new ToolRefusal('A current owner chat or voice request is required. Nothing was changed.');
+  const message = await readAttachedOwnerMessage(request, signal);
+  if (!message || message.id !== id) {
     throw new ToolRefusal('The current owner request could not be verified. Nothing was changed.');
   }
   const age = Date.now() - new Date(message.at).getTime();
@@ -223,7 +220,7 @@ export function createItemFeedbackCapability(store: ProactiveStore, owner: strin
         return feedbackResult(item, input.action);
       } catch (error) {
         if (error instanceof ToolRefusal) throw error;
-        throw new ToolFailure('Finding feedback could not be verified or saved. No success was confirmed; read its current state before retrying.');
+        throw new ToolFailure('Finding feedback could not be verified or saved. No success was confirmed; read its current state before retrying.', { outcomeUnknown: true });
       }
     },
   };
@@ -242,5 +239,47 @@ function feedbackResult(item: Item, action: FeedbackAction) {
     confirmation: local ? `Finding snoozed until ${local} (Europe/Copenhagen).`
       : action === 'seen' ? `Finding state: ${item.state}.`
         : action === 'dismiss' ? 'Finding dismissed.' : `Finding rated ${item.feedback}.`,
+  };
+}
+
+export function createProactiveMessageFeedbackTool(
+  store: Pick<PiStore, 'recordProactiveMessageFeedback'>,
+  owner: string,
+  now: () => Date = () => new Date(),
+): JarvisTool {
+  const parse = (raw: unknown): Pick<PiProactiveMessageFeedback, 'messageId' | 'rating'> | undefined => {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const { messageId, rating } = raw as Record<string, unknown>;
+    if (typeof messageId !== 'string' || !messageIdPattern.test(messageId) || BigInt(messageId) > 9_223_372_036_854_775_807n ||
+        (rating !== 'useful' && rating !== 'wrong')) return undefined;
+    return { messageId, rating };
+  };
+  return {
+    name: 'proactive_message_feedback',
+    description: 'Record Dan’s useful or wrong feedback on one proactive PI chat message. Use the exact messageId from the recent proactive context when he says that alert was useful or wrong. Only use this for feedback from Dan, not merely because he opened or acted on an alert.',
+    denyOnPhone: true,
+    execution: { defaultEffect: 'action' },
+    inputSchema: {
+      type: 'object',
+      properties: { messageId: { type: 'string', pattern: messageIdPattern.source }, rating: { type: 'string', enum: ['useful', 'wrong'] } },
+      required: ['messageId', 'rating'], additionalProperties: false,
+    },
+    validateInput: raw => parse(raw) !== undefined,
+    async execute(raw, request, signal) {
+      const input = parse(raw);
+      if (!input) throw new ToolRefusal('Use an exact proactive message ID and a useful or wrong rating. Nothing was saved.');
+      try {
+        if (!authorized(request, owner) || !await readAttachedOwnerMessage(request, signal)) {
+          throw new ToolRefusal('Proactive message feedback needs a current owner chat or voice turn. Nothing was saved.');
+        }
+        if (!await store.recordProactiveMessageFeedback(owner, input.messageId, input.rating, now(), signal)) {
+          throw new ToolRefusal('That proactive message was not found. Nothing was saved.');
+        }
+      } catch (error) {
+        if (error instanceof ToolRefusal) throw error;
+        throw new ToolFailure('The proactive message feedback could not be saved.');
+      }
+      return { ...input, saved: true };
+    },
   };
 }

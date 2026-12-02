@@ -30,12 +30,12 @@ export function createTravelSource(google?: GoogleApiClient): ProactiveSource {
       if (!google) return { source: 'travel', state: 'unavailable', reason: 'not_connected', facts: [], observedAt };
       const signal = sourceSignal(context.signal);
       try {
+        const travelStart = context.now.getTime() + CALENDAR_WINDOW_HOURS * 60 * 60_000;
         const events = await readCalendarEvents(google, {
-          from: context.now,
+          from: new Date(travelStart),
           to: new Date(context.now.getTime() + TRAVEL_WINDOW_DAYS * 24 * 60 * 60_000),
           signal,
         });
-        const travelStart = context.now.getTime() + CALENDAR_WINDOW_HOURS * 60 * 60_000;
         const selected = events.filter((event) =>
           event.startsAt.getTime() >= travelStart && isTrip(event.title, event.location));
         return {
@@ -43,7 +43,7 @@ export function createTravelSource(google?: GoogleApiClient): ProactiveSource {
           state: 'ok',
           reason: null,
           facts: selected.slice(0, TRAVEL_MAX_FACTS)
-            .map((event, index) => calendarFact(event, `travel:${index + 1}`, 'Travel', observedAt)),
+            .map((event) => calendarFact(event, 'Travel', observedAt)),
           observedAt,
         };
       } catch (error) {

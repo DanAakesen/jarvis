@@ -27,11 +27,6 @@ struct JarvisProactiveArea: View {
         let token: Int
     }
 
-    private struct EditorRequest: Identifiable {
-        let id = UUID()
-        let focus: JarvisProactiveSettingsSheet.Focus
-    }
-
     private enum CheckMessage {
         case started
         case failed
@@ -41,7 +36,7 @@ struct JarvisProactiveArea: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var itemsLoaded = false
-    @State private var showAllItems = false
+    @State private var visibleOpenCount = 3
     @State private var statusRefreshFailed = false
     @State private var openItems: [JarvisProactiveItem] = []
     @State private var itemsFailure: JarvisInsightsFailure?
@@ -61,7 +56,6 @@ struct JarvisProactiveArea: View {
     @State private var actionFailed = false
     @State private var checkingNow = false
     @State private var checkMessage: CheckMessage?
-    @State private var editorRequest: EditorRequest?
     @State private var reloadToken = 0
 
     private var now: Date { fixedNow ?? Date() }
@@ -89,11 +83,6 @@ struct JarvisProactiveArea: View {
         VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
             ScrollView {
                 VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
-                    if case .loaded(let loaded) = status, itemsLoaded {
-                        JarvisPageHeadline(
-                            phrase: JarvisProactivePagePhrase.make(status: loaded, openItems: openItems.count, language: language, firstTitle: openItems.first?.title)
-                        )
-                    }
                     if let notificationItem {
                         itemRow(notificationItem, actionable: notificationItem.state == .new || notificationItem.state == .seen)
                     }
@@ -113,30 +102,13 @@ struct JarvisProactiveArea: View {
             JarvisPageHeader(
                 title: JarvisDestination.proactive.localizedTitle(language: language),
                 language: language
-            ) {
-                JarvisIconButton(
-                    title: text(.proactiveSettings),
-                    systemImage: "gearshape",
-                    identifier: "proactive.settings",
-                    isDisabled: client == nil
-                ) { editorRequest = EditorRequest(focus: .top) }
-            }
+            )
         }
-        .jarvisAmbientBackground()
+        .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
         .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) { await poll() }
         .task(id: tab) { await loadEarlierIfNeeded() }
         .task(id: pendingNotificationID) { await openNotification() }
-        .sheet(item: $editorRequest) { request in
-            JarvisProactiveSettingsSheet(
-                client: client,
-                language: language,
-                focus: request.focus,
-                onSaved: { Task { await settingsSaved() } }
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
     }
 
     // MARK: Loading
@@ -207,6 +179,8 @@ struct JarvisProactiveArea: View {
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
             switch update {
+            case .cached where itemsLoaded:
+                continue
             case .cached(let value, _), .fresh(let value):
                 openItems = value
                 itemsLoaded = true
@@ -244,9 +218,9 @@ struct JarvisProactiveArea: View {
         } else { earlierItems = .loading }
         earlierFailure = nil
         do {
-            let all = try await client.items(all: true)
+            let items = try await client.earlierItems()
             if Task.isCancelled || tab != .earlier { return }
-            earlierItems = .loaded(JarvisProactiveLogic.earlier(all: all, open: openItems))
+            earlierItems = .loaded(items)
         } catch {
             if Task.isCancelled || tab != .earlier { return }
             let failure = JarvisInsightsFailure(error)
@@ -277,7 +251,7 @@ struct JarvisProactiveArea: View {
 
     @ViewBuilder private var content: some View {
         VStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
-            nextCheckCard(loadedStatus)
+            itemsCard
             if (loadedStatus != nil && statusRefreshFailed) || (itemsLoaded && itemsFailure != nil) {
                 HStack {
                     Text(text(.refreshFailedShowingSaved)).font(.footnote).foregroundStyle(.secondary)
@@ -286,9 +260,10 @@ struct JarvisProactiveArea: View {
                     }
                 }
             }
-            itemsCard
-            sourcesCard(loadedStatus)
-            budgetCard(loadedStatus?.budget)
+            JarvisProactiveInlineSettings(client: client, language: language, status: loadedStatus,
+                sourceLine: sourceLine, onSaved: { Task { await settingsSaved() } }) {
+                nextCheckCard(loadedStatus)
+            }
             runsCard
         }
     }
@@ -330,8 +305,10 @@ struct JarvisProactiveArea: View {
         switch JarvisProactiveLogic.statusLine(status) {
         case .checking:
             return text(.proactiveSentenceChecking)
-        case .paused:
-            return text(.proactiveSentencePaused)
+        case .off:
+            return text(.proactiveBackgroundOff)
+        case .unavailable:
+            return text(.proactiveUnavailable)
         case .quietHours(let next):
             guard let next else { return text(.proactiveSentenceQuietNoSlot) }
             return JarvisInsightsLocalization.format(.proactiveSentenceQuiet, language: language, dateTime(next))
@@ -362,18 +339,7 @@ struct JarvisProactiveArea: View {
     }
 
     private func nextCheckCard(_ loaded: JarvisProactiveStatus?) -> some View {
-        JarvisPageHeroCard(title: text(.overview)) {
-            JarvisPageStatGrid(
-                stats: [
-                    JarvisPageStat(id: "open", value: itemsLoaded ? openItems.count : nil, label: text(.proactiveTabOpen), systemImage: "bolt", tint: JarvisDesignTokens.primaryAccent, isLoading: itemsFailure == nil),
-                    JarvisPageStat(id: "lastRun", value: loaded == nil ? nil : 0, label: text(.proactiveLastRun), systemImage: "clock",
-                                   formattedValue: loaded.map { $0.lastRun.flatMap { JarvisInsightsDates.parse($0.occurredAt) }.map(dateTime) ?? "—" },
-                                   isLoading: isStatusLoading),
-                    JarvisPageStat(id: "sources", value: loaded?.sources.filter { $0.state != "disabled" }.count, label: text(.proactiveSources), systemImage: "checklist", isLoading: isStatusLoading),
-                ],
-                language: language
-            )
-            Divider()
+        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
             HStack(spacing: JarvisPageHeaderMetrics.spacing) {
                 VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
                     if let loaded {
@@ -400,10 +366,7 @@ struct JarvisProactiveArea: View {
                 }
                 .accessibilityHint(statusAvailabilityText)
             }
-            if loaded?.paused == true {
-                JarvisInsightsBadge(title: text(.proactivePausedBanner), systemImage: "pause.circle")
-                    .accessibilityIdentifier("proactive.paused")
-            } else if loaded?.quietNow == true {
+            if let loaded, case .quietHours = JarvisProactiveLogic.statusLine(loaded) {
                 JarvisInsightsBadge(title: text(.proactiveQuietBanner), systemImage: "moon.zzz")
                     .accessibilityIdentifier("proactive.quiet")
             }
@@ -420,7 +383,7 @@ struct JarvisProactiveArea: View {
     // MARK: Items
 
     private var itemsCard: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisInsightsCard(title: text(.findingsTitle)) {
             JarvisSegmentedBar(
                 title: text(.proactiveTabs),
                 identifierPrefix: "proactive.tabs",
@@ -461,11 +424,16 @@ struct JarvisProactiveArea: View {
                 identifier: "proactive.empty"
             )
         } else {
-            JarvisRowGroup {
-                ForEach((showAllItems ? openItems : Array(openItems.prefix(3))).filter { $0.id != notificationItem?.id }) { item in itemRow(item, actionable: true) }
-                if openItems.count > 3 {
-                    JarvisTextButton(title: showAllItems ? text(.showLess) : JarvisInsightsLocalization.format(.showMore, language: language, openItems.count - 3),
-                        identifier: "proactive.showMore") { showAllItems.toggle() }
+            VStack(alignment: .leading, spacing: 0) {
+                let rows = openItems.filter { $0.id != notificationItem?.id }
+                ForEach(rows.prefix(visibleOpenCount)) { item in itemRow(item, actionable: true) }
+                if rows.count > visibleOpenCount {
+                    let additional = min(5, rows.count - visibleOpenCount)
+                    JarvisTextButton(title: JarvisInsightsLocalization.format(.showMore, language: language, additional),
+                        identifier: "proactive.showMore") { visibleOpenCount += additional }
+                        .jarvisListRow(separator: false)
+                } else if visibleOpenCount > 3, rows.count > 3 {
+                    JarvisTextButton(title: text(.showLess), identifier: "proactive.showLess") { visibleOpenCount = 3 }
                         .jarvisListRow(separator: false)
                 }
             }
@@ -497,7 +465,7 @@ struct JarvisProactiveArea: View {
                     identifier: "proactive.earlier.empty"
                 )
             } else {
-                JarvisRowGroup {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(items) { item in itemRow(item, actionable: false) }
                 }
                 .accessibilityIdentifier("proactive.earlier")
@@ -576,6 +544,9 @@ struct JarvisProactiveArea: View {
             }
         }
         .jarvisListRow()
+        .jarvisSwipeToDismiss(label: text(.proactiveDismiss), isEnabled: actionable && !busyIDs.contains(item.id)) {
+            Task { await perform(.dismiss, on: item) }
+        }
     }
 
     private func expanded(_ item: JarvisProactiveItem, actionable: Bool) -> some View {
@@ -594,7 +565,21 @@ struct JarvisProactiveArea: View {
             if actionable {
                 let added = item.todoAdded || addedTaskIDs.contains(item.id)
                 let busy = busyIDs.contains(item.id)
-                HStack(spacing: 8) {
+                let useful = item.feedback == "useful"
+                let fewer = item.fewerLikeThis == true
+                let buttonSize = JarvisDesignTokens.iconButtonDiameter
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: buttonSize, maximum: buttonSize), spacing: 8)],
+                          alignment: .leading, spacing: 8) {
+                    JarvisIconButton(title: text(.proactiveUseful),
+                                     systemImage: useful ? "hand.thumbsup.fill" : "hand.thumbsup",
+                                     identifier: "proactive.useful.\(item.id)", isDisabled: busy, isSelected: useful) {
+                        if !useful { Task { await perform(.useful, on: item) } }
+                    }
+                    JarvisIconButton(title: text(fewer ? .proactiveUndoFewer : .proactiveFewer),
+                                     systemImage: fewer ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                                     identifier: "proactive.fewer.\(item.id)", isDisabled: busy, isSelected: fewer) {
+                        Task { await perform(.fewer(!fewer), on: item) }
+                    }
                     JarvisIconButton(
                         title: added ? text(.proactiveTodoAdded) : text(.proactiveAddToTasks),
                         systemImage: added ? "checkmark.circle" : "checklist",
@@ -617,7 +602,6 @@ struct JarvisProactiveArea: View {
                         identifier: "proactive.dismiss.\(item.id)",
                         isDisabled: busy
                     ) { Task { await perform(.dismiss, on: item) } }
-                    Spacer(minLength: 0)
                 }
             }
         }
@@ -662,10 +646,11 @@ struct JarvisProactiveArea: View {
         do {
             let updated = try await client.apply(action, to: item.id)
             await JarvisAppCache.invalidate(.proactive, scope: "items")
-            if case .seen = action {
+            switch action {
+            case .seen, .fewer, .useful:
                 if let index = openItems.firstIndex(where: { $0.id == item.id }) { openItems[index] = updated }
                 if notificationItem?.id == item.id { notificationItem = updated }
-            } else {
+            case .dismiss, .snooze:
                 openItems.removeAll { $0.id == item.id }
                 if notificationItem?.id == item.id { notificationItem = nil }
                 if expandedID == item.id { expandedID = nil }
@@ -692,78 +677,6 @@ struct JarvisProactiveArea: View {
 
     // MARK: Sources, budget and runs
 
-    private func sourcesCard(_ loaded: JarvisProactiveStatus?) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
-            JarvisSectionHeadline(text(.proactiveSources)) {
-                JarvisIconButton(title: text(.editorEditSources), systemImage: "pencil", identifier: "proactive.editSources", isDisabled: client == nil) {
-                    editorRequest = EditorRequest(focus: .sources)
-                }
-            }
-            if let loaded {
-                JarvisRowGroup {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0),
-                        count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), spacing: 0) {
-                        ForEach(loaded.sources) { source in
-                            HStack(spacing: JarvisPageHeaderMetrics.actionSpacing) {
-                                Image(systemName: sourceSymbol(source.id))
-                                    .foregroundStyle(source.state == "ok" ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.secondaryAccent)
-                                    .frame(width: JarvisDesignTokens.iconSize).accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                                    Text(text(source.id.localizationKey)).font(.subheadline)
-                                    Text(sourceLine(source)).font(.caption).foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .jarvisListRow()
-                            .accessibilityElement(children: .combine)
-                            .accessibilityIdentifier("proactive.source.\(source.id.rawValue)")
-                        }
-                    }
-                }
-            } else {
-                JarvisRowGroup {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0),
-                        count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), spacing: 0) {
-                        ForEach(JarvisProactiveSourceID.allCases) { source in
-                            HStack(spacing: JarvisPageHeaderMetrics.actionSpacing) {
-                                Image(systemName: sourceSymbol(source))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: JarvisDesignTokens.iconSize)
-                                    .accessibilityHidden(true)
-                                Text(text(source.localizationKey)).font(.subheadline)
-                                Spacer(minLength: 0)
-                                if isStatusLoading { JarvisLoadingView().accessibilityHidden(true) }
-                                else { Text("—").foregroundStyle(.secondary) }
-                            }
-                            .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
-                            .jarvisListRow()
-                            .accessibilityElement(children: .combine)
-                            .accessibilityValue(statusAvailabilityText)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func sourceSymbol(_ source: JarvisProactiveSourceID) -> String {
-        switch source {
-        case .todos: "checklist"
-        case .calendar: "calendar"
-        case .mail: "envelope"
-        case .weather: "cloud.sun"
-        case .factory: "chevron.left.forwardslash.chevron.right"
-        case .news: "globe"
-        case .travel: "airplane"
-        case .x: "text.bubble"
-        case .health: "heart"
-        case .nutrition: "fork.knife"
-        case .notes: "note.text"
-        case .memory: "brain.head.profile"
-        }
-    }
-
     private func sourceLine(_ source: JarvisProactiveSourceStatus) -> String {
         let observed = source.observedAt.flatMap(JarvisInsightsDates.parse)
             .map { JarvisInsightsDates.elapsed(from: $0, now: now, language: language) }
@@ -789,51 +702,8 @@ struct JarvisProactiveArea: View {
         }
     }
 
-    private func money(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(0...2)).locale(language.locale)) + " " + text(.currencyUnit)
-    }
-
-    private func budgetCard(_ budget: JarvisProactiveBudget?) -> some View {
-        let tint: Color = budget?.state == .exhausted ? .red : JarvisDesignTokens.primaryAccent
-        return JarvisInsightsCard(
-            title: text(.proactiveBudget),
-            accessory: AnyView(
-                JarvisIconButton(
-                    title: text(.editorEditBudget),
-                    systemImage: "pencil",
-                    identifier: "proactive.editBudget",
-                    isDisabled: client == nil
-                ) { editorRequest = EditorRequest(focus: .budget) }
-            )
-        ) {
-            if let budget {
-                VStack(alignment: .leading, spacing: 8) {
-                    ProgressView(value: budget.usedFraction)
-                        .tint(tint)
-                        .accessibilityHidden(true)
-                    Text(
-                        JarvisInsightsLocalization.format(
-                            .proactiveBudgetSpend,
-                            language: language,
-                            money(budget.estimatedSpendDkk),
-                            money(budget.monthlyLimitDkk)
-                        )
-                    )
-                    .font(.subheadline.weight(.medium))
-                    .accessibilityIdentifier("proactive.budget.spend")
-                    Text(text(budget.state.localizationKey))
-                        .font(.caption)
-                        .foregroundStyle(budget.state == .exhausted ? Color.red : Color.secondary)
-                        .accessibilityIdentifier("proactive.budget.state")
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("proactive.budget")
-            } else { statusDataState("proactive.budget") }
-        }
-    }
-
     private var runsCard: some View {
-        JarvisInsightsCard(title: text(.proactiveRecentChecks)) {
+        JarvisInsightsDisclosure(title: text(.proactiveRecentChecks)) {
             if let runsFailure {
                 JarvisInsightsStateView(kind: .failure(runsFailure), language: language, identifier: "proactive.runs.error") {
                     Task { if let client { await loadRuns(client, force: true) } }

@@ -20,7 +20,6 @@ struct GeneratedWorkspaceSheet: View {
                     GeneratedViewContent(
                         view: presented.view,
                         runtime: runtime,
-                        webAppURL: runtime.webAppURL,
                         language: language,
                         previewImage: nil,
                         onAction: perform
@@ -52,25 +51,7 @@ struct GeneratedWorkspaceSheet: View {
     }
 
     private func perform(_ action: GeneratedViewAction) {
-        switch action {
-        case .openRoute(let route):
-            if !runtime.openRoute(route) {
-                actionNotice = text(.destinationUnavailable)
-            }
-        case .openLink(let url, _):
-            guard let url = URL(string: url) else {
-                actionNotice = text(.invalidLink)
-                return
-            }
-            openURL(url)
-            actionNotice = nil
-        case .callTool:
-            actionNotice = text(.toolUnavailable)
-        case .window(let windowAction):
-            if !runtime.perform(windowAction) {
-                actionNotice = text(.windowActionUnavailable)
-            }
-        }
+        actionNotice = performGeneratedViewAction(action, runtime: runtime, language: language, openURL: openURL)
     }
 
     private func text(_ key: JarvisWorkspaceLocalizationKey) -> String {
@@ -78,12 +59,40 @@ struct GeneratedWorkspaceSheet: View {
     }
 }
 
-private struct GeneratedViewContent: View {
+/// Runs an action from generated content and returns the notice to show when it cannot be done.
+@MainActor
+func performGeneratedViewAction(
+    _ action: GeneratedViewAction,
+    runtime: WorkspaceRuntime,
+    language: JarvisAppLanguage,
+    openURL: OpenURLAction
+) -> String? {
+    func text(_ key: JarvisWorkspaceLocalizationKey) -> String {
+        JarvisWorkspaceLocalization.string(key, language: language)
+    }
+    switch action {
+    case .openRoute(let route):
+        return runtime.openRoute(route) ? nil : text(.destinationUnavailable)
+    case .openLink(let value, _):
+        guard let url = URL(string: value) else { return text(.invalidLink) }
+        openURL(url)
+        return nil
+    case .callTool:
+        return text(.toolUnavailable)
+    case .window(let windowAction):
+        return runtime.perform(windowAction) ? nil : text(.windowActionUnavailable)
+    }
+}
+
+struct GeneratedViewContent: View {
     let view: GeneratedView
     let runtime: WorkspaceRuntime
-    let webAppURL: URL?
     let language: JarvisAppLanguage
     let previewImage: Image?
+    var artifactVersion: Int? = nil
+    var voiceHTMLHeight: CGFloat? = nil
+    var isInlineChat = false
+    var fullScreenHTML = false
     let onAction: (GeneratedViewAction) -> Void
 
     var body: some View {
@@ -110,9 +119,11 @@ private struct GeneratedViewContent: View {
     private var renderer: some View {
         switch view {
         case .table(let envelope):
-            TableRenderer(data: envelope.data, language: language)
+            TableRenderer(data: envelope.data, language: language, fitsVoiceWindow: voiceHTMLHeight != nil)
         case .list(let envelope):
             ListRenderer(data: envelope.data, runtime: runtime, language: language, onAction: onAction)
+        case .map(let envelope):
+            JarvisAppleMapsCard(card: envelope.data)
         case .detail(let envelope):
             DetailRenderer(data: envelope.data)
         case .text(let envelope):
@@ -120,7 +131,7 @@ private struct GeneratedViewContent: View {
         case .timeline(let envelope):
             TimelineRenderer(data: envelope.data)
         case .chart(let envelope):
-            ChartRenderer(data: envelope.data, language: language)
+            ChartRenderer(data: envelope.data, language: language, fitsVoiceWindow: voiceHTMLHeight != nil)
         case .taskCard(let envelope):
             TaskCardRenderer(data: envelope.data)
         case .status(let envelope):
@@ -128,25 +139,24 @@ private struct GeneratedViewContent: View {
         case .image(let envelope):
             ImageRenderer(data: envelope.data, previewImage: previewImage, language: language)
         case .htmlApp(let envelope):
-            HTMLAppRenderer(artifactId: envelope.data.artifactId, runtime: runtime, language: language)
+            HTMLAppRenderer(
+                artifactId: envelope.data.artifactId,
+                runtime: runtime,
+                language: language,
+                artifactVersion: artifactVersion,
+                voiceHeight: voiceHTMLHeight,
+                isInlineChat: isInlineChat,
+                fullScreen: fullScreenHTML,
+                revision: voiceHTMLHeight == nil ? nil : envelope.source.updatedAt
+            )
         case .knowledgeGraph(let envelope):
-            UnsupportedRenderer(title: envelope.title, kind: text(.knowledgeGraph), webAppURL: webAppURL, language: language)
+            KnowledgeGraphRenderer(data: envelope.data, language: language, onOpenNotes: runtime.openNotesGraph)
         case .code(let envelope):
-            UnsupportedRenderer(title: envelope.title, kind: text(.codeView), webAppURL: webAppURL, language: language)
+            CodeRenderer(data: envelope.data, fitsVoiceWindow: voiceHTMLHeight != nil)
         case .unsupportedVersion:
-            UnsupportedRenderer(
-                title: text(.generatedView),
-                kind: text(.unsupportedVersion),
-                webAppURL: nil,
-                language: language
-            )
+            UnsupportedRenderer(kind: text(.unsupportedVersion), language: language)
         case .unknown:
-            UnsupportedRenderer(
-                title: text(.generatedView),
-                kind: text(.unsupportedView),
-                webAppURL: nil,
-                language: language
-            )
+            UnsupportedRenderer(kind: text(.unsupportedView), language: language)
         }
     }
 
@@ -158,28 +168,30 @@ private struct GeneratedViewContent: View {
 private struct TableRenderer: View {
     let data: GeneratedTableData
     let language: JarvisAppLanguage
+    let fitsVoiceWindow: Bool
 
     var body: some View {
-        ScrollView(.horizontal) {
-            Grid(alignment: .leading, horizontalSpacing: JarvisDesignTokens.contentSpacing, verticalSpacing: JarvisDesignTokens.rowSpacing) {
-                GridRow {
-                    ForEach(Array(data.columns.enumerated()), id: \.offset) { _, column in
-                        Text(column)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                ForEach(Array(data.rows.enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { _, value in
-                            Text(display(value, language: language))
-                                .font(.body)
-                                .foregroundStyle(.primary)
+        Group {
+            if fitsVoiceWindow {
+                ViewThatFits(in: .horizontal) {
+                    grid.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+                        ForEach(Array(data.rows.enumerated()), id: \.offset) { index, row in
+                            if index > 0 { Divider() }
+                            ForEach(Array(row.enumerated()), id: \.offset) { column, value in
+                                VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                                    if data.columns.indices.contains(column) {
+                                        Text(data.columns[column]).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Text(display(value, language: language))
+                                }
+                            }
                         }
                     }
                 }
+            } else {
+                ScrollView(.horizontal) { grid }
             }
-            .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
         }
         .scrollIndicators(.hidden)
         .accessibilityLabel(
@@ -189,6 +201,28 @@ private struct TableRenderer: View {
                 arguments: [data.columns.count, data.rows.count]
             )
         )
+    }
+
+    private var grid: some View {
+        Grid(alignment: .leading, horizontalSpacing: JarvisDesignTokens.contentSpacing, verticalSpacing: JarvisDesignTokens.rowSpacing) {
+            GridRow {
+                ForEach(Array(data.columns.enumerated()), id: \.offset) { _, column in
+                    Text(column)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ForEach(Array(data.rows.enumerated()), id: \.offset) { _, row in
+                GridRow {
+                    ForEach(Array(row.enumerated()), id: \.offset) { _, value in
+                        Text(display(value, language: language))
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+        }
+        .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
     }
 }
 
@@ -314,6 +348,7 @@ private struct TimelineRenderer: View {
 private struct ChartRenderer: View {
     let data: GeneratedChartData
     let language: JarvisAppLanguage
+    let fitsVoiceWindow: Bool
 
     var body: some View {
         Group {
@@ -330,60 +365,10 @@ private struct ChartRenderer: View {
                                 JarvisDesignTokens.chartMaximumWidth
                             )
                         )
-                        ScrollView(.horizontal) {
-                            Chart(chartPoints) { point in
-                                if data.kind == .bar {
-                                    BarMark(
-                                        x: .value(text(.xAxis), point.x),
-                                        yStart: .value(text(.baseline), 0),
-                                        yEnd: .value(text(.yAxis), point.y)
-                                    )
-                                    .position(by: .value(text(.series), point.series))
-                                    .foregroundStyle(by: .value(text(.series), point.series))
-                                } else if data.kind == .area {
-                                    AreaMark(
-                                        x: .value(text(.xAxis), point.x),
-                                        yStart: .value(text(.baseline), 0),
-                                        yEnd: .value(text(.yAxis), point.y)
-                                    )
-                                    .foregroundStyle(by: .value(text(.series), point.series))
-                                    .opacity(JarvisDesignTokens.chartAreaOpacity)
-                                    LineMark(x: .value(text(.xAxis), point.x), y: .value(text(.yAxis), point.y))
-                                        .foregroundStyle(by: .value(text(.series), point.series))
-                                } else {
-                                    LineMark(x: .value(text(.xAxis), point.x), y: .value(text(.yAxis), point.y))
-                                        .foregroundStyle(by: .value(text(.series), point.series))
-                                }
-                            }
-                            .chartForegroundStyleScale(
-                                domain: data.series.map(\.name),
-                                range: data.series.indices.map { JarvisDesignTokens.chartSeriesColors[$0 % JarvisDesignTokens.chartSeriesColors.count] }
-                            )
-                            .chartXScale(domain: xDomain)
-                            .chartYScale(domain: yDomain)
-                            .chartXAxis {
-                                AxisMarks(values: xAxisValues) { value in
-                                    AxisValueLabel {
-                                        if let number = value.as(Double.self) {
-                                            Text(xLabel(number))
-                                        }
-                                    }
-                                }
-                            }
-                            .chartYAxis {
-                                AxisMarks(position: .leading, values: yAxisValues) { value in
-                                    AxisGridLine()
-                                    AxisTick()
-                                    AxisValueLabel {
-                                        if let number = value.as(Double.self) {
-                                            Text(formatNumber(number))
-                                        }
-                                    }
-                                }
-                            }
-                            .chartLegend(position: .bottom, alignment: .leading)
-                            .frame(width: width, height: JarvisDesignTokens.chartHeight)
-                            .accessibilityLabel(chartSummary)
+                        if fitsVoiceWindow {
+                            chart(width: geometry.size.width)
+                        } else {
+                            ScrollView(.horizontal) { chart(width: width) }
                         }
                     }
                     .frame(height: JarvisDesignTokens.chartHeight)
@@ -407,6 +392,62 @@ private struct ChartRenderer: View {
                 }
             }
         }
+    }
+
+    private func chart(width: CGFloat) -> some View {
+        Chart(chartPoints) { point in
+            if data.kind == .bar {
+                BarMark(
+                    x: .value(text(.xAxis), point.x),
+                    yStart: .value(text(.baseline), 0),
+                    yEnd: .value(text(.yAxis), point.y)
+                )
+                .position(by: .value(text(.series), point.series))
+                .foregroundStyle(by: .value(text(.series), point.series))
+            } else if data.kind == .area {
+                AreaMark(
+                    x: .value(text(.xAxis), point.x),
+                    yStart: .value(text(.baseline), 0),
+                    yEnd: .value(text(.yAxis), point.y)
+                )
+                .foregroundStyle(by: .value(text(.series), point.series))
+                .opacity(JarvisDesignTokens.chartAreaOpacity)
+                LineMark(x: .value(text(.xAxis), point.x), y: .value(text(.yAxis), point.y))
+                    .foregroundStyle(by: .value(text(.series), point.series))
+            } else {
+                LineMark(x: .value(text(.xAxis), point.x), y: .value(text(.yAxis), point.y))
+                    .foregroundStyle(by: .value(text(.series), point.series))
+            }
+        }
+        .chartForegroundStyleScale(
+            domain: data.series.map(\.name),
+            range: data.series.indices.map { JarvisDesignTokens.chartSeriesColors[$0 % JarvisDesignTokens.chartSeriesColors.count] }
+        )
+        .chartXScale(domain: xDomain)
+        .chartYScale(domain: yDomain)
+        .chartXAxis {
+            AxisMarks(values: xAxisValues(maxLabels: fitsVoiceWindow ? max(2, Int(width / 76)) : 6)) { value in
+                AxisValueLabel {
+                    if let number = value.as(Double.self) {
+                        Text(xLabel(number))
+                    }
+                }
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading, values: yAxisValues) { value in
+                AxisGridLine()
+                AxisTick()
+                AxisValueLabel {
+                    if let number = value.as(Double.self) {
+                        Text(formatNumber(number))
+                    }
+                }
+            }
+        }
+        .chartLegend(position: .bottom, alignment: .leading)
+        .frame(width: width, height: JarvisDesignTokens.chartHeight)
+        .accessibilityLabel(chartSummary)
     }
 
     private var chartPoints: [WorkspaceChartDataPoint] {
@@ -475,18 +516,18 @@ private struct ChartRenderer: View {
         return minimum...maximum
     }
 
-    private var xAxisValues: [Double] {
+    private func xAxisValues(maxLabels: Int) -> [Double] {
         if data.kind == .bar || data.series.flatMap(\.points).contains(where: {
             if case .string = $0.x { true } else { false }
         }) {
             let count = categoryLabels.count
-            let stride = max(1, Int(ceil(Double(count) / 6)))
-            var values = categoryLabels.indices.filter { $0 % stride == 0 }.map(Double.init)
-            if count > 0, values.last != Double(count - 1) { values.append(Double(count - 1)) }
-            return values
+            let ticks = min(count, maxLabels)
+            guard ticks > 1 else { return count == 0 ? [] : [0] }
+            return (0..<ticks).map { (Double($0) * Double(count - 1) / Double(ticks - 1)).rounded() }
         }
         let range = xDomain
-        return (0...4).map { range.lowerBound + (range.upperBound - range.lowerBound) * Double($0) / 4 }
+        let intervals = min(4, maxLabels - 1)
+        return (0...intervals).map { range.lowerBound + (range.upperBound - range.lowerBound) * Double($0) / Double(intervals) }
     }
 
     private var yAxisValues: [Double] {
@@ -678,49 +719,98 @@ private struct ImageRenderer: View {
     }
 }
 
+/// A view this version of the app has no renderer for. The title is the view's own and is shown by the page that
+/// presents it, so this says only why there is nothing to draw.
 private struct UnsupportedRenderer: View {
-    let title: String
     let kind: String
-    let webAppURL: URL?
     let language: JarvisAppLanguage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
-            Text(title)
-                .font(.title2.weight(.semibold))
+        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
             Label(kind, systemImage: "rectangle.slash")
                 .font(.subheadline)
             Text(text(.nativeUnavailable))
                 .font(.body)
                 .foregroundStyle(.secondary)
-            if let webAppURL {
-                Link(text(.openWebApp), destination: webAppURL)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
-            } else {
-                Text(text(.webAppNotConfigured))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel(text(.webAppUnavailable))
-            }
         }
-        .padding(JarvisDesignTokens.contentInset)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            JarvisGlassSurface()
-                .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(formatted(.unsupportedOnPhone, title, kind))
+        .accessibilityElement(children: .combine)
     }
 
     private func text(_ key: JarvisWorkspaceLocalizationKey) -> String {
         JarvisWorkspaceLocalization.string(key, language: language)
     }
+}
 
-    private func formatted(_ key: JarvisWorkspaceLocalizationKey, _ arguments: CVarArg...) -> String {
-        JarvisWorkspaceLocalization.formatted(key, language: language, arguments: arguments)
+/// Which notes a search matched. The backend names them by an opaque id, so the card gives the count and the search
+/// and sends the owner to the graph in Notes.
+private struct KnowledgeGraphRenderer: View {
+    let data: GeneratedKnowledgeGraphData
+    let language: JarvisAppLanguage
+    let onOpenNotes: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+            Text(JarvisWorkspaceLocalization.formatted(.knowledgeGraphQuery, language: language, arguments: [data.query]))
+                .font(.body)
+            Text(JarvisWorkspaceLocalization.formatted(.knowledgeGraphCount, language: language, arguments: [data.highlight.count]))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            JarvisLabelledButton(
+                title: JarvisWorkspaceLocalization.string(.openNotes, language: language),
+                systemImage: "arrow.up.right",
+                identifier: "workspace.knowledgeGraph.openNotes",
+                action: onOpenNotes
+            )
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Numbered code wraps inside Voice windows and scrolls horizontally in the workspace.
+private struct CodeRenderer: View {
+    let data: GeneratedCodeData
+    let fitsVoiceWindow: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+            if !data.location.isEmpty {
+                Text(data.location)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if fitsVoiceWindow {
+                lines
+            } else {
+                ScrollView(.horizontal) { lines }.scrollIndicators(.hidden)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var lines: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(data.displayLines) { line in
+                HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.rowSpacing) {
+                    Text(line.isHighlighted ? "›" : " ")
+                        .font(.system(.footnote, design: .monospaced).weight(.bold))
+                        .foregroundStyle(.primary)
+                        .accessibilityHidden(true)
+                    Text("\(line.number)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 36, alignment: .trailing)
+                    Text(line.text.isEmpty ? " " : line.text)
+                        .font(.system(.footnote, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: !fitsVoiceWindow, vertical: true)
+                }
+                .padding(.vertical, 1)
+                .background(line.isHighlighted ? Color.primary.opacity(0.1) : .clear)
+                .accessibilityElement(children: .combine)
+            }
+        }
     }
 }
 
@@ -744,11 +834,14 @@ private struct GeneratedActionControl: View {
     private var title: String? {
         switch action {
         case .openRoute(let route):
-            route == "/usage"
-                ? text(.openUsage)
-                : route == "/settings"
-                    ? text(.openSettings)
-                    : formatted(.routeUnavailable, route)
+            switch GeneratedViewRoute(route: route) {
+            case .home: text(.openHome)
+            case .usage: text(.openUsage)
+            case .settings: text(.openSettings)
+            case .factoryTask: text(.openTask)
+            case .factoryProject, .factoryRelease: text(.openFactory)
+            case nil: formatted(.routeUnavailable, route)
+            }
         case .openLink(_, let label):
             label
         case .callTool(let tool):
@@ -790,11 +883,12 @@ private struct GeneratedActionControl: View {
     }
 }
 
-private extension GeneratedView {
+extension GeneratedView {
     func workspaceTitle(language: JarvisAppLanguage) -> String {
         switch self {
         case .table(let value): value.title
         case .list(let value): value.title
+        case .map(let value): value.title
         case .detail(let value): value.title
         case .text(let value): value.title
         case .timeline(let value): value.title
@@ -810,10 +904,31 @@ private extension GeneratedView {
         }
     }
 
+    /// Where the content came from and whether it is still being produced, partial or unavailable.
+    var workspaceSource: GeneratedViewSource? {
+        switch self {
+        case .table(let value): value.source
+        case .list(let value): value.source
+        case .map(let value): value.source
+        case .detail(let value): value.source
+        case .text(let value): value.source
+        case .timeline(let value): value.source
+        case .chart(let value): value.source
+        case .taskCard(let value): value.source
+        case .status(let value): value.source
+        case .image(let value): value.source
+        case .htmlApp(let value): value.source
+        case .knowledgeGraph(let value): value.source
+        case .code(let value): value.source
+        case .unsupportedVersion, .unknown: nil
+        }
+    }
+
     var workspaceActions: [GeneratedViewAction] {
         switch self {
         case .table(let value): value.actions ?? []
         case .list(let value): value.actions ?? []
+        case .map(let value): value.actions ?? []
         case .detail(let value): value.actions ?? []
         case .text(let value): value.actions ?? []
         case .timeline(let value): value.actions ?? []
@@ -897,7 +1012,7 @@ private enum GeneratedWorkspacePreviewSamples {
 }
 
 private struct GeneratedWorkspacePreviewGallery: View {
-    @StateObject private var runtime = WorkspaceRuntime(client: nil, webAppURL: nil)
+    @StateObject private var runtime = WorkspaceRuntime(client: nil)
 
     private var language: JarvisAppLanguage {
         .default
@@ -911,7 +1026,6 @@ private struct GeneratedWorkspacePreviewGallery: View {
                         GeneratedViewContent(
                             view: view,
                             runtime: runtime,
-                            webAppURL: nil,
                             language: language,
                             previewImage: Image(systemName: "photo"),
                             onAction: { _ in }

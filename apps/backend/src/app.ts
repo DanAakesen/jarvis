@@ -63,6 +63,7 @@ import type { ConversationAttachmentStore } from './database/conversation-attach
 import type { ConversationSummaryStore } from './database/conversation-summary-store.js';
 import { startConversationAttachmentCleanupJob } from './core/conversation-attachment-cleanup.js';
 import { createTaskStatusNotificationHandler } from './factory/task-status-notifications.js';
+import type { FoundryAgentAdmin } from './core/foundry-agents.js';
 import type { ModelDeploymentWorkflow } from './core/model-deployments.js';
 import {
   createSystemSmokeReader, createSystemStatusReader, type SystemSmokeReader, type SystemStatusProbe,
@@ -72,9 +73,12 @@ import { registerWebSocketPlugin } from './websocket.js';
 import { registerActivityKitRoutes, type ActivityKitServices } from './push/activitykit-routes.js';
 import {
   registerApprovalNotificationRoutes,
-  type ReplyNotificationInput,
   type ApprovalNotificationServices,
 } from './push/approval-notifications.js';
+import type {
+  ReplyNotificationInput,
+  ReplyNotificationWorker,
+} from './push/reply-notifications.js';
 import type { BrowserConfirmation } from './core/owner-interactions.js';
 import { installWatchTranscriptionDeadline, registerWatchTranscriptionRoute } from './voice/watch-routes.js';
 import type { WatchTranscriber } from './voice/watch-transcription.js';
@@ -82,6 +86,7 @@ import type { WatchCredentials } from './auth/watch-credential.js';
 import { installInboxCaptureLimits } from './auth/inbox-rate-limit.js';
 import type { InboxCaptureCredentials } from './auth/inbox-capture-credential.js';
 import type { PiAuth } from './auth/pi-credential.js';
+import { ChatBlockBuffer } from './core/chat-blocks.js';
 
 export interface BuildAppOptions {
   readonly watchTranscriber?: WatchTranscriber;
@@ -91,8 +96,10 @@ export interface BuildAppOptions {
   readonly proactiveConversationContext?: import('./proactive/conversation-context.js').ProactiveConversationContext;
   readonly activityKit?: ActivityKitServices;
   readonly approvalNotifications?: ApprovalNotificationServices;
-  readonly notifyApproval?: (confirmation: BrowserConfirmation) => void;
+  readonly notifyApproval?: (confirmation: BrowserConfirmation) => void | Promise<void>;
+  readonly awaitReplyNotificationApproval?: (turnMessageId: string) => Promise<void>;
   readonly notifyReply?: (reply: ReplyNotificationInput) => void;
+  readonly replyNotificationWorker?: ReplyNotificationWorker;
   /** Test-only PI chat engine: its in-process credentials and the agent a turn that selects PI streams from. */
   readonly piAuth?: PiAuth;
   readonly piAgent?: ConversationAgent;
@@ -125,6 +132,7 @@ export interface BuildAppOptions {
   readonly eventHub?: TaskEventHub;
   readonly settingsStore?: SettingsStore;
   readonly modelCatalogue?: ModelCatalogueReader;
+  readonly foundryAgentAdmin?: FoundryAgentAdmin | null;
   readonly modelDeploymentWorkflow?: ModelDeploymentWorkflow | null;
   readonly credentialStatusStore?: CredentialStatusStore;
   readonly renewCodexCredential?: () => ReturnType<typeof runCodexRenewalOnce>;
@@ -153,7 +161,7 @@ export interface BuildAppOptions {
   readonly phoneSessionStore?: PhoneSessionStore | null;
   readonly taskStatusNotificationStore?: TaskStatusNotificationStore | null;
   readonly workspaceCommands?: WorkspaceCommandBroker;
-  readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'>;
+  readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion'>>;
   readonly systemStatusReader?: SystemStatusReader;
   readonly vaultMirrorStatusReader?: import('./vault-mirror-status.js').VaultMirrorStatusReader;
   readonly systemSmokeProbes?: Partial<Record<SystemSmokeCheckId, SystemStatusProbe>>;
@@ -187,6 +195,7 @@ declare module 'fastify' {
     eventHub: TaskEventHub;
     settingsStore: SettingsStore | null;
     modelCatalogue: ModelCatalogueReader;
+    foundryAgentAdmin: FoundryAgentAdmin | null;
     modelDeploymentWorkflow: ModelDeploymentWorkflow | null;
     credentialStatusStore: CredentialStatusStore | null;
     renewCodexCredential: (() => ReturnType<typeof runCodexRenewalOnce>) | null;
@@ -209,13 +218,15 @@ declare module 'fastify' {
     approvalInterpreter: ApprovalInterpreter;
     browserAgent: BrowserAgent | null;
     ownerInteractions: OwnerInteractionService | null;
-    notifyApproval: (confirmation: BrowserConfirmation) => void;
+    notifyApproval: (confirmation: BrowserConfirmation) => void | Promise<void>;
+    awaitReplyNotificationApproval: (turnMessageId: string) => Promise<void>;
     notifyReply: (reply: ReplyNotificationInput) => void;
+    replyNotificationsEnabled: boolean;
     awayModeStore: AwayModeStore | null;
     phoneSessionStore: PhoneSessionStore | null;
     taskStatusNotificationStore: TaskStatusNotificationStore | null;
     workspaceCommands: WorkspaceCommandBroker;
-    workspaceHtmlArtifacts: Pick<WorkspaceHtmlArtifactStore, 'read'> | null;
+    workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
     onEmbeddingModelChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     systemStatusReader: SystemStatusReader;
@@ -291,14 +302,16 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   installAuthentication(app, config, options.auth, options.nutritionExportAuth, options.healthUpload?.enabled === true, ownerSessions, options.watchCredentials, options.inboxCapture?.credentials, options.piAuth);
   app.decorate('ownerObjectId', config.auth.ownerObjectId);
   app.decorate('notifyApproval', options.notifyApproval ?? (() => {}));
+  app.decorate('awaitReplyNotificationApproval', options.awaitReplyNotificationApproval ?? (async () => {}));
   app.decorate('notifyReply', options.notifyReply ?? (() => {}));
+  app.decorate('replyNotificationsEnabled', options.notifyReply !== undefined);
   app.decorate('backendLogsConfigured', config.backendLogs !== undefined);
   app.decorate('backendLogAuthorizationProbe', options.backendLogAuthorizationProbe ?? null);
   app.decorate('awayModeStore', options.awayModeStore ?? null);
   app.register(cors, {
     origin: (origin, callback) => callback(null, origin === undefined || origins.has(origin)),
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type', 'Last-Event-ID'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Last-Event-ID', 'X-Jarvis-Turn-Id'],
     credentials: false,
     strictPreflight: true,
   });
@@ -385,6 +398,10 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.addHook('onReady', async () => { await backgroundJobs.initialize(); });
   registerActivityKitRoutes(app, options.activityKit);
   registerApprovalNotificationRoutes(app, options.approvalNotifications);
+  if (options.replyNotificationWorker) {
+    app.addHook('onReady', async () => { options.replyNotificationWorker!.start(); });
+    app.addHook('preClose', async () => { await options.replyNotificationWorker!.stop(); });
+  }
   app.decorate('onConversationSessionEnded', options.onConversationSessionEnded ?? (() => {}));
   const workspaceCommands = options.workspaceCommands ?? new WorkspaceCommandBroker();
   app.decorate('workspaceCommands', workspaceCommands);
@@ -392,11 +409,13 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.addHook('onClose', async () => { workspaceCommands.dispose(); });
   app.decorate('settingsStore', options.settingsStore ?? null);
   app.decorate('modelCatalogue', options.modelCatalogue ?? { read: async () => fallbackModelCatalogue() });
+  app.decorate('foundryAgentAdmin', options.foundryAgentAdmin ?? null);
   app.decorate('modelDeploymentWorkflow', options.modelDeploymentWorkflow ?? null);
   app.decorate('credentialStatusStore', options.credentialStatusStore ?? null);
   app.decorate('renewCodexCredential', options.renewCodexCredential ?? null);
   app.decorate('usageStore', options.usageStore ?? null);
   app.decorate('conversationStore', options.conversationStore ?? null);
+  app.decorate('chatBlocks', new ChatBlockBuffer());
   app.decorate('proactiveConversationContext', options.proactiveConversationContext ?? null);
   app.decorate('conversationRuntimeTests', options.conversationRuntimeTests ?? null);
   app.decorate('managedRuntime', options.managedRuntime ?? null);

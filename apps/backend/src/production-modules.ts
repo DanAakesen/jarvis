@@ -2,6 +2,7 @@ import type { BackendModule } from './modules.js';
 
 export interface ProductionModules {
   readonly core: BackendModule;
+  readonly memory?: BackendModule | undefined;
   readonly conversation: BackendModule;
   readonly factory: BackendModule;
   readonly sleep: BackendModule;
@@ -28,11 +29,14 @@ export interface ProductionModules {
   readonly health: BackendModule | undefined;
   readonly proactive?: BackendModule | undefined;
   readonly backendLogs?: BackendModule | undefined;
+  readonly notesFolderOrder?: BackendModule | undefined;
+  readonly notesPreferences?: BackendModule | undefined;
 }
 
 export function createProductionModules(modules: ProductionModules): BackendModule[] {
   return [
     modules.core,
+    ...(modules.memory ? [modules.memory] : []),
     modules.conversation,
     modules.factory,
     modules.sleep,
@@ -59,5 +63,7 @@ export function createProductionModules(modules: ProductionModules): BackendModu
     ...(modules.health ? [modules.health] : []),
     ...(modules.proactive ? [modules.proactive] : []),
     ...(modules.backendLogs ? [modules.backendLogs] : []),
+    ...(modules.notesFolderOrder ? [modules.notesFolderOrder] : []),
+    ...(modules.notesPreferences ? [modules.notesPreferences] : []),
   ];
 }

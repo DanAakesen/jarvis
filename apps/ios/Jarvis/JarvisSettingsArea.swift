@@ -1,5 +1,36 @@
 import JarvisCore
 import SwiftUI
+import WidgetKit
+
+extension JarvisSettingsResponse {
+    var materialSettings: JarvisMaterialSettings {
+        var values: [String: Int] = [:]
+        for control in JarvisMaterialControl.allCases {
+            values[control.rawValue] = (value(area: "appearance", key: control.rawValue)
+                ?? options["appearanceDefaults"]?[control.rawValue])?.integerValue
+        }
+        return JarvisMaterialSettings(values,
+            glow: string(area: "appearance", key: "card-glow").flatMap(JarvisCardGlow.init(rawValue:)) ?? .primary,
+            customHex: string(area: "appearance", key: "card-glow-color") ?? JarvisPalette.defaultPrimaryHex)
+    }
+
+    @MainActor
+    func applyNativePalette() {
+        guard case .object? = settings["appearance"] else { return }
+        let primary = string(area: "appearance", key: "accent") ?? JarvisPalette.defaultPrimaryHex
+        let secondary = string(area: "appearance", key: "accent-secondary") ?? JarvisPalette.defaultSecondaryHex
+        JarvisSurfacePalette.shared.apply(self)
+        let material = JarvisMaterialPreferences.shared
+        let previousMaterial = material.current
+        material.apply(materialSettings)
+        let palette = JarvisPalette.shared
+        let previous = (palette.primaryHex, palette.secondaryHex)
+        palette.set(primaryHex: primary, secondaryHex: secondary)
+        guard previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
+        WidgetCenter.shared.reloadAllTimelines()
+        JarvisWatchBridge.shared.syncPalette()
+    }
+}
 
 private enum JarvisSettingsSection: String, CaseIterable, Identifiable {
     case general
@@ -27,7 +58,6 @@ enum JarvisSettingsDetail: String, Hashable {
     case instructions
     case voice
     case research
-    case proactive
     case routines
     case memory
     case jarvisModel
@@ -62,13 +92,11 @@ private struct JarvisSettingsGroup: Identifiable {
 
 struct JarvisSettingsArea: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Binding var storedTheme: String
     @AppStorage(JarvisOpening.enabledKey) private var openingEnabled = true
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var backgroundMotion = true
 
     let client: JarvisSettingsClient?
-    /// TEST-ONLY: reads PI engine status for the chat engine test switch. Nil in fixture previews.
-    var piClient: JarvisChatClient?
+    var proactiveClient: JarvisProactiveClient?
     let onSignedOut: () -> Void
 
     @State private var search = ""
@@ -95,15 +123,21 @@ struct JarvisSettingsArea: View {
     var body: some View {
         NavigationStack(path: $path) {
             settingsList
+            .jarvisSwipeBack()
             .jarvisPageHeader { header }
             .environment(\.locale, language.locale)
             .tint(JarvisDesignTokens.settingsAccent)
             .jarvisPageFooter {
                 bottomBar
             }
-            .jarvisAmbientBackground()
+            .jarvisPageBackground()
             .task {
                 if response == nil { await reload() }
+                #if DEBUG
+                if path.isEmpty && ProcessInfo.processInfo.arguments.contains("--screenshot-surface-appearance") {
+                    path = [.appearance]
+                }
+                #endif
             }
             .onDisappear {
                 loadGeneration += 1
@@ -214,7 +248,10 @@ struct JarvisSettingsArea: View {
                         Section {
                             ForEach(rows) { row in
                                 Group {
-                                    if let detail = row.detail {
+                                    if row.id == "proactive" {
+                                        JarvisProactiveSettingsRow(client: proactiveClient, language: language,
+                                            readOnly: readOnly, onFailure: noteResourceFailure)
+                                    } else if let detail = row.detail {
                                         NavigationLink(value: detail) { rowContent(row) }
                                             .disabled(needsSettings(detail) && response == nil)
                                             .accessibilityHint(needsSettings(detail) && response == nil
@@ -241,22 +278,23 @@ struct JarvisSettingsArea: View {
                 }
                 if section == .general && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section {
-                        Toggle(copy(.openingScreen), isOn: $openingEnabled)
+                        Toggle(copy(.openingScreen), isOn: appearanceToggle("opening-screen", current: openingEnabled))
                             .tint(JarvisDesignTokens.primaryAccent)
+                            .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.openingScreen")
                     } footer: {
                         Text(copy(.openingScreenHint))
                     }
                     .textCase(nil)
                     Section {
-                        Toggle(copy(.backgroundMotion), isOn: $backgroundMotion)
+                        Toggle(copy(.backgroundMotion), isOn: appearanceToggle("background-motion", current: backgroundMotion))
                             .tint(JarvisDesignTokens.primaryAccent)
+                            .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.backgroundMotion")
                     } footer: {
                         Text(copy(.backgroundMotionHint))
                     }
                     .textCase(nil)
-                    JarvisChatEngineTestSection(client: piClient)
                 }
                 if section == .account && !visibleAccountActions.isEmpty {
                     Section { accountActions }
@@ -329,9 +367,24 @@ struct JarvisSettingsArea: View {
         .padding(.vertical, JarvisPageHeaderMetrics.actionSpacing)
     }
 
+    private func appearanceToggle(_ key: String, current: Bool) -> Binding<Bool> {
+        Binding(get: { current }, set: { enabled in
+            guard let client, !readOnly else { return }
+            do {
+                try JarvisNativeAppearance.shared.edit([key: .boolean(enabled)], base: response)
+                Task {
+                    do { try await JarvisNativeAppearance.shared.sync(client) }
+                    catch { noteFailure(error) }
+                }
+            } catch { noteFailure(error) }
+        })
+    }
+
     private func needsSettings(_ detail: JarvisSettingsDetail) -> Bool {
         switch detail {
-        case .proactive, .routines, .memory, .deployments, .newDeployment,
+        case .appearance:
+            JarvisNativeAppearance.shared.editorResponse(response) == nil
+        case .routines, .memory, .deployments, .newDeployment,
              .trainingTargets, .nutritionTargets, .healthGoals, .healthCredential, .owner:
             false
         default:
@@ -371,7 +424,7 @@ struct JarvisSettingsArea: View {
                 row("instructions", .instructionsRow, .instructions),
                 row("voice", .voiceRow, .voice),
                 row("research", .researchRow, .research, setting: "research", key: "depth"),
-                row("proactive", .proactiveRow, .proactive),
+                row("proactive", .proactiveSuggestions, nil),
                 row(
                     "notifications", .notificationsRow, nil,
                     value: copy(.unavailable), disabledHint: .notificationsUnavailable
@@ -420,7 +473,8 @@ struct JarvisSettingsArea: View {
     ) -> JarvisSettingsRow {
         let settingValue: String?
         if let area, let key {
-            settingValue = response?.value(area: area, key: key).flatMap(displayValue)
+            let source = area == "appearance" ? JarvisNativeAppearance.shared.editorResponse(response) : response
+            settingValue = source?.value(area: area, key: key).flatMap(displayValue)
         } else {
             settingValue = value
         }
@@ -495,8 +549,6 @@ struct JarvisSettingsArea: View {
     @ViewBuilder
     private func detailView(for detail: JarvisSettingsDetail) -> some View {
         switch detail {
-        case .proactive:
-            JarvisProactiveSettingsView(client: client, language: language, readOnly: readOnly, onFailure: noteResourceFailure)
         case .routines:
             JarvisRoutinesSettingsView(client: client, language: language, readOnly: readOnly, onFailure: noteResourceFailure)
         case .memory:
@@ -542,16 +594,15 @@ struct JarvisSettingsArea: View {
         default:
             JarvisSettingsEditorView(
                 detail: detail == .personality || detail == .identity ? .instructions : detail,
-                response: response,
+                response: detail == .appearance ? JarvisNativeAppearance.shared.editorResponse(response) : response,
                 client: client,
                 language: language,
                 readOnly: readOnly,
                 onSaved: { fresh in
+                    loadGeneration += 1
+                    loading = false
                     response = fresh
                     Task { await JarvisAppCache.invalidate(.settings) }
-                    if let theme = fresh.string(area: "appearance", key: "theme") {
-                        storedTheme = theme
-                    }
                 },
                 onFailure: noteResourceFailure
             )
@@ -580,9 +631,6 @@ struct JarvisSettingsArea: View {
                 response = fresh
                 loadError = nil
                 readOnly = false
-                if let theme = fresh.string(area: "appearance", key: "theme") {
-                    storedTheme = theme
-                }
             case .refreshing:
                 break
             case .failed(let error, _):
@@ -628,7 +676,7 @@ struct JarvisSettingsArea: View {
         let key: JarvisSettingsLocalizationKey = switch error {
         case .notOwner, .signInRequired: .notOwner
         case .unavailable: .unavailable
-        case .offline: .offline
+        case .offline, .timedOut: .offline
         case .httpStatus(403): .forbidden
         default: .loadFailed
         }
@@ -640,7 +688,7 @@ struct JarvisSettingsArea: View {
         case .string(let value): return localizedValue(value)
         case .integer(let value): return String(value)
         case .number(let value): return String(value)
-        case .boolean(let value): return copy(value ? .running : .paused)
+        case .boolean(let value): return copy(value ? .booleanOn : .booleanOff)
         case .null: return nil
         case .object, .array: return nil
         }

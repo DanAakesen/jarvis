@@ -10,6 +10,7 @@ import {
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
 import { validateHtmlApp } from './html-artifact-validation.js';
 import { isJarvisToolCall } from './tool-origin.js';
+import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const maxHtmlCharacters = 512 * 1024;
@@ -53,12 +54,14 @@ const updateHtmlViewSchema = {
   required: ['artifactId', 'html'],
   additionalProperties: false,
 };
-const invalidHtmlReason = 'The HTML app must be a valid HTML document, at most 512 KB, with up to 50 HTTPS sources and no base element or script src.';
+const invalidHtmlReason = 'The HTML app must be a valid HTML document that starts with <!doctype html> and has no HTML parse errors, at most 512 KB, with up to 50 HTTPS sources and no base element or script src.';
 const uuid = new RegExp(artifactIdPattern, 'iu');
 
+/** `html-<hex>` and `research-<hex>` windows carry their artifact id (a report is saved under its job id). */
 function artifactIdFromView(viewId: unknown): string | undefined {
-  if (typeof viewId !== 'string' || !/^html-[0-9a-f]{32}$/iu.test(viewId)) return undefined;
-  const id = viewId.slice(5).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, '$1-$2-$3-$4-$5');
+  const compact = typeof viewId === 'string' ? /^(?:html|research)-([0-9a-f]{32})$/iu.exec(viewId)?.[1] : undefined;
+  if (compact === undefined) return undefined;
+  const id = compact.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/u, '$1-$2-$3-$4-$5');
   return uuid.test(id) ? id.toLowerCase() : undefined;
 }
 
@@ -103,13 +106,15 @@ function htmlView(artifactId: string, title: string) {
   };
 }
 
+const htmlContentGuidance = 'Start with the content on a transparent, margin-free body. The iPhone supplies the frame, title, compact preview, Expand and Close. If a layout wrapper is needed, use <main data-jarvis-document-root>. Keep it transparent and free of any border, corner treatment or shadow. Style the artwork, chart and individual controls freely. Use responsive sizing so the same document works in the short preview and full screen. For example, start orbit controls with the orbit canvas and sliders. Use var(--jarvis-text, CanvasText) and var(--jarvis-accent, currentColor) for theme-aware text and accents.';
+
 function createHtmlViewTool(
   artifacts: WorkspaceHtmlArtifactStore,
   workspaceItems?: WorkspaceItemsStore,
 ): BackendModule['tools'][number] {
   return {
     name: 'create_html_view',
-    description: 'Create a self-contained HTML/JavaScript app in the active workspace sandbox for richer visuals. Keep its content readable at the available window width: wrap long text and make wide tables or charts scroll within a labelled, keyboard-focusable region. Fit images to their container without changing aspect ratio. When Dan refers to an existing report or app, read it with read_html_view and edit it with update_html_view instead of creating another. Keep it within 512 KB and include up to 50 HTTPS sources used. The sandbox allows inline scripts and styles, img-src data: https:, and connect-src \'none\'; do not use external libraries, scripts, stylesheets or fetches. Draw charts or timelines with hand-written inline SVG or canvas.',
+    description: 'Create a self-contained HTML/JavaScript visual. ' + htmlContentGuidance + ' Keep its content readable at the available window width: wrap long text and make wide tables or charts scroll within a labelled, keyboard-focusable region. Fit images to their container without changing aspect ratio. When Dan refers to an existing report or app, read it with read_html_view and edit it with update_html_view instead of creating another. Keep it within 512 KB and include up to 50 HTTPS sources used. The sandbox allows inline scripts and styles, img-src data: https:, and connect-src \'none\'; do not use external libraries, scripts, stylesheets or fetches. Draw charts or timelines with hand-written inline SVG or canvas.',
     inputSchema: createHtmlViewSchema,
     bodyLimit: maxToolBodyBytes,
     sensitive: true,
@@ -117,10 +122,11 @@ function createHtmlViewTool(
       if (!isJarvisToolCall(request)) throw new ToolRefusal('Only Jarvis can create HTML workspace apps.');
       if (!isObject(input) || Object.keys(input).length !== 3 ||
           !validateHtmlApp(input.title, input.html, input.sources)) {
-        throw new ToolRefusal('The HTML app must be a valid HTML document, at most 512 KB, with up to 50 HTTPS sources and no base element or script src.');
+        throw new ToolRefusal(invalidHtmlReason);
       }
       const ownerId = request.server.ownerObjectId;
-      if (!request.server.workspaceCommands.isConnected(ownerId)) {
+      const sessionId = await chatReplySession(request);
+      if (!sessionId && !isCarPlayVisualTurn() && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before creating an HTML app.');
       }
       const artifact = await artifacts.create(
@@ -145,14 +151,16 @@ function createHtmlViewTool(
         view: htmlView(artifact.id, artifact.title),
       };
       if (!isWorkspaceCommand(command)) {
-        throw new ToolFailure(`HTML app ${artifact.id} was saved, but its workspace view was invalid.`);
+        throw new ToolFailure(`HTML app ${artifact.id} was saved, but its workspace view was invalid.`, { outcomeUnknown: true });
       }
+      if (sessionId) return { artifactId: artifact.id, version: 1, ...await deliverChatWindow(request.server, sessionId, command, signal, 1) };
       try {
         await request.server.workspaceCommands.execute(ownerId, command, signal);
       } catch {
-        throw new ToolFailure(`HTML app ${artifact.id} was saved, but the active workspace could not display it.`);
+        const reason = isCarPlayVisualTurn() ? 'saving its Chat visual could not be confirmed' : 'the active workspace could not display it';
+        throw new ToolFailure(`HTML app ${artifact.id} was saved, but ${reason}.`, { outcomeUnknown: true });
       }
-      return { artifactId: artifact.id, confirmation: 'HTML app opened in the sandboxed workspace.' };
+      return { artifactId: artifact.id, confirmation: isCarPlayVisualTurn() ? 'HTML app saved in Chat.' : 'HTML app opened in the sandboxed workspace.' };
     },
   };
 }
@@ -193,7 +201,7 @@ function readHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModule[
 function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModule['tools'][number] {
   return {
     name: 'update_html_view',
-    description: 'When Dan refers to an existing HTML report or app, edit it with update_html_view instead of creating a new one. Read with read_html_view first. Keep its artifactId, Workspaces entry and pin state; store a new version and update the existing window. Omitted title and sources are preserved; sources replaces the list when supplied. Use a valid self-contained HTML document within 512 KB, up to 50 HTTPS sources, no base element or script src.',
+    description: 'Edit a saved HTML visual after reading it with read_html_view. ' + htmlContentGuidance + ' Reuse the artifactId, Workspaces entry and pin state; store a new version and update the existing window. Omitted title and sources are preserved; sources replaces the list when supplied. Use a valid self-contained HTML document within 512 KB, up to 50 HTTPS sources, no base element or script src.',
     inputSchema: updateHtmlViewSchema,
     bodyLimit: maxToolBodyBytes,
     sensitive: true,
@@ -208,7 +216,8 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
         throw new ToolRefusal('Workspace HTML artifact was not found.');
       }
       const ownerId = request.server.ownerObjectId;
-      if (!request.server.workspaceCommands.isConnected(ownerId)) {
+      const sessionId = await chatReplySession(request);
+      if (!sessionId && !isCarPlayVisualTurn() && !request.server.workspaceCommands.isConnected(ownerId)) {
         throw new ToolRefusal('Open the signed-in conversation workspace before updating an HTML app.');
       }
       let artifact;
@@ -225,13 +234,27 @@ function updateHtmlViewTool(artifacts: WorkspaceHtmlArtifactStore): BackendModul
       const command: WorkspaceCommand = {
         commandId: randomUUID(), operation: 'update', viewId, view: htmlView(artifact.id, artifact.title),
       };
-      if (!isWorkspaceCommand(command)) throw new ToolFailure(`HTML app ${artifact.id} version ${artifact.version} was saved, but its workspace view was invalid.`);
+      if (!isWorkspaceCommand(command)) throw new ToolFailure(`HTML app ${artifact.id} version ${artifact.version} was saved, but its workspace view was invalid.`, { outcomeUnknown: true });
+      if (sessionId) return { artifactId: artifact.id, version: artifact.version,
+        ...await deliverChatWindow(request.server, sessionId, command, signal, artifact.version) };
+      let opened = false;
       try {
-        await request.server.workspaceCommands.execute(ownerId, command, signal);
+        try {
+          await request.server.workspaceCommands.execute(ownerId, command, signal);
+        } catch (error) {
+          // The page refuses an update for a window that is not open: open the app the way weather and research do.
+          if (!(error instanceof ToolRefusal) || !request.server.workspaceCommands.isConnected(ownerId)) throw error;
+          await request.server.workspaceCommands.execute(ownerId, { ...command, commandId: randomUUID(), operation: 'create' }, signal);
+          opened = true;
+        }
       } catch {
-        throw new ToolFailure(`HTML app ${artifact.id} version ${artifact.version} was saved, but the existing workspace window could not be updated. Read it before retrying.`);
+        const reason = isCarPlayVisualTurn() ? 'updating its Chat visual could not be confirmed' : 'the existing workspace window could not be updated';
+        throw new ToolFailure(`HTML app ${artifact.id} version ${artifact.version} was saved, but ${reason}. Read it before retrying.`, { outcomeUnknown: true });
       }
-      return { artifactId: artifact.id, version: artifact.version, confirmation: 'HTML app updated in the existing workspace window.' };
+      return {
+        artifactId: artifact.id, version: artifact.version,
+        confirmation: isCarPlayVisualTurn() ? 'HTML app updated in Chat.' : opened ? 'HTML app updated and opened in the workspace, because no window showed it.' : 'HTML app updated in the existing workspace window.',
+      };
     },
   };
 }
@@ -241,8 +264,9 @@ export function createHtmlViewModule(artifacts: WorkspaceHtmlArtifactStore, work
     id: 'html-view',
     tools: [createHtmlViewTool(artifacts, workspaceItems), readHtmlViewTool(artifacts), updateHtmlViewTool(artifacts)],
     registerRoutes: async (app: FastifyInstance) => {
-      app.get<{ Params: { artifactId: string } }>('/factory/workspace-artifacts/html/:artifactId', {
+      app.get<{ Params: { artifactId: string }; Querystring: { version?: number } }>('/factory/workspace-artifacts/html/:artifactId', {
         schema: {
+          querystring: { type: 'object', properties: { version: { type: 'integer', minimum: 1, maximum: 2147483647 } }, additionalProperties: false },
           params: {
             type: 'object', properties: { artifactId: idSchema },
             required: ['artifactId'], additionalProperties: false,
@@ -254,7 +278,7 @@ export function createHtmlViewModule(artifacts: WorkspaceHtmlArtifactStore, work
         }
         const lifecycle = requestController(request, reply);
         try {
-          const artifact = await artifacts.read(request.params.artifactId, request.principal.objectId, lifecycle.signal);
+          const artifact = await artifacts.read(request.params.artifactId, request.principal.objectId, lifecycle.signal, request.query.version);
           reply.header('Cache-Control', 'private, no-store')
             .header('Referrer-Policy', 'no-referrer')
             .header('X-Content-Type-Options', 'nosniff');
