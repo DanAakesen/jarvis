@@ -11,7 +11,7 @@ import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
 import { DesktopNavigation, navigationLabel, type Destination, type DesktopPage, type Section } from "./DesktopNavigation";
 import type { AppearanceController } from "../ui/useAppearance";
 import type { PreviewChat } from "./usePreviewChat";
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import { SidebarSimple, ArrowUpRight } from "@phosphor-icons/react";
 import { DesktopCommands } from "./DesktopCommands";
@@ -72,6 +72,12 @@ export default function FullChatApp({
   }, [openDestination]);
   const account=appearance.account?.name??null;
   function openGraphNote(path:string,directory:string){library.setFolder(directory);library.notes.setQuery("");void library.notes.open(path);openDestination("notes");}
+  const links=useRef({panelTabs,workspace});
+  links.current={panelTabs,workspace};
+  const openLink=useCallback((url:string)=>{
+    const {panelTabs,workspace}=links.current;
+    if(panelTabs.newTab(url))workspace.setPanel(true);
+  },[]);
   function pageContent(){
     if(!desktopPage && section==="chat") {
       const {display}=workspace;
@@ -101,10 +107,10 @@ export default function FullChatApp({
       data-interactive
       aria-label="Jarvis desktop"
       data-reduced={reduced}
-      initial={appearance.profile?.effective["opening-screen"]===false?false:{ opacity: 0, scale: reduced ? 1 : 0.96, y: reduced ? 0 : 18 }}
-      animate={{ opacity: 1, scale: 1, y: 0 }}
+      initial={appearance.profile?.effective["opening-screen"]===false?false:{ opacity: 0.78 }}
+      animate={{ opacity: 1 }}
       exit={{ opacity: 0, scale: reduced ? 1 : 0.98 }}
-      transition={{ duration: reduced ? 0 : 0.38, ease: [0.16, 1, 0.3, 1] }}
+      transition={{ duration: reduced ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
     >
       <WindowTitleBar
         commands={<DesktopCommands page={desktopPage??section} go={openDestination} library={library} browse={()=>{openDestination("chat");panelTabs.newTab();workspace.setPanel(true);}}/>}
@@ -115,7 +121,7 @@ export default function FullChatApp({
       <div className="full-app-body">
         <DesktopNavigation current={desktopPage??section} onOpen={openDestination} reduced={reduced}/>
         <div className="desktop-columns">
-        <OpenPanelLink.Provider value={!desktopPage && section==="chat" ? url=>{if(panelTabs.newTab(url))workspace.setPanel(true);} : null}>
+        <OpenPanelLink.Provider value={!desktopPage && section==="chat" ? openLink : null}>
         <main className="full-chat-main" data-home={desktopPage==="home"&&(!window.jarvisWindow||!!account)} data-chat={!desktopPage && section==="chat" && (!window.jarvisWindow || !!account)}>
           <header className="full-chat-heading">
             <h1>{navigationLabel(desktopPage??section)}</h1>
@@ -126,7 +132,7 @@ export default function FullChatApp({
             </div>
           </header>
           <motion.div key={desktopPage??section} className="desktop-page-content" data-destination={desktopPage??section}
-            initial={reduced?false:{opacity:0,y:5}} animate={{opacity:1,y:0}}
+            initial={reduced?false:{opacity:0.76,y:5}} animate={{opacity:1,y:0}}
             transition={{duration:reduced?0:.19,ease:[.16,1,.3,1]}}>
             <Suspense fallback={<div className="desktop-loading" role="status">Opening {navigationLabel(desktopPage??section)}…</div>}>{pageContent()}</Suspense>
           </motion.div>

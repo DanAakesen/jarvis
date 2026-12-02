@@ -40,8 +40,7 @@ import { useDevicePreferences } from "./ui/device-preferences";
 import { AccountAccess } from "./ui/AccountAccess";
 import { Activity, useActivity } from "./ui/Activity";
 import { ChatView } from "./chat/ChatView";
-import { lazy, Suspense } from "react";
-const FullChatApp=lazy(()=>import("./chat/FullChatApp"));
+import FullChatApp from "./chat/FullChatApp";
 import { Button, IconButton } from "./ui/Controls";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
@@ -403,7 +402,7 @@ export function App() {
         ? { duration: 0 }
         : layout.width === 64
           ? closeSpring
-          : { ...revealSpring, delay: verticalDock ? 0.18 : 0 },
+          : { ...revealSpring, delay: verticalDock ? 0.065 : 0 },
     );
     return () => controls.stop();
   }, [layout.width, rawWidth, reduced, resizing, verticalDock]);
@@ -535,12 +534,12 @@ export function App() {
   };
   const animate = reduced || resizing ? { duration: 0 } : spring;
   const optionMotion = (index: number) => {
-    // Each option finishes fading in before the next one starts.
+    // Overlap the tails so the controls still arrive in sequence.
     const order = [2, 0, 1, 3][index];
     const delay =
       reduced || mode === "rest"
         ? 0
-        : (verticalDock ? 0.24 : 0.06) + order * 0.14;
+        : (verticalDock ? 0.115 : 0.045) + order * 0.055;
     return {
       initial: false as const,
       whileFocus: {
@@ -921,6 +920,10 @@ export function App() {
                         aria-labelledby={"tab-" + state.section}
                         tabIndex={0}
                         className="panel-shell chat-shell"
+                        style={{width:layout.width,height:Math.max(0,layout.height-64),
+                          left:"50%",marginLeft:-layout.width/2,
+                          top:actualEdge==="bottom"?"auto":0,
+                          bottom:actualEdge==="bottom"?0:"auto"}}
                         initial={{
                           opacity: 0,
                           y: reduced
@@ -928,13 +931,11 @@ export function App() {
                             : verticalDock && actualEdge === "bottom"
                               ? 16
                               : -16,
-                          filter: reduced ? "none" : "blur(3px)",
                         }}
-                        animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+                        animate={{ opacity: 1, y: 0 }}
                         exit={{
                           opacity: 0,
                           y: reduced ? 0 : -6,
-                          filter: "blur(0px)",
                         }}
                         transition={{
                           duration: reduced ? 0 : 0.26,
@@ -1036,7 +1037,7 @@ export function App() {
           </>
         )}
         {fullApp && (
-          <Suspense fallback={<div role="status" className="desktop-loading">Opening desktop…</div>}><FullChatApp
+          <FullChatApp
             appearance={appearance}
             chat={chat}
             library={library}
@@ -1050,7 +1051,7 @@ export function App() {
             onReturn={() => void changeWindowMode(false)}
           >
             {renderSection(true)}
-          </FullChatApp></Suspense>
+          </FullChatApp>
         )}
         {library.error && <div className="window-error" role="alert">{library.error}<Button variant="quiet" onClick={library.refresh}>Refresh library</Button></div>}
         {windowError && (

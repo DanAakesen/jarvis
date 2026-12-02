@@ -4,6 +4,18 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+Opening performance was compared with build E59263410D using 100 synthetic
+messages and three paired, software-rendered Electron runs. Median time to
+the first animation callback with the destination mounted fell from 229 to
+117 ms for the widget and 416 to 102 ms for desktop. This excludes native
+resize and display latency. Some frame gaps still exceeded 50 ms.
+`npx electron scripts/check-opening.cjs` checks initial rendering and
+scrolling through all 100 messages after building.
+
+With Vite running, `npx electron scripts/check-appearance-sync.cjs` checks
+same-field conflicts, unrelated edits and failed verification without a
+duplicate write. The pre-save check is not an atomic server-side lock.
+
 Two independent Windows transports attached to the same local backend turn
 over HTTP. Either could start, the other could steer, and both received the
 continuation and final answer. The isolated Electron check covers incoming

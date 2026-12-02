@@ -68,11 +68,19 @@ export function ChatView({
     .find((message: { role: string }) => message.role === "assistant");
   const [follow,setFollow]=useState(true);
   const anchor=useRef<{row:Element;top:number}|null>(null);
+  // Only mount the recent tail on open. Keep its first ID stable while
+  // reading so incoming turns cannot push the reader out of the window.
+  const [firstId,setFirstId]=useState<string|null>(null);
+  const indexOf=(id:string|null|undefined)=>id?state.messages.findIndex((m:ActivityMessage)=>m.id===id):-1;
+  const first=indexOf(firstId), target=indexOf(replyTarget);
+  const start=firstId==="all"?0:Math.max(0,Math.min(
+    first>=0?first:state.messages.length-8,target>=0?target-2:Infinity));
   function earlier(){
     const row=messages.current?.querySelector(".chat-turn");
     if(row)anchor.current={row,top:row.getBoundingClientRect().top};
     setFollow(false);
-    void chat.more?.();
+    if(start>0)setFirstId(state.messages[Math.max(0,start-10)].id);
+    else {setFirstId("all");void chat.more?.();}
   }
   useLayoutEffect(()=>{
     const element=messages.current;
@@ -84,12 +92,13 @@ export function ChatView({
     }else if(follow){
       element.scrollTop=element.scrollHeight;
     }
-  },[state.messages,state.phase,state.voice,chat.tools,follow]);
+  },[state.messages,state.phase,state.voice,chat.tools,follow,start]);
   useLayoutEffect(()=>{
     const element=messages.current;
     if(!element||!replyTarget||state.voice)return;
     const row=element.querySelector<HTMLElement>('[data-message="'+CSS.escape(replyTarget)+'"]');
     if(!row)return;
+    setFirstId(state.messages[start]?.id??null);
     setFollow(false);
     row.scrollIntoView({block:"center"});
     if(!reduced)row.animate([{opacity:0.5},{opacity:1}],{duration:350});
@@ -227,14 +236,17 @@ export function ChatView({
               ref={messages}
               onScroll={event=>{
                 const el=event.currentTarget;
-                setFollow(el.scrollHeight-el.scrollTop-el.clientHeight<60);
+                const bottom=el.scrollHeight-el.scrollTop-el.clientHeight<60;
+                if(!bottom&&!firstId)setFirstId(state.messages[start]?.id??null);
+                setFollow(bottom);
+                if(!bottom&&start>0&&el.scrollTop<90&&!anchor.current)earlier();
               }}
               role="log"
               aria-label="Conversation"
               aria-live="polite"
               aria-relevant="additions"
             >
-              {chat.more && <Button variant="quiet" onClick={earlier}>Earlier messages</Button>}
+              {(start>0||chat.more) && <Button variant="quiet" onClick={earlier}>Earlier messages</Button>}
               {state.messages.length === 0 ? (
                 <div className="chat-welcome">
                   <h2>What’s on your mind?</h2>
@@ -261,13 +273,13 @@ export function ChatView({
                   </div>
                 </div>
               ) : (
-                state.messages.map(
+                state.messages.slice(start).map(
                   (message: ActivityMessage) => (
                     <div className={"chat-turn turn-"+message.role} data-message={message.id} key={message.id}>
                     <motion.div
                       className={`chat-message is-${message.role}`}
                       key={message.id}
-                      initial={{ opacity: 0, y: reduced ? 0 : 8 }}
+                      initial={message.historical?false:{ opacity: 0, y: reduced ? 0 : 8 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ duration: reduced ? 0 : 0.25 }}
                     >
