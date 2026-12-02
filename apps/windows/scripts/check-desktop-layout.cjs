@@ -23,7 +23,12 @@ void app.whenReady().then(async()=>{
    throw Error('Missing button '+label);
  }
 
- await click("Open Chat");await click("Expand to full app");await delay(750);
+ await click("Open Chat");await delay(550);await click("Notes");
+ await click("Folder: Work");await click("Folder: Work/Projects");await delay(160);
+ await run(()=>document.querySelector('.vault-tree [aria-label="Open note: Release review"]').click());
+ await delay(300);
+ assert(await run(()=>!!document.querySelector('.vault-tree .body-field textarea:not([readonly])')));
+ await click("Chat");await click("Expand to full app");await delay(750);
  await click("Home");await delay(600);
 
  assert(await run(()=>!document.querySelector('.nav-back') &&
