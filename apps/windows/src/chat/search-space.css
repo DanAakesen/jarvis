@@ -70,6 +70,8 @@
 }
 @container search-layout (max-width:620px) {
   .desktop-columns:has(.search-panel) .graph-page {visibility:hidden;}
+  .desktop-columns:has(.search-panel[data-origin])>.full-chat-main {visibility:hidden;}
+  .desktop-columns>.chat-side-panel.search-panel[data-origin] {inset:0;width:100%!important;}
 }
 .desktop-columns>.search-flight {z-index:7;}
 .search-panel .pane-list,.search-panel .search-detail {flex:1;min-height:0;overflow:auto;padding:16px clamp(14px,2vw,28px) 30px;scrollbar-width:thin;}

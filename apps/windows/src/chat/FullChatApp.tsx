@@ -27,6 +27,8 @@ const DesktopHealth=lazy(()=>import("./DesktopHealth").then(m=>({default:m.Deskt
 const DesktopSettings=lazy(()=>import("../ui/DesktopSettings").then(m=>({default:m.DesktopSettings})));
 const DesktopUsage=lazy(()=>import("./DesktopUsage").then(m=>({default:m.DesktopUsage})));
 const DesktopStatus=lazy(()=>import("./DesktopStatus").then(m=>({default:m.DesktopStatus})));
+import type {Detail} from "./SearchPane";
+const RecordPane=lazy(()=>import("./SearchPane").then(m=>({default:m.SearchPane})));
 const DesktopCalendar=lazy(()=>import("./DesktopCalendar").then(m=>({default:m.DesktopCalendar})));
 const AppearanceView=lazy(()=>import("../ui/AppearanceView").then(m=>({default:m.AppearanceView})));
 const DesktopOverview=lazy(()=>import("./DesktopOverview").then(m=>({default:m.DesktopOverview})));
@@ -71,6 +73,26 @@ export default function FullChatApp({
     return () => window.removeEventListener("keydown", shortcut);
   }, [openDestination]);
   const account=appearance.account?.name??null;
+  const [record,setRecord]=useState<Detail>();
+  useEffect(()=>{setRecord(undefined);},[desktopPage,account]);
+  const host=record?document.querySelector<HTMLElement>(".desktop-columns"):null;
+  function inspectNote(id:string,parent?:Detail){
+    library.notes.close();void library.notes.open(id);
+    setRecord({kind:"Note",note:{id},parent,open:()=>{library.setFolder(id.split("/").slice(0,-1).join("/"));openDestination("notes");}});
+  }
+  function inspectTask(id:string){
+    library.tasks.open(id);
+    setRecord({kind:"Task",task:{id},open:()=>openDestination("tasks")});
+  }
+  function createRecord(kind:"notes"|"tasks",date?:string){
+    if(kind==="notes"){
+      library.newNote();
+      setRecord({kind:"Note",note:{id:library.notes.selected()!},open:()=>openDestination("notes")});
+    }else{
+      library.suggestTask("",date??null,library.scope);
+      setRecord({kind:"Task",task:{id:library.tasks.selected()!},open:()=>openDestination("tasks")});
+    }
+  }
   function openGraphNote(path:string,directory:string){library.setFolder(directory);library.notes.setQuery("");void library.notes.open(path);openDestination("notes");}
   const links=useRef({panelTabs,workspace});
   links.current={panelTabs,workspace};
@@ -92,13 +114,13 @@ export default function FullChatApp({
       case "appearance": return <AppearanceView controller={appearance}/>;
 
       case "factory": return <DesktopFactory key={account??"preview"} account={account} incoming={attention.factory} consume={attention.setFactory}/>;
-      case "health": return <DesktopHealth initial={healthRoute} key={account??"preview"} account={account} notes={library.notes.items} open={openGraphNote}/>;
+      case "health": return <DesktopHealth initial={healthRoute} key={account??"preview"} account={account} notes={library.notes.items} open={id=>inspectNote(id)}/>;
       case "usage": return <DesktopUsage key={account??"preview"} account={account} openTask={location=>{attention.setFactory(location);attention.navigate();}}/>;
       case "status": return <DesktopStatus account={account}/>;
-      case "calendar": return <DesktopCalendar account={account} library={library} openTask={id=>{library.setScope("All");library.tasks.setQuery("");library.tasks.open(id);openDestination("tasks");}}/>;
+      case "calendar": return <DesktopCalendar account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
       case "knowledge":
       case "search":
-      case "home": return <DesktopOverview key={account??"preview"} pane={panelTabs} openHealth={route=>{setHealthRoute(route);openDestination("health");}} account={account} openCalendar={()=>openDestination("calendar")} page={desktopPage==="knowledge"?"search":desktopPage} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
+      case "home": return <DesktopOverview key={account??"preview"} pane={panelTabs} records={{inspectNote,inspectTask,createRecord}} openHealth={route=>{setHealthRoute(route);openDestination("health");}} account={account} openCalendar={()=>openDestination("calendar")} page={desktopPage==="knowledge"?"search":desktopPage} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
     }
   }
   return (
@@ -137,6 +159,12 @@ export default function FullChatApp({
             <Suspense fallback={<div className="desktop-loading" role="status">Opening {navigationLabel(desktopPage??section)}…</div>}>{pageContent()}</Suspense>
           </motion.div>
         </main>
+        {record&&host&&desktopPage&&["calendar","home","health"].includes(desktopPage)&&<Suspense fallback={null}>
+          <RecordPane pane={panelTabs} host={host} reduced={reduced} library={library} detail={record}
+            origin={navigationLabel(desktopPage)} close={()=>setRecord(undefined)}
+            back={()=>setRecord(record.kind==="Note"?record.parent:undefined)}
+            source={id=>inspectNote(id,record.kind==="Task"?record:undefined)}>{null}</RecordPane>
+        </Suspense>}
         {!desktopPage&&section==="chat"&&workspace.display.panelOpen&&<Suspense fallback={null}><ChatSidePanel tabs={panelTabs} workspace={workspace} account={account} onNote={openGraphNote} reduced={reduced}/></Suspense>}
         </OpenPanelLink.Provider>
         </div>

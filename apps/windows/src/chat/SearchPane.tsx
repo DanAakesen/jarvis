@@ -9,10 +9,11 @@ import type {Library,Note,Task} from "../library/useLibrary";
 import { PaneResizer,type PaneSize } from "./PaneResizer";
 import { Context } from "./ConversationSearch";
 import "./chat-side-panel.css";
+import "./search-space.css";
 
 export type Detail =
-  | {kind:"Note"; note:Note; open:()=>void; parent?:Detail}
-  | {kind:"Task"; task:Task; open:()=>void}
+  | {kind:"Note"; note:Pick<Note,"id">; open:()=>void; parent?:Detail}
+  | {kind:"Task"; task:Pick<Task,"id">; open:()=>void}
   | {kind:"Conversation"; hit:ConversationSearchHit};
 
 type EditorProps={library:Library;source:(id:string)=>void;back:()=>void};
@@ -39,28 +40,29 @@ function Content({detail,library,source,back}:EditorProps & {detail:Detail}){
     {properties&&<details><summary>Properties</summary><pre>{properties}</pre></details>}
   </>;
 }
-export function SearchPane({pane,children,detail,back,close,reduced,host,library,source}:EditorProps & {
+export function SearchPane({pane,children,detail,back,close,reduced,host,library,source,origin}:EditorProps & {
+  origin?:string;
   pane:PaneSize;children:ReactNode;detail?:Detail;back:()=>void;close:()=>void;reduced:boolean;host:HTMLElement;
 }){
   const body=useRef<HTMLDivElement>(null);
   const returnFocus=useRef<HTMLElement|null>(null);
   useEffect(()=>{
-    if(detail)body.current?.focus({preventScroll:true});
+    if(detail){if(!body.current?.contains(document.activeElement))body.current?.focus({preventScroll:true});}
     else if(returnFocus.current?.isConnected){
       returnFocus.current.focus({preventScroll:true});
       returnFocus.current=null;
     }
   },[detail]);
-  return createPortal(<motion.aside className="chat-side-panel search-panel" aria-label="Search results"
+  return createPortal(<motion.aside className="chat-side-panel search-panel" data-origin={origin} aria-label={origin?"Record details":"Search results"}
       style={{width:pane.width+"%"}} initial={reduced?false:{opacity:0,x:24}} animate={{opacity:1,x:0}}
       transition={{duration:reduced?0:.32,ease:[.16,1,.3,1]}}
       onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();if(detail)back();else close();}}}>
-    <PaneResizer {...pane} label="Resize search side panel"/>
-    <header><span>{detail?<IconButton label={detail.kind==="Note"&&detail.parent?"Back to task":"Back to results"} onClick={back}><ArrowLeft size={18}/></IconButton>:<MagnifyingGlass size={18}/>}
+    <PaneResizer {...pane} label={origin?"Resize details panel":"Resize search side panel"}/>
+    <header><span>{detail?<IconButton label={detail.kind==="Note"&&detail.parent?"Back to task":origin?"Back to "+origin:"Back to results"} onClick={back}><ArrowLeft size={18}/></IconButton>:<MagnifyingGlass size={18}/>}
       {detail?.kind??"Results"}</span>
       <div className="context-actions">
       {detail&&detail.kind!=="Conversation"&&<IconButton label={"Open in "+detail.kind+"s"} onClick={detail.open}><ArrowUpRight size={18}/></IconButton>}
-      <IconButton label="Hide search results" onClick={close}><X size={18}/></IconButton></div>
+      <IconButton label={origin?"Close details":"Hide search results"} onClick={close}><X size={18}/></IconButton></div>
     </header>
     <div className="pane-list" hidden={!!detail} onClickCapture={e=>{returnFocus.current=(e.target as HTMLElement).closest("button");}}>{children}</div>
     {detail&&<motion.div ref={body} className="search-detail" tabIndex={-1}

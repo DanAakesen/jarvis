@@ -23,7 +23,7 @@ function occurs(e:Entry, day:Date){
   return new Date(e.start)<offset(day,1) && new Date(e.end)>day;
 }
 const fmt=(d:Date,opts:Intl.DateTimeFormatOptions)=>d.toLocaleDateString(undefined,opts);
-export function DesktopCalendar({account,library,openTask}:{account:string|null;library:Library;openTask:(id:string)=>void}){
+export function DesktopCalendar({account,library,openTask,createTask}:{account:string|null;library:Library;openTask:(id:string)=>void;createTask:(date:string)=>void}){
   const [period,setPeriod]=useState<Period>("Week"),[selected,setSelected]=useState(()=>dayKey(new Date()));
   const [events,setEvents]=useState<Entry[]>(() => window.jarvisWindow ? [] : previewCalendar()),[revision,setRevision]=useState(0),[filter,setFilter]=useState("");
   const [draft,setDraft]=useState<Draft|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(""),[loading,setLoading]=useState(false),[truncated,setTruncated]=useState(false);
@@ -106,6 +106,7 @@ export function DesktopCalendar({account,library,openTask}:{account:string|null;
   return <div className="desktop-calendar"><div className="calendar-tools">
     <IconButton label="Previous period" onClick={()=>move(-1)}><ArrowLeft size={17}/></IconButton><h2>{fmt(date(selected),{month:"long",year:"numeric"})}</h2><IconButton label="Next period" onClick={()=>move(1)}><ArrowRight size={17}/></IconButton>
     <Button onClick={()=>setSelected(dayKey(new Date()))}>Today</Button><div className="calendar-periods">{(["Day","Week","Month"] as const).map(p=><Button variant="pill" key={p} aria-pressed={p===period} onClick={()=>setPeriod(p)}>{p}</Button>)}</div>
+    <Button onClick={()=>createTask(selected)} aria-label="New task on selected date" disabled={!!api&&!account}><Plus size={16}/>Task</Button>
     <Button onClick={create} disabled={!!api&&!account}><Plus size={16}/>Event</Button></div>
     <input className="ui-field" type="search" aria-label="Filter this calendar period" placeholder="Search this period" value={filter} onChange={e=>setFilter(e.target.value)}/>
     {error&&<div role="alert">{error} <Button variant="quiet" onClick={()=>setRevision(n=>n+1)}>Refresh</Button></div>}
@@ -122,7 +123,7 @@ export function DesktopCalendar({account,library,openTask}:{account:string|null;
     <section className="calendar-agenda"><h2>{fmt(date(selected),{weekday:"long",month:"long",day:"numeric"})}</h2>
       {!scheduled.length&&!due.length&&!loading&&!error&&<p>Nothing scheduled.</p>}
       {scheduled.map(e=><Button variant="row" {...dragProps(e,selected)} key={e.id} onClick={()=>open(e)}><CalendarBlank size={18}/><strong>{e.subject}</strong><small>{e.allDay?"All day":new Date(e.start).toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit"})}</small></Button>)}
-      {due.map(t=><Button variant="row" key={t.id} onClick={()=>openTask(t.id)}><CheckCircle size={18}/><strong>{t.title}</strong><small>{t.done?"Completed":"Due "+(t.time||"today")}</small></Button>)}
+      {due.map(t=><Button variant="row" key={t.id} onClick={()=>openTask(t.id)}><CheckCircle size={18}/><strong>{t.title}</strong><small>{t.done?"Completed":t.time?"Due "+t.time:"Due"}</small></Button>)}
     </section>
     {draft&&<form className="calendar-editor" onSubmit={e=>{e.preventDefault();void commit();}}><fieldset disabled={busy}><legend>{draft.fresh?"New event":"Event details"}</legend>
       {draft.location&&<small>{draft.location}</small>}

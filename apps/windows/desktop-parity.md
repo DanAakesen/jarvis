@@ -91,6 +91,11 @@ With Vite running, `npx electron scripts/check-library-sync.cjs` simulates
 out-of-order reads, editor closure, an incorrect save path, a verified save
 and a task conflict during refresh. A production
 read verified the matching path, content and version required by the editor.
+Home captures and opens notes and tasks in the same pane. Calendar opens due
+tasks there and preselects the current calendar selection for new tasks.
+Health opens linked vault notes beside the dashboard. The packaged check
+opened and cancelled a Home draft, created and reopened a sample task in
+the following week and verified the selected day after closing the pane.
 Graph nodes open by click or Enter. A source note returns to its task before
 the result list. An isolated backend confirmed that only a successfully
 displayed note adds a shared visit. Draft and history reads

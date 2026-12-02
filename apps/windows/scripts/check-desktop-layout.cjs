@@ -39,6 +39,10 @@ void app.whenReady().then(async()=>{
    assert.notEqual(await max(),before);
  }
  await toggle(1); await toggle(2);
+ await click('New note');await delay(500);
+ assert(await run(()=>document.querySelector('.search-panel[data-origin="Home"] textarea')&&!!document.querySelector('.overview-scroll')));
+ await click('Cancel');await delay(200);
+ assert(await run(()=>!document.querySelector('.search-panel')));
  await click('Search');await delay(700);
  await run(()=>{
    window.motions=[];
@@ -136,6 +140,28 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
      return {overlap:top<header.bottom,clear:top+parseFloat(getComputedStyle(scroller).paddingTop)>=header.bottom-1};
    });
    assert(result?.overlap&&result.clear,name+' '+JSON.stringify(result));
+   if(name==="Calendar"){
+     await click("Next period");await delay(260);
+     const date=await run(()=>document.querySelector('.calendar-day[aria-pressed=true]').ariaLabel);
+     await click("New task on selected date");await delay(380);
+     const day=await run(()=>document.querySelector('.search-detail input[type=date]').value);
+     assert.equal(await run(day=>new Date(day+'T12:00:00').toLocaleDateString(undefined,{dateStyle:"full"}),day),date);
+     await run(()=>{
+       const el=document.querySelector('.search-detail .record-title input');
+       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'Prepare the review');
+       el.dispatchEvent(new Event('input',{bubbles:true}));
+     });
+     await delay(140);await click("Save");await delay(260);
+     if(await run(()=>!!document.querySelector('.search-panel')))await click("Close details");
+     await delay(200);
+     await run(()=>[...document.querySelectorAll('.calendar-agenda button')].find(b=>b.innerText.includes('Prepare the review')).click());
+     await delay(400);
+     assert(await run(()=>document.querySelector('.search-panel[data-origin="Calendar"] .record-name').value==='Prepare the review'));
+     if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'calendar.png',(await wc.capturePage()).toPNG());
+     await click("Close details");await delay(200);
+     assert.equal(await run(()=>document.querySelector('.calendar-day[aria-pressed=true]').ariaLabel),date);
+     console.log("Home capture, Calendar creation, inline task and selected date passed.");
+   }
    if(name==="Notes"){
      for(const path of ["Work","Work/Projects","Personal","Personal/Home"]){
        const label="Folder: "+path;

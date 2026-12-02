@@ -19,6 +19,7 @@ import "./search-space.css";
 
 type Props = {
   pane?:PaneSize;
+  records:{inspectNote:(id:string)=>void;inspectTask:(id:string)=>void;createRecord:(kind:"notes"|"tasks")=>void};
   page: "home" | "search";
   library: Library;
   chat: PreviewChat;
@@ -29,7 +30,7 @@ type Props = {
   navigate: (section: "chat" | "tasks" | "notes") => void;
 };
 
-export function DesktopOverview({ pane,page, library, chat, reduced, navigate, account, openHealth, openCalendar }: Props) {
+export function DesktopOverview({ records,pane,page, library, chat, reduced, navigate, account, openHealth, openCalendar }: Props) {
   const [entry,setEntry]=useState<"lift"|"workout">();
   const [saved,setSaved]=useState("");
   const [detail,setDetail]=useState<Detail>(),[hidden,hide]=useState(false);
@@ -75,9 +76,7 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
     navigate("tasks");
   }
   function start(kind: "notes" | "tasks") {
-    if (kind === "notes") library.newNote();
-    else library.newTask();
-    navigate(kind);
+    records.createRecord(kind);
   }
   const host=document.querySelector<HTMLElement>(".desktop-columns");
   function showNote(note:Note,parent?:Detail){
@@ -97,11 +96,11 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
         <section><h2>{search ? "Tasks" : "Due by today"}</h2>
           {tasks.length ? tasks.map(t => <div key={t.id} data-node-path={search?t.noteId:undefined} className="overview-task">
             <IconButton label={(t.done ? "Reopen " : "Complete ") + t.title} onClick={() => library.toggleTask(t.id)}>{t.done ? <CheckCircle size={20}/> : <Circle size={20}/>}</IconButton>
-            <Button variant="row" onClick={() => search?showTask(t):openTask(t)}><span className="library-row-text"><strong>{t.title}</strong><small>{[library.taskScope(t), t.due ? formatDate(t.due) : "", t.time].filter(Boolean).join(" · ")}</small></span><ArrowUpRight size={15}/></Button>
+            <Button variant="row" onClick={() => search?showTask(t):records.inspectTask(t.id)}><span className="library-row-text"><strong>{t.title}</strong><small>{[library.taskScope(t), t.due ? formatDate(t.due) : "", t.time].filter(Boolean).join(" · ")}</small></span><ArrowUpRight size={15}/></Button>
           </div>) : <p>{search ? "No matching tasks." : "Nothing due today."}</p>}
         </section>
         <section><h2>{search ? "Notes" : "Pinned notes"}</h2>
-          {indexed.error ? <p role="alert">{indexed.error} <Button variant="quiet" onClick={indexed.retry}>Retry search</Button></p> : indexed.pending ? <p role="status">Searching notes…</p> : notes.length ? notes.map(n => <Button key={n.id} data-node-path={search?n.id:undefined} variant="row" onClick={() => search?showNote(n):openNote(n)}><FileText size={20}/><span className="library-row-text"><strong>{n.title}</strong><small>{n.folder || "Vault"}</small></span><ArrowUpRight size={15}/></Button>) : <p>{search ? "No matching notes." : "Your pinned notes appear here."}</p>}
+          {indexed.error ? <p role="alert">{indexed.error} <Button variant="quiet" onClick={indexed.retry}>Retry search</Button></p> : indexed.pending ? <p role="status">Searching notes…</p> : notes.length ? notes.map(n => <Button key={n.id} data-node-path={search?n.id:undefined} variant="row" onClick={() => search?showNote(n):records.inspectNote(n.id)}><FileText size={20}/><span className="library-row-text"><strong>{n.title}</strong><small>{n.folder || "Vault"}</small></span><ArrowUpRight size={15}/></Button>) : <p>{search ? "No matching notes." : "Your pinned notes appear here."}</p>}
         </section>
       </div>
       {search&&!!query&&<ConversationSearch onHit={hit=>setDetail({kind:"Conversation",hit})} query={query} account={account} chat={chat}/>}
@@ -127,7 +126,7 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
           back={()=>setDetail(detail?.kind==="Note"?detail.parent:undefined)} close={()=>{hide(true);setDetail(undefined);}}>
           {query&&rows}
         </SearchPane>:!host&&query?rows:null):rows}
-      {!search && library.prefs.recentVisits.length>0 && <section><h2>Recent notes</h2>{library.prefs.recentVisits.slice(0,6).map(v=><Button variant="row" key={v.path} onClick={()=>{library.setFolder(v.path.split("/").slice(0,-1).join("/"));void library.notes.open(v.path);navigate("notes");}}><FileText size={17}/>{library.notes.items.find(n=>n.id===v.path)?.title??v.path}</Button>)}</section>}
+      {!search && library.prefs.recentVisits.length>0 && <section><h2>Recent notes</h2>{library.prefs.recentVisits.slice(0,6).map(v=><Button variant="row" key={v.path} onClick={()=>records.inspectNote(v.path)}><FileText size={17}/>{library.notes.items.find(n=>n.id===v.path)?.title??v.path}</Button>)}</section>}
     </div>
     {!search && <ChatComposer chat={chat} full reduced={reduced} composer={input} onSend={() => navigate("chat")} onVoice={() => { navigate("chat"); chat.dispatch({type:"voice", active:true}); if (!chat.busy) chat.dispatch({type:"capture", input:"voice"}); }}/>}
   </motion.div>;
