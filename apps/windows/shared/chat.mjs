@@ -73,7 +73,7 @@ export function chatTransition(state, event) {
         }
         return [m.id,m];
       }));
-      for(const m of state.messages) { const stored=byId.get(m.id); byId.set(m.id,stored ? {...m,...stored,historical:m.historical} : m); }
+      for(const m of state.messages) { const stored=byId.get(m.id); byId.set(m.id,stored ? {...m,...stored,historical:m.historical && stored.historical} : m); }
       return {...state,request:state.request+(notify?1:0),messages:[...byId.values()].sort(compare)};
     }
     case "native-clear-partial": return {...state,messages:state.messages.filter(m=>m.id!=="streaming")};
@@ -83,8 +83,11 @@ export function chatTransition(state, event) {
     }
     case "native-message": {
       const message=event.message;
-      const messages=state.messages.filter(m=>m.id!==message.id && m.id!=="streaming");
-      return {...state,messages:[...messages,message],...(event.continuing?{phase:"thinking"}:message.role==="user"?{phase:"thinking",request:state.request+1}:{phase:"idle"})};
+      // Replay can arrive after history has already supplied later steers
+      // or hydrated attachments and receipts on the same row.
+      const clean=chatTransition(state,{type:"native-clear-partial"});
+      const merged=chatTransition(clean,{type:"native-history",messages:[message],sync:false});
+      return {...merged,...(event.continuing?{phase:"thinking"}:message.role==="user"?{phase:"thinking",request:state.request+1}:{phase:"idle"})};
     }
     case "native-delta": {
       const prior=state.messages.find(m=>m.id==="streaming");

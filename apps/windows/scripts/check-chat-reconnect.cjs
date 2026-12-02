@@ -27,7 +27,9 @@ const check = async()=>{
      if(op==="history"){
        reads++;
        if(!online)throw Error("Error invoking remote method 'owner:workspace': Error: Jarvis could not reach the server.");
-       return {messages:messages.slice(-input.limit),nextCursor:null};
+       const eligible=messages.filter(m=>!input.before||Number(m.id)<Number(input.before));
+       const page=eligible.slice(-input.limit);
+       return {messages:page,nextCursor:eligible.length>input.limit?page[0].id:null};
      }
      throw Error(op);
    },
@@ -76,7 +78,11 @@ const check = async()=>{
  event({name:"done",turnId:"10",data:add("Final reply","jarvis")});
  await until(()=>!chat.busy&&chat.state.messages.map(m=>m.id).join()==="10,11,12,13,14");
  if(sent||chat.state.draft!=="Late instruction")throw Error("Unsafe late steer");
- return 'Reconnect, incoming turn, local and remote steering, continued reply and late draft retention passed.';
+ for(let i=0;i<117;i++)add('Other client '+i,i%2?'dan':'jarvis');
+ feed({type:"ready"});
+ await until(()=>chat.state.messages.length===122);
+ if(chat.state.messages.some((m,i)=>m.id!==String(10+i)))throw Error("Gap or duplicate after sleep");
+ return 'Multi-page catch-up, reconnect, incoming turn, local and remote steering, continued reply and late draft retention passed.';
 };
 app.whenReady().then(async () => {
     const window = new BrowserWindow({

@@ -42,6 +42,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const shared=useSharedDraft(owner,renderDraft);
   const sharedRef=useRef(shared);sharedRef.current=shared;
   const loaded=useRef(false), reading=useRef(false), again=useRef(false);
+  const checkpoint=useRef<string|null>(null);
   const conversation=useRef(state);
   conversation.current=state;
   async function history(before?:string){
@@ -51,12 +52,28 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     reading.current=true;
     if(before)setCursorBusy(true);
     try{
-      const data=await api.workspace<{messages:OwnerMessage[];nextCursor:string|null}>("history",{limit:50,before});
-      if(activeOwner.current!==generation)return;
-      setHistoryError("");
       const sync=!before&&loaded.current;
-      reduce({type:"native-history",sync,messages:data.messages.map(m=>message(m,true))});
-      if(!sync)setNext(data.nextCursor);
+      const previous=checkpoint.current;
+      const rows:OwnerMessage[]=[];
+      let cursor=before, newest:string|null=null;
+      // SSE may already have supplied the newest row. Only a complete
+      // persisted page proves we have all intervening messages.
+      for(;;){
+        const data=await api.workspace<{messages:OwnerMessage[];nextCursor:string|null}>("history",{limit:50,before:cursor});
+        if(activeOwner.current!==generation)return;
+        newest ??= data.messages.at(-1)?.id ?? null;
+        rows.push(...data.messages);
+        if(!sync || !data.nextCursor){
+          setNext(data.nextCursor);
+          break;
+        }
+        if(previous && BigInt(data.nextCursor)<=BigInt(previous))break;
+        if(cursor && BigInt(data.nextCursor)>=BigInt(cursor))throw Error("Chat history did not advance. Try reconnecting.");
+        cursor=data.nextCursor;
+      }
+      if(!before)checkpoint.current=newest;
+      setHistoryError("");
+      reduce({type:"native-history",sync,messages:rows.map(m=>message(m,true))});
       loaded.current=true;
     }catch(e){if(activeOwner.current===generation)setHistoryError(e instanceof Error?e.message:"Could not load history.");}
     finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);
@@ -64,7 +81,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   }
   useEffect(()=>{
     if(!api)return;
-    again.current=loaded.current=reading.current=false;turn.current=null;
+    again.current=loaded.current=reading.current=false;turn.current=null;checkpoint.current=null;
     reduce({type:"native-reset"});setTools([]);setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
     if(!owner)return;
     let active=true;
@@ -147,7 +164,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
           const data=await api.workspace<{messages:OwnerMessage[]}>("history",{limit:1});
           if(!active)return;
           const newest=data.messages[0];
-          if(!loaded.current||failures||newest&&!conversation.current.messages.some((m:{id:string})=>m.id===newest.id)){
+          if(!loaded.current||failures||newest&&checkpoint.current!==newest.id){
             attach ||= newest?.role==="dan";
             sync();
           }

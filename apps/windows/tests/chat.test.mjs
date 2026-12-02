@@ -8,6 +8,17 @@ import {
   visibleReplyRows,
 } from "../shared/chat.mjs";
 
+test("a replayed request retains its files and position before an incoming steer",()=>{
+  const root={id:"3",role:"user",text:"Read",at:"2026-12-02T08:00:00Z"};
+  const steer={...root,id:"4",text:"Summarize"};
+  let state=step(initialChat,{type:"native-reset"});
+  state=step(state,{type:"native-history",messages:[{...root,attachments:[{id:"a"}]},steer]});
+  state=step(state,{type:"native-delta",text:"Partial",at:root.at});
+  state=step(state,{type:"native-message",message:root});
+  assert.deepEqual(state.messages.map(m=>m.id),["3","4"]);
+  assert.equal(state.messages[0].attachments[0].id,"a");
+});
+
 test("collapsed replies keep the newest three in order without dropping history while waiting", () => {
   let state = initialChat;
   for (let turn = 1; turn <= 3; turn++) {

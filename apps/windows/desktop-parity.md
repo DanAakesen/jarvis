@@ -8,6 +8,7 @@ Two independent Windows transports attached to the same local backend turn
 over HTTP. Either could start, the other could steer, and both received the
 continuation and final answer. The isolated Electron check covers incoming
 messages, missed broadcasts, reconnect and late steering without resubmission.
+It recovered 117 intervening messages across three pages in order, once each.
 Production iPhone-to-Windows steering still needs device verification.
 
 The signed-in portable bundle read the live owner session, Appearance, Notes
