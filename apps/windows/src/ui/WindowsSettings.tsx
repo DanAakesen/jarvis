@@ -24,7 +24,7 @@ export function WindowsSettings(){
   return <div>
     {error&&<p role="alert">{error}</p>}
     <fieldset className="settings-fields">
-      {([["solid","Reduce transparency"],["reduceMotion","Reduce motion"],["notifications","Notify me about replies and approvals while Jarvis is running"]] as const).map(([key,label])=>
+      {([["solid","Reduce transparency"],["reduceMotion","Reduce motion"],["notifications","Notify me about replies, approvals and activity while Jarvis is running"]] as const).map(([key,label])=>
         <label className="settings-toggle" key={key}>{label}<input type="checkbox" checked={settings[key]} onChange={e=>change({[key]:e.target.checked})}/></label>)}
     </fieldset>
     <h3>Voice and camera</h3>

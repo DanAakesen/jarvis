@@ -85,7 +85,7 @@ export default function FullChatApp({
       case "settings": return <DesktopSettings key={account??"guest"} controller={appearance} openAppearance={()=>openDestination("appearance")}/>;
       case "appearance": return <AppearanceView controller={appearance}/>;
 
-      case "factory": return <DesktopFactory key={account??"preview"} account={account}/>;
+      case "factory": return <DesktopFactory key={account??"preview"} account={account} incoming={attention.factory} consume={attention.setFactory}/>;
       case "health": return <DesktopHealth initial={healthRoute} key={account??"preview"} account={account} notes={library.notes.items} open={openGraphNote}/>;
       case "usage": return <DesktopUsage account={account}/>;
       case "status": return <DesktopStatus account={account}/>;

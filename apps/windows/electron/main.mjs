@@ -220,11 +220,11 @@ else {
       });
       const alerts=new Map();
       ipcMain.on("app:notify",(event,kind,id)=>{
-        if(!owns(event)||!["reply","approval","clear"].includes(kind))return;
+        if(!owns(event)||!["reply","approval","activity","clear"].includes(kind))return;
         if(kind==="clear"){for(const toast of alerts.values())toast.close();alerts.clear();return;}
         if(typeof id!=="string"||!id||id.length>256||!Notification.isSupported()||win.isFocused())return;
         alerts.get(kind)?.close();
-        const toast=new Notification({title:"Jarvis",body:kind==="reply"?"New reply":"A request needs your approval",silent:true,icon:resolve(root,"public/jarvis.ico")});
+        const toast=new Notification({title:"Jarvis",body:kind==="reply"?"New reply":kind==="activity"?"New activity":"A request needs your approval",silent:true,icon:resolve(root,"public/jarvis.ico")});
         alerts.set(kind,toast);
         toast.once("click",()=>{
           if(win.isDestroyed()||alerts.get(kind)!==toast)return;

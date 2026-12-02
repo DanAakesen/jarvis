@@ -124,6 +124,17 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
  }
  await click('Factory');await delay(500);
  assert(await run(()=>document.querySelector('.factory-lane').dataset.stage==='backlog'));
+ await click('Activity');await delay(420);
+ if(process.env.JARVIS_ACTIVITY_PREVIEW){
+   const rect=await run(()=>{const {x,y,width,height}=document.querySelector('dialog.attention-sheet').getBoundingClientRect();return {x:Math.floor(x),y:Math.floor(y),width:Math.ceil(width),height:Math.ceil(height)};});
+   require('node:fs').writeFileSync(process.env.JARVIS_ACTIVITY_PREVIEW,(await wc.capturePage(rect)).toPNG());
+ }
+ await click('Open Factory task Polish the calendar transition');await delay(600);
+ assert(await run(()=>!!document.querySelector('[data-factory-task="32"]')&&!document.querySelector('dialog[open]')));
+ await click('Home');await delay(450);await click('Activity');await delay(360);
+ await click('Open Factory task Restore keyboard focus');await delay(730);
+ assert(await run(()=>!!document.querySelector('[data-factory-task="31"]')));
+ console.log('Activity opened both linked and running tasks.');
  console.log('Home overlap, single/double caption toggle, graph motion, Backlog passed.');
  clearTimeout(deadline);app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

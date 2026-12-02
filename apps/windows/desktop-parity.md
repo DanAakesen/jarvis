@@ -64,6 +64,11 @@ exercised lift creation from Home, correction, removal, calendar drag and save,
 graph zoom and reset, and a period-preserving Home drill-down. Native browser
 checks used two local test pages.
 
+The packaged Activity sheet opened both running and linked Factory tasks by ID.
+With Vite running, `npx electron scripts/check-activity.cjs` checks selection
+by activity ID and expiry. The local notification preference includes generic
+activity alerts, coalesced to the newest item after the initial snapshot.
+
 Outstanding production checks include cross-device writes and conflicts, remote
 notification activation, simultaneous browser clients, hosted tool execution,
 a real spoken call, physical dictation, camera, screen sharing and attachment

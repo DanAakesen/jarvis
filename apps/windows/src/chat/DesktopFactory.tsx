@@ -98,7 +98,7 @@ function ReleaseView({account,project,onOpen}:ProjectProps) {
   </div>}</>;
 }
 
-export function DesktopFactory({account}:{account:string|null}) {
+export function DesktopFactory({account,incoming,consume}:{account:string|null;incoming?:FactoryLocation;consume?:(value:undefined)=>void}) {
   const projects=useWorkspaceRead(account,"factoryProjects",{},sampleProjects,validProjects);
   const [selected,setSelected]=useState(""),[view,setView]=useState<View>("Board"),[detail,setDetail]=useState(""),[creating,setCreating]=useState(false);
   const project=projects.data?.find(p=>p.id===selected)??projects.data?.[0];
@@ -113,6 +113,11 @@ export function DesktopFactory({account}:{account:string|null}) {
     window.addEventListener("jarvis-factory-target",open);
     return ()=>window.removeEventListener("jarvis-factory-target",open);
   },[projects.data,creating]);
+  useLayoutEffect(()=>{
+    if(!incoming||creating||!projects.data?.some(p=>p.id===incoming.projectId))return;
+    setTarget(incoming);setSelected(incoming.projectId);
+    setView("Tasks");setDetail(incoming.taskId??"");consume?.(undefined);
+  },[incoming,projects.data,creating,consume]);
   useEffect(()=>{window.dispatchEvent(new Event("jarvis-factory-visible"));},[detail,view,creating,selected]);
   return <div className="factory-page" data-factory-project={project?.id} data-command={target?.commandId} data-creating={creating?"yes":undefined}><FactoryReadStatus read={projects}/>{projects.data&&!project&&<p>No projects available.</p>}{project&&<>
     <div className="factory-mast"><div><GitBranch aria-hidden size={18}/><span>{project.repo}</span></div>

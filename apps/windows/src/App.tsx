@@ -593,12 +593,13 @@ export function App() {
     library.suggestTask(item.title,item.dueAt,scope);
     openDestination("tasks");
     return true;
-  });
+  },()=>openDestination("factory"));
   const panelTabs = usePanelTabs(workspace, account);
   const last=chat.state.messages.at(-1);
   const replyId=last?.role==="assistant"&&!last.historical&&last.id!=="streaming"?last.id:null;
   const [replyTarget,setReplyTarget]=useState<string|null>(null);
   useEffect(()=>setReplyTarget(null),[account]);
+  const seenActivity=useRef<string|null>(null);
   const approvalId=attention.pending.at(-1)?.id;
   useEffect(()=>{
     const api=window.jarvisWindow;
@@ -609,8 +610,21 @@ export function App() {
   useEffect(()=>{
     if(account&&device.notifications&&approvalId)window.jarvisWindow?.notify("approval",approvalId);
   },[approvalId,device.notifications,account]);
+  useEffect(()=>{seenActivity.current=null;},[account,device.notifications]);
+  useEffect(()=>{
+    if(!account||!device.notifications||!attention.data)return;
+    const previous=seenActivity.current;
+    const newest=attention.data.items.reduce((max,item)=>
+      /^[1-9]\d{0,18}$/.test(item.id)&&BigInt(item.id)>BigInt(max)?item.id:max,previous??"0");
+    seenActivity.current=newest;
+    if(previous!==null&&previous!==newest)window.jarvisWindow?.notify("activity",newest);
+  },[account,device.notifications,attention.data]);
   useEffect(()=>window.jarvisWindow?.onNotificationOpen(({kind,id})=>{
     if(!account)return;
+    if(kind==="activity"){
+      if(!fullApp)openChat();
+      attention.setTarget("activity:"+id);return;
+    }
     if(fullApp)openDestination("chat");else openChat();
     if(kind==="approval")attention.setTarget(id);
     else setReplyTarget(id);
