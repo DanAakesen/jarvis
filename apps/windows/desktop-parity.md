@@ -10,6 +10,13 @@ covered three widget tabs and twelve desktop destinations. The server negotiated
 Windows turn origins. Health queries checked response shapes, including workout
 heart-rate minutes.
 
+The packaged widget passed sample creation and inline editing for notes and tasks
+and a sample Chat exchange. Isolated backend tests covered conflicting edits,
+pinned note moves, task completion and reopening, preference retries, and draft
+conflicts across two simulated clients. Unsaved note and task edits survive
+navigation in memory until sign-out or exit. Live writes across devices remain
+unverified.
+
 In isolated Electron runs, synthetic audio passed capture, mute, resume and
 playback. A simulated camera opened and stopped in the widget. Sample records
 exercised lift creation from Home, correction, removal, calendar drag and save,

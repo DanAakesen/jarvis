@@ -108,19 +108,35 @@ function useCollection<T extends { id: string; title: string }>(
   const [anchor, setAnchor] = useState<T | null>(null);
   const [draft, setDraft] = useState<T | null>(null);
   const [query, setQuery] = useState("");
+  // Keep the version the owner actually edited, even if a later refresh
+  // replaces the row or changes its identity. Drafts stay in memory.
+  const edits = useRef(new Map<string,{anchor:T|null;draft:T}>());
+  const current = useRef<string|undefined>(undefined);
   const rows = anchor
-    ? items.map((item) => (item.id === anchor.id ? anchor : item))
+    ? items.some(item=>item.id===anchor.id)
+      ? items.map(item=>item.id===anchor.id?anchor:item)
+      : [anchor,...items]
     : items;
 
   function show(item: T | null, existing: boolean) {
-    setAnchor(existing ? item : null);
-    setDraft(item);
+    current.current=item?.id;
+    const saved=item && edits.current.get(item.id);
+    setAnchor(saved ? saved.anchor : existing ? item : null);
+    setDraft(saved ? saved.draft : item);
   }
   function open(id: string) {
-    const item = items.find((entry) => entry.id === id);
+    const item = edits.current.get(id)?.draft ?? items.find((entry) => entry.id === id);
     if (item) show(item, true);
   }
   function change(next: T) {
+    if(current.current!==next.id)return;
+    if(remote){
+      const changed=anchor
+        ? Object.entries(next).some(([key,value])=>Reflect.get(anchor,key)!==value)
+        : next.title.trim() || ("body" in next && next.body);
+      if(changed)edits.current.set(next.id,{anchor,draft:next});
+      else edits.current.delete(next.id);
+    }
     setDraft(next);
     if (!anchor || remote) return;
     const item = { ...next, title: next.title.trim() || anchor.title };
@@ -147,6 +163,16 @@ function useCollection<T extends { id: string; title: string }>(
     items,
     rows,
     setItems,
+    edits: edits.current,
+    selected: () => current.current,
+    discard() {
+      if(draft)edits.current.delete(draft.id);
+      close();
+    },
+    reset() {
+      edits.current.clear();
+      close();
+    },
     anchor,
     draft,
     show,
@@ -169,7 +195,7 @@ export function useLibrary(account: string | null) {
   const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote);
   const localTasks = useCollection<Task>(remote ? [] : sampleTasks,remote);
   const [orders,setOrders]=useState<Record<string,string[]>>({});
-  const [noteConflict,setConflict]=useState<{path:string;sha:string|null;content:string|null;message:string}|null>(null);
+  const [noteConflict,setConflict]=useState<{id:string;path:string;sha:string|null;content:string|null;message:string}|null>(null);
   const [directories,setDirectories]=useState<string[]>(remote?[]:folders);
   const [error,setError]=useState("");
   const [saving,setSaving]=useState(false);
@@ -215,7 +241,7 @@ export function useLibrary(account: string | null) {
     if(!api) return;
     let active=true;
     setLoading(!!account);setError("");
-    if(!account){setOrders({});setConflict(null);localNotes.setItems([]);localTasks.setItems([]);setDirectories([]);setPrefs(defaultPreferences);setNoteHistory([]);localNotes.close();localTasks.close();return;}
+    if(!account){setOrders({});setConflict(null);localNotes.setItems([]);localTasks.setItems([]);setDirectories([]);setPrefs(defaultPreferences);setNoteHistory([]);localNotes.reset();localTasks.reset();return;}
     async function readLibrary(){
       const get=api!.workspace;
       const loadNotes=async()=>{
@@ -236,6 +262,10 @@ export function useLibrary(account: string | null) {
     setConflict(null);
     if(!api){localNotes.open(id);setPrefs(prev=>({...prev,recentVisits:[{path:id,openedAt:new Date().toISOString()},...prev.recentVisits.filter(v=>v.path!==id)].slice(0,50)}));return;}
     const attempt=++opening.current;
+    if(localNotes.edits.has(id)){
+      localNotes.open(id);
+      return;
+    }
     try{
       const data=await api.workspace<{path:string;content:string;sha:string}>("note",{path:id});
       if(attempt!==opening.current)return;
@@ -249,7 +279,16 @@ export function useLibrary(account: string | null) {
   async function write(run:()=>Promise<void>){
     if(lock.current)return;
     lock.current=true;setSaving(true);setError("");
-    try{await run();}catch(e){setError(e instanceof Error?e.message:"Could not confirm the save.");}
+    const owner=generation.current;
+    try{await run();}
+    catch(e){
+      if(owner!==generation.current)return;
+      const message=e instanceof Error?e.message:"Could not confirm the save.";
+      if(/HTTP 409/.test(message)){
+        refresh();
+        setError("This record changed on another device. Your edits are still here.");
+      }else setError(message);
+    }
     finally{lock.current=false;setSaving(false);}
   }
   function saveNote(){
@@ -257,22 +296,30 @@ export function useLibrary(account: string | null) {
     const note=localNotes.draft;if(!note?.title.trim())return;
     const run=generation.current;
     void write(async()=>{
+      const attempt=opening.current;
       const previous=localNotes.anchor;
-      const content=previous?.parts?editedMarkdown(previous.parts,note.title,note.body):"# "+note.title.trim()+"\n\n"+note.body;
+      const content=note.parts?editedMarkdown(note.parts,note.title,note.body):"# "+note.title.trim()+"\n\n"+note.body;
       const path=previous?.id??createNotePath(note.folder,note.title);
       const moved=previous && previous.folder!==note.folder;
       const destination=moved?[note.folder,path.split("/").at(-1)].filter(Boolean).join("/"):undefined;
       const receipt=await api.workspace<{path:string;commit:string}|{conflict:{currentSha:string|null;content:string|null;error:string}}>(previous?"saveNote":"createNote",{path,content,...(previous?{sha:previous.sha}:{}),...(destination?{destination}:{})});
       if(run!==generation.current)return;
-      if("conflict" in receipt){setConflict({path,sha:receipt.conflict.currentSha,content:receipt.conflict.content,message:receipt.conflict.error});return;}
+      if("conflict" in receipt){setConflict({id:note.id,path,sha:receipt.conflict.currentSha,content:receipt.conflict.content,message:receipt.conflict.error});return;}
       setConflict(null);
       if(!receipt.commit)throw new Error("No commit receipt was returned. Refresh to check the note.");
-      localNotes.close();localNotes.setQuery("");refresh();await openNote(receipt.path);
+      localNotes.edits.delete(note.id);
+      refresh();
+      if(localNotes.selected()===note.id&&attempt===opening.current){
+        localNotes.close();localNotes.setQuery("");await openNote(receipt.path);
+      }
     });
   }
   function stageConflictCopy(){
     const draft=localNotes.draft;if(!draft)return;
-    localNotes.show({...draft,id:crypto.randomUUID(),title:draft.title+" (copy)",parts:undefined,sha:undefined},false);setConflict(null);
+    const copy={...draft,id:crypto.randomUUID(),title:draft.title+" (copy)",sha:undefined};
+    localNotes.edits.delete(draft.id);
+    localNotes.edits.set(copy.id,{anchor:null,draft:copy});
+    localNotes.show(copy,false);setConflict(null);
   }
   async function createFolder(parent:string,name:string){
     const run=generation.current;
@@ -294,11 +341,11 @@ export function useLibrary(account: string | null) {
     return write(async()=>{
       if(kind==="note"&&note){
         if(api)await api.workspace("deleteNote",{path:note.id,sha:note.sha});
-        localNotes.setItems(rows=>rows.filter(n=>n.id!==note.id));localNotes.close();setConflict(null);
+        localNotes.edits.delete(note.id);localNotes.setItems(rows=>rows.filter(n=>n.id!==note.id));if(localNotes.selected()===note.id)localNotes.close();setConflict(null);
         if(!api)localTasks.setItems(rows=>rows.filter(t=>t.noteId!==note.id));
       }else if(kind==="task"&&task){
         if(api)await api.workspace("deleteTask",{path:task.noteId,line:task.line,text:task.title,version:task.version});
-        localTasks.setItems(rows=>rows.filter(t=>t.id!==task.id));localTasks.close();
+        localTasks.edits.delete(task.id);localTasks.setItems(rows=>rows.filter(t=>t.id!==task.id));if(localTasks.selected()===task.id)localTasks.close();
       }
       refresh();
     });
@@ -315,7 +362,9 @@ export function useLibrary(account: string | null) {
       const receipt=await api.workspace<{id:string;version:string}>(previous?"saveTask":"createTask",body);
       if(run!==generation.current)return;
       if(!receipt.id||!receipt.version)throw new Error("No task receipt was returned. Refresh to check the task.");
-      localTasks.close();refresh();
+      localTasks.edits.delete(task.id);
+      if(localTasks.selected()===task.id)localTasks.close();
+      refresh();
     });
   }
   const notes={...localNotes,rows:remote?localNotes.rows.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.rows,items:remote?localNotes.items.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.items,open:openNote,create:saveNote};
@@ -404,8 +453,18 @@ export function useLibrary(account: string | null) {
     if(remote){void preference({op:pinned?"unpinTask":"pinTask",id});return;}
     setPrefs(p=>({...p,pinnedTaskIds:pinned?p.pinnedTaskIds.filter(key=>key!==id):[id,...p.pinnedTaskIds.filter(key=>key!==id)]}));
   }
+  function copyTask(){
+    const draft=tasks.draft;
+    if(!draft)return;
+    const copy={...draft,id:crypto.randomUUID(),done:false,version:undefined,line:undefined};
+    tasks.edits.delete(draft.id);
+    tasks.edits.set(copy.id,{anchor:null,draft:copy});
+    tasks.show(copy,false);
+    setError("");
+  }
   function toggleTask(id: string) {
-    if(api){const task=tasks.items.find(t=>t.id===id);if(!task)return;void write(async()=>{await api.workspace("completeTask",{path:task.noteId,line:task.line,text:task.title,version:task.version,done:!task.done});if(tasks.draft?.id===id)tasks.close();refresh();});return;}
+    if(api&&localTasks.edits.has(id)){setError("Save or discard the task changes before marking it complete or reopening it.");return;}
+    if(api){const task=tasks.items.find(t=>t.id===id);if(!task)return;void write(async()=>{await api.workspace("completeTask",{path:task.noteId,line:task.line,text:task.title,version:task.version,done:!task.done});if(tasks.selected()===id)tasks.close();refresh();});return;}
     setPrefs(p=>({...p,pinnedTaskIds:p.pinnedTaskIds.filter(key=>key!==id)}));
     tasks.setItems((list) =>
       list.map((t) => (t.id === id ? { ...t, done: !t.done } : t)),
@@ -422,7 +481,7 @@ export function useLibrary(account: string | null) {
     newNote,
     newTask,suggestTask,
     taskScope,
-    toggleTask, togglePreviewNotePin, pinTask, taskPinned, taskPinId,
+    copyTask,toggleTask, togglePreviewNotePin, pinTask, taskPinned, taskPinId,
     openSource,
     backFromNote,
   };

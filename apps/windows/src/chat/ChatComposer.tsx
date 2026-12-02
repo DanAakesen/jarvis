@@ -52,7 +52,7 @@ export function ChatComposer({
   const plus = useRef<HTMLButtonElement>(null);
   const dictating = state.input === "dictation";
   const text = dictating
-    ? [state.draft, state.transcript].filter(Boolean).join(" ").slice(0, 4000)
+    ? [state.draft, state.transcript].filter(Boolean).join(" ").slice(0, chat.live ? undefined : 4000)
     : state.draft;
   const slot = busy && !(chat.live && text.trim()) ? "stop" : text.trim() ? "send" : "voice";
   const focusComposer = useCallback(
@@ -103,6 +103,7 @@ export function ChatComposer({
     return () => window.removeEventListener("pointerdown", outside);
   }, [more]);
   const send = () => {
+    if(dictating){dispatch({type:"finish-dictation"});return;}
     if ((busy && !chat.live) || !text.trim()) return;
     if(visual.starting)return;
     try{
@@ -302,7 +303,7 @@ export function ChatComposer({
                   ? "Send message"
                   : (chat.live ? "Start voice" : "Start voice preview")
             }
-            disabled={dictating && slot === "voice"}
+            disabled={dictating && slot !== "stop"}
             onClick={
               slot === "stop"
                 ? () => dispatch({ type: "stop" })

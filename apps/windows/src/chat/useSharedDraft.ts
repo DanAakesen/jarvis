@@ -4,6 +4,7 @@ type Draft={text:string;revision:number};
 type Response=Draft|{conflict:Draft};
 export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
   const local=useRef(""), baseline=useRef<Draft|null>(null), collision=useRef<Draft|null>(null);
+  const consumed=useRef<number|null>(null);
   const [conflict,setConflict]=useState<Draft|null>(null),[error,setError]=useState("");
   const life=useRef(0),queue=useRef<Promise<unknown>>(Promise.resolve()),timer=useRef(0);
   const api=window.jarvisWindow;
@@ -11,6 +12,15 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
   function adopt(draft:Draft){baseline.current=draft;local.current=draft.text;render(draft.text);showConflict(null);}
   function reconcile(remote:Draft) {
     const base=baseline.current;
+    if(consumed.current!==null&&remote.revision===consumed.current+1&&remote.text===""){
+      // The server consumed our submission. Typing the next message while
+      // acceptance was in flight must survive that revision change.
+      consumed.current=null;
+      baseline.current=remote;
+      showConflict(null);
+      return;
+    }
+    if(consumed.current!==null&&remote.revision>consumed.current)consumed.current=null;
     if(local.current===remote.text || (base? local.current===base.text : !local.current)) adopt(remote);
     else if(!base && !remote.text) baseline.current=remote;
     else if(!base || remote.revision!==base.revision)showConflict(remote);
@@ -28,6 +38,9 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
       const remote=await api.workspace<Draft>("draft");
       if(generation===life.current){reconcile(remote);setError("");}
     });
+    if(generation===life.current&&!collision.current&&baseline.current&&local.current!==baseline.current.text){
+      await flush();
+    }
   }
   async function flush():Promise<Draft|undefined>{
     if(!owner||!api)return;
@@ -42,6 +55,7 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
       const base=baseline.current;
       if(!base || collision.current)throw new Error("Choose which draft to keep before sending.");
       const text=local.current;
+      if(text.length>20000)throw new Error("Shorten the draft to 20,000 characters to sync or send. Your full text is still here.");
       if(base.text===text)return base;
       const result=await api.workspace<Response>("writeDraft",{text,expectedRevision:base.revision});
       if(generation!==life.current)return;
@@ -64,6 +78,7 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
     setError("");
   }
   function accepted(text:string){
+    consumed.current=baseline.current?.text===text?baseline.current.revision:null;
     if(local.current===text){local.current="";render("");}
     // Reload the revision advanced by accepted send/steer. A concurrent edit remains server-owned.
     if(baseline.current)baseline.current={...baseline.current,text:local.current===""?"":baseline.current.text};
@@ -72,7 +87,7 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
   const fetchRef=useRef(fetchNow);fetchRef.current=fetchNow;
   const refresh=useCallback(()=>void fetchRef.current().catch(e=>setError(e.message)),[]);
   useEffect(()=>{
-    life.current++;baseline.current=null;local.current="";showConflict(null);setError("");
+    life.current++;baseline.current=null;consumed.current=null;local.current="";showConflict(null);setError("");
     if(!api)return;
     render("");
     if(!owner)return;

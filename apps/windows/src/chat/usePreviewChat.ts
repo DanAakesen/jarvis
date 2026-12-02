@@ -106,7 +106,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(type==="final"||type==="error"){
         dictation.current=null;finishingDictation.current=false;
         reduce({type:"cancel-capture"});
-        if(type==="final")sharedRef.current.edit([draftNow.current,text].filter(Boolean).join(" ").slice(0,4000));
+        if(type==="final")sharedRef.current.edit([draftNow.current,text].filter(Boolean).join(" "));
         else setError(text||"Windows could not finish dictation.");
       }
     });

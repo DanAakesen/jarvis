@@ -106,6 +106,7 @@ function RecordFields({
   return (
     <form
       ref={form}
+      inert={saving||undefined}
       className={existing ? "inline-record" : "library-view"}
       aria-label={existing ? record.title || label : `New ${kind}`}
       onSubmit={(event) => {
@@ -237,7 +238,7 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
         existing={existing}
         changeTitle={(title) => notes.change({ ...note, title })}
         finishTitle={notes.finishTitle}
-        close={existing ? library.backFromNote : notes.close}
+        close={existing ? library.backFromNote : notes.discard}
         create={() => {
           setFolder(note.folder);
           notes.create();
@@ -253,7 +254,8 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
           </IconButton></>
         }
       >
-        {library.noteConflict&&<div className="library-conflict" role="alert"><p>{library.noteConflict.message}</p><details><summary>Current server copy</summary><pre>{library.noteConflict.content??"The note is unavailable."}</pre></details><Button variant="quiet" onClick={library.stageConflictCopy}>Keep my edits as a new note</Button></div>}
+        {existing&&notes.edits.has(note.id)&&<Button variant="quiet" onClick={()=>{notes.discard();library.refresh();}}>Discard changes</Button>}
+        {library.noteConflict?.id===note.id&&<div className="library-conflict" role="alert"><p>{library.noteConflict.message}</p><details><summary>Current server copy</summary><pre>{library.noteConflict.content??"The note is unavailable."}</pre></details><Button variant="quiet" onClick={library.stageConflictCopy}>Keep my edits as a new note</Button></div>}
         <SelectField
           label="Folder"
           value={note.folder}
@@ -323,6 +325,13 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
         />
       )}
       <div className="library-scroll">
+        {[...notes.edits.keys()].some(id=>id!==draft?.id)&&<Group title="Unsaved changes">
+          {[...notes.edits.values()].filter(e=>e.draft.id!==draft?.id).map(e=>
+            <Button variant="row" key={e.draft.id} onClick={()=>{
+              setFolder(e.anchor?.folder??e.draft.folder);notes.setQuery("");void notes.open(e.draft.id);
+            }}>{e.draft.title||"Untitled note"}</Button>)}
+        </Group>}
+        {!full&&draft&&anchor&&![...(search?[]:pinned),...displayed].some(n=>n.id===anchor.id)&&fields(draft,true)}
         {!search && !!pinned.length && (
           <Group title="Pinned">{pinned.map(noteRow)}</Group>
         )}
@@ -400,6 +409,7 @@ export function TasksView({
   const sourceName = (id: string) =>
     notes.items.find((n) => n.id === id)?.title ?? "Vault";
   function fields(task: Task, existing: boolean) {
+    const stale=existing&&library.remote&&!tasks.items.some(t=>t.id===task.id&&t.version===anchor?.version);
     return (
       <RecordFields
         key={task.id}
@@ -410,7 +420,7 @@ export function TasksView({
         existing={existing}
         changeTitle={(title) => tasks.change({ ...task, title })}
         finishTitle={tasks.finishTitle}
-        close={tasks.close}
+        close={existing?tasks.close:tasks.discard}
         create={() => {
           if (scope !== "All") setScope(taskScope(task));
           tasks.create();
@@ -428,6 +438,9 @@ export function TasksView({
         </>}
       >
         <div className="source-field">
+          {existing&&tasks.edits.has(task.id)&&<Button variant="quiet" onClick={()=>{tasks.discard();library.refresh();}}>Discard changes</Button>}
+          {stale&&<div className="library-conflict" role="alert"><p>The original task changed or was removed.</p>
+            <Button variant="quiet" onClick={library.copyTask}>Keep as a new task</Button></div>}
           {library.remote ? <SelectField label="Scope" value={task.scope??"Personal"} onChange={value=>tasks.change({...task,scope:value as "Work"|"Personal"})}><option>Personal</option><option>Work</option></SelectField> : <SelectField
             label="Source note"
             value={task.noteId}
@@ -531,6 +544,13 @@ export function TasksView({
         ))}
       </div>
       <div className="library-scroll">
+        {[...tasks.edits.keys()].some(id=>id!==draft?.id)&&<Group title="Unsaved changes">
+          {[...tasks.edits.values()].filter(e=>e.draft.id!==draft?.id).map(e=>
+            <Button variant="row" key={e.draft.id} onClick={()=>{
+              setScope("All");tasks.setQuery("");tasks.open(e.draft.id);
+            }}>{e.draft.title||"Untitled task"}</Button>)}
+        </Group>}
+        {!full&&draft&&anchor&&!filtered.some(t=>t.id===anchor.id)&&fields(draft,true)}
         {(["Pinned", ...groupNames] as const).map((name) => {
           const rows = filtered.filter(t => library.taskPinned(t) ? name==="Pinned" : groupOf(t,today)===name);
           if(name==="Pinned")rows.sort((a,b)=>library.prefs.pinnedTaskIds.indexOf(library.taskPinId(a))-library.prefs.pinnedTaskIds.indexOf(library.taskPinId(b)));
