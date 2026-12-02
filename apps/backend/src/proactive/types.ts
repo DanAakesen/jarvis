@@ -40,7 +40,7 @@ export type Item = {
   relatedCategories?: FindingCategory[];
   urgency: 'time_critical' | 'normal' | 'fyi';
   dueAt: string | null;
-  evidence: { source: SourceId; label: string; observedAt: string }[];
+  evidence: { source: SourceId; label: string; observedAt: string; task?: {path:string; version:string} }[];
   state: 'new' | 'seen' | 'dismissed' | 'snoozed';
   snoozedUntil: string | null;
   feedback: 'useful' | 'wrong' | null;
