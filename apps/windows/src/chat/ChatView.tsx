@@ -1,4 +1,5 @@
 import { SentAttachment } from "./SentAttachment";
+import {CopyAction} from "../ui/CopyAction";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatResultSlot } from "./ChatResultSlot";
 import { ToolActivity, placeTools, type ActivityMessage } from "./ToolActivity";
@@ -297,6 +298,7 @@ export function ChatView({
                           : chat.live ? "Jarvis" : "Jarvis, sample reply"}
                         :{" "}
                       </span>
+                      {message.role==="assistant"&&!!message.text&&<CopyAction label="reply" value={()=>message.text}/>}
                       {!!message.attachments?.length&&<div className="sent-files">{message.attachments.map(f=><SentAttachment file={f} key={f.id}/>)}</div>}
                       {message.historical && !chat.live ? (
                         <>

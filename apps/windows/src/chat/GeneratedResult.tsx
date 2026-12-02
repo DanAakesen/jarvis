@@ -1,3 +1,5 @@
+import {CopyAction} from "../ui/CopyAction";
+import {tabular} from "../ui/tabular.mjs";
 import {ImageViewer} from "./ImageViewer";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ResultChart } from "./ResultChart";
@@ -47,7 +49,7 @@ function MapResult({data}:{data:Extract<GeneratedView,{renderer:"map"}>["data"]}
   return <><p>{request.origin&&request.origin+" → "}{request.query}</p>
     <Button onClick={()=>{if(open)open(url.href);else void window.jarvisWindow?.openWebLink(url.href);}}>Open Apple Maps</Button></>;
 }
-export function GeneratedResult({result,account,onNote}:{result:ResultWindow;account:string|null;onNote:NoteAction}) {
+export function GeneratedResult({result,account,onNote,expand}:{expand?:React.ReactNode;result:ResultWindow;account:string|null;onNote:NoteAction}) {
   const v=result.view;
   function body(){
     switch(v.renderer){
@@ -67,5 +69,8 @@ export function GeneratedResult({result,account,onNote}:{result:ResultWindow;acc
     }
   }
   const embedded=v.renderer==="html-app"||v.renderer==="image";
-  return <article className="ws-document" data-renderer={v.renderer} data-result-id={embedded?undefined:result.id} data-render-status={embedded?undefined:"ready"}>{!embedded&&<h2>{v.title}</h2>}{(v.source.status!=="complete"||v.source.reason)&&<p><small>{v.source.status}{v.source.reason?" · "+v.source.reason:""}</small></p>}{body()}</article>;
+  return <article className="ws-document" data-renderer={v.renderer} data-result-id={embedded?undefined:result.id} data-render-status={embedded?undefined:"ready"}>{!embedded&&<div className="result-heading"><h2>{v.title}</h2>
+    {(v.renderer==="code"||v.renderer==="text")&&<CopyAction label={v.renderer} value={()=>v.data.content}/>}
+    {v.renderer==="table"&&<CopyAction label="table" value={()=>tabular([v.data.columns,...v.data.rows])}/>}
+    {expand}</div>}{embedded&&expand}{(v.source.status!=="complete"||v.source.reason)&&<p><small>{v.source.status}{v.source.reason?" · "+v.source.reason:""}</small></p>}{body()}</article>;
 }

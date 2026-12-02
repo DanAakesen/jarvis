@@ -1,3 +1,5 @@
+import {CopyAction} from "../ui/CopyAction";
+import {tabular} from "../ui/tabular.mjs";
 import { useState } from "react";
 import type { ChatBlockChartPanel } from "@jarvis/contracts";
 import "./inline-results.css";
@@ -70,7 +72,10 @@ export function ResultChart({data,unit="",xLabel="Point"}:{data:Chart;unit?:stri
     </div>
     <div className="chart-reading" aria-live="polite">{key===undefined?<><span>{keys[0]}</span><span>{keys.at(-1)}</span></>
       :<><span>{key}</span><strong>{data.series.map(s=>reading(s.points.find(p=>p.x===key)?.y)).join(" · ")}</strong></>}</div>
-    <details><summary>View data</summary><table><thead><tr><th>Series</th><th>{xLabel}</th><th>Value</th></tr></thead>
+    <details><summary>View data</summary>
+      <CopyAction label="chart data" value={()=>tabular([["Series",xLabel,unit||"Value"],
+        ...data.series.flatMap(s=>s.points.map(p=>[s.name,p.x,p.y]))])}/>
+      <table><thead><tr><th>Series</th><th>{xLabel}</th><th>Value</th></tr></thead>
       <tbody>{data.series.flatMap((s,i)=>s.points.map((p,j)=><tr key={i+"-"+j}><td>{s.name}</td><td>{p.x}</td><td>{reading(p.y)}</td></tr>))}</tbody>
     </table></details>
   </div>;

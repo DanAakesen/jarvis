@@ -4,6 +4,12 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+Chat can copy the original reply, generated text or code. Tables and chart
+data copy as tab-separated rows with unrounded numbers and blank missing
+values. The width check intercepts a sample reply copy event and checks
+that a generated table's copy and expand controls do not overlap. It
+does not write to the Windows clipboard.
+
 The latest packaged check repeated the seven reads below and matched the
 shared location label. Location reporting remains on iPhone. Health and
 Settings share device-local chart goals. Enter and focus loss save a valid

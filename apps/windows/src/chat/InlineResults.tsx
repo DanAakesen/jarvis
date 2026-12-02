@@ -43,8 +43,8 @@ function Result({block,actions}:{block:ChatBlock;actions:Actions}){
     const view=block.data.view;
     if(["html-app","knowledge-graph","code"].includes(view.renderer))return <Button onClick={()=>open(view)}>{block.title}<ArrowsOutSimple size={17}/></Button>;
     return <>
-      <IconButton className="inline-popout" label={"Open "+block.title+" in panel"} onClick={()=>open(view)}><ArrowsOutSimple size={17}/></IconButton>
-      <GeneratedResult result={{id:"inline_"+block.id,view,pinned:false,minimised:false}} account={actions.account} onNote={actions.onNote}/>
+      <GeneratedResult expand={<IconButton className="inline-popout" label={"Open "+block.title+" in panel"} onClick={()=>open(view)}><ArrowsOutSimple size={17}/></IconButton>}
+        result={{id:"inline_"+block.id,view,pinned:false,minimised:false}} account={actions.account} onNote={actions.onNote}/>
     </>;
   }
   return <article className="inline-result" aria-label={block.title}>

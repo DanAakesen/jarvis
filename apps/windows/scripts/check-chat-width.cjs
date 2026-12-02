@@ -18,6 +18,10 @@ void app.whenReady().then(async()=>{
  sampleConversation.messages.unshift(...Array.from({length:12},(_,i)=>({id:String(i),historical:false,role:i%2?"assistant":"user",text:i%2?
  "The release notes are ready. I grouped the changes by feature so you can work through them in the walkthrough. The calendar and navigation updates are first.\\n\\n| Area | Change | Review |\\n| --- | --- | --- |\\n| Calendar | Drag to reschedule | Check the new date |\\n| Notes | Inline editing | Review a pinned note |":
  "Can you summarize the changes for the walkthrough?"})));
+ sampleConversation.messages[11].blocks=[{version:1,id:'5d0b2f9e-3c1a-4d57-8a5b-0f7f0b6a9c11',type:'view',
+   title:'Release checks',source:{label:'Jarvis',issuedAt:new Date().toISOString()},summary:'Review progress.',
+   data:{view:{version:1,renderer:'table',title:'Release checks',source:{id:'now',status:'complete'},
+   data:{columns:['Area','Checks'],rows:[['Calendar',2],['Notes',3]]}}}}];
  })()`);
  async function run(fn,arg){return wc.executeJavaScript('('+fn.toString()+')('+JSON.stringify(arg)+')');}
  async function click(label){
@@ -30,6 +34,32 @@ void app.whenReady().then(async()=>{
 
  await click("Open Chat");await click("Expand to full app");await delay(750);
 
+ for(let i=0;i<40&&!await run(()=>!!document.querySelector('[aria-label="Copy table"]'));i++)await delay(100);
+ assert(await run(()=>{
+   const copy=document.querySelector('[aria-label="Copy table"]');
+   const panel=document.querySelector('[aria-label="Open Release checks in panel"]');
+   return copy&&panel&&copy.getBoundingClientRect().right<=panel.getBoundingClientRect().left;
+ }));
+ const copied=await run(()=>{
+   const original=document.execCommand;
+   let text;
+   document.execCommand=command=>{
+     if(command!=="copy")throw Error("Unexpected command");
+     const clipboardData=new DataTransfer();
+     const handled=!document.dispatchEvent(new ClipboardEvent("copy",{clipboardData,cancelable:true}));
+     text=clipboardData.getData("text/plain");
+     return handled;
+   };
+   const button=document.querySelector('[data-message="11"] [aria-label="Copy reply"]');
+   button.scrollIntoView({block:"center"});
+   document.querySelector(".chat-messages").scrollTop+=190;
+   try{button.click();}finally{document.execCommand=original;}
+   return text;
+ });
+ assert(copied.includes("| Calendar | Drag to reschedule |"));
+ await delay(250);
+ assert.equal(await run(()=>document.querySelector('[data-message="11"] [aria-label="Copy reply"]').title),"Copied");
+ if(process.env.JARVIS_COPY_PREVIEW)require("node:fs").writeFileSync(process.env.JARVIS_COPY_PREVIEW,(await wc.capturePage()).toPNG());
  const measure=()=>run(()=>{
    const rect=s=>document.querySelector(s).getBoundingClientRect();
    const feed=document.querySelector('.chat-messages'),form=rect('.chat-composer'),page=rect('.full-chat-main'),log=rect('.chat-messages');
