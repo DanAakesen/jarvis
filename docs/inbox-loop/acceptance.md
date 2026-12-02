@@ -35,6 +35,6 @@ Use one test idea and its normal 07:00 or 18:00 Copenhagen review. An item recei
 ## Known gaps
 
 - Push notifications have no Inbox rating actions. On iPhone, **Show me fewer like this** and **Undo** affect similar suggestions, not the Inbox rating.
-- A native "Add to inbox" action in the Jarvis Watch app is not built; the Shortcut runs on the watch.
+- Watch capture uses the Shortcut; there is no native "Add to inbox" action in Jarvis Watch. Shortcut capture is **not accepted on device**.
 - Inbox spend is visible only in `/inbox/status`, not on the Proactive page.
 - First import or index rebuild starts a 48-hour cooldown for existing notes. The seven-day count is of live notes with a recent linked follow-up card, not imports, pushes or confirmed deliveries.
