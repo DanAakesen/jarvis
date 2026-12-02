@@ -2,7 +2,7 @@
 
 ## Purpose and users
 
-Jarvis is Dan's personal assistant and a way to run the Jarvis project itself. It is single-user, works in Danish and English, and reaches the same conversation and tools from Chat and Voice. iPhone, Watch, CarPlay and web are different surfaces, not separate assistants. Documentation and default UI copy are English.
+Jarvis is Dan's personal assistant and a way to run the Jarvis project. It is single-user, works in Danish and English, and uses the same conversation and tools across Chat and Voice. iPhone, Watch, CarPlay, web and Windows are clients, not separate assistants. Documentation and default UI copy are English.
 
 ## North star
 
@@ -25,7 +25,7 @@ Dan, 21 November 2026 (excerpt; tracked in [#2012](https://github.com/DanAakesen
 
 ### Chat and Voice parity
 
-- Keep one Chat and Voice conversation, PI dispatcher and owner identity through reconnect and future compaction. Reopen accepted turns without resending. Share the iPhone and Windows text draft and clear only the submitted revision when accepted. A Windows request stays with its originating app and tab, not whichever window gains focus.
+- Keep one Chat and Voice conversation, PI dispatcher and owner identity through reconnect and future compaction. Reopen accepted turns without resending. Share the iPhone and Windows text draft and clear only the submitted revision when accepted. Windows turns stay with their originating app and tab, regardless of focus. Voice treats the tab as shared context only when Dan shares it explicitly.
 - Voice should sound like Jarvis, understand the whole request and handle interruption, silence and reconnect. Typing during Voice queues one request. Chat shows live Voice state without pulling a reader away from earlier messages.
 - Answer “Where am I?” from a fresh iPhone fix: street address if available, coordinates otherwise. Apple Maps uses the precise position or a supplied start address for places, route estimates and buffered departure times. Ask for an address if no origin is available. Search locally first and widen only for explicit nearest-business requests. Report no match, let Dan choose an ambiguous place, and offer Directions. Show useful visuals natively on iPhone.
 - Explain failures in one plain sentence shared by Chat and Voice. A stop, stale history refresh, or a working reply with a failed tool is not a failed send. If an action finished but the reply did not, show or say the recorded receipt. Say to check before retrying only when the action may already have happened.

@@ -16,7 +16,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | --- | --- |
 | TestFlight **159** | Apple [confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46745035223) on 1 December for the signed iPhone build with an embedded Watch companion. **Not accepted on device.** |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian tables, themes, Watch complications, iPhone Voice Thinking and windows, and Directions. Watch Voice testing is parked. |
-| Production | The [latest Deploy](https://github.com/DanAakesen/jarvis/actions/runs/46801829398) applied the backend with [Windows turn routing](docs/architecture.md#chat-and-voice) and passed readiness. It skipped live conversation acceptance. TestFlight 159 predates this backend change. |
+| Production | The [Deploy for #2148](https://github.com/DanAakesen/jarvis/actions/runs/46879476409) applied the backend and passed PI and deterministic readiness checks. It skipped live conversation acceptance. TestFlight 159 predates both [Windows routing changes](docs/architecture.md#chat-and-voice). |
 
 ### Next steps and blockers
 
@@ -27,7 +27,7 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 | Pinned notes on Home and Notes | Check equal-height tiles, two-line titles and truncation. Long-press a tile and check Unpin and Delete from both screens. |
 | Watch typing and dictation | Dan confirmed one-tap typing and removal of the intermediate screen in build 155. Verify the compact empty row and three-line draft preview on Watch, then edit and send a dictated draft. |
 | Repeated Proactive findings | Verify swipe and × dismiss the same finding, including a previously dismissed Inbox nudge that recurs on a later day. |
-| Daily Azure cost report | Verify the push shows subscription spend for the current month and Chat also shows the rg-jarvis share. On the first, both totals start with the new month. |
+| Daily Azure cost report | Verify the push shows subscription spend for the current month and Chat also shows the Jarvis resource-group share. On the first, both totals start with the new month. |
 | False monthly Azure budget alert | Verify the deployed alert uses charges from the named month and fires once at the threshold. |
 | Photos linger in the iPhone composer | Check the photos appear in the outgoing bubble immediately, including on a slow upload. |
 | Food logging in Chat and Voice | A clear label logged on build 155; an estimate took three replies. Verify a label for yesterday records one meal on that date and one conversational acceptance after midnight saves the estimate on its original date. Correct or remove one of two same-named meals. |
@@ -38,7 +38,7 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 | Status header and service checks | Check one chart segment per service. Idle Foundry services and a configured idle runner should show as working. Verify a recorded failure stays visible until recovery. |
 | Cross-device continuity | Verify bidirectional pin and recents changes, Notes sort, and a draft started on one device and sent on the other. Exercise simultaneous drafts before device acceptance. |
 | Shared Appearance | Connect the Windows Appearance editor to the owner API. Test edits on both devices, an offline iPhone edit and an existing alternate icon during upgrade. |
-| Windows Chat and Voice | The backend is deployed; signed-in Windows acceptance is open. Check that results and browser actions stay with the originating app and tab after a focus change or reconnect. Verify a closed tab does not redirect the action. |
+| Windows Chat and Voice | **Not accepted on device.** In signed-in Windows, check that Chat steering and Voice actions stay with the originating app and tab after a focus change or reconnect. In Voice, verify an explicitly shared tab works, revoking sharing stops reads, and closing the tab does not redirect the action. |
 | Apple Maps in Chat and Voice | Build 157 feedback confirms the map appeared but the returned store was distant. Verify the precise origin and local-first search against Apple Maps on iPhone, a supplied starting address, and the live answer to “Where am I?” in both Chat and Voice. |
 | Usage calendar periods | Check daily bars for this month and last month, monthly bars for All, and totals by source, project and agent. |
 | Chat steering and weather | Steering passed on build 155. Verify a fresh forecast for a corrected city when place lookup times out. |

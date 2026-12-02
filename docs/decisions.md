@@ -19,7 +19,7 @@ Add confirmed decisions here, newest first. When an entry is older than 14 days,
 
 ### 2026-12-02 · Route Windows actions to their origin
 
-The embedded browser has its own session. Bind a Chat or Voice request to the app and tab that originated it. Focus changes do not redirect it. Switching desktops or browser profiles requires a separate request. [#2146](https://github.com/DanAakesen/jarvis/pull/2146).
+Bind Windows Chat and Voice to their originating app and tab regardless of focus. Switching desktops or profiles needs a separate request. Keep Voice sharing scoped to that tab and the grant out of both model prompts. [#2146](https://github.com/DanAakesen/jarvis/pull/2146), [#2148](https://github.com/DanAakesen/jarvis/pull/2148).
 
 ### 2026-12-01 · Share owner state; keep Maps private
 
