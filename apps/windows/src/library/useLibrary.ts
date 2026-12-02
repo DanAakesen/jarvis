@@ -23,6 +23,9 @@ export type Task = {
   due: string;
   time: string;
   priority: string;
+  remindAtDue?:boolean;
+  notes?:string;
+  timeZone?:string;
   done: boolean;
 };
 export type Scope = "All" | "Work" | "Personal";
@@ -189,7 +192,7 @@ function useCollection<T extends { id: string; title: string }>(
 type Preferences={pinnedNotePaths:string[];pinnedTaskIds:string[];recentVisits:{path:string;openedAt:string}[];noteSort:"updated"|"title"|"manual";taskSort:"due"|"priority"};
 const defaultPreferences:Preferences={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
 type Summary = {path:string;title:string;directory:string};
-type RemoteTask = {id:string;text:string;done:boolean;path:string;line:number;version:string;scope?:"personal"|"work";dueDate?:string;dueTime?:string;priority:string};
+type RemoteTask = Pick<Task,"notes"|"timeZone"|"remindAtDue"> & {id:string;text:string;done:boolean;path:string;line:number;version:string;scope?:"personal"|"work";dueDate?:string;dueTime?:string;priority:string};
 export function useLibrary(account: string | null) {
   const api=window.jarvisWindow;
   const remote=Boolean(api);
@@ -250,7 +253,7 @@ export function useLibrary(account: string | null) {
         if(active) localNotes.setItems(records);
       };
       const results=await Promise.allSettled([loadNotes(),get<{directories:string[]}>("noteTree").then(x=>{if(active)setDirectories(x.directories);}),
-        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{if(active)localTasks.setItems(x.items.map(t=>({id:t.id,title:t.text,done:t.done,noteId:t.path,line:t.line,version:t.version,scope:t.scope==="work"||(!t.scope&&/^Work\//i.test(t.path))?"Work":"Personal",due:t.dueDate||"",time:t.dueTime||"",priority:t.priority.charAt(0).toUpperCase()+t.priority.slice(1)})));}),
+        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{if(active)localTasks.setItems(x.items.map(t=>({id:t.id,title:t.text,notes:t.notes,timeZone:t.timeZone,remindAtDue:t.remindAtDue,done:t.done,noteId:t.path,line:t.line,version:t.version,scope:t.scope==="work"||(!t.scope&&/^Work\//i.test(t.path))?"Work":"Personal",due:t.dueDate||"",time:t.dueTime||"",priority:t.priority.charAt(0).toUpperCase()+t.priority.slice(1)})));}),
         get<{orders:{parent:string;folders:string[]}[]}>("folderOrder").then(result=>{if(active)setOrders(Object.fromEntries(result.orders.map(o=>[o.parent,o.folders])));}),
         get<Preferences>("preferences").then(x=>{if(active)setPrefs(x);})]);
       if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setError(String(failed.reason?.message??"Could not load the library."));}
@@ -366,8 +369,14 @@ export function useLibrary(account: string | null) {
       const previous=localTasks.anchor;
       const common={scope:(task.scope??"Personal").toLowerCase(),priority:task.priority.toLowerCase(),due:task.due||null,time:task.time||null};
       const identity=previous?{path:previous.noteId,line:previous.line,text:previous.title,version:previous.version}:null;
+      const exact=!!(task.remindAtDue&&task.priority==="High"&&task.due&&task.time);
+      const metadata={
+        ...(exact!==!!previous?.remindAtDue?{remindAtDue:exact}:{}),
+        ...(task.notes!==previous?.notes&&task.notes!=="[redacted]"?{notes:task.notes}:{}),
+        ...(!previous&&task.timeZone?{timeZone:task.timeZone}:{})
+      };
       const body=identity?{...identity,...common,newText:task.title.trim()}:{text:task.title.trim(),scope:common.scope,priority:common.priority,...(task.due?{due:task.due}:{}),...(task.time?{time:task.time}:{})};
-      const receipt=await api.workspace<{id:string;version:string}>(previous?"saveTask":"createTask",body);
+      const receipt=await api.workspace<{id:string;version:string}>(previous?"saveTask":"createTask",{...body,...metadata});
       if(run!==generation.current)return;
       if(!receipt.id||!receipt.version)throw new Error("No task receipt was returned. Refresh to check the task.");
       localTasks.edits.delete(task.id);
@@ -376,7 +385,9 @@ export function useLibrary(account: string | null) {
     });
   }
   const notes={...localNotes,rows:remote?localNotes.rows.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.rows,items:remote?localNotes.items.map(n=>({...n,pinned:notePins.includes(n.id)})):localNotes.items,open:openNote,create:saveNote};
-  const tasks={...localTasks,create:saveTask};
+  const tasks={...localTasks,create:saveTask,change:(task:Task)=>localTasks.change(
+    !api&&task.remindAtDue&&(!task.due||!task.time||task.priority!=="High")?{...task,remindAtDue:false}:task
+  )};
   const [folder, setFolder] = useState("");
   const [scope, setScope] = useState<Scope>("All");
   const [noteHistory, setNoteHistory] = useState<

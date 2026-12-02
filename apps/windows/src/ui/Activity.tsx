@@ -12,7 +12,7 @@ type Feed={
   running:{id:string;title:string;activity:string}[];
   items:{id:string;category:string;title:string;at:string;link?:string|null}[];
 };
-const sample:Feed={confirmations:[],running:[{id:"31",title:"Restore keyboard focus",activity:"Checking keyboard navigation"}],items:[{id:"2",category:"attention",title:"Polish the calendar transition",link:"task:32",at:new Date().toISOString()},{id:"1",category:"release",title:"A new release is available",at:new Date().toISOString()}]};
+const sample:Feed={confirmations:[],running:[{id:"31",title:"Restore keyboard focus",activity:"Checking keyboard navigation"}],items:[{id:"2",category:"attention",title:"Polish the calendar transition",link:"task:32",at:new Date().toISOString()},{id:"3",category:"release",title:"Deployment completed",at:new Date().toISOString()},{id:"1",category:"release",title:"A new release is available",at:new Date().toISOString()}]};
 const preview=()=>({...sample});
 const valid=(s:Feed)=>Array.isArray(s?.confirmations)&&Array.isArray(s.running)&&Array.isArray(s.items);
 
@@ -106,6 +106,31 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
       setError(message.includes("404")?"This request is no longer available.":message);
     }finally{feed.refresh();setBusy(false);}
   }
+  async function dismissGroup(items:Feed["items"]){
+    if(busy)return;
+    setBusy(true);setError("");
+    try{
+      // Match iPhone: clear the visible snapshot only. New arrivals stay.
+      for(const {id} of items){
+        if(!dialog.current?.open)break;
+        try{
+          if(window.jarvisWindow)await window.jarvisWindow.workspace("dismissActivity",{id});
+          else sample.items=sample.items.filter(item=>item.id!==id);
+        }catch(e){if(!(e instanceof Error&&e.message.includes("HTTP 404")))throw e;}
+      }
+    }catch{setError("Could not dismiss every item. Check the remaining activity.");}
+    finally{feed.refresh();setBusy(false);}
+  }
+  const groups=new Map<string,Feed["items"]>();
+  for(const item of feed.data?.items??[]){
+    const group=groups.get(item.category)??[];
+    group.push(item);groups.set(item.category,group);
+  }
+  const activityRow=(item:Feed["items"][number])=><article key={item.id} data-selected={item.id===itemTarget}>
+          <IconButton label="Dismiss activity" disabled={busy||feed.loading} onClick={()=>void act(item.id)}><X size={16}/></IconButton>
+          <small>{item.category} · {new Date(item.at).toLocaleString()}</small>
+          {item.link&&/^task:[1-9]\d{0,18}$/.test(item.link)?openTask(item.link.slice(5),item.title):<p>{item.title}</p>}
+        </article>;
   const show=()=>{setTab("Recent");setError("");setOpen(true);feed.refresh();};
   useEffect(()=>{
     if(!feed.target)return;
@@ -144,11 +169,17 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
           if(feed.create(item))dialog.current?.close();else setError("Finish the current task draft before adding another.");
         }}/>}
         {tab==="Recent"&&feed.data?.running.map(task=><article key={task.id}><small>Working</small>{openTask(task.id,task.title)}<small>{task.activity}</small></article>)}
-        {tab==="Recent"&&feed.data?.items.map(item=><article key={item.id} data-selected={item.id===itemTarget}>
-          <IconButton label="Dismiss activity" disabled={busy||feed.loading} onClick={()=>void act(item.id)}><X size={16}/></IconButton>
-          <small>{item.category} · {new Date(item.at).toLocaleString()}</small>
-          {item.link&&/^task:[1-9]\d{0,18}$/.test(item.link)?openTask(item.link.slice(5),item.title):<p>{item.title}</p>}
-        </article>)}
+        {tab==="Recent"&&Array.from(groups,([category,items])=><section key={category}>
+          {activityRow(items[0])}
+          {items.length>1&&<div className="activity-older">
+            <Button variant="quiet" aria-label={"Dismiss "+items.length+" "+category+" updates"}
+              disabled={busy||feed.loading} onClick={()=>void dismissGroup(items)}>Dismiss group</Button>
+            <details key={itemTarget??category} open={items.slice(1).some(i=>i.id===itemTarget)||undefined}>
+              <summary>{items.length-1} earlier {items.length===2?"update":"updates"}</summary>
+              {items.slice(1).map(activityRow)}
+            </details>
+          </div>}
+        </section>)}
         {tab==="Recent"&&!feed.pending.length&&!feed.data?.items.length&&!feed.data?.running.length&&!feed.error&&<p role="status">{feed.loading?"Checking activity…":"All caught up"}</p>}
       </div>}
     </dialog>

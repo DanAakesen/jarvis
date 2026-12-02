@@ -514,7 +514,7 @@ export function TasksView({
             />
           </label>
         </div>
-        <div className="editor-pair">
+        <div className="editor-pair task-timing">
           <SelectField
             label="Priority"
             value={task.priority}
@@ -524,13 +524,23 @@ export function TasksView({
               <option key={p}>{p}</option>
             ))}
           </SelectField>
-          {existing && (
-            <div className="task-scope">
-              <span>Scope</span>
-              {taskScope(task)}
-            </div>
-          )}
+          {task.priority==="High"&&!!task.due&&!!task.time&&
+            <SelectField label="Reminder" value={task.remindAtDue?"due":"early"}
+              onChange={value=>tasks.change({...task,remindAtDue:value==="due"})}>
+              <option value="early">1 hour before</option>
+              <option value="due">At the due time</option>
+            </SelectField>}
         </div>
+        {!(task.priority==="High"&&task.due&&task.time)&&(task.remindAtDue||task.priority==="High")&&<small role="status">{task.remindAtDue
+              ?"Saving without a date, time and high priority removes the due-time reminder."
+              :"Add a date and time for a reminder."}</small>}
+        {task.timeZone&&<small>Time zone · {task.timeZone}</small>}
+        <details key={task.id} className="task-details">
+          <summary>{task.notes?"Task notes":"Add task notes"}</summary>
+          <textarea className="ui-field" aria-label="Task notes" maxLength={2000}
+            value={task.notes??""} readOnly={anchor?.notes==="[redacted]"}
+            onChange={e=>tasks.change({...task,notes:e.target.value})}/>
+        </details>
       </RecordFields>
     );
   }

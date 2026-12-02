@@ -191,6 +191,11 @@
   font-size: 14px;
   line-height: 1.6;
 }
+.editor-pair.task-timing {grid-template-columns:minmax(0,1fr) minmax(0,1.2fr)}
+.task-timing>:only-child {grid-column:1/-1}
+.task-details summary {cursor:pointer;font-size:13px;color:var(--muted);padding:5px 0}
+.task-details summary::marker {color:var(--amber)}
+.task-details textarea {width:100%;margin-top:4px}
 .task-scope {
   display: grid;
   align-content: start;

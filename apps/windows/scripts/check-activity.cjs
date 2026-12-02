@@ -24,10 +24,17 @@ const check = async()=>{
  await until(()=>feed?.data);
  feed.setTarget('activity:1');
  await until(()=>root.querySelector('dialog[open] [data-selected=true]')?.textContent.includes('release'));
+ if(!root.querySelector('details[open] [data-selected=true]'))throw Error("Older alert stayed hidden");
  feed.setTarget('activity:2');
  await until(()=>root.querySelector('[data-selected=true]')?.textContent.includes('calendar'));
  feed.setTarget('activity:90');
  await until(()=>!root.querySelector('[data-selected=true]')&&root.querySelector('[role=status]')?.textContent.includes('expired'));
+ await until(()=>!root.querySelector('[aria-label="Dismiss 2 release updates"]').disabled);
+ // Another device added a row after rendering the visible group.
+ feed.data.items.unshift({id:"4",category:"release",title:"New arrival",at:new Date().toISOString()});
+ root.querySelector('[aria-label="Dismiss 2 release updates"]').click();
+ await until(()=>feed.data.items.length===2);
+ if(feed.data.items.map(item=>item.id).join()!=='4,2')throw Error("Dismissed another category");
  return 'Selected older and newer activity by ID. Missing activity showed expiry without selecting a replacement.';
 };
 app.whenReady().then(async () => {

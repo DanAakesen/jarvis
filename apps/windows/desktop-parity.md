@@ -64,6 +64,13 @@ exercised lift creation from Home, correction, removal, calendar drag and save,
 graph zoom and reset, and a period-preserving Home drill-down. Native browser
 checks used two local test pages.
 
+The local Vault integration created and reloaded an exact-time reminder with
+task notes. Lowering priority removed the reminder and kept the notes.
+The task editor shows the recorded time zone when present. Actual reminder
+delivery remains unverified. Activity groups older items by category and
+dismisses only the displayed snapshot. An isolated test retained a new
+arrival and an unrelated category.
+
 The packaged Activity sheet opened both running and linked Factory tasks by ID.
 With Vite running, `npx electron scripts/check-activity.cjs` checks selection
 by activity ID and expiry. The local notification preference includes generic

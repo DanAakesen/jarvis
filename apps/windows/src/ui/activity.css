@@ -18,6 +18,11 @@
 .activity-task svg {flex:none;color:var(--amber);transition:transform .25s cubic-bezier(.16,1,.3,1)}
 .activity-task:is(:hover,:focus-visible) svg {transform:translate(2px,-2px)}
 @media(prefers-reduced-motion:reduce){.activity-task svg{transition:none}}
+.activity-older {margin:-7px 0 8px;font-size:13px}
+.activity-older>button {float:right;font-size:12px}
+.activity-older summary {line-height:36px;color:var(--muted)}
+.activity-older summary::marker {color:var(--amber)}
+.activity-older article {margin-left:14px}
 .attention-sheet article>button {float:right}
 .attention-sheet small {color:var(--muted);font-size:12px;text-transform:capitalize}
 .attention-sheet p {margin:6px 0;font-size:14px;line-height:1.5;overflow-wrap:anywhere;white-space:pre-wrap}
