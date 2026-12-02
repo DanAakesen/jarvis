@@ -4,6 +4,22 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+The packaged renderer from 5017fd1be passed seven signed-in checks using the
+Windows owner service. The widget and desktop displayed the latest message ID.
+After the test withheld the last two server messages, the open widget
+automatically caught up and displayed each exactly once. The composer
+matched the shared draft. Theme, orb and both accent tokens
+matched effective Appearance. Calendar loaded its current grid. A gym note
+opened with its server version and matching editable text beside Health.
+Closing it kept Health visible.
+
+To repeat, set `JARVIS_LIVE_READS=1` and run
+`npx electron scripts/check-live-reads.cjs` after packaging. It needs a
+signed-in account, at least three messages and a gym note. Its isolated preload
+allows only the named reads and simulates window expansion. It blocks visits
+and preference retries. This verifies rendering, not live writes or the
+arrival of a turn from another device.
+
 The signed-in Windows service passed 23 production read-shape checks across
 settings, models, routines, targets, proactive controls, Activity, jobs,
 status, library, shared draft, usage and Factory. No records were edited.
