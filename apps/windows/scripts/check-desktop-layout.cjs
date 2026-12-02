@@ -8,7 +8,7 @@ const {spawn}=require('node:child_process');
 const {once}=require('node:events');
 app.setPath('userData',mkdtempSync(join(tmpdir(),'jarvis-stage-check-')));
 app.disableHardwareAcceleration();
-const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},45000);
+const deadline=setTimeout(()=>{console.error('Desktop check timed out');app.exit(1)},75000);
 void app.whenReady().then(async()=>{
  const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
  const wc=win.webContents;
@@ -140,6 +140,37 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
      return {overlap:top<header.bottom,clear:top+parseFloat(getComputedStyle(scroller).paddingTop)>=header.bottom-1};
    });
    assert(result?.overlap&&result.clear,name+' '+JSON.stringify(result));
+   if(name==="Health"){
+     await click("Sleep");await delay(320);await click("All");await delay(420);
+     await run(()=>{
+       document.querySelector('.chart-goals').closest("details").open=true;
+       const field=document.querySelector('[aria-label="Sleep goal"]');
+       field.focus();
+       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,'8,5');
+       field.dispatchEvent(new Event("input",{bubbles:true}));
+     });
+     await delay(130);await run(()=>document.querySelector('[aria-label="Sleep goal"]').dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true})));await delay(450);
+     assert.equal(await run(()=>localStorage.getItem("jarvis.chart-goal.Sleep")),"8.5");
+     assert(await run(()=>!!document.querySelector(".chart-goal-bar")));
+     if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'sleep.png',(await wc.capturePage()).toPNG());
+   }
+   if(name==="Settings"){
+     wc.debugger.attach();
+     await wc.debugger.sendCommand("Emulation.setFocusEmulationEnabled",{enabled:true});
+     await click("Chart goals");await delay(240);
+     assert.equal(await run(()=>document.querySelector('[aria-label="Sleep goal"]').value),"8.5");
+     await run(()=>{
+       const field=document.querySelector('[aria-label="Sleep goal"]');
+       field.focus();
+       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,'8,25');
+       field.dispatchEvent(new Event("input",{bubbles:true}));
+     });
+     await delay(150);
+     await run(()=>document.querySelector('[aria-label="Sleep goal"]').blur());
+     assert.equal(await run(()=>localStorage.getItem("jarvis.chart-goal.Sleep")),"8.25");
+     wc.debugger.detach();
+     console.log("Inline chart goal shared by Health and Settings passed.");
+   }
    if(name==="Calendar"){
      await click("Next period");await delay(260);
      const date=await run(()=>document.querySelector('.calendar-day[aria-pressed=true]').ariaLabel);
@@ -177,6 +208,20 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
        document.querySelector('.desktop-record .record-name').value==='Release review'));
      await click('Folder: Work');await delay(240);
      assert(await run(()=>!!document.querySelector('.vault-tree [aria-label="Open note: Release review"]')));
+     const original=await run(()=>document.querySelector(".desktop-record .body-field textarea").value);
+     const edit=async value=>run(text=>{
+       const field=document.querySelector(".desktop-record .body-field textarea");
+       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(field,text);
+       field.dispatchEvent(new Event("input",{bubbles:true}));
+     },value);
+     await edit(original+" Test edit.");
+     for(const title of ["Moving checklist","Release review"]){
+       await run(t=>document.querySelector('.vault-tree [aria-label="Open note: '+t+'"]').click(),title);
+       await delay(200);
+       assert.equal(await run(()=>document.querySelector(".desktop-record .record-name").value),title);
+     }
+     assert.equal(await run(()=>document.querySelector(".desktop-record .body-field textarea").value),original+" Test edit.");
+     await edit(original);
      console.log('Nested folders, independent branches and persistent inline editor passed.');
    }
  }

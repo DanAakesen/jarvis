@@ -6,6 +6,7 @@ import type { AppearanceController } from "./useAppearance";
 import { fieldsFor, getPath, optionsFor, settingsPatch, type Field, type ObjectTree, type Scalar, type SettingsReport } from "./settings-fields";
 import { AccountAccess, DeviceAccess } from "./AccountAccess";
 import { ModelDeployments } from "./ModelDeployments";
+import {ChartGoals} from "./ChartGoals";
 import { WindowsSettings } from "./WindowsSettings";
 import { SavedKnowledge } from "./SavedKnowledge";
 import { ProactiveSettings } from "./ProactiveSettings";
@@ -21,6 +22,17 @@ const previewReport=()=>preview;
 export const previewVoiceMinimises=()=>getPath(preview.settings,"voice.minimizeWindowsOnVoiceStart")===true;
 const valid=(s:SettingsReport)=>!!s?.settings && !!s.options && Array.isArray(s.credentials);
 const optionLabel=(value:string)=>value.replaceAll("_"," ");
+function LocationStatus({settings}:{settings:ObjectTree}){
+  const city=getPath(settings,"location.city"),permission=getPath(settings,"location.permission");
+  const at=getPath(settings,"location.observedAt");
+  return <section className="insight-card">
+    <h3>iPhone location</h3>
+    <p>Manage location access on your iPhone. Windows does not update this reading.</p>
+    <div className="insight-pair"><span>Permission</span><strong>{optionLabel(String(permission??"unknown"))}</strong></div>
+    <div className="insight-pair"><span>Last shared city</span><strong>{typeof city==="string"&&city||"Unavailable"}</strong></div>
+    {typeof at==="string"&&Number.isFinite(Date.parse(at))&&<small>Observed {new Date(at).toLocaleString()}</small>}
+  </section>;
+}
 function merged(tree:ObjectTree,changes:ObjectTree):ObjectTree {
   const result={...tree};
   for(const [key,value] of Object.entries(changes))result[key]=value && typeof value==="object" && !Array.isArray(value)?merged((result[key]??{}) as ObjectTree,value):value;
@@ -48,7 +60,7 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
   if(window.jarvisWindow&&!account)return <AccountAccess controller={controller}/>;
   if(!source)return <div role="status">{remote.error??"Loading settings…"}{remote.error&&<Button onClick={remote.refresh}>Retry</Button>}</div>;
   const report=source, groups=fieldsFor(report), search=query.trim().toLocaleLowerCase();
-  const health=["Training targets","Nutrition targets"], extras=["Windows","Model deployments","Saved memories","Routines","Proactive",...health,"Account","Appearance"];
+  const health=["Training targets","Nutrition targets"], extras=["Windows","Model deployments","Saved memories","Routines","Proactive",...health,"Chart goals","Location","Account","Appearance"];
   const matches=(f:Field)=>f.label.toLowerCase().includes(search);
   const nav=[...Object.keys(groups),...extras].filter(name=>name.toLowerCase().includes(search)||groups[name]?.some(matches));
   const visible=search?nav.includes(group)?group:nav[0]:group;
@@ -61,6 +73,14 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
     }catch(e){setError(e instanceof Error?e.message:"Renewal failed.");}
     finally{setBusy(false);}
   }
+  const baseline=controller.settingsBaseline;
+  function clashes(source:SettingsReport,values:Record<string,Scalar>){
+    return Object.keys(values).filter(path=>{
+      const remote=getPath(source.settings,path);
+      return remote===undefined||remote!==baseline[path]&&String(remote)!==String(values[path]);
+    });
+  }
+  const conflicts=clashes(report,edits);
   const dirty=Object.keys(edits).length;
   function edit(field:Field,value:Scalar) {
     setError("");
@@ -68,7 +88,11 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
       const next={...current,[field.path]:value};
       const root=field.path==="jarvis.model"?"jarvis":field.path.startsWith("roles.") && field.path.endsWith(".model")?field.path.slice(0,-6):null;
       if(root){const dep=(Object.values(groups).flat()).find(f=>f.path===root+(root==="jarvis"?".reasoning":".reasoningEffort"));if(dep){const choices=optionsFor(dep,report,next);if(choices.length && !choices.includes(String(next[dep.path]??getPath(report.settings,dep.path))))next[dep.path]=choices[0];}}
-      for(const path of Object.keys(next))if(next[path]===getPath(report.settings,path))delete next[path];
+      for(const path of Object.keys(next)){
+        const shared=getPath(report.settings,path);
+        if(!Object.hasOwn(current,path))baseline[path]=shared;
+        if(next[path]===shared)delete next[path];
+      }
       return next;
     });
   }
@@ -80,10 +104,24 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
     }
     setBusy(true);setError("");
     try{
-      const patch=settingsPatch(cooked),api=window.jarvisWindow;
+      const api=window.jarvisWindow;
+      if(api){
+        const latest=await api.workspace<SettingsReport>("settings",{});
+        if(!valid(latest))throw Error("Could not check current settings. Your changes are still here.");
+        setReceipt(latest);
+        if(draft.get()!==edits||clashes(latest,cooked).length)return;
+        for(const path of Object.keys(cooked)){
+          if(getPath(latest.settings,path)===cooked[path])delete cooked[path];
+        }
+        if(!Object.keys(cooked).length){draft.saved(edits);return;}
+      }
+      const patch=settingsPatch(cooked);
       const saved=api?await api.workspace<SettingsReport>("saveSettings",patch):(preview={...report,settings:merged(report.settings,patch)});
       if(!valid(saved))throw new Error("Refresh to confirm your saved settings.");
-      setReceipt(saved);draft.saved(edits);
+      setReceipt(saved);
+      if(Object.entries(cooked).some(([path,value])=>getPath(saved.settings,path)!==value))
+        throw Error("Some settings did not match the save receipt. Review the shared values.");
+      draft.saved(edits);
     }catch(e){setError(e instanceof Error?e.message:"Could not save your settings.");}finally{setBusy(false);}
   }
   function fieldControl(f:Field){
@@ -99,9 +137,25 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
     <nav aria-label="Settings categories">{nav.map(name=><Button variant="quiet" key={name} aria-current={visible===name?"page":undefined} onClick={()=>name==="Appearance"?openAppearance():setGroup(name)}>{name}</Button>)}</nav></aside>
     <div key={visible} className="settings-content" data-settings-category={visible??""} data-filtered={search?"yes":undefined}><div className="settings-title"><h2>{visible??"No matching settings"}</h2>{!["Windows","Model deployments","Proactive","Saved memories","Routines"].includes(visible)&&<IconButton label="Refresh settings" disabled={busy||!!dirty} onClick={()=>{setReceipt(null);remote.refresh();}}><ArrowClockwise size={18}/></IconButton>}</div>
       {(remote.error||error)&&<p role="alert">{error||remote.error}</p>}
-      {visible==="Windows"?<WindowsSettings/>:visible==="Model deployments"?<ModelDeployments account={account}/>:visible==="Saved memories"||visible==="Routines"?<SavedKnowledge key={account+visible} account={account} isRoutine={visible==="Routines"}/>:visible==="Proactive"?<ProactiveSettings key={account} account={account}/>:visible==="Appearance"?<Button onClick={openAppearance}>Open Appearance<ArrowUpRight size={14}/></Button>:health.includes(visible)?<HealthTargets key={visible} account={account} training={visible===health[0]}/>:visible==="Account"?<section className="insight-card"><h3>{account??"Preview account"}</h3>{report.credentials.map(c=><div className="insight-pair" key={c.name}><span>{c.name}<small>{c.expiresAt?"Expires "+new Date(c.expiresAt).toLocaleString():""}</small></span><strong>{c.status}</strong>{account&&c.name==="codex-login"&&<Button disabled={busy} onClick={()=>void renew()}>Renew</Button>}</div>)}{account&&<DeviceAccess controller={controller}/>}</section>
+      {visible==="Location"?<LocationStatus settings={report.settings}/>:visible==="Chart goals"?<ChartGoals/>:visible==="Windows"?<WindowsSettings/>:visible==="Model deployments"?<ModelDeployments account={account}/>:visible==="Saved memories"||visible==="Routines"?<SavedKnowledge key={account+visible} account={account} isRoutine={visible==="Routines"}/>:visible==="Proactive"?<ProactiveSettings key={account} account={account}/>:visible==="Appearance"?<Button onClick={openAppearance}>Open Appearance<ArrowUpRight size={14}/></Button>:health.includes(visible)?<HealthTargets key={visible} account={account} training={visible===health[0]}/>:visible==="Account"?<section className="insight-card"><h3>{account??"Preview account"}</h3>{report.credentials.map(c=><div className="insight-pair" key={c.name}><span>{c.name}<small>{c.expiresAt?"Expires "+new Date(c.expiresAt).toLocaleString():""}</small></span><strong>{c.status}</strong>{account&&c.name==="codex-login"&&<Button disabled={busy} onClick={()=>void renew()}>Renew</Button>}</div>)}{account&&<DeviceAccess controller={controller}/>}</section>
       :<form onSubmit={save}><fieldset className="settings-fields" disabled={busy}>{visibleFields.map(fieldControl)}</fieldset>
-        {!!dirty&&<div className="settings-save"><span>{dirty} unsaved {dirty===1?"change":"changes"}</span><Button disabled={busy} onClick={()=>setEdits({})}>Discard</Button><Button disabled={busy} type="submit" variant="primary">{busy?"Saving…":"Save changes"}</Button></div>}
+        {conflicts.map(path=>{
+          const value=getPath(report.settings,path);
+          const label=Object.values(groups).flat().find(field=>field.path===path)?.label??path;
+          function resolve(shared:boolean){
+            baseline[path]=value;
+            setEdits(current=>{const next={...current};if(shared)delete next[path];return next;});
+            setError("");
+          }
+          return <section key={path} className="settings-conflict" aria-label={label+" conflict"}>
+            <strong>{label} changed elsewhere</strong>
+            <p>Shared · {value===undefined?"Unavailable":String(value)}</p>
+            <p>Yours · {String(edits[path])}</p>
+            <Button variant="quiet" disabled={busy} onClick={()=>resolve(true)}>Use shared</Button>
+            {value!==undefined&&<Button variant="quiet" disabled={busy} onClick={()=>resolve(false)}>Keep mine</Button>}
+          </section>;
+        })}
+        {!!dirty&&<div className="settings-save"><span>{dirty} unsaved {dirty===1?"change":"changes"}</span><Button disabled={busy} onClick={()=>setEdits({})}>Discard</Button><Button disabled={busy||!!conflicts.length} type="submit" variant="primary">{busy?"Saving…":"Save changes"}</Button></div>}
       </form>}
     </div></div>;
 }

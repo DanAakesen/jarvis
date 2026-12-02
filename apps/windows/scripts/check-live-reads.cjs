@@ -39,6 +39,10 @@ function readBridge(){
         const body=find('.search-panel[data-origin="Health"] textarea')?.value;
         return !!body&&!!results.note?.sha&&results.note.content.replaceAll("\r\n","\n").endsWith(body);
       }
+      case "location":{
+        const card=find('[data-settings-category="Location"] .insight-card');
+        return !!results.location&&!!card&&card.innerText.includes(results.location.city||"Unavailable");
+      }
       case "empty":return results.empty;
       default:return false;
     }
@@ -52,7 +56,7 @@ function readBridge(){
       return r;
     }
     if(channel==="widget:full-app")return true;
-    if(channel!=="owner:workspace"||!["notes","note","history","draft","calendar"].includes(op))throw Error("Read-only check");
+    if(channel!=="owner:workspace"||!["notes","note","history","draft","calendar","settings"].includes(op))throw Error("Read-only check");
     if(op==="notes")input={...input,directory:"Personal/Health/Gym log"};
     if(op==="note"&&!input.path.startsWith("Personal/Health/Gym log/"))throw Error("Unexpected path");
     const delayHistory=held&&op==="history"&&!input.before;
@@ -65,6 +69,7 @@ function readBridge(){
     if(op==="notes"&&!input.offset)results.empty=!r.notes.length;
     if(op==="history"&&!input.before&&r.messages.length)results.message=String(r.messages.at(-1).id);
     if(op==="draft")results.draft=r.text;
+    if(op==="settings")results.location=r.settings.location;
     if(op==="calendar")results.calendar=r.events.map(e=>e.subject);
     return r;
   }};
@@ -97,7 +102,9 @@ async function inspect(){
     await press("Close details");
     healthNote=healthNote&&!!row()&&!document.querySelector(".search-panel");
   }
-  return {appearance,widgetChat,draft,catchUp,desktopChat,calendar,healthNote};
+  await press("Settings");await press("Location");
+  const location=await check("location");
+  return {appearance,widgetChat,draft,catchUp,desktopChat,calendar,healthNote,location};
 }
 
 const temp=mkdtempSync(join(tmpdir(),"jarvis-read-check-"));

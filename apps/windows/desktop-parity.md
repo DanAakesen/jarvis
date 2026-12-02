@@ -4,6 +4,17 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+The latest packaged check repeated the seven reads below and matched the
+shared location label. Location reporting remains on iPhone. Health and
+Settings share device-local chart goals. Enter and focus loss save a valid
+value, including a decimal comma. The shared daily allowance and protein
+target take precedence where applicable.
+
+With Vite running, `npx electron scripts/check-settings-conflict.cjs`
+simulates concurrent settings edits and a partial acknowledgement. Windows
+retains unresolved edits and offers a choice of values. Checking before
+a write and comparing its receipt cannot guarantee atomic concurrency.
+
 The packaged renderer from 5017fd1be passed seven signed-in checks using the
 Windows owner service. The widget and desktop displayed the latest message ID.
 After the test withheld the last two server messages, the open widget

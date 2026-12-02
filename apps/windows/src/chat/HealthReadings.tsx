@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import {GoalBar} from "../ui/ChartGoals";
 import { ResultChart } from "./ResultChart";
 import { Button } from "../ui/Controls";
 import { type Row, sources, dayKey, localDate, number, type Metric, type QueryPage } from "./health-data";
@@ -71,6 +72,13 @@ function Reading({metric,row:r}:{metric:Metric;row:Row}) {
   return <details className="service-row" onToggle={e=>setExpanded(e.currentTarget.open)}>
     <summary>{summary}</summary>
     {expanded&&<div>{fields.map(([label,value,unit])=><div className="insight-pair" key={label}><span>{label}</span><strong>{qty(value,unit)}</strong></div>)}
+      {metric==="sleep"&&<GoalBar goal="Sleep" value={r.total_sleep_hours??r.asleep_hours}/>}
+      {metric==="nutrition"&&<>
+        <GoalBar goal="Energy" day={day} value={r.energy_kcal}/>
+        <GoalBar goal="Protein" value={r.protein_grams}/>
+        <GoalBar goal="Carbohydrates" value={r.carbohydrates_grams}/>
+        <GoalBar goal="Fat" value={r.fat_grams}/>
+      </>}
       {metric==="training"&&r.id&&<HeartRate id={String(r.id)}/>}</div>}
   </details>;
 }

@@ -1,3 +1,5 @@
+import {ChartGoals,GoalBudget,GoalBar} from "../ui/ChartGoals";
+import type {ReactNode} from "react";
 import type { Note } from "../library/useLibrary";
 import { useCallback, useState } from "react";
 import { CaretLeft, CaretRight, Barbell, BowlFood, Check, Footprints, Moon, Plus, Scales } from "@phosphor-icons/react";
@@ -11,17 +13,17 @@ import "./desktop-insights.css";
 import "./desktop-health.css";
 
 const icons={training:Barbell,steps:Footprints,sleep:Moon,nutrition:BowlFood};
-function NutritionBudget({account}:{account:string|null}) {
+function NutritionBudget({account,children}:{account:string|null;children:ReactNode}) {
   const report=useWorkspaceRead(account,"nutritionBudget",{},sampleBudget,budgetReport);
   const data=report.data;
-  return <section className="insight-card health-budget"><header><BowlFood/><h2>Energy budget</h2></header>
+  return <GoalBudget.Provider value={data??null}>{children}<section className="insight-card health-budget"><header><BowlFood/><h2>Energy budget</h2></header>
     {report.error&&<p role="alert">{report.error}</p>}
     {data?<><small>{new Date(data.localDate+"T12:00:00").toLocaleDateString(undefined,{month:"long",day:"numeric"})}</small>
       <strong className="insight-total">{data.kcal.remainingKcal==null?"—":number(data.kcal.remainingKcal)} <small>kcal remaining</small></strong>
       {([["Resting","restingKcal"],["Active","activeKcal"],["Deficit target","deficitKcal"],["Allowance","allowanceKcal"],["Logged","eatenKcal"]] as const).map(([label,key])=><div className="insight-pair" key={key}><span>{label}</span><strong>{data.kcal[key]==null?"—":number(data.kcal[key])+" kcal"}</strong></div>)}
       {data.protein&&<><div className="insight-pair"><span>Protein remaining</span><strong>{data.protein.remainingGrams===null?"—":(data.protein.state==="partial"?"Up to ":"")+number(data.protein.remainingGrams)+" g"}</strong></div>
         {data.protein.unknownProteinMeals>0&&<small>Some logged meals have no protein measurement.</small>}</>}</>:report.loading&&<p role="status">Loading budget…</p>}
-  </section>;
+  </section></GoalBudget.Provider>;
 }
 import type { Period } from "./health-data";
 import type { HealthRoute } from "./HomeActivity";
@@ -68,6 +70,7 @@ function Trend({metric,account}:{metric:Metric;account:string|null}) {
     {report.error&&<p role="alert">{report.error} <Button variant="quiet" onClick={report.refresh}>Retry</Button></p>}
     {selected?<><div className="health-period">{monthName(selected.month)}</div>
       <strong className="insight-total">{number(quantity(metric,selected))} <small>{info.unit}{metric==="training"?"":" / "+(metric==="sleep"?"night":"day")}</small></strong>
+      {(metric==="sleep"||metric==="nutrition")&&<GoalBar goal={metric==="sleep"?"Sleep":"Energy"} value={quantity(metric,selected)}/>}
       {metric==="training"&&selected.activeKcal!=null&&<small>{number(selected.activeKcal)} workout kcal{selected.measuredWorkouts!=null?" · "+selected.measuredWorkouts+" measured sessions":""}</small>}
       <div className="health-chart-scroll"><div className="health-chart" role="group" aria-label="Monthly history">
         {rows.map(m=><button type="button" key={m.month} aria-pressed={selected.month===m.month} aria-label={monthName(m.month)+", "+number(quantity(metric,m))+" "+info.unit} onClick={()=>setPicked(m.month)}>
@@ -158,6 +161,7 @@ export function DesktopHealth({account,notes,open,initial}:{initial?:HealthRoute
   const [periods,setPeriods]=useState<Partial<Record<Metric,Range>>>(()=>initial?{[initial.metric]:{period:initial.period,date:localDate(new Date())}}:{});
   const range:Range=(metric!=="body"&&periods[metric])||{period:"All",date:localDate(new Date())};
   const select=(next:Range)=>setPeriods(old=>({...old,[metric]:next}));
+  const trend=metric==="body"?<BodyTrends account={account}/>:range.period!=="All"?<PeriodReadings metric={metric} range={range} onChange={select} account={account}/>:<Trend key={metric} account={account} metric={metric}/>;
   const activeSection=metric==="training"?"Training log":metric==="body"?"Body measurements":metrics[metric].label;
   return <div className="insights-page health-page"><div className="health-toolbar"><div role="group" aria-label="Health metrics">
     {(Object.keys(metrics) as Metric[]).map(key=>{const Icon=icons[key];return <Button key={key} variant="quiet" aria-pressed={key===metric} onClick={()=>setMetric(key)}><Icon size={18}/>{metrics[key].label}</Button>;})}<Button variant="quiet" aria-pressed={metric==="body"} onClick={()=>setMetric("body")}><Scales size={18}/>Body</Button></div>
@@ -167,7 +171,8 @@ export function DesktopHealth({account,notes,open,initial}:{initial?:HealthRoute
     {metric!=="body"&&<div className="reading-periods" role="group" aria-label={metrics[metric].label+" period"}>
       {(["Day","Week","Month","All"] as const).map(period=><Button key={period} variant="quiet" aria-pressed={range.period===period} onClick={()=>select({...range,period})}>{period}</Button>)}
     </div>}
-    <div className="health-grid" aria-label={activeSection} key={version}>{metric==="body"?<BodyTrends account={account}/>:range.period!=="All"?<PeriodReadings metric={metric} range={range} onChange={select} account={account}/>:<Trend key={metric} account={account} metric={metric}/>}
-    {metric==="nutrition"&&<><NutritionBudget account={account}/><MealLog account={account}/></>}{metric==="training"&&<GymNotes notes={notes} open={open}/>}{metric==="training"&&<TrainingLog account={account} onSaved={message=>{setReceipt(message);setVersion(n=>n+1);}}/>}</div>
+    {(metric==="sleep"||metric==="nutrition")&&<details className="service-row" key={metric}><summary>Chart goals</summary><ChartGoals metric={metric}/></details>}
+    <div className="health-grid" aria-label={activeSection} key={version}>{metric==="nutrition"?<NutritionBudget account={account}>{trend}</NutritionBudget>:trend}
+    {metric==="nutrition"&&<MealLog account={account}/>}{metric==="training"&&<GymNotes notes={notes} open={open}/>}{metric==="training"&&<TrainingLog account={account} onSaved={message=>{setReceipt(message);setVersion(n=>n+1);}}/>}</div>
   </div>;
 }

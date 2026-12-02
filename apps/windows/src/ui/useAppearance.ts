@@ -35,6 +35,7 @@ export function useAppearance() {
   useEffect(()=>native?.onAuthStage(stage=>{
     setConnecting(stage==="exchanging"||stage==="session");
   }),[]);
+  const settingsBaseline=useMemo<Record<string,unknown>>(()=>({}),[drafts]);
   const baseline=useMemo<AppearanceValues>(()=>({}),[drafts]);
   const writing=useRef(false);
   const etag=useRef<string|undefined>(undefined);
@@ -109,7 +110,7 @@ export function useAppearance() {
     finally {if(account)setSaving(false);else setSignInPending(false);}
   }
   const accountActionLabel=account?"Sign out":connecting?"Connecting account…":signInPending?"Reopen sign-in in Chrome":"Sign in";
-  return {profile,account,drafts,baseline,conflicts,error,saving:saving||connecting,save,changeAccount,refresh,accountActionLabel};
+  return {profile,account,drafts,settingsBaseline,baseline,conflicts,error,saving:saving||connecting,save,changeAccount,refresh,accountActionLabel};
 }
 export type AppearanceController=ReturnType<typeof useAppearance>;
 export function useTheme(profile:AppearanceProfile | null) {

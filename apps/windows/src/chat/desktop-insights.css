@@ -1,5 +1,14 @@
 .insights-page { overflow:auto; min-height:0; display:flex; flex-direction:column; gap:16px; padding:2px 6px 16px; }
 .insight-controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; }
+.settings-conflict { border-left:2px solid var(--amber); margin:14px 0; padding:4px 14px; }
+.settings-conflict p { white-space:pre-wrap; overflow-wrap:anywhere; max-height:9em; overflow:auto; color:var(--muted); }
+.chart-goals p,.chart-goal-bar { color:var(--muted); font-size:13px; }
+.chart-goals>div { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:14px; }
+.chart-goals label {display:grid;gap:6px;}
+.chart-goal-bar {margin:10px 0;}
+.chart-goal-bar>div {height:3px;margin-top:6px;background:var(--control-line);border-radius:4px;overflow:hidden;}
+.chart-goal-bar i {display:block;height:100%;background:var(--amber);transition:width .3s ease-out;}
+@media(prefers-reduced-motion:reduce){.chart-goal-bar i{transition:none;}}
 .insight-controls>.ui-icon:last-child { margin-left:auto; }
 .insight-card { min-width:0; border:1px solid var(--control-line); border-radius:16px; background:var(--surface-card,var(--surface)); padding:clamp(16px,2vw,26px); }
 .insight-card h2 { font-size:16px; font-weight:600; margin:0 0 12px; }
