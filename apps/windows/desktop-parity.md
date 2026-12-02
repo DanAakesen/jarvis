@@ -14,7 +14,13 @@ The packaged widget passed sample creation and inline editing for notes and task
 and a sample Chat exchange. Isolated backend tests covered conflicting edits,
 pinned note moves, task completion and reopening, preference retries, and draft
 conflicts across two simulated clients. Unsaved note and task edits survive
-navigation in memory until sign-out or exit. Live writes across devices remain
+navigation in memory until sign-out or exit. Settings and Appearance drafts
+also stay in memory when changing pages. Normal close warns about pending
+library writes, unsaved library or settings edits, unsynced Chat text and
+unsent attachments. This is not crash recovery. With Vite on port 5178,
+`npx electron scripts/check-exit-guard.mjs` checks staying, leaving and
+a clean exit using real window events and simulated dialog choices.
+Live writes across devices remain
 unverified.
 
 With Vite on port 5178, run `npx electron scripts/check-settings-navigation.cjs`

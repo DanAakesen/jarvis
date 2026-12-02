@@ -44,6 +44,7 @@ import { lazy, Suspense } from "react";
 const FullChatApp=lazy(()=>import("./chat/FullChatApp"));
 import { Button, IconButton } from "./ui/Controls";
 import { NotesView, TasksView } from "./library/LibraryView";
+import { useExitGuard } from "./ui/useExitGuard";
 import { useLibrary } from "./library/useLibrary";
 import { OrbReply } from "./chat/OrbReply";
 import { usePreviewChat } from "./chat/usePreviewChat";
@@ -117,6 +118,8 @@ export function App() {
   useTheme(appearance.profile);
   const library = useLibrary(appearance.account?.name ?? null);
   const chat = usePreviewChat(library.tasks.items,appearance.account?.name ?? null);
+  useExitGuard(() => library.saving || library.notes.edits.size > 0 ||
+    library.tasks.edits.size > 0 || chat.attachments.items.length > 0);
   const [fullApp, setFullApp] = useState(false);
   const [windowError, setWindowError] = useState("");
   const changingWindow = useRef(false);

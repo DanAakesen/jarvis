@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { useSyncExternalStore, useState, type CSSProperties } from "react";
 import { Check, ArrowCounterClockwise, CalendarBlank } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "./Controls";
 import type { AppearanceController } from "./useAppearance";
@@ -28,9 +28,11 @@ function FinishPreview({values}: {values: AppearanceValues}) {
 }
 
 export function AppearanceView({controller:c}:{controller:AppearanceController}) {
-  const [changes,setChanges]=useState<AppearanceValues>({});
+  const draft=c.drafts.appearance;
+  const changes=useSyncExternalStore(draft.subscribe,draft.get), setChanges=draft.set;
   const [message,setMessage]=useState("");
   const profile=c.profile;
+
   const values={...profile?.effective,...changes};
   const fields=profile?.options.fields ?? {};
   function edit(changed:AppearanceValues) {
@@ -45,7 +47,7 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
     });
   }
   async function save(){
-    try {await c.save(changes);setChanges({});setMessage("Appearance saved.");}
+    try {await c.save(changes);draft.saved(changes);setMessage("Appearance saved.");}
     catch(e){setMessage(e instanceof Error?e.message:"Could not save Appearance.");}
   }
   function field(key:string) {

@@ -1,3 +1,4 @@
+import { guardExit } from "./exit-guard.mjs";
 import { registerPanelBrowser } from "./panel-browser.mjs";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
 import { createArtifactStore } from "./artifact-store.mjs";
@@ -148,6 +149,7 @@ function contextMenu() {
     { label: "Quit Jarvis", click: () => app.quit() },
   ]).popup({ window: win });
 }
+
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
@@ -444,6 +446,7 @@ else {
           rememberDock();
         }
       });
+      guardExit(win, dialog);
       win.on("close", () => {
         stopDrag();
         rememberDock();

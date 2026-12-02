@@ -1,9 +1,12 @@
+import { useExitGuard } from "../ui/useExitGuard";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type Draft={text:string;revision:number};
 type Response=Draft|{conflict:Draft};
+
 export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
   const local=useRef(""), baseline=useRef<Draft|null>(null), collision=useRef<Draft|null>(null);
+  useExitGuard(() => !!owner && (!!collision.current || local.current !== (baseline.current?.text ?? "")));
   const consumed=useRef<number|null>(null);
   const [conflict,setConflict]=useState<Draft|null>(null),[error,setError]=useState("");
   const life=useRef(0),queue=useRef<Promise<unknown>>(Promise.resolve()),timer=useRef(0);

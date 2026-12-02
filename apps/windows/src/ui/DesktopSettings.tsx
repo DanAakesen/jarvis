@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useSyncExternalStore, useEffect, useState, type FormEvent } from "react";
 import { ArrowClockwise, ArrowUpRight, MagnifyingGlass } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
@@ -37,7 +37,10 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
     window.addEventListener("jarvis-settings-category",open);
     return ()=>window.removeEventListener("jarvis-settings-category",open);
   },[]);
-  const [edits,setEdits]=useState<Record<string,Scalar>>({}),[error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const draft=controller.drafts.settings;
+  const edits=useSyncExternalStore(draft.subscribe,draft.get), setEdits=draft.set;
+  const [error,setError]=useState(""),[busy,setBusy]=useState(false);
+
   const [receipt,setReceipt]=useState<SettingsReport|null>(null);
   const source=receipt??remote.data;
   useEffect(()=>{window.dispatchEvent(new Event("jarvis-settings-visible"));},[group,query,!!source]);
@@ -79,7 +82,7 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
       const patch=settingsPatch(cooked),api=window.jarvisWindow;
       const saved=api?await api.workspace<SettingsReport>("saveSettings",patch):(preview={...report,settings:merged(report.settings,patch)});
       if(!valid(saved))throw new Error("Refresh to confirm your saved settings.");
-      setReceipt(saved);setEdits({});
+      setReceipt(saved);draft.saved(edits);
     }catch(e){setError(e instanceof Error?e.message:"Could not save your settings.");}finally{setBusy(false);}
   }
   function fieldControl(f:Field){

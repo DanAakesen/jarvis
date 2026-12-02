@@ -12,10 +12,12 @@ const check = (async () => {
     let event, ack, view;
     const sleep = () => new Promise(r => setTimeout(r, 50));
     window.jarvisWindow = { publishWorkspace: async (_, s) => { view = s.view; }, acknowledgeWorkspace: async (_, id, ok) => { ack = { id, ok }; }, onWorkspaceEvent: f => { event = f; return () => { }; }, connectWorkspace: async () => { }, disconnectWorkspace: async () => { } };
+    const {settingsDraft}=await import('/src/ui/settingsDraft.ts');
+    const drafts={settings:settingsDraft({})};
     function Test() {
         const [p, set] = R.useState('chat');
         useWorkspaceDisplay('fixture', p, set);
-        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null }, openAppearance: () => { } }) : null);
+        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, drafts }, openAppearance: () => { } }) : null);
     }
     D.createRoot(document.body.appendChild(document.createElement('div'))).render(R.createElement(Test));
     for (let i = 0; !event && i < 50; i++)
@@ -29,7 +31,19 @@ const check = (async () => {
         if (ack?.id !== section || ack.ok !== (section !== 'backend') || ack.ok && view.section !== section)
             throw Error(section + ' ' + JSON.stringify({ ack, view }));
     }
-    return '7 visible settings destinations acknowledged, unsupported destination refused';
+    async function navigate(page,section,id) {
+        event({type:'command',command:{operation:'navigate',page,section,commandId:id},expiresAt:Date.now()+3500});
+        for(let i=0;i<80&&ack?.id!==id;i++) await sleep();
+        if(ack?.id!==id||!ack.ok) throw Error(id);
+    }
+    await navigate('settings','personality','edit');
+    const field=()=>document.querySelector('.settings-content textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field(),'Sample draft');
+    field().dispatchEvent(new Event('input',{bubbles:true}));
+    await navigate('home',undefined,'away');
+    await navigate('settings','personality','return');
+    if(field().value!=='Sample draft') throw Error('Settings draft lost during navigation');
+    return '7 destinations acknowledged, unsupported destination refused, inline draft restored';
 });
 app.whenReady().then(async () => {
     const window = new BrowserWindow({

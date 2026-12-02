@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { settingsDraft } from "./settingsDraft";
+import type { Scalar } from "./settings-fields";
+import { useExitGuard } from "./useExitGuard";
+import { useMemo, useCallback, useEffect, useRef, useState } from "react";
 
 const material = {type:"integer", minimum:0, maximum:100};
 const color = {type:["string","null"],pattern:"^#[0-9a-fA-F]{6}$"};
@@ -16,6 +19,11 @@ export function useAppearance() {
   const [account,setAccount]=useState<{name:string}|null>(null);
   const [error,setError]=useState("");
   const [saving,setSaving]=useState(false);
+  const drafts=useMemo(()=>({
+    appearance: settingsDraft<AppearanceValues>({}),
+    settings: settingsDraft<Record<string,Scalar>>({}),
+  }),[account?.name]);
+  useExitGuard(()=>Object.values(drafts).some(draft=>Object.keys(draft.get()).length>0));
   const [signInPending,setSignInPending]=useState(false);
   const [connecting,setConnecting]=useState(false);
   useEffect(()=>native?.onAuthStage(stage=>{
@@ -72,7 +80,7 @@ export function useAppearance() {
     finally {if(account)setSaving(false);else setSignInPending(false);}
   }
   const accountActionLabel=account?"Sign out":connecting?"Connecting account…":signInPending?"Reopen sign-in in Chrome":"Sign in";
-  return {profile,account,error,saving:saving||connecting,save,changeAccount,refresh,accountActionLabel};
+  return {profile,account,drafts,error,saving:saving||connecting,save,changeAccount,refresh,accountActionLabel};
 }
 export type AppearanceController=ReturnType<typeof useAppearance>;
 export function useTheme(profile:AppearanceProfile | null) {
