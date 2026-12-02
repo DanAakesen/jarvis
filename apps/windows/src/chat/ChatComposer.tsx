@@ -55,6 +55,7 @@ export function ChatComposer({
   const text = dictating
     ? [state.draft, state.transcript].filter(Boolean).join(" ").slice(0, chat.live ? undefined : 4000)
     : state.draft;
+  const sendLabel = busy && chat.live ? "Steer reply" : "Send message";
   const slot = busy && !(chat.live && text.trim()) ? "stop" : text.trim() ? "send" : "voice";
   const focusComposer = useCallback(
     (element: HTMLTextAreaElement | null) => {
@@ -147,7 +148,7 @@ export function ChatComposer({
         id={full ? "full-message" : "widget-message"}
         value={text}
         maxLength={chat.live ? 20000 : 4000}
-        placeholder="Ask Jarvis"
+        placeholder={busy && chat.live ? "Steer this reply" : "Ask Jarvis"}
         readOnly={dictating}
         rows={1}
         onChange={(event) =>
@@ -297,14 +298,14 @@ export function ChatComposer({
               slot === "stop"
                 ? "Stop reply"
                 : slot === "send"
-                  ? "Send message"
+                  ? sendLabel
                   : "Voice"
             }
             title={
               slot === "stop"
                 ? "Stop reply"
                 : slot === "send"
-                  ? "Send message"
+                  ? sendLabel
                   : (chat.live ? "Start voice" : "Start voice preview")
             }
             disabled={dictating && slot !== "stop"}

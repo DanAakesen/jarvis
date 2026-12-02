@@ -22,9 +22,12 @@ function message(row:OwnerMessage,historical=false){
 export function usePreviewChat(tasks: Task[],owner:string|null) {
   const api=window.jarvisWindow;
   const [error,setError]=useState(""), [historyError,setHistoryError]=useState("");
+  const [recovery,setRecovery]=useState("");
+  const reconnect=useRef<()=>void>(()=>{});
   const [next,setNext]=useState<string|null>(null);
   const [cursorBusy,setCursorBusy]=useState(false);
   const activeOwner=useRef(owner);activeOwner.current=owner;
+  const turn=useRef<string|null>(null);
   const sending=useRef(false),pending=useRef<string|null>(null);
   const [activity,setActivity]=useState<string>("");
   const [tools,setTools]=useState<ToolCall[]>([]);
@@ -38,13 +41,13 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const attachmentBatch=useRef<string[]>([]);
   const shared=useSharedDraft(owner,renderDraft);
   const sharedRef=useRef(shared);sharedRef.current=shared;
-  const loaded=useRef(false), reading=useRef(false);
+  const loaded=useRef(false), reading=useRef(false), again=useRef(false);
   const conversation=useRef(state);
   conversation.current=state;
   async function history(before?:string){
     if(!api||!owner)return;
     const generation=owner;
-    if(reading.current)return;
+    if(reading.current){again.current ||= !before;return;}
     reading.current=true;
     if(before)setCursorBusy(true);
     try{
@@ -56,41 +59,115 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(!sync)setNext(data.nextCursor);
       loaded.current=true;
     }catch(e){if(activeOwner.current===generation)setHistoryError(e instanceof Error?e.message:"Could not load history.");}
-    finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);}}
+    finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);
+      if(again.current){again.current=false;void history();}}}
   }
   useEffect(()=>{
     if(!api)return;
-    loaded.current=reading.current=false;
-    reduce({type:"native-reset"});setTools([]);setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;
+    again.current=loaded.current=reading.current=false;turn.current=null;
+    reduce({type:"native-reset"});setTools([]);setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
     if(!owner)return;
     let active=true;
-    const unsub=api.onChatEvent(({name,data})=>{
+    let lost=false, retryTimer=0, attempts=0, recovering=false;
+    const recover=()=>{
+      clearTimeout(retryTimer);
+      if(!active||sending.current||recovering)return;
+      recovering=true;
+      const checking=lost;
+      void api.resumeChat().then(found=>{
+        if(active&&!found&&checking){
+          lost=false;attempts=0;
+          setRecovery("");
+          if(conversation.current.messages.some((m:{id:string})=>m.id==="streaming")){
+            reduce({type:"native-clear-partial"});
+            setError("Live reply ended. Check the saved conversation before retrying.");
+          }
+          void history();
+          sharedRef.current.refresh();
+        }
+      }).catch(()=>{
+        if(active){
+          lost=true;
+          setRecovery("Could not reconnect. Check Chat before sending again.");
+        }
+      }).finally(()=>{recovering=false;});
+    };
+    reconnect.current=recover;
+    const unsub=api.onChatEvent(({name,data,turnId})=>{
       if(!active)return;
+      if(turnId)turn.current=turnId;
+      if(["done","error","superseded","disconnected"].includes(name))turn.current=null;
+      if(name==="disconnected"){
+        lost=true;pending.current=null;setActivity("");
+        reduce({type:"native-patch",patch:{phase:"idle"}});
+        setRecovery("The reply was interrupted. Reconnect to check its status.");
+        if(attempts++===0)retryTimer=window.setTimeout(recover,900);
+        return;
+      }
+      if(lost){lost=false;setRecovery("");clearTimeout(retryTimer);}
+      if(["done","error","superseded"].includes(name))attempts=0;
       if(name==="user"||name==="continued"||name==="interrupted"||name==="done"){
         if(typeof data?.id!=="string"||typeof data.text!=="string")return;
-        reduce({type:"native-message",message:message(data as OwnerMessage)});
+        reduce({type:"native-message",message:message(data as OwnerMessage),continuing:name==="interrupted"||name==="continued"});
+        if(name==="continued"||name==="interrupted"||name==="done")void history();
         if(name==="user"){setError("");if(pending.current!==null && pending.current.trim()===data.text.trim()){sharedRef.current.accepted(pending.current);attachments.clear(attachmentBatch.current);attachmentBatch.current=[];pending.current=null;}}
         if(name==="done"||name==="interrupted")setActivity("");
       }else if(name==="delta" && typeof data?.text==="string"){reduce({type:"native-delta",text:data.text,at:new Date().toISOString()});}
       else if(name==="tool_activity" && data){setTools(prev=>mergeActivity(prev,data));reduce({type:"native-patch",patch:{phase:"working"}});}
       else if(["commentary","acknowledgment","progress"].includes(name) && typeof data?.text==="string")setActivity(data.text);
-      else if(["error","disconnected","superseded"].includes(name)){setError(typeof data?.error==="string"?data.error:"The turn ended. Check conversation history.");reduce({type:"native-patch",patch:{phase:"idle"}});}
+      else if(["error","superseded"].includes(name)){setError(typeof data?.error==="string"?data.error:"The turn ended. Check conversation history.");reduce({type:"native-patch",patch:{phase:"idle"}});}
     });
     void history();
-    void api.resumeChat().catch(e=>{if(active)setError(e.message);});
-    let timer=0;
+    recover();
+    let timer=0, attach=false, failures=0, poll=0;
     const sync=()=>{
       if(timer)return;
       timer=window.setTimeout(()=>{
         timer=0;
-        if(!active||sending.current||conversation.current.voice||isBusy(conversation.current.phase))return;
+        if(!active)return;
+        if(sending.current){sync();return;}
+        if(lost || attach && !conversation.current.voice && !isBusy(conversation.current.phase))recover();
+        attach=false;
         void history();
-      },450);
+        sharedRef.current.refresh();
+      },180);
     };
-    const off=api.onWorkspaceEvent(event=>{if(event.type==="ready"||event.type==="now")sync();});
-    window.addEventListener("focus",sync);window.addEventListener("online",sync);
-    const poll=window.setInterval(sync,30000);
-    return ()=>{active=false;unsub();off();clearTimeout(timer);clearInterval(poll);window.removeEventListener("focus",sync);window.removeEventListener("online",sync);};
+    const off=api.onWorkspaceEvent(event=>{
+      if(event.type==="conversation"||event.type==="ready"||event.type==="now"){
+        attach ||= !!event.started || event.type==="ready";
+        sync();
+      }
+    });
+    // Steering, notifications and short completed turns may have no start
+    // event. Probe one persisted row, then merge only when it is unknown.
+    const probe=async()=>{
+      try{
+        if(!document.hidden&&!reading.current&&!sending.current){
+          if(lost)recover();
+          const data=await api.workspace<{messages:OwnerMessage[]}>("history",{limit:1});
+          if(!active)return;
+          const newest=data.messages[0];
+          if(!loaded.current||failures||newest&&!conversation.current.messages.some((m:{id:string})=>m.id===newest.id)){
+            attach ||= newest?.role==="dan";
+            sync();
+          }
+          failures=0;
+        }
+      }catch{failures=Math.min(3,failures+1);if(active&&failures===1)sync();}
+      finally{
+        if(active)poll=window.setTimeout(probe,Math.min(30000,(isBusy(conversation.current.phase)?2000:6000)*2**failures));
+      }
+    };
+    const visible=()=>{if(!document.hidden){attach=true;sync();}};
+    window.addEventListener("focus",sync);window.addEventListener("online",visible);
+    document.addEventListener("visibilitychange",visible);
+    poll=window.setTimeout(probe,2000);
+    return ()=>{
+      active=false;clearTimeout(retryTimer);reconnect.current=()=>{};
+      unsub();off();clearTimeout(timer);clearTimeout(poll);
+      window.removeEventListener("focus",sync);window.removeEventListener("online",visible);
+      document.removeEventListener("visibilitychange",visible);
+    };
   },[api,owner]);
   const dictation=useRef<string|null>(null), finishingDictation=useRef(false);
   const draftNow=useRef(state.draft);draftNow.current=state.draft;
@@ -120,6 +197,8 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const sendLive=async(text:string,steer=false,visual?:{source:"screen"|"camera";frame:string})=>{
     if(!api||!owner||sending.current)return;
     const generation=owner;
+    if(recovery){reconnect.current();return;}
+    const expectedTurn=turn.current;
     sending.current=true;setError("");
     try{
       const saved=await shared.flush();
@@ -128,8 +207,9 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(steer&&visual)throw Error("Wait for this reply to finish or stop sharing before steering.");
       if(steer&&attachments.items.length)throw new Error("Send attachments after the active reply finishes.");
       if(steer){
-        const row=await api.steerChat(text,revision);
-        reduce({type:"native-message",message:{...row,at:new Date().toISOString(),role:"user"}});
+        const row=await api.steerChat(text,revision,expectedTurn);
+        if(activeOwner.current!==generation)return;
+        reduce({type:"native-steer",message:{...row,role:"user"}});
         shared.accepted(text);
       }else{
         const batch=await attachments.prepare();
@@ -250,7 +330,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
                 : "Ready when you are";
   const reason=(error || shared.error || historyError).replace(/^Error invoking remote method '[^']+': (?:Error: )?/,"");
   const offline=/could not reach the server/i.test(reason);
-  const retrySync=offline?()=>{
+  const retrySync=recovery?reconnect.current:offline?()=>{
     if(error)setError("");
     shared.refresh();void history();
   }:undefined;
@@ -258,6 +338,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     ? error?"Connection lost. Check Chat before sending again."
       : shared.error?"Draft sync paused. Your text stays here.":"Chat could not refresh. Retrying automatically."
     : reason;
-  return { state, dispatch, attachments, busy, retrySync, levels:voice.levels, orbState, status:activity || status, error:statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  return { state, dispatch, attachments, busy, retrySync, levels:voice.levels, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

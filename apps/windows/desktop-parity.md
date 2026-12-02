@@ -4,6 +4,12 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+Two independent Windows transports attached to the same local backend turn
+over HTTP. Either could start, the other could steer, and both received the
+continuation and final answer. The isolated Electron check covers incoming
+messages, missed broadcasts, reconnect and late steering without resubmission.
+Production iPhone-to-Windows steering still needs device verification.
+
 The signed-in portable bundle read the live owner session, Appearance, Notes
 preferences, draft, conversation search and surrounding history. Navigation
 covered three widget tabs and twelve desktop destinations. The server negotiated

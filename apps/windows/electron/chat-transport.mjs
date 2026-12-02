@@ -21,7 +21,7 @@ export async function* readEvents(body, maxLength=2_000_000) {
   }
 }
 export function createChatTransport(request, emit, origins){
-  let sessionId=null, active=null, generation=0, opening=false;
+  let sessionId=null, active=null, detached=null, generation=0, opening=false;
   const valid=id=>typeof id==="string"&&/^[1-9]\d{0,18}$/.test(id);
   const base=()=>"/conversation/sessions/"+sessionId;
   async function pump(res,turn){
@@ -29,13 +29,19 @@ export function createChatTransport(request, emit, origins){
     try{
       for await(const event of readEvents(res.body)){
         if(active!==turn)break;
-        if(event.name==="user" && valid(event.data?.id))turn.messageId=event.data.id;
-        if(["done","error","superseded","interrupted"].includes(event.name))finished=true;
-        emit(event);
+        if(event.name==="user" && !turn.messageId && valid(event.data?.id))turn.messageId=event.data.id;
+        if(["done","error","superseded"].includes(event.name))finished=true;
+        else if(["continued","user","delta","tool_activity"].includes(event.name))finished=false;
+        emit({...event,turnId:turn.messageId});
       }
       if(active===turn&&!finished)emit({name:"disconnected",data:{error:"The connection ended before a final response. Reconnect to check the turn."}});
-    }catch{if(active===turn)emit({name:"disconnected",data:{error:"The response stream was interrupted."}});}
-    finally{if(active===turn)active=null;}
+    }catch{if(active===turn&&!finished)emit({name:"disconnected",data:{error:"The response stream was interrupted."}});}
+    finally{
+      if(active===turn){
+        detached=!finished&&turn.messageId?{sessionId,messageId:turn.messageId}:null;
+        active=null;
+      }
+    }
   }
   async function submit(text, revision, attachmentIds, visual) {
     if(typeof text!=="string"||!text.trim()||text.length>20000)throw new Error("Enter a message of up to 20,000 characters.");
@@ -72,7 +78,7 @@ export function createChatTransport(request, emit, origins){
       const payload={text,...(visualContext?{visualContext}:{}),engine:"pi",...(windowsOrigin?{windowsOrigin}:{}),...(captured?.share?{sharedScreenContext:captured.share}:{}),...(Number.isInteger(revision)?{draftRevision:revision}:{}),...(attachmentIds?.length?{attachmentIds}:{})};
       const response=await request("POST",base()+"/turns",payload,{Accept:"text/event-stream"},[],true);
       if(start!==generation){await response.body?.cancel();return;}
-      active={messageId:null};void pump(response,active);
+      detached=null;active={messageId:null};void pump(response,active);
     }finally{if(start===generation)opening=false;}
   }
   return {
@@ -81,11 +87,15 @@ export function createChatTransport(request, emit, origins){
       if(active||opening)return !!active;
       const start=generation;opening=true;
       try{
-        const {turns}=await(await request("GET","/conversation/turns/active")).json();
-        const turn=turns.find(t=>t.sessionId===sessionId)??turns[0];
+        let turn=detached;
+        if(!turn){
+          const {turns}=await(await request("GET","/conversation/turns/active")).json();
+          turn=turns.find(t=>t.sessionId===sessionId)??(turns.length===1?turns[0]:null);
+        }
         if(start!==generation||!turn||!valid(turn.sessionId)||!valid(turn.messageId))return false;
-        const response=await request("GET","/conversation/sessions/"+turn.sessionId+"/turns/"+turn.messageId+"/events",undefined,{Accept:"text/event-stream"},[],true);
+        const response=await request("GET","/conversation/sessions/"+turn.sessionId+"/turns/"+turn.messageId+"/events",undefined,{Accept:"text/event-stream"},[404],true);
         if(start!==generation){await response.body?.cancel();return false;}
+        if(response.status===404){detached=null;await response.body?.cancel();return false;}
         sessionId=turn.sessionId; active={messageId:turn.messageId};void pump(response,active);return true;
       }finally{if(start===generation)opening=false;}
     },
@@ -93,10 +103,14 @@ export function createChatTransport(request, emit, origins){
       if(!active?.messageId)throw new Error("Waiting for the server to acknowledge this turn.");
       await request("POST",base()+"/turns/"+active.messageId+"/cancel");
     },
-    async steer(text,revision){
+    async steer(text,revision,expectedTurn){
+      if(!valid(expectedTurn)||active?.messageId!==expectedTurn)
+        throw new Error("That reply is no longer active. Your follow-up is still in the composer.");
       if(!active || typeof text!=="string" || !text.trim() || text.length>20000)throw new Error("Enter a follow-up to the active reply.");
-      return (await request("POST",base()+"/steer",{text,...(Number.isInteger(revision)?{draftRevision:revision}:{})})).json();
+      const result=await request("POST",base()+"/steer",{text,...(Number.isInteger(revision)?{draftRevision:revision}:{})},{"x-jarvis-turn-id":expectedTurn},[409]);
+      if(result.status===409)throw new Error("That reply finished before the follow-up arrived. Your text is still here.");
+      return result.json();
     },
-    reset(){generation++;active=null;sessionId=null;opening=false;},
+    reset(){generation++;active=null;detached=null;sessionId=null;opening=false;},
   };
 }

@@ -34,7 +34,7 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   sendChat: (text,revision,attachmentIds,visual) => ipcRenderer.invoke("owner:chat-send",text,revision,attachmentIds,visual),
   resumeChat: () => ipcRenderer.invoke("owner:chat-resume"),
   stopChat: () => ipcRenderer.invoke("owner:chat-stop"),
-  steerChat: (text,revision) => ipcRenderer.invoke("owner:chat-steer",text,revision),
+  steerChat: (text,revision,id) => ipcRenderer.invoke("owner:chat-steer",text,revision,id),
   onChatEvent: callback => subscribe("owner:chat-event", callback),
   onAuthStage: callback=>subscribe("owner:auth-stage",callback),
   account: () => ipcRenderer.invoke("owner:account"),

@@ -39,7 +39,7 @@ interface Window {
     disconnectWorkspace:(lease:string)=>Promise<void>;
     publishWorkspace:(lease:string,snapshot:import("@jarvis/contracts").WorkspaceSnapshot,surface:"widget"|"desktop")=>Promise<void>;
     acknowledgeWorkspace:(lease:string,id:string,applied:boolean,reason?:string)=>Promise<void>;
-    onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"board"|"now"|"job";command?:import("@jarvis/contracts").WorkspaceCommand;id?:string;expiresAt?:number;trustedBlobHost?:string})=>void)=>()=>void;
+    onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"board"|"now"|"job"|"conversation";started?:boolean;command?:import("@jarvis/contracts").WorkspaceCommand;id?:string;expiresAt?:number;trustedBlobHost?:string})=>void)=>()=>void;
     workspace: <T>(operation:string,input?:Record<string,unknown>)=>Promise<T>;
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;
     listDisplays:()=>Promise<{id:string;name:string}[]>;
@@ -47,8 +47,8 @@ interface Window {
     sendChat:(text:string,revision?:number,attachmentIds?:string[],visual?:{source:"camera"|"screen";frame:string})=>Promise<void>;
     resumeChat:()=>Promise<boolean>;
     stopChat:()=>Promise<void>;
-    steerChat:(text:string,revision?:number)=>Promise<{id:string;text:string}>;
-    onChatEvent:(callback:(event:{name:string;data:Record<string,unknown> | null})=>void)=>()=>void;
+    steerChat:(text:string,revision:number|undefined,id:string|null)=>Promise<{id:string;text:string;at:string}>;
+    onChatEvent:(callback:(event:{turnId?:string;name:string;data:Record<string,unknown> | null})=>void)=>()=>void;
     onAuthStage:(cb:(stage:"browser"|"exchanging"|"session"|"signed-in"|"failed")=>void)=>()=>void;
     account: () => Promise<{name:string} | null>;
     signIn: () => Promise<{name:string}>;

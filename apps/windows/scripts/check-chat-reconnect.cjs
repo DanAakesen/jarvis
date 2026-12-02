@@ -8,25 +8,40 @@ const check = async()=>{
  const React=(await import('/node_modules/.vite/deps/react.js')).default;
  const DOM=(await import('/node_modules/.vite/deps/react-dom_client.js')).default;
  const {usePreviewChat}=await import('/src/chat/usePreviewChat.ts');
- let online=false,chat, sent=0, reads=0;
- const draft={text:"Keep this sample",revision:1};
+ let online=false,chat, sent=0, reads=0, event, resumes=0;
+ let feed, remote=false, reject=false;
+ const messages=[];
+ const add=(text,role='dan')=>{const row={text,role,id:String(10+messages.length),at:new Date().toISOString()};messages.push(row);return row};
+ let draft={text:"Keep this sample",revision:1};
  window.jarvisWindow=new Proxy({
-   workspace:async op=>{
+   onWorkspaceEvent:fn=>{feed=fn;return ()=>{}},
+   steerChat:async(text,revision,id)=>{
+     if(id!=="10"||revision!==draft.revision)throw Error('Wrong turn or draft');
+     if(reject)throw Error('Reply finished');
+     draft={text:"",revision:revision+1};
+     return add(text);
+   },
+   workspace:async (op,input)=>{
+     if(op==="writeDraft")return draft={text:input.text,revision:draft.revision+1};
      if(op==="draft")return draft;
      if(op==="history"){
        reads++;
        if(!online)throw Error("Error invoking remote method 'owner:workspace': Error: Jarvis could not reach the server.");
-       return {messages:[],nextCursor:null};
+       return {messages:messages.slice(-input.limit),nextCursor:null};
      }
      throw Error(op);
    },
-   sendChat:async()=>{sent++},resumeChat:async()=>false
+   sendChat:async()=>{sent++},onChatEvent:fn=>{event=fn;return ()=>{}},resumeChat:async()=>{resumes++;
+     if(!remote)return false;
+     event({name:'user',data:messages[0],turnId:"10"});
+     event({name:'delta',data:{text:"Partial"},turnId:"10"});
+     return true;}
  },{get:(o,key)=>o[key]??(String(key).startsWith("on")?()=>()=>{}:async()=>{})});
  const tasks=[];
  function Test(){chat=usePreviewChat(tasks,'fixture');return null;}
  DOM.createRoot(document.body.appendChild(document.createElement('section'))).render(React.createElement(Test));
  async function until(test){
-   for(let i=0;i<100;i++){if(test())return;await new Promise(r=>setTimeout(r,50));}
+   for(let i=0;i<200;i++){if(test())return;await new Promise(r=>setTimeout(r,50));}
    throw Error('Refresh timed out');
  }
  await until(()=>chat?.retrySync&&chat.state.draft===draft.text);
@@ -38,8 +53,30 @@ const check = async()=>{
  await until(()=>chat.retrySync);
  online=true;chat.retrySync();
  await until(()=>!chat.error);
- if(reads<4||sent||chat.state.draft!==draft.text)throw Error('Unsafe retry');
- return 'Automatic and manual reconnect cleared history errors, retained the draft and sent nothing.';
+ const before=resumes;
+ event({name:"disconnected",data:{}});
+ await until(()=>chat.retrySync);
+ await until(()=>resumes>before&&!chat.error);
+ if(reads<5||sent||chat.state.draft!==draft.text)throw Error('Unsafe retry');
+ remote=true;add("Phone request");
+ feed({type:"conversation",started:true});
+ await until(()=>chat.busy&&chat.state.messages.at(-1)?.text==="Partial");
+ chat.dispatch({type:"send",text:chat.state.draft});
+ await until(()=>chat.state.draft===""&&chat.state.messages.length===3);
+ add("Second phone instruction");
+ await until(()=>chat.state.messages.length===4);
+ if(chat.state.messages.at(-1).text!=="Partial")throw Error("Steering lost live reply");
+ event({name:"continued",turnId:"10",data:add("First reply","jarvis")});
+ reject=true;
+ chat.dispatch({type:"draft",text:"Late instruction"});
+ await until(()=>chat.state.draft==="Late instruction");
+ chat.dispatch({type:"send",text:chat.state.draft});
+ await until(()=>chat.error==="Reply finished");
+ remote=false;
+ event({name:"done",turnId:"10",data:add("Final reply","jarvis")});
+ await until(()=>!chat.busy&&chat.state.messages.map(m=>m.id).join()==="10,11,12,13,14");
+ if(sent||chat.state.draft!=="Late instruction")throw Error("Unsafe late steer");
+ return 'Reconnect, incoming turn, local and remote steering, continued reply and late draft retention passed.';
 };
 app.whenReady().then(async () => {
     const window = new BrowserWindow({

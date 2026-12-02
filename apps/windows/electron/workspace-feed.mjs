@@ -64,6 +64,8 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab) {
           c.pending.set(cmd.commandId,until);emit({type:"command",command:cmd,expiresAt:until});
         }else if(name==="workspace-cancel"&&validId(data?.commandId)){
           c.pending.delete(data.commandId);emit({type:"cancel",id:data.commandId});
+        }else if(name==="jarvis-activity"&&["thinking","ended","failed","interrupted"].includes(data?.type)){
+          emit({type:"conversation",started:data.source==="chat"&&data.type==="thinking"});
         }else if(["now","board","job","mode","mode_changed"].includes(name))emit({type:name.startsWith("mode")?"now":name});
       }
     }catch{ /* The owner expiry path disposes this connection. Recover network interruptions below. */ }
