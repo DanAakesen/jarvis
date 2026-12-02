@@ -3,7 +3,7 @@
 .chat-typing>.chat-composer {
   position:absolute; z-index:3; inset:auto 16px var(--composer-inset);
 }
-.chat-view-full .chat-typing>.chat-composer { inset-inline:0; }
+.chat-view-full .chat-typing>.chat-composer { inset-inline:var(--conversation-inset); }
 .chat-typing:has(>.chat-composer)>.chat-messages {
   --clearance:calc(var(--composer-room,110px) + var(--composer-inset) + 18px);
   padding-bottom:var(--clearance);

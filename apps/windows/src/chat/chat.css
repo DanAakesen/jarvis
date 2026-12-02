@@ -836,7 +836,6 @@ html[data-motion="reduced"] .orb-reply-actions > button svg {
 }
 .chat-view-full {
   width: 100%;
-  max-width: 720px;
   align-self: center;
 }
 .chat-view-full .chat-toolbar {
@@ -1000,7 +999,39 @@ html[data-theme=light] .chat-orb-depth {opacity:.62;}
 .full-chat-main[data-chat=true] .full-heading-actions {pointer-events:auto;}
 .full-chat-main[data-chat=true] .desktop-page-content {height:100%;}
 .chat-view-full {max-width:none;}
-.chat-view-full .chat-typing {width:min(720px,calc(100% - var(--chat-gutter)*2));margin-inline:auto;padding-block:var(--heading-room) 20px;box-sizing:border-box;}
+.chat-view-full .chat-typing {
+  /* Percentages follow the remaining chat space as either pane changes. */
+  --conversation-inset:max(clamp(18px,5%,84px),calc((100% - 1440px) / 2));
+  width:100%;box-sizing:border-box;padding-block:var(--heading-room) 20px;
+}
+.chat-view-full .chat-messages {
+  padding-inline:var(--conversation-inset);
+  scrollbar-gutter:stable both-edges;
+}
+.chat-view-full .chat-message.is-user {max-width:min(89%,92ch)}
+.chat-view-full .jarvis-markdown > :is(p,ol,ul,blockquote) {max-width:112ch}
+@property --scroll-ink {syntax:"<percentage>";inherits:true;initial-value:12%}
+@media(forced-colors:none) {
+  .chat-view .chat-messages {
+    scrollbar-width:auto;scrollbar-color:auto;
+    transition:--scroll-ink .32s ease-out;
+  }
+  .chat-view .chat-messages[data-scrolling] {--scroll-ink:40%;transition-duration:.08s}
+  .chat-messages::-webkit-scrollbar {width:14px;height:14px}
+  .chat-messages::-webkit-scrollbar-button {display:none}
+  .chat-messages::-webkit-scrollbar-track,.chat-messages::-webkit-scrollbar-corner {background:transparent}
+  .chat-view-full .chat-messages::-webkit-scrollbar-track:vertical {margin:var(--heading-room) 0 28px}
+  .chat-messages::-webkit-scrollbar-thumb {
+    min-height:44px;border:5px solid transparent;border-radius:99px;
+    background:color-mix(in srgb,var(--muted) var(--scroll-ink),transparent) padding-box;
+  }
+  .chat-messages::-webkit-scrollbar-thumb:hover {
+    border-width:4px;background-color:color-mix(in srgb,var(--muted) 56%,transparent);
+  }
+  .chat-messages::-webkit-scrollbar-thumb:active {border-width:4px;background-color:var(--muted)}
+  .chat-view[data-motion=still] .chat-messages {transition:none}
+}
+@media(prefers-reduced-motion:reduce) {.chat-view .chat-messages {transition:none}}
 #panel-chat.chat-shell {padding:0;}
 #panel-chat .chat-typing {padding:0 16px 12px;box-sizing:border-box;}
 .voice-view {padding:0 16px 12px;box-sizing:border-box;}

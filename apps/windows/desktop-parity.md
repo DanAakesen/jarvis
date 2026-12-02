@@ -4,6 +4,13 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+The signed-in Windows service passed 23 production read-shape checks across
+settings, models, routines, targets, proactive controls, Activity, jobs,
+status, library, shared draft, usage and Factory. No records were edited.
+With Vite running, `npx electron scripts/check-chat-width.cjs` checks Chat at
+900, 1600 and 1920 px, with the right pane open, and drags the scrollbar.
+The conversation and composer share a fluid width capped at 1440 px.
+
 Opening performance was compared with build E59263410D using 100 synthetic
 messages and three paired, software-rendered Electron runs. Median time to
 the first animation callback with the destination mounted fell from 263 to

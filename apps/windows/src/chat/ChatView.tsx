@@ -58,6 +58,8 @@ export function ChatView({
   const ready=useDeferredValue(true,false);
   const placement=placeTools(ready?state.messages:[],chat.tools,busy);
   const messages = useRef<HTMLDivElement>(null);
+  const scrollFade=useRef(0);
+  useEffect(()=>()=>clearTimeout(scrollFade.current),[]);
   const composer = useRef<HTMLTextAreaElement>(null);
   const transcript=useRef<HTMLDivElement>(null);
   const followVoice=useRef(true);
@@ -239,6 +241,9 @@ export function ChatView({
               ref={messages}
               onScroll={event=>{
                 const el=event.currentTarget;
+                if(!el.hasAttribute("data-scrolling"))el.setAttribute("data-scrolling","");
+                clearTimeout(scrollFade.current);
+                scrollFade.current=window.setTimeout(()=>el.removeAttribute("data-scrolling"),650);
                 const bottom=el.scrollHeight-el.scrollTop-el.clientHeight<60;
                 if(!bottom&&!firstId)setFirstId(state.messages[start]?.id??null);
                 setFollow(bottom);
