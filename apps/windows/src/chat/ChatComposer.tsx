@@ -18,6 +18,7 @@ import {
   File,
 } from "@phosphor-icons/react";
 import { useVisualFeed } from "./useVisualFeed";
+import { ComposerGlass } from "./ComposerGlass";
 import { CameraCapture } from "./CameraCapture";
 import { fileTypes, photoTypes } from "../../shared/attachments.mjs";
 import { Button, IconButton } from "../ui/Controls";
@@ -165,11 +166,14 @@ export function ChatComposer({
       />
       {visual.controls}
       <input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]));event.currentTarget.value="";}}/>
+      <ComposerGlass/>
       {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send">{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
       {chat.attachments.error&&<p role="alert">{chat.attachments.error}</p>}
       {chat.attachments.uploading&&<span role="status">Attaching files…</span>}
       {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
-      {chat.error && <p role="alert">{chat.error}</p>}
+      {chat.error && <div className="composer-sync" role="status"><span>{chat.error}</span>
+        {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
+      </div>}
       <div className="composer-actions">
         <div className="composer-plus-anchor">
           <IconButton

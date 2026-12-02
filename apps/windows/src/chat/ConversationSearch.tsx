@@ -6,7 +6,7 @@ import { MarkdownText } from "../ui/MarkdownText";
 import type { PreviewChat } from "./usePreviewChat";
 
 type Line = {id:string;role:string;text:string};
-function Context({hit}:{hit:ConversationSearchHit}) {
+export function Context({hit}:{hit:ConversationSearchHit}) {
   const [lines,setLines]=useState<Line[]>();
   const [error,setError]=useState("");
   useEffect(()=>{
@@ -33,7 +33,7 @@ function Context({hit}:{hit:ConversationSearchHit}) {
 }
 const sources={chat:"Chat",voice:"Voice",phone:"Phone"};
 const icons={chat:ChatCircleText,voice:Microphone,phone:Phone};
-export function ConversationSearch({query,chat,account}:{query:string;chat:PreviewChat;account:string|null}) {
+export function ConversationSearch({query,chat,account,onHit}:{onHit?:(hit:ConversationSearchHit)=>void;query:string;chat:PreviewChat;account:string|null}) {
   const [source,setSource]=useState("");
   const [range,setRange]=useState("");
   const [expanded,setExpanded]=useState("");
@@ -88,7 +88,7 @@ export function ConversationSearch({query,chat,account}:{query:string;chat:Previ
         const Icon=icons[hit.source]??ChatCircleText;
         const stamp=hit.at?new Date(hit.at).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"}):"";
         return <div key={hit.messageId}>
-          <Button variant="row" aria-expanded={open} onClick={()=>setExpanded(open?"":hit.messageId)}>
+          <Button variant="row" aria-expanded={open} onClick={()=>onHit?onHit(hit):setExpanded(open?"":hit.messageId)}>
             <Icon size={20}/>
             <span className="library-row-text"><strong>{hit.snippet}</strong><small>{[hit.role==="dan"?"You":"Jarvis",sources[hit.source],stamp].filter(Boolean).join(" · ")}</small></span>
             {open?<CaretDown size={15}/>:<CaretRight size={15}/>}

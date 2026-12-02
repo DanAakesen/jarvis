@@ -51,6 +51,62 @@ void app.whenReady().then(async()=>{
  await delay(1050);
 
  assert(await run(()=>window.motions.includes('release')&&!!document.querySelector('.graph-stage canvas')));
+ assert(await run(()=>document.querySelector('.search-panel')?.parentElement?.classList.contains('desktop-columns')));
+ for(const [selector,match] of [
+   ['.overview-columns section:last-child button','Release review'],
+   ['.overview-task .ui-row','Priority'],
+   ['.conversation-search .ui-row','release']
+ ]){
+   await run(s=>document.querySelector('.search-panel '+s).click(),selector);
+   await delay(280);
+   assert(await run(s=>document.querySelector('.search-detail')?.innerText.includes(s),match),selector);
+   await click('Back to results');await delay(300);
+   assert(await run(()=>document.querySelector('.overview-search input').value==='release'));
+ }
+ await click('Hide search results');await delay(200);
+ await click('Show results');await delay(300);
+ await click('Chat');await delay(600);
+ await run(()=>{
+   const feed=document.querySelector('.chat-messages');
+   feed.replaceChildren();
+   for(let i=0;i<20;i++){
+    const item=document.createElement('p'); item.style.cssText='font-size:16px;line-height:1.8;margin:20px 4px';
+    item.innerText=i%2?'The updated plan is ready for review. You have two tasks due today.':'Would you like to open the release notes or look at your calendar first?';
+    feed.appendChild(item);
+   }
+   feed.scrollTop=feed.scrollHeight;
+ });
+ await delay(300);
+ const result=await run(()=>{
+ const form=document.querySelector('.chat-composer'), feed=document.querySelector('.chat-messages');
+ const rect=e=>e.getBoundingClientRect();
+ const result={below:rect(feed).bottom>rect(form).bottom,clear:rect(feed.lastElementChild).bottom<=rect(form).top,lens:getComputedStyle(form).backdropFilter,fill:getComputedStyle(form).backgroundColor};
+ feed.scrollTop-=196;return result;
+ });
+ console.log(result);assert(result.below&&result.clear&&result.lens.includes('url'));
+
+ const pos=await run(()=>{
+ const form=document.querySelector('.chat-composer'),feed=document.querySelector('.chat-messages');
+ feed.style.background="repeating-linear-gradient(45deg,#fff 0px 8px,#000 8px 16px)";
+ feed.style.maskImage="none";
+ const r=form.getBoundingClientRect();return {x:Math.round(r.x+80),y:Math.round(r.y+2),width:250,height:40};
+ });
+ await delay(400);const before=(await wc.capturePage(pos)).toBitmap();
+ await run(()=>document.querySelector('.chat-composer').style.setProperty('--composer-lens','blur(0)'));
+ await delay(350);const after=(await wc.capturePage(pos)).toBitmap();
+ let diff=0;for(let i=0;i<before.length;i+=4)if(Math.abs(before[i]-after[i])>6)diff++;
+ console.log("Lens changed stripe pixels",diff);assert(diff>80);
+for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Service status','Settings','Appearance']){
+   await click(name);await delay(420);
+   const result=await run(()=>{
+     const header=document.querySelector('.full-chat-heading').getBoundingClientRect();
+     const scroller=document.querySelector('.desktop-page-content :is(.desktop-library>.library-view>.library-scroll,.desktop-calendar,.factory-page,.insights-page,.settings-content,.appearance-page)');
+     if(!scroller)return null;
+     const top=scroller.getBoundingClientRect().top;
+     return {overlap:top<header.bottom,clear:top+parseFloat(getComputedStyle(scroller).paddingTop)>=header.bottom-1};
+   });
+   assert(result?.overlap&&result.clear,name+' '+JSON.stringify(result));
+ }
  await click('Factory');await delay(500);
  assert(await run(()=>document.querySelector('.factory-lane').dataset.stage==='backlog'));
  console.log('Home overlap, single/double caption toggle, graph motion, Backlog passed.');

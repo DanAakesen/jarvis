@@ -1,3 +1,4 @@
+import { PaneResizer } from "./PaneResizer";
 import { type CSSProperties } from "react";
 import { motion } from "motion/react";
 import { Stack, X, Globe, Plus, Columns, Rows, RowsPlusBottom, Square } from "@phosphor-icons/react";
@@ -27,11 +28,7 @@ export function ChatSidePanel({tabs,workspace,account,onNote,reduced}:{tabs:Pane
   }
   return <motion.aside id="chat-side-panel" aria-label="Chat side panel" className="chat-side-panel" style={{width:width+"%"}}
     initial={reduced?false:{opacity:0,x:12}} animate={{opacity:1,x:0}} transition={{duration:reduced?0:.24,ease:[.16,1,.3,1]}}>
-    <div role="separator" aria-label="Resize chat side panel" tabIndex={0} aria-orientation="vertical" aria-valuenow={width} aria-valuemin={28} aria-valuemax={65} className="side-panel-resizer"
-      onPointerDown={e=>{e.preventDefault();e.currentTarget.setPointerCapture(e.pointerId);}}
-      onPointerMove={e=>{if(!e.currentTarget.hasPointerCapture(e.pointerId))return;const bounds=e.currentTarget.closest(".desktop-columns")!.getBoundingClientRect();setWidth(Math.min(65,Math.max(28,Math.round((bounds.right-e.clientX)/bounds.width*100))));}}
-      onPointerUp={e=>{if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);}}
-      onKeyDown={e=>{if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();setWidth(w=>Math.max(28,Math.min(65,w+(e.key==="ArrowLeft"?2:-2))));}}}/>
+    <PaneResizer width={width} setWidth={setWidth} label="Resize chat side panel"/>
     <header><span><Stack size={17}/>Context</span><div className="context-actions">
       <IconButton label="New browser tab" disabled={tabs.items.filter(t=>"web" in t).length>=16} onClick={()=>tabs.newTab()}><Plus size={17}/></IconButton>
       <IconButton label={tabs.selection.split?"Use one pane":"Split panel"} aria-pressed={tabs.selection.split} onClick={tabs.split}>{tabs.selection.split?<Square size={17}/>:<RowsPlusBottom size={17}/>}</IconButton>

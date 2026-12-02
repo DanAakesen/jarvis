@@ -95,9 +95,9 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
     render("");
     if(!owner)return;
     const visible=()=>{if(!document.hidden)refresh();};
-    visible();window.addEventListener("focus",visible);document.addEventListener("visibilitychange",visible);
+    visible();window.addEventListener("online",visible);window.addEventListener("focus",visible);document.addEventListener("visibilitychange",visible);
     const poll=window.setInterval(visible,15000);
-    return ()=>{life.current++;window.clearTimeout(timer.current);window.clearInterval(poll);window.removeEventListener("focus",visible);document.removeEventListener("visibilitychange",visible);};
+    return ()=>{life.current++;window.clearTimeout(timer.current);window.clearInterval(poll);window.removeEventListener("online",visible);window.removeEventListener("focus",visible);document.removeEventListener("visibilitychange",visible);};
   },[api,owner,refresh,render]);
   return {edit,flush,accepted,choose,conflict,error,refresh};
 }

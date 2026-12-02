@@ -36,6 +36,15 @@ Search and Knowledge share one graph and search field. Notes and tasks with a
 matching source animate from their node, with reduced motion respected.
 Run `npx electron scripts/check-desktop-layout.cjs` after packaging to check
 the layout, title-bar gestures, search motion and Backlog order with samples.
+The packaged check covers translucent headings across desktop pages, Chat
+clearance and visible displacement of a striped backdrop through the composer.
+A separate read-only run used the signed-in Windows service and Search page.
+All 17 note matches mapped to nodes and rendered. A matching live note opened
+in the right pane. Search shares the panel width and resizer with Chat, and
+opens notes, task details and message context without navigating away. Draft and history reads
+succeeded. With Vite running, `npx electron scripts/check-chat-reconnect.cjs`
+simulates a failed history read and both automatic and manual recovery.
+The original intermittent network failure has not been attributed.
 
 In isolated Electron runs, synthetic audio passed capture, mute, resume and
 playback. A simulated camera opened and stopped in the widget. Sample records

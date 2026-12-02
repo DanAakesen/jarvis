@@ -1,0 +1,38 @@
+.desktop-columns .full-chat-main {
+  position:relative; isolation:isolate; --heading-room:68px;
+  --heading-inset:clamp(16px,2.4vw,36px); padding-inline:var(--heading-inset);
+}
+.desktop-columns .full-chat-main:is([data-chat=true],[data-home=true]) {padding-inline:0;}
+.desktop-columns .full-chat-main[data-chat]>.full-chat-heading {
+  position:absolute;inset:0 0 auto;height:var(--heading-room);z-index:3;
+  padding:0 var(--heading-inset);pointer-events:none;background:transparent;
+}
+.desktop-columns .full-chat-main[data-chat]>.full-chat-heading::before {
+  content:"";position:absolute;inset:0 0 -12px;z-index:-1;
+  background:color-mix(in srgb,var(--chrome) 34%,transparent);
+  backdrop-filter:blur(14px);
+  mask-image:linear-gradient(#000 52%,transparent);
+}
+.desktop-columns .full-heading-actions {pointer-events:auto;}
+.full-chat-main .desktop-page-content :is(.desktop-calendar,.insights-page,.factory-page,.appearance-page,.settings-layout>aside,.settings-content,.desktop-library>.library-view>.library-scroll,.desktop-record,.account-access) {
+  padding-top:calc(var(--heading-room) + 8px);
+  scroll-padding-top:calc(var(--heading-room) + 8px);
+}
+.full-chat-main .desktop-page-content .desktop-record {background:transparent;}
+.full-chat-main .chat-view-full .chat-typing:has(>.chat-composer) {padding-top:0;}
+.full-chat-main .chat-view-full .chat-messages {
+  padding-top:calc(var(--heading-room) + 12px);
+  scroll-padding-top:calc(var(--heading-room) + 12px);
+}
+.full-chat-main .search-space :is(.graph-controls,.graph-summary) {top:var(--heading-room);}
+.full-chat-main .search-space :is(.search-matches,.graph-list) {
+  padding-top:var(--heading-room);scroll-padding-top:var(--heading-room);
+}
+.full-chat-main .search-space .graph-stage canvas {margin-top:34px;height:calc(100% - 34px);}
+.full-chat-main .search-space .graph-page>p,.desktop-loading {margin-top:var(--heading-room);}
+@container (width < 690px) {
+  .full-chat-main .search-space :is(.search-matches,.graph-list) {padding-top:6px;scroll-padding-top:6px;}
+}
+.composer-sync {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:3px 8px;font-size:12px;color:var(--muted);}
+.composer-sync button {flex:none;color:var(--amber);}
+html[data-transparency=solid] .desktop-columns .full-chat-main[data-chat]>.full-chat-heading::before {background:var(--chrome);backdrop-filter:none;}

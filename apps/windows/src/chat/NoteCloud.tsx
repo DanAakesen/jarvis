@@ -87,6 +87,8 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}:
       target.pitch=first?Math.atan2(first.y,Math.hypot(first.x,first.z)):home.pitch;
     }
     const animations:Animation[]=[];
+    const flights:HTMLElement[]=[];
+    let launched=false, driftTimer=0;
     let start:number|undefined;
     const screen = new Map<string, Point>();
     let hover = "";
@@ -120,35 +122,55 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}:
       const secondary = style.getPropertyValue("--secondary").trim() || "#52dcfa";
       const active = hover || selected;
       const adjacent = new Set<string>();
-      const yaw=view.yaw + Math.sin(progress*Math.PI)*.23;
+      const ambient=search!==undefined&&!search&&!selected&&!reduced&&
+        document.documentElement.dataset.backgroundMotion!=="false";
+      if(ambient&&!document.hidden&&!driftTimer)
+        driftTimer=window.setTimeout(()=>{driftTimer=0;request();},nodes.length>800?80:40);
+      const yaw=view.yaw + Math.sin(progress*Math.PI)*.49 + (ambient ? .26*Math.sin(now/4500) : 0);
       const cy = Math.cos(yaw), sy = Math.sin(yaw);
       const cp = Math.cos(view.pitch), sp = Math.sin(view.pitch);
       function project(p: Point) {
         const x=p.x-view.x, y=p.y-view.y, z=p.z-view.z;
-        const aspect = Math.max(1, Math.min(1.86, w / h));
+        const aspect = Math.max(1, Math.min(search===undefined?1.86:2.7, w / h));
         const depth = z*cy-x*sy;
         const perspective = 4 / (4 - depth*cp - y*sp);
         const scale = Math.min(w*0.4,(h-42)*0.41)*view.zoom*perspective;
         return {x:w/2+(x*cy+z*sy)*scale*aspect, y:(h-28)/2-(y*cp-depth*sp)*scale, z:perspective};
       }
       for (const [id,p] of points) screen.set(id,project(p));
-      if(turning && !reduced && now===start){
-        const root=c.closest(".overview-scroll"), bounds=c.getBoundingClientRect();
-        let index=0;
-        for(const row of root?.querySelectorAll<HTMLElement>("[data-node-path]")??[]){
-          const p=byPath.get(row.dataset.nodePath!);
-          if(!p||!marked.has(p.note.path))continue;
-          const rect=row.getBoundingClientRect();
-          // Project the settled camera, so each row starts at its own node.
-          const a=target.yaw,b=target.pitch,depth=p.z*Math.cos(a)-p.x*Math.sin(a);
-          const scale=Math.min(w*.4,(h-42)*.41)*4/(4-depth*Math.cos(b)-p.y*Math.sin(b));
-          const dx=bounds.left+w/2+(p.x*Math.cos(a)+p.z*Math.sin(a))*scale*Math.max(1,Math.min(1.86,w/h))-rect.left-rect.width/2;
-          const dy=bounds.top+(h-28)/2-(p.y*Math.cos(b)-depth*Math.sin(b))*scale-rect.top-rect.height/2;
-          animations.push(row.animate([
-            {transform:"translate("+dx+"px,"+dy+"px) scale(.12)",opacity:0},
-            {transform:"none",opacity:1}
-          ],{duration:390,delay:320+index*32,fill:"backwards",easing:"cubic-bezier(.18,.72,.25,1)"}));
-          if(++index===10)break;
+      if(turning && !reduced && !launched && progress>=.66){
+        launched=true;
+        const root=c.closest<HTMLElement>(".desktop-columns")??c.closest<HTMLElement>(".search-space");
+        if(root){
+          const bounds=c.getBoundingClientRect(), origin=root.getBoundingClientRect();
+          const rows=[...root.querySelectorAll<HTMLElement>("[data-node-path]")]
+            .sort((a,b)=>a.offsetTop-b.offsetTop);
+          let index=0;
+          for(const row of rows){
+            const path=row.dataset.nodePath!, point=byPath.get(path);
+            const p=point&&screen.get(point.note.id);
+            const rect=row.getBoundingClientRect(), rail=(row.closest(".pane-list")??row.closest(".search-matches"))?.getBoundingClientRect();
+            if(!p||!marked.has(path)||!rail||rect.top>=rail.bottom||rect.bottom<=rail.top)continue;
+            const x=bounds.left+p.x-origin.left, y=bounds.top+p.y-origin.top;
+            const dx=rect.left+10-origin.left-x, dy=rect.top+rect.height/2-origin.top-y;
+            const spark=document.createElement("i");
+            spark.className="search-flight";
+            spark.style.left=x-3.5+"px"; spark.style.top=y-3.5+"px";
+            root.appendChild(spark);flights.push(spark);
+            const delay=index*42;
+            const flight=spark.animate([
+              {opacity:0,transform:"scale(.3)"},
+              {opacity:.98,offset:.18},
+              {transform:"translate("+dx*.55+"px,"+(dy*.55-22)+"px) scale(1)",offset:.55},
+              {opacity:0,transform:"translate("+dx+"px,"+dy+"px) scale(.45)"}
+            ],{duration:360,delay,fill:"both",easing:"ease-in-out"});
+            flight.onfinish=()=>spark.remove();
+            animations.push(flight,row.animate([
+              {transform:"translateX(-16px) scale(.97)",opacity:0},
+              {transform:"none",opacity:1}
+            ],{duration:300,delay:delay+205,fill:"backwards",easing:"cubic-bezier(.18,.72,.25,1)"}));
+            if(++index===8)break;
+          }
         }
       }
       for (const e of edges) {
@@ -164,6 +186,23 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}:
         ctx.moveTo(a.x,a.y);
         ctx.lineTo(b.x,b.y);
         ctx.stroke();
+      }
+      if(ambient&&!active&&edges.length){
+        ctx.fillStyle=primary;
+        ctx.shadowColor=primary;
+        ctx.shadowBlur=8;
+        const count=Math.min(12,edges.length);
+        for(let i=0;i<count;i++){
+          const phase=now/2600+i*.618;
+          const edge=edges[(Math.floor(i*edges.length/count)+Math.floor(phase))%edges.length];
+          const a=screen.get(edge.source), b=screen.get(edge.target);
+          if(!a||!b)continue;
+          const t=phase%1;
+          ctx.globalAlpha=.85*Math.sin(t*Math.PI);
+          ctx.beginPath();
+          ctx.arc(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,1.8,0,Math.PI*2);
+          ctx.fill();
+        }
       }
       if (active && !reduced) {
         const start = screen.get(active);
@@ -278,6 +317,8 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}:
     redraw.current=request;
     request();
     return ()=>{
+      clearTimeout(driftTimer);
+      flights.forEach(dot=>dot.remove());
       animations.forEach(a=>a.cancel());
       cancelAnimationFrame(frame);
       resize.disconnect();

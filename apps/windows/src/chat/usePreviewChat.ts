@@ -21,7 +21,7 @@ function message(row:OwnerMessage,historical=false){
 }
 export function usePreviewChat(tasks: Task[],owner:string|null) {
   const api=window.jarvisWindow;
-  const [error,setError]=useState("");
+  const [error,setError]=useState(""), [historyError,setHistoryError]=useState("");
   const [next,setNext]=useState<string|null>(null);
   const [cursorBusy,setCursorBusy]=useState(false);
   const activeOwner=useRef(owner);activeOwner.current=owner;
@@ -50,17 +50,18 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     try{
       const data=await api.workspace<{messages:OwnerMessage[];nextCursor:string|null}>("history",{limit:50,before});
       if(activeOwner.current!==generation)return;
+      setHistoryError("");
       const sync=!before&&loaded.current;
       reduce({type:"native-history",sync,messages:data.messages.map(m=>message(m,true))});
       if(!sync)setNext(data.nextCursor);
       loaded.current=true;
-    }catch(e){if(activeOwner.current===generation)setError(e instanceof Error?e.message:"Could not load history.");}
+    }catch(e){if(activeOwner.current===generation)setHistoryError(e instanceof Error?e.message:"Could not load history.");}
     finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);}}
   }
   useEffect(()=>{
     if(!api)return;
     loaded.current=reading.current=false;
-    reduce({type:"native-reset"});setTools([]);setActivity("");setError("");setNext(null);pending.current=null;
+    reduce({type:"native-reset"});setTools([]);setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;
     if(!owner)return;
     let active=true;
     const unsub=api.onChatEvent(({name,data})=>{
@@ -87,9 +88,9 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       },450);
     };
     const off=api.onWorkspaceEvent(event=>{if(event.type==="ready"||event.type==="now")sync();});
-    window.addEventListener("focus",sync);
+    window.addEventListener("focus",sync);window.addEventListener("online",sync);
     const poll=window.setInterval(sync,30000);
-    return ()=>{active=false;unsub();off();clearTimeout(timer);clearInterval(poll);window.removeEventListener("focus",sync);};
+    return ()=>{active=false;unsub();off();clearTimeout(timer);clearInterval(poll);window.removeEventListener("focus",sync);window.removeEventListener("online",sync);};
   },[api,owner]);
   const dictation=useRef<string|null>(null), finishingDictation=useRef(false);
   const draftNow=useRef(state.draft);draftNow.current=state.draft;
@@ -247,6 +248,16 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
               : state.voice && state.muted
                 ? "Voice paused"
                 : "Ready when you are";
-  return { state, dispatch, attachments, busy, levels:voice.levels, orbState, status:activity || status, error:error || shared.error, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  const reason=(error || shared.error || historyError).replace(/^Error invoking remote method '[^']+': (?:Error: )?/,"");
+  const offline=/could not reach the server/i.test(reason);
+  const retrySync=offline?()=>{
+    if(error)setError("");
+    shared.refresh();void history();
+  }:undefined;
+  const statusError=offline
+    ? error?"Connection lost. Check Chat before sending again."
+      : shared.error?"Draft sync paused. Your text stays here.":"Chat could not refresh. Retrying automatically."
+    : reason;
+  return { state, dispatch, attachments, busy, retrySync, levels:voice.levels, orbState, status:activity || status, error:statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

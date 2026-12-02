@@ -334,9 +334,7 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
       </Button>
     );
   }
-  return (
-    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
-    <div className="library-view">
+  const listTools=<>
       {full&&<LibraryOrganize library={library} kind="note" folders={childFolders}/>}
       {folder && (
         <Heading
@@ -345,7 +343,13 @@ export function NotesView({ library, full = false }: { library: Library; full?: 
           back={() => folderTo(folder.split("/").slice(0, -1).join("/"))}
         />
       )}
+  </>;
+  return (
+    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
+    <div className="library-view">
+      {!full&&listTools}
       <div className="library-scroll">
+        {full&&listTools}
         {[...notes.edits.keys()].some(id=>id!==draft?.id)&&<Group title="Unsaved changes">
           {[...notes.edits.values()].filter(e=>e.draft.id!==draft?.id).map(e=>
             <Button variant="row" key={e.draft.id} onClick={()=>{
@@ -545,9 +549,7 @@ export function TasksView({
     const ranks:Record<string,number>={High:0,Medium:1,Normal:2};
     filtered.sort((a,b)=>ranks[a.priority]-ranks[b.priority]);
   }
-  return (
-    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
-    <div className="library-view">
+  const listTools=<>
       {full&&<LibraryOrganize library={library} kind="task"/>}
       <div className="library-filters" role="group" aria-label="Task scope">
         {(["All", "Work", "Personal"] as Scope[]).map((s) => (
@@ -564,7 +566,13 @@ export function TasksView({
           </Button>
         ))}
       </div>
+  </>;
+  return (
+    <div className={full ? "desktop-library" : undefined} style={full ? undefined : { display: "contents" }}>
+    <div className="library-view">
+      {!full&&listTools}
       <div className="library-scroll">
+        {full&&listTools}
         {[...tasks.edits.keys()].some(id=>id!==draft?.id)&&<Group title="Unsaved changes">
           {[...tasks.edits.values()].filter(e=>e.draft.id!==draft?.id).map(e=>
             <Button variant="row" key={e.draft.id} onClick={()=>{
