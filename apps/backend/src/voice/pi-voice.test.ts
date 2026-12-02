@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { sharedVoiceTab, windowsOriginForMessage, withVoiceTab } from '../core/windows-origin.js';
 import { failureCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import type { ConversationAgentChunk, ConversationAgentInput } from '../core/chat-agent.js';
@@ -24,6 +26,28 @@ const replying = (...chunks: ConversationAgentChunk[]): PiVoiceAgent => ({
 });
 
 describe('PI voice turns', () => {
+  it('keeps a shared browser grant scoped to the owner and live delegated message', async () => {
+    const origin = { surface: 'browser' as const, tabId: 'web-' + randomUUID(), clientId: randomUUID(), ownerId: 'owner' };
+    const grant = randomUUID();
+    expect(withVoiceTab(undefined, grant)).toBeUndefined();
+    expect(withVoiceTab({ ...origin, surface: 'desktop' }, grant)).toBeUndefined();
+    expect(withVoiceTab(origin, 'invalid')).toBeUndefined();
+    expect(sharedVoiceTab(withVoiceTab(origin, undefined))).toBeUndefined();
+    const inputs: ConversationAgentInput[] = [];
+    let shared;
+    const { turns, settled } = setup({ async *stream(input) {
+      inputs.push(input);
+      shared = sharedVoiceTab(windowsOriginForMessage('owner', turn.messageId));
+      expect(windowsOriginForMessage('other', turn.messageId)).toBeUndefined();
+      yield 'Ready';
+    } });
+    turns.start({ ...turn, windowsOrigin: withVoiceTab(origin, grant)! });
+    await settled();
+    expect(shared).toMatchObject({ windowsTab: { id: origin.tabId, grant } });
+    expect(inputs[0]).toMatchObject({ windowsSurface: 'browser', windowsVoiceTabShared: true });
+    expect(JSON.stringify(inputs)).not.toContain(grant);
+    expect(windowsOriginForMessage('owner', turn.messageId)).toBeUndefined();
+  });
   it('sends the utterance to the PI agent as a voice turn and speaks its answer', async () => {
     const inputs: ConversationAgentInput[] = [];
     const agent: PiVoiceAgent = { async *stream(input) { inputs.push(input); yield 'Two meetings today.'; } };

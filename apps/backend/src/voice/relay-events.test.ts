@@ -85,7 +85,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       upstreamSockets.length === 1,
     'GPT-Live relay readiness',
   );
-  return { browser, received, upstreamEvents, upstreamSockets };
+  return { browser, received, upstreamEvents, upstreamSockets, broker: app.workspaceCommands, owner: config.auth.ownerObjectId };
 }
 
 describe('GPT-Live authoritative client events', () => {
@@ -411,7 +411,7 @@ describe('GPT-Live authoritative client events', () => {
     release();
   });
 
-  it('sends the whole current turn to PI whatever offset the delegation carries', async () => {
+  it.each([false, true])('sends the whole current turn to PI regardless of offset (Windows tab %s)', async windows => {
     const writes: Array<{ role: string; text: string }> = [];
     const store = {
       createSession: async () => ({
@@ -443,6 +443,18 @@ describe('GPT-Live authoritative client events', () => {
       },
     });
     relay.browser.send(JSON.stringify({ type: 'jarvis.microphone.active' }));
+    const grant = crypto.randomUUID();
+    if (windows) {
+      const lease = crypto.randomUUID(), tabId = 'web-' + crypto.randomUUID();
+      const connection = relay.broker.connect(relay.owner, () => true, false, lease);
+      relay.broker.updateSnapshot(relay.owner, connection.sessionId, {
+        device: { kind: 'desktop' }, windows: [{ viewId: tabId, title: 'Forecast' }], contextPanelOpen: true,
+      }, lease);
+      relay.browser.send(JSON.stringify({ type: 'jarvis.voice.input_audio.append', audio: 'AAE=',
+        windowsOrigin: { sessionId: connection.sessionId, surface: 'browser', tabId }, windowsTabGrant: grant }));
+      await until(() => relay.upstreamEvents.some(e => e.type === 'session.input_audio.append'), 'provider audio');
+      expect(JSON.stringify(relay.upstreamEvents)).not.toContain(grant);
+    }
     relay.upstreamSockets[0]!.send(JSON.stringify({
       type: 'session.input_transcript.delta',
       event_id: 'old-input',
@@ -473,6 +485,8 @@ describe('GPT-Live authoritative client events', () => {
     await until(() => inputs.length === 1, 'delegated owner turn');
     await sleep(100);
     expect(inputs.map(input => input.text)).toEqual(['New request']);
+    expect(inputs[0]?.windowsVoiceTabShared).toBe(windows ? true : undefined);
+    expect(JSON.stringify(inputs)).not.toContain(grant);
   }, 15_000);
 
   describe('delegation that precedes its owner transcript', () => {

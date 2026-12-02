@@ -44,6 +44,17 @@ export function windowsOriginForMessage(ownerId: string, messageId: string) {
   const origin = turns.get(messageId);
   return origin?.ownerId === ownerId ? origin : undefined;
 }
+// Only an authenticated Windows browser origin can name a shared Voice tab.
+export function withVoiceTab(origin: WindowsTurnOrigin | undefined, grant: unknown): WindowsTurnOrigin | undefined {
+  if (grant === undefined) return origin;
+  return origin?.surface === 'browser' && origin.tabId && isWindowsClientId(grant)
+    ? { ...origin, grant } : undefined;
+}
+export function sharedVoiceTab(origin: WindowsTurnOrigin | undefined) {
+  if (!origin?.grant || !origin.tabId || origin.surface !== 'browser') return undefined;
+  return { screenDescription: 'The owner shared the originating Windows browser tab.',
+    windowsTab: { id: origin.tabId, grant: origin.grant } };
+}
 export function windowsPresentation(surface: WindowsSurface): string {
   const location = surface === 'widget' ? 'compact Windows widget' :
     surface === 'browser' ? 'Windows desktop Chat with an embedded browser tab selected' : 'Windows desktop';

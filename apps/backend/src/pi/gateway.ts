@@ -1213,6 +1213,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
     const notes: string[] = channel === 'voice' ? [carPlay ? carPlayVoiceNote : voiceChannelNote] : [];
     if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
+    if (input.windowsVoiceTabShared && input.windowsSurface === 'browser') {
+      notes.push('[The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared. If sharing ends, ask the owner to share again.]');
+    }
     if (input.steering && channel === 'chat') notes.push(chatSteeringNote);
     if (input.visualContext !== undefined) {
       const description = input.visualContext.description;

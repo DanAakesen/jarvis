@@ -348,7 +348,7 @@ export function registerNowRoutes(app: FastifyInstance) {
     const trustedBlobHost = viewValidation.trustedBlobHost;
     const ready = {
       sessionId: workspaceConnection.sessionId,
-      ...(windows ? {windowsTurnOrigin: true} : {}),
+      ...(windows ? {windowsTurnOrigin: true, windowsVoiceTab: !!detachBrowser} : {}),
       ...(trustedBlobHost ? { trustedBlobHost } : {}),
     };
     if (!writeSseEvent(response, { event: 'workspace-ready', data: ready })) {
