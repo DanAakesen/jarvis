@@ -61,6 +61,12 @@
 .today-brief small,.today-schedule small { display:block; color:var(--muted); font-size:12px; margin-top:10px; }
 .today-schedule header { display:flex; justify-content:space-between; align-items:center; gap:8px; }
 .schedule-entry { display:grid; grid-template-columns:5em 1fr; gap:12px; align-items:baseline; margin:12px 0 0; font-size:14px; }
+.today-schedule h2 { margin-right:auto; }
+.today-schedule .schedule-entry.ui-row { width:100%; display:grid; grid-template-columns:5em minmax(0,1fr); background:none; border:none; padding:6px 0; margin:4px 0; text-align:left; overflow-wrap:anywhere; }
+.today-schedule .schedule-entry:is(:hover,:focus-visible) time { color:var(--amber); }
+.full-app-body .today-schedule .calendar-editor { background:none; backdrop-filter:none; border:none; box-shadow:none; margin:8px 0; padding:4px 0; }
+.today-schedule .calendar-editor :is(fieldset,label,input) { min-width:0; }
+.today-schedule .calendar-editor input:not([type=checkbox]) { flex:1; }
 .schedule-entry time { color:var(--muted); font-variant-numeric:tabular-nums; }
 @media(max-width:850px) { .today-lead { grid-template-columns:1fr; } }
 

@@ -15,9 +15,16 @@ Revocation discarded an in-flight inspection and invalidated the captured
 grant even after sharing resumed. A simulated provider and audio socket
 were used. PR #2148 adds explicit tab grants to Voice. The client only
 shares when the server advertises support. Stop sharing keeps Voice open.
-After merge f57385f67, the authenticated production event stream returned
+Deploy 46879476409 passed for merge f57385f67. After rollout, the authenticated production event stream returned
 both Windows origin and Voice tab support to check-voice-capability.mjs.
 This check sends no audio and does not verify a hosted spoken action.
+
+Home and Calendar share an inline event editor and one in-memory draft per
+signed-in session. The sample layout check creates, renames, switches pages,
+reopens and confirms removal. check-calendar-conflict.cjs simulates a stale
+event and an account change during a retry. Time tests cover Copenhagen
+clock changes, preserved seconds and exclusive all-day ends. Live reads
+passed. Live calendar writes and conflicts remain unverified.
 
 Notes uses independent expandable folders in the widget and desktop.
 The layout test covers editable widget rows, desktop keyboard traversal, sibling branches and

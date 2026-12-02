@@ -1,3 +1,4 @@
+import {EventDraft} from "./chat/EventDraft";
 import {MapDrafts} from "./ui/MapDrafts";
 import { useAppearance, useTheme } from "./ui/useAppearance";
 import {
@@ -651,6 +652,7 @@ export function App() {
       chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
   }
   return (
+    <EventDraft owner={account}>
     <MapDrafts owner={appearance.account?.name??null}>
     <div className={native ? "app native" : "app preview"}>
       {!native && (
@@ -1132,5 +1134,6 @@ export function App() {
       )}
     </div>
     </MapDrafts>
+    </EventDraft>
   );
 }

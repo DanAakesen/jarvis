@@ -1,16 +1,19 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, CalendarBlank, Sparkle } from "@phosphor-icons/react";
+import { ArrowUpRight, CalendarBlank, Plus, Sparkle } from "@phosphor-icons/react";
 import { motion } from "motion/react";
 import { Button, IconButton } from "../ui/Controls";
+import { occurs, useEventEditor } from "./DesktopCalendar";
 import { previewCalendar, type CalendarEntry } from "./calendar-data";
 
 type Brief = { text:string; state:string; unavailableSources:string[]; generatedAt:string };
 type Agenda = { events:CalendarEntry[]; truncated?:boolean };
 type Read<T> = { data?:T; error?:string };
-export function TodayBrief({ account, today, openCalendar, reduced }: { account:string|null; today:string; openCalendar:()=>void; reduced:boolean }) {
+export function TodayBrief({ account, today, openCalendar, reduced, refresh }: { refresh:string; account:string|null; today:string; openCalendar:()=>void; reduced:boolean }) {
   const [brief, setBrief] = useState<Read<Brief>>({});
   const [agenda, setAgenda] = useState<Read<Agenda>>({});
   const [version, setVersion] = useState(0);
+  const [expanded,setExpanded]=useState(false);
+  const {draft,editor,open,create,revision}=useEventEditor(account,today);
   useEffect(() => {
     let current = true;
     const api = window.jarvisWindow;
@@ -21,16 +24,18 @@ export function TodayBrief({ account, today, openCalendar, reduced }: { account:
     setAgenda({});
     if (!api) {
       setBrief({data:{text:"Review the release notes before the walkthrough. The moving van is due to be booked by 16:00.",state:"generated",unavailableSources:[],generatedAt:""}});
-      setAgenda({data:{events:previewCalendar().filter(e => new Date(e.start) < end && new Date(e.end) > start)}});
+      setAgenda({data:{events:previewCalendar()}});
     } else if (account) {
       const errorText = (e:unknown) => e instanceof Error ? e.message : "Could not load this part of your day.";
       api.workspace<Brief>("homeBrief").then(data => {if(current)setBrief({data});}).catch(e => {if(current)setBrief({error:errorText(e)});});
       api.workspace<Agenda>("calendar",{from:start.toISOString(),to:end.toISOString()}).then(data => {if(current)setAgenda({data});}).catch(e => {if(current)setAgenda({error:errorText(e)});});
     }
     return () => {current = false;};
-  }, [account,today,version]);
+  }, [account,today,version,refresh,revision]);
   function retry(error:string) {return <div role="alert"><small>{error}</small><Button variant="quiet" onClick={()=>setVersion(v=>v+1)}>Retry</Button></div>;}
-  const events = agenda.data?.events;
+  const events = agenda.data?.events.filter(e=>occurs(e,new Date(today+"T00:00:00")));
+  const rows = events?.slice().sort((a,b)=>a.start.localeCompare(b.start)).slice(0,expanded?undefined:3);
+  const fields=editor&&<motion.div key={draft?.id} initial={reduced?false:{opacity:0,y:-5}} animate={{opacity:1,y:0}} transition={{duration:.18}}>{editor}</motion.div>;
   return <div className="today-lead">
     <motion.section className="today-card today-brief" initial={reduced?false:{opacity:0,y:8}} animate={{opacity:1,y:0}}>
       <h2><Sparkle size={19}/>Daily brief</h2>
@@ -38,9 +43,12 @@ export function TodayBrief({ account, today, openCalendar, reduced }: { account:
       {!!brief.data?.unavailableSources?.length && <small>Unavailable sources · {brief.data.unavailableSources.join(", ")}</small>}
     </motion.section>
     <motion.section className="today-card today-schedule" initial={reduced?false:{opacity:0,y:8}} animate={{opacity:1,y:0}} transition={{delay:reduced?0:0.06}}>
-      <header><h2><CalendarBlank size={19}/>Today’s schedule</h2><IconButton label="Open Calendar" onClick={openCalendar}><ArrowUpRight size={17}/></IconButton></header>
-      {agenda.error ? retry(agenda.error) : events ? events.length ? [...events].sort((a,b)=>a.start.localeCompare(b.start)).slice(0,3).map(e=><div key={e.id} className="schedule-entry"><time dateTime={e.start}>{e.allDay?"All day":new Date(e.start).toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit"})}</time><span>{e.subject}</span></div>) : <small>No events scheduled today.</small> : <small>Loading your schedule…</small>}
-      {events && events.length>3 && <Button variant="quiet" onClick={openCalendar}>View all {events.length} events</Button>}
+      <header><h2><CalendarBlank size={19}/>Today’s schedule</h2><IconButton label="New event today" disabled={!!draft||!!window.jarvisWindow&&!account} onClick={create}><Plus size={18}/></IconButton>
+        <IconButton label="Open Calendar" onClick={openCalendar}><ArrowUpRight size={17}/></IconButton></header>
+      {draft&&!rows?.some(e=>draft.id===e.id)&&fields}
+      {agenda.error ? retry(agenda.error) : events ? events.length ? rows?.map(e=>draft?.id===e.id?fields:<Button variant="row" key={e.id} disabled={!!draft} onClick={()=>open(e)} className="schedule-entry"><time dateTime={e.start}>{e.allDay?"All day":new Date(e.start).toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit"})}</time><span>{e.subject}</span></Button>) : !draft&&<small>No events scheduled today.</small> : <small>Loading your schedule…</small>}
+      {events && events.length>3 && <Button variant="quiet" disabled={!!draft} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?"Show fewer":"Show all "+events.length+" events"}</Button>}
+      {agenda.data?.truncated&&<small>Some events were omitted by the calendar service.</small>}
     </motion.section>
   </div>;
 }

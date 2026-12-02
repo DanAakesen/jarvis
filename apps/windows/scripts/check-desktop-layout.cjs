@@ -35,6 +35,32 @@ void app.whenReady().then(async()=>{
     !!document.querySelector('.window-titlebar [aria-label="Return to widget"]') &&
     !document.querySelector('.full-heading-actions > span')));
  assert(await run(()=>{const el=s=>document.querySelector(s).getBoundingClientRect(),a=el('.overview-scroll');return a.top<=el('.full-chat-heading').top+1&&a.bottom>el('.chat-composer').bottom}));
+ // Use only the isolated sample calendar.
+ assert(await run(()=>!window.jarvisWindow));
+ await click("New event today");await delay(200);
+ const saveEvent=async title=>{
+   await run(text=>{
+     const field=document.querySelector('.today-schedule .calendar-editor input');
+     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(field,text);
+     field.dispatchEvent(new Event('input',{bubbles:true}));
+   },title);
+   await delay(80);
+   await click('Open Calendar');await delay(650);
+   assert.equal(await run(()=>document.querySelector('.desktop-calendar .calendar-editor input').value),title);
+   await click('Home');await delay(650);
+   assert.equal(await run(()=>document.querySelector('.today-schedule .calendar-editor input').value),title);
+   await run(()=>document.querySelector('.today-schedule form').requestSubmit());await delay(200);
+   await run(name=>[...document.querySelectorAll('.schedule-entry')].find(row=>row.innerText.includes(name)).click(),title);
+   await delay(300);
+   assert.equal(await run(()=>document.querySelector('.today-schedule .calendar-editor input').value),title);
+ };
+ await saveEvent("Design review");await saveEvent("Windows design review");
+ if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'agenda.png',(await wc.capturePage()).toPNG());
+ await click('Delete');await delay(100);
+ assert(await run(()=>!!document.querySelector('.today-schedule form')));
+ await click('Confirm delete');await delay(180);
+ assert(await run(()=>!document.querySelector('.today-schedule').textContent.includes('Windows design review')));
+ console.log("Home event creation, edit, reopen and confirmed removal passed.");
  const max=()=>run(()=>document.querySelector('.full-chat-app').classList.contains('is-maximized'));
  async function toggle(count){
    const before=await max();

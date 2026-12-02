@@ -116,7 +116,7 @@ export function DesktopOverview({ records,pane,page, library, chat, reduced, nav
         </div>}
       {!search&&entry&&<HealthCapture account={account} key={entry} kind={entry} onClose={()=>setEntry(undefined)} onSaved={message=>{setEntry(undefined);setSaved(message);}}/>}
       {!search&&saved&&<p role="status">{saved}</p>}
-      {!search && <TodayBrief key={saved} account={account} today={today} openCalendar={openCalendar} reduced={reduced}/>}
+      {!search && <TodayBrief refresh={saved} account={account} today={today} openCalendar={openCalendar} reduced={reduced}/>}
       {!search&&<HomeActivity key={today+saved} today={today} account={account} open={openHealth}/>}
       {search&&<DesktopGraph account={account} search={query} searchField={<label className="overview-search"><MagnifyingGlass size={20} /><input autoFocus type="search" value={text} onChange={event => {setText(event.target.value);event.target.closest(".overview-scroll")?.scrollTo(0,0);}} aria-label="Search notes, tasks and conversation" maxLength={500} placeholder="Search notes, tasks and conversation" /></label>} highlight={paths} onFolder={setFolder}
         onNote={noteAt}/>}
