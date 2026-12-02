@@ -584,7 +584,7 @@ export function App() {
     if (!fullApp) void changeWindowMode(true);
   }
   const account = appearance.account?.name ?? null;
-  const workspace = useWorkspaceDisplay(account, fullApp ? desktopPage ?? section : "widget", openDestination);
+  const workspace = useWorkspaceDisplay(account, fullApp ? desktopPage ?? section : "widget", openDestination, chat.state.voice);
   const attention = useActivity(account, workspace.focus, item=>{
     const {draft,anchor}=library.tasks;
     if(library.saving||draft&&(!anchor||JSON.stringify(anchor)!==JSON.stringify(draft)))return false;

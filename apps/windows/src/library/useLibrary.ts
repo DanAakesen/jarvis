@@ -259,9 +259,14 @@ export function useLibrary(account: string | null) {
     return ()=>{active=false;};
   },[account,api,revision]);
   useEffect(()=>{generation.current++;opening.current++;return ()=>{generation.current++;opening.current++;};},[account]);
+  function visit(id:string){
+    const openedAt=new Date().toISOString();
+    if(api)void preference({op:"visit",path:id,openedAt});
+    else setPrefs(prev=>({...prev,recentVisits:[{path:id,openedAt},...prev.recentVisits.filter(v=>v.path!==id)].slice(0,50)}));
+  }
   async function openNote(id:string){
     setConflict(null);
-    if(!api){localNotes.open(id);setPrefs(prev=>({...prev,recentVisits:[{path:id,openedAt:new Date().toISOString()},...prev.recentVisits.filter(v=>v.path!==id)].slice(0,50)}));return;}
+    if(!api){localNotes.open(id);visit(id);return;}
     const attempt=++opening.current;
     if(localNotes.edits.has(id)){
       localNotes.open(id);
@@ -274,7 +279,7 @@ export function useLibrary(account: string | null) {
       const note:Note={id:data.path,title:parts.title,body:parts.body,folder:id.split("/").slice(0,-1).join("/"),pinned:notePins.includes(id),parts,sha:data.sha};
       localNotes.setItems(list=>list.some(n=>n.id===id)?list.map(n=>n.id===id?note:n):[note,...list]);
       localNotes.show(note,true);
-      void preference({op:"visit",path:id,openedAt:new Date().toISOString()});
+      visit(id);
     }catch(e){if(attempt===opening.current)setError(e instanceof Error?e.message:"Could not open the note.");}
   }
   async function write(run:()=>Promise<void>){
@@ -474,7 +479,7 @@ export function useLibrary(account: string | null) {
     );
   }
   return {
-    account,remote,error,loading,saving,refresh,directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,
+    account,remote,error,loading,saving,refresh,directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,

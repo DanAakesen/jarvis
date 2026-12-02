@@ -92,7 +92,7 @@ export default function FullChatApp({
       case "calendar": return <DesktopCalendar account={account} library={library} openTask={id=>{library.setScope("All");library.tasks.setQuery("");library.tasks.open(id);openDestination("tasks");}}/>;
       case "knowledge":
       case "search":
-      case "home": return <DesktopOverview pane={panelTabs} openHealth={route=>{setHealthRoute(route);openDestination("health");}} account={account} openCalendar={()=>openDestination("calendar")} page={desktopPage==="knowledge"?"search":desktopPage} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
+      case "home": return <DesktopOverview key={account??"preview"} pane={panelTabs} openHealth={route=>{setHealthRoute(route);openDestination("health");}} account={account} openCalendar={()=>openDestination("calendar")} page={desktopPage==="knowledge"?"search":desktopPage} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
     }
   }
   return (

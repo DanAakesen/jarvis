@@ -18,6 +18,7 @@ const demo:SettingsReport={
 };
 let preview=structuredClone(demo);
 const previewReport=()=>preview;
+export const previewVoiceMinimises=()=>getPath(preview.settings,"voice.minimizeWindowsOnVoiceStart")===true;
 const valid=(s:SettingsReport)=>!!s?.settings && !!s.options && Array.isArray(s.credentials);
 const optionLabel=(value:string)=>value.replaceAll("_"," ");
 function merged(tree:ObjectTree,changes:ObjectTree):ObjectTree {

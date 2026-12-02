@@ -80,16 +80,17 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
     navigate(kind);
   }
   const host=document.querySelector<HTMLElement>(".desktop-columns");
-  function showNote(note:Note){
+  function showNote(note:Note,parent?:Detail){
     hide(false);
-    setDetail({kind:"Note",note,open:()=>openNote(note)});
+    setDetail({kind:"Note",note,parent,visited:()=>library.visit(note.id),open:()=>openNote(note)});
   }
-  function noteAt(path:string,directory:string){
-    showNote(library.notes.items.find(n=>n.id===path)??{id:path,folder:directory,title:path.split("/").at(-1)??path,body:"",pinned:false});
+  function noteAt(path:string,directory:string,parent?:Detail){
+    showNote(library.notes.items.find(n=>n.id===path)??{id:path,folder:directory,title:path.split("/").at(-1)??path,body:"",pinned:false},parent);
   }
   function showTask(task:Task){
-    setDetail({kind:"Task",task,open:()=>openTask(task),
-      source:task.noteId?()=>noteAt(task.noteId,task.noteId.split("/").slice(0,-1).join("/")):undefined});
+    const selected:Detail={kind:"Task",task,open:()=>openTask(task),
+      source:task.noteId?()=>noteAt(task.noteId,task.noteId.split("/").slice(0,-1).join("/"),selected):undefined};
+    setDetail(selected);
   }
   const rows=(!search||query)?<div className={search?"search-matches":"home-records"} key={search?query:"home"}><div className="overview-columns" data-search={search}>
         <section><h2>{search ? "Tasks" : "Due by today"}</h2>
@@ -122,7 +123,7 @@ export function DesktopOverview({ pane,page, library, chat, reduced, navigate, a
       {search&&hidden&&query&&<Button className="show-search-results" variant="quiet" onClick={()=>hide(false)}>Show results<ArrowUpRight size={15}/></Button>}
       {search?(host&&!hidden&&(query||detail)?
         <SearchPane pane={pane??{width,setWidth}} reduced={reduced} host={host} detail={detail}
-          back={()=>setDetail(undefined)} close={()=>{hide(true);setDetail(undefined);}}>
+          back={()=>setDetail(detail?.kind==="Note"?detail.parent:undefined)} close={()=>{hide(true);setDetail(undefined);}}>
           {query&&rows}
         </SearchPane>:!host&&query?rows:null):rows}
       {!search && library.prefs.recentVisits.length>0 && <section><h2>Recent notes</h2>{library.prefs.recentVisits.slice(0,6).map(v=><Button variant="row" key={v.path} onClick={()=>{library.setFolder(v.path.split("/").slice(0,-1).join("/"));void library.notes.open(v.path);navigate("notes");}}><FileText size={17}/>{library.notes.items.find(n=>n.id===v.path)?.title??v.path}</Button>)}</section>}

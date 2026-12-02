@@ -36,7 +36,10 @@ export function DesktopGraph({account,onNote,initial="",highlight=empty,search,o
   },[g,nodes,selected]);
   return <div className="graph-page" data-browsing={!!searchField&&showList}><div className="graph-tools">{searchField}{search===undefined&&<label className="ui-search"><MagnifyingGlass size={18}/><input aria-label="Find notes in graph" placeholder="Find notes" type="search" value={query} onChange={e=>{setQuery(e.target.value);setLimit(60);setSelected("");}}/></label>}
     <SelectField label="Folder" value={folder} onChange={v=>{setFolder(v);onFolder?.(v);setLimit(60);setSelected("");}}><option value="">All folders</option>{[...new Set(g?.nodes.map(n=>n.folder).filter(Boolean))].sort().map(f=><option key={f}>{f}</option>)}</SelectField></div>
-    <ReadStatus read={read}/>{g&&<>{nodes.length>0&&<NoteCloud search={search} nodes={nodes} edges={g.edges} selected={selected} highlight={highlight} onSelect={setSelected}/>}
+    <ReadStatus read={read}/>{g&&<>{nodes.length>0&&<NoteCloud onOpen={searchField?id=>{
+      const node=nodes.find(n=>n.id===id);
+      if(node)onNote(node.path,node.directory);
+    }:undefined} search={search} nodes={nodes} edges={g.edges} selected={selected} highlight={highlight} onSelect={setSelected}/>}
     <div className="graph-summary" aria-live="polite">{searchField&&!search&&<Button variant="quiet" aria-expanded={browse} onClick={()=>setBrowse(!browse)}>{browse?"Hide list":"Browse notes"}</Button>}<span>{search?matched+" of ":""}{nodes.length} {nodes.length===1?"note":"notes"}</span>{chosen&&<Button variant="quiet" onClick={()=>onNote(chosen.path,chosen.directory)}>Open {chosen.title}<ArrowUpRight/></Button>}</div>
     {chosen&&neighbours.length>0&&<div className="note-neighbours" aria-label="Connected notes"><small>Connected</small>{neighbours.map(n=><Button key={n.id} variant="quiet" onClick={()=>setSelected(n.id)}>{n.title}</Button>)}</div>}
     {showList&&<div className="graph-list">{top.map(n=><button key={n.id} onClick={()=>onNote(n.path,n.directory)}><span>{n.title}<small>{n.directory||"Vault"}</small></span><small>{n.degree} links</small><ArrowUpRight size={15}/></button>)}{nodes.length>limit&&<Button onClick={()=>setLimit(n=>n+60)}>Show more notes</Button>}</div>}{!nodes.length&&<p>No matching notes.</p>}</>}</div>;

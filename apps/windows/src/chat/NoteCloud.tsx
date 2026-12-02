@@ -43,11 +43,12 @@ function arrange(notes: Note[]) {
 }
 
 type Props = Pick<Graph,"nodes"|"edges"> & {
-  search?:string; selected: string; highlight: string[]; onSelect: (id: string) => void;
+  onOpen?:(id:string)=>void; search?:string; selected: string; highlight: string[]; onSelect: (id: string) => void;
 };
-export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}: Props) {
+export function NoteCloud({nodes, edges, selected, highlight, onSelect, onOpen, search}: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const cloud = useMemo(() => arrange(nodes), [nodes]);
+  const activate=useRef(onOpen);activate.current=onOpen;
   const lastSearch=useRef("");
   const camera = useRef({...home});
   const goal = useRef({...home});
@@ -305,7 +306,11 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}:
       request();
     };
     c.onpointerup=e=>{
-      if(e.isPrimary && drag && !drag.moved) onSelect(pick(e));
+      if(e.isPrimary && drag && !drag.moved){
+        const id=pick(e);
+        onSelect(id);
+        if(id)activate.current?.(id);
+      }
     };
     c.onlostpointercapture=()=>{drag=undefined;c.style.cursor="grab";};
     c.onpointerleave=()=>{hover="";request();};
@@ -331,7 +336,8 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}:
     <canvas ref={canvas} role="group" tabIndex={0}
       aria-label={"3D connections between "+nodes.length+" notes. Left and right arrows select notes. Home fits the graph."}
       onKeyDown={e=>{
-        if(e.key==="Home") reset();
+        if(e.key==="Enter"&&selected&&onOpen) onOpen(selected);
+        else if(e.key==="Home") reset();
         else if(e.key==="ArrowLeft" || e.key==="ArrowRight"){
           const index=nodes.findIndex(n=>n.id===selected);
           const step=e.key==="ArrowRight"?1:-1;

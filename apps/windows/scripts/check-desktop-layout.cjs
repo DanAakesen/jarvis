@@ -60,9 +60,24 @@ void app.whenReady().then(async()=>{
    await run(s=>document.querySelector('.search-panel '+s).click(),selector);
    await delay(280);
    assert(await run(s=>document.querySelector('.search-detail')?.innerText.includes(s),match),selector);
+   if(match==='Priority'){
+     await click('Read source note');await delay(250);
+     assert(await run(()=>document.querySelector('.search-detail').innerText.includes('Release review')));
+     await click('Back to task');await delay(220);
+     assert(await run(()=>document.querySelector('.search-detail').innerText.includes('Priority')));
+   }
    await click('Back to results');await delay(300);
    assert(await run(()=>document.querySelector('.overview-search input').value==='release'));
  }
+ await run(()=>{
+   const canvas=document.querySelector('.graph-stage canvas');
+   canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
+ });
+ await delay(180);
+ await run(()=>document.querySelector('.graph-stage canvas').dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true})));
+ await delay(300);
+ assert(await run(()=>!!document.querySelector('.search-detail h2')));
+ await click('Back to results');
  await click('Hide search results');await delay(200);
  await click('Show results');await delay(300);
  await click('Chat');await delay(600);

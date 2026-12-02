@@ -39,7 +39,7 @@ function snapshot(display:Display,page:Surface,panel:PanelController|null):Works
     view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
     windows:[...display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned,front:page==="chat"&&display.panelOpen&&panel?.active===w.id&&!w.minimised})),...(panel?.windows??[]).map(w=>({...w,front:page==="chat"&&display.panelOpen&&panel?.active===w.viewId}))].slice(0,32)};
 }
-export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route) {
+export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route,voice=false) {
   const [display,setDisplay]=useState<Display>(empty),[status,setStatus]=useState<"connecting"|"connected"|"offline">("connecting");
   const latest=useRef({page,navigate}),current=useRef(display);
   useEffect(()=>{latest.current={page,navigate};},[page,navigate]);
@@ -206,6 +206,24 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
     void api.connectWorkspace(lease).catch(()=>{if(alive)setStatus("offline");});
     return ()=>{alive=false;ready=false;channel.current=null;unsubscribe();void api.disconnectWorkspace(lease).catch(()=>{});};
   },[account,change]);
+  useEffect(()=>{
+    const before=current.current;
+    if(!voice||!before.windows.some(w=>!w.minimised))return;
+    let active=true;
+    async function applyVoicePreference(){
+      const api=window.jarvisWindow;
+      const minimise=api
+        ? (await api.workspace<{settings:{voice?:{minimizeWindowsOnVoiceStart?:boolean}}}>("settings",{})).settings.voice?.minimizeWindowsOnVoiceStart
+        : (await import("../ui/DesktopSettings")).previewVoiceMinimises();
+      // Never hide a new result, a manually restored view or an embedded tab.
+      if(!active||minimise!==true||before!==current.current)return;
+      change({...before,front:null,panelOpen:before.panelOpen&&!!panel.current?.windows.length,
+        windows:before.windows.map(w=>({...w,minimised:true}))});
+    }
+    // An unavailable preference must never stop the call or dismiss content.
+    void applyVoicePreference().catch(()=>{});
+    return ()=>{active=false;};
+  },[voice,account,change]);
   useEffect(()=>{channel.current?.publish();},[display,page]);
   useEffect(()=>{
     const report=()=>{void channel.current?.publish();};

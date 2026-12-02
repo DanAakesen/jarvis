@@ -22,9 +22,12 @@ const check = (async () => {
     };
     const {settingsDraft}=await import('/src/ui/settingsDraft.ts');
     const drafts={settings:settingsDraft({})};
+    let display, setVoice;
     function Test() {
         const [p, set] = R.useState('chat');
-        useWorkspaceDisplay('fixture', p, set);
+        const [voice,change]=R.useState(false);
+        setVoice=change;
+        display=useWorkspaceDisplay('fixture', p, set, voice);
         return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'factory' ? R.createElement(DesktopFactory,{account:null}) : p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, drafts }, openAppearance: () => { } }) : null);
     }
     D.createRoot(document.body.appendChild(document.createElement('div'))).render(R.createElement(Test));
@@ -61,7 +64,20 @@ const check = (async () => {
     await factory('mismatch',{taskId:'31',issueNumber:42},false);
     await factory('issue',{issueNumber:42},true);
     await factory('missing',{issueNumber:3000},false);
-    return 'Settings navigation, draft restoration and exact Factory task and issue targeting passed';
+    const result={title:"Sample",renderer:"text"};
+    display.openView("example",result);
+    await sleep();
+    for(const [minimise,browser] of [[false,false],[true,false],[true,true]]){
+        display.panel.current={windows:browser?[{viewId:"web-1"}]:[]};
+        display.openView("example",result);
+        window.jarvisWindow={workspace:async()=>({settings:{voice:{minimizeWindowsOnVoiceStart:minimise}}})};
+        setVoice(true);
+        await sleep();await sleep();
+        if(display.display.windows[0].minimised!==minimise||display.display.panelOpen!==(browser||!minimise))
+            throw Error('Voice changed the wrong views');
+        setVoice(false);await sleep();
+    }
+    return 'Settings, draft restoration, Factory and voice panel preference passed';
 });
 app.whenReady().then(async () => {
     const window = new BrowserWindow({

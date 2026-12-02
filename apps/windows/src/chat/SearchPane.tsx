@@ -12,11 +12,12 @@ import { Context } from "./ConversationSearch";
 import "./chat-side-panel.css";
 
 export type Detail =
-  | {kind:"Note"; note:Note; open:()=>void}
+  | {kind:"Note"; note:Note; open:()=>void; visited:()=>void; parent?:Detail}
   | {kind:"Task"; task:Task; open:()=>void; source?:()=>void}
   | {kind:"Conversation"; hit:ConversationSearchHit};
 
-function NoteContent({note}:{note:Note}) {
+function NoteContent({note,visited}:{note:Note;visited:()=>void}) {
+  const recorded=useRef(false);
   const [content,setContent]=useState<string>(),[failed,setFailed]=useState(false),[attempt,retry]=useState(0);
   useEffect(()=>{
     let current=true;
@@ -28,6 +29,12 @@ function NoteContent({note}:{note:Note}) {
     }).catch(()=>{if(current)setFailed(true);});
     return ()=>{current=false;};
   },[note.id,note.body,attempt]);
+  useEffect(()=>{
+    if(content!==undefined&&!failed&&!recorded.current){
+      recorded.current=true;
+      visited();
+    }
+  },[content,failed,visited]);
   if(failed)return <p role="status">Could not load this note. <Button onClick={()=>retry(attempt+1)}>Retry</Button></p>;
   if(content===undefined)return <p role="status">Opening note…</p>;
   const parts=openMarkdown(content,note.id);
@@ -38,7 +45,7 @@ function NoteContent({note}:{note:Note}) {
   </>;
 }
 function Content({detail}:{detail:Detail}){
-  if(detail.kind==="Note")return <NoteContent key={detail.note.id} note={detail.note}/>;
+  if(detail.kind==="Note")return <NoteContent key={detail.note.id} note={detail.note} visited={detail.visited}/>;
   if(detail.kind==="Conversation")return <Context key={detail.hit.messageId} hit={detail.hit}/>;
   const t=detail.task;
   return <><small>{t.scope||"Task"}</small><h2>{t.title}</h2>
@@ -53,19 +60,26 @@ export function SearchPane({pane,children,detail,back,close,reduced,host}:{
   pane:PaneSize;children:ReactNode;detail?:Detail;back:()=>void;close:()=>void;reduced:boolean;host:HTMLElement;
 }){
   const body=useRef<HTMLDivElement>(null);
-  useEffect(()=>{if(detail)body.current?.focus({preventScroll:true});},[detail]);
+  const returnFocus=useRef<HTMLElement|null>(null);
+  useEffect(()=>{
+    if(detail)body.current?.focus({preventScroll:true});
+    else if(returnFocus.current?.isConnected){
+      returnFocus.current.focus({preventScroll:true});
+      returnFocus.current=null;
+    }
+  },[detail]);
   return createPortal(<motion.aside className="chat-side-panel search-panel" aria-label="Search results"
       style={{width:pane.width+"%"}} initial={reduced?false:{opacity:0,x:24}} animate={{opacity:1,x:0}}
       transition={{duration:reduced?0:.32,ease:[.16,1,.3,1]}}
       onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();if(detail)back();else close();}}}>
     <PaneResizer {...pane} label="Resize search side panel"/>
-    <header><span>{detail?<IconButton label="Back to results" onClick={back}><ArrowLeft size={18}/></IconButton>:<MagnifyingGlass size={18}/>}
+    <header><span>{detail?<IconButton label={detail.kind==="Note"&&detail.parent?"Back to task":"Back to results"} onClick={back}><ArrowLeft size={18}/></IconButton>:<MagnifyingGlass size={18}/>}
       {detail?.kind??"Results"}</span>
       <div className="context-actions">
       {detail&&detail.kind!=="Conversation"&&<IconButton label={"Open in "+detail.kind+"s"} onClick={detail.open}><ArrowUpRight size={18}/></IconButton>}
       <IconButton label="Hide search results" onClick={close}><X size={18}/></IconButton></div>
     </header>
-    <div className="pane-list" hidden={!!detail}>{children}</div>
+    <div className="pane-list" hidden={!!detail} onClickCapture={e=>{returnFocus.current=(e.target as HTMLElement).closest("button");}}>{children}</div>
     {detail&&<motion.div ref={body} className="search-detail" tabIndex={-1}
         key={detail.kind==="Note"?detail.note.id:detail.kind==="Task"?detail.task.id:detail.hit.messageId}
         initial={reduced?false:{opacity:0,x:16}} animate={{opacity:1,x:0}} transition={{duration:reduced?0:.22}}>

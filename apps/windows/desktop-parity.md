@@ -26,6 +26,8 @@ unverified.
 With Vite on port 5178, run `npx electron scripts/check-settings-navigation.cjs`
 to exercise seven settings destinations and an unsupported command. This test
 uses a local command stream and checks the visible category and reported view.
+It checks the voice-start preference with and without an embedded browser.
+Only existing Jarvis results are minimized. Browser tabs remain open.
 It also opens a Factory task and a specific issue, and rejects a missing issue
 or mismatched identifiers. Task IDs identify their project. Issue-only commands
 require a single project and a current board. Hosted navigation is unverified.
@@ -41,7 +43,10 @@ clearance and visible displacement of a striped backdrop through the composer.
 A separate read-only run used the signed-in Windows service and Search page.
 All 17 note matches mapped to nodes and rendered. A matching live note opened
 in the right pane. Search shares the panel width and resizer with Chat, and
-opens notes, task details and message context without navigating away. Draft and history reads
+opens notes, task details and message context without navigating away.
+Graph nodes open by click or Enter. A source note returns to its task before
+the result list. An isolated backend confirmed that only a successfully
+displayed note adds a shared visit. Draft and history reads
 succeeded. With Vite running, `npx electron scripts/check-chat-reconnect.cjs`
 simulates a failed history read and both automatic and manual recovery.
 The original intermittent network failure has not been attributed.
