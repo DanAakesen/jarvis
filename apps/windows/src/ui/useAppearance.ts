@@ -27,6 +27,8 @@ export function useAppearance() {
   const [saving,setSaving]=useState(false);
   const drafts=useMemo(()=>({
     appearance: settingsDraft<AppearanceValues>({}),
+    training: settingsDraft<Record<string,{base:number|null;text:string}>>({}),
+    nutrition: settingsDraft<Record<string,{base:number|null;text:string}>>({}),
     settings: settingsDraft<Record<string,Scalar>>({}),
   }),[account?.name]);
   useExitGuard(()=>Object.values(drafts).some(draft=>Object.keys(draft.get()).length>0));

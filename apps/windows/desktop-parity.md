@@ -4,6 +4,13 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 ### Acceptance on 2 December 2026
 
+Both Health target pages matched the live values and input bounds. The
+Settings conflict fixture checks refresh, remount, an external edit, an
+explicit clear and retry of only the unconfirmed field. Drafts stay in
+memory for the current account and participate in the exit warning.
+The target API has no conditional PATCH. A write can still race the
+preflight read. No live target was changed.
+
 The signed-in lift form matched the structured workout and last-per-exercise
 responses, including the empty-list case. The packaged sample repeated a
 lift, selected a workout and inherited its date, then saved. Run

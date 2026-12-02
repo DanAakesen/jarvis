@@ -40,6 +40,14 @@ function readBridge(){
         const body=find('.search-panel[data-origin="Health"] textarea')?.value;
         return !!body&&!!results.note?.sha&&results.note.content.replaceAll("\r\n","\n").endsWith(body);
       }
+      case "trainingTargets":
+      case "nutritionTargets":{
+        const response=results[key];
+        return !!response&&Object.keys(response.targets).length>0&&Object.entries(response.targets).every(([k,v])=>{
+          const field=find('input[name="'+CSS.escape(k)+'"]');
+          return field&&field.value===String(v??"")&&field.min===String(response.bounds[k].min)&&field.max===String(response.bounds[k].max);
+        });
+      }
       case "trainingForm":{
         const form=find(".health-capture");
         if(!form||!results.workouts||!results.lifts)return false;
@@ -65,7 +73,7 @@ function readBridge(){
       return r;
     }
     if(channel==="widget:full-app")return true;
-    if(channel!=="owner:workspace"||!["notes","note","history","draft","calendar","settings","workoutLog","healthQuery"].includes(op))throw Error("Read-only check");
+    if(channel!=="owner:workspace"||!["notes","note","history","draft","calendar","settings","workoutLog","healthQuery","trainingTargets","nutritionTargets"].includes(op))throw Error("Read-only check");
     if(op==="healthQuery"&&!(input.source==="daily.health.lifts"&&input.lastPerExercise===true&&input.limit===5))throw Error("Unexpected query");
     if(op==="notes")input={...input,directory:"Personal/Health/Gym log"};
     if(op==="note"&&!input.path.startsWith("Personal/Health/Gym log/"))throw Error("Unexpected path");
@@ -80,6 +88,7 @@ function readBridge(){
     if(op==="note"&&r.path===input.path)results.note=r;
     if(op==="notes"&&!input.offset)results.empty=!r.notes.length;
     if(op==="history"&&!input.before&&r.messages.length)results.message=String(r.messages.at(-1).id);
+    if(op==="trainingTargets"||op==="nutritionTargets")results[op]=r;
     if(op==="workoutLog")results.workouts=r.items;
     if(op==="healthQuery")results.lifts=r.items;
     if(op==="draft")results.draft=r.text;
@@ -128,7 +137,9 @@ async function inspect(collapsed){
   await press("Close entry");
   await press("Settings");await press("Location");
   const location=await check("location");
-  return {appearance,widgetChat,draft,catchUp,desktopChat,calendar,healthNote,trainingForm,location};
+  await press("Training targets");const trainingTargets=await check("trainingTargets");
+  await press("Nutrition targets");const nutritionTargets=await check("nutritionTargets");
+  return {appearance,widgetChat,draft,catchUp,desktopChat,calendar,healthNote,trainingForm,location,trainingTargets,nutritionTargets};
 }
 
 const temp=mkdtempSync(join(tmpdir(),"jarvis-read-check-"));
