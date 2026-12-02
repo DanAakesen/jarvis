@@ -31,6 +31,7 @@ import {
   restoreDock,
   saveDockPreference,
 } from "./dock-preference.mjs";
+import {orbDrag} from "./orb-drag.mjs";
 import {
   nativeEnvelope,
   nearestDock,
@@ -53,6 +54,7 @@ let displayId;
 let dock = { edge: "right", ratio: 0.42 };
 let placement;
 let dragTimer;
+let drag;
 let interactive = true;
 let fullApp = false;
 let windowChrome;
@@ -100,7 +102,7 @@ function place() {
   );
   placement = {
     ...layout,
-    dragging: Boolean(dragTimer),
+    dragging: !!drag?.moved,
     resizing,
     size: widgetSize,
     workArea: display.workArea,
@@ -120,8 +122,8 @@ function stopDrag() {
   if (!dragTimer) return;
   clearInterval(dragTimer);
   dragTimer = undefined;
-  place();
-  rememberDock();
+  drag?.end();
+  drag=undefined;
 }
 function contextMenu() {
   const items = EDGES.map((edge) => ({
@@ -349,21 +351,18 @@ else {
       ipcMain.on("widget:drag-start", (event) => {
         if (!owns(event) || dragTimer || fullApp || resizing) return;
         setInteractive(true);
-        const start = screen.getCursorScreenPoint();
-        let moved = false;
-        dragTimer = setInterval(() => {
-          const point = screen.getCursorScreenPoint();
-          if (!moved && Math.hypot(point.x - start.x, point.y - start.y) < 6)
-            return;
-          moved = true;
+        drag=orbDrag(screen.getCursorScreenPoint(),point=>{
           const display = screen.getDisplayNearestPoint(point);
           displayId = display.id;
           dock = nearestDock(point, display.workArea);
           place();
-        }, 16);
+        },()=>{place();rememberDock();});
+        dragTimer=setInterval(()=>drag?.sample(screen.getCursorScreenPoint()),16);
       });
       ipcMain.on("widget:drag-end", (event) => {
-        if (owns(event)) stopDrag();
+        if (!owns(event))return;
+        if(drag?.moved)drag.sample(screen.getCursorScreenPoint());
+        stopDrag();
       });
       ipcMain.on("widget:resize", (event, size, active) => {
         if (

@@ -235,6 +235,7 @@
   box-shadow: 0 2px 16px rgb(0 0 0 / 8%);
 }
 .chat-composer textarea {
+  field-sizing: content;
   display: block;
   width: 100%;
   min-height: 40px;

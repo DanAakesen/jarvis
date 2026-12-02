@@ -2,7 +2,7 @@ import { SentAttachment } from "./SentAttachment";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatResultSlot } from "./ChatResultSlot";
 import { ToolActivity, placeTools, type ActivityMessage } from "./ToolActivity";
-import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUp, ArrowDown,
@@ -53,7 +53,10 @@ export function ChatView({
 }) {
   const { state, dispatch, busy } = chat;
   const results=useContext(ChatResultSlot);
-  const placement=placeTools(state.messages,chat.tools,busy);
+  // Commit interactive controls first. React can yield while preparing
+  // the history and ambient canvas without delaying the opening gesture.
+  const ready=useDeferredValue(true,false);
+  const placement=placeTools(ready?state.messages:[],chat.tools,busy);
   const messages = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const transcript=useRef<HTMLDivElement>(null);
@@ -92,7 +95,7 @@ export function ChatView({
     }else if(follow){
       element.scrollTop=element.scrollHeight;
     }
-  },[state.messages,state.phase,state.voice,chat.tools,follow,start]);
+  },[state.messages,state.phase,state.voice,chat.tools,follow,start,ready]);
   useLayoutEffect(()=>{
     const element=messages.current;
     if(!element||!replyTarget||state.voice)return;
@@ -103,7 +106,7 @@ export function ChatView({
     row.scrollIntoView({block:"center"});
     if(!reduced)row.animate([{opacity:0.5},{opacity:1}],{duration:350});
     clearTarget(null);
-  },[replyTarget,state.messages,state.voice,clearTarget,reduced]);
+  },[replyTarget,state.messages,state.voice,clearTarget,reduced,ready]);
   useLayoutEffect(()=>{
     const element=messages.current;
     if(!element||!follow||state.voice||replyTarget)return;
@@ -112,7 +115,7 @@ export function ChatView({
     const newest=element.querySelectorAll(".chat-turn");
     if(newest.length)resize.observe(newest[newest.length-1]);
     return ()=>resize.disconnect();
-  },[follow,state.voice,replyTarget,state.messages.at(-1)?.id]);
+  },[follow,state.voice,replyTarget,state.messages.at(-1)?.id,ready]);
   const latest=()=>{
     anchor.current=null;
     setFollow(true);
@@ -144,7 +147,7 @@ export function ChatView({
         }
       }}
     >
-      <ChatOrbStage activity={chat.orbState} voice={state.voice} busy={busy} still={reduced || !backgroundMotion} levels={chat.levels}/>
+      {(ready||state.voice)&&<ChatOrbStage activity={chat.orbState} voice={state.voice} busy={busy} still={reduced || !backgroundMotion} levels={chat.levels}/>}
       <AnimatePresence initial={false}>
         {state.voice && (
           <motion.div
@@ -246,8 +249,8 @@ export function ChatView({
               aria-live="polite"
               aria-relevant="additions"
             >
-              {(start>0||chat.more) && <Button variant="quiet" onClick={earlier}>Earlier messages</Button>}
-              {state.messages.length === 0 ? (
+              {ready&&(start>0||chat.more) && <Button variant="quiet" onClick={earlier}>Earlier messages</Button>}
+              {!ready?null:state.messages.length === 0 ? (
                 <div className="chat-welcome">
                   <h2>What’s on your mind?</h2>
                   <p>

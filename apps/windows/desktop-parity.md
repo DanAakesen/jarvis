@@ -6,11 +6,14 @@ This inventory describes the target. See [PLAN](../../PLAN.md) for verified prog
 
 Opening performance was compared with build E59263410D using 100 synthetic
 messages and three paired, software-rendered Electron runs. Median time to
-the first animation callback with the destination mounted fell from 229 to
-117 ms for the widget and 416 to 102 ms for desktop. This excludes native
+the first animation callback with the destination mounted fell from 263 to
+118 ms for the widget and 435 to 103 ms for desktop. This excludes native
 resize and display latency. Some frame gaps still exceeded 50 ms.
 `npx electron scripts/check-opening.cjs` checks initial rendering and
-scrolling through all 100 messages after building.
+scrolling through all 100 messages after building. Both composers grew to
+100 px and collapsed to 40 px. Native resize calls took 1.9–5 ms in ten
+hidden-window trials, excluding presentation. Orb clicks no longer save
+the position or reset bounds. Simulated drags committed once.
 
 With Vite running, `npx electron scripts/check-appearance-sync.cjs` checks
 same-field conflicts, unrelated edits and failed verification without a

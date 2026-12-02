@@ -35,6 +35,15 @@ app.whenReady().then(async()=>{
     const now=performance.now();frames.push(Math.round(now-last));last=now;
     if(!first&&document.querySelector(selector))first=Math.round(now-start);
    }
+   const field=document.querySelector(".chat-composer textarea");
+   const edit=async text=>{
+     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(field,text);
+     field.dispatchEvent(new Event("input",{bubbles:true}));
+     await delay(80);return field.offsetHeight;
+   };
+   const tall=await edit("Sample line\n".repeat(7));
+   const small=await edit("");
+   if(tall!==100||small!==40)throw Error("Composer height "+[tall,small]);
    runs.push({label,first,max:Math.max(...frames),over50:frames.filter(t=>t>50).length,rows:document.querySelectorAll('.chat-turn').length});
   }
   if(runs[1].rows<100){

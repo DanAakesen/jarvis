@@ -65,33 +65,6 @@ export function ChatComposer({
     [composer],
   );
   useEffect(() => {
-    const element = composer.current;
-    if (element) {
-      element.style.height = "0px";
-      element.style.height = `${Math.min(100, Math.max(40, element.scrollHeight))}px`;
-    }
-  }, [text, composer]);
-  useEffect(() => {
-    const element = composer.current;
-    if (!element) return;
-    let width = 0;
-    let frame = 0;
-    const observer = new ResizeObserver(([entry]) => {
-      if (Math.abs(entry.contentRect.width - width) < 1) return;
-      width = entry.contentRect.width;
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        element.style.height = "0px";
-        element.style.height = `${Math.min(100, Math.max(40, element.scrollHeight))}px`;
-      });
-    });
-    observer.observe(element);
-    return () => {
-      observer.disconnect();
-      cancelAnimationFrame(frame);
-    };
-  }, [composer]);
-  useEffect(() => {
     if (!more) return;
     menu.current?.focus();
     const outside = (event: PointerEvent) => {
