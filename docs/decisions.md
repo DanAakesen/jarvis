@@ -170,9 +170,9 @@ Dan reported Apple's **Voice Based Conversation** grant. Hands-free conversation
 - **Decision:** Durable reply pushes follow the exact stored message; reminders track per-device delivery independently of schedule success. Store situation patches and follow-up outbox changes together; only current, verified evidence can ground a reach-out. Make reply previews useful without exposing credentials.
 - **Why/evidence:** Retries, restarts or one device's failed delivery must not create extra messages or lose pending deliveries. Repository SQL fixtures cover durable receipts and revisioned follow-ups. APNs and device acceptance remain separate.
 
-### 18–19 November 2026 — PI is the normal runtime; situational state is not the source archive ([#1910](https://github.com/DanAakesen/jarvis/pull/1910), [#1964](https://github.com/DanAakesen/jarvis/pull/1964))
+### 19 November 2026 — Situational state does not replace its sources ([#1964](https://github.com/DanAakesen/jarvis/pull/1964))
 
-Use PI for Chat and Voice and keep isolated tests separate. One engine prevents drift. Model-maintained, revisioned situation can go stale; its canonical sources still own the facts. Use the [cutover checklist](pi/cutover.md) before deleting legacy paths.
+Model-maintained, revisioned situation can go stale; its canonical sources still own the facts.
 
 ## Open questions and proposals
 
@@ -194,5 +194,6 @@ The [October index](archive/decisions-index-2026-10.md) links to P7-23, the hist
 <a name="daily-renamed-to-health"></a>
 <a name="1517-november-2026--use-the-vault-for-loose-ends-and-keep-the-harness-built-ins"></a>
 <a name="16-november-2026--keep-one-vault-layout-and-the-harness-built-ins"></a>
+<a name="1819-november-2026--pi-is-the-normal-runtime-situational-state-is-not-the-source-archive-1910-1964"></a>
 
-The [November index](archive/decisions-index-2026-11.md) links to the Daily rename, the original Inbox design and other November decisions.
+The [November index](archive/decisions-index-2026-11.md) links to PI runtime selection, the Daily rename, the original Inbox design and other November decisions.
