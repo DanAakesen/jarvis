@@ -1,7 +1,7 @@
 // The session credential and WebSocket stay in main. Only voice frames reach the renderer.
 export function createVoiceTransport({ origin, owner, emit, origins, connect=(url,protocols)=>new WebSocket(url,protocols) }) {
   let socket=null, epoch=0, ready=false, ending=false, timer, reconnectTimer, attempts=0, running=false;
-  let captured,wireOrigin;
+  let captured,wireOrigin,muted=false;
   const url=new URL("/voice",origin);
   if(url.protocol!=="https:")throw new Error("Voice requires a secure Jarvis server.");
   url.protocol="wss:";
@@ -56,20 +56,24 @@ export function createVoiceTransport({ origin, owner, emit, origins, connect=(ur
   async function start(originAtClick){
     if(running)throw new Error("Voice is already open.");
     captured=originAtClick;
-    reset();running=true;attempts=0;
-    try{await open(epoch);}catch(error){reset();throw error;}
+    reset();running=true;attempts=0;muted=false;
+    const id=epoch;
+    try{await open(id);}catch(error){if(epoch===id)reset();throw error;}
   }
   function send(event){
     if(!ready||ending||socket?.readyState!==1||!event)return;
     const type=event.type;
     if(type==="jarvis.voice.input_audio.append"){
-      if(typeof event.audio!=="string" || event.audio.length>96000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(event.audio) || socket.bufferedAmount>192000)return;
+      if(muted||typeof event.audio!=="string" || event.audio.length>96000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(event.audio) || socket.bufferedAmount>192000)return;
       socket.send(JSON.stringify({type,audio:event.audio,...(wireOrigin?{windowsOrigin:wireOrigin}:{})}));
       wireOrigin=undefined;
     }else if(type==="jarvis.voice.playback.completed"){
       if(typeof event.responseId!=="string" || !/^[A-Za-z0-9_-]{1,128}$/.test(event.responseId) || typeof event.audible!=="boolean")return;
       socket.send(JSON.stringify({type,responseId:event.responseId,audible:event.audible}));
-    }else if(["jarvis.microphone.active","jarvis.microphone.muted"].includes(type))socket.send(JSON.stringify({type}));
+    }else if(["jarvis.microphone.active","jarvis.microphone.muted"].includes(type)){
+      muted=type==="jarvis.microphone.muted";
+      socket.send(JSON.stringify({type}));
+    }
   }
   function stop(){
     if(!running)return;

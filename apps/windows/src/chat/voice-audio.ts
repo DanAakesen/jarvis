@@ -63,6 +63,7 @@ export function browserAudio(): VoiceAudio {
   };
 
   const detachInput = () => {
+    stream?.getAudioTracks().forEach(track=>{track.enabled=false;});
     if (processor) processor.onaudioprocess = null;
     source?.disconnect();
     processor?.disconnect();
@@ -109,6 +110,7 @@ export function browserAudio(): VoiceAudio {
       }
       stream = audioStream;
       for (const track of audioStream.getAudioTracks()) {
+        track.enabled=false;
         track.onended = () => {
           if (stream !== audioStream) return;
           closeInput();
@@ -151,6 +153,7 @@ export function browserAudio(): VoiceAudio {
         for (const byte of pcm) binary += String.fromCharCode(byte);
         sendAudio(btoa(binary));
       };
+      audioStream.getAudioTracks().forEach(track=>{track.enabled=!muted;});
       source.connect(processor);
       processor.connect(mute);
       mute.connect(audioContext.destination);
@@ -219,6 +222,7 @@ export function browserAudio(): VoiceAudio {
     inputLevel: () => (processor && !muted ? currentInputLevel : 0),
     setMuted(value) {
       muted = value;
+      stream?.getAudioTracks().forEach(track=>{track.enabled=!muted&&!!processor;});
       if (muted) currentInputLevel = 0;
     },
     closeInput,

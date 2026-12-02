@@ -155,6 +155,14 @@ With Vite running, `npx electron scripts/check-activity.cjs` checks selection
 by activity ID and expiry. The local notification preference includes generic
 activity alerts, coalesced to the newest item after the initial snapshot.
 
+With Vite running, `npx electron scripts/check-voice-ui.cjs` exercises
+Web Audio and the relay transport with generated input, silent playback
+and simulated sockets. It verifies mute across reconnect, origin, transcript,
+playback acknowledgement, stale output rejection and track release.
+`npx electron scripts/check-visual-input.cjs` uses a generated video track
+to check a JPEG photo, window selection, camera and screen frames, stop and
+a cancelled permission request. Neither test opens a physical device.
+
 Outstanding production checks include cross-device writes and conflicts, remote
 notification activation, simultaneous browser clients, hosted tool execution,
 a real spoken call, physical dictation, camera, screen sharing and attachment

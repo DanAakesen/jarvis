@@ -47,8 +47,8 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
       switch(e.type){
         case "jarvis.session.ready":
           run.ready=true;status(run.muted?"Microphone muted":"Listening");
-          void run.audio.open(audio=>api.voiceFrame({type:"jarvis.voice.input_audio.append",audio})).then(()=>{
-            if(active.current===run)api.voiceFrame({type:run.muted?"jarvis.microphone.muted":"jarvis.microphone.active"});
+          void run.audio.open(audio=>{if(active.current===run&&run.ready&&!run.muted)api.voiceFrame({type:"jarvis.voice.input_audio.append",audio});}).then(()=>{
+            if(active.current===run&&run.ready)api.voiceFrame({type:run.muted?"jarvis.microphone.muted":"jarvis.microphone.active"});
           }).catch(()=>fail("Could not open the microphone."));
           break;
         case "jarvis.voice.input_transcript.delta":
@@ -69,15 +69,15 @@ export function useDesktopVoice(owner:string|null,callbacks:Callbacks) {
         case "jarvis.voice.response.started":
           run.id=String(e.responseId??"");run.response="";run.finished=false;run.played=false;run.acked=false;break;
         case "jarvis.voice.output_transcript.delta":
-          if(typeof e.delta==="string"&&(!e.responseId||e.responseId===run.id)){run.response+=e.delta;run.speaker="assistant";patch({transcript:run.response,speaker:"assistant"});}break;
+          if(run.id&&!run.finished&&typeof e.delta==="string"&&(!e.responseId||e.responseId===run.id)){run.response+=e.delta;run.speaker="assistant";patch({transcript:run.response,speaker:"assistant"});}break;
         case "jarvis.voice.audio.delta":
-          if(run.id && e.responseId===run.id && typeof e.delta==="string")run.audio.play(e.delta);break;
+          if(run.id && !run.finished && e.responseId===run.id && typeof e.delta==="string")run.audio.play(e.delta);break;
         case "jarvis.voice.response.cancelled":
           if(e.responseId===run.id){run.audio.stopPlayback();run.played=false;run.finished=true;playbackDone();}break;
         case "jarvis.voice.response.completed":
           if(e.responseId===run.id){run.finished=true;playbackDone();}break;
         case "reconnecting":
-          run.ready=false;run.input="";run.inputId=undefined;run.speaker=undefined;run.audio.detachInput();run.audio.stopPlayback();status("Reconnecting…");break;
+          run.ready=false;run.id="";run.finished=true;patch({phase:"idle"});run.input="";run.inputId=undefined;run.speaker=undefined;run.audio.detachInput();run.audio.stopPlayback();status("Reconnecting…");break;
         case "failed":fail(String(e.message??"Voice connection failed."));break;
         case "ended":run.opened=false;stop();break;
       }
