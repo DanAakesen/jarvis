@@ -56,7 +56,14 @@ export function ChatView({
   const results=useContext(ChatResultSlot);
   // Commit interactive controls first. React can yield while preparing
   // the history and ambient canvas without delaying the opening gesture.
-  const ready=useDeferredValue(true,false);
+  const desktopReady=useDeferredValue(true,false);
+  const ready=!full||desktopReady;
+  const [ambient,setAmbient]=useState(!!full||reduced);
+  useEffect(()=>{
+    if (ambient || full || reduced) return;
+    const timer=window.setTimeout(()=>setAmbient(true),240);
+    return ()=>clearTimeout(timer);
+  },[ambient,full,reduced]);
   const placement=placeTools(ready?state.messages:[],chat.tools,busy);
   const messages = useRef<HTMLDivElement>(null);
   const scrollFade=useRef(0);
@@ -80,7 +87,7 @@ export function ChatView({
   const indexOf=(id:string|null|undefined)=>id?state.messages.findIndex((m:ActivityMessage)=>m.id===id):-1;
   const first=indexOf(firstId), target=indexOf(replyTarget);
   const start=firstId==="all"?0:Math.max(0,Math.min(
-    first>=0?first:state.messages.length-8,target>=0?target-2:Infinity));
+    first>=0?first:state.messages.length-(ambient||full||reduced?8:2),target>=0?target-2:Infinity));
   function earlier(){
     const row=messages.current?.querySelector(".chat-turn");
     if(row)anchor.current={row,top:row.getBoundingClientRect().top};
@@ -151,7 +158,7 @@ export function ChatView({
         }
       }}
     >
-      {(ready||state.voice)&&<ChatOrbStage activity={chat.orbState} voice={state.voice} busy={busy} still={reduced || !backgroundMotion} levels={chat.levels}/>}
+      {((ready&&(ambient||full||reduced))||state.voice)&&<ChatOrbStage activity={chat.orbState} voice={state.voice} busy={busy} still={reduced || !backgroundMotion} levels={chat.levels}/>}
       <AnimatePresence initial={false}>
         {state.voice && (
           <motion.div

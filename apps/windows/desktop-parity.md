@@ -134,7 +134,20 @@ aggregates for All time. Both reconciled with production monthly totals within
 breakdowns and label partial totals if aggregates are unavailable.
 The desktop layout check exercises both months and opens a synthetic linked task.
 
-Opening performance was compared with build E59263410D using 100 synthetic
+The later docked-widget check compared FEE756CC82 with the staged shell
+using three paired software-rendered Electron runs and 100 sample messages.
+Median callback times to a width above 66 px fell from 238 to 152 ms
+on first open and 116 to 62 ms on reopen. The first chat rows mounted
+in 260 versus 573 ms on first open. Frame gaps above 50 ms persisted.
+This measures renderer callbacks, excluding native input and display latency.
+
+The startup log recorded a 429 on GET /notes/folder-order during session
+verification. Windows now caps concurrent owner GETs awaiting headers at
+four. A throttled read waits for Retry-After and retries at most once.
+Delays above 15 seconds surface a cooldown instead. Mutations never enter
+this retry queue. Local tests cover bursts, cooldown and cancellation.
+
+Earlier opening performance was compared with build E59263410D using 100 synthetic
 messages and three paired, software-rendered Electron runs. Median time to
 the first animation callback with the destination mounted fell from 263 to
 118 ms for the widget and 435 to 103 ms for desktop. This excludes native

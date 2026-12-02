@@ -24,15 +24,22 @@ app.whenReady().then(async()=>{
   const delay=ms=>new Promise(r=>setTimeout(r,ms));
   await delay(900);
   const runs=[];
-  for(const [label,selector] of [["Open Chat","#panel-chat"],["Expand to full app",".full-chat-app"]]){
+  for(const [label,selector] of [["Open Chat","#panel-chat"],["Open Chat","#panel-chat"],["Expand to full app",".full-chat-app"]]){
+   if(label==="Open Chat"&&runs.length){
+     document.querySelector('[aria-label="Close Jarvis"]').click();
+     await delay(680);
+   }
    const button=document.querySelector('[aria-label="'+label+'"]');
    if(!button)throw Error(label);
-   const frames=[];let first=0;
+   const frames=[];let first=0,move=0,content=0;
+   const widget=document.querySelector(".widget");
    const start=performance.now();let last=start;
    button.click();
    while(performance.now()-start<1200){
     await new Promise(requestAnimationFrame);
     const now=performance.now();frames.push(Math.round(now-last));last=now;
+    if(!move&&label==="Open Chat"&&parseFloat(widget.style.width)>66)move=Math.round(now-start);
+    if(!content&&document.querySelector(selector+" .chat-turn"))content=Math.round(now-start);
     if(!first&&document.querySelector(selector))first=Math.round(now-start);
    }
    const field=document.querySelector(".chat-composer textarea");
@@ -44,9 +51,9 @@ app.whenReady().then(async()=>{
    const tall=await edit("Sample line\n".repeat(7));
    const small=await edit("");
    if(tall!==100||small!==40)throw Error("Composer height "+[tall,small]);
-   runs.push({label,first,max:Math.max(...frames),over50:frames.filter(t=>t>50).length,rows:document.querySelectorAll('.chat-turn').length});
+   runs.push({label,first,move,content,max:Math.max(...frames),over50:frames.filter(t=>t>50).length,rows:document.querySelectorAll('.chat-turn').length});
   }
-  if(runs[1].rows<100){
+  if(runs.at(-1).rows<100){
     const el=document.querySelector(".chat-messages");
     for(let i=0;i<12&&document.querySelectorAll(".chat-turn").length<100;i++){
       el.scrollTop=0;await delay(160);
@@ -57,6 +64,6 @@ app.whenReady().then(async()=>{
  };
  const result=await win.webContents.executeJavaScript("("+check.toString()+")()");
  console.log(JSON.stringify(result));
- if(!process.env.BENCH_DIST&&result.some(run=>run.rows!==8||!run.first))throw Error("Unexpected initial chat window");
+ if(!process.env.BENCH_DIST&&result.some(run=>run.rows!==8||!run.first||!run.content||(run.label==="Open Chat"&&!run.move)))throw Error("Unexpected initial chat window");
  win.destroy();fs.rmSync(dist,{recursive:true,force:true});app.exit(0);
 }).catch(e=>{console.error(e);app.exit(1)});

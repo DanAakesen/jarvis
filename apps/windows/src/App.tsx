@@ -2,6 +2,7 @@ import {EventDraft} from "./chat/EventDraft";
 import {MapDrafts} from "./ui/MapDrafts";
 import { useAppearance, useTheme } from "./ui/useAppearance";
 import {
+  useLayoutEffect, type ReactNode,
   useCallback,
   useEffect,
   useReducer,
@@ -114,6 +115,20 @@ function subscribeReducedMotion(change: () => void) {
   return () => media.removeEventListener("change", change);
 }
 const readReducedMotion = () => window.matchMedia(reducedMotionQuery).matches;
+// Let the dock paint its first moving frame before mounting the composer
+// and its layout observers. Keep this update local to the panel.
+function WidgetBody({immediate,children}:{immediate:boolean;children:ReactNode}) {
+  const [shown,show]=useState(immediate);
+  useLayoutEffect(()=>{
+    if (immediate||shown) return;
+    let frame=requestAnimationFrame(()=>{
+      frame=requestAnimationFrame(()=>{frame=requestAnimationFrame(()=>show(true));});
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[immediate,shown]);
+  return immediate||shown?children:null;
+}
+
 export function App() {
   const native = Boolean(window.jarvisWindow);
   const appearance = useAppearance();
@@ -384,7 +399,7 @@ export function App() {
     () => (verticalDock ? 40 : surfaceWidth.get() / 2 + 8) - retraction.get(),
   );
   const optionWidth = useTransform(surfaceWidth, (width) => width - 16);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const transition = reduced || resizing ? { duration: 0 } : spring;
     const position = animateValue(surfaceY, layout.y, transition);
     const tuck = animateValue(
@@ -397,7 +412,7 @@ export function App() {
       tuck.stop();
     };
   }, [layout.y, mode, dragging, reduced, resizing, surfaceY, retraction]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const controls = animateValue(
       rawWidth,
       layout.width,
@@ -405,7 +420,7 @@ export function App() {
         ? { duration: 0 }
         : layout.width === 64
           ? closeSpring
-          : { ...revealSpring, delay: verticalDock ? 0.065 : 0 },
+          : { ...revealSpring, delay: verticalDock ? 0.035 : -0.012 },
     );
     return () => controls.stop();
   }, [layout.width, rawWidth, reduced, resizing, verticalDock]);
@@ -949,8 +964,10 @@ export function App() {
                           ease: [0.16, 1, 0.3, 1],
                         }}
                       >
-                        <Activity key={account} feed={attention} widget/>
-                        {renderSection(false)}
+                        <WidgetBody immediate={!!reduced||state.section!=="chat"}>
+                          <Activity key={account} feed={attention} widget/>
+                          {renderSection(false)}
+                        </WidgetBody>
                       </motion.section>
                     )}
                   </AnimatePresence>

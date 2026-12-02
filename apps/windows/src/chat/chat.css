@@ -976,6 +976,8 @@ html[data-hidden="true"] :is(.state-shimmer, .activity-mark i, .voice-wave i) {
 /* One continuous lattice sits behind the transcript, then comes forward into Voice. */
 @property --chat-aperture {syntax:"<percentage>";inherits:false;initial-value:-18%;}
 .chat-view {position:relative;isolation:isolate;}
+@keyframes widget-ambient-in { from { opacity:0; } }
+.widget .chat-orb-world[data-still=false] { animation:widget-ambient-in .22s ease-out; }
 .chat-orb-world {position:absolute;inset:0;overflow:clip;container-type:size;pointer-events:none;z-index:0;}
 .chat-orb-anchor {position:absolute;left:50%;top:43%;width:min(60cqw,46cqh,304px);aspect-ratio:1;transform:translate(-50%,-50%);transition:top .62s cubic-bezier(.22,.85,.18,1);}
 .chat-orb-depth {width:100%;height:100%;position:relative;transform:scale(.79);opacity:.43;transition:transform .68s cubic-bezier(.18,.92,.19,1.08),opacity .45s ease-out;}

@@ -17,11 +17,13 @@ import { PublicClientApplication } from "@azure/msal-node";
 const tenant = "802efa29-17f2-4a79-8f5f-38f087aed96a";
 const clientId = "36dc1d0c-5c0d-43bc-825d-5a14a610a386";
 const scope = "api://9f751b64-ea0f-484f-bf09-f08276a69e2f/access_as_user";
+import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
 export function registerOwnerService({ owns, userData, send, artifacts, resetPanel, panelDecision, sharedTab }) {
   const file = join(userData, "owner-session.dat");
   let session;
+  const reads=readQueue();
   let transition;
   let micUntil=0, cameraUntil=0;
   let voiceIntent;
@@ -39,17 +41,21 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     }
     return session;
   }
-  async function request(token, method, path, body, headers = {}, allowed = [], stream = false, signal) {
-    let response;
-    try {
-      response = await fetch(new URL(path, origin), {
-        method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
-        headers: { Authorization: "Bearer " + token, ...(body && !(body instanceof FormData) ? {"Content-Type":"application/json"} : {}), ...headers },
-        ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {})
-      });
-    } catch {
-      throw new Error(method === "GET" ? "Jarvis could not reach the server." : "The server could not confirm the change. Refresh before retrying.");
-    }
+  async function request(token, method, path, body, headers = {}, allowed = [], stream = false, signal, queued=false) {
+    const fetchOnce=async()=>{
+      if(queued&&session?.token!==token) throw Error("The signed-in account changed.");
+      try {
+        return await fetch(new URL(path, origin), {
+          method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
+          headers: { Authorization: "Bearer " + token, ...(body && !(body instanceof FormData) ? {"Content-Type":"application/json"} : {}), ...headers },
+          ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {})
+        });
+      } catch {
+        throw new Error(method === "GET" ? "Jarvis could not reach the server." : "The server could not confirm the change. Refresh before retrying.");
+      }
+    };
+    const response=queued?await reads(fetchOnce,signal):await fetchOnce();
+    if(response.status===429)throw Error("Jarvis is limiting requests. Please retry shortly.");
     if (!response.ok && response.status !== 304 && !allowed.includes(response.status)) {
       if (response.status === 401 && session?.token === token) {
         session = null;
@@ -63,7 +69,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   async function ownerRequest(method, path, body, headers, allowed, stream, signal) {
     const owner = await current();
     if (!owner) throw new Error("Sign in to Jarvis to load your data.");
-    return request(owner.token, method, path, body, headers, allowed, stream, signal);
+    return request(owner.token, method, path, body, headers, allowed, stream, signal, method==="GET");
   }
   async function signIn(openBrowser,received) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error("Windows credential storage is unavailable.");

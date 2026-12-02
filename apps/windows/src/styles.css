@@ -212,8 +212,10 @@ button:focus:not(:focus-visible) {
   isolation: isolate;
   z-index: 10;
   user-select: none;
-  will-change: transform, width, height;
-  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.14));
+  will-change: transform;
+}
+.widget:not([data-mode="rest"]) > .glass-surface {
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
 }
 .glass-surface {
   pointer-events: none;

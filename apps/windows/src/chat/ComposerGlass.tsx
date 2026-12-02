@@ -33,6 +33,7 @@ export function ComposerGlass() {
     const image=map.current!;
     const form=image.closest("form")!, lane=form.parentElement!;
     const feed=lane.querySelector<HTMLElement>(".chat-messages");
+    const settled=performance.now()+(form.closest(".widget")?240:0);
     let size="",timer=0;
     function measure(){
       const width=form.offsetWidth,height=form.offsetHeight;
@@ -47,7 +48,7 @@ export function ComposerGlass() {
         const radius=parseFloat(getComputedStyle(form).borderTopLeftRadius)||24;
         image.setAttribute("href",lensMap(width,height,radius));
         form.style.setProperty("--composer-lens","url(#"+id+")");
-      },60);
+      },Math.max(60,settled-performance.now()));
     }
     measure();
     const observer=new ResizeObserver(measure);
