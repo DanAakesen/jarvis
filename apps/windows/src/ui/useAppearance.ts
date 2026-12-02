@@ -14,6 +14,12 @@ const preview: AppearanceProfile = {
       gradient:material,frost:material,glass:material,"opening-screen":{type:"boolean"},"background-motion":{type:"boolean"},...Object.fromEntries(surfaces.map(role=>["surface-"+role,color])) }}
 };
 const native = window.jarvisWindow;
+const normalized=(value:AppearanceValue|undefined)=>
+  typeof value==="string"&&/^#[a-f0-9]{6}$/i.test(value)?value.toUpperCase():value??null;
+function conflicts(changes:AppearanceValues,base:AppearanceValues,remote:AppearanceValues){
+  return Object.keys(changes).filter(k=>normalized(remote[k])!==normalized(base[k])&&
+    normalized(remote[k])!==normalized(changes[k]));
+}
 export function useAppearance() {
   const [profile,setProfile]=useState<AppearanceProfile | null>(native ? null : preview);
   const [account,setAccount]=useState<{name:string}|null>(null);
@@ -29,10 +35,12 @@ export function useAppearance() {
   useEffect(()=>native?.onAuthStage(stage=>{
     setConnecting(stage==="exchanging"||stage==="session");
   }),[]);
+  const baseline=useMemo<AppearanceValues>(()=>({}),[drafts]);
+  const writing=useRef(false);
   const etag=useRef<string|undefined>(undefined);
   const sequence=useRef(0);
   const refresh=useCallback(async () => {
-    if (!native) return;
+    if (!native||writing.current) return;
     const run=++sequence.current;
     try {
       const owner=await native.account();
@@ -58,15 +66,36 @@ export function useAppearance() {
     return ()=>{++sequence.current;window.clearInterval(timer);window.removeEventListener("focus",visible);document.removeEventListener("visibilitychange",visible);};
   },[refresh]);
   async function save(changes:AppearanceValues) {
-    setSaving(true);
+    if(writing.current)throw Error("Wait for the current save to finish.");
+    writing.current=true;setSaving(true);
+    const run=++sequence.current;
     try {
-      if(native) { await native.saveAppearance(changes); await refresh(); }
+      if(native) {
+        const read=async()=>{
+          const result=await native.appearance();
+          if(run!==sequence.current||!("data" in result)||!result.data?.appearance||
+            !result.data.effective||!result.data.options?.fields||!Array.isArray(result.data.options.orbPresets))
+            throw Error("Could not verify Appearance. Your edits are still here.");
+          setProfile(result.data);etag.current=result.etag??undefined;setError("");
+          return result.data.appearance;
+        };
+        const current=await read();
+        if(conflicts(changes,baseline,current).length)throw Error("Choose which changes to keep.");
+        const patch=Object.fromEntries(Object.entries(changes).filter(([k,v])=>normalized(v)!==normalized(current[k])));
+        if(Object.keys(patch).length){
+          await native.saveAppearance(patch);
+          let saved:AppearanceValues;
+          try{saved=await read();}catch{throw Error("Could not verify the save. Your edits are still here.");}
+          if(Object.keys(changes).some(k=>normalized(saved[k])!==normalized(changes[k])))
+            throw Error("The shared values differ. Your edits are still here.");
+        }
+      }
       else {
         const saved={...profile?.appearance};
         for(const [key,value] of Object.entries(changes)) { if(value===null) delete saved[key]; else saved[key]=value; }
         setProfile({...preview,appearance:saved,effective:{...preview.effective,...saved}});
       }
-    } finally {setSaving(false);}
+    } finally {writing.current=false;setSaving(false);}
   }
   async function changeAccount(all=false) {
     if (!native) return;
@@ -80,7 +109,7 @@ export function useAppearance() {
     finally {if(account)setSaving(false);else setSignInPending(false);}
   }
   const accountActionLabel=account?"Sign out":connecting?"Connecting account…":signInPending?"Reopen sign-in in Chrome":"Sign in";
-  return {profile,account,drafts,error,saving:saving||connecting,save,changeAccount,refresh,accountActionLabel};
+  return {profile,account,drafts,baseline,conflicts,error,saving:saving||connecting,save,changeAccount,refresh,accountActionLabel};
 }
 export type AppearanceController=ReturnType<typeof useAppearance>;
 export function useTheme(profile:AppearanceProfile | null) {

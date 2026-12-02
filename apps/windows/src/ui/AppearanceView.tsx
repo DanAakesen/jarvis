@@ -33,6 +33,7 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
   const [message,setMessage]=useState("");
   const profile=c.profile;
 
+  const clashes=c.conflicts(changes,c.baseline,profile?.appearance??{});
   const values={...profile?.effective,...changes};
   const fields=profile?.options.fields ?? {};
   function edit(changed:AppearanceValues) {
@@ -40,6 +41,7 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
     setChanges(before=>{
       const next={...before};
       for(const [key,value] of Object.entries(changed)){
+        if(!(key in before))c.baseline[key]=profile?.appearance[key]??null;
         if(value===(profile?.appearance[key] ?? null)) delete next[key];
         else next[key]=value;
       }
@@ -73,6 +75,23 @@ export function AppearanceView({controller:c}:{controller:AppearanceController})
     <Button variant="quiet" onClick={()=>edit({gradient:50,frost:20,glass:65})}>Restore default finish</Button></div></section>
     <section><h2>Background colours</h2><div className="appearance-group">{shared.map(field)}<details><summary>Individual cards</summary>{Object.keys(fields).filter(k=>k.startsWith("surface-")&&!shared.includes(k)).map(field)}</details></div>
     {extra.length>0&&<><h2>Presentation</h2><div className="appearance-group">{extra.map(field)}</div></>}</section></div>
-    {(message || Object.keys(changes).length>0) && <div className="appearance-save"><span role="status">{message}</span><Button disabled={!Object.keys(changes).length} onClick={()=>{setChanges({});setMessage("");}}>Discard changes</Button><Button variant="primary" disabled={!Object.keys(changes).length} onClick={()=>void save()}><Check size={17}/>Save</Button></div>}</fieldset>}
+    {(message || Object.keys(changes).length>0) && <div className="appearance-save">
+      {clashes.length>0&&<div className="appearance-clashes">
+        <strong>Changed on another device</strong>
+        {clashes.map(key=>{
+          const shared=profile?.appearance[key]??null;
+          const choice=(useShared:boolean)=>{
+            const next={...changes};
+            if(useShared)delete next[key];
+            c.baseline[key]=shared;setChanges(next);setMessage("");
+          };
+          const value=(v:AppearanceValue)=><>{typeof v==="string"&&/^#[a-f0-9]{6}$/i.test(v)&&<i style={{backgroundColor:v}}/>}{v===null?"Default":String(v)}</>;
+          return <div key={key}><b>{human(key)}</b>
+            <Button variant="quiet" aria-label={"Use shared "+human(key)} onClick={()=>choice(true)}>Use shared {value(shared)}</Button>
+            <Button variant="quiet" aria-label={"Keep my "+human(key)} onClick={()=>choice(false)}>Keep mine {value(changes[key])}</Button>
+          </div>;
+        })}
+      </div>}
+      <span role="status">{message}</span><Button disabled={!Object.keys(changes).length} onClick={()=>{setChanges({});setMessage("");}}>Discard changes</Button><Button variant="primary" disabled={!!clashes.length||!Object.keys(changes).length} onClick={()=>void save()}><Check size={17}/>Save</Button></div>}</fieldset>}
   </div>;
 }
