@@ -1,4 +1,5 @@
-import { useCallback, useState } from "react";
+import type { FactoryLocation } from "./factory-navigation";
+import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, CaretRight, GitBranch, GitPullRequest, MagnifyingGlass, Plus } from "@phosphor-icons/react";
 import { Button, IconButton, SelectField } from "../ui/Controls";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
@@ -28,20 +29,22 @@ function GitHubLink({repo,kind,id}:{repo:string;kind:"issues"|"pull"|"commit";id
   {failed&&<small role="alert">Could not open GitHub.</small>}</>;
 }
 
-function BoardView({account,project,onOpen}:ProjectProps) {
+function BoardView({account,project,onOpen,issueNumber}:ProjectProps & {issueNumber?:number}) {
   const [query,setQuery]=useState("");
   const valid=useCallback((board:Board)=>board?.project?.id===project.id&&Array.isArray(board.columns)&&board.columns.every(c=>Array.isArray(c.cards)&&c.cards.every(card=>card.issue?.title&&Array.isArray(card.issue.blockedBy))),[project.id]);
   const read=useWorkspaceRead(account,"factoryBoard",{project:project.id},sampleBoard,valid);
   useFactoryRefresh(read.refresh);
+  useLayoutEffect(()=>{if(issueNumber)setQuery("#"+issueNumber);},[issueNumber]);
+  useEffect(()=>{window.dispatchEvent(new Event("jarvis-factory-visible"));},[query,read.data]);
   const search=query.trim().toLowerCase();
   return <><div className="factory-tools"><label className="ui-search"><MagnifyingGlass size={17}/><input aria-label="Find an issue" type="search" placeholder="Find an issue or #" value={query} onChange={e=>setQuery(e.target.value)}/></label>
     <IconButton label="Refresh board" onClick={read.refresh}><ArrowClockwise size={18}/></IconButton></div>
     <FactoryReadStatus read={read}/>{read.data?.stale&&<p role="status">Showing the last available board.</p>}
     {read.data&&<div className="factory-board">{Object.entries(columns).map(([id,name])=>{
       const all=read.data!.columns.find(c=>c.id===id)?.cards??[];
-      const cards=all.filter(c=>!search||c.issue.title.toLowerCase().includes(search)||String(c.issue.number)===search.replace(/^#/,""));
+      const cards=all.filter(c=>/^#\d+$/.test(search)?search==="#"+c.issue.number:!search||c.issue.title.toLowerCase().includes(search)||String(c.issue.number)===search.replace(/^#/,""));
       return <section className="factory-lane factory-material" key={id} data-stage={id}><h3><i/>{name}<small>{cards.length}</small></h3>
-        {cards.map(({issue,pr,task})=><article key={issue.number} className="factory-ticket"><div className="factory-external"><small>#{issue.number}</small>
+        {cards.map(({issue,pr,task})=><article key={issue.number} className="factory-ticket" data-focused-issue={search==="#"+issue.number&&!read.data?.stale?issue.number:undefined}><div className="factory-external"><small>#{issue.number}</small>
             <GitHubLink repo={project.repo} kind="issues" id={issue.number}/>
             {pr&&<GitHubLink repo={project.repo} kind="pull" id={pr.number}/>}</div>
           {task?<button className="factory-link" onClick={()=>onOpen(task.id)}>{issue.title}<CaretRight size={14}/></button>:<strong>{issue.title}</strong>}
@@ -99,13 +102,25 @@ export function DesktopFactory({account}:{account:string|null}) {
   const projects=useWorkspaceRead(account,"factoryProjects",{},sampleProjects,validProjects);
   const [selected,setSelected]=useState(""),[view,setView]=useState<View>("Board"),[detail,setDetail]=useState(""),[creating,setCreating]=useState(false);
   const project=projects.data?.find(p=>p.id===selected)??projects.data?.[0];
-  return <div className="factory-page"><FactoryReadStatus read={projects}/>{projects.data&&!project&&<p>No projects available.</p>}{project&&<>
+  const [target,setTarget]=useState<FactoryLocation>();
+  useLayoutEffect(()=>{
+    const open=(event:Event)=>{
+      const next=(event as CustomEvent<FactoryLocation>).detail;
+      if(creating || !projects.data?.some(p=>p.id===next.projectId))return;
+      setTarget(next);setSelected(next.projectId);
+      setView(next.taskId?"Tasks":"Board");setDetail(next.taskId??"");
+    };
+    window.addEventListener("jarvis-factory-target",open);
+    return ()=>window.removeEventListener("jarvis-factory-target",open);
+  },[projects.data,creating]);
+  useEffect(()=>{window.dispatchEvent(new Event("jarvis-factory-visible"));},[detail,view,creating,selected]);
+  return <div className="factory-page" data-factory-project={project?.id} data-command={target?.commandId} data-creating={creating?"yes":undefined}><FactoryReadStatus read={projects}/>{projects.data&&!project&&<p>No projects available.</p>}{project&&<>
     <div className="factory-mast"><div><GitBranch aria-hidden size={18}/><span>{project.repo}</span></div>
-      {projects.data!.length>1&&<SelectField label="Project" value={project.id} onChange={id=>{setSelected(id);setDetail("");setCreating(false);}}>{projects.data!.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</SelectField>}
+      {projects.data!.length>1&&<SelectField label="Project" value={project.id} onChange={id=>{setTarget(undefined);setSelected(id);setDetail("");setCreating(false);}}>{projects.data!.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</SelectField>}
       {!creating&&!detail&&<Button variant="quiet" onClick={()=>setCreating(true)}><Plus/>New task</Button>}</div>
     {creating||detail?<><Button className="factory-back" variant="quiet" onClick={()=>{setCreating(false);setDetail("");}}><CaretLeft size={15}/>Back to {view.toLowerCase()}</Button>
       {creating?<FactoryCreate project={project} account={account} onPolicySaved={projects.refresh} onCreated={id=>{setCreating(false);setDetail(id);}}/>:<FactoryDetail key={detail} id={detail} account={account}/>}</>:<>
-    <nav aria-label="Factory views" className="factory-tabs">{(["Board","Tasks","Releases"] as const).map(v=><Button variant="quiet" key={v} aria-pressed={v===view} onClick={()=>setView(v)}>{v}</Button>)}</nav>
-    <div className="factory-view" key={project.id+view}>{view==="Board"?<BoardView project={project} account={account} onOpen={setDetail}/>:view==="Tasks"?<TaskList project={project} account={account} onOpen={setDetail}/>:<ReleaseView project={project} account={account} onOpen={setDetail}/>}</div></>}
+    <nav aria-label="Factory views" className="factory-tabs">{(["Board","Tasks","Releases"] as const).map(v=><Button variant="quiet" key={v} aria-pressed={v===view} onClick={()=>{setTarget(undefined);setView(v);}}>{v}</Button>)}</nav>
+    <div className="factory-view" key={project.id+view}>{view==="Board"?<BoardView key={target?.commandId} issueNumber={target?.issueNumber} project={project} account={account} onOpen={setDetail}/>:view==="Tasks"?<TaskList project={project} account={account} onOpen={setDetail}/>:<ReleaseView project={project} account={account} onOpen={setDetail}/>}</div></>}
   </>}</div>;
 }

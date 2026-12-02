@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GeneratedView, WorkspaceCommand, WorkspaceSettingsSection, WorkspaceSnapshot } from "@jarvis/contracts";
+import { factoryLocation, resolveFactory, type FactoryLocation } from "./factory-navigation";
+import type { Project } from "./factory-data";
 import type { Destination } from "./DesktopNavigation";
 
 export type ResultWindow={id:string;view:GeneratedView;minimised:boolean;pinned:boolean};
@@ -26,7 +28,7 @@ function settingsSection(): WorkspaceSettingsSection | undefined {
 
 function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Destination|undefined {
   if(command.page==="settings")return command.section==="appearance"?"appearance":command.section&&!categories[command.section]?undefined:"settings";
-  if(command.page==="factory")return !command.taskId&&!command.issueNumber?"factory":undefined;
+  if(command.page==="factory")return "factory";
   const routes:Partial<Record<typeof command.page,Destination>>={daily:"calendar",health:"health",usage:"usage",status:"status",home:"home",notes:"notes",knowledge:"knowledge"};
   return routes[command.page];
 }
@@ -34,7 +36,7 @@ function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Dest
 function snapshot(display:Display,page:Surface,panel:PanelController|null):WorkspaceSnapshot {
   const aliases:Record<string,string>={widget:"home",appearance:"settings",calendar:"daily",chat:"home",tasks:"notes",search:"notes"};
   return {device:{kind:"desktop",label:"Jarvis Windows"},contextPanelOpen:page==="chat"&&display.panelOpen,
-    view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
+    view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
     windows:[...display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned,front:page==="chat"&&display.panelOpen&&panel?.active===w.id&&!w.minimised})),...(panel?.windows??[]).map(w=>({...w,front:page==="chat"&&display.panelOpen&&panel?.active===w.viewId}))].slice(0,32)};
 }
 export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route) {
@@ -77,6 +79,7 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
     async function apply(cmd:WorkspaceCommand,until:number){
       const valid=()=>alive&&ready&&!aborted.has(cmd.commandId)&&Date.now()<until;
       if(!valid())return;
+      let factory:FactoryLocation|undefined, requested=false;
       let reason="",expectedBrowser="",expectedLayout:boolean|undefined,expectedView="",expectedPage:Destination|undefined,expectedPanel:boolean|undefined;
       const values=current.current.windows;
       try{
@@ -129,7 +132,20 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
             if(open)expectedPage="chat";
             break;
           }
-          case "navigate":expectedPage=routeFor(cmd);if(!expectedPage)throw Error("This destination is unavailable on Windows.");latest.current.navigate(expectedPage);break;
+          case "navigate":
+            expectedPage=routeFor(cmd);
+            if(!expectedPage)throw Error("This destination is unavailable on Windows.");
+            if(cmd.page==="factory" && (cmd.taskId || cmd.issueNumber)){
+              const projects=await api!.workspace<Project[]>("factoryProjects",{});
+              if(!valid())return;
+              const projectId=await resolveFactory(cmd,projects,
+                id=>api!.workspace("factoryTask",{id,eventLimit:"1"}),
+                project=>api!.workspace("factoryBoard",{project}));
+              if(!valid())return;
+              factory={projectId,commandId:cmd.commandId,taskId:cmd.taskId,issueNumber:cmd.issueNumber};
+            }
+            latest.current.navigate(expectedPage);
+            break;
           case "conversation":expectedPage=cmd.action==="show"?"chat":"home";latest.current.navigate(expectedPage);break;
           default:throw Error("This workspace action is unavailable on Windows.");
         }
@@ -150,7 +166,22 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
               const matchesGroup = !category || !!settings && settings.dataset.settingsCategory === category && !settings.dataset.filtered;
               if(matchesPage && settings && !matchesGroup)
                 window.dispatchEvent(new CustomEvent("jarvis-settings-category",{detail:category}));
-              visible=matchesPage&&matchesGroup&&(expectedPanel===undefined||Boolean(panel?.getClientRects().length)===expectedPanel)&&(expectedLayout===undefined||(expectedLayout?layout==="columns":layout==="single"));
+              let matchesFactory=!factory;
+              if(matchesPage && factory){
+                const page=document.querySelector<HTMLElement>("[data-factory-project]");
+                if(page && !requested){
+                  if(page.dataset.creating)throw Error("Finish creating the current Factory task first.");
+                  requested=true;
+                  window.dispatchEvent(new CustomEvent("jarvis-factory-target",{detail:factory}));
+                }
+                const location=factoryLocation();
+                matchesFactory=page?.dataset.factoryProject===factory.projectId &&
+                  page.dataset.command===factory.commandId &&
+                  location.taskId===factory.taskId &&
+                  (!factory.issueNumber || location.issueNumber===factory.issueNumber);
+                if(matchesFactory) page?.querySelector("[data-factory-task], [data-focused-issue]")?.scrollIntoView({block:"nearest",inline:"center"});
+              }
+              visible=matchesPage&&matchesGroup&&matchesFactory&&(expectedPanel===undefined||Boolean(panel?.getClientRects().length)===expectedPanel)&&(expectedLayout===undefined||(expectedLayout?layout==="columns":layout==="single"));
             }
             if(visible)break;
             await new Promise(resolve=>setTimeout(resolve,35));
@@ -179,7 +210,11 @@ export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Ro
   useEffect(()=>{
     const report=()=>{void channel.current?.publish();};
     window.addEventListener("jarvis-settings-visible",report);
-    return ()=>window.removeEventListener("jarvis-settings-visible",report);
+    window.addEventListener("jarvis-factory-visible",report);
+    return ()=>{
+      window.removeEventListener("jarvis-settings-visible",report);
+      window.removeEventListener("jarvis-factory-visible",report);
+    };
   },[]);
   return {display,status,openView,focus,close,panel,showBrowser:()=>{change({...current.current,panelOpen:true});latest.current.navigate("chat");},publishPanel:()=>channel.current?.publish(),setPanel:(open:boolean)=>change({...current.current,panelOpen:open})};
 }

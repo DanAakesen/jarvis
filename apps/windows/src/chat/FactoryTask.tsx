@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, SelectField } from "../ui/Controls";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { FactoryReadStatus, useFactoryRefresh } from "./FactoryReadStatus";
@@ -86,7 +86,8 @@ export function FactoryDetail({account,id}:{account:string|null;id:string}) {
     }catch(e){setError(errorText(e));}finally{read.refresh();hold.current=false;setBusy(false);}
   }
   const task=read.data, actions=task?controls(task):[];
-  return <><FactoryReadStatus read={read}/>{task&&<article className="factory-detail factory-material">
+  useEffect(()=>{window.dispatchEvent(new Event("jarvis-factory-visible"));},[task?.id,task?.issueNumber]);
+  return <><FactoryReadStatus read={read}/>{task&&<article className="factory-detail factory-material" data-factory-task={task.id} data-focused-issue={task.issueNumber}>
     <small>{titleCase(task.state)} · {titleCase(task.agent)}{task.issueNumber?" · #"+task.issueNumber:""}</small><h2>{task.title}</h2><p className="factory-request">{task.request}</p>
     {task.activity&&<p>{task.activity}</p>}<dl>{[["Branch",task.branch],["Pull request",task.pullRequest?"#"+task.pullRequest.number:undefined],["Checks",task.checkConclusion||task.checks],["Attempts",String(task.attemptCount)]].filter(([,v])=>v).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
     {actions.includes("steer")&&<label>Steer task<textarea className="ui-field" value={message} maxLength={65536} onChange={e=>setMessage(e.target.value)} rows={2}/></label>}

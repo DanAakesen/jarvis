@@ -26,6 +26,9 @@ unverified.
 With Vite on port 5178, run `npx electron scripts/check-settings-navigation.cjs`
 to exercise seven settings destinations and an unsupported command. This test
 uses a local command stream and checks the visible category and reported view.
+It also opens a Factory task and a specific issue, and rejects a missing issue
+or mismatched identifiers. Task IDs identify their project. Issue-only commands
+require a single project and a current board. Hosted navigation is unverified.
 
 In isolated Electron runs, synthetic audio passed capture, mute, resume and
 playback. A simulated camera opened and stopped in the widget. Sample records

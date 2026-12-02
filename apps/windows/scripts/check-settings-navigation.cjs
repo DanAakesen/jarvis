@@ -9,15 +9,23 @@ const check = (async () => {
     const D = (await import('/node_modules/.vite/deps/react-dom_client.js')).default;
     const { useWorkspaceDisplay } = await import('/src/chat/useWorkspaceDisplay.ts');
     const { DesktopSettings } = await import('/src/ui/DesktopSettings.tsx');
+    const {DesktopFactory}=await import('/src/chat/DesktopFactory.tsx');
+    const data=await import('/src/chat/factory-data.ts');
     let event, ack, view;
     const sleep = () => new Promise(r => setTimeout(r, 50));
     window.jarvisWindow = { publishWorkspace: async (_, s) => { view = s.view; }, acknowledgeWorkspace: async (_, id, ok) => { ack = { id, ok }; }, onWorkspaceEvent: f => { event = f; return () => { }; }, connectWorkspace: async () => { }, disconnectWorkspace: async () => { } };
+    window.jarvisWindow.workspace=async (operation,input)=>{
+        if(operation==='factoryProjects') return data.sampleProjects();
+        if(operation==='factoryTask') return data.sampleDetail(input.id);
+        if(operation==='factoryBoard') return data.sampleBoard();
+        throw Error(operation);
+    };
     const {settingsDraft}=await import('/src/ui/settingsDraft.ts');
     const drafts={settings:settingsDraft({})};
     function Test() {
         const [p, set] = R.useState('chat');
         useWorkspaceDisplay('fixture', p, set);
-        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, drafts }, openAppearance: () => { } }) : null);
+        return R.createElement('div', { className: 'desktop-page-content', 'data-destination': p }, p === 'factory' ? R.createElement(DesktopFactory,{account:null}) : p === 'settings' ? R.createElement(DesktopSettings, { controller: { account: null, drafts }, openAppearance: () => { } }) : null);
     }
     D.createRoot(document.body.appendChild(document.createElement('div'))).render(R.createElement(Test));
     for (let i = 0; !event && i < 50; i++)
@@ -43,7 +51,17 @@ const check = (async () => {
     await navigate('home',undefined,'away');
     await navigate('settings','personality','return');
     if(field().value!=='Sample draft') throw Error('Settings draft lost during navigation');
-    return '7 destinations acknowledged, unsupported destination refused, inline draft restored';
+    async function factory(id,target,expected) {
+        event({type:'command',command:{operation:'navigate',page:'factory',...target,commandId:id},expiresAt:Date.now()+3500});
+        for(let i=0;i<80&&ack?.id!==id;i++) await sleep();
+        if(ack?.id!==id||ack.ok!==expected) throw Error(id+' '+JSON.stringify({ack,view}));
+        if(expected && (view.taskId!==target.taskId||view.issueNumber!==target.issueNumber)) throw Error('Wrong visible Factory item');
+    }
+    await factory('task',{taskId:'31',issueNumber:37},true);
+    await factory('mismatch',{taskId:'31',issueNumber:42},false);
+    await factory('issue',{issueNumber:42},true);
+    await factory('missing',{issueNumber:3000},false);
+    return 'Settings navigation, draft restoration and exact Factory task and issue targeting passed';
 });
 app.whenReady().then(async () => {
     const window = new BrowserWindow({

@@ -15,6 +15,8 @@
 .factory-tools>label .ui-select { min-width:140px; }
 .factory-board,.factory-releases { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr)); gap:14px; align-items:start; }
 .factory-lane,.factory-releases>section,.factory-detail,.factory-form,.factory-list { border:1px solid var(--control-line); border-radius:16px; background:var(--surface-card,var(--surface)); }
+.factory-board:has([data-focused-issue]) { grid-template-columns:minmax(0,440px); }
+.factory-board:has([data-focused-issue]) .factory-lane:not(:has([data-focused-issue])) { display:none; }
 .factory-lane { padding:14px; min-height:126px; }
 .factory-lane h3 { font-weight:600; font-size:14px; margin:0 0 13px; display:flex; align-items:center; gap:8px; }
 .factory-lane i { width:7px; height:7px; border-radius:50%; background:var(--muted); }.factory-lane[data-stage=needs_dan] i {background:var(--amber);}
