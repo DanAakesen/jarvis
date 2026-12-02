@@ -19,6 +19,14 @@ Deploy 46879476409 passed for merge f57385f67. After rollout, the authenticated 
 both Windows origin and Voice tab support to check-voice-capability.mjs.
 This check sends no audio and does not verify a hosted spoken action.
 
+With JARVIS_LIVE_READS=1 and JARVIS_SETTINGS_AUDIT=1, run
+`npx electron scripts/check-live-reads.cjs`. The packaged app matched
+53 production Settings controls including values, choices and applicable
+numeric limits. The audit counted 29 enabled Appearance controls in the
+current configuration, four loaded orb presets, matching accents and the
+selected preset. It does not assert every tint or make writes. A synthetic
+four-line brief folded to its advertised two lines and expanded in place.
+
 Home and Calendar share an inline event editor and one in-memory draft per
 signed-in session. The sample layout check creates, renames, switches pages,
 reopens and confirms removal. check-calendar-conflict.cjs simulates a stale

@@ -1,5 +1,15 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
+import {fieldsFor} from "../src/ui/settings-fields.ts";
+
+test("numeric limits use advertised ranges without mutating defaults",()=>{
+  const field=options=>fieldsFor({settings:{},options}).Research.find(f=>f.path==="research.maxSources");
+  const changed=field({researchSettings:{maxSources:{minimum:2,maximum:19}}});
+  assert.deepEqual([changed.min,changed.max],[2,19]);
+  assert.deepEqual(field({researchSettings:{maxSources:{minimum:9,maximum:1}}}),field({}));
+  assert.equal(field({}).max,undefined);
+});
+
 import {settingsDraft} from "../src/ui/settingsDraft.ts";
 
 test("settings edits survive editor unmount and a late save cannot clear newer edits",()=>{

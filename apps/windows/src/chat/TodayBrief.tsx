@@ -1,13 +1,33 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUpRight, CalendarBlank, Plus, Sparkle } from "@phosphor-icons/react";
 import { motion } from "motion/react";
 import { Button, IconButton } from "../ui/Controls";
 import { occurs, useEventEditor } from "./DesktopCalendar";
 import { previewCalendar, type CalendarEntry } from "./calendar-data";
 
-type Brief = { text:string; state:string; unavailableSources:string[]; generatedAt:string };
+type Brief = { text:string; maxVisibleLines?:number; state:string; unavailableSources:string[]; generatedAt:string };
 type Agenda = { events:CalendarEntry[]; truncated?:boolean };
 type Read<T> = { data?:T; error?:string };
+function BriefText({brief}:{brief:Brief}) {
+  const [expanded,setExpanded]=useState(false);
+  const [long,setLong]=useState(false);
+  const ref=useRef<HTMLParagraphElement>(null);
+  const lines=Math.max(1,Math.min(6,Math.round(brief.maxVisibleLines??3)));
+  useLayoutEffect(()=>{
+    const p=ref.current!;
+    const measure=()=>setLong(p.scrollHeight>parseFloat(getComputedStyle(p).lineHeight)*lines+1);
+    const observer=new ResizeObserver(measure);
+    observer.observe(p);
+    measure();
+    return ()=>observer.disconnect();
+  },[lines,brief.text]);
+  return <>
+    <p ref={ref} id="daily-brief-text" style={{display:"-webkit-box",WebkitBoxOrient:"vertical",
+      WebkitLineClamp:expanded?undefined:lines,overflow:"hidden",whiteSpace:"pre-line"}}>{brief.text}</p>
+    {long&&<Button variant="quiet" aria-controls="daily-brief-text" aria-expanded={expanded}
+      onClick={()=>setExpanded(!expanded)}>{expanded?"Show less":"Read full brief"}</Button>}
+  </>;
+}
 export function TodayBrief({ account, today, openCalendar, reduced, refresh }: { refresh:string; account:string|null; today:string; openCalendar:()=>void; reduced:boolean }) {
   const [brief, setBrief] = useState<Read<Brief>>({});
   const [agenda, setAgenda] = useState<Read<Agenda>>({});
@@ -39,7 +59,7 @@ export function TodayBrief({ account, today, openCalendar, reduced, refresh }: {
   return <div className="today-lead">
     <motion.section className="today-card today-brief" initial={reduced?false:{opacity:0,y:8}} animate={{opacity:1,y:0}}>
       <h2><Sparkle size={19}/>Daily brief</h2>
-      {brief.error ? retry(brief.error) : <p>{brief.data?.text ?? "Loading your brief…"}</p>}
+      {brief.error ? retry(brief.error) : brief.data?.text ? <BriefText brief={brief.data}/> : <p>{brief.data?"No brief available yet.":"Loading your brief…"}</p>}
       {!!brief.data?.unavailableSources?.length && <small>Unavailable sources · {brief.data.unavailableSources.join(", ")}</small>}
     </motion.section>
     <motion.section className="today-card today-schedule" initial={reduced?false:{opacity:0,y:8}} animate={{opacity:1,y:0}} transition={{delay:reduced?0:0.06}}>

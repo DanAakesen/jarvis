@@ -74,6 +74,7 @@ function readBridge(){
       return r;
     }
     if(channel==="widget:full-app")return true;
+    if(channel==="owner:workspace"&&op==="homeBrief")return {text:"One\nTwo\nThree\nFour",maxVisibleLines:2,state:"generated",unavailableSources:[]};
     if(channel!=="owner:workspace"||!["notes","note","history","draft","calendar","settings","workoutLog","healthQuery","trainingTargets","nutritionTargets"].includes(op))throw Error("Read-only check");
     if(op==="healthQuery"&&!(input.source==="daily.health.lifts"&&input.lastPerExercise===true&&input.limit===5))throw Error("Unexpected query");
     if(op==="notes")input={...input,directory:"Personal/Health/Gym log"};
@@ -172,6 +173,68 @@ app.whenReady().then(async()=>{
   wc.on("will-navigate",e=>e.preventDefault());
   registerOwnerService({userData,owns:e=>e.sender===wc&&e.senderFrame===wc.mainFrame,send(){},resetPanel(){},artifacts:{clear(){}}});
   await w.loadFile(join(__dirname,"../release/Jarvis-win32-x64/resources/app.asar/dist/index.html"));
+  if(process.env.JARVIS_SETTINGS_AUDIT==="1"){
+    const fields=require("node:module").stripTypeScriptTypes(readFileSync(join(__dirname,"../src/ui/settings-fields.ts"),"utf8")).replace(/^export /gm,"");
+    const audit=await wc.executeJavaScript("(async()=>{"+fields+`
+      const report=await window.jarvisWindow.workspace("settings");
+      const known=Object.values(fieldsFor(report)).flat();
+      const missing=known.filter(f=>getPath(report.settings,f.path)===undefined).map(f=>f.path);
+      const empty=known.filter(f=>f.kind==="choice"&&!optionsFor(f,report,{}).length).map(f=>f.path);
+      const extras=[];
+      for(const group of Object.keys(report.settings)){
+        if(["roles","appearance","location"].includes(group))continue;
+        const fields=known.filter(f=>f.path.startsWith(group+"."));
+        if(!fields.length){extras.push(group);continue;}
+        for(const key of Object.keys(report.settings[group]??{})){
+          const path=group+"."+key;
+          if(!fields.some(f=>f.path===path||f.path.startsWith(path+".")))extras.push(path);
+        }
+      }
+      const pause=()=>new Promise(r=>setTimeout(r,100));
+      const press=async(name,selector="button")=>{
+        for(let i=0;i<80;i++){
+          const b=[...document.querySelectorAll(selector)].find(b=>b.ariaLabel===name||b.innerText===name);
+          if(b){b.click();await pause();return;}
+          await pause();
+        }
+        throw Error("Missing settings navigation");
+      };
+      await press("Open Chat");await press("Expand to full app");await press("Home");
+      const brief=()=>document.querySelector("#daily-brief-text");
+      await press("Read full brief");
+      const height=brief().offsetHeight;
+      await press("Show less");
+      const sampleBrief=height>brief().offsetHeight&&getComputedStyle(brief()).webkitLineClamp==="2";
+      await press("Settings");
+      const mismatch=[];
+      for(const [group,fields] of Object.entries(fieldsFor(report))){
+        await press(group,'[aria-label="Settings categories"] button');
+        const controls=[...document.querySelectorAll(".settings-fields :is(select,input,textarea)")];
+        for(const field of fields){
+          const el=controls.find(c=>c.closest("label")?.firstChild?.textContent===field.label);
+          const value=getPath(report.settings,field.path);
+          if(!el||el.matches(":disabled")||!el.getClientRects().length||
+             (field.kind==="toggle"?el.checked!==value:el.value!==String(value??""))||
+             (field.kind==="number"&&(el.min!==String(field.min??"")||el.max!==String(field.max??"")||!el.validity.valid))||
+             (field.kind==="choice"&&!optionsFor(field,report,{}).every(v=>[...el.options].some(o=>o.value===v))))
+            mismatch.push(field.path);
+        }
+      }
+      const profile=(await window.jarvisWindow.appearance()).data;
+      await press("Appearance",'[aria-label="Settings categories"] button');
+      await press("Individual cards","summary");
+      const appearanceFields=Object.keys(profile.options.fields).filter(k=>k!=="app-icon"&&(k!=="card-glow-color"||profile.effective["card-glow"]==="custom")).length;
+      const controls=[...document.querySelectorAll(".appearance-field :is(input,select)")];
+      const presets=[...document.querySelectorAll(".appearance-presets button")];
+      const accents=[["Primary colour","accent"],["Secondary colour","accent-secondary"]];
+      const appearance=controls.length===appearanceFields&&controls.every(c=>c.getClientRects().length&&!c.matches(":disabled"))&&
+        accents.every(([label,key])=>controls.find(c=>c.ariaLabel===label)?.value.toUpperCase()===profile.effective[key]?.toUpperCase())&&
+        presets.length===profile.options.orbPresets.length&&presets.every((p,i)=>p.querySelector("img").naturalWidth>0&&
+          (p.ariaPressed==="true")===(profile.options.orbPresets[i].id===profile.effective["app-icon"]));
+      return {count:known.length,missing,empty,extras,mismatch,sampleBrief,appearance,appearanceFields,rendered:controls.length,orbs:presets.length};
+    })()`);
+    console.log(audit);finish(audit.missing.length||audit.empty.length||audit.extras.length||audit.mismatch.length||!audit.sampleBrief||!audit.appearance?1:0);return;
+  }
   const result=await wc.executeJavaScript("("+inspect.toString()+")("+(process.env.JARVIS_LIVE_ORB==="1")+")");
   console.log(result);finish(Object.values(result).every(v=>v===true)?0:1);
 }).catch(()=>{console.error("Unable to complete signed-in read check.");finish(1);});

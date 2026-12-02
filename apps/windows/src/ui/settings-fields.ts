@@ -41,7 +41,18 @@ export function settingsPatch(changes:Record<string,Scalar>):ObjectTree {
 }
 export function fieldsFor(report:SettingsReport) {
   const roles=Object.keys(report.settings.roles??{}).filter(key=>/^[\w-]+$/.test(key));
-  const result={...groups};
+  const catalogues:Record<string,string>={research:"researchSettings",memory:"memorySettings",timeouts:"timeoutSettings"};
+  const result:Record<string,Field[]>={};
+  for (const [group,fields] of Object.entries(groups)) {
+    result[group]=fields.map(field=>{
+      const [area,key]=field.path.split(".");
+      if (field.kind!=="number" || !catalogues[area]) return field;
+      const range=getPath(report.options,catalogues[area]+"."+key) as {minimum?:number;maximum?:number}|undefined;
+      const min=range?.minimum, max=range?.maximum;
+      if (typeof min!=="number" || typeof max!=="number" || !Number.isFinite(min) || !Number.isFinite(max) || min>max) return field;
+      return {...field,min,max};
+    });
+  }
   if(roles.length)result["Role models"]=roles.flatMap(role=>[
     choice("roles."+role+".model",role+" model","roles."+role+".models"),
     choice("roles."+role+".reasoningEffort",role+" reasoning","")
