@@ -52,9 +52,16 @@ export function ChatComposer({
   const menu = useRef<HTMLDivElement>(null);
   const plus = useRef<HTMLButtonElement>(null);
   const dictating = state.input === "dictation";
-  const text = dictating
-    ? [state.draft, state.transcript].filter(Boolean).join(" ").slice(0, chat.live ? undefined : 4000)
-    : state.draft;
+  const text=dictating?chat.dictationText:state.draft;
+  const wasDictating=useRef(false);
+  useEffect(()=>{
+    const finished=wasDictating.current&&!dictating;
+    wasDictating.current=dictating;
+    const el=composer.current,result=chat.dictationResult.current;
+    if(!finished||!el||!result||el.value!==result.text)return;
+    el.focus({preventScroll:true});
+    el.setSelectionRange(result.start,result.end);
+  },[dictating,composer,chat.dictationResult]);
   const sendLabel = busy && chat.live ? "Steer reply" : "Send message";
   const slot = busy && !(chat.live && text.trim()) ? "stop" : text.trim() ? "send" : "voice";
   const focusComposer = useCallback(
@@ -253,7 +260,9 @@ export function ChatComposer({
               dispatch(
                 dictating
                   ? { type: "finish-dictation" }
-                  : { type: "capture", input: "dictation" },
+                  : { type:"capture", input:"dictation",selection:composer.current?{
+                    original:state.draft,start:composer.current.selectionStart,end:composer.current.selectionEnd
+                  }:undefined },
               )
             }
           >

@@ -166,6 +166,15 @@ persist a test turn in the owner's conversation and could incur a service charge
 
 The local x64 build is unsigned. Notifications require a running app. Windows
 uses installed speech languages and a separate in-memory browsing session.
+The tested PC reported en-GB, en-US, fr-FR, de-DE and es-ES. Set
+`JARVIS_SPEECH_EVENTS` to a temporary JSON path, run
+`node scripts/check-speech.mjs`, then with Vite on 5178 run
+`npx electron scripts/check-dictation-ui.cjs`. The temporary recognizer
+uses synthesized English instead of microphone input. It produced partial
+and final results but misheard "milk". Both composer sizes passed selection
+replacement, cancellation, late-event rejection and manual correction
+without sending. Recognition accuracy and a physical microphone remain
+separate acceptance checks.
 The embedded browser executor supports reading, following links, scrolling and
 waiting. Maps can open through Apple Maps on the web. Hardware-specific Apple
 services remain on their devices. The Voice relay rejects screen and camera

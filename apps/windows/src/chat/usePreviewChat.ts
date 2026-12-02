@@ -19,6 +19,7 @@ type OwnerMessage={id:string;role:string;text:string;at:string;blocks?:unknown[]
 function message(row:OwnerMessage,historical=false){
   return {...row,role:row.role==="dan"?"user":"assistant",historical};
 }
+import {dictatedText,type Insertion} from "./dictated-text";
 export function usePreviewChat(tasks: Task[],owner:string|null) {
   const api=window.jarvisWindow;
   const [error,setError]=useState(""), [historyError,setHistoryError]=useState("");
@@ -186,6 +187,8 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       document.removeEventListener("visibilitychange",visible);
     };
   },[api,owner]);
+  const selection=useRef<Insertion|undefined>(undefined);
+  const dictationResult=useRef<ReturnType<typeof dictatedText>|undefined>(undefined);
   const dictation=useRef<string|null>(null), finishingDictation=useRef(false);
   const draftNow=useRef(state.draft);draftNow.current=state.draft;
   useEffect(()=>{
@@ -201,7 +204,12 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(type==="final"||type==="error"){
         dictation.current=null;finishingDictation.current=false;
         reduce({type:"cancel-capture"});
-        if(type==="final")sharedRef.current.edit([draftNow.current,text].filter(Boolean).join(" "));
+        if(type==="final"){
+          const result=dictatedText(draftNow.current,text,selection.current);
+          dictationResult.current=result;
+          if(result.text.length<=20000)sharedRef.current.edit(result.text);
+          else setError("Dictation exceeds the message limit. Shorten your draft and try again.");
+        }
         else setError(text||"Windows could not finish dictation.");
       }
     });
@@ -239,6 +247,15 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     finally{sending.current=false;}
   };
   const dispatch=(event:{type:string;text?:string;[key:string]:unknown})=>{
+    if(event.type==="capture"&&event.input==="dictation"&&!dictation.current){
+      selection.current=event.selection as Insertion|undefined;
+      dictationResult.current=dictatedText(state.draft,"",selection.current);
+    }
+    if(!api&&event.type==="finish-dictation"){
+      const result=dictatedText(state.draft,state.transcript,selection.current);
+      dictationResult.current=result;
+      reduce({type:"cancel-capture"});reduce({type:"draft",text:result.text.slice(0,4000)});return;
+    }
     if(!api){
       if(event.type==="send"&&!isBusy(state.phase)&&String(event.text??state.draft).trim()){
         reduce({...event,attachments:attachments.items.map(i=>({id:i.key,name:i.file.name,size:i.file.size}))});attachments.clear(attachments.items.map(i=>i.key));
@@ -355,6 +372,6 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     ? error?"Connection lost. Check Chat before sending again."
       : shared.error?"Draft sync paused. Your text stays here.":"Chat could not refresh. Retrying automatically."
     : reason;
-  return { state, dispatch, attachments, busy, retrySync, levels:voice.levels, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  return { state, dispatch, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, retrySync, levels:voice.levels, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;
