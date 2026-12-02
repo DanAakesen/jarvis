@@ -268,6 +268,18 @@ else {
         win.focus();
         return value;
       });
+      let captionDrag;
+      ipcMain.on("app:title-drag",(event,phase)=>{
+        if(!owns(event)||!fullApp)return;
+        const cursor=screen.getCursorScreenPoint();
+        if(phase==="start"){
+          const bounds=win.getBounds();
+          captionDrag={fraction:(cursor.x-bounds.x)/bounds.width,y:cursor.y-bounds.y};
+        } else if(phase==="move"&&captionDrag){
+          windowChrome.restore();
+          win.setPosition(Math.round(cursor.x-win.getBounds().width*captionDrag.fraction),cursor.y-captionDrag.y,false);
+        } else captionDrag=undefined;
+      });
       ipcMain.handle("app:window-action", (event, action) => {
         if (!owns(event) || !fullApp) return false;
         if (action === "minimize") win.minimize();

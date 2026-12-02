@@ -43,11 +43,12 @@ function arrange(notes: Note[]) {
 }
 
 type Props = Pick<Graph,"nodes"|"edges"> & {
-  selected: string; highlight: string[]; onSelect: (id: string) => void;
+  search?:string; selected: string; highlight: string[]; onSelect: (id: string) => void;
 };
-export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) {
+export function NoteCloud({nodes, edges, selected, highlight, onSelect, search}: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const cloud = useMemo(() => arrange(nodes), [nodes]);
+  const lastSearch=useRef("");
   const camera = useRef({...home});
   const goal = useRef({...home});
   const redraw = useRef(() => {});
@@ -71,6 +72,22 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) 
     const {x,y,z} = focal ?? origin;
     Object.assign(target,{x,y,z, zoom:focal ? 2.1 : 1});
     const marked = new Set(highlight);
+    const previous=lastSearch.current;
+    const key=search?JSON.stringify([search,highlight]):"";
+    const turning=!!key&&!selected&&key!==previous;
+    if(!selected) lastSearch.current=key;
+    if(!key&&previous)Object.assign(target,home);
+    const byPath=new Map([...points.values()].map(p=>[p.note.path,p]));
+    if(turning){
+      const first=highlight.map(path=>byPath.get(path)).find(Boolean);
+      // Turn the first matching note toward the viewer, using the short arc.
+      const angle=first?Math.atan2(-first.x,first.z):view.yaw+.52;
+      const arc=Math.atan2(Math.sin(angle-view.yaw),Math.cos(angle-view.yaw));
+      target.yaw=view.yaw+arc;
+      target.pitch=first?Math.atan2(first.y,Math.hypot(first.x,first.z)):home.pitch;
+    }
+    const animations:Animation[]=[];
+    let start:number|undefined;
     const screen = new Map<string, Point>();
     let hover = "";
     let frame = 0;
@@ -81,6 +98,9 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) 
       const elapsed = Math.min(34, now - last);
       last = now;
       const reduced = document.documentElement.dataset.motion === "reduced";
+      start??=now;
+      const progress=turning&&!reduced?Math.min(1,(now-start)/440):1;
+      if(progress<1)request();
       const ease = reduced ? 1 : 1 - Math.exp(-elapsed / 96);
       for (const key of Object.keys(home) as (keyof typeof home)[]) {
         const delta = target[key] - view[key];
@@ -100,7 +120,8 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) 
       const secondary = style.getPropertyValue("--secondary").trim() || "#52dcfa";
       const active = hover || selected;
       const adjacent = new Set<string>();
-      const cy = Math.cos(view.yaw), sy = Math.sin(view.yaw);
+      const yaw=view.yaw + Math.sin(progress*Math.PI)*.23;
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
       const cp = Math.cos(view.pitch), sp = Math.sin(view.pitch);
       function project(p: Point) {
         const x=p.x-view.x, y=p.y-view.y, z=p.z-view.z;
@@ -111,6 +132,25 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) 
         return {x:w/2+(x*cy+z*sy)*scale*aspect, y:(h-28)/2-(y*cp-depth*sp)*scale, z:perspective};
       }
       for (const [id,p] of points) screen.set(id,project(p));
+      if(turning && !reduced && now===start){
+        const root=c.closest(".overview-scroll"), bounds=c.getBoundingClientRect();
+        let index=0;
+        for(const row of root?.querySelectorAll<HTMLElement>("[data-node-path]")??[]){
+          const p=byPath.get(row.dataset.nodePath!);
+          if(!p||!marked.has(p.note.path))continue;
+          const rect=row.getBoundingClientRect();
+          // Project the settled camera, so each row starts at its own node.
+          const a=target.yaw,b=target.pitch,depth=p.z*Math.cos(a)-p.x*Math.sin(a);
+          const scale=Math.min(w*.4,(h-42)*.41)*4/(4-depth*Math.cos(b)-p.y*Math.sin(b));
+          const dx=bounds.left+w/2+(p.x*Math.cos(a)+p.z*Math.sin(a))*scale*Math.max(1,Math.min(1.86,w/h))-rect.left-rect.width/2;
+          const dy=bounds.top+(h-28)/2-(p.y*Math.cos(b)-depth*Math.sin(b))*scale-rect.top-rect.height/2;
+          animations.push(row.animate([
+            {transform:"translate("+dx+"px,"+dy+"px) scale(.12)",opacity:0},
+            {transform:"none",opacity:1}
+          ],{duration:390,delay:320+index*32,fill:"backwards",easing:"cubic-bezier(.18,.72,.25,1)"}));
+          if(++index===10)break;
+        }
+      }
       for (const e of edges) {
         const a=screen.get(e.source), b=screen.get(e.target);
         if (!a || !b) continue;
@@ -147,8 +187,8 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) 
       for (const [id,p] of screen) {
         const note = points.get(id)!.note;
         const lit = id===active || id===selected || marked.has(note.path);
-        const r = lit ? 5 : Math.min(5,(nodes.length>300?1.6:2.6)+Math.sqrt(note.degree)*0.4)*p.z;
-        ctx.globalAlpha = lit || adjacent.has(id) ? 1 : active ? 0.32 : Math.min(1,p.z*0.88);
+        const r = lit ? 5+Math.sin(Math.PI*progress)*3 : Math.min(5,(nodes.length>300?1.6:2.6)+Math.sqrt(note.degree)*0.4)*p.z;
+        ctx.globalAlpha = lit || adjacent.has(id) ? 1 : active || search && marked.size ? 0.25 : Math.min(1,p.z*0.88);
         ctx.fillStyle = lit ? primary : secondary;
         ctx.shadowColor = ctx.fillStyle;
         ctx.shadowBlur = lit ? 18 : nodes.length<180 ? 8 : 0;
@@ -182,6 +222,10 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) 
         ctx.fillText(text,x,y,width-12);
       }
       const named = new Set([active,selected,...adjacent]);
+      if(search) for(const path of highlight.slice(0,12)){
+        const point=byPath.get(path);
+        if(point) named.add(point.note.id);
+      }
       if (screen.size<=12) for(const id of screen.keys()) named.add(id);
       for(const id of named) {
         const p=screen.get(id);
@@ -234,12 +278,13 @@ export function NoteCloud({nodes, edges, selected, highlight, onSelect}: Props) 
     redraw.current=request;
     request();
     return ()=>{
+      animations.forEach(a=>a.cancel());
       cancelAnimationFrame(frame);
       resize.disconnect();
       theme.disconnect();
       c.onpointerdown=c.onpointermove=c.onpointerup=c.onlostpointercapture=c.onpointerleave=c.onwheel=null;
     };
-  },[cloud,edges,highlight,nodes.length,onSelect,selected]);
+  },[cloud,edges,highlight,nodes.length,onSelect,selected,search]);
 
   return <div className="graph-stage">
     <canvas ref={canvas} role="group" tabIndex={0}

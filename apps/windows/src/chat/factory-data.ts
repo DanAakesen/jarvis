@@ -4,7 +4,7 @@ export type JobDetail=Job&{events:{id:string;type:string;at:string;summary?:stri
 export type BoardCard={issue:{number:number;title:string;labels:string[];state:string;updatedAt:string;blockedBy:number[];worker?:string};pr?:{number:number;draft:boolean;checks:string}|null;task?:{id:string;agent:string;state:string;activity?:string}|null};
 export type Board={project:{id:string;repo:string};fetchedAt:string;stale:boolean;columns:{id:string;cards:BoardCard[]}[]};
 export type Releases={project:{id:string};releases:{id:string;version:string;sha:string;status:string;createdAt:string}[];pullRequests:{id:string;number:number;branch:string;headSha:string;state:string;checks:string;taskId?:string}[];workflowRuns:{id:string;workflow:string;headSha:string;startedAt?:string;completedAt?:string;status:string;conclusion?:string;releaseId?:string;pullRequestNumber?:number;taskId?:string}[];deployments:{id:string;releaseId:string;environment:string;status:string;at:string}[];graph?:{truncated:boolean;commits:{sha:string;message:string;author:string;committedAt:string;parents?:string[]}[]}};
-export const columns:Record<string,string>={needs_dan:"Needs you",in_progress:"In progress",in_review:"In review",ready:"Ready",backlog:"Backlog",done:"Done"};
+export const columns:Record<string,string>={backlog:"Backlog",needs_dan:"Needs you",in_progress:"In progress",in_review:"In review",ready:"Ready",done:"Done"};
 export const states=["Ready","Running","PauseRequested","Paused","NeedsAttention","Done","Cancelled"];
 export const titleCase=(v:string)=>v.replaceAll("_"," ").replace(/([a-z])([A-Z])/g,"$1 $2").replace(/^./,c=>c.toUpperCase());
 const iso=new Date().toISOString();

@@ -687,7 +687,8 @@ html[data-motion="reduced"] .orb-reply-actions > button svg {
   align-items: center;
   background: var(--chrome);
   border-bottom: 1px solid rgb(220 220 220 / 8%);
-  -webkit-app-region: drag;
+  -webkit-app-region: no-drag;
+  touch-action:none;
   user-select: none;
   position: relative;
   z-index: 20;

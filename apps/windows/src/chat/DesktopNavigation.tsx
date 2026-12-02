@@ -1,23 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "motion/react";
-import { ArrowsInSimple, CalendarBlank, ChartBar, ChatCircle, CheckCircle, GearSix, Graph, Kanban, Heartbeat, House, MagnifyingGlass, NotePencil, Pulse, SidebarSimple } from "@phosphor-icons/react";
+import { CalendarBlank, ChartBar, ChatCircle, CheckCircle, GearSix, Graph, Kanban, Heartbeat, House, NotePencil, Pulse, SidebarSimple } from "@phosphor-icons/react";
 import { Button } from "../ui/Controls";
 import "./desktop-navigation.css";
 
 const groups = [
-  [{id:"home",label:"Home",Icon:House}, {id:"search",label:"Search",Icon:MagnifyingGlass}],
+  [{id:"home",label:"Home",Icon:House}, {id:"search",label:"Search",Icon:Graph}],
   [{id:"chat",label:"Chat",Icon:ChatCircle}, {id:"notes",label:"Notes",Icon:NotePencil}, {id:"tasks",label:"Tasks",Icon:CheckCircle}, {id:"calendar",label:"Calendar",Icon:CalendarBlank}],
-  [{id:"knowledge",label:"Knowledge graph",Icon:Graph},{id:"factory",label:"Factory",Icon:Kanban}, {id:"health",label:"Health",Icon:Heartbeat}, {id:"usage",label:"Usage",Icon:ChartBar}, {id:"status",label:"Service status",Icon:Pulse}],
+  [{id:"factory",label:"Factory",Icon:Kanban}, {id:"health",label:"Health",Icon:Heartbeat}, {id:"usage",label:"Usage",Icon:ChartBar}, {id:"status",label:"Service status",Icon:Pulse}],
 ] as const;
 const settings = {id:"settings",label:"Settings",Icon:GearSix} as const;
 export const destinations=[...groups.flat(),settings];
 type Link = typeof groups[number][number] | typeof settings;
 export type Section = "chat" | "notes" | "tasks";
-export type Destination = Link["id"] | "appearance";
+export type Destination = Link["id"] | "appearance" | "knowledge";
 export type DesktopPage = Exclude<Destination,Section>;
 export function navigationLabel(current:Destination) {
-  return current==="appearance"?"Appearance":destinations.find(item=>item.id===current)?.label;
+  return current==="knowledge"?"Search":current==="appearance"?"Appearance":destinations.find(item=>item.id===current)?.label;
 }
 const preference = "jarvis.windows.sidebar.collapsed";
 function storedPreference(): boolean | null {
@@ -27,7 +27,7 @@ function storedPreference(): boolean | null {
   } catch { return null; }
 }
 
-export function DesktopNavigation({current,onOpen,onReturn,reduced}:{current:Destination;onOpen:(id:Destination)=>void;onReturn:()=>void;reduced:boolean}) {
+export function DesktopNavigation({current,onOpen,reduced}:{current:Destination;onOpen:(id:Destination)=>void;reduced:boolean}) {
   const aside=useRef<HTMLElement>(null),toggle=useRef<HTMLButtonElement>(null);
   const [narrow,setNarrow]=useState(()=>matchMedia("(max-width:760px)").matches);
   const [saved,setSaved]=useState(storedPreference);
@@ -60,10 +60,10 @@ export function DesktopNavigation({current,onOpen,onReturn,reduced}:{current:Des
     try {localStorage.setItem(preference,String(!collapsed));} catch { /* The preference still applies to this window. */ }
   }
   function link({id,label,Icon}:Link) {
-    const active=current===id || id==="settings" && current==="appearance";
+    const active=current==="knowledge"&&id==="search" || current===id || id==="settings" && current==="appearance";
     const name=id==="search"?"Search notes, tasks and conversation":label;
     return <Button key={id} variant="quiet" className="nav-destination" aria-label={name} aria-current={active?"page":undefined}
-      aria-keyshortcuts={id==="search"?"Control+k":undefined} data-tone={["calendar","tasks","status","health"].includes(id)?"secondary":"primary"}
+      aria-keyshortcuts={id==="search"?"Control+k":undefined}
       onMouseEnter={e=>showHint(e.currentTarget,name)} onMouseLeave={()=>setHint(null)}
       onFocus={e=>showHint(e.currentTarget,name)} onBlur={()=>setHint(null)}
       onClick={()=>{setHint(null);setDrawer(false);onOpen(id);}}>
@@ -76,7 +76,7 @@ export function DesktopNavigation({current,onOpen,onReturn,reduced}:{current:Des
       <div className="nav-brand"><Button ref={toggle} variant="icon" className="nav-toggle" aria-label={collapsed?"Expand sidebar":"Collapse sidebar"}
         title={collapsed?"Expand sidebar":"Collapse sidebar"} aria-expanded={!collapsed} aria-controls="desktop-destinations" onClick={changeWidth}><SidebarSimple size={21} aria-hidden="true"/></Button><span className="nav-label">Jarvis</span></div>
       <nav id="desktop-destinations" aria-label="App navigation">{groups.map(group=><div key={group[0].id} className="nav-group">{group.map(link)}</div>)}</nav>
-      <footer>{link(settings)}<Button variant="quiet" className="nav-destination nav-back" aria-label="Back to widget" onMouseEnter={e=>showHint(e.currentTarget,"Back to widget")} onMouseLeave={()=>setHint(null)} onFocus={e=>showHint(e.currentTarget,"Back to widget")} onBlur={()=>setHint(null)} onClick={onReturn}><ArrowsInSimple size={20}/><span className="nav-label">Back to widget</span></Button></footer>
+      <footer>{link(settings)}</footer>
     </aside>
     {hint&&collapsed&&createPortal(<span className="nav-hint" aria-hidden="true" style={{left:hint.left,top:hint.top}}>{hint.name}</span>,document.body)}
   </div>;

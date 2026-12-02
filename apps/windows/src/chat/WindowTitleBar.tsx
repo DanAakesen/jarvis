@@ -1,6 +1,6 @@
 import { Button, IconButton } from "../ui/Controls";
 import { useEffect, useRef, useState } from "react";
-import { Minus, Square, CopySimple, X } from "@phosphor-icons/react";
+import { ArrowsInSimple, Minus, Square, CopySimple, X } from "@phosphor-icons/react";
 
 export function WindowTitleBar({
   maximized,
@@ -16,6 +16,8 @@ export function WindowTitleBar({
   const [menu, setMenu] = useState<string | null>(null);
   const [error, setError] = useState("");
   const bar = useRef<HTMLElement>(null);
+  const pointer=useRef<{x:number;y:number;dragged:boolean}|null>(null);
+  const lastToggle=useRef(-Infinity);
   const about = useRef<HTMLDialogElement>(null);
   const native = Boolean(window.jarvisWindow);
   useEffect(() => window.jarvisWindow?.onMaximized(onMaximized), [onMaximized]);
@@ -44,11 +46,29 @@ export function WindowTitleBar({
       <header
         className="window-titlebar"
         ref={bar}
-        onDoubleClick={(event) => {
-          // Native drag regions do not emit DOM clicks. The main-process
-          // caption-message handler uses the same toggle as the square button.
-          if (!native && !(event.target as HTMLElement).closest("button"))
+        onPointerDown={event=>{
+          if(!event.isPrimary || event.button!==0 || (event.target as HTMLElement).closest("nav,button,input,.desktop-commands,.window-caption-controls"))return;
+          pointer.current={x:event.screenX,y:event.screenY,dragged:false};
+          event.currentTarget.setPointerCapture(event.pointerId);
+          window.jarvisWindow?.titleDrag("start");
+        }}
+        onPointerMove={event=>{
+          const p=pointer.current;
+          if(!p||!event.isPrimary)return;
+          if(Math.hypot(event.screenX-p.x,event.screenY-p.y)>4)p.dragged=true;
+          if(p.dragged)window.jarvisWindow?.titleDrag("move");
+        }}
+        onPointerUp={event=>{
+          const p=pointer.current;
+          if(!p||!event.isPrimary)return;
+          if(!p.dragged && performance.now()-lastToggle.current>450){
+            lastToggle.current=performance.now();
             void action("maximize");
+          }
+        }}
+        onLostPointerCapture={()=>{
+          pointer.current=null;
+          window.jarvisWindow?.titleDrag("end");
         }}
       >
         <span className="window-app-title">
@@ -156,6 +176,9 @@ export function WindowTitleBar({
           ))}
         </nav>
         <div className="window-caption-controls">
+          <IconButton label="Return to widget" title="Return to widget" onClick={onReturn}>
+            <ArrowsInSimple size={17}/>
+          </IconButton>
           <IconButton
             label="Minimize window"
             title={

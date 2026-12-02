@@ -34,7 +34,7 @@ function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Dest
 }
 
 function snapshot(display:Display,page:Surface,panel:PanelController|null):WorkspaceSnapshot {
-  const aliases:Record<string,string>={widget:"home",appearance:"settings",calendar:"daily",chat:"home",tasks:"notes",search:"notes"};
+  const aliases:Record<string,string>={widget:"home",appearance:"settings",calendar:"daily",chat:"home",tasks:"notes",search:"knowledge"};
   return {device:{kind:"desktop",label:"Jarvis Windows"},contextPanelOpen:page==="chat"&&display.panelOpen,
     view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
     windows:[...display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned,front:page==="chat"&&display.panelOpen&&panel?.active===w.id&&!w.minimised})),...(panel?.windows??[]).map(w=>({...w,front:page==="chat"&&display.panelOpen&&panel?.active===w.viewId}))].slice(0,32)};

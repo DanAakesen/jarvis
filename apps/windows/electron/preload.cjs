@@ -44,6 +44,7 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   saveAppearance: (changes) => ipcRenderer.invoke("owner:save-appearance", changes),
   getPlacement: () => ipcRenderer.invoke("widget:placement"),
   setFullApp: (value) => ipcRenderer.invoke("widget:full-app", value),
+  titleDrag: phase => ipcRenderer.send("app:title-drag",phase),
   windowAction: (action) => ipcRenderer.invoke("app:window-action", action),
   appMenu: (name) => ipcRenderer.send("app:menu", name),
   onMaximized: (callback) => subscribe("app:maximized", callback),

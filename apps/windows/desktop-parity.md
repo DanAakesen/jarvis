@@ -30,6 +30,13 @@ It also opens a Factory task and a specific issue, and rejects a missing issue
 or mismatched identifiers. Task IDs identify their project. Issue-only commands
 require a single project and a current board. Hosted navigation is unverified.
 
+The title bar toggles maximized and restored bounds. Return to widget lives
+beside the Windows controls. Home scrolls underneath its heading and composer.
+Search and Knowledge share one graph and search field. Notes and tasks with a
+matching source animate from their node, with reduced motion respected.
+Run `npx electron scripts/check-desktop-layout.cjs` after packaging to check
+the layout, title-bar gestures, search motion and Backlog order with samples.
+
 In isolated Electron runs, synthetic audio passed capture, mute, resume and
 playback. A simulated camera opened and stopped in the widget. Sample records
 exercised lift creation from Home, correction, removal, calendar drag and save,

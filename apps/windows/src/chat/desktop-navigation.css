@@ -29,7 +29,7 @@
   color:var(--muted);font-size:13px;font-weight:450; line-height:1.2; overflow:hidden;
 }
 .nav-destination[aria-current=page] { --nav-accent:var(--amber); }
-.nav-destination[data-tone=secondary][aria-current=page] { --nav-accent:var(--secondary,#52dcfa); }
+
 .desktop-nav .nav-destination[aria-current=page] { color:var(--text); font-weight:600; }
 .desktop-nav .nav-destination[aria-current=page]>svg { color:var(--nav-accent); }
 .nav-selection { position:absolute;left:1px;top:calc(50% - 7px);height:14px;width:2px;background:var(--nav-accent);border-radius:4px; }

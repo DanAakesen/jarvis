@@ -57,6 +57,7 @@ interface Window {
     saveAppearance: (changes:AppearanceValues) => Promise<void>;
     getPlacement: () => Promise<Placement>;
     setFullApp: (value: boolean) => Promise<boolean>;
+    titleDrag: (phase:"start"|"move"|"end")=>void;
     windowAction: (
       action: "minimize" | "maximize" | "close",
     ) => Promise<boolean>;
