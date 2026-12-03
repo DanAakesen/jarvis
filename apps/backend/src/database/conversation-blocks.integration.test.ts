@@ -44,6 +44,10 @@ afterAll(async () => {
 
 it('shares one Jarvis message per reminder occurrence across concurrent delivery attempts', async () => {
   let announced = 0;
+  const chat = createConversationStore(pool);
+  const session = await chat.createSession({ channel: 'chat', language: 'en' });
+  const voice = await chat.createSession({ channel: 'voice', language: 'en' });
+  await chat.addMessage({ sessionId: voice.id, role: 'dan', text: 'Voice request', model: null });
   const proactive = createProactiveStore(pool, randomUUID(), () => { announced++; });
   const occurrence = {
     shareReminderInChat: true, dedupeKey: randomUUID(), title: 'Bring the notebook',
@@ -56,10 +60,9 @@ it('shares one Jarvis message per reminder occurrence across concurrent delivery
   expect(announced).toBe(1);
   const next = await proactive.items.upsertFinding({ ...occurrence, evidence: [], dedupeKey: randomUUID() });
   expect(next.id).not.toBe(first.id);
-  const chat = createConversationStore(pool);
-  const { messages } = await chat.getHistory({ limit: 10, excludeRuntimeTests: true });
-  expect(messages.filter(m => m.reminderItemId === first.id)).toHaveLength(1);
-  expect(messages.find(m => m.reminderItemId === next.id)).toMatchObject({
+  const { messages } = await chat.getHistory({ limit: 10, sessionId: session.id });
+  expect(messages.filter(m => m.reminderItemId === first.id.toLowerCase())).toHaveLength(1);
+  expect(messages.find(m => m.reminderItemId === next.id.toLowerCase())).toMatchObject({
     role: 'jarvis', text: 'Reminder: Bring the notebook',
   });
 });

@@ -530,16 +530,18 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           // The finding lock also serializes retries for this reminder occurrence.
           let newMessage = false;
           if (input.shareReminderInChat) {
+            const occurrenceId = id.toLowerCase();
             const result = await query<{ stored: number }>(new sql.Request(transaction)
-              .input('source', sql.NVarChar(128), 'task-reminder:' + id)
+              .input('source', sql.NVarChar(128), 'task-reminder:' + occurrenceId)
               .input('text', sql.NVarChar(sql.MAX), 'Reminder: ' + input.title)
-              .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ reminderItemId: id })),
+              .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ reminderItemId: occurrenceId })),
             `IF NOT EXISTS (SELECT 1 FROM dbo.messages WHERE source_item_id = @source AND role = N'jarvis')
               BEGIN
                 DECLARE @session bigint;
-                SELECT TOP (1) @session = m.jarvis_session_id FROM dbo.messages m
-                  WHERE NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = m.jarvis_session_id)
-                  ORDER BY m.id DESC;
+                SELECT TOP (1) @session = s.id FROM dbo.jarvis_sessions s
+                  OUTER APPLY (SELECT TOP (1) m.id FROM dbo.messages m WHERE m.jarvis_session_id = s.id ORDER BY m.id DESC) latest
+                  WHERE s.channel = N'chat' AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = s.id)
+                  ORDER BY latest.id DESC, s.id DESC;
                 IF @session IS NULL
                 BEGIN
                   INSERT dbo.jarvis_sessions (channel, language) VALUES (N'chat', N'en');
