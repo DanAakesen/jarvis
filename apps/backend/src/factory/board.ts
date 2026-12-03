@@ -105,6 +105,17 @@ export interface WorkPullRequest {
   headSha?: string;
   mergeableState?: string;
   checkRuns?: FactoryDeliveryCheck[];
+  requiredChecks?: string[];
+  baseBranch?: string;
+  reviewDecision?: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
+  reviewUrl?: string;
+  reviewRequired?: boolean;
+  rulesVerified?: boolean;
+  mergeQueueRequired?: boolean;
+  checksRequired?: boolean;
+  checksObserved?: boolean;
+  openedAt?: string;
+  inMergeQueue?: boolean;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -598,11 +609,67 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
           typeof raw.merged !== 'boolean' || typeof head !== 'string' || !/^[a-f0-9]{40}$/iu.test(head) ||
           (raw.merge_commit_sha !== null && (typeof raw.merge_commit_sha !== 'string' ||
             !/^[a-f0-9]{40}$/iu.test(raw.merge_commit_sha)))) throw new Error('Invalid pull request');
-      const [checks, status] = await Promise.all([
+      const baseValue = record(raw.base)?.ref;
+      const baseBranch = typeof baseValue === 'string' && baseValue.length <= 255 ? baseValue : undefined;
+      const [checks, status, rulesValue, reviewEvidence] = await Promise.all([
         get(`${path}/commits/${head}/check-runs?per_page=100`, token).then(record).catch(() => null),
         get(`${path}/commits/${head}/status`, token).then(record).catch(() => null),
+        baseBranch ? get(`${path}/rules/branches/${encodeURIComponent(baseBranch)}`, token)
+          .then((value) => Array.isArray(value) ? value.map(record) : null).catch(() => null) : Promise.resolve(null),
+        fetchImpl(`${githubApi}/graphql`, {
+          method: 'POST',
+          headers: { Accept: 'application/vnd.github+json', Authorization: `${['Bear', 'er'].join('')} ${token}`,
+            'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid reviewDecision url mergeQueueEntry{state position} baseRefName baseRef{branchProtectionRule{pattern requiresApprovingReviews requiredApprovingReviewCount requiresStatusChecks requiredStatusCheckContexts requiresConversationResolution requiresLinearHistory}}}}}`,
+            variables: { owner: repository.split('/')[0], name: repository.split('/')[1], number } }),
+          signal: AbortSignal.timeout(10_000), redirect: 'error',
+        }).then(async (response) => {
+          if (!response.ok) return null;
+          const body = record(await response.json());
+          return !body || Array.isArray(body.errors) && body.errors.length > 0 ? null : body;
+        }).catch(() => null),
       ]);
+      const applicableRules = rulesValue && rulesValue.every((rule) => rule !== null && typeof rule.type === 'string')
+        ? rulesValue as Record<string, unknown>[] : null;
+      const gqlData = record(reviewEvidence?.data);
+      const gqlRepo = record(gqlData?.repository);
+      const gqlPull = record(gqlRepo?.pullRequest);
+      const gqlBase = record(gqlPull?.baseRef);
+      const gqlHeadMatches = gqlPull?.headRefOid === head && gqlPull.baseRefName === baseBranch;
+      const reviewDecision = ['APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(String(gqlPull?.reviewDecision))
+        ? gqlPull!.reviewDecision as 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' : null;
+      const queueEntry = record(gqlPull?.mergeQueueEntry);
+      const classicProtectionKnown = Boolean(gqlBase && Object.hasOwn(gqlBase, 'branchProtectionRule'));
+      const queueRequired = applicableRules?.some((rule) => rule.type === 'merge_queue') ?? false;
+      const queueKnown = applicableRules !== null;
+      const rulesetChecks = (applicableRules ?? []).flatMap((rule) => {
+        if (rule.type !== 'required_status_checks') return [];
+        const parameters = record(rule.parameters);
+        return Array.isArray(parameters?.required_status_checks) ? parameters.required_status_checks.flatMap((item) => {
+          const context = record(item)?.context;
+          return typeof context === 'string' && context.length <= 255 ? [context] : [];
+        }) : [];
+      });
+      const classicRule = record(gqlBase?.branchProtectionRule);
+      const classicChecks = Array.isArray(classicRule?.requiredStatusCheckContexts)
+        ? classicRule.requiredStatusCheckContexts : [];
+      const requiredChecks = [...new Set([...rulesetChecks, ...classicChecks.filter((item): item is string =>
+        typeof item === 'string' && item.length <= 255)])];
+      const rulesetReviewRequired = (applicableRules ?? []).some((rule) => {
+        if (rule.type !== 'pull_request') return false;
+        const parameters = record(rule.parameters);
+        const approvals = parameters?.required_approving_review_count;
+        return typeof approvals === 'number' && approvals > 0;
+      });
+      const reviewRequired = rulesetReviewRequired || classicRule?.requiresApprovingReviews === true;
+      const checksRequired = rulesetChecks.length > 0 || classicRule?.requiresStatusChecks === true;
       const runs = Array.isArray(checks?.check_runs) ? checks.check_runs.map(record) : [];
+      const requiredCheckNames = new Set(runs.flatMap((run) => run && typeof run.name === 'string' ? [run.name] : []));
+      const checksObserved = runs.length > 0 || Array.isArray(status?.statuses) && status.statuses.length > 0;
+      const requiredChecksMissing = requiredChecks.some((name) => !requiredCheckNames.has(name) &&
+        !(Array.isArray(status?.statuses) && status.statuses.some((item) => record(item)?.context === name)));
+      const missingRequiredChecks = requiredChecks.filter((name) => !requiredCheckNames.has(name) &&
+        !(Array.isArray(status?.statuses) && status.statuses.some((item) => record(item)?.context === name)));
       const checksIncomplete = !checks || !Array.isArray(checks.check_runs) ||
         !Number.isSafeInteger(checks.total_count) || checks.total_count !== runs.length ||
         runs.some((run) => !run || !['queued', 'in_progress', 'completed', 'waiting', 'pending', 'requested']
@@ -611,7 +678,8 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
             'timed_out', 'action_required', 'startup_failure', 'stale'].includes(String(run.conclusion)))) ||
         !status || !Array.isArray(status.statuses) || !Number.isSafeInteger(status.total_count) ||
         status.total_count !== status.statuses.length ||
-        !['pending', 'success', 'failure', 'error'].includes(String(status.state));
+        !['pending', 'success', 'failure', 'error'].includes(String(status.state)) ||
+        !queueKnown || !classicProtectionKnown || !gqlHeadMatches || requiredChecksMissing;
       const failedConclusions = ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'];
       const failed = status?.state === 'failure' || status?.state === 'error' ||
         runs.some((run) => failedConclusions.includes(String(run?.conclusion)));
@@ -634,6 +702,9 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
           runId,
         }];
       });
+      checkRuns.push(...missingRequiredChecks.map((name) => ({
+        name, state: 'pending' as const, conclusion: null, url: null, runId: null,
+      })));
       const passed = !checksIncomplete && (runs.length > 0 || (status?.total_count as number) > 0) &&
         (status?.total_count === 0 || status?.state === 'success') &&
         runs.every((run) => run?.status === 'completed' && ['success', 'neutral', 'skipped'].includes(String(run.conclusion)));
@@ -641,7 +712,19 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
         linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
         headSha: head,
+        ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
+          ? { openedAt: raw.created_at } : {}),
         ...(typeof raw.mergeable_state === 'string' ? { mergeableState: raw.mergeable_state } : {}),
+        ...(baseBranch ? { baseBranch } : {}),
+        ...(gqlPull && gqlHeadMatches && (reviewDecision || gqlPull.reviewDecision === null)
+          ? { reviewDecision, ...(typeof gqlPull.url === 'string' ? { reviewUrl: gqlPull.url } : {}),
+            ...(queueKnown && classicProtectionKnown ? { reviewRequired } : {}) } : {}),
+        ...(queueKnown ? { mergeQueueRequired: queueRequired } : {}),
+        ...(queueKnown && classicProtectionKnown && gqlHeadMatches ? { rulesVerified: true, checksRequired, reviewRequired } : {}),
+        ...(checksObserved ? { checksObserved: true } : {}),
+        ...(typeof queueEntry?.position === 'number' && Number.isSafeInteger(queueEntry.position) && queueEntry.position > 0 && gqlHeadMatches
+          ? { inMergeQueue: true } : {}),
+        ...(requiredChecks.length ? { requiredChecks } : {}),
         checkRuns,
         ...(checksIncomplete ? { checksIncomplete: true } : {}),
         checks: failed ? 'failed' : passed ? 'passed' : 'pending' };

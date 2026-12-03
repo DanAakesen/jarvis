@@ -4,8 +4,8 @@ import { safeReplyNotificationPreview } from '../push/reply-notifications.js';
 import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 
 export type TaskNotificationState = 'Done' | 'NeedsAttention' | 'Cancelled' | 'pull_request_opened' |
-  'queued' | 'working' | 'checks' | 'review' | 'merged';
-const deliveryOrder: readonly TaskNotificationState[] = ['queued', 'working', 'pull_request_opened', 'checks', 'review', 'merged'];
+  'queued' | 'working' | 'checks' | 'review' | 'merge_queue' | 'merged';
+const deliveryOrder: readonly TaskNotificationState[] = ['queued', 'working', 'pull_request_opened', 'checks', 'review', 'merge_queue', 'merged'];
 
 export interface TaskStatusNotificationMessage { sessionId: string; text: string; language: 'en' }
 export interface TaskStatusNotificationStore {

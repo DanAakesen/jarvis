@@ -234,7 +234,7 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
   const repo = repository(payload);
   if (!repo) return undefined;
 
-  if (event === 'pull_request') {
+  if (event === 'pull_request' || event === 'pull_request_review') {
     const pullRequest = object(payload.pull_request);
     const numberValue = number(pullRequest?.number);
     const branch = text(object(pullRequest?.head)?.ref, 255);
@@ -247,6 +247,7 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
         (mergedAt === undefined) || (merged && !mergedAt)) return undefined;
     const teamSlug = clip(object(payload.requested_team)?.slug, 80);
     const action = clip(payload.action, 32);
+    const review = object(payload.review);
     return {
       kind: 'pull_request',
       repository: repo,
@@ -258,12 +259,14 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
       mergedAt,
       ...(action ? {
         activity: {
-          action,
+          action: event === 'pull_request_review' ? `review_${action ?? 'submitted'}` : action,
           title: clip(pullRequest?.title, 200) ?? '',
           author: person(object(pullRequest?.user)?.login),
           actor: person(object(payload.sender)?.login),
-          reviewer: person(object(payload.requested_reviewer)?.login) ?? (teamSlug ? `team:${teamSlug}` : null),
-          updatedAt: timestamp(pullRequest?.updated_at) ?? openedAt,
+          reviewer: event === 'pull_request_review' ? person(object(object(review)?.user)?.login) :
+            person(object(payload.requested_reviewer)?.login) ?? (teamSlug ? `team:${teamSlug}` : null),
+          updatedAt: event === 'pull_request_review' ? timestamp(review?.submitted_at) ?? openedAt :
+            timestamp(pullRequest?.updated_at) ?? openedAt,
         },
       } : {}),
     };

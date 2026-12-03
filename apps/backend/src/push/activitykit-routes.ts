@@ -54,15 +54,19 @@ export function activityContent(phase: ActivityPhase): ActivityContentState {
 
 export function factoryActivityContent(
   task: Pick<TaskRecord, 'state' | 'latestSessionEndReason' | 'startedAt'>,
-  delivery?: Pick<FactoryDeliverySummary, 'flowStep' | 'pullRequest'> | null,
+  delivery?: Pick<FactoryDeliverySummary, 'flowStep' | 'flowStages' | 'pullRequest'> | null,
 ): ActivityContentState {
   const flowStep: FactoryFlowStep = delivery?.flowStep ?? (task.state === 'Ready' || !task.startedAt ? 'queued' : 'working');
-  const content = (phase: ActivityPhase, state: string) => ({ ...activityContent(phase), state, flowStep });
+  const content = (phase: ActivityPhase, state: string) => ({ ...activityContent(phase), state, flowStep,
+    ...(delivery?.flowStages ? { flowStages: delivery.flowStages.slice(0, 7).map(({ id, label, state: stageState }) => ({
+      id, label: label.slice(0, 24), state: stageState,
+    })) } : {}) });
   if (flowStep === 'merged') return content('done', 'Merged');
   if (task.state === 'Cancelled') return content('cancelled', 'Cancelled');
   if (delivery?.pullRequest?.state === 'closed') return content('done', 'PR closed');
   if (task.latestSessionEndReason === 'crashed' && task.state === 'NeedsAttention') return content('failed', 'Worker failed');
   if (flowStep === 'review') return content('waiting', 'Ready for review');
+  if (flowStep === 'merge_queue') return content('waiting', 'Merge queue');
   if (flowStep === 'checks') return content('waiting', delivery?.pullRequest?.checks === 'failed' ? 'CI needs attention' : 'Checks');
   if (flowStep === 'pull_request') return content('waiting', 'Pull request');
   if (task.state === 'Done') return content('done', 'Done');

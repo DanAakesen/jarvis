@@ -1101,10 +1101,21 @@ export interface FactoryDeliveryCheck {
   runId: number | null;
 }
 
-export type FactoryFlowStep = 'queued' | 'working' | 'pull_request' | 'checks' | 'review' | 'merged';
+export type FactoryFlowStep = 'queued' | 'working' | 'pull_request' | 'checks' | 'review' | 'merge_queue' | 'merged';
+
+export interface FactoryFlowStage {
+  id: FactoryFlowStep;
+  label: string;
+  state: 'complete' | 'current' | 'pending' | 'blocked' | 'unknown';
+  detail?: string;
+  url?: string;
+}
 
 export interface FactoryDeliverySummary {
   flowStep: FactoryFlowStep;
+  flowStages?: FactoryFlowStage[];
+  baseBranch?: string;
+  rulesVerified?: boolean;
   taskId: string;
   projectName: string;
   workerState: string;
@@ -1118,6 +1129,8 @@ export interface FactoryDeliverySummary {
     headSha: string | null;
     checks: 'pending' | 'passed' | 'failed' | null;
     checkRuns: FactoryDeliveryCheck[];
+    requiredChecks?: string[];
+    checksRequired?: boolean;
   } | null;
   deployment: { status: 'verified' | 'failed' | 'pending' | 'unknown'; url: string | null } | null;
   canMerge: boolean;
@@ -1133,7 +1146,8 @@ export interface WorkStatus {
   pullRequests: { number: number; url: string; state: 'open' | 'closed' | 'merged'; draft: boolean;
     merged: boolean;
     checks: 'pending' | 'passed' | 'failed'; mergeSha: string | null;
-    checkRuns?: FactoryDeliveryCheck[]; deliveryHeadline?: string; flowStep?: FactoryFlowStep }[];
+    checkRuns?: FactoryDeliveryCheck[]; requiredChecks?: string[]; checksRequired?: boolean; deliveryHeadline?: string; flowStep?: FactoryFlowStep;
+    flowStages?: FactoryFlowStage[]; baseBranch?: string; rulesVerified?: boolean }[];
   deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown';
     source: 'release' | 'actions'; url: string | null }[];
   warnings: string[];

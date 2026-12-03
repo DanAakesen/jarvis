@@ -44,11 +44,13 @@ export function taskStatusMessage(
   state: TaskNotificationState,
   url?: string,
   title?: string,
+  ciPassed = true,
 ): string {
   const outcome = {
     Done: 'is done', NeedsAttention: 'needs attention', Cancelled: 'was cancelled',
     queued: 'is queued', working: 'is running', pull_request_opened: 'opened a pull request',
-    checks: 'is checking the pull request', review: 'passed CI and is ready for review',
+    checks: 'is checking the pull request', review: ciPassed ? 'passed CI and is ready for review' : 'is ready for review',
+    merge_queue: 'is waiting in the merge queue',
     merged: 'has been merged',
   }[state];
   const plainTitle = title?.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim() ?? '';
@@ -65,7 +67,7 @@ export function createTaskStatusNotificationHandler(options: {
   readonly onMessage?: () => void;
   readonly onError: () => void;
 }) {
-  async function deliver(taskId: string, state: TaskNotificationState, url?: string): Promise<boolean> {
+  async function deliver(taskId: string, state: TaskNotificationState, url?: string, ciPassed = true): Promise<boolean> {
     const task = await options.tasks.get(taskId, 0, 0);
     if (!task?.originMessageId || !options.conversations.getMessageSessionId) return false;
     const sessionId = await options.conversations.getMessageSessionId(task.originMessageId);
@@ -73,7 +75,7 @@ export function createTaskStatusNotificationHandler(options: {
     // A worker can finish while its PR is still awaiting checks or review.
     if (state === 'Done' && (task.pullRequest || url)) return true;
     const link = state === 'queued' || state === 'working' ? undefined : url ?? validPullRequestUrl(task.pullRequest?.url);
-    const text = taskStatusMessage(taskId, state, link, task.title);
+    const text = taskStatusMessage(taskId, state, link, task.title, ciPassed);
     const message = { sessionId, text, language: 'en' as const };
     let inserted: boolean;
     try { inserted = await options.notifications.deliver(taskId, state, message); }
@@ -116,7 +118,16 @@ export function createTaskStatusNotificationHandler(options: {
         // Failure and cancellation messages belong to the checks loop, once per workflow attempt.
         if (mapping.kind !== 'pull_request' && (mapping.conclusion === 'failure' || mapping.conclusion === 'cancelled')) continue;
         if (step === 'checks' && (pr.checks === 'failed' || !pr.checks && mapping.kind === 'pull_request')) continue;
-        if (step === 'merged' || step === 'review' || step === 'checks') {
+        if (step === 'review') {
+          const reviewStage = summary.flowStages?.find((stage) => stage.id === 'review');
+          if (reviewStage?.state !== 'current') continue;
+          const ciPassed = pr.checksRequired !== false && pr.checks === 'passed' &&
+            summary.flowStages?.some((stage) => stage.id === 'checks' && stage.state === 'complete') === true;
+          if (pr.checksRequired !== false && !ciPassed) continue;
+          await deliver(id, 'review', url, ciPassed);
+          continue;
+        }
+        if (step === 'merged' || step === 'merge_queue' || step === 'checks') {
           await deliver(id, step, url);
         }
       }
