@@ -290,22 +290,23 @@ export function createReminderTicker(options: {
     const today = dayKey(now);
     const alreadySent = await options.reminders.countSent(today);
     const allowance = Math.max(0, maxHealthReminders - alreadySent);
-    const capped = eligible.slice(allowance);
+    // Provider retries already have a shared message and do not consume another slot.
+    const newOccurrences = eligible.filter(row => !row.sentDayKey);
+    const capped = newOccurrences.slice(allowance);
     await Promise.all(capped.map((row) => update(row, { state: 'suppressed', reason: 'daily_cap' })));
-    const allowed = eligible.slice(0, allowance);
+    const allowed = [...eligible.filter(row => row.sentDayKey), ...newOccurrences.slice(0, allowance)];
     if (allowed.length === 0 || signal.aborted) return;
 
     const items = [];
     for (const candidate of allowed) {
       if (signal.aborted) return;
-      items.push({
-        row: candidate,
-        item: await options.store.items.upsertFinding(findingFor(
+      const item = await options.store.items.upsertFinding(findingFor(
           candidate, now, verifiedScopes.get(candidate.reminderKey) ?? 'unknown',
           verifiedKeys?.get(candidate.reminderKey)?.ownerRequested === true,
           verifiedKeys?.get(candidate.reminderKey)?.task,
-        )),
-      });
+        ));
+      if (!candidate.sentDayKey && !await update(candidate, { itemId: item.id, sentDayKey: today })) continue;
+      items.push({ row: candidate, item });
     }
     if (items.length === 0 || signal.aborted) return;
     if (!hasRecipients) {
@@ -350,12 +351,10 @@ export function createReminderTicker(options: {
       }, signal);
 
       if (outcome.status === 'sent') {
-        const sentDayKey = dayKey(options.now());
         await Promise.all(items.flatMap(({ row, item }) => [
           update(row, {
             state: 'sent',
             itemId: item.id,
-            sentDayKey,
           }),
           options.pushStore.updateItemDelivery(item.id, 'accepted', outcome.statusCode),
         ]));

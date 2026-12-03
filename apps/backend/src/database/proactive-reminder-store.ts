@@ -170,7 +170,7 @@ export function createProactiveReminderStore(
         .input('owner', sql.UniqueIdentifier, owner)
         .input('dayKey', sql.Char(10), dayKey)
         .query<{ count: number }>(`SELECT COUNT(*) AS count FROM dbo.proactive_reminders
-          WHERE owner_object_id = @owner AND sent_day_key = @dayKey AND state = N'sent';`);
+          WHERE owner_object_id = @owner AND sent_day_key = @dayKey;`);
       return recordset[0]?.count ?? 0;
     },
     async updatePending(id, update, expectedFireAt) {

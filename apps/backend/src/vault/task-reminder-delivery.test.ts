@@ -10,7 +10,7 @@ import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createVaultPushReminderPass } from '../proactive/vault-push-reminders.js';
 import { createVaultModule } from './index.js';
 
-it('delivers the exact task created by the desktop API without waiting for a GitHub webhook', async () => {
+it.each([true, false])('delivers the exact desktop task and counts it once with push available=%s', async (pushAvailable) => {
   const config = { ...loadConfig({}), logLevel: 'silent' as const };
   const owner = config.auth.ownerObjectId;
   let current = new Date('2026-12-03T13:16:00Z');
@@ -21,7 +21,7 @@ it('delivers the exact task created by the desktop API without waiting for a Git
   const ticker = createReminderTicker({
     store, reminders, vault, ownerObjectId: owner, now, ledger: createMemoryAlertLedgerStore(now),
     pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
-    hasNativeRecipients: async () => true,
+    hasNativeRecipients: async () => pushAvailable,
     send: async () => ({ status: 'sent', reason: null, attempted: 1, accepted: 1, statusCode: 200 }),
   });
   const planner = createVaultPushReminderPass({
@@ -47,6 +47,9 @@ it('delivers the exact task created by the desktop API without waiting for a Git
     await ticker.tick();
     const items = await store.items.list('open', 100, now());
     expect(items).toHaveLength(1);
+    expect(await reminders.countSent('2026-12-03')).toBe(1);
+    await ticker.tick();
+    expect(await reminders.countSent('2026-12-03')).toBe(1);
     expect(items[0]?.evidence).toContainEqual(expect.objectContaining({
       source: 'todos', task: { path: saved.json().path, version: saved.json().version },
     }));
