@@ -17,7 +17,10 @@ describe('Tibo reset alert', () => {
     expect(format('Codex reset today at 4pm PT', '2026-03-15T15:00:00Z')).toContain('16 Mar, 00:00');
   });
 
-  it.each(['The reset is done.', 'We are resetting all Codex limits by end of day.', 'Tomorrow, we reset again. Details to follow.', 'Your usage limits are restored!'])(
+  it.each(['The reset is done.', 'We are resetting all Codex limits by end of day.', 'Tomorrow, we reset again. Details to follow.', 'Your usage limits are restored!',
+    'We just reset everyone’s limits.', 'We’ve reset all weekly Codex usage for everyone.',
+    'No global reset tomorrow at 4pm PT.', 'Codex usage limits have been reset. Our livestream is tomorrow at 4pm PT.',
+    'Codex limits have reset and the livestream is tomorrow at 4pm PT.'])(
     'preserves the source wording without inventing a scheduled time: %s', text => {
       expect(format(text)).toMatch(/^Codex reset update\n/);
       expect(format(text)).toContain(text);
@@ -38,7 +41,8 @@ describe('Tibo reset alert', () => {
     expect(result).toMatch(/\/status\/123$/);
   });
 
-  it.each(['Codex is looking good.', 'How do you reset a local Git branch?', 'Taking a break today at 4pm PT.'])(
+  it.each(['Codex is looking good.', 'How do you reset a local Git branch?', 'Taking a break today at 4pm PT.',
+    'I’ll show how to reset Codex to its default settings.'])(
     'ignores unrelated news: %s', text => expect(format(text)).toBeNull(),
   );
 });
