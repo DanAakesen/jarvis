@@ -117,9 +117,12 @@ function restoreArchivedImage(block: ChatBlock, trustedHost?: string): ChatBlock
 function messageFromRow(row: MessageRow): ConversationMessage {
   let visualContext;
   let replyToTurnId: string | undefined;
+  let reminderItemId: string | undefined;
   let blocks: ChatBlock[] = [];
   try {
-    const metadata = row.metadata ? JSON.parse(row.metadata) as { visualContext?: unknown; blocks?: unknown; replyToTurnId?: unknown } : undefined;
+    const metadata = row.metadata ? JSON.parse(row.metadata) as { visualContext?: unknown; blocks?: unknown; replyToTurnId?: unknown; reminderItemId?: unknown } : undefined;
+    if (row.role === 'jarvis' && typeof metadata?.reminderItemId === 'string' &&
+        /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/iu.test(metadata.reminderItemId)) reminderItemId = metadata.reminderItemId;
     visualContext = metadata?.visualContext === undefined ? undefined : normalizeVisualContext(metadata.visualContext, true);
     if (row.role === 'jarvis' && validReplyToTurnId(metadata?.replyToTurnId)) replyToTurnId = metadata.replyToTurnId;
     if (row.role === 'jarvis' && Array.isArray(metadata?.blocks)) {
@@ -136,6 +139,7 @@ function messageFromRow(row: MessageRow): ConversationMessage {
     model: row.model,
     at: row.at,
     ...(replyToTurnId === undefined ? {} : { replyToTurnId }),
+    ...(reminderItemId ? { reminderItemId } : {}),
     ...(visualContext ? { metadata: { visualContext } } : {}),
     ...(blocks.length > 0 ? { blocks } : {}),
   };
@@ -549,7 +553,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner
             AND receipt.run_id = @run AND receipt.text_hash = @hash;
 
-          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' THEN 1 END) AS sent_today,
+          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%' THEN 1 END) AS sent_today,
             MAX(CASE WHEN text_hash = @hash THEN 1 ELSE 0 END) AS duplicate_today
           FROM dbo.pi_message
           WHERE owner_object_id = @owner AND at >= @dayStart;

@@ -14,7 +14,7 @@ import type { WorkspaceItemsStore } from '../../../database/workspace-items-stor
 import type { WorkspacePinStore } from '../../../database/workspace-pin-store.js';
 import type { BackendModule } from '../../../modules.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
-import { createFoundryStub, createImageGeneratorStub, createOpenMeteoStub, htmlDocument, outageMarker } from './workspace-services.testkit.js';
+import { createFoundryStub, createImageRunnerStub, createOpenMeteoStub, htmlDocument, outageMarker } from './workspace-services.testkit.js';
 import { InMemoryHtmlArtifacts, InMemoryImageArtifacts, InMemoryWorkspaceItems, InMemoryWorkspacePins } from './workspace-stores.testkit.js';
 
 /**
@@ -64,7 +64,7 @@ export const workspaceGroup: GroupFactory = (context) => {
   const pins = new InMemoryWorkspacePins();
   const openMeteo = createOpenMeteoStub();
   const foundry = createFoundryStub();
-  const generator = createImageGeneratorStub();
+  const imageRunner = createImageRunnerStub(images);
 
   const page = (key: keyof typeof saved, title: string, body: string, itemKind: 'html_app' | 'research', summary: string, createdAt: string) => {
     html.seed(owner, { id: saved[key], title, html: htmlDocument(title, body), sources: itemKind === 'research' ? sources : [], createdAt });
@@ -255,7 +255,7 @@ export const workspaceGroup: GroupFactory = (context) => {
       check: (result) => {
         const image = result as { artifactId: string; confirmation: string };
         expect(image.artifactId).toMatch(uuid);
-        expect(generator.prompts).toContain('A lighthouse on a rocky coast at sunrise');
+        expect(imageRunner.prompts).toContain('A lighthouse on a rocky coast at sunrise');
         expect(shown.view(`image-${image.artifactId.replaceAll('-', '')}`)).toMatchObject({ renderer: 'image' });
       },
     }],
@@ -301,7 +301,7 @@ export const workspaceGroup: GroupFactory = (context) => {
       createWorkspacePinsModule(pins as unknown as WorkspacePinStore),
       createHtmlViewModule(html as unknown as WorkspaceHtmlArtifactStore, items as unknown as WorkspaceItemsStore),
       createWeatherModule(html, openMeteo.fetch, items as unknown as WorkspaceItemsStore),
-      createImageGenerationModule({ generator, artifacts: images as unknown as WorkspaceArtifactStore, workspaceItems: items as unknown as WorkspaceItemsStore }),
+      createImageGenerationModule({ runner: imageRunner, selectModel: async () => ({ model: 'gpt-6-luna', reasoningEffort: 'none' }), artifacts: images as unknown as WorkspaceArtifactStore, workspaceItems: items as unknown as WorkspaceItemsStore }),
       createWebResearchModule(() => foundry.client, 'test-model'),
       createHtmlResearchModule(() => foundry.client, 'test-model', html, {}, items as unknown as WorkspaceItemsStore),
     ].map(waitForFailedResearch),

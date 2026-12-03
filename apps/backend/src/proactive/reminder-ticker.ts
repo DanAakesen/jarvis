@@ -76,6 +76,7 @@ function ownerReminderFinding(
     dedupeKey: createHash('sha256')
       .update(`owner_reminder|${schedule.id}|${schedule.fireAt.toISOString()}`)
       .digest('hex').slice(0, 32),
+    shareReminderInChat: true,
     title: reminderTitle(task.text),
     body: 'Owner-requested reminder for a task.',
     category: 'todo',
@@ -83,7 +84,7 @@ function ownerReminderFinding(
     ownerRequested: true,
     urgency: 'normal',
     dueAt: schedule.fireAt.toISOString(),
-    evidence: [{ source: 'todos', label: 'Todo list', observedAt: now.toISOString() }],
+    evidence: [{ source: 'todos', label: 'Todo list', ...(task?.version ? {task:{path:task.path,version:task.version}} : {}), observedAt: now.toISOString() }],
     runId: null,
   };
 }
@@ -106,9 +107,10 @@ function itemBody(row: ReminderRow, now: Date): string {
   return `Was due at ${time}`;
 }
 
-function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScope, ownerRequested: boolean): FindingInput {
+function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScope, ownerRequested: boolean, task?: {path:string; version:string}): FindingInput {
   return {
     dedupeKey: reminderDedupeKey(row.reminderKey),
+    shareReminderInChat: true,
     title: row.title,
     body: itemBody(row, now),
     category: 'todo',
@@ -116,7 +118,7 @@ function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScop
     ...(ownerRequested ? { ownerRequested: true } : {}),
     urgency: 'time_critical',
     dueAt: row.dueAt.toISOString(),
-    evidence: [{ source: 'todos', label: 'Todo list', observedAt: now.toISOString() }],
+    evidence: [{ source: 'todos', label: 'Todo list', ...(task?.version ? {task:{path:task.path,version:task.version}} : {}), observedAt: now.toISOString() }],
     runId: null,
   };
 }
@@ -210,21 +212,26 @@ export function createReminderTicker(options: {
 
     const subscriptions = await options.pushStore.listSubscriptions(options.ownerObjectId);
     const hasRecipients = subscriptions.length > 0 || await options.hasNativeRecipients?.() === true;
-    if (!hasRecipients && !quiet) {
-      await Promise.all(remaining.map((row) =>
-        update(row, { state: 'suppressed', reason: 'no_subscription' })));
-      return;
-    }
     if (signal.aborted) return;
 
-    let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; ownerRequested: boolean }> | undefined;
+    let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; ownerRequested: boolean; task?: {path:string;version:string} }> | undefined;
     try {
       const todos = await readTodos(options.vault, signal);
+      const ambiguous = new Set<string>();
+      const seen = new Set<string>();
+      for (const todo of todos) {
+        if (!todo.dueAt || !Number.isFinite(Date.parse(todo.dueAt))) continue;
+        const key = reminderKey(todo.text, new Date(todo.dueAt).toISOString(), todo.remindAtDue);
+        if (seen.has(key)) ambiguous.add(key);
+        seen.add(key);
+      }
       verifiedKeys = new Map(todos.filter((todo) => !todo.done && todo.highPriority && todo.dueHasTime &&
         typeof todo.dueAt === 'string' && Number.isFinite(Date.parse(todo.dueAt)))
         .map((todo) => [reminderKey(todo.text, new Date(todo.dueAt!).toISOString(), todo.remindAtDue), {
           scope: todo.scopeOverride ?? taskFolderScope(todo.path) ?? 'unknown',
           taskIdentity: todo.taskIdentity,
+          ...(!ambiguous.has(reminderKey(todo.text, new Date(todo.dueAt!).toISOString(), todo.remindAtDue))
+            ? {task:{path:todo.path,version:todo.version}} : {}),
           ownerRequested: todo.remindAtDue === true,
         }]));
     } catch {
@@ -258,10 +265,6 @@ export function createReminderTicker(options: {
       }
     }
     if (sendable.length === 0 || signal.aborted) return;
-    if (!hasRecipients) {
-      await Promise.all(sendable.map((row) => update(row, { state: 'suppressed', reason: 'no_subscription' })));
-      return;
-    }
 
     const eligible: ReminderRow[] = [];
     if (!options.ledger) return;
@@ -287,23 +290,30 @@ export function createReminderTicker(options: {
     const today = dayKey(now);
     const alreadySent = await options.reminders.countSent(today);
     const allowance = Math.max(0, maxHealthReminders - alreadySent);
-    const capped = eligible.slice(allowance);
+    // Provider retries already have a shared message and do not consume another slot.
+    const newOccurrences = eligible.filter(row => !row.sentDayKey);
+    const capped = newOccurrences.slice(allowance);
     await Promise.all(capped.map((row) => update(row, { state: 'suppressed', reason: 'daily_cap' })));
-    const allowed = eligible.slice(0, allowance);
+    const allowed = [...eligible.filter(row => row.sentDayKey), ...newOccurrences.slice(0, allowance)];
     if (allowed.length === 0 || signal.aborted) return;
 
     const items = [];
     for (const candidate of allowed) {
       if (signal.aborted) return;
-      items.push({
-        row: candidate,
-        item: await options.store.items.upsertFinding(findingFor(
+      const item = await options.store.items.upsertFinding(findingFor(
           candidate, now, verifiedScopes.get(candidate.reminderKey) ?? 'unknown',
           verifiedKeys?.get(candidate.reminderKey)?.ownerRequested === true,
-        )),
-      });
+          verifiedKeys?.get(candidate.reminderKey)?.task,
+        ));
+      if (!candidate.sentDayKey && !await update(candidate, { itemId: item.id, sentDayKey: today })) continue;
+      items.push({ row: candidate, item });
     }
     if (items.length === 0 || signal.aborted) return;
+    if (!hasRecipients) {
+      await Promise.all(items.map(({ row, item }) =>
+        update(row, { itemId: item.id, state: 'suppressed', reason: 'no_subscription' })));
+      return;
+    }
 
     const latestSettings = await options.store.settings.read();
     if (signal.aborted || !proactiveSourceAllowed(latestSettings, 'todos') ||
@@ -336,36 +346,31 @@ export function createReminderTicker(options: {
         count: items.length,
         itemId: items[0]!.item.id,
         origin: 'proactive_reminder',
+        automaticOccurrences: items.map(({ row, item }) => ({ id: row.id, itemId: item.id, title: row.title, dueAt: row.dueAt, leaseUntil: row.fireAt })),
         details: [...items].sort((left, right) => left.row.dueAt.getTime() - right.row.dueAt.getTime())
           .slice(0, 3).map(({ row }) => ({ title: row.title, dueAt: ownerRequested ? null : row.dueAt.toISOString() })),
       }, signal);
 
-      if (outcome.status === 'sent') {
-        const sentDayKey = dayKey(options.now());
-        await Promise.all(items.flatMap(({ row, item }) => [
-          update(row, {
-            state: 'sent',
-            itemId: item.id,
-            sentDayKey,
-          }),
-          options.pushStore.updateItemDelivery(item.id, 'accepted', outcome.statusCode),
-        ]));
-      } else if (outcome.status === 'failed') {
-        await Promise.all(items.flatMap(({ row, item }) => {
+      await Promise.all(items.map(async ({ row, item }) => {
+        const result = outcome.perOccurrence?.[row.id] ?? outcome;
+        if (result.status === 'sent') {
+          await Promise.all([
+            update(row, { state: 'sent', itemId: item.id }),
+            options.pushStore.updateItemDelivery(item.id, 'accepted', result.statusCode),
+          ]);
+        } else if (result.status === 'failed') {
           const sendAttempts = Math.min(255, row.sendAttempts + 1);
-          return [
-            update(row, sendAttempts < 2
-              ? { sendAttempts, fireAt: new Date(options.now().getTime() + retryDelayMs) }
-              : { state: 'failed', reason: outcome.reason, sendAttempts }),
-            options.pushStore.updateItemDelivery(item.id, 'failed', outcome.statusCode),
-          ];
-        }));
-      } else if (outcome.reason === 'no_subscription') {
-        await Promise.all(items.map(({ row }) =>
-          update(row, { state: 'suppressed', reason: 'no_subscription' })));
-      } else {
-        await Promise.all(items.map(({ row }) => update(row, { fireAt: now })));
-      }
+          await Promise.all([
+            update(row, sendAttempts < 2 ? { sendAttempts, fireAt: new Date(options.now().getTime() + retryDelayMs) }
+              : { state: 'failed', reason: result.reason, sendAttempts }),
+            options.pushStore.updateItemDelivery(item.id, 'failed', result.statusCode),
+          ]);
+        } else if (result.reason === 'no_subscription') {
+          await update(row, { state: 'suppressed', reason: 'no_subscription' });
+        } else {
+          await update(row, { fireAt: now });
+        }
+      }));
       log(outcome.status === 'failed' ? 'warn' : 'info', outcome.reason ?? outcome.status,
         now.getTime(), items.length);
     }
@@ -429,9 +434,14 @@ export function createReminderTicker(options: {
       const stillClaimed = await schedules.get(schedule.id);
       if (stillClaimed?.state !== 'sending' || stillClaimed.claimToken !== schedule.claimToken) continue;
       const noCurrentRecipient = subscriptions.length === 0 && !await options.hasNativeRecipients?.();
+      const item = await options.store.items.upsertFinding(ownerReminderFinding(schedule, task!, now));
       if (noCurrentRecipient && schedule.recipientCount === 0 && schedule.sendAttempts === 0) {
+        const next = nextOwnerOccurrence(schedule, now);
         await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: 'suppressed',
+          state: next ? 'scheduled' : 'suppressed',
+          ...(next ? { fireAt: next } : {}),
+          itemId: item.id,
+          lastFireAt: schedule.fireAt,
           reason: 'no_subscription',
           lastDelivery: 'suppressed',
           lastProvider: null,
@@ -443,9 +453,6 @@ export function createReminderTicker(options: {
         });
         continue;
       }
-      const item = await options.store.items.upsertFinding(ownerReminderFinding(
-        schedule, task!, now,
-      ));
       if (signal.aborted) return;
       const latestClaim = await schedules.get(schedule.id);
       if (latestClaim?.state !== 'sending' || latestClaim.claimToken !== schedule.claimToken) continue;
@@ -541,8 +548,11 @@ export function createReminderTicker(options: {
           });
         }
       } else if (outcome.reason === 'no_subscription') {
+        const next = nextOwnerOccurrence(schedule, now);
         await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: 'suppressed',
+          state: next ? 'scheduled' : 'suppressed',
+          ...(next ? {fireAt: next} : {}),
+          lastFireAt: schedule.fireAt,
           reason: 'no_subscription',
           lastDelivery: 'suppressed',
           lastProvider: outcome.provider ?? null,

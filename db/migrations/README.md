@@ -162,3 +162,11 @@ Roll back the dependent backend before running it.
 `0110_nutrition_estimate_decisions.sql` binds each resolved estimate to its deciding owner reply and preserves the exact approval on retry. Its reverse migration refuses to reopen resolved drafts.
 
 `0112_conversation_drafts.sql` stores the owner's unsent Chat text and its edit revision. Rollback requires the draft to be empty.
+
+`0113_x_watch_reads.sql` records the UTC receipt date, X post ID and matching settings IDs for per-watch estimates. Matched rows temporarily hold the formatted Inbox notice and push choice so delivery can resume after a restart. Successful handoff clears the notice. The reverse migration preserves populated usage history.
+
+`0114_automatic_reminder_receipts.sql` records native delivery per planned task reminder and registration. Purging a reminder also deletes its receipts. Rollback preserves pending delivery evidence.
+
+`0115_model_role_assignments.sql` moves stale global Chat, Vision, Research, Codex and Copilot choices to their current role defaults. Historical usage, existing tasks and unrelated preferences retain their original values. The down batch preserves subsequent model selections.
+
+`0116_factory_issue_workers.sql` stores an explicit Factory CLI, model and reasoning selection by repository and issue before its Jarvis label is applied. Existing issues use their ordinary worker defaults.

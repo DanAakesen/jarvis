@@ -4,12 +4,9 @@ The backend endpoints the native iPhone app uses. Check the [shared client](../.
 
 ## 1. Sign-in and session
 
-- Every HTTP and SSE request sends the header `Authorization: Bearer TOKEN`.
-- An Entra token is accepted only when the audience is the API client ID, the issuer is v2, the scope is `access_as_user`, and `oid` and `tid` match the owner. Anyone else gets 403.
-- Checked-in Bicep pins owner sessions on. After Microsoft sign-in, `POST /auth/session` mints the one-time bearer token. Idle lifetime is 10 days, the absolute cap is 30 days, and at most 10 sessions are active. There is no refresh call: when one expires, sign in again. `DELETE /auth/session` revokes this device; `DELETE /auth/sessions` revokes all of them. See the [operator procedure](../runbook.md#owner-session-switch) for the pin and rollback.
-- Native sign-in: MSAL for iOS with authorization code plus PKCE, a public client, scope `access_as_user`, and a mobile redirect URI registered in Entra. The session token lives in the Keychain with the class `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. Classes that need an unlocked phone would hide the token when the app wakes in the background, runs a notification action or is used in CarPlay, where the phone is usually locked (the CarPlay developer guide lists them as inaccessible).
-- Face ID gates the screen, not the token. It uses `LocalAuthentication`, with the device passcode as fallback. A running Voice session stays active; Mute and End remain available.
-- Source: `apps/backend/src/auth/hook.ts`, `apps/backend/src/auth/verify.ts`.
+- HTTP and SSE send `Authorization: Bearer TOKEN`. [Entra verification](../../apps/backend/src/auth/verify.ts) requires the API audience, a v2 issuer, `access_as_user` and the owner `oid`/`tid`; a non-owner gets 403.
+- After sign-in, `POST /auth/session` mints a bearer token. Limits: 10 days idle, 30 days total, 10 active sessions. Expiry requires sign-in. `DELETE /auth/session` revokes this device, `/auth/sessions` all devices. See the [operator procedure](../runbook.md#owner-session-switch).
+- MSAL uses auth code with PKCE and a registered mobile redirect. Store the token as `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` for background and CarPlay access. Face ID or the passcode gates the screen, not the token or active Voice controls.
 
 ## 2. Chat (HTTP plus SSE)
 
@@ -18,7 +15,7 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 1. `POST /conversation/sessions` with `{channel: "chat", language: "da" or "en"}` returns 201 and `{id, ...}`.
 2. `POST /conversation/sessions/:id/turns` with `{text (1 to 20000 characters), attachmentIds (up to 5), screenContext}` answers as a server-sent event stream.
 3. Stream events include `user`, `delta {text}`, `acknowledgment`, `food_invitation`, `continued`, `interrupted`, `done` and `error`. To steer, POST `{text}` to `/conversation/sessions/:sessionId/steer` with the original message ID in `X-Jarvis-Turn-Id`. A 202 returns the saved owner message. A 409 means that turn is no longer accepting messages. A `continued` event contains a saved assistant reply. If PI fails while a follow-up is queued, `interrupted` carries the saved failure message. Display either event and keep reading for the follow-up answer.
-4. Reattach after a drop: `GET /conversation/turns/active` returns `{turns: [{sessionId, messageId, language}]}`. Keep the `sessionId` and `messageId` of the accepted turn across backgrounding. These two identifiers also suffice to reconnect to older backends. Reattach with `GET /conversation/sessions/:sessionId/turns/:messageId/events` (a server-sent event stream) and cancel with `POST /conversation/sessions/:sessionId/turns/:messageId/cancel`, which answers `{cancelled: true}`. Both answer 404 when the turn is unknown or the session id does not match it. The web client retries reattaching for up to 15 minutes, 2 seconds apart.
+4. `GET /conversation/turns/active` returns `{turns: [{sessionId, messageId, language}]}`. Keep the accepted turn's two IDs across backgrounding. Reattach with `GET /conversation/sessions/:sessionId/turns/:messageId/events` (SSE) or cancel with `POST /conversation/sessions/:sessionId/turns/:messageId/cancel` (`{cancelled: true}`). Either returns 404 if the turn or session does not match.
 5. History: `GET /conversation/history?limit=50&before=CURSOR&sessionId=ID` returns `{messages, nextCursor}`.
 6. Attachments: `POST /conversation/attachments` as multipart, one file up to 20 MB, returns `{id, name, contentType, size, status}`.
 7. `tool_activity` streams PI progress and tool outcomes. History retains tool receipts separately from the final answer.
@@ -67,23 +64,30 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 
 ## 5. App control (workspace commands)
 
+### Apple Maps handoff in Chat
+
+The conversation retains the map lookup ID. After a successful MapKit acknowledgement, its originating iPhone can PUT a MapKit JPEG and up to three ranked places to `/now/workspace/maps/{lookupId}` with its live workspace session ID and the phone cache expiry in Unix milliseconds. The owner can GET the card there. A 204 means the temporary result is unavailable. The server keeps at most eight cards in memory for up to five minutes. Clients evict expired cards and keep them out of offline history. Older iPhone builds continue to send the original acknowledgement.
+
 ### Windows turns and embedded tabs
 
-The Windows main process identifies its current owner connection with an installation-runtime UUID in `x-jarvis-windows-client` on both `GET /now/events` and `POST /now/workspace/state`. Keep that UUID across feed reconnects. A supported server returns `windowsTurnOrigin: true` in the ready event. The normal signed-in desktop snapshot includes open panel tab IDs. Other clients continue to use their existing connection contract.
+On a voice socket advertising `windowsVision` in `jarvis.session.ready`, Windows opts in with `jarvis.voice.visual.source` (screen, camera or null). For each delegated Windows utterance, the relay may request one fresh caption via `jarvis.voice.visual.request`. Reply on the same socket with `jarvis.voice.visual.result`, matching `id`, `description` and ISO `capturedAt`. Changing the source invalidates the request. Frames use the existing authenticated frame budget.
 
-- Send `windowsOrigin: {sessionId, surface, tabId?}` with a typed turn or the first audio append on a new voice socket. Surfaces are `widget`, `desktop` and `browser`. A browser origin requires the open `web-<uuid>` tab. Capture it at the originating gesture. The server binds the validated client to the persisted message ID for the lifetime of the turn, including steering. A stale connection returns 409 on Chat.
-- A Windows turn targets its own display even when a web client reports a newer layout. Reconnecting with the same client UUID restores routing. An absent originating app cannot redirect a command into another user's window or an unrelated desktop.
-- The main process advertises its reading pane with `x-jarvis-panel-browser: 1`. The server sends expiring `windows-browser` events with a request UUID, tab ID and operation (`open`, `inspect`, `act`). Reply through `POST /now/windows/browser/{id}/receipt` with `{sessionId,tabId,success,result?}`. A receipt must match its owner, connection, request and tab. A `windows-browser-cancel` event carries the request ID.
-- For an explicitly shared panel tab, send `sharedScreenContext.windowsTab: {id,grant}` alongside the usual description. The tab ID must match the turn, and the native client checks its current sharing grant on every shared-tab operation. The Decision provider runs on the server. Completion uses a fresh snapshot of the same tab.
+Task reminders may include `evidence[].task` with vault path and version. Match both before opening a task. Older and ambiguous reminders may lack this reference.
 
-- Stream: authenticated SSE at `GET /now/events` with the events `workspace-ready`, `workspace-command`, `workspace-cancel`. The `workspace-ready` event carries a server-issued `sessionId` (a UUID) for this connection. Send it back in every register and acknowledge call, which answer 409 once that connection is gone.
-- Register: `POST /now/workspace/state` with the snapshot fields flat beside the id: `{sessionId, windows, contextPanelOpen}` plus optional `device`, `frame` and `view`. There is no `snapshot` wrapper, and a body that nests the fields under one is rejected with 400. `windows` holds at most 32 entries, each with a required `viewId` and `title`. `device` is `{kind, label}` where `kind` is `desktop`, `phone` or `tablet` and `label` is optional. It answers 204, 400 for an invalid snapshot and 409 when the connection is stale. The most recent snapshot marks the active client.
-- Acknowledge each command by the `expiresAt` deadline delivered in its SSE event: `POST /now/workspace/commands/:commandId/ack` with `{sessionId, applied}` and optionally `outcome` (`refused` or `error`) and `reason` (1 to 300 characters). It answers 204, also for an identical repeat, 404 when the command is no longer pending, and 409 when the connection is stale. At most 8 commands are pending, and a command id is idempotent by payload fingerprint.
-- A foreground iPhone advertises `appleMaps`, `appleMapsNearby` and `appleMapsNearest` in its device capabilities. The Maps receipt carries the match count, local narration status, optional reason and optional origin source (`precise_iphone` or `provided_address`). Older receipts leave origin precision unspecified. A positive nearby receipt includes the checked radius in `nearbyRadiusMeters`. A successful nearest lookup returns one match and `nearest: true` after comparing named results from the origin. The inline card accepts the same search options as the phone lookup. Attaching a Chat card leaves its display unconfirmed. Places and routes stay in iPhone memory for five minutes. Refresh reruns the saved request.
-- For a direct location question, the foreground iPhone advertises `preciseLocation` and answers `current-location` with a separate `locationReceipt`. It contains latitude, longitude, horizontal accuracy in metres, observation time and an optional street address. Denied permission, reduced accuracy or a missing recent fix produces an unavailable response.
-- A command `target` is `active`, `desktop`, `phone` or `all`.
-- UNVERIFIED: replay after an SSE reconnect, which commands are desktop only, version negotiation, and how the phone and the desktop choose the active client.
-- iPhone registers as a `phone` client and acknowledges each received command by its deadline. A successful open request is not evidence that the phone was selected.
+On Windows, send the same installation-runtime UUID in `x-jarvis-windows-client` on `GET /now/events` and `POST /now/workspace/state`, including after reconnect. The ready event advertises `windowsTurnOrigin: true`. Include open panel tab IDs in the desktop snapshot.
+
+- When the ready event advertises `windowsVoiceTab: true`, the first Voice audio append may include a UUID `windowsTabGrant` beside a browser origin. It applies only to that original tab. The Windows client checks the grant on every shared-page operation. Revoking or replacing it invalidates pending reads. The grant stays out of audio-provider messages and model prompts.
+- Capture `windowsOrigin: {sessionId, surface, tabId?}` at the originating gesture; send it with Chat or the first Voice audio append. Use `widget`, `desktop` or `browser` (requires an open `web-<uuid>` tab). The active turn and steering keep that origin despite focus changes. A stale origin returns Chat 409 or Voice close 1008; there is no cross-client fallback.
+- Advertise the panel with `x-jarvis-panel-browser: 1`. An expiring `windows-browser` event carries request ID, tab and operation (`open`, `inspect`, `act`); `windows-browser-cancel` carries the request ID. `POST /now/windows/browser/:id/receipt` with `{sessionId,tabId,success,result?}` returns 204 only for the matching owner, connection, request and tab; a mismatched receipt returns 409.
+- For a shared pane, send `sharedScreenContext.windowsTab: {id,grant}` with the description. The tab must match the turn and the client checks the current sharing grant on each operation. Server-side Decision verifies completion from a fresh observation in the same tab.
+
+The [workspace routes](../../apps/backend/src/core/now.ts) serve all clients:
+
+- `GET /now/events`: `workspace-ready` issues a connection `sessionId`; `workspace-command` and `workspace-cancel` carry work. Register and acknowledge with that session ID or get 409 once stale.
+- `POST /now/workspace/state`: flat `{sessionId,windows,contextPanelOpen,device?,frame?,view?}` (not a `snapshot` wrapper). Up to 32 windows, each with `viewId` and `title`. Device kind: `desktop`, `phone`, or `tablet`. Success 204; invalid 400. Unless a turn binds an origin, the newest snapshot selects the active client.
+- `POST /now/workspace/commands/:commandId/ack`: `{sessionId,applied,outcome?,reason?}` before `expiresAt`. Outcomes: `refused` or `error`; reason: 1–300 characters. Success or identical repeat 204; non-pending 404. Up to eight pending commands. IDs deduplicate by payload; targets are `active`, `desktop`, `phone` or `all`.
+- A foreground iPhone advertises `appleMaps`, `appleMapsNearby` and `appleMapsNearest`. Receipts give match count, narration status, optional reason and origin (`precise_iphone` or `provided_address`). Nearby matches include `nearbyRadiusMeters`; a successful nearest lookup returns one match with `nearest: true`. Results stay in phone memory for five minutes; Refresh reruns the saved lookup. Attachment does not prove display.
+- With `preciseLocation`, `current-location` returns a `locationReceipt` with coordinates, accuracy in metres, observation time and optional address. Denied permission, reduced accuracy or a missing fresh fix returns unavailable.
 
 ## 6. Tools
 
@@ -91,24 +95,15 @@ The Windows main process identifies its current owner connection with an install
 
 ## 7. Approvals from the Lock Screen
 
-- `GET /now` lists the pending confirmations as `{id, actionKind, summary, expiresAt}`. `GET /now/events` carries `refresh` and `status` events (kind `approval_pending`) from the same hub.
-- `POST /now/confirmations/:id` with `{decision: "approve" or "reject"}` resolves one. The id is a 43-character base64url string. It answers 204 on success, 403 for anyone except the owner, 404 when the confirmation is unknown, expired or already used, and 503 when the service is not available.
-- A confirmation expires within five minutes. SQL records the request and decision and consumes an approval once before the action runs.
-- The waiting action is process-local. Startup expires pending SQL requests; a stale notification cannot resume the action. The app treats 404 as no longer available.
-- The app registers the `jarvis.approval` category with Approve and Decline actions, both marked `.authenticationRequired`. The handler makes one authenticated `POST /now/confirmations/:id` using the existing Keychain session, with an eight-second timeout and no retry.
-- The standard system notification permission prompt appears after sign-in and device unlock, before any approval exists. Denial prevents APNs registration; it does not block in-app approval.
-- The owner-only `POST /ios/approval-notifications` stores an APNs token, time zone and preview-action preference; `DELETE` removes that device registration. After an approval is persisted/staged, the backend sends one APNs alert with `aps.alert`, `aps.category`, `aps.thread-id`, `aps.sound`, and top-level `confirmationID`. The body contains the bounded server summary and localized absolute expiry. The last registered `showActions` value selects the category; a changed preview setting may not be registered yet. Verify on a device that setting previews to Never and refreshing registration suppresses Approve and Decline.
-- There is no local-notification duplicate: `/now` only reconciles old local alerts and stale delivered alerts; foreground remote banners are suppressed while Chat shows the action bar. Own-device decisions dismiss the delivered notification. The backend does not send a second lifecycle push when another device resolves/expires an approval, so a lock-screen alert can remain until refresh; the existing endpoint rejects stale IDs.
-- APNs uses `apns-push-type: alert`, the app bundle topic, priority 10 and the confirmation expiry as the delivery expiration. These are actionable user notifications, not approval Live Activities. Existing task Live Activity updates remain separate.
+- `GET /now` lists pending `{id,actionKind,summary,expiresAt}`; its events stream emits refresh and `approval_pending` status. `POST /now/confirmations/:id` with `{decision: "approve" or "reject"}` returns 204, non-owner 403, unknown/expired/used 404, or unavailable 503. SQL consumes approval once within five minutes. The waiting action is process-local; startup expires pending requests.
+- `POST /ios/approval-notifications` registers token, timezone and preview actions; `DELETE` removes the registration. The APNs alert carries `confirmationID` and expires with the request. The last registered `showActions` selects whether the category offers actions; denial of notifications does not block in-app decisions.
+- `jarvis.approval` actions require authentication. The handler uses the Keychain session, an eight-second timeout and no retry. In-app Chat suppresses duplicate banners when showing the action bar. An alert resolved elsewhere may remain until refresh; a stale action gets 404. These alerts are not Live Activities.
 
 ## 8. Reply notifications and Live Activities
 
 Normal reply pushes open the exact committed session and message. Approval and proactive routes are distinct. Factory and durable job Live Activities register per-activity tokens for update/end, not alert or push-to-start tokens. See [the push lifecycle](../architecture.md#reply-push-and-reminders); device receipt and tap routing are separate checks.
 
 ## 9. Notes area
-
-The Notes area uses the owner-authenticated vault routes.
-The native interface uses English. Voice language is configured separately.
 
 | Screen action | Existing route and contract |
 |---|---|
@@ -120,36 +115,30 @@ The native interface uses English. Voice language is configured separately.
 | Create a note | `POST /notes` with `{path, content}` returns `path`, `commit` and `url`. |
 | Create an empty folder | `POST /notes/folders` with `{path}` returns the confirmed `path` and `commit`. A safe visible path is required; an existing directory/file returns 409. |
 | Save, move or delete a note | `PUT /notes/note` saves content against its SHA. An optional `destination` moves the same filename in one commit. An occupied destination returns 422, a stale SHA returns 409. `DELETE /notes/note` requires the path, SHA and owner confirmation. |
-| Load task groups or search tasks | `GET /vault/tasks?state=open|all`, optionally with `q=TEXT`. The response includes task due dates/times, priority, source path/line/version and the backend's `today`. The response includes the effective task scope. Older lists inherit scope from the source folder or a Work heading in a root task file. |
+| Load task groups or search tasks | `GET /vault/tasks` with `state=open` or `state=all`, optionally `q=TEXT`. Rows contain due date/time, priority, source path/line/version and effective scope; the list supplies `today`. |
 | Complete or reopen a task | `PATCH /vault/tasks` with the exact source `path`, `line`, `text`, `version` and `done`. A stale version returns `409`; refresh before another write. |
-| Edit task text, due date/time, priority or scope | `PUT /vault/tasks` with the exact source identity/version plus `newText` and optional fields. Sending `scope` as `personal` or `work` changes the checkbox line in place. Omitting scope preserves it. A scope change keeps the source note, line and task ID. |
-| Create a task | `POST /vault/tasks` with `{text, scope: "personal"|"work", due?, time?, priority?: "normal"|"medium"|"high"}`. Omission preserves the existing normal-priority behavior. |
+| Edit task | `PUT /vault/tasks` with source identity/version, `newText` and optional due date/time, priority and `scope` (`personal` or `work`). Omit scope to preserve it. A scope edit keeps the source note, line and task ID. |
+| Create a task | `POST /vault/tasks` with `{text,scope,due?,time?,priority?}`. Scope: `personal` or `work`. Priority: `normal` (default), `medium` or `high`. |
 | Load the graph | `GET /knowledge/graph` returns the graph nodes and edges. |
 | Search note graph nodes | `GET /knowledge/search?q=TEXT` returns matching graph `nodeId`s and snippets. Load the graph first so results can be resolved to note paths. |
 
-The web and iOS Knowledge graph readers use `GET /notes/note?path=PATH`; the Memory API no longer addresses Vault note IDs. The Notes response includes the exact path, content, current SHA and GitHub URL, so Knowledge and Notes remain separate from Personal Memory.
-
-The web Notes and Tasks views call these routes directly; their assistant tools (`vault_search`, `show_knowledge`, `vault_read`, `vault_write`, `vault_task_create`, `vault_task_complete` and `vault_task_edit`) are not screen endpoints and are not invoked by this area. `vault_delete` is confirmation-gated and is not a substitute for a screen delete route.
-
-Empty folders use a `.gitkeep` marker that never counts as a note. An account-bound warm snapshot is not proof of fresh data or an offline write. See the [Vault routes](../../apps/backend/src/vault/index.ts) and [Notes client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Notes/JarvisNotesClient.swift).
+Read graph notes through `/notes/note`, not Personal Memory. Screen endpoints are separate from assistant tools. Empty folders use `.gitkeep`, not a note. A warm snapshot is not proof of freshness or a confirmed write. See the [Vault routes](../../apps/backend/src/vault/index.ts) and [Notes client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Notes/JarvisNotesClient.swift).
 
 ## 10. Settings area
-
-Native Settings uses the verified owner session and the shared settings routes.
 
 | Screen action | Existing route and verified contract |
 |---|---|
 | Load or save General and Models settings | `GET /settings` returns `settings`, `options` and `credentials`; `PATCH /settings` accepts `{settings: partialSettings}` and returns the fresh response. Appearance includes display mode, accents, surface tints, shared finish and `card-glow` with optional `card-glow-color`. |
+| Edit People and topics on X | Read `settings.xWatchlist.watches`. Each entry has a stable `id`, an optional `handle` (null for a topic), required `interest`, `delivery` (`inbox` or `push`) and `enabled`. PATCH `{settings:{xWatchlist:{watches:[...]}},expectedXWatches:[...previous entries]}`. On 409, reload before reconciling edits. Both delivery choices save to the Jarvis inbox. Push also requests a phone notification. |
+| Read estimated X usage | `GET /settings/x-usage` returns the current UTC `month` (YYYY-MM) and `watches` containing `id`, `postReads` and `estimatedUsd`. A successful response with an absent entry means zero recorded reads for it. Each post costs an estimated $0.005; a post matching multiple entries splits its cost equally. |
 | Load models and deployments | `GET /models` returns the catalogue and deployment data. `POST /models/deployments` creates a deployment; `DELETE /models/deployments/:name` removes one. |
 | Renew a credential | `POST /settings/credentials/:name/renew` is owner-only and supports `codex-login`; it returns `{credential}`. |
-| Log meal | Owner POST /health/meals accepts idempotencyKey (UUID), occurredAt (ISO timestamp), energyKcal (>0–10,000) and optional proteinGrams (0–1,000). Retry the identical submission. The receipt confirms the key, energy, protein and Copenhagen mealDate. |
-| Today’s nutrition budget | Owner GET /health/nutrition-budget returns the same Copenhagen-day figures used by Chat and Voice. |
 | Edit training/nutrition targets | `GET` and `PATCH /health/training-targets` or `/health/nutrition-targets`. A patch is a top-level object of changed values; `null` clears a target. |
 | Read Health upload credential state | `GET /api/health/upload-credential` returns state and optional expiry. Minting through `POST` requires an Entra owner token, not an owner-session token; it is separate from native HealthKit sync. |
 | Toggle proactive work | `GET /proactive/settings` returns `paused` and a 64-character `revision` among its settings. `PATCH /proactive/settings` accepts `{paused, expectedRevision}`; the revision prevents stale writes. |
-| List, view, edit or delete memory | `GET /memory?folder=General&limit=50&offset=N&query=TEXT` returns SQL Personal Memory only in `items`, with `count`, `limit`, `offset` and `hasMore`; numeric IDs identify one memory and `type` is `memory`. The iPhone client preserves raw `count`/computed `nextOffset`, filters legacy Vault rows separately and versions its Memory cache scope so old filtered-page cursors are discarded. `GET /memory/:id` reads one with source-linked history; `PATCH /memory/:id` accepts `{text}`; `DELETE /memory/:id` returns 204 after the committed forget. Vault notes use the Notes API and never appear here. |
+| Personal Memory | `GET /memory?folder=General&limit=50&offset=N&query=TEXT` returns SQL `items`, `count`, `limit`, `offset`, `hasMore`. The next offset uses the raw count, before client filtering. `GET /memory/:id` includes source history; `PATCH` takes `{text}`; `DELETE` returns 204 after commit. |
 | List and delete routines | `GET /routines` returns `{routines}`. The web panel deletes through `DELETE /recipes/:id`, which returns 204. |
-| Read account and sign out | `GET /me` returns the validated owner display name. `DELETE /auth/session` revokes the current session; `DELETE /auth/sessions` revokes all sessions. The existing client removes the device's Keychain token only after the server confirms the revocation. |
+| Read account and sign out | `GET /me` returns the owner display name. Remove the Keychain token only after the server confirms revocation. |
 
 ### Shared Chat draft
 
@@ -163,9 +152,7 @@ The owner's `GET /notes/preferences` returns ordered `pinnedNotePaths` and `pinn
 
 `PATCH /notes/preferences` returns the updated preferences. Each installation persists a UUID and a sequence starting at 1. Persist the batch before sending and replay it intact on uncertain delivery. A 409 and `expectedSequence` identify a gap. Reordering preserves pins added concurrently by another client.
 
-```json
-{"clientId":"b57bfe3a-9970-4194-ad39-9d0fac347aa8","sequence":1,"operations":[{"op":"pinNote","path":"Personal/Plan.md"},{"op":"noteSort","value":"title"}]}
-```
+The request is `{clientId,sequence,operations}`:
 
 | Operation | Fields |
 | --- | --- |
@@ -188,13 +175,7 @@ Use the authenticated owner's API base and existing Settings credentials. `GET /
 | `options.orbPresets` | Each preset’s ID, display label and primary hex colour. Use the ID to select the platform artwork. |
 | `options.fields` | Supported keys, allowed values and numeric bounds for editors. |
 
-Save only the changed fields with `PATCH /settings`. For example, selecting the Teal preset writes both the icon ID and its primary colour in one request. A custom accent edit writes only the relevant accent. Send `null` to clear an optional colour override.
-
-```json
-{"settings":{"appearance":{"app-icon":"teal","accent":"#14CBA5"}}}
-```
-
-Read the profile on launch and foreground entry. While active, revalidate periodically using the last ETag in `If-None-Match`. A 304 keeps the cached profile. After a successful save, revalidate to pick up concurrent edits. The iPhone uses the migration-only `initializeAppearance` field to seed previously local choices when missing.
+`PATCH /settings` writes only changed appearance keys. Save icon and accent together for a preset; set an optional override to `null` to clear it. Read on launch, foreground and after save. Revalidate while active with the last ETag in `If-None-Match`; 304 keeps the cache. `initializeAppearance` seeds missing local choices on iPhone upgrade.
 
 See [Settings routes](../../apps/backend/src/core/settings.ts) and the [Proactive code](../../apps/backend/src/proactive).
 
@@ -202,13 +183,14 @@ See [Settings routes](../../apps/backend/src/core/settings.ts) and the [Proactiv
 
 The dashboard calls `GET /health/capabilities` with `Accept: application/json;version=6`, then queries only advertised sources. The `daily.*` source names are unchanged. Native HealthKit sync posts to `/health/sync`; it is separate from the [Health upload credential and ingestion contract](../reference/daily/health-ingestion.md).
 
-Opening Chat, Voice or Health in the foreground syncs the permitted Copenhagen-day active energy total for Nutrition. Workout kcal count only energy recorded during workouts. Opening Health or returning to it in the foreground also syncs the current Copenhagen day's permitted weight, body-fat and lean-mass readings. The iPhone skips unchanged readings within the app session and reloads the dashboard after upload. Pulling down runs the full Health sync, including the 30-day body trend.
+Foreground Chat, Voice and Health sync permitted Copenhagen-day active energy. Health also syncs new body readings and refreshes the dashboard. Pull-to-refresh runs the full sync, including 30-day body trends. Workout kcal are measured separately.
 
 | Dashboard block or action | Existing endpoint and source |
 |---|---|
 | Gym and Run rings; recent-session rows | `POST /health/query` with `source: "daily.health.workouts"` and the selected Copenhagen date range. |
 | Steps ring | `POST /health/query` with `source: "daily.health.metrics"`, `metric: "step_count"` and the selected date range. Targets come from `GET /health/training-targets`. |
 | Nutrition | Today reads calories eaten, allowance and calories left from `GET /health/nutrition-budget`. Period averages and macros use `daily.nutrition.days` from `POST /health/query`. The protein target comes from `GET /health/nutrition-targets`. |
+| Log one meal | `POST /health/meals` takes `idempotencyKey` (UUID), `occurredAt` (ISO timestamp), `energyKcal` (>0–10,000) and `proteinGrams?` (0–1,000). Replay the identical payload; the receipt confirms values and Copenhagen `mealDate`. |
 | Sleep value and sleep-night detail | `POST /health/query` with `source: "daily.health.sleep"`; the selected night is queried again for its detail screen. |
 | All history | Owner `GET /health/dashboard-history/:kind` returns monthly history for `training`, `steps`, `sleep` or `nutrition`. Training months retain workout count in **total** and add **activeKcal** and **measuredWorkouts** for energy coverage. For `body` it returns occupied date ranges per metric and year for the paged measurements query. |
 | Open a workout | `POST /health/query` with `source: "daily.health.workout"` and the exact `workoutId`. Optional heart-rate samples use `source: "daily.health.heart-rate"` with that same ID. |
@@ -220,21 +202,19 @@ See the [Health client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/He
 
 ## 12. Software Factory area
 
-The iPhone reuses authenticated [Factory routes](../../apps/backend/src/factory/index.ts). Board, Needs Dan and Releases use one selected project and do not fan out across projects. Only the existing completion-policy control changes project settings.
+The authenticated [Factory routes](../../apps/backend/src/factory/index.ts) own payload schemas. Board, Needs Dan and Releases use one selected project.
 
 | Screen action | Existing route and contract |
 |---|---|
-| Load active projects | `GET /factory/projects` returns project records with `id`, `name`, `repo`, `default_branch`, `default_agent`, `policy`, and other existing project fields. |
-| Load one project's board | `GET /factory/board?project=ID` returns `{project: {id, repo}, fetchedAt, stale, columns}`. The six column IDs are `backlog`, `needs_dan`, `ready`, `in_progress`, `in_review`, and `done`. Cards contain an issue (`number`, `url`, `title`, `taskCode`, `labels`, `worker`, open/closed state, update/close times and `blockedBy` issue numbers), an optional PR (`number`, `url`, `draft`, checks `none|pending|passing|failing`), and an optional task (`id`, task state, agent, activity, attempt count, branch, start time and latest session end reason). The backend requires a project ID; load each project separately rather than inventing an all-project board. |
-| Filter board rows | Board placement is server-owned. Agent and task-state filters may be applied to the returned card facts. The separate `GET /factory/tasks` accepts optional `projectId`, `agent` (`codex|copilot`), `state` (`Ready|Running|PauseRequested|Paused|NeedsAttention|Done|Cancelled`), `createdAfter`, `createdBefore`, and `search`, plus bounded `limit` and `offset`. |
-| Refresh board live | Authenticated `GET /now/events` emits `board` with `{projectId, version}` when a project board changes. Refresh only the matching project's board. The backend accepts the existing owner-session bearer token for this stream and closes registered streams when that owner session is revoked. |
+| Load active projects | `GET /factory/projects` returns project records with repo, default branch/agent and policy. |
+| Load a board | `GET /factory/board?project=ID` returns `{project,fetchedAt,stale,columns}`. Placement is server-owned; each card has an issue and optional PR/task. No all-project board. |
+| Filter tasks | `GET /factory/tasks` accepts `projectId`, `agent`, `state`, `createdAfter`, `createdBefore`, `search`, `limit` and `offset`. |
+| Refresh board live | `GET /now/events` emits `board` with `{projectId,version}`. Refresh only the matching board. Revoking the owner session closes its streams. |
 | Load task details | `GET /factory/tasks/:id?eventLimit=N&eventOffset=N` returns the task record, bounded `events` page and `usage` records. |
-| Receive task timeline updates | Authenticated `GET /factory/tasks/:id/events` is an SSE stream. Send `Last-Event-ID` to resume; task events use `event: task`, the persisted event ID and the task event as JSON data. The initial `ready` event marks completion of replay. The existing owner-session bearer token is accepted. |
-| Control a task | `POST /factory/tasks/:id/controls` accepts `{action}` for `steer`, `pause`, `resume`, `cancel`, or `recover`; steering also requires `message`, and an explicitly confirmed restart may include `confirm: true`. A `409` body with `confirmationRequired: true` and a reason requires explicit owner confirmation; only then repeat the same action/message with `confirm: true`. Other `409` responses are conflicts, not confirmation prompts. `POST /factory/tasks/:id/retry` is a distinct retry route for a failed start attempt without sandbox history. |
-| Create a task | `POST /factory/tasks` accepts `{projectId, submissionId, title, request, agent?, modelOverride?, reasoningOverride?}` and returns the task plus linked issue number and URL. Keep the same generated UUID `submissionId` and exact payload when retrying an uncertain request; the backend deduplicates by that ID and payload fingerprint. Completion policy is a project setting, not a task-create field: the existing `PATCH /factory/projects/:id` accepts `{policy: "deliver_pr"|"complete_without_deployment"}` and is used by the web task-creation control to save the selected project's policy. |
-| Load releases and release detail | `GET /factory/projects/:id/releases` returns the project, `releases`, linked `pullRequests`, `workflowRuns`, `deployments`, and nullable `graph`. `GET /factory/releases/:id` resolves a release to its project ID. Release detail is derived from these existing records; task IDs come from linked PR/run records. |
-| Show recent commits | When `graph` is present, its flat `commits` array contains `{sha, message, author, committedAt, parents}` and `truncated` indicates incomplete history. There is no separate compact-commit endpoint or DTO. Show a compact list from these commit records; do not render the web-only branch graph. |
-
+| Receive task timeline updates | `GET /factory/tasks/:id/events` streams `task` with persisted event IDs. Resume with `Last-Event-ID`; `ready` ends replay. |
+| Control a task | `POST /factory/tasks/:id/controls` takes `action` (`steer`, `pause`, `resume`, `cancel` or `recover`) and `message` for steering. Only a 409 with `confirmationRequired: true` offers an explicit retry with `confirm: true` and the same action/message. `/factory/tasks/:id/retry` retries a failed start, not a session recovery. |
+| Create a task | `POST /factory/tasks` takes `{projectId,submissionId,title,request,agent?,modelOverride?,reasoningOverride?}` and returns the linked issue and task. Retry uncertain submission with the exact payload and same UUID. Save completion policy separately with `PATCH /factory/projects/:id`. |
+| Releases and commits | `GET /factory/projects/:id/releases` supplies linked PRs, runs, deployments and optional `graph.commits`. `GET /factory/releases/:id` resolves the project. Recent commits use the flat list and its truncation flag, not a separate endpoint. |
 
 ## 13. Workout lift logs
 
@@ -264,12 +244,10 @@ Web Health and iPhone Training use the same owner routes.
 
 ## 14. Usage, Status and Proactive
 
-Usage requests `current_month` (UTC month to date) or `last_month` (the complete previous UTC month) for daily costs from `healthCostTotals`. The `all` period uses `monthlyCostTotals` for one bar per calendar month across the recorded history. The headline shows the report cutoff, including on an offline fallback. Calendar-month caches are scoped to the month of the request. Expired snapshots wait for refresh before display. Selecting a bar scopes the amount, breakdown, resources and Factory tasks to that interval. Detail rows can be truncated. Model costs use list-price estimates.
+`GET /usage?period=` uses `healthCostTotals` for daily costs in `current_month` or `last_month` (UTC), and `monthlyCostTotals` for `all`. Show the cutoff and distinguish truncated details and list-price model estimates. A bar scopes the breakdown to its interval; expired snapshots wait for refresh.
 
-The pages call `GET /usage?period=`, `GET /status`, `GET /proactive/status`, `GET /proactive/items?state=open|all` and `GET`/`POST /proactive/runs` (POST returns 202). Inline edits write `guidance` and `brainInstructions` through `PATCH /proactive/settings` with `expectedRevision`; on 409 `settings_changed`, re-fetch and rebase the draft. `POST /proactive/items/:id/feedback` accepts `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`; the last two change `fewerLikeThis` without dismissing the item. 401/403 require sign-in; a 404 on status means unavailable. **Add to tasks** uses the Notes task route.
+Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `/proactive/runs`; `POST /proactive/runs` returns 202. Edit `guidance` or `brainInstructions` through `PATCH /proactive/settings` with `expectedRevision`; `409 settings_changed` requires refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
 
 ## Calendar
 
 Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
-
-During CarPlay Voice, the open iPhone Chat follows incoming transcript updates through row resizing. CarPlay reads the shared note pins and recent visits through the iPhone. The phone imports previously local pins and caches the shared preferences offline. Missing summary metadata falls back to the note filename. CarPlay owns the button targets. The microphone uses the Appearance accent and shows a slash when muted. End uses a small outline handset. CarPlay-generated visuals stay in the shared Chat transcript until the owner expands them.

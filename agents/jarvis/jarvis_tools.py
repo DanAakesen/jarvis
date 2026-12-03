@@ -196,9 +196,10 @@ def _model_settings(value: Any) -> ModelSettings:
     roles = value.get("roles")
     if roles is not None:
         names = {
-            "chat", "vision", "research", "voice", "transcription", "embedding", "codex", "copilot"
+            "chat", "vision", "research", "voice", "embedding", "codex", "copilot"
         }
-        if not isinstance(roles, dict) or set(roles) != names:
+        optional_roles = {"transcription", "image"}
+        if not isinstance(roles, dict) or not names <= roles.keys() <= names | optional_roles:
             raise ValueError("invalid Jarvis settings")
         for role_settings in roles.values():
             if (
@@ -537,7 +538,7 @@ class BackendToolClient:
             timeout=REQUEST_TIMEOUT_SECONDS, follow_redirects=False
         )
         self._clock = clock
-        self._settings = ModelSettings("gpt-5.6-luna", "none")
+        self._settings = ModelSettings("gpt-6-luna", "none")
         self._catalogue: tuple[BackendTool, ...] | None = None
         self._loaded_at = 0.0
         self._lock = asyncio.Lock()

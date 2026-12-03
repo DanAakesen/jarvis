@@ -1,5 +1,5 @@
 import { createHash, randomInt } from 'node:crypto';
-import { issueAttachmentFields, type IssueAttachmentInput } from '@jarvis/contracts';
+import { issueAttachmentFields, reasoningEfforts, type IssueAttachmentInput } from '@jarvis/contracts';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { approvalInstruction, approvalNotPending } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
@@ -11,9 +11,9 @@ import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
-import type { TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
+import type { IssueWorkerChoice, TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
 import { settingsOptions } from '../core/settings.js';
-import { modelsForRole, reasoningForModel } from '../core/model-catalog.js';
+import { advancedCodingModel, copilotReasoningEfforts, modelsForRole, reasoningForModel } from '../core/model-catalog.js';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import { getWorkStatus, steeringRestartsTask, taskRestartReason, workStatusSchema } from './work-status.js';
@@ -79,6 +79,7 @@ interface PendingIssueCreation {
   title: string;
   body: string;
   executor: IssueExecutor;
+  worker?: IssueWorkerChoice;
   taskCode?: string;
   confirmation: PendingAction;
 }
@@ -173,7 +174,15 @@ interface CreateTaskToolInput {
   reasoning?: string;
 }
 
-interface StartIssueToolInput {
+type IssueWorkerInput = Pick<CreateTaskToolInput, 'agent' | 'model' | 'reasoning'>;
+
+const issueWorkerFields = {
+  agent: { type: 'string', enum: ['codex', 'copilot'], description: 'Factory CLI worker. Omit to use the selected project’s default worker.' },
+  model: { type: 'string', minLength: 1, maxLength: 100, description: 'Task-specific worker model. Set gpt-6.2-astra only when Dan explicitly requests Astra.' },
+  reasoning: { type: 'string', minLength: 1, maxLength: 32 },
+};
+
+interface StartIssueToolInput extends IssueWorkerInput {
   project?: string;
   issue: number;
 }
@@ -199,7 +208,8 @@ function optionsList(options: readonly string[]): string {
 }
 
 function taskModelOptions(agent: TaskRecord['agent'], catalogue: ModelCatalogue): readonly string[] {
-  return modelsForRole(catalogue, agent);
+  const models = modelsForRole(catalogue, agent);
+  return ['default', ...models, advancedCodingModel];
 }
 
 function taskReasoningOptions(
@@ -207,7 +217,26 @@ function taskReasoningOptions(
   model: string,
   catalogue: ModelCatalogue,
 ): readonly string[] {
+  if (model === 'default' || model === advancedCodingModel) {
+    return agent === 'codex' ? ['default', ...reasoningEfforts] : copilotReasoningEfforts;
+  }
   return [...(agent === 'codex' ? ['default'] : []), ...reasoningForModel(catalogue, agent, model)];
+}
+
+async function issueWorkerChoice(input: IssueWorkerInput, request: FastifyRequest, project: Project | undefined, executor: IssueExecutor = 'jarvis'): Promise<IssueWorkerChoice | undefined> {
+  const { model, reasoning } = input;
+  if (input.agent === undefined && model === undefined && reasoning === undefined) return undefined;
+  if (executor !== 'jarvis') throw new ToolRefusal('Worker choices are available on the Jarvis Factory executor. GitHub-hosted Copilot is a separate executor.');
+  const agent = input.agent ?? (project ?? await resolveProject(JARVIS_REPOSITORY, request.server.projectStore ?? null)).default_agent;
+  if (!isOption(agent, settingsOptions.projectAgents)) throw new ToolRefusal('Unsupported Factory worker.');
+  if (model || reasoning) {
+    const catalogue = await request.server.modelCatalogue.read();
+    const models = taskModelOptions(agent, catalogue);
+    if (model && !isOption(model, models)) throw new ToolRefusal(`Unsupported coding-agent model. Valid models: ${optionsList(models)}.`);
+    const levels = taskReasoningOptions(agent, model ?? 'default', catalogue);
+    if (reasoning && !isOption(reasoning, levels)) throw new ToolRefusal(`Unsupported reasoning. Valid levels: ${optionsList(levels)}.`);
+  }
+  return { agent, ...(model ? { model } : {}), ...(reasoning ? { reasoning } : {}) };
 }
 
 function assertSqlBigInt(value: string): void {
@@ -364,6 +393,7 @@ function issueProposal(action: PendingIssueCreation) {
     title: action.taskCode ? `${action.taskCode}: ${action.title}` : action.title,
     body: action.body,
     executor: action.executor,
+    ...(action.worker ? { worker: action.worker } : {}),
     ...(action.issueNumber !== undefined ? { issueNumber: action.issueNumber } : {}),
     ...(action.startExisting ? { startExisting: true } : {}),
     confirmationCode: action.confirmation.proposal.key,
@@ -535,7 +565,7 @@ async function resolveCreateIssueProject(
 
 function issueApprovalSummary(action: Pick<PendingIssueCreation, 'repository' | 'title' | 'issueNumber' | 'startExisting' | 'publicAttachment'>): string {
   const target = action.startExisting
-    ? `Start Codex Factory work on issue #${action.issueNumber} in ${action.repository}: "${action.title}".`
+    ? `Start Factory work on issue #${action.issueNumber} in ${action.repository}: "${action.title}".`
     : action.issueNumber === undefined
     ? `Create a GitHub issue in ${action.repository} titled "${action.title}" and start its selected executor.`
     : `Add a comment to issue #${action.issueNumber} in ${action.repository}.`;
@@ -568,7 +598,7 @@ async function confirmProjectArchive(
 
 async function stageIssueCreation(
   server: FastifyInstance,
-  input: { project?: string; repository?: string; title: string; body: string; executor?: IssueExecutor; issueNumber?: number; startExisting?: boolean } & IssueAttachmentInput,
+  input: { project?: string; repository?: string; title: string; body: string; executor?: IssueExecutor; worker?: IssueWorkerChoice; issueNumber?: number; startExisting?: boolean } & IssueAttachmentInput,
   source: ConversationMessage,
   signal: AbortSignal,
   resolvedProject?: Project,
@@ -638,6 +668,7 @@ async function stageIssueCreation(
     title: input.title.trim(),
     body,
     executor,
+    ...(input.worker ? { worker: input.worker } : {}),
     ...(preview.taskCode ? { taskCode: preview.taskCode } : {}),
     confirmation: new PendingAction({
       key: confirmationCode,
@@ -662,6 +693,7 @@ async function stageIssueCreation(
     title: preview.taskCode ? `${preview.taskCode}: ${input.title.trim()}` : input.title.trim(),
     body,
     executor,
+    ...(input.worker ? { worker: input.worker } : {}),
     confirmationCode,
     ...(publicAttachment ? { warning: `This repository is public. Publishing ${publicAttachment.name} makes the image readable by anyone and commits it to Git history.` } : {}),
     instruction: `Nothing has been written. ${approvalInstruction}${publicAttachment ? ` ${publicAttachment.name} will be published publicly.` : ''}${attachments.length && !publicAttachment ? ' The files stay private; after creation offer to publish one reviewed screenshot.' : ''}`,
@@ -749,7 +781,7 @@ async function confirmIssueCreation(
         if (!issue || issue.title !== action.title || (issue.body ?? '') !== action.body) {
           throw new ToolRefusal('The issue changed after the proposal. Review it again before starting.');
         }
-        return executeStartIssue(request, action.issueNumber, action.project);
+        return executeStartIssue(request, action.issueNumber, action.project, action.worker);
       }
       if (action.issueNumber !== undefined) {
         const issue = await request.server.githubIssueClient?.readIssue(action.repository, action.issueNumber);
@@ -779,6 +811,7 @@ async function confirmIssueCreation(
         title: action.title,
         body: action.body,
         executor: action.executor,
+        ...(action.worker ? { worker: action.worker } : {}),
         ...(action.confirmation.proposal.sourceMessageId && !isPiWake(request) ? { originMessageId: action.confirmation.proposal.sourceMessageId } : {}),
         tasks: request.server.taskStore,
         ...(action.taskCode ? { expectedTaskCode: action.taskCode } : {}),
@@ -880,12 +913,13 @@ async function controlTask(
   return withoutRequest(result.task);
 }
 
-async function executeStartIssue(request: FastifyRequest, issue: number, project?: string) {
+async function executeStartIssue(request: FastifyRequest, issue: number, project?: string, worker?: IssueWorkerChoice) {
   const result = await startIssueTask({
     projects: request.server.projectStore,
     tasks: request.server.taskStore,
     github: request.server.githubIssueClient,
     ...(project ? { project } : {}),
+    ...(worker ? { worker } : {}),
     issue,
   }).catch((error: unknown) => {
     if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
@@ -897,10 +931,10 @@ async function executeStartIssue(request: FastifyRequest, issue: number, project
   if (result.kind === 'not-an-issue') throw new ToolRefusal('A pull request cannot be started as an issue.');
   if (result.kind === 'prompt-too-large') throw new ToolRefusal('The issue and repository instructions exceed the task prompt limit.');
   return {
-    task: { id: result.task.id, title: result.task.title, state: result.task.state, agent: result.task.agent },
+    task: { id: result.task.id, title: result.task.title, state: result.task.state, agent: result.task.agent, model: result.task.modelOverride, reasoning: result.task.reasoningOverride },
     issue: { number: issue, url: `https://github.com/${result.repository}/issues/${issue}` },
     confirmation: result.kind === 'created'
-      ? `Started Codex task ${result.task.id} from issue #${issue}.`
+      ? `Started ${result.task.agent === 'codex' ? 'Codex' : 'Copilot'} task ${result.task.id} from issue #${issue}.`
       : `Issue #${issue} already has active Factory task ${result.task.id}.`,
   };
 }
@@ -923,7 +957,8 @@ export const factoryTools: readonly JarvisTool[] = [
         project: { ...projectSelectorSchema },
         title: { type: 'string', minLength: 1, maxLength: 200 },
         body: { type: 'string', minLength: 1, maxLength: 50_000 },
-        executor: { type: 'string', enum: ['jarvis', 'copilot', 'none'] },
+        executor: { type: 'string', enum: ['jarvis', 'copilot', 'none'], description: 'Jarvis queues a Factory worker. Copilot assigns the issue directly to GitHub-hosted Copilot.' },
+        ...issueWorkerFields,
         ...issueAttachmentFields,
       },
       required: ['title', 'body'],
@@ -931,14 +966,15 @@ export const factoryTools: readonly JarvisTool[] = [
     },
     sensitive: true,
     execute: async (input, request, signal) => {
-      const draft = input as { project?: string; title: string; body: string; executor?: IssueExecutor } & IssueAttachmentInput;
+      const draft = input as { project?: string; title: string; body: string; executor?: IssueExecutor } & IssueWorkerInput & IssueAttachmentInput;
       try {
         const source = await currentDanMessage(request, 'issue creation');
         const selectedProject = await resolveCreateIssueProject(request, draft, source);
+        const worker = await issueWorkerChoice(draft, request, selectedProject, draft.executor);
         validateIssueDraft(draft.title, draft.body);
         const targetRepository = selectedProject?.repo ?? JARVIS_REPOSITORY;
         return await oncePerIssueInstruction(request.server, source, { repository: targetRepository, ...draft }, async () => {
-          const staged = await stageIssueCreation(request.server, draft, source, signal, selectedProject, isPiCall(request));
+          const staged = await stageIssueCreation(request.server, { ...draft, ...(worker ? { worker } : {}) }, source, signal, selectedProject, isPiCall(request));
           return confirmIssueCreation(request, staged.confirmationCode, signal, true);
         }, { byDraft: isPiCall(request) });
       } catch (error) {
@@ -1065,12 +1101,13 @@ export const factoryTools: readonly JarvisTool[] = [
   },
   {
     name: 'start_issue',
-    description: 'Start an open GitHub issue as a Codex Factory task. Execute the resolved owner request directly. Repeated starts reuse the active task without another approval.',
+    description: 'Start an open GitHub issue as a Factory task with the requested CLI worker and model. Execute the resolved owner request directly. Repeated starts reuse the active task without another approval.',
     inputSchema: {
       type: 'object',
       properties: {
         project: { ...projectSelectorSchema },
         issue: { type: 'integer', minimum: 1, maximum: 2_147_483_647 },
+        ...issueWorkerFields,
       },
       required: ['issue'],
       additionalProperties: false,
@@ -1087,6 +1124,7 @@ export const factoryTools: readonly JarvisTool[] = [
           : resolveProjectForMessage(project, message.text, request.server.projectStore ?? null))
         : undefined;
       const repository = selectedProject?.repo ?? JARVIS_REPOSITORY;
+      const worker = await issueWorkerChoice(input as StartIssueToolInput, request, selectedProject);
       if (repository.toLowerCase() === JARVIS_REPOSITORY.toLowerCase()) {
         let staged: Awaited<ReturnType<typeof stageIssueCreation>>;
         // Only the steps before any write are covered by "nothing was started"; confirming below can have written.
@@ -1097,10 +1135,11 @@ export const factoryTools: readonly JarvisTool[] = [
           }
           const ownProject = selectedProject ?? await resolveProject(JARVIS_REPOSITORY, request.server.projectStore ?? null);
           if (await request.server.taskStore?.findActiveByIssue?.(ownProject.id, issue)) {
-            return await executeStartIssue(request, issue, ownProject.id);
+            return await executeStartIssue(request, issue, ownProject.id, worker);
           }
           staged = await stageIssueCreation(request.server, {
             ...(selectedProject ? { project: selectedProject.id } : {}),
+            ...(worker ? { worker } : {}),
             issueNumber: issue, startExisting: true, title: existing.title, body: existing.body ?? '',
           }, message, signal, selectedProject, pi);
         } catch (error) {
@@ -1112,7 +1151,7 @@ export const factoryTools: readonly JarvisTool[] = [
         }
         return confirmIssueCreation(request, staged.confirmationCode, signal, true);
       }
-      return executeStartIssue(request, issue, project);
+      return executeStartIssue(request, issue, project, worker);
     },
   },
   {

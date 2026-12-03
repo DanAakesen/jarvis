@@ -6,7 +6,7 @@ import {
   revalidateProject,
 } from './project-context.js';
 import type { Project, ProjectStore } from './projects.js';
-import type { TaskRecord, TaskStore } from './task-store.js';
+import type { IssueWorkerChoice, TaskRecord, TaskStore } from './task-store.js';
 import { GitHubIssueRequestError, type GitHubIssue, type GitHubIssueClient } from '../github/issues.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { taskStates } from './task-lifecycle.js';
@@ -136,6 +136,7 @@ export async function createJarvisIssue(input: {
   title: string;
   body: string;
   executor?: IssueExecutor;
+  worker?: IssueWorkerChoice;
   expectedTaskCode?: string;
   expectedRepository?: string;
   originMessageId?: string;
@@ -146,6 +147,9 @@ export async function createJarvisIssue(input: {
   validateIssueDraft(input.title, input.body);
   const executor = input.executor ?? 'jarvis';
   if (!['jarvis', 'copilot', 'none'].includes(executor)) throw new Error('Invalid issue executor');
+  if (input.worker && (executor !== 'jarvis' || !input.tasks?.rememberIssueWorker)) {
+    throw new ToolRefusal('Worker selection requires the Jarvis Factory executor and its task store.');
+  }
   if (!input.github?.listIssueTitles || !input.github.createIssue || !input.github.addLabels) {
     throw new Error('GitHub issue service unavailable');
   }
@@ -180,6 +184,7 @@ export async function createJarvisIssue(input: {
     }
     if (executor === 'jarvis') {
       try {
+        if (input.worker) await input.tasks!.rememberIssueWorker!(repository, issue.number, input.worker);
         if (input.originMessageId) {
           if (!input.tasks?.rememberIssueOrigin) throw new Error('Issue origin storage unavailable');
           await input.tasks.rememberIssueOrigin(repository, issue.number, input.originMessageId);
@@ -315,6 +320,7 @@ export async function startIssueTask(input: {
   project?: string;
   repository?: string;
   deliveryId?: string;
+  worker?: IssueWorkerChoice;
 }): Promise<StartIssueResult> {
   if (!Number.isSafeInteger(input.issue) || input.issue < 1 || input.issue > 2_147_483_647) {
     return { kind: 'issue-not-found' };
@@ -361,7 +367,10 @@ export async function startIssueTask(input: {
   if (!prompt) return { kind: 'prompt-too-large' };
 
   await revalidateProject(project.id, project.repo, input.projects);
-  const originMessageId = await input.tasks.getIssueOrigin?.(project.repo, input.issue);
+  const [originMessageId, worker] = await Promise.all([
+    input.tasks.getIssueOrigin?.(project.repo, input.issue),
+    input.worker ?? input.tasks.getIssueWorker?.(project.repo, input.issue, project.id),
+  ]);
   let task: TaskRecord | null;
   try {
     task = await input.tasks.create({
@@ -372,7 +381,9 @@ export async function startIssueTask(input: {
       source: originMessageId ? 'chat' : 'board',
       ...(originMessageId ? { originMessageId } : {}),
       ...(input.deliveryId ? { issueDeliveryId: input.deliveryId } : {}),
-      agent: 'codex',
+      ...(worker ? { agent: worker.agent } : {}),
+      ...(worker?.model ? { modelOverride: worker.model } : {}),
+      ...(worker?.reasoning ? { reasoningOverride: worker.reasoning } : {}),
     });
   } catch (error) {
     const raced = await input.tasks.findActiveByIssue(project.id, input.issue).catch(() => null);

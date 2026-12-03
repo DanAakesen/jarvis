@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyInstance } from 'fastify';
 import { isWorkspaceCommand, type WorkspaceCommand } from '@jarvis/contracts';
-import type { ImageGenerator } from './openai-images.js';
+import type {
+  CodexToolRequest,
+  InvocationAccepted,
+  InvocationSnapshot,
+  RequestOptions,
+} from '../foundry/client.js';
+import { FoundryClientError } from '../foundry/client.js';
 import type { BackendModule } from '../modules.js';
 import {
   WorkspaceArtifactNotFound,
@@ -11,11 +18,15 @@ import {
 import type { WorkspaceItemsStore } from '../database/workspace-items-store.js';
 import { generatedViewValidationOptions, trustedBlobHostFromEnvironment } from './generated-view-validation.js';
 import { chatReplySession, deliverChatWindow, isCarPlayVisualTurn } from './chat-blocks.js';
+import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 
 const promptLengthLimit = 4096;
 const uploadBodyLimit = 7_100_000;
+const maxStatusRetries = 2;
+const statusRetryDelayMs = 250;
 const jobTimeoutMs = 270_000;
+const pollIntervalMs = 1_000;
 const inputSchema = {
   type: 'object',
   properties: {
@@ -25,11 +36,21 @@ const inputSchema = {
   additionalProperties: false,
 } as const;
 
+interface CodexToolRunner {
+  startCodexTool(request: CodexToolRequest, options?: RequestOptions): Promise<InvocationAccepted>;
+  status(invocationId: string, options?: RequestOptions): Promise<InvocationSnapshot>;
+  cancel(invocationId: string, options?: RequestOptions): Promise<unknown>;
+  deleteSession(sessionId: string, options?: RequestOptions): Promise<void>;
+}
+
 export interface ImageGenerationOptions {
-  readonly generator: ImageGenerator;
+  readonly runner: CodexToolRunner;
   readonly artifacts: WorkspaceArtifactStore;
+  readonly selectModel: () => Promise<RoleModelSettings>;
   readonly workspaceItems?: WorkspaceItemsStore;
   readonly timeoutMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
 
 interface UploadBody {
@@ -40,6 +61,57 @@ interface UploadBody {
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validArtifactResult(value: unknown, expectedId: string): value is {
+  artifact_id: string;
+  content_type: 'image/png' | 'image/jpeg';
+  size_bytes: number;
+} {
+  return record(value) && value.artifact_id === expectedId &&
+    (value.content_type === 'image/png' || value.content_type === 'image/jpeg') &&
+    Number.isSafeInteger(value.size_bytes) && (value.size_bytes as number) > 0 &&
+    (value.size_bytes as number) <= workspaceImageSizeLimit;
+}
+
+function retryableStatusError(error: unknown): boolean {
+  return error instanceof FoundryClientError &&
+    (error.kind === 'timeout' || error.kind === 'transport' ||
+      error.kind === 'http' && (error.statusCode === 429 || (error.statusCode ?? 0) >= 500));
+}
+
+async function getStatus(
+  runner: CodexToolRunner,
+  invocationId: string,
+  signal: AbortSignal,
+  wait: (milliseconds: number, signal: AbortSignal) => Promise<void>,
+): Promise<InvocationSnapshot> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await runner.status(invocationId, { signal });
+    } catch (error) {
+      if (attempt >= maxStatusRetries || !retryableStatusError(error)) throw error;
+      await wait(statusRetryDelayMs * (2 ** attempt), signal);
+    }
+  }
+}
+
+async function waitForJob(
+  runner: CodexToolRunner,
+  invocationId: string,
+  signal: AbortSignal,
+  timeoutAt: number,
+  wait: (milliseconds: number, signal: AbortSignal) => Promise<void>,
+  intervalMs: number,
+): Promise<InvocationSnapshot> {
+  for (;;) {
+    signal.throwIfAborted();
+    if (Date.now() >= timeoutAt) throw new ToolFailure('Image generation timed out. Image delivery could not be confirmed.', { outcomeUnknown: true });
+    const snapshot = await getStatus(runner, invocationId, signal, wait);
+    if (['completed', 'failed', 'cancelled', 'interrupted', 'needs_attention', 'unknown'].includes(snapshot.status)) return snapshot;
+    const remaining = timeoutAt - Date.now();
+    await wait(Math.min(intervalMs, remaining), signal);
+  }
 }
 
 function imageView(url: string, at: string) {
@@ -54,10 +126,12 @@ function imageView(url: string, at: string) {
 }
 
 function imageTool(options: ImageGenerationOptions): BackendModule['tools'][number] {
+  const wait = options.wait ?? ((ms, signal) => delay(ms, undefined, { signal }));
   const timeoutMs = options.timeoutMs ?? jobTimeoutMs;
+  const pollEveryMs = options.pollIntervalMs ?? pollIntervalMs;
   return {
     name: 'image_generation',
-    description: 'Use when Dan asks to generate an image. Show it in the current Chat reply or open it in the active voice workspace.',
+    description: 'Generate an image using Dan’s Codex subscription. Show it in the current Chat reply or open it in the active voice workspace.',
     inputSchema,
     sensitive: true,
     async execute(input, request, requestSignal) {
@@ -76,11 +150,47 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
       const timeoutController = new AbortController();
       const timeout = setTimeout(() => timeoutController.abort(), timeoutMs);
       const signal = AbortSignal.any([requestSignal, timeoutController.signal]);
+      let accepted: InvocationAccepted | undefined;
+      let runnerFinished = false;
       let saved = false;
       try {
-        const image = await options.generator.generate(input.prompt, signal);
+        const selected = await options.selectModel().catch(() => {
+          throw new ToolFailure('Could not read the image prompt model setting.');
+        });
         signal.throwIfAborted();
-        await options.artifacts.upload(upload.uploadKey, image.contentType, image.bytes, signal);
+        accepted = await options.runner.startCodexTool({
+          task: input.prompt,
+          model: selected.model,
+          ...(selected.reasoningEffort === 'none' ? {} : { reasoning: selected.reasoningEffort }),
+          artifactUploadKey: upload.uploadKey,
+        }, { signal });
+        const completed = await waitForJob(
+          options.runner,
+          accepted.invocationId,
+          signal,
+          Date.now() + timeoutMs,
+          wait,
+          pollEveryMs,
+        );
+        runnerFinished = true;
+        if (completed.status === 'failed') {
+          if (completed.error === 'Codex subscription sign-in required') {
+            throw new ToolFailure('Codex subscription sign-in required.');
+          }
+          if (completed.error === 'Codex usage limit reached') {
+            throw new ToolFailure('Codex usage limit reached.');
+          }
+          throw new ToolFailure('Codex image generation failed. Image delivery could not be confirmed.', { outcomeUnknown: true });
+        }
+        if (completed.status === 'cancelled') {
+          throw new ToolFailure('Image generation was cancelled. Image delivery could not be confirmed.', { outcomeUnknown: true });
+        }
+        if (completed.status !== 'completed') {
+          throw new ToolFailure('Codex could not confirm image generation.', { outcomeUnknown: true });
+        }
+        if (!validArtifactResult(completed.result, upload.artifactId)) {
+          throw new ToolFailure('Codex did not return a valid saved image artifact.', { outcomeUnknown: true });
+        }
         saved = true;
         const promptSummary = input.prompt.replace(/\s+/gu, ' ').trim();
         await options.workspaceItems?.record(ownerObjectId, {
@@ -121,22 +231,35 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
           if (error instanceof ToolFailure) throw error;
           throw new ToolFailure(`Image artifact ${upload.artifactId} was saved, but could not be displayed. Do not regenerate it.`, { outcomeUnknown: true });
         }
-        if (requestSignal.aborted) throw new ToolFailure('Image generation was cancelled.');
-        if (timeoutController.signal.aborted) throw new ToolFailure('Image generation timed out.');
+        if (requestSignal.aborted) throw new ToolFailure('Image generation was cancelled. Image delivery could not be confirmed.', { outcomeUnknown: true });
+        if (timeoutController.signal.aborted) throw new ToolFailure('Image generation timed out. Image delivery could not be confirmed.', { outcomeUnknown: true });
         if (error instanceof ToolFailure || error instanceof ToolRefusal) throw error;
-        request.log.warn({ reason: 'artifact_storage_failed' }, 'image_generation.failed');
-        throw new ToolFailure('Image generation failed while saving its artifact.');
+        request.log.warn({ reason: 'transport_failed' }, 'image_generation.failed');
+        throw new ToolFailure('Codex image generation could not be confirmed.', { outcomeUnknown: true });
       } finally {
         clearTimeout(timeout);
+        if (accepted) {
+          const cleanup = { signal: AbortSignal.timeout(5_000) };
+          if (!runnerFinished) {
+            try {
+              await options.runner.cancel(accepted.invocationId, cleanup);
+            } catch {
+              request.log.warn('codex.image_cancel_failed');
+            }
+          }
+          try {
+            await options.runner.deleteSession(accepted.sessionId, cleanup);
+          } catch {
+            request.log.warn('codex.image_session_cleanup_failed');
+          }
+        }
         options.artifacts.releaseUpload(upload.uploadKey);
       }
     },
   };
 }
 
-export function createImageGenerationModule(options: ImageGenerationOptions & {
-  readonly artifacts: WorkspaceArtifactStore;
-}): BackendModule {
+export function createImageGenerationModule(options: ImageGenerationOptions): BackendModule {
   return {
     id: 'image-generation',
     tools: [imageTool(options)],

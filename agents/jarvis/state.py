@@ -122,7 +122,7 @@ class ModelSettings:
         return self.mode != "present"
 
 
-DEFAULT_MODEL_SETTINGS = ModelSettings("gpt-5.6-luna", "none")
+DEFAULT_MODEL_SETTINGS = ModelSettings("gpt-6-luna", "none")
 
 
 @dataclass(slots=True)

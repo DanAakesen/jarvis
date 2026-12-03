@@ -57,6 +57,7 @@ export interface CodexToolRequest {
   task: string;
   artifactUploadKey: string;
   model?: string;
+  reasoning?: string;
 }
 export interface InvocationAccepted {
   invocationId: string;
@@ -136,6 +137,15 @@ function text(value: unknown, name: string): string {
   return value;
 }
 
+function codexReasoning(reasoning: unknown): string | undefined {
+  const selectedReasoning = option(reasoning, "reasoning", 32);
+  if (selectedReasoning !== undefined &&
+      !["minimal", "low", "medium", "high", "xhigh"].includes(selectedReasoning)) {
+    throw new TypeError("reasoning must be a supported Codex reasoning effort");
+  }
+  return selectedReasoning;
+}
+
 function codexToolRequest(tool: unknown, query: unknown, model: unknown, reasoning: unknown): JsonObject {
   if (tool !== "web_research" && tool !== "html_report") {
     throw new TypeError("tool must be web_research or html_report");
@@ -148,11 +158,7 @@ function codexToolRequest(tool: unknown, query: unknown, model: unknown, reasoni
   if (selectedModel === undefined || selectedModel === "gpt-6.1-sol") {
     throw new TypeError("model must be a supported ChatGPT Codex model");
   }
-  const selectedReasoning = option(reasoning, "reasoning", 32);
-  if (selectedReasoning !== undefined &&
-      !["minimal", "low", "medium", "high", "xhigh"].includes(selectedReasoning)) {
-    throw new TypeError("reasoning must be a supported Codex reasoning effort");
-  }
+  const selectedReasoning = codexReasoning(reasoning);
   return {
     agent: "codex", mode: "codex-tool", tool, query, model: selectedModel,
     ...(selectedReasoning === undefined ? {} : { reasoning: selectedReasoning }),
@@ -316,13 +322,15 @@ export class FoundryClient {
     if (task.length > 4096 || !/^[A-Za-z0-9_-]{43}$/u.test(requestOrTool.artifactUploadKey)) {
       throw new TypeError("Invalid Codex tool request");
     }
-    const imageModel = option(requestOrTool.model, "model", 100);
+    const promptModel = option(requestOrTool.model, "model", 100);
+    const reasoning = codexReasoning(requestOrTool.reasoning);
     const body = await this.runtimeRequest("codex-tool", "protocols/invocations", "POST", {
       agent: "codex",
       mode: "codex-tool",
       task,
       artifact_upload_key: requestOrTool.artifactUploadKey,
-      ...(imageModel === undefined ? {} : { model: imageModel }),
+      ...(promptModel === undefined ? {} : { model: promptModel }),
+      ...(reasoning === undefined ? {} : { reasoning }),
     }, undefined, typeof optionsOrQuery === "string" ? {} : optionsOrQuery);
     return this.accepted(body, "codex-tool", undefined, "codex");
   }

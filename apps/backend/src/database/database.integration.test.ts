@@ -1,4 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { defaultTiboResetWatch, type XWatch } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { createLogger } from '../logging.js';
 import { readFile } from 'node:fs/promises';
 import sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -10,6 +14,8 @@ import { createInboxIndexStore } from './inbox-index-store.js';
 import { createInboxOpsStore } from './inbox-ops-store.js';
 import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
+import { createXPostStore } from './x-post-store.js';
+import { createSettingsStore } from './settings-store.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { parsePiSituationState } from '../pi/situation.js';
@@ -54,6 +60,78 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('saves, reloads, pauses and removes X settings through the owner API using the production SQL constraints', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    const xReads = '0113_x_watch_reads.sql';
+    const batchFile = async (name: string) => pool.request().batch(await readFile(new URL(name, migrations), 'utf8'));
+    await batchFile(core);
+    await batchFile(xReads);
+    const config = loadConfig({});
+    const app = buildApp(config, createLogger({ logLevel: 'fatal' }), {
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      settingsStore: createSettingsStore(pool),
+    });
+    const headers = { authorization: 'Bearer a.b.c' };
+    const get = async (): Promise<XWatch[]> => {
+      const response = await app.inject({ method: 'GET', url: '/settings', headers });
+      expect(response.statusCode).toBe(200);
+      return response.json().settings.xWatchlist.watches;
+    };
+    const save = async (watches: XWatch[], expectedXWatches: XWatch[]) => (await app.inject({
+      method: 'PATCH', url: '/settings', headers, payload: { settings: { xWatchlist: { watches } }, expectedXWatches },
+    })).statusCode;
+    try {
+      expect(await get()).toEqual([defaultTiboResetWatch]);
+      const watches = Array.from({ length: 50 }, (_, index) => ({
+        ...defaultTiboResetWatch, id: 'watch-' + index, interest: 'Codex ' + 'pricing '.repeat(28) + 'launch day',
+      }));
+      expect(await save(watches, [defaultTiboResetWatch])).toBe(200);
+      expect(await get()).toEqual(watches);
+      const row = await pool.request().query('SELECT [key], CONVERT(int,DATALENGTH(value)) AS bytes FROM dbo.settings');
+      expect(row.recordset).toHaveLength(1);
+      expect(row.recordset[0].key).toBe('x_watchlist.watches');
+      expect(row.recordset[0].bytes).toBeGreaterThan(8000);
+      expect(await save([], [defaultTiboResetWatch])).toBe(409);
+      const paused = watches.map((watch, i) => i === 0 ? { ...watch, enabled: false } : watch);
+      expect(await save(paused, watches)).toBe(200);
+      expect(await get()).toEqual(paused);
+      expect(await save([], paused)).toBe(200);
+      expect(await get()).toEqual([]);
+    } finally {
+      await app.close();
+      await batchFile('down/' + xReads);
+      await batchFile('down/' + core);
+    }
+  });
+
+  it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
+    const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
+    await pool.request().batch(await readFile(migrationPath, 'utf8'));
+    const store = createSettingsStore(pool);
+    const events = createXPostStore(pool);
+    const notice = { id: '123', title: 'An X announcement', text: 'Content', createdAt: '2026-12-01T00:00:00Z', push: true, reset: false };
+    const at = new Date('2026-12-01T00:00:00Z');
+    await Promise.all([events.receive('123', ['alpha', 'beta'], at, notice), events.receive('123', ['alpha', 'beta'], at, notice)]);
+    await events.receive('124', ['alpha'], at, null);
+    await events.receive('123', ['alpha'], new Date('2026-11-30T23:59:59Z'), null);
+    const pending = await createXPostStore(pool).next();
+    expect(pending).toMatchObject({ day: '2026-12-01', waitMs: 0, notice: { id: '123', text: 'Content', push: true } });
+    await events.defer(pending!);
+    expect((await events.next())!.waitMs).toBeGreaterThan(0);
+    await events.receive('124', ['alpha'], at, { ...notice, id: '124', push: false });
+    const newer = (await events.next())!;
+    expect(newer).toMatchObject({ waitMs: 0, notice: { id: '124', push: false } });
+    await events.acknowledge(newer);
+    await events.acknowledge(pending!);
+    await events.receive('123', ['alpha', 'beta'], at, notice);
+    expect(await events.next()).toBeNull();
+    expect((await pool.request().query('SELECT COUNT(*) AS n FROM dbo.x_watch_reads WHERE pending_notice IS NOT NULL')).recordset[0].n).toBe(0);
+    expect(await store.readXUsage!('2026-12')).toEqual([
+      { id: 'alpha', postReads: 2, estimatedUsd: 0.0075 },
+      { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
+    ]);
+  });
   it('serializes concurrent backend replicas and applies the same migration exactly once', async () => {
     const other = new sql.ConnectionPool({ ...configuration, database });
     try {

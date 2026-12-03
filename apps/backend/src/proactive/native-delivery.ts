@@ -1,3 +1,5 @@
+import type { AutomaticReminderReceipts } from '../database/automatic-reminder-receipts.js';
+import { sendAutomaticReminders } from './automatic-reminder-delivery.js';
 import type { ApprovalNotificationPushResult, ApprovalNotificationServices } from '../push/approval-notifications.js';
 import type {
   OwnerReminderDeliveryStore,
@@ -180,6 +182,7 @@ export function createNativeProactiveDelivery(
   services: Pick<ApprovalNotificationServices, 'store' | 'sender'>,
   now: () => Date,
   ownerDeliveries?: OwnerReminderDeliveryStore,
+  automaticReceipts?: AutomaticReminderReceipts,
 ) {
   return {
     async hasRecipients(): Promise<boolean> { return (await services.store.list(owner)).length > 0; },
@@ -212,6 +215,10 @@ export function createNativeProactiveDelivery(
             statusCode: null,
           };
         }
+      }
+      if (request.automaticOccurrences?.length) {
+        if (!automaticReceipts) throw new Error('Automatic reminder receipts unavailable');
+        return sendAutomaticReminders(owner, services, automaticReceipts, request, request.automaticOccurrences, now(), signal);
       }
       const registrations = await services.store.list(owner);
       if (!registrations.length) return undefined; // Web Push remains the fallback when no native device is registered.

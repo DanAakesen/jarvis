@@ -92,6 +92,7 @@ async function setup(options: {
   await ticker.start();
   return {
     ticker,
+    proactive,
     ownerReminders,
     schedule,
     pushes,
@@ -107,6 +108,8 @@ describe('owner reminder ticker delivery boundary', () => {
     try {
       await fixture.ticker.tick();
       expect(fixture.send).toHaveBeenCalledTimes(1);
+      const findings = await fixture.proactive.items.list('all', 10, fixture.schedule.fireAt);
+      expect(findings[0]?.evidence[0]?.task).toMatchObject({path:'Personal/Tasks.md',version:expect.any(String)});
       expect(fixture.pushes[0]).toMatchObject({
         kind: 'owner_reminder',
         ownerRequested: true,
@@ -212,6 +215,9 @@ describe('owner reminder ticker delivery boundary', () => {
         sendAttempts: 0,
       });
       expect(noRecipient.send).not.toHaveBeenCalled();
+      expect(await noRecipient.ownerReminders.hasTaskReminderNear(
+        noRecipient.schedule.taskIdentity, noRecipient.schedule.fireAt, 5 * 60_000,
+      )).toBe(true);
     } finally {
       await noRecipient.ticker.stop();
     }

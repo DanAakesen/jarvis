@@ -16,6 +16,8 @@ const approvalCategory = 'jarvis.approval';
 const privateApprovalCategory = 'jarvis.approval.private';
 
 export interface ApprovalNotificationPushResult {
+  /** False only when the sender knows no request reached the transport. */
+  submitted?: false;
   accepted: boolean;
   invalidToken: boolean;
   retryable?: boolean;
@@ -146,7 +148,7 @@ export async function createApprovalNotificationSender(
         const abort = () => { finish(); };
         const timeout = setTimeout(abort, 5000);
         signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) return finish();
+        if (signal.aborted) return finish({ accepted: false, invalidToken: false, retryable: true, submitted: false });
         try {
           session = open(authority);
           session.on('error', abort);

@@ -2,7 +2,7 @@
 
 ## Purpose and users
 
-Jarvis is Dan's personal assistant and a way to run the Jarvis project itself. It is single-user, works in Danish and English, and reaches the same conversation and tools from Chat and Voice. iPhone, Watch, CarPlay and web are different surfaces, not separate assistants. Documentation and default UI copy are English.
+Jarvis is Dan's personal assistant and a way to run the Jarvis project. It is single-user, works in Danish and English, and uses the same conversation and tools across Chat and Voice. iPhone, Watch, CarPlay, web and Windows are clients, not separate assistants. Documentation and default UI copy are English.
 
 ## North star
 
@@ -25,29 +25,36 @@ Dan, 21 November 2026 (excerpt; tracked in [#2012](https://github.com/DanAakesen
 
 ### Chat and Voice parity
 
-- Keep an unsent text draft across iPhone and Windows and clear the submitted revision when the message is accepted. Keep one ongoing conversation across Chat and Voice, including through future compaction. Returning to Chat must show the accepted turn or its saved reply without sending it again. Answer “Where am I?” from a fresh precise iPhone fix, with a street address when available and coordinates otherwise. Keep the same PI tool dispatcher, owner identity and stored evidence. Voice should sound like Jarvis, understand the entire spoken request and handle interruption, silence and reconnect. Typing in Chat while Voice works queues one request and gets one reply.
-- Chat can follow the active Voice exchange, show when it is listening, thinking or speaking, and let Dan scroll back without yanking him to the bottom. Use Apple Maps on iPhone for nearby places, route estimates and departure times with a chosen buffer. For a nearby business, show a local match or say none was found. Use the precise iPhone position unless Dan supplies a starting address. Search locally first and widen only for an explicit nearest-business request. If no starting location is available, ask for an address. Let Dan select an ambiguous place and open Directions. Show a chart, map or note on screen when easier to see than hear; do not force a web handoff on iPhone.
+- Keep one Chat and Voice conversation, PI dispatcher and owner identity through reconnect and future compaction. Reopen accepted turns without resending. Share the iPhone and Windows text draft and clear only the submitted revision when accepted. Windows turns stay with their originating app and tab, regardless of focus. Voice treats the tab as shared context only when Dan shares it explicitly.
+- Voice should sound like Jarvis, understand the whole request and handle interruption, silence and reconnect. Typing during Voice queues one request. Chat shows live Voice state without pulling a reader away from earlier messages.
+- Answer “Where am I?” from a fresh iPhone fix: street address if available, coordinates otherwise. Apple Maps uses the precise position or a supplied start address for places, route estimates and buffered departure times. Ask for an address if no origin is available. Search locally first and widen only for explicit nearest-business requests. Report no match, let Dan choose an ambiguous place, and offer Directions. Show useful visuals natively on iPhone.
 - Explain failures in one plain sentence shared by Chat and Voice. A stop, stale history refresh, or a working reply with a failed tool is not a failed send. If an action finished but the reply did not, show or say the recorded receipt. Say to check before retrying only when the action may already have happened.
 - Push replies open the exact stored message on iPhone or Watch. An accepted reminder schedule is not proof of device delivery. Show what actually happened.
 
 ### Tools
 
+- Generate images in Chat and Voice using Dan’s Codex subscription. Report failures directly and preserve the private image in the originating conversation when generation succeeds.
+
 - Dan can inspect Foundry agents and model deployments, edit instructions or an agent model in a new version, and select the serving version from Chat or Voice. Preserve the protected backend tool contract.
 - Ordinary Chat and Voice use PI. `find_tools` and `call_tool` reach Jarvis tools and `gh_`/`az_` operations through the same MCP connection. Native harness work runs in Foundry; durable code changes use Factory workers. GPT-Live handles voice, not a second tool engine.
-- Find the right tool from ordinary Danish or English requests, including the daily core on the first search. Retrieve supported results and distinguish empty, stale, partial and unavailable data. Return paging and write receipts intact; never say a write happened without evidence.
+- Discover daily-core tools on the first search in Danish or English. Distinguish empty, stale, partial and unavailable data. Preserve paging and receipts; report a write only with evidence.
 - Use model judgement for routing and answers. Keep deterministic checks where the exact result matters: access boundaries, identity, persistence, idempotency and receipts. The PI approval exception is DELETE; do not create an app-wide policy change from that product rule.
 
 ### Software Factory — task view
+
+Use GPT-6.2 Sol by default for new coding tasks. Dan can explicitly select GPT-6.2 Astra for an individual task, including from Chat or Voice.
 
 Show actual issues, PRs, worker state and releases, and surface what needs Dan's attention. From Chat or Voice, Dan can ask about the project, start work in an identified project, and follow or steer an existing worker. A coding change is not delivered just because a worker stopped: show the real PR/check/release state.
 
 ### Usage and Status
 
+People and topics on X are global settings. Each person needs a handle and a description of what matters. Topics use the description alone. Dan chooses Inbox delivery or Inbox plus a phone notification per entry.
+
 Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must show configured Foundry services and the runner as working between uses. Keep a reported failure visible until recovery, show when a status read fails, and retain the check times and maintenance evidence.
 
 ### Notes
 
-Pinned notes and tasks, pin order, recently opened notes and list sorting follow the owner across iPhone and Windows. The Vault is the source of truth. Find and read a note by title or content in Chat or Voice. A saved note should appear on the relevant first page, even with only a title. The editor, list, graph, pins and reader use the same leading H1 or readable filename. Show the headline once, preserve links and explicit aliases, and do not overwrite a stale draft silently. Editing the title does not rename or move the file; an explicit folder move saves with the draft. A missing note can still be unpinned by path. See [PLAN.md](PLAN.md) for device results.
+The Vault owns notes. Chat and Voice find them by title or content. List saved notes on the relevant first page, including title-only notes. Show the same H1 or readable filename once across surfaces. Preserve links, aliases and stale drafts. Title edits do not move files; an explicit move saves with the draft. Pins, their order, recents and list sorting follow the owner across iPhone and Windows. Missing notes can still be unpinned by path.
 
 ### Tasks
 
@@ -59,7 +66,7 @@ Browse and edit the primary Google Calendar used by Home, Chat and Voice. Schedu
 
 ### Appearance
 
-iPhone and Windows share one owner Appearance profile. It includes the display mode, orb and icon preset, accent colours, surface and card overrides, Card glow, Gradient, Frost, Glass, opening screen and background motion. An edit on either client applies to the other when it syncs. The paired Watch picks up the saved settings when it connects. An iPhone orb theme pairs its icon with a primary colour. All dashboard cards share a glow colour, and individual cards can override their base tint.
+iPhone and Windows share the owner Appearance profile: display mode, orb/icon, accents, surface and card overrides, shared finish, opening screen and motion. The paired Watch picks up saved settings when it connects. See [the style guide](docs/ui/style-guide.md#3-glass-and-surfaces) for the native finish.
 
 ### Workouts
 
@@ -108,7 +115,7 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 
 - **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions.
 - **One path.** Build the new path, test it, then delete the old path as an explicit last phase. No fallback, parallel compatibility path or shim. A short deliberate break during cutover is acceptable only when called out.
-- **No unapproved cost.** Work locally; no new cloud sandboxes without approval. No live or paid tests (`measure_pi`, model/provider smoke, Foundry probes or paid benchmarks) without Dan approving the exact command. Do not add cost without his approval. Workers use `gpt-6.2-sol` at the highest reasoning effort.
+- **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests. Workers use `gpt-6.2-sol` at the highest reasoning effort.
 - **Few, substantial issues and PRs.** Open a PR only when ready for review. Independent exact-head review and green exact-head CI are required; High findings block, Mediums become fixes or follow-ups.
 - **Use Astra for real decisions.** Astra's advice file, `CopilotAndCodex.md`, exists only on Dan's machine. Never commit it.
 - **Ask for a device test after delivery.** State the build and exactly what to test in daily-core order. Do not ask for a retest during an in-flight fix. Lead with the answer and keep replies short; put a legend on diagrams.

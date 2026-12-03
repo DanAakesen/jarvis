@@ -322,7 +322,9 @@ export function createOwnerReminderStore(
         .query<{ present: number }>(`SELECT TOP (1) 1 AS present FROM dbo.owner_reminder_schedules
           WHERE owner_object_id = @owner AND task_identity = @identity AND (
             (state IN (N'scheduled', N'sending', N'retrying') AND fire_at BETWEEN @start AND @end) OR
-            (last_delivery = N'provider_accepted' AND last_fire_at BETWEEN @start AND @end)
+            (last_fire_at BETWEEN @start AND @end AND (last_delivery = N'provider_accepted' OR EXISTS (
+              SELECT 1 FROM dbo.messages m WHERE m.role = N'jarvis' AND
+                m.source_item_id = N'task-reminder:' + LOWER(CONVERT(nvarchar(36), dbo.owner_reminder_schedules.item_id)))))
           );`);
       return recordset.length > 0;
     },

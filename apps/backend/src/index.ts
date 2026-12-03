@@ -63,7 +63,7 @@ import {
   normalizeFoundryProjectEndpoint,
 } from './voice/live-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
-import { createArmModelCatalogueReader, fallbackModelCatalogue } from './core/model-catalog.js';
+import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel } from './core/model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
 import { createArmModelDeploymentClient, createModelDeploymentWorkflow } from './core/model-deployments.js';
 import { createSleepModule } from './operations/sleep.js';
@@ -130,6 +130,9 @@ import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain } from './pi/brain/runner.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
+import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
+import { createXPostStore } from './database/x-post-store.js';
+import { createXDeliveryWorker, createXWatchDelivery } from './proactive/x-watch-delivery.js';
 import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
@@ -173,7 +176,6 @@ import { createAzureWatchTranscriber } from './voice/watch-transcription.js';
 import { createVoiceCredentialCache } from './voice/credential-cache.js';
 import { createWatchCredentialStore, WatchCredentials } from './auth/watch-credential.js';
 import { createAwayModeStore } from './database/away-mode-store.js';
-import { createOpenAIImageGenerator } from './core/openai-images.js';
 import { createImageGenerationModule } from './core/image-generation.js';
 import { WorkspaceArtifactStore } from './database/workspace-artifact-store.js';
 import { attachmentRetentionDays, ConversationAttachmentStore } from './database/conversation-attachment-store.js';
@@ -206,6 +208,7 @@ import {
 } from './push/approval-notifications.js';
 import { createReplyNotificationWorker } from './push/reply-notifications.js';
 import { registerPushRoutes } from './push/routes.js';
+import { createAutomaticReminderReceipts } from './database/automatic-reminder-receipts.js';
 import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushSender } from './proactive/push-delivery.js';
 import { composeHealth } from './health/composition.js';
@@ -606,9 +609,10 @@ try {
   const piAuth = createPiAuth(config.auth.tenantId, config.pi?.mcpSecret);
   const piRegistry = createPiTurnRegistry();
   const piStore = database ? createPiStore(database.pool) : undefined;
+  let announceSharedMessage: () => void = () => {};
   const proactiveStore = config.proactiveEnabled || config.pi
     ? database
-      ? createProactiveStore(database.pool, config.auth.ownerObjectId)
+      ? createProactiveStore(database.pool, config.auth.ownerObjectId, () => announceSharedMessage())
       : createMemoryProactiveStore(config.auth.ownerObjectId)
     : undefined;
   let piSources: readonly ProactiveSource[] = [];
@@ -684,11 +688,15 @@ try {
       ...(usageStore ? { usageStore } : {}),
     })
     : undefined;
+  let triggerTaskReminderPlanning = () => {
+    logger.info({ runId: null, durationMs: 0, reason: 'vault_push_planner_unconfigured' }, 'proactive.reminder_plan');
+  };
   const notesPreferencesStore = database ? createNotesPreferencesStore(database.pool) : undefined;
   const vaultModule = memoryStore && vaultIndexStore && vaultClient
     ? createVaultModule({
       client: vaultClient,
       indexStore: vaultIndexStore,
+      onTaskWrite: () => triggerTaskReminderPlanning(),
       memoryStore,
       apiMemoryStore: memoryStore,
       ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
@@ -703,7 +711,7 @@ try {
           },
           selectModel: async () => {
             const catalogue = await modelCatalogue.read();
-            const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+            const selected = chooseApprovalModel(catalogue, routineModel);
             return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
@@ -777,7 +785,7 @@ try {
               },
               selectModel: async () => {
                 const catalogue = await modelCatalogue.read();
-                const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+                const selected = chooseApprovalModel(catalogue, routineModel);
                 return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
               },
               recordUsage: async (usage) => {
@@ -1054,7 +1062,7 @@ try {
         },
         selectModel: async () => {
           const catalogue = await modelCatalogue.read();
-          return chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+          return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: (usage) => usageStore.recordFoundryUsage!(usage),
       }),
@@ -1077,10 +1085,6 @@ try {
     onStatusError: (error) => logger.warn(safeErrorFields(error), 'pc_bridge.status_update_failed'),
   });
   const frameStore = new FrameStore();
-  let vaultPushReminderHandler = () => {
-    logger.info({ runId: null, durationMs: 0, reason: 'vault_push_planner_unconfigured' },
-      'proactive.reminder_plan');
-  };
   let vaultWatchRefreshHandler = () => {};
   const githubWebhookModule = createGithubWebhookModule({
     deliveryStore: webhookDeliveryStore,
@@ -1115,7 +1119,7 @@ try {
           });
         }
         try {
-          vaultPushReminderHandler();
+          triggerTaskReminderPlanning();
           vaultWatchRefreshHandler();
         } catch {
           logger.warn({ runId: null, reason: 'vault_push_trigger_failed' }, 'proactive.reminder_plan');
@@ -1132,14 +1136,10 @@ try {
     store: phoneSessionStore ?? null,
   });
   const browserAgentModule = browserAgent ? createBrowserAgentModule(browserAgent) : undefined;
-  const imageSecrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
-  const imageGenerationModule = workspaceArtifacts && imageSecrets
+  const imageGenerationModule = workspaceArtifacts && settingsStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createImageGenerationModule({
-      generator: createOpenAIImageGenerator({
-        model: config.imageModel,
-        getApiKey: async signal => (await imageSecrets.getSecret(config.openaiImageSecretName, { abortSignal: signal })).value,
-        logger,
-      }),
+      runner: clientFor(config.foundryRunnerAgentName),
+      selectModel: async () => (await readSettings(settingsStore, await modelCatalogue.read())).roles.image,
       artifacts: workspaceArtifacts,
       ...(workspaceItemsStore ? { workspaceItems: workspaceItemsStore } : {}),
     })
@@ -1198,13 +1198,12 @@ try {
   // The PI brain: its own tools (message to Dan, notes in PI's corner of the vault, an inbox trail line), its Proactive switch and its
   // status. The brain itself is built when the event queue exists (registerProactive below); it needs the vault for its decision log.
   const piArea = vaultClient ? createPiArea({ vault: vaultClient }) : undefined;
-  let announceBrainMessage: () => void = () => {};
   let brainHandle: Brain | undefined;
   const chatDelivery = conversationStore
     ? createBrainComms({
       conversations: conversationStore, ownerObjectId: config.auth.ownerObjectId,
       pushEnabled: notifyReply !== undefined,
-      push: (message) => notifyReply?.(message), announce: () => announceBrainMessage(), now: () => new Date(),
+      push: (message) => notifyReply?.(message), announce: () => announceSharedMessage(), now: () => new Date(),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: free-text notes in PI's corner of the vault, woken by the same ticker, listed and stopped from chat.
@@ -1324,7 +1323,7 @@ try {
           },
           selectModel: async () => {
             const catalogue = await modelCatalogue.read();
-            const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+            const selected = chooseApprovalModel(catalogue, routineModel);
             return selected ? { ...selected, maxCompletionTokens: Math.max(selected.maxCompletionTokens, 1024) } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
@@ -1684,7 +1683,7 @@ try {
     ...(ownerInteractions ? { ownerInteractions } : {}),
     ...(phoneSessionStore ? { phoneSessionStore } : {}),
   });
-  announceBrainMessage = () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' });
+  announceSharedMessage = () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' });
   registerPushRoutes(app, config.pushEnabled, () => ({
     store: createPushStore(database!.pool),
     ...(proactiveStore ? {
@@ -1702,6 +1701,7 @@ try {
       approvalNotifications,
       () => new Date(),
       ownerReminderStore,
+      database ? createAutomaticReminderReceipts(database.pool, config.auth.ownerObjectId) : undefined,
     )
     : undefined;
   const alertPushSender = alertPushStore && config.staticWebAppOrigin
@@ -1727,7 +1727,7 @@ try {
         },
         selectModel: async () => {
           const catalogue = await modelCatalogue.read();
-          const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+          const selected = chooseApprovalModel(catalogue, routineModel);
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
         recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
@@ -1764,6 +1764,34 @@ try {
       });
     })()
     : undefined;
+  if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && database) {
+    const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
+    const posts = createXPostStore(database.pool);
+    const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal) => {
+      // Replays reuse the same chat message and native notification outbox receipt.
+      await chatDelivery.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+    }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
+    const stream = createTiboResetStream({
+      getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
+      receive: async (postId, watchIds, receivedAt, notice) => {
+        await posts.receive(postId, watchIds, receivedAt, notice);
+        if (notice) delivery.wake();
+      },
+      token: async signal => {
+        const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
+        if (local) return local;
+        try { return (await secrets?.getSecret('x-tibo-stream-bearer-token', { abortSignal: signal }))?.value; }
+        catch (error) {
+          if ((error as { statusCode?: number }).statusCode === 404) return undefined;
+          throw error;
+        }
+      },
+      log: state => logger.info({ state }, 'proactive.tibo_stream'),
+    });
+    const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
+    app.addHook('onReady', async () => { delivery.start(); if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) stream.start(); });
+    app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); });
+  }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
   if (credential && chatDelivery && config.proactiveEnabled && billingSubscription && billingGroup) {
@@ -1806,7 +1834,7 @@ try {
     ...(usageStore ? { usageStore } : {}),
     ...(taskStore ? { taskStore } : {}),
     ...(conversationStore ? { conversationStore } : {}),
-    registerVaultPushHandler: (handler: () => void) => { vaultPushReminderHandler = handler; },
+    registerVaultPushHandler: (handler: () => void) => { triggerTaskReminderPlanning = handler; },
     eventsEnabled: config.proactiveEventsEnabled,
     ...(alertActivityStore ? { nowCardFeed: alertActivityStore } : {}),
     registerEventSink: (sink: ProactiveEventSink) => { proactiveEventSink = sink; },
@@ -1852,7 +1880,7 @@ try {
         },
         selectModel: async () => {
           const catalogue = await modelCatalogue.read();
-          return chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+          return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: usage => usageStore.recordFoundryUsage!(usage),
       }),

@@ -1,4 +1,6 @@
 import type { FastifyInstance } from 'fastify';
+import { defaultTiboResetWatch, normalizeXWatches, type XWatch, type XWatchlist } from '@jarvis/contracts';
+import { canMatchXInterest } from '../proactive/x-watch-interest.js';
 import { defaultAwayModeState, presenceModes } from './away-mode.js';
 import { JARVIS_REPOSITORY, projectContext } from '../factory/project-context.js';
 import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from './capability-instructions.js';
@@ -26,6 +28,7 @@ export interface RoleModelSettings {
 const materialControls = ['gradient', 'frost', 'glass'] as const;
 
 export interface Settings {
+  xWatchlist: XWatchlist;
   identity: {
     description: string;
   };
@@ -105,14 +108,18 @@ type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance): Promise<void>;
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[]): Promise<void>;
+  readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
+
+export class XWatchlistConflict extends Error {}
 
 export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>): void {
   app.nowEventHub.publish({ type: 'settings_changed' });
 }
 
 export const defaultSettings: Settings = {
+  xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
   identity: { description: '' },
   presentation: { showWork: true },
   homeBrief: {
@@ -144,8 +151,8 @@ export const defaultSettings: Settings = {
     automaticCapture: true,
   },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
-  codex: { model: 'default', reasoning: 'default' },
-  copilot: { model: 'default' },
+  codex: { model: defaultRoleModels.codex, reasoning: 'default' },
+  copilot: { model: defaultRoleModels.copilot },
   roles: Object.fromEntries(modelRoles.map((role) => [role, {
     model: defaultRoleModels[role],
     reasoningEffort: 'none',
@@ -186,7 +193,10 @@ export const settingsOptions = {
   projectPolicies: ['deliver_pr', 'complete_without_deployment'],
 } as const;
 
+export const xWatchlistStoreKey = 'x_watchlist.watches';
+
 const settingKeys = {
+  xWatchlist: { watches: xWatchlistStoreKey },
   identity: { description: 'identity.description' },
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
@@ -295,6 +305,7 @@ function validSetting(
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
 ): boolean {
   if (area === 'identity') return key === 'description' && validInstruction(value);
+  if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
     if (key === 'maxVisibleLines') return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 6;
@@ -463,11 +474,16 @@ const settingsPatchSchema = {
   additionalProperties: true,
   properties: {
     initializeAppearance: { type: 'object', minProperties: 1, additionalProperties: false, properties: legacyAppearanceFields },
+    expectedXWatches: { type: 'array', maxItems: 50 },
     settings: {
       type: 'object',
       minProperties: 1,
       additionalProperties: true,
       properties: {
+        xWatchlist: {
+          type: 'object', minProperties: 1, additionalProperties: false,
+          properties: { watches: { type: 'array', maxItems: 50 } },
+        },
         identity: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: { description: { type: 'string', maxLength: 2_000 } },
@@ -784,12 +800,6 @@ function isSettingsPatch(
 
 function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fallbackModelCatalogue()): Settings {
   const merged = structuredClone(defaultSettings);
-  // Prepare the new default without advertising an undeployed model. Preserve
-  // the previous chat default before provisioning or when ARM is unavailable.
-  const chatModels = modelsForRole(catalogue, 'chat');
-  if (!chatModels.includes(merged.roles.chat.model) && chatModels.includes('gpt-5.6-luna')) {
-    merged.roles.chat.model = 'gpt-5.6-luna';
-  }
   for (const area of Object.keys(settingKeys).filter((key) => key !== 'roles') as Exclude<keyof Settings, 'roles'>[]) {
     const values = stored[area];
     if (!values || typeof values !== 'object') continue;
@@ -821,13 +831,12 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
             : {};
     const saved = stored.roles?.[role];
     const model = saved?.model ?? legacy.model ?? merged.roles[role].model;
-    const supported = modelsForRole(catalogue, role).includes(model);
     const effort = saved?.reasoningEffort ?? legacy.reasoningEffort ?? 'none';
+    const supported = reasoningForModel(catalogue, role, model);
+    const knownEfforts = supported.length ? supported : reasoningEfforts;
     merged.roles[role] = {
-      model: supported ? model : merged.roles[role].model,
-      reasoningEffort: supported && isRoleModelSupported(catalogue, role, model, effort)
-        ? effort as ReasoningEffort
-        : 'none',
+      model,
+      reasoningEffort: (knownEfforts as readonly string[]).includes(effort) ? effort as ReasoningEffort : 'none',
     };
   }
   merged.jarvis = {
@@ -855,7 +864,9 @@ function parseStoredValues(
         if (persisted === undefined) continue;
         let value: unknown;
         try { value = JSON.parse(String(persisted)); } catch { continue; }
-        if (validSetting(area, key, value, catalogue)) (stored[area] ??= {})[key] = value;
+        const assignedModel = (area === 'jarvis' || area === 'codex' || area === 'copilot') && key === 'model' &&
+          typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value);
+        if (assignedModel || validSetting(area, key, value, catalogue)) (stored[area] ??= {})[key] = value;
       } else {
         const instructions: Record<string, string> = {};
         for (const [mode, nestedStoreKey] of Object.entries(storeKey as Record<string, string>)) {
@@ -878,7 +889,8 @@ function parseStoredValues(
     let effort: unknown;
     try { model = modelValue === undefined ? undefined : JSON.parse(String(modelValue)); } catch { /* Ignore invalid persisted values. */ }
     try { effort = effortValue === undefined ? undefined : JSON.parse(String(effortValue)); } catch { /* Ignore invalid persisted values. */ }
-    if (typeof model === 'string' && modelsForRole(catalogue, role).includes(model)) {
+    // A temporarily missing deployment must keep its assigned role until the owner changes it.
+    if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(model)) {
       (storedRoles[role] ??= {}).model = model;
     }
     if (typeof effort === 'string' && (reasoningEfforts as readonly string[]).includes(effort)) {
@@ -964,8 +976,26 @@ export function validateSettingsPatch(
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
   current: Settings = mergeSettings({}, catalogue),
 ): SettingsPatch | null {
+  // Older clients send "default" to reset a coding model. Resolve it before validating and persisting.
+  for (const role of ['codex', 'copilot'] as const) {
+    if (!isObject(value)) break;
+    const legacy = value[role];
+    if (isObject(legacy) && legacy.model === 'default') {
+      value = { ...value, [role]: { ...legacy, model: defaultRoleModels[role] } };
+    }
+    if (!isObject(value) || !isObject(value.roles)) continue;
+    const selected = value.roles[role];
+    if (isObject(selected) && selected.model === 'default') {
+      value = { ...value, roles: { ...value.roles, [role]: { ...selected, model: defaultRoleModels[role] } } };
+    }
+  }
   if (!isSettingsPatch(value, catalogue, current)) return null;
   const patch = withRoleSettings(value);
+  if (patch.xWatchlist?.watches) {
+    const watches = normalizeXWatches(patch.xWatchlist.watches);
+    if (!watches || watches.some(watch => !canMatchXInterest(watch.interest))) return null;
+    patch.xWatchlist = { watches };
+  }
   return isSettingsPatch(patch, catalogue, current) ? patch : null;
 }
 
@@ -1062,6 +1092,15 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     if (!isModelCatalogue(catalogue)) throw new Error('Foundry model catalogue was invalid');
     reply.header('Cache-Control', 'private, max-age=300');
     return catalogue;
+  });
+
+  app.get('/settings/x-usage', async (request, reply) => {
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.settingsStore?.readXUsage) return reply.code(503).send({ error: 'Usage unavailable' });
+    const month = new Date().toISOString().slice(0, 7);
+    return { month, watches: await app.settingsStore.readXUsage(month) };
   });
 
   app.get('/settings/appearance', async (request, reply) => {
@@ -1208,6 +1247,17 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     preValidation: async (request, reply) => {
       const body = request.body as { settings?: { appearance?: Record<string, unknown> }; initializeAppearance?: Record<string, unknown> } | undefined;
       const initial = body?.initializeAppearance;
+      const raw = request.body as { settings?: { xWatchlist?: unknown }; expectedXWatches?: unknown } | undefined;
+      if (raw?.settings?.xWatchlist !== undefined || raw?.expectedXWatches !== undefined) {
+        const area = raw.settings?.xWatchlist;
+        const watches = isObject(area) && Object.keys(area).length === 1 ? normalizeXWatches(area.watches) : null;
+        if (!watches || (raw.expectedXWatches !== undefined && !normalizeXWatches(raw.expectedXWatches))) {
+          return reply.code(400).send({ error: 'Enter a valid X handle for each person and describe what to look for.' });
+        }
+        if (watches.some(watch => !canMatchXInterest(watch.interest))) {
+          return reply.code(400).send({ error: 'Include a specific subject or phrase in what Jarvis should look for.' });
+        }
+      }
       if (initial !== undefined && (!initial || typeof initial !== 'object' || Array.isArray(initial) ||
           Object.keys(initial).some(key => !Object.hasOwn(legacyAppearanceFields, key)))) {
         return reply.code(400).send({ error: 'Invalid initial appearance' });
@@ -1271,14 +1321,19 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       return reply.code(403).send({ error: 'Forbidden' });
     }
     if (!app.settingsStore) return reply.code(503).send({ error: 'Settings unavailable' });
-    const body = request.body as { settings?: unknown; initializeAppearance?: LegacyAppearance };
+    const body = request.body as { settings?: unknown; initializeAppearance?: LegacyAppearance; expectedXWatches?: XWatch[] };
     const catalogue = await app.modelCatalogue.read();
     const current = await readSettings(app.settingsStore, catalogue);
     const patch = body.settings === undefined && body.initializeAppearance ? {} : validateSettingsPatch(body.settings, catalogue, current);
     if (!patch) return reply.code(400).send({ error: 'Invalid setting value' });
     const embeddingModelChanged = patch.roles?.embedding?.model !== undefined &&
       patch.roles.embedding.model !== current.roles.embedding.model;
-    await app.settingsStore.write(patch, body.initializeAppearance);
+    try {
+      await app.settingsStore.write(patch, body.initializeAppearance, normalizeXWatches(body.expectedXWatches) ?? undefined);
+    } catch (error) {
+      if (error instanceof XWatchlistConflict) return reply.code(409).send({ error: 'Your X settings changed on another device. Refresh and try again.' });
+      throw error;
+    }
     publishSettingsChanged(app);
     if (embeddingModelChanged) await app.onEmbeddingModelChanged?.(app.backgroundJobs);
     const credentials = await app.credentialStatusStore?.list() ?? [];

@@ -69,9 +69,9 @@ export function createBrainComms(options: BrainCommsOptions) {
       throw new BrainCommsRefusal(`The message is longer than ${MAX_BRAIN_MESSAGE_CHARACTERS} characters. Say less. Nothing was sent.`);
     }
     if (shouldRedact(text)) throw new BrainCommsRefusal('Secrets and credentials are never sent. Nothing was sent.');
-    // Billing is an owner-requested report. Late-posted charges must not produce a second push for the day.
-    const scheduledCost = /^azure-cost:\d{4}-\d{2}-\d{2}$/u.test(run.runId);
-    const textHash = hash(scheduledCost ? run.runId : text);
+    // Owner subscriptions have stable event IDs. A replay or updated wording must reuse the receipt.
+    const subscription = /^(?:azure-cost:\d{4}-\d{2}-\d{2}|tibo-reset:[1-9]\d{0,19})$/u.test(run.runId);
+    const textHash = hash(subscription ? run.runId : text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',
@@ -114,7 +114,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         }),
         at,
         dayStart: copenhagenDayStart(at),
-        maxMessages: scheduledCost ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
+        maxMessages: subscription ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
       }).catch((error: unknown) => { throw storeRefusal(error) ?? error; });
       if (atomic.status === 'daily_limit') {
         throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`);

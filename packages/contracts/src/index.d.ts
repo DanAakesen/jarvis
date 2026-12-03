@@ -1,5 +1,17 @@
 import type { ZodType } from 'zod';
 
+export interface XWatch {
+  id: string;
+  handle: string | null;
+  interest: string;
+  delivery: 'inbox' | 'push';
+  enabled: boolean;
+}
+export interface XWatchlist { watches: XWatch[] }
+export const defaultTiboResetWatch: Readonly<XWatch>;
+export function normalizeXWatchHandle(input: string): string | null;
+export function normalizeXWatches(value: unknown): XWatch[] | null;
+
 export declare const appearanceSurfaceKeys: readonly ['surface-page', 'surface-card', 'surface-control', 'surface-selected', 'surface-field', 'surface-next', 'surface-activity', 'surface-schedule', 'surface-training', 'surface-steps', 'surface-sleep', 'surface-nutrition', 'surface-calendar', 'surface-agenda'];
 export type AppearanceAppIcon = 'orange' | 'red' | 'teal' | 'violet';
 export declare const appearanceOrbPresets: readonly { readonly id: AppearanceAppIcon; readonly label: string; readonly primary: string }[];
@@ -179,7 +191,7 @@ export interface PresenceState {
 export const presenceUpdateSchema: Readonly<Record<string, unknown>>;
 export const presenceStateSchema: Readonly<Record<string, unknown>>;
 export function isPresenceState(value: unknown): value is PresenceState;
-export const modelRoles: readonly ['chat', 'vision', 'research', 'voice', 'embedding', 'codex', 'copilot'];
+export const modelRoles: readonly ['chat', 'vision', 'research', 'image', 'voice', 'embedding', 'codex', 'copilot'];
 export type ModelRole = typeof modelRoles[number];
 export const reasoningEfforts: readonly ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 export type ReasoningEffort = typeof reasoningEfforts[number];

@@ -46,6 +46,7 @@ export interface ConversationAgentInput {
   /** Set by the voice relay on the PI engine: the reply is spoken aloud, so the agent keeps it short and plain. */
   readonly channel?: 'voice';
   readonly voiceSurface?: 'carplay';
+  readonly windowsVoiceTabShared?: boolean;
   readonly windowsSurface?: import('./windows-origin.js').WindowsSurface;
   readonly smoke?: boolean;
   readonly smokeHistory?: readonly { readonly role: 'user' | 'assistant'; readonly text: string }[];

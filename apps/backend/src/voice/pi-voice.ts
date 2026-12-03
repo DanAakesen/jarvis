@@ -24,6 +24,7 @@ export interface PiVoiceTurn {
   readonly proactiveContext?: string | undefined;
   readonly voiceSurface?: 'carplay';
   readonly windowsOrigin?: WindowsTurnOrigin;
+  readonly visualContext?: import('../core/visual-context.js').VisualContext;
   /** `performance.now()` when the final transcript arrived, so the log can say how long Dan waited. */
   readonly startedAt: number;
 }
@@ -85,6 +86,8 @@ export function createPiVoiceTurns(options: PiVoiceTurnsOptions): PiVoiceTurns {
       for await (const chunk of options.agent.stream({
         messageId: turn.messageId, requestId, sessionId: turn.sessionId, text: turn.text, channel: 'voice', deadlineAt,
         ...(turn.voiceSurface ? { voiceSurface: turn.voiceSurface } : {}),
+        ...(turn.visualContext ? {visualContext:turn.visualContext} : {}),
+        ...(turn.windowsOrigin?.grant ? { windowsVoiceTabShared: true } : {}),
         ...(turn.windowsOrigin ? { windowsSurface: turn.windowsOrigin.surface } : {}),
         ...(turn.proactiveContext ? { proactiveContext: turn.proactiveContext } : {}),
         onTurnDeadline(text) {
