@@ -56,7 +56,7 @@ describe('direct X reset watch', () => {
     await vi.waitFor(() => expect(log.mock.calls.filter(([state]) => state === 'received_reset')).toHaveLength(2));
     expect(fetcher.mock.calls[1]?.[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ add: [{ value: rule.value, tag: rule.tag }] }) });
     expect(fetcher.mock.calls[2]?.[0].pathname).toBe('/2/tweets/search/stream');
-    expect([...fetcher.mock.calls[2]?.[0].searchParams.keys()]).toEqual(['tweet.fields']);
+    expect(fetcher.mock.calls[2]?.[0].searchParams.toString()).toBe('tweet.fields=author_id%2Ccreated_at%2Creferenced_tweets%2Cnote_tweet');
     expect(push).toHaveBeenCalledTimes(1);
     expect(messages.proactiveReceipts.size).toBe(1);
     expect(messages.addMessageInputs.at(-1)?.replyNotification).toBeDefined();
