@@ -37,6 +37,10 @@ export async function sendAutomaticReminders(
       }
       await receipts.regroup(claim.token, registrationId, notificationId, nextId, rows.length);
       notificationId = nextId;
+      if (signal.aborted) {
+        await receipts.finish(claim.token, registrationId, notificationId, false, false);
+        continue;
+      }
     }
     const scoped = reminderBatch(request, rows.map(row => byId.get(row.reminderId)!), now);
     const { itemId, kind } = scoped;

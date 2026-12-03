@@ -176,29 +176,42 @@ describe('durable owner reminder outbox', () => {
     expect(phoneBodies).toEqual(route === 'replacement' ? ['Fresh'] : []);
   });
 
-  it('releases claims for phone groups it never submitted after cancellation', async () => {
+  it.each(['claim', 'regroup'] as const)('releases an unsent group after cancellation during %s', async phase => {
     const owner = randomUUID();
-    const { registrations, token } = await register(owner, 'e1');
+    const { registrations, registration, token } = await register(owner, 'e1');
     const now = new Date(), leaseUntil = new Date(now.getTime() + 120_000);
-    const { inserted: [r] } = await createProactiveReminderStore(pool, owner).plan([{
-      reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil, dueAt: now, title: 'After cancel', plannedRunId: null,
-    }], now);
+    const { inserted } = await createProactiveReminderStore(pool, owner).plan(['After cancel', 'Other'].map(title => ({
+      reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil, dueAt: now, title, plannedRunId: null,
+    })), now);
+    const rows = inserted.map(r => ({ id: r.id, itemId: r.id, title: r.title, dueAt: now, leaseUntil }));
     const receipts = createAutomaticReminderReceipts(pool, owner);
+    if (phase === 'regroup') {
+      const rejected = await receipts.claim(rows, [registration.registrationId], now);
+      await receipts.finish(rejected.token, registration.registrationId, rejected.rows[0]!.notificationId, false, false);
+    }
     const controller = new AbortController();
-    const send = (signal: AbortSignal, abortAfterClaim: boolean) => {
-      const native = createNativeProactiveDelivery(owner, { store: registrations, sender: { send: async () => {
-        throw new Error('No group should reach the retired device');
-      } } }, () => now, undefined, { ...receipts, claim: async (...args) => {
-        const claimed = await receipts.claim(...args);
-        if (abortAfterClaim) controller.abort();
-        return claimed;
-      } });
-      return native.send({ kind: 'overdue', count: 1, itemId: r!.id, origin: 'proactive_reminder',
-        automaticOccurrences: [{ id: r!.id, itemId: r!.id, title: r!.title, dueAt: now, leaseUntil }] }, signal);
-    };
-    expect((await send(controller.signal, true))?.status).toBe('skipped');
+    let submissions = 0;
+    const native = createNativeProactiveDelivery(owner, { store: registrations, sender: { send: async () => {
+      submissions++;
+      throw new Error('No group should reach the retired device');
+    } } }, () => now, undefined, { ...receipts,
+      claim: async (...args) => {
+        const claim = await receipts.claim(...args);
+        if (phase === 'claim') controller.abort();
+        return claim;
+      },
+      regroup: async (...args) => {
+        await receipts.regroup(...args);
+        if (phase === 'regroup') controller.abort();
+      },
+    });
+    const send = (signal: AbortSignal) => native.send({ kind: 'overdue', count: 1, itemId: rows[0]!.id,
+      origin: 'proactive_reminder', automaticOccurrences: [rows[0]!] }, signal);
+    expect(await send(controller.signal)).toMatchObject({ status: 'skipped', attempted: 0 });
+    expect(controller.signal.aborted).toBe(true);
+    expect(submissions).toBe(0);
     await registrations.remove(owner, token);
-    expect(await send(AbortSignal.timeout(5000), false)).toBeUndefined();
+    expect(await send(AbortSignal.timeout(5000))).toBeUndefined();
   });
 
   it.each(['rejected', 'invalid', 'accepted', 'ambiguous'] as const)(
