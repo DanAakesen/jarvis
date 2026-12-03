@@ -20,8 +20,8 @@
   --chrome: #181818;
   --surface-raised: #252729;
   --surface-solid: #232629;
-  --window-highlight: #657485;
-  --window-shade: #304354;
+  --window-highlight: #666666;
+  --window-shade: #252525;
   --window-fill-start: color-mix(in srgb, var(--page), var(--window-highlight) calc(12% + 12% * var(--finish-gradient, .5)));
   --window-fill-end: color-mix(in srgb, var(--page), var(--window-shade) 8%);
   --window-backdrop: linear-gradient(180deg, var(--window-fill-start), var(--window-fill-end));
@@ -531,8 +531,8 @@ button:focus:not(:focus-visible) {
   fill: rgba(207, 209, 211, 0.2);
 }
 .widget[data-mode="open"] {
-  --widget-fill-start-opacity: 0.84;
-  --widget-fill-end-opacity: 0.88;
+  --widget-fill-start-opacity: 1;
+  --widget-fill-end-opacity: 1;
 }
 .dock-attachment stop {
   transition: stop-opacity var(--motion-state) var(--ease);

@@ -68,7 +68,7 @@ void app.whenReady().then(async()=>{
  for(const width of [900,1600,1920]){
    win.setContentSize(width,920);await delay(600);
    const dims=await measure();console.log(width,dims);
-   assert(dims.scroll&&dims.rows>=8&&dims.form>Math.min(1438,dims.page*.85)&&dims.form<=1441&&dims.gap<=1&&dims.overflow<=1);
+   assert(dims.scroll&&dims.rows===14&&dims.form>Math.min(1438,dims.page*.85)&&dims.form<=1441&&dims.gap<=1&&dims.overflow<=1);
    if(width===1600&&process.env.JARVIS_CHAT_PREVIEW){
      await run(()=>{const feed=document.querySelector('.chat-messages');feed.scrollTop=feed.scrollHeight-feed.clientHeight-18;});
      await delay(180);

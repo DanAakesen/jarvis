@@ -18,7 +18,7 @@ Evidence labels: **Token** = a value read from code, with its file. **Decision**
 - On Proactive, put **My preferences** first for standing interests. Keep the short **Advanced: review routine** collapsed.
 - **One source per look.** Change a shared token or component, never a screen.
 
-Windows uses charcoal chrome and restrained blue-grey glass. The widget and desktop share a gradient derived from the selected page colour and gradient setting. Wallpaper shows through the widget. Solid mode uses the page colour on both surfaces. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. The web/iOS values below remain their platform references.
+Windows uses charcoal chrome and restrained blue-grey glass. The widget and desktop share a gradient derived from the selected page colour and gradient setting. The open widget and desktop paint the same opaque backdrop so wallpaper cannot shift their colours. The collapsed widget keeps its translucency. Solid mode uses the page colour on both surfaces. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. The web/iOS values below remain their platform references.
 
 ## 2. Colour
 

@@ -88,7 +88,7 @@ export function ChatView({
   const [firstId,setFirstId]=useState<string|null>(null);
   const indexOf=(id:string|null|undefined)=>id?state.messages.findIndex((m:ActivityMessage)=>m.id===id):-1;
   const first=indexOf(firstId), target=indexOf(replyTarget);
-  const start=firstId==="all"?0:Math.max(0,Math.min(
+  const start=full||firstId==="all"?0:Math.max(0,Math.min(
     first>=0?first:state.messages.length-(ambient||full||reduced?8:2),target>=0?target-2:Infinity));
   function earlier(){
     const row=messages.current?.querySelector(".chat-turn");
@@ -263,9 +263,9 @@ export function ChatView({
                 clearTimeout(scrollFade.current);
                 scrollFade.current=window.setTimeout(()=>el.removeAttribute("data-scrolling"),650);
                 const bottom=el.scrollHeight-el.scrollTop-el.clientHeight<60;
-                if(!bottom&&!firstId)setFirstId(state.messages[start]?.id??null);
+                if(!full&&!bottom&&!firstId)setFirstId(state.messages[start]?.id??null);
                 setFollow(bottom);
-                if(!bottom&&start>0&&el.scrollTop<90&&!anchor.current)earlier();
+                if(!bottom&&el.scrollTop<90&&(start>0||chat.more)&&!anchor.current)earlier();
               }}
               role="log"
               aria-label="Conversation"
