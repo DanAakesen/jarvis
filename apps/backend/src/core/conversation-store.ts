@@ -16,6 +16,7 @@ export interface ConversationSession {
 }
 
 export interface ConversationMessage {
+  readonly reminderItemId?: string;
   readonly id: string;
   readonly sessionId: string;
   readonly role: ConversationRole;

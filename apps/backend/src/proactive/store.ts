@@ -63,6 +63,8 @@ export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 
 export type FeedbackAction = 'seen' | 'dismiss' | 'snooze' | 'useful' | 'wrong' | 'fewer' | 'undo_fewer';
 export type FeedbackGuard = Pick<Item, 'state' | 'snoozedUntil' | 'feedback' | 'title' | 'body' | 'dueAt' | 'urgency'>;
 export interface FindingInput {
+  /** Set by the reminder ticker for an occurrence that is due for delivery. */
+  shareReminderInChat?: true;
   dedupeKey: string;
   /** Reuse a pre-upgrade Inbox card whose key ended in its Copenhagen review date. */
   adoptDatedInboxKey?: true;

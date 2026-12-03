@@ -422,7 +422,7 @@ export function createMemoryOwnerReminderStore(options: {
         schedule.taskIdentity === taskIdentity &&
       ((schedule.state === 'scheduled' || schedule.state === 'sending' || schedule.state === 'retrying') &&
           schedule.fireAt.getTime() >= start && schedule.fireAt.getTime() <= end ||
-         schedule.lastDelivery === 'provider_accepted' && schedule.lastFireAt !== null &&
+         (schedule.lastDelivery === 'provider_accepted' || schedule.itemId !== null && schedule.lastProviderOutcome === 'no_subscription') && schedule.lastFireAt !== null &&
           schedule.lastFireAt.getTime() >= start && schedule.lastFireAt.getTime() <= end));
     },
     async claimDue(now, limit, leaseMs) {
