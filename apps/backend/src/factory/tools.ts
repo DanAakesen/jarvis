@@ -1,5 +1,5 @@
 import { createHash, randomInt } from 'node:crypto';
-import { issueAttachmentFields, type IssueAttachmentInput } from '@jarvis/contracts';
+import { issueAttachmentFields, reasoningEfforts, type IssueAttachmentInput } from '@jarvis/contracts';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { approvalInstruction, approvalNotPending } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
@@ -13,7 +13,7 @@ import { taskStates, type TaskState } from './task-lifecycle.js';
 import { projectFields, type Project, type UpdateProject } from './projects.js';
 import type { TaskDetail, TaskListFilters, TaskRecord } from './task-store.js';
 import { settingsOptions } from '../core/settings.js';
-import { modelsForRole, reasoningForModel } from '../core/model-catalog.js';
+import { advancedCodingModel, copilotReasoningEfforts, modelsForRole, reasoningForModel } from '../core/model-catalog.js';
 import type { ModelCatalogue } from '@jarvis/contracts';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import { getWorkStatus, steeringRestartsTask, taskRestartReason, workStatusSchema } from './work-status.js';
@@ -199,7 +199,8 @@ function optionsList(options: readonly string[]): string {
 }
 
 function taskModelOptions(agent: TaskRecord['agent'], catalogue: ModelCatalogue): readonly string[] {
-  return modelsForRole(catalogue, agent);
+  const models = modelsForRole(catalogue, agent);
+  return ['default', ...models, advancedCodingModel];
 }
 
 function taskReasoningOptions(
@@ -207,6 +208,9 @@ function taskReasoningOptions(
   model: string,
   catalogue: ModelCatalogue,
 ): readonly string[] {
+  if (model === 'default' || model === advancedCodingModel) {
+    return agent === 'codex' ? ['default', ...reasoningEfforts] : copilotReasoningEfforts;
+  }
   return [...(agent === 'codex' ? ['default'] : []), ...reasoningForModel(catalogue, agent, model)];
 }
 

@@ -10,8 +10,8 @@ const maxDeployments = 1_000;
 const resourceIdPattern = /^\/subscriptions\/[a-f\d-]+\/resourceGroups\/[a-z\d._()-]+\/providers\/Microsoft\.CognitiveServices\/accounts\/[a-z\d-]+$/iu;
 const fallback: ModelDeployment[] = [
   {
-    name: 'gpt-5.6-luna', model: 'gpt-5.6-luna', version: '2026-07-09', sku: 'GlobalStandard',
-    capacity: 100, capabilities: ['chat', 'responses'], reasoningEfforts: ['none', 'low', 'medium', 'high'],
+    name: 'gpt-6.1-terra', model: 'gpt-6.1-terra', version: '2026-10-26', sku: 'GlobalStandard',
+    capacity: 600, capabilities: ['chat', 'responses', 'image'], reasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
   },
   {
     name: 'gpt-live-1', model: 'gpt-live-1', version: '2026-09-10', sku: 'GlobalStandard',
@@ -262,48 +262,46 @@ export function createArmModelCatalogueReader({
 
 export const defaultRoleModels: Readonly<Record<ModelRole, string>> = Object.freeze({
   chat: 'gpt-6.1-terra',
-  vision: 'gpt-6-luna',
-  research: 'gpt-5.6-luna',
+  vision: 'gpt-6.1-terra',
+  image: 'gpt-6-luna',
+  research: 'gpt-6.2-sol',
   voice: 'gpt-live-1',
   embedding: 'text-embedding-3-small',
-  codex: 'default',
-  copilot: 'default',
+  codex: 'gpt-6.2-sol',
+  copilot: 'gpt-6.2-sol',
 });
 
-// Codex's own current model list (its models_cache), newest first. The Jarvis-only ChatGPT login serves these.
-export const codexModels = [
-  'default',
-  'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna',
-  'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
-] as const;
+// Astra is available only when explicitly selecting a model for a Factory task.
+export const codexModels = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as const;
+export const advancedCodingModel = 'gpt-6.2-astra';
+const retiredAzureModels = new Set(['gpt-5.6-luna', 'gpt-6.1-sol', 'gpt-6-astra']);
+export const routineModel = 'gpt-6-luna';
+
 export const copilotModels = [
-  'default',
-  'gpt-5-mini', 'gpt-5.3-codex', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.5',
-  'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol',
+  ...codexModels,
   'claude-fable-5', 'claude-fable-5.1', 'claude-haiku-4.5', 'claude-haiku-5.5',
   'claude-opus-4.8', 'claude-opus-5', 'claude-opus-5.5',
   'claude-sonnet-4.6', 'claude-sonnet-5', 'claude-sonnet-5.5',
   'gemini-3.7-flash', 'gemini-3.8-flash', 'mai-code-1.1-flash', 'kimi-k3',
   'grok-4.5', 'grok-4.6', 'grok-4.7',
 ] as const;
-const copilotReasoningEfforts: readonly ReasoningEffort[] = ['none', 'low', 'medium', 'high'];
+export const copilotReasoningEfforts: readonly ReasoningEffort[] = ['none', 'low', 'medium', 'high'];
 
 export const gptLiveModels = ['gpt-live-1'] as const;
 export const visionModelRatesDkkPerMillionTokens: ReadonlyMap<string, { input: number; output: number }> = new Map([
-  ['gpt-5.6-luna', { input: 1.3157, output: 7.8941 }],
+  ['gpt-6.1-terra', { input: 6.5785, output: 32.8925 }],
   ['gpt-6-luna', { input: 0.6579, output: 3.2893 }],
 ]);
 
 const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> = {
   chat: ['chat', 'responses'],
   vision: ['image'],
-  research: ['chat', 'responses'],
   voice: ['realtime'],
   embedding: ['embeddings'],
 };
 
 export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): string[] {
-  if (role === 'codex') return [...codexModels];
+  if (role === 'codex' || role === 'research' || role === 'image') return [...codexModels];
   if (role === 'copilot') return [...copilotModels];
   if (role === 'voice') {
     return gptLiveModels.filter((model) =>
@@ -318,7 +316,7 @@ export function modelsForRole(catalogue: ModelCatalogue, role: ModelRole): strin
   }
   const required = roleCapabilities[role] ?? [];
   return catalogue.deployments
-    .filter((deployment) => required.some((capability) => deployment.capabilities.includes(capability)))
+    .filter((deployment) => deployment.model !== advancedCodingModel && !retiredAzureModels.has(deployment.model) && required.some((capability) => deployment.capabilities.includes(capability)))
     .map((deployment) => deployment.name)
     .sort();
 }
@@ -328,7 +326,7 @@ export function reasoningForModel(
   role: ModelRole,
   model: string,
 ): readonly ReasoningEffort[] {
-  if (role === 'codex') {
+  if (role === 'codex' || role === 'research' || role === 'image') {
     return codexModels.includes(model as typeof codexModels[number]) ? reasoningEfforts : [];
   }
   if (role === 'copilot') {

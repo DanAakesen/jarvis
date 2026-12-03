@@ -53,8 +53,9 @@ session as `agent_session_id` to resume, steer, or pause.
 | Pause | `{"mode":"pause"}` |
 | Credential probe | `{"agent":"copilot","probe":"key-vault"}` |
 | Codex renewal | `{"agent":"codex","mode":"renew-codex","min_days_left":3}` |
-| Codex web research | `{"agent":"codex","mode":"codex-tool","tool":"web_research","query":"...","model":"gpt-5.5","reasoning":"high"}` (`reasoning` optional) |
-| Codex HTML report | `{"agent":"codex","mode":"codex-tool","tool":"html_report","query":"<bounded JSON report request>","model":"gpt-5.5","reasoning":"high"}` (`reasoning` optional) |
+| Codex image | `{"agent":"codex","mode":"codex-tool","task":"<image prompt>","artifact_upload_key":"<one-time upload key>","model":"gpt-6-luna"}` |
+| Codex web research | `{"agent":"codex","mode":"codex-tool","tool":"web_research","query":"...","model":"gpt-6.2-sol","reasoning":"high"}` (`reasoning` optional) |
+| Codex HTML report | `{"agent":"codex","mode":"codex-tool","tool":"html_report","query":"<bounded JSON report request>","model":"gpt-6.2-sol","reasoning":"high"}` (`reasoning` optional) |
 
 Start, steer and renewal return `invocation_id`, `session_id`, `status`,
 `agent`, and `mode`. Poll the invocation for bounded events, result, error, and
@@ -239,6 +240,13 @@ subscription login used by the runner. See the
 [Codex login rules](../docs/architecture.md#sandbox-credentials).
 
 ### Codex tools (P7-14)
+
+Image generation uses the Jarvis ChatGPT subscription login and the native
+`image_gen.imagegen` tool. In the pinned Codex CLI 0.157.0 this tool requests
+`gpt-image-2`. The `model` request field selects the model that calls the tool.
+The runner isolates each invocation, disables the shell, and uploads one validated
+PNG or JPEG from the tool's private output directory. A failed sign-in, usage
+limit or missing image ends the request without a second generation attempt.
 
 The backend sends a bounded `web_research` query or JSON `html_report` request
 and configured model in `mode=codex-tool`; it does not send a repository,

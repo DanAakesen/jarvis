@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { advancedCodingModel } from '../core/model-catalog.js';
 import { defaultSettings, type SettingsStore } from '../core/settings.js';
 import type { GitHubDeliveryResult, TaskCompletionGate } from '../github/delivery.js';
 import {
@@ -887,12 +888,18 @@ export class TaskDispatcher implements TaskController {
     const providerSettings = task.agent === 'codex'
       ? defaultSettings.codex
       : defaultSettings.copilot;
-    const model = task.modelOverride ??
-      configuredValue(
-        stored[`roles.${task.agent}.model`],
-        configuredValue(stored[`${task.agent}.model`], providerSettings.model, maxSettingsModelLength),
-        maxSettingsModelLength,
-      );
+    const configuredModel = configuredValue(
+      stored[`roles.${task.agent}.model`],
+      configuredValue(stored[`${task.agent}.model`], providerSettings.model, maxSettingsModelLength),
+      maxSettingsModelLength,
+    );
+    // Both coding providers receive a concrete model. Astra requires an explicit per-task selection.
+    const jobDefaultModel = ['default', advancedCodingModel].includes(configuredModel)
+      ? defaultSettings.roles[task.agent].model
+      : configuredModel;
+    const model = task.modelOverride && task.modelOverride !== 'default'
+      ? task.modelOverride
+      : jobDefaultModel;
     const codexReasoning = configuredValue(
       stored['roles.codex.reasoning_effort'],
       configuredValue(stored['codex.reasoning_effort'], defaultSettings.codex.reasoning, maxSettingsReasoningLength),

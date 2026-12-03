@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { isChatBlock } from '@jarvis/contracts';
 import { createHtmlViewModule } from './html-view.js';
 import { createImageGenerationModule } from './image-generation.js';
+import { createImageRunnerStub } from '../pi/conformance/groups/workspace-services.testkit.js';
 import type { BackendModule } from '../modules.js';
 import { ChatBlockBuffer, deliverChatWindow, finalizeChatBlock, showInChatTool } from './chat-blocks.js';
 import { createConversationModule } from './conversation.js';
@@ -170,10 +171,10 @@ describe('chat turn with blocks', () => {
   it('saves an offline phone image preview without putting a signed link in history and renews its URL on reopen', async () => {
     const artifactId = randomUUID();
     const readUrl = vi.fn(async () => 'https://raw.githubusercontent.com/generated/image.png?sig=' + randomUUID());
-    const artifacts = { registerUpload: vi.fn(() => ({ artifactId, uploadKey: 'fixture' })), upload: vi.fn(),
+    const artifacts = { registerUpload: vi.fn(() => ({ artifactId, uploadKey: 'fixture' })), upload: vi.fn(async () => artifactId),
       readUrl, releaseUpload: vi.fn() };
     const imageModule = createImageGenerationModule({
-      generator: { generate: vi.fn(async () => ({ contentType: 'image/png' as const, bytes: Buffer.from('local fixture') })) },
+      runner: createImageRunnerStub(artifacts), selectModel: async () => ({ model: 'gpt-6-luna', reasoningEffort: 'none' }),
       artifacts: artifacts as never,
     });
     const { app, turn } = setup(async function* (server) {

@@ -192,6 +192,7 @@ public enum JarvisSettingsLocalizationKey: String, CaseIterable, Hashable, Senda
     case roleChat = "settings.role.chat"
     case roleVision = "settings.role.vision"
     case roleResearch = "settings.role.research"
+    case roleImage = "settings.role.image"
     case roleVoice = "settings.role.voice"
     case roleEmbedding = "settings.role.embedding"
     case roleCodex = "settings.role.codex"

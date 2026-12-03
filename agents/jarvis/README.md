@@ -19,7 +19,7 @@ advertises a WebSocket voice protocol in Deploy.
 Before acknowledging a new hosted voice session, the agent loads its effective Jarvis
 model and reasoning effort from `GET /agent/settings`. It keeps that snapshot for
 the session, so later settings changes affect only new sessions. If the settings
-cannot be loaded, it logs a warning and uses the defaults (`gpt-5.6-luna`,
+cannot be loaded, it logs a warning and uses the defaults (`gpt-6-luna`,
 reasoning `none`) for that session.
 
 Each turn loads `GET /tools` from `JARVIS_BACKEND_URL` (cached 60 seconds) and
