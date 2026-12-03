@@ -106,6 +106,49 @@ describe('durable owner reminder outbox', () => {
     expect(calls).toHaveLength(5);
   });
 
+  it.each(['rejected', 'invalid', 'accepted', 'ambiguous'] as const)(
+    'handles a replaced phone after a %s automatic reminder delivery', async outcome => {
+      const owner = randomUUID();
+      const now = new Date();
+      const { registrations, token } = await register(owner, 'ac');
+      const leaseUntil = new Date(now.getTime() + 120_000);
+      const { inserted } = await createProactiveReminderStore(pool, owner).plan(
+        ['One', 'Two', 'Three', 'Four'].map(title => ({
+          reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil, dueAt: now, title, plannedRunId: null,
+        })), now);
+      const rows = inserted.map(r => ({ id: r.id, itemId: randomUUID(), title: r.title, dueAt: now, leaseUntil }));
+      const calls: { token: string; collapse?: string; body: string }[] = [];
+      const sender: ApprovalNotificationSender = { send: async (device, payload, _expires, _signal, collapse) => {
+        calls.push({ token: device, ...(collapse ? { collapse } : {}), body: JSON.parse(payload.toString()).aps.alert.body });
+        if (device !== token || outcome === 'accepted') return { accepted: true, invalidToken: false, statusCode: 200 };
+        if (outcome === 'ambiguous') throw new Error('APNs response lost');
+        return { accepted: false, invalidToken: outcome === 'invalid', statusCode: outcome === 'invalid' ? 410 : 503 };
+      }};
+      const send = () => createNativeProactiveDelivery(owner, { store: registrations, sender }, () => now,
+        undefined, createAutomaticReminderReceipts(pool, owner)).send({ kind: 'overdue', count: rows.length,
+        itemId: rows[0]!.itemId, origin: 'proactive_reminder', automaticOccurrences: rows }, AbortSignal.timeout(5000));
+      await send();
+      expect(calls[0]!.body).toContain('+1 more');
+      expect(calls[0]!.body.length).toBeLessThanOrEqual(240);
+      await registrations.remove(owner, token);
+      const noPhone = await send();
+      if (outcome === 'rejected' || outcome === 'invalid') expect(noPhone).toBeUndefined();
+      else expect(noPhone?.status).toBe(outcome === 'accepted' ? 'sent' : 'failed');
+      const replacement = await register(owner, 'bc');
+      const result = await send();
+      expect(result?.status).toBe(outcome === 'ambiguous' ? 'failed' : 'sent');
+      const delivered = calls.filter(c => c.token === replacement.token);
+      if (outcome === 'rejected' || outcome === 'invalid') {
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]!.collapse).toBe(calls[0]!.collapse);
+      } else {
+        expect(delivered).toHaveLength(0);
+      }
+      await send();
+      expect(calls.filter(c => c.token === replacement.token)).toHaveLength(delivered.length);
+    },
+  );
+
   it('claims one schedule and queues one APNs row per immutable registration occurrence', async () => {
     const owner = randomUUID();
     const now = new Date('2026-11-20T10:00:00.000Z');

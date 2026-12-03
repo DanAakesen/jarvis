@@ -7,6 +7,7 @@ interface Receipt {
   registrationId: string;
   notificationId: string;
   accepted: boolean;
+  uncertain: boolean;
   claimed: boolean;
 }
 
@@ -34,24 +35,27 @@ export function createAutomaticReminderReceipts(pool: sql.ConnectionPool, owner:
           DECLARE @devices TABLE (id uniqueidentifier PRIMARY KEY);
           INSERT @devices SELECT CONVERT(uniqueidentifier,value) FROM OPENJSON(@devicesJson);
           INSERT dbo.automatic_reminder_receipts (reminder_id,registration_id,notification_id)
-            SELECT p.id,d.id,@notification FROM @rows p CROSS JOIN @devices d
-            WHERE NOT EXISTS (SELECT 1 FROM dbo.automatic_reminder_receipts r WHERE r.reminder_id=p.id);
-          UPDATE r SET lease_token=@token, lease_until=p.lease_until
+            SELECT p.id,d.id,COALESCE((SELECT TOP (1) old.notification_id FROM dbo.automatic_reminder_receipts old
+              WHERE old.reminder_id=p.id ORDER BY old.registration_id),@notification) FROM @rows p CROSS JOIN @devices d
+            WHERE NOT EXISTS (SELECT 1 FROM dbo.automatic_reminder_receipts r LEFT JOIN @devices live ON live.id=r.registration_id
+              WHERE r.reminder_id=p.id AND (live.id IS NOT NULL OR r.accepted=1 OR r.uncertain=1 OR r.lease_token IS NOT NULL));
+          UPDATE r SET uncertain=IIF(r.lease_token IS NOT NULL,1,r.uncertain), lease_token=@token, lease_until=p.lease_until
             FROM dbo.automatic_reminder_receipts r JOIN @rows p ON p.id=r.reminder_id
             JOIN @devices d ON d.id=r.registration_id
             WHERE r.accepted=0 AND (r.lease_until IS NULL OR r.lease_until<=@now);
           SELECT LOWER(CONVERT(char(36),r.reminder_id)) AS reminderId,
               LOWER(CONVERT(char(36),r.registration_id)) AS registrationId, r.notification_id AS notificationId,
-              r.accepted, CONVERT(bit,IIF(r.lease_token=@token,1,0)) AS claimed
+              r.accepted, CONVERT(bit,IIF(r.uncertain=1 OR r.lease_token<>@token,1,0)) AS uncertain,
+              CONVERT(bit,IIF(r.lease_token=@token,1,0)) AS claimed
             FROM dbo.automatic_reminder_receipts r JOIN @rows p ON p.id=r.reminder_id;
           COMMIT TRANSACTION;`);
       return { token, rows: result.recordset };
     },
-    async finish(token: string, registrationId: string, notificationId: string, accepted: boolean) {
+    async finish(token: string, registrationId: string, notificationId: string, accepted: boolean, uncertain: boolean) {
       const result = await pool.request()
         .input('token', sql.UniqueIdentifier, token).input('registration', sql.UniqueIdentifier, registrationId)
-        .input('notification', sql.VarChar(64), notificationId).input('accepted', sql.Bit, accepted)
-        .query(`UPDATE dbo.automatic_reminder_receipts SET accepted=@accepted, lease_token=NULL, lease_until=NULL
+        .input('notification', sql.VarChar(64), notificationId).input('accepted', sql.Bit, accepted).input('uncertain', sql.Bit, uncertain)
+        .query(`UPDATE dbo.automatic_reminder_receipts SET accepted=@accepted, uncertain=IIF(@uncertain=1,1,uncertain), lease_token=NULL, lease_until=NULL
           WHERE lease_token=@token AND registration_id=@registration AND notification_id=@notification;`);
       if (!result.rowsAffected[0]) throw new Error('Automatic reminder receipt lease changed');
     },
