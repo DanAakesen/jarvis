@@ -10,6 +10,7 @@ import { createInboxIndexStore } from './inbox-index-store.js';
 import { createInboxOpsStore } from './inbox-ops-store.js';
 import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
+import { createSettingsStore } from './settings-store.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
 import { parsePiSituationState } from '../pi/situation.js';
@@ -54,6 +55,20 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
+    const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
+    await pool.request().batch(await readFile(migrationPath, 'utf8'));
+    const store = createSettingsStore(pool);
+    const record = store.recordXPostRead!;
+    const at = new Date('2026-12-01T00:00:00Z');
+    await Promise.all([record('123', ['alpha', 'beta'], at), record('123', ['alpha', 'beta'], at)]);
+    await record('124', ['alpha'], at);
+    await record('123', ['alpha'], new Date('2026-11-30T23:59:59Z'));
+    expect(await store.readXUsage!('2026-12')).toEqual([
+      { id: 'alpha', postReads: 2, estimatedUsd: 0.0075 },
+      { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
+    ]);
+  });
   it('serializes concurrent backend replicas and applies the same migration exactly once', async () => {
     const other = new sql.ConnectionPool({ ...configuration, database });
     try {

@@ -131,6 +131,7 @@ import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain } from './pi/brain/runner.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
+import { createXWatchDelivery } from './proactive/x-watch-delivery.js';
 import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
@@ -1765,9 +1766,11 @@ try {
       });
     })()
     : undefined;
-  if (config.proactiveEnabled && chatDelivery && (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN'])) {
+  if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN'])) {
     const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
     const stream = createTiboResetStream({
+      getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
+      onCandidate: async (postId, watchIds, receivedAt) => { await settingsStore.recordXPostRead?.(postId, watchIds, receivedAt); },
       token: async signal => {
         const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
         if (local) return local;
@@ -1777,13 +1780,15 @@ try {
           throw error;
         }
       },
-      deliver: async (id, text, signal) => {
+      deliver: createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal) => {
+        // Keep the deployed key for every X post, including when watches overlap or the delivery mode changes.
         await chatDelivery.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
-      },
+      }),
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
+    const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
     app.addHook('onReady', async () => { stream.start(); });
-    app.addHook('onClose', async () => { await stream.stop(); });
+    app.addHook('onClose', async () => { unsubscribe(); await stream.stop(); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];

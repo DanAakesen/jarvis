@@ -1,14 +1,14 @@
 import { z } from 'zod';
+import type { XWatchlist } from '@jarvis/contracts';
 import { readBoundedJson } from './sources/bounded-json.js';
-import { formatTiboResetPost } from './tibo-reset-message.js';
+import { desiredWatchRules, managedTag, matchWatchPost, type WatchNotice, type WatchRule } from './x-watch-rules.js';
 
 const streamUrl = 'https://api.x.com/2/tweets/search/stream';
-const ruleValue = 'from:thsottiaux (reset OR resets OR resetting OR limit OR limits OR quota OR quotas) -is:retweet';
-const tiboAuthorId = '1953337039510003712';
-const ruleTag = 'jarvis-tibo-codex-resets';
 const ruleSchema = z.object({ id: z.string().regex(/^\d+$/u), value: z.string(), tag: z.string().optional() });
 const rulesSchema = z.object({
-  data: z.array(ruleSchema).optional(), meta: z.object({ next_token: z.string().optional() }).optional(),
+  data: z.array(ruleSchema).optional(), meta: z.object({
+    next_token: z.string().optional(), summary: z.object({ deleted: z.number().optional() }).optional(),
+  }).optional(),
   errors: z.array(z.unknown()).optional(),
 });
 const postSchema = z.object({
@@ -22,12 +22,14 @@ const postSchema = z.object({
 
 export const tiboStreamStates = [
   'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
-  'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error',
+  'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error', 'idle', 'received_post', 'settings_error',
 ] as const;
 type State = typeof tiboStreamStates[number];
 interface Options {
   token: (signal: AbortSignal) => Promise<string | undefined>;
-  deliver: (id: string, text: string, signal: AbortSignal) => Promise<void>;
+  getWatchlist: () => Promise<XWatchlist>;
+  onCandidate?: (postId: string, watchIds: string[], receivedAt: Date) => Promise<void>;
+  deliver: (notice: WatchNotice, signal: AbortSignal) => Promise<void>;
   log: (state: State) => void;
   fetcher?: typeof fetch;
 }
@@ -60,7 +62,7 @@ async function checkStatus(response: Response) {
   throw new StreamError('provider_error', response.status >= 400 && response.status < 500 ? 300_000 : 0);
 }
 
-async function ensureRule(fetcher: typeof fetch, headers: Record<string, string>, signal: AbortSignal): Promise<string> {
+async function reconcileRules(desired: Map<string, WatchRule>, fetcher: typeof fetch, headers: Record<string, string>, signal: AbortSignal) {
   const url = new URL(streamUrl + '/rules');
   const request = async (init?: RequestInit) => {
     const response = await fetcher(url, { ...init, headers, signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), redirect: 'error' });
@@ -71,31 +73,53 @@ async function ensureRule(fetcher: typeof fetch, headers: Record<string, string>
   };
   const cursors = new Set<string>();
   let next: string | undefined;
-  let matchingId: string | undefined;
+  const active = new Map<string, WatchRule>();
+  const retained = new Set<string>();
+  const obsolete: string[] = [];
+  let foreign = false;
   do {
     if (next) url.searchParams.set('pagination_token', next);
     const page = await request();
     // X applies every app rule to each connection. Read every page before incurring any Post reads.
     for (const rule of page.data ?? []) {
-      if (rule.value !== ruleValue) throw new StreamError(rule.tag === ruleTag ? 'rule_error' : 'mixed_rules', 300_000);
-      matchingId = rule.id;
+      const wanted = desired.get(rule.value);
+      if (wanted) { active.set(rule.id, wanted); retained.add(rule.value); }
+      else if (rule.tag === managedTag(rule.value)) obsolete.push(rule.id);
+      else if (rule.tag === 'jarvis-tibo-codex-resets') throw new StreamError('rule_error', 300_000);
+      else foreign = true;
     }
     next = page.meta?.next_token;
     if (next && cursors.has(next)) throw new StreamError('rule_error', 300_000);
     if (next) cursors.add(next);
   } while (next);
-  if (matchingId) return matchingId;
   url.search = '';
-  const added = await request({ method: 'POST', body: JSON.stringify({ add: [{ value: ruleValue, tag: ruleTag }] }) });
-  const newRule = added.data?.find(rule => rule.value === ruleValue && rule.tag === ruleTag);
-  if (!newRule) throw new StreamError('rule_error', 300_000);
-  return newRule.id;
+  if (obsolete.length) {
+    const deleted = await request({ method: 'POST', body: JSON.stringify({ delete: { ids: obsolete } }) });
+    if (deleted.meta?.summary?.deleted !== obsolete.length) throw new StreamError('rule_error', 300_000);
+  }
+  if (desired.size && foreign) throw new StreamError('mixed_rules', 300_000);
+  const add = [...desired.values()].filter(rule => !retained.has(rule.value)).map(({ value, tag }) => ({ value, tag }));
+  if (add.length) {
+    const added = await request({ method: 'POST', body: JSON.stringify({ add }) });
+    for (const rule of added.data ?? []) {
+      const wanted = desired.get(rule.value);
+      if (!wanted || rule.tag !== wanted.tag) throw new StreamError('rule_error', 300_000);
+      active.set(rule.id, wanted); retained.add(rule.value);
+    }
+  }
+  if (retained.size !== desired.size) throw new StreamError('rule_error', 300_000);
+  return active;
 }
 
-async function readStream(options: Options, token: string, signal: AbortSignal) {
+async function readStream(options: Options, token: string, settings: XWatchlist, signal: AbortSignal, shutdown: AbortSignal) {
   const fetcher = options.fetcher ?? fetch;
   const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'user-agent': 'Jarvis-Tibo-Reset/1.0' };
-  const rule = await ensureRule(fetcher, headers, signal);
+  const rules = await reconcileRules(desiredWatchRules(settings), fetcher, headers, signal);
+  if (!rules.size) {
+    options.log('idle');
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    return;
+  }
   const url = new URL(streamUrl);
   url.searchParams.set('tweet.fields', 'author_id,created_at,referenced_tweets,note_tweet');
   const idle = new AbortController();
@@ -130,29 +154,37 @@ async function readStream(options: Options, token: string, signal: AbortSignal) 
           if (event?.errors && !event.data) throw new StreamError('provider_error', 60_000);
           // A rule may be added while connected. Stop consuming if X starts sending that traffic.
           if (event?.data?.id && Array.isArray(event.matching_rules) &&
-              event.matching_rules.some((match: { id?: unknown } | null) => typeof match?.id === 'string' && match.id !== rule)) {
+              event.matching_rules.some((match: { id?: unknown } | null) => typeof match?.id === 'string' && !rules.has(match.id))) {
             throw new StreamError('mixed_rules', 300_000);
           }
           const parsed = postSchema.safeParse(event);
           if (!parsed.success) continue;
           const { data, matching_rules } = parsed.data;
-          if (!matching_rules.some(match => match.id === rule) || data.referenced_tweets?.some(ref => ref.type === 'retweeted') ||
-              data.author_id !== tiboAuthorId) continue;
-          const text = formatTiboResetPost({ id: data.id, text: data.note_tweet?.text ?? data.text, createdAt: data.created_at });
-          if (!text) continue;
-          // Keep the event until the chat message and push outbox transaction commits.
+          const candidates = matching_rules.flatMap(match => rules.get(match.id) ?? []);
+          if (!candidates.length) continue;
+          const watchIds = [...new Set(candidates.flatMap(rule => rule.criteria.map(item => item.watch.id)))];
+          const receivedAt = new Date();
+          const notice = data.referenced_tweets?.some(ref => ref.type === 'retweeted') ? null : matchWatchPost({
+            id: data.id, authorId: data.author_id, text: data.note_tweet?.text ?? data.text, createdAt: data.created_at,
+          }, candidates);
+          // Finish an already received event even if watch settings change during its delivery.
           let retryMs = 1000;
           for (;;) {
-            signal.throwIfAborted();
-            try { await options.deliver(data.id, text, signal); break; }
+            shutdown.throwIfAborted();
+            try {
+              await options.onCandidate?.(data.id, watchIds, receivedAt);
+              if (notice) await options.deliver(notice, shutdown);
+              break;
+            }
             catch {
-              signal.throwIfAborted();
+              shutdown.throwIfAborted();
               options.log('delivery_retry');
-              await wait(retryMs, signal);
+              await wait(retryMs, shutdown);
               retryMs = Math.min(60_000, retryMs * 2);
             }
           }
-          options.log('received_reset');
+          if (notice) options.log(notice.reset ? 'received_reset' : 'received_post');
+          signal.throwIfAborted();
         }
         if (pending.length > 128 * 1024) throw new StreamError('provider_error');
         arm();
@@ -168,30 +200,49 @@ async function readStream(options: Options, token: string, signal: AbortSignal) 
 export function createTiboResetStream(options: Options) {
   let controller: AbortController | undefined;
   let running: Promise<void> | undefined;
+  let cycle: AbortController | undefined;
+  let settingsKey: string | undefined;
+  let revision = 0;
+  async function refresh() {
+    if (!running || controller?.signal.aborted) return;
+    const check = ++revision;
+    try {
+      const latest = await options.getWatchlist();
+      if (check === revision && JSON.stringify(latest.watches) !== settingsKey) cycle?.abort();
+    } catch { if (check === revision) cycle?.abort(); }
+  }
   async function run(signal: AbortSignal) {
     let failures = 0;
     let lastState: State | undefined;
     while (!signal.aborted) {
       const started = Date.now();
+      cycle = new AbortController();
+      const current = AbortSignal.any([signal, cycle.signal]);
       let error: StreamError;
       try {
-        const token = await options.token(AbortSignal.any([signal, AbortSignal.timeout(10_000)]))
+        const settings = await options.getWatchlist().catch(() => { throw new StreamError('settings_error', 60_000); });
+        settingsKey = JSON.stringify(settings.watches);
+        current.throwIfAborted();
+        const token = await options.token(AbortSignal.any([current, AbortSignal.timeout(10_000)]))
           .catch(() => { throw new StreamError('credential_error', 300_000); });
         if (!token?.trim()) throw new StreamError('awaiting_credential', 300_000);
-        await readStream({ ...options, log(state) { options.log(state); lastState = state; } }, token.trim(), signal);
+        await readStream({ ...options, log(state) { options.log(state); lastState = state; } }, token.trim(), settings, current, signal);
         error = new StreamError('disconnected');
       } catch (cause) { error = cause instanceof StreamError ? cause : new StreamError('disconnected'); }
       if (signal.aborted) return;
+      if (current.aborted) { failures = 0; continue; }
       if (lastState !== error.state) options.log(error.state);
       lastState = error.state;
       if (Date.now() - started > 120_000) failures = 0;
       const base = error.state === 'rate_limited' ? 60_000 : 5000;
       const delay = Math.max(error.delayMs, Math.min(error.state === 'rate_limited' ? 900_000 : 320_000, base * 2 ** Math.min(failures, 8)));
       failures = error.state === 'awaiting_credential' ? 0 : failures + 1;
-      await wait(delay, signal);
+      const providerBackoff = ['rate_limited', 'credits_required', 'access_denied'].includes(error.state);
+      await wait(delay, providerBackoff ? signal : current);
     }
   }
   return {
+    refresh,
     start() { if (!running) { controller = new AbortController(); running = run(controller.signal); } },
     async stop() { controller?.abort(); await running; running = undefined; },
   };

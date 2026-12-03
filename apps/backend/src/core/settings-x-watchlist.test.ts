@@ -1,0 +1,53 @@
+import { defaultTiboResetWatch, type XWatch } from '@jarvis/contracts';
+import { describe, expect, it } from 'vitest';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { createLogger } from '../logging.js';
+import { flattenSettings, validateSettingsPatch, XWatchlistConflict } from './settings.js';
+
+const person: XWatch = { id: 'first', handle: '@Example', interest: 'Codex pricing changes', enabled: true, delivery: 'inbox' };
+
+describe('global X settings', () => {
+  it('requires a subject for both people and topics', () => {
+    for (const change of [{ interest: '' }, { interest: 'anything interesting' }, { handle: '@' }, { enabled: 'true' }]) {
+      expect(validateSettingsPatch({ xWatchlist: { watches: [{ ...person, ...change }] } })).toBeNull();
+    }
+    expect(validateSettingsPatch({ xWatchlist: { watches: [person, person] } })).toBeNull();
+    expect(validateSettingsPatch({ xWatchlist: { watches: [] } })).toEqual({ xWatchlist: { watches: [] } });
+  });
+
+  it('round trips person and topic choices and refuses stale edits through the owner API', async () => {
+    const config = loadConfig({});
+    const values: Record<string, string> = {};
+    const app = buildApp(config, createLogger({ logLevel: 'fatal' }), {
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      settingsStore: {
+        read: async () => ({ ...values }),
+        write: async (patch, _appearance, expected) => {
+          const prior = values['xWatchlist.watches'] ?? JSON.stringify([defaultTiboResetWatch]);
+          if (expected && JSON.stringify(expected) !== prior) throw new XWatchlistConflict();
+          for (const { key, value } of flattenSettings(patch)) values[key] = value;
+        },
+        readXUsage: async () => [{ id: 'first', postReads: 1, estimatedUsd: 0.005 }],
+      },
+    });
+    const headers = { authorization: 'Bearer a.b.c' };
+    const get = (url: string) => app.inject({ method: 'GET', url, headers });
+    const save = (watches: XWatch[], expectedXWatches: XWatch[]) => app.inject({
+      method: 'PATCH', url: '/settings', headers, payload: { settings: { xWatchlist: { watches } }, expectedXWatches },
+    });
+    try {
+      const defaults = (await get('/settings')).json().settings.xWatchlist.watches;
+      expect(defaults).toEqual([defaultTiboResetWatch]);
+      const topic: XWatch = { ...person, id: 'second', handle: null, enabled: false, delivery: 'push' };
+      expect((await save([person, topic], defaults)).statusCode).toBe(200);
+      const saved = (await get('/settings')).json().settings.xWatchlist.watches;
+      expect(saved).toEqual([{ ...person, handle: 'example' }, topic]);
+      expect((await save([], defaults)).statusCode).toBe(409);
+      expect((await app.inject({ method: 'GET', url: '/settings/x-usage' })).statusCode).toBe(401);
+      expect((await get('/settings/x-usage')).json().watches).toEqual([{ id: 'first', postReads: 1, estimatedUsd: 0.005 }]);
+      expect((await save([], saved)).statusCode).toBe(200);
+      expect((await get('/settings')).json().settings.xWatchlist.watches).toEqual([]);
+    } finally { await app.close(); }
+  });
+});

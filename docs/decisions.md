@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-03 · Share X interests and delivery settings
+
+Require a description of what matters for each handle or topic. Use a single filtered X stream for all entries. Save matching posts to Inbox and let the owner enable phone notifications per entry.
+
 ### 2026-12-02 · Route Windows actions to their origin
 
 Bind Windows Chat and Voice to their originating app and tab regardless of focus. Switching desktops or profiles needs a separate request. Keep Voice sharing scoped to that tab and the grant out of both model prompts. [#2146](https://github.com/DanAakesen/jarvis/pull/2146), [#2148](https://github.com/DanAakesen/jarvis/pull/2148).

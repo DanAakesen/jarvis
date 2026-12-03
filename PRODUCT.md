@@ -44,6 +44,8 @@ Show actual issues, PRs, worker state and releases, and surface what needs Dan's
 
 ### Usage and Status
 
+People and topics on X are global settings. Each person needs a handle and a description of what matters. Topics use the description alone. Dan chooses Inbox delivery or Inbox plus a phone notification per entry.
+
 Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must show configured Foundry services and the runner as working between uses. Keep a reported failure visible until recovery, show when a status read fails, and retain the check times and maintenance evidence.
 
 ### Notes
