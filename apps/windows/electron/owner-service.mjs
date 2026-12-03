@@ -1,13 +1,13 @@
 import { isHtmlArtifact } from "@jarvis/contracts";
 import { workspaceFeed } from "./workspace-feed.mjs";
 import { attachmentForm, attachmentType, validAttachmentId } from "../shared/attachments.mjs";
-import { createDictation, dictationLanguages } from "./dictation.mjs";
+import { locateDevice, createDictation, dictationLanguages } from "./dictation.mjs";
 import { createVoiceTransport } from "./voice-transport.mjs";
 import { createChatTransport } from "./chat-transport.mjs";
 import {libraryRecovery} from "./library-recovery.mjs";
 import { preferenceOutbox } from "./preference-outbox.mjs";
 import { workspaceRequest } from "./workspace-request.mjs";
-import { desktopCapturer, dialog, ipcMain, safeStorage } from "electron";
+import { desktopCapturer, dialog, ipcMain, net, safeStorage } from "electron";
 import { authorizeOwner } from "./owner-authorization.mjs";
 import { retryableSignIn } from "./sign-in-browser.mjs";
 import { readFile, writeFile, rename, rm } from "node:fs/promises";
@@ -17,13 +17,20 @@ import { PublicClientApplication } from "@azure/msal-node";
 const tenant = "802efa29-17f2-4a79-8f5f-38f087aed96a";
 const clientId = "36dc1d0c-5c0d-43bc-825d-5a14a610a386";
 const scope = "api://9f751b64-ea0f-484f-bf09-f08276a69e2f/access_as_user";
+import {createHash} from "node:crypto";
+import {offlineStore,cachedReads} from "./offline-store.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
 export function registerOwnerService({ owns, userData, send, artifacts, resetPanel, panelDecision, sharedTab }) {
   const file = join(userData, "owner-session.dat");
   let session;
+  let connected=true;
+  function connectivity(value){
+    if(connected!==value){connected=value;send("owner:connectivity",value);}
+  }
   const reads=readQueue();
+  const cache=offlineStore(userData,safeStorage,()=>session);
   let transition;
   let micUntil=0, cameraUntil=0;
   let voiceIntent;
@@ -45,12 +52,16 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     const fetchOnce=async()=>{
       if(queued&&session?.token!==token) throw Error("The signed-in account changed.");
       try {
-        return await fetch(new URL(path, origin), {
-          method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
+        if(!net.isOnline())throw Error("Offline");
+        const result=await fetch(new URL(path, origin), {
+          method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/now/workspace/maps/nearest" ? 50000 : path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
           headers: { Authorization: "Bearer " + token, ...(body && !(body instanceof FormData) ? {"Content-Type":"application/json"} : {}), ...headers },
           ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {})
         });
+        connectivity(true);
+        return result;
       } catch {
+        if(!signal?.aborted)connectivity(false);
         throw new Error(method === "GET" ? "Jarvis could not reach the server." : "The server could not confirm the change. Refresh before retrying.");
       }
     };
@@ -60,7 +71,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       if (response.status === 401 && session?.token === token) {
         session = null;
         clearDevices();
-        await Promise.all([rm(file,{force:true}),recovery.clear()]);
+        await rm(file,{force:true});
       }
       throw new Error(response.status === 401 ? "Your session has expired. Sign in again." : "Jarvis returned HTTP " + response.status + ".");
     }
@@ -83,7 +94,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       try {
         const profile = await (await request(receipt.token,"GET","/me")).json();
         if(typeof profile.name!=="string"||!profile.name.trim())throw new Error("The owner profile is unavailable.");
-        next={token:receipt.token,name:profile.name};
+        next={token:receipt.token,name:profile.name,ownerKey:result.account?.homeAccountId};
         await writeFile(file + ".tmp", safeStorage.encryptString(JSON.stringify(next)));
         await rename(file + ".tmp", file);
       } catch {
@@ -123,7 +134,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
   });
   handle("dictation-stop",dictation.stop);
   const feed=workspaceFeed(ownerRequest,event=>send("owner:workspace-event",event),panelDecision,sharedTab);
-  const voice=createVoiceTransport({origin,owner:current,origins:feed,emit:event=>send("owner:voice-event",event)});
+  const voice=createVoiceTransport({origin,owner:current,request:ownerRequest,origins:feed,emit:event=>send("owner:voice-event",event)});
   let choices=[], selectedDisplay, displayUntil=0, selectionEpoch=0;
   handle("display-list",async()=>{
     selectedDisplay=undefined;choices=[];displayUntil=0;
@@ -247,7 +258,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     voice.reset();
     send("owner:media-stop",null);
   }
-  function clearDevices(){resetPanel?.();stopMedia();chat.reset();feed.stop();artifacts.clear();}
+  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();chat.reset();feed.stop();artifacts.clear();}
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
   handle("chat-stop",chat.stop);
@@ -261,7 +272,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
     await ownerRequest("DELETE", all===true?"/auth/sessions":"/auth/session");
     clearDevices();
     session = null;
-    await Promise.all([rm(file,{force:true}),recovery.clear()]);
+    await Promise.all([rm(file,{force:true}),recovery.clear(),cache.clear()]);
   }));
   const queueFile=join(userData,"owner-note-preferences.dat");
   const preferences=preferenceOutbox({
@@ -284,22 +295,54 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
       if(!await current())throw new Error("Sign in to sync Notes.");
       return preferences.add(input?.operations);
     }
-    if(operation==="preferences") await preferences.retry();
+    const owner=await current();
+    if(!owner)throw Error("Sign in to load your data.");
+    if(operation==="locationOnce")return locateDevice();
+    if(operation==="loadLocal"||operation==="saveLocal"){
+      if(owner.name!==input?.owner||!["calendar-edit","chat-edit"].includes(input?.key))throw Error("Local account mismatch.");
+      return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
+    }
     const {method, path, body, headers}=workspaceRequest(operation,input);
     const expectedConflict = ["writeDraft","factoryControl","writePreferences","createNote","saveNote"].includes(operation);
-    const response=await ownerRequest(method,path,body,headers,expectedConflict ? [409] : []);
+    const remember=method==="GET"&&cachedReads.has(operation)&&!input?.query&&!input?.before&&!(operation==="history"&&input?.limit===1);
+    let response;
+    try{
+      if(operation==="preferences") await preferences.retry();
+      response=await ownerRequest(method,path,body,headers,expectedConflict ? [409] : []);
+    }catch(error){
+      if(remember&&/could not reach the server|could not confirm the change/.test(error.message)){
+        const copy=await cache.load(owner.token,path);
+        if(copy!==null)return copy;
+        throw Error("Offline. Open this item online once to keep a local copy.");
+      }
+      throw error;
+    }
     if (response.status === 409) return { conflict: await response.json() };
-    return response.status===204 ? null : response.json();
+    const value=response.status===204?null:await response.json();
+    if(remember)void cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
+    return value;
   });
   handle("appearance", async tag => {
     if (tag != null && (typeof tag !== "string" || tag.length > 200 || /[\r\n]/.test(tag))) throw new Error("Invalid settings revision.");
-    const result = await ownerRequest("GET", "/settings/appearance", undefined, tag ? {"If-None-Match":tag} : {});
-    return result.status === 304 ? {unchanged:true} : {data:await result.json(), etag:result.headers.get("etag")};
+    const owner=await current();
+    try{
+      const result=await ownerRequest("GET","/settings/appearance",undefined,tag?{"If-None-Match":tag}:{});
+      if(result.status===304)return {unchanged:true};
+      const value={data:await result.json(),etag:result.headers.get("etag")};
+      void cache.save(owner.token,"appearance",value).catch(()=>send("owner:offline-error",null));
+      return value;
+    }catch(error){
+      if(owner&&/could not reach/.test(error.message)){
+        const copy=await cache.load(owner.token,"appearance");
+        if(copy)return copy;
+      }
+      throw error;
+    }
   });
   handle("save-appearance", async changes => {
     if (!changes || typeof changes !== "object" || Array.isArray(changes) || JSON.stringify(changes).length > 12000) throw new Error("Invalid Appearance changes.");
     const res = await ownerRequest("PATCH", "/settings", {settings:{appearance:changes}});
     await res.body?.cancel();
   });
-  return {stopMedia,takeDisplay,canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,close:clearDevices};
+  return {stopMedia,takeDisplay,canShare:()=>!!selectedDisplay&&Date.now()<displayUntil,canUseCamera:()=>Date.now()<cameraUntil,canUseMicrophone:()=>Date.now()<micUntil,browserKey:()=>session?createHash("sha256").update(session.token).digest("hex"):null,close:()=>clearDevices(true)};
 }

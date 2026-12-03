@@ -27,8 +27,7 @@ current configuration, four loaded orb presets, matching accents and the
 selected preset. It does not assert every tint or make writes. A synthetic
 four-line brief folded to its advertised two lines and expanded in place.
 
-Home and Calendar share an inline event editor and one in-memory draft per
-signed-in session. The sample layout check creates, renames, switches pages,
+Home and Calendar share an inline event editor and one recoverable draft per signed-in owner. The sample layout check creates, renames, switches pages,
 reopens and confirms removal. check-calendar-conflict.cjs simulates a stale
 event and an account change during a retry. Time tests cover Copenhagen
 clock changes, preserved seconds and exclusive all-day ends. Live reads
@@ -44,9 +43,7 @@ directly across desktop and widget surfaces.
 Map cards keep the last 32 edited searches and routes in memory for the
 active owner. The desktop opens a separate tab and the widget opens an
 external link. Driving and walking require an explicit origin. Arrival
-and buffer are shown in the card only. iPhone lookup IDs, precise location,
-radius and nearest-place ordering are not portable. A web search is a
-fresh lookup. With Vite running, `npx electron scripts/check-map-result.cjs`
+and buffer are shown in the card. The shared lookup ID retrieves a temporary MapKit preview and the ordered places from a compatible iPhone. The card can start a fresh nearest lookup using the phone or an explicit origin. With Vite running, `npx electron scripts/check-map-result.cjs`
 checks widget-to-desktop edits. The separate public
 `npx electron scripts/check-maps-web.mjs` opened Times Square to Central
 Park in a real panel tab and verified the landmarks, walking controls
@@ -297,12 +294,11 @@ without sending. Recognition accuracy and a physical microphone remain
 separate acceptance checks.
 The embedded browser executor supports reading, following links, scrolling and
 waiting. Maps can open through Apple Maps on the web. Hardware-specific Apple
-services remain on their devices. The Voice relay rejects screen and camera
-context. Windows training entries use the structured service and its Vault
+services remain on their devices. Windows Voice can request one caption per utterance from the explicitly selected screen or camera. Windows training entries use the structured service and its Vault
 mirror. Individual iPhone gym notes open in Notes. A single lift has inline
 exercise, weight, reps and sets fields plus the full Markdown note. An isolated
 Vault test verified a decimal-comma edit and unchanged surrounding bytes.
-Session-only and multi-lift files keep the standard editor. The remaining table is the
+Session-only and multi-lift gym notes support inline session and lift fields alongside the Markdown editor. The remaining table is the
 target for full cross-device acceptance.
 
 ### Full desktop inventory

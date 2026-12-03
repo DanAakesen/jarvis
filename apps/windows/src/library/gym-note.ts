@@ -4,11 +4,12 @@ type Source = { id: string; parts?: { head: string } | null; body: string };
 type Lift = { exercise: string; weight: string; reps: string; sets: string };
 
 // Accept partially typed field values so the editor survives clearing a number.
-export function readLift(note: Source) {
+export function readLift(note: Source, index?:number) {
   if (!mobileLog.test(note.id) || !/^type: gym-log\r?$/m.test(note.parts?.head ?? "")) return;
   const lines = [...note.body.matchAll(/^- Lift: [^\r\n]*/gm)];
-  if (lines.length !== 1) return;
-  const line = lines[0];
+  if (index===undefined && lines.length !== 1) return;
+  const line = lines[index??0];
+  if(!line)return;
   const match = /^- Lift: (.*) · (.*?) kg × (.*?) × (.*)$/.exec(line[0]);
   if (!match) return;
   const [, exercise, weight, reps, sets] = match;
@@ -20,6 +21,33 @@ export function readLift(note: Source) {
     change(field: keyof Lift, value: string) {
       const v = { ...values, [field]: value };
       return before + "- Lift: " + v.exercise + " · " + v.weight + " kg × " + v.reps + " × " + v.sets + after;
+    }
+  };
+}
+
+export function readLifts(note:Source){
+  return [...note.body.matchAll(/^- Lift: /gm)].flatMap((_,index)=>{
+    const lift=readLift(note,index);
+    return lift?[lift]:[];
+  });
+}
+export const sessions=["chest","back","arms","legs","cardio"];
+export const sessionTitle=(value:string)=>value[0].toUpperCase()+value.slice(1);
+export function gymSession(note:Source) {
+  const path=mobileLog.exec(note.id), head=note.parts?.head??"";
+  if(!path||!/^type: gym-log\r?$/m.test(head)||!sessions.includes(path[4]))return;
+  const name=/^session: (\w+)/m.exec(head)?.[1];
+  const date=/^date: (\d{4}-\d\d-\d\d)/m.exec(head)?.[1];
+  const time=/^time: (\d\d:\d\d)/m.exec(head)?.[1];
+  if(!name||!sessions.includes(name)||!date||!time)return;
+  return {name,date,time,filename:date+"-"+time.replace(":","")+"-"+name+".md",
+    change(value:string,day:string,hour:string){
+      return {
+        head:head.replace(/^session: [^\r\n]+/m,"session: "+value)
+          .replace(/^date: [^\r\n]+/m,"date: "+day).replace(/^time: [^\r\n]+/m,"time: "+hour),
+        body:note.body.replace(/^- Session: [^\r\n]+/m,"- Session: "+sessionTitle(value))
+          .replace(/^- Date: [^\r\n]+/m,"- Date: "+day+" "+hour)
+      };
     }
   };
 }

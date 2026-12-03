@@ -361,6 +361,10 @@ html[data-hidden="true"] .composer-icon > svg {
 .visual-feed small {color:var(--muted);}
 .visual-feed select {width:100%;max-width:100%;text-overflow:ellipsis;}
 .visual-feed video {width:73px;height:44px;object-fit:contain;border-radius:7px;background:black;}
+.voice-visual { position:absolute; left:8px;top:6px;right:8px;z-index:3;display:flex;align-items:center;gap:4px;pointer-events:none; }
+.voice-visual > * {pointer-events:auto;min-width:0;}
+.voice-visual > button svg {color:var(--amber);}
+.sync-state { color:var(--amber); font-size:12px; padding:2px 6px; font-variant-numeric:tabular-nums; }
 .composer-menu {
   overflow:auto;
   max-height:min(220px, 45vh);
@@ -375,7 +379,11 @@ html[data-hidden="true"] .composer-icon > svg {
   box-shadow: 0 10px 30px rgb(0 0 0 / 32%);
   z-index: 15;
 }
-.composer-menu button {
+.chat-composer .composer-menu button.ui-button,
+.chat-composer .composer-menu button[role=menuitem] {
+  justify-content:flex-start;
+  text-align:left;
+  font-weight:450;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -384,9 +392,14 @@ html[data-hidden="true"] .composer-icon > svg {
   border: 0;
   background: transparent;
   padding: 7px 9px;
-  color: #929eaa;
-  font-size: 12px;
+  color:var(--text);
+  font-size:13px;
 }
+.composer-menu button svg { flex:none; color:var(--amber); transition:transform .2s cubic-bezier(.2,.8,.2,1); }
+.composer-menu button:is(:hover,:focus-visible) svg { transform:translateY(-1px) scale(1.12); }
+.composer-menu button:nth-of-type(4) { margin-top:7px; position:relative; }
+.composer-menu button:nth-of-type(4)::before { content:""; position:absolute; inset:-4px 10px auto; height:1px; background:var(--chat-rule); }
+@media(prefers-reduced-motion:reduce){.composer-menu button svg{transition:none}}
 .composer-menu p {
   font-size: 11px;
   line-height: 1.5;

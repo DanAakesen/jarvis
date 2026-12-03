@@ -1,6 +1,7 @@
 import { useExitGuard } from "../ui/useExitGuard";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import {online} from "../ui/connectivity";
 type Draft={text:string;revision:number};
 type Response=Draft|{conflict:Draft};
 
@@ -11,6 +12,18 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
   const [conflict,setConflict]=useState<Draft|null>(null),[error,setError]=useState("");
   const life=useRef(0),queue=useRef<Promise<unknown>>(Promise.resolve()),timer=useRef(0);
   const api=window.jarvisWindow;
+  const localReady=useRef(false);
+  const lastSaved=useRef("");
+  function keep(){
+    if(!owner||!api?.onConnectivity||!localReady.current)return;
+    const value={text:local.current,base:baseline.current};
+    const json=JSON.stringify(value);
+    if(lastSaved.current===json)return;
+    lastSaved.current=json;
+    void api.workspace("saveLocal",{owner,key:"chat-edit",value}).catch(()=>{
+      lastSaved.current="";setError("Could not keep your draft on this PC.");
+    });
+  }
   function showConflict(value:Draft|null){collision.current=value;setConflict(value);}
   function adopt(draft:Draft){baseline.current=draft;local.current=draft.text;render(draft.text);showConflict(null);}
   function reconcile(remote:Draft) {
@@ -39,9 +52,9 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
     await ordered(async()=>{
       if(generation!==life.current)return;
       const remote=await api.workspace<Draft>("draft");
-      if(generation===life.current){reconcile(remote);setError("");}
+      if(generation===life.current&&(online()||!baseline.current)){reconcile(remote);keep();setError("");}
     });
-    if(generation===life.current&&!collision.current&&baseline.current&&local.current!==baseline.current.text){
+    if(online()&&generation===life.current&&!collision.current&&baseline.current&&local.current!==baseline.current.text){
       await flush();
     }
   }
@@ -67,17 +80,19 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
         if(collision.current)throw new Error("This draft also changed on another device.");
         return baseline.current??undefined;
       }
-      baseline.current=result;setError("");return result;
+      baseline.current=result;keep();setError("");return result;
     });
   }
   function edit(text:string){
     local.current=text;render(text);clearTimeout(timer.current);
-    timer.current=window.setTimeout(()=>void flush().catch(e=>setError(e.message)),450);
+    keep();
+    if(online())timer.current=window.setTimeout(()=>void flush().catch(e=>setError(e.message)),450);
   }
   function choose(useLocal:boolean){
     const remote=collision.current;if(!remote)return;
     if(useLocal){baseline.current=remote;showConflict(null);void flush().catch(e=>setError(e.message));}
     else adopt(remote);
+    keep();
     setError("");
   }
   function accepted(text:string){
@@ -85,7 +100,7 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
     if(local.current===text){local.current="";render("");}
     // Reload the revision advanced by accepted send/steer. A concurrent edit remains server-owned.
     if(baseline.current)baseline.current={...baseline.current,text:local.current===""?"":baseline.current.text};
-    void fetchNow().catch(e=>setError(e.message));
+    keep();void fetchNow().catch(e=>setError(e.message));
   }
   const fetchRef=useRef(fetchNow);fetchRef.current=fetchNow;
   const refresh=useCallback(()=>void fetchRef.current().catch(e=>setError(e.message)),[]);
@@ -94,6 +109,18 @@ export function useSharedDraft(owner:string|null, render:(value:string)=>void) {
     if(!api)return;
     render("");
     if(!owner)return;
+    localReady.current=false;lastSaved.current="";
+    const run=life.current;
+    if(api.onConnectivity)void ordered(async()=>{
+      const saved=await api.workspace<{text:string;base:Draft|null}|null>("loadLocal",{owner,key:"chat-edit"});
+      if(run!==life.current)return;
+      localReady.current=true;
+      if(saved){
+        baseline.current=saved.base;
+        if(!local.current){local.current=saved.text;render(saved.text);}
+      }
+      keep();
+    }).catch(()=>setError("Could not recover the local Chat draft."));
     const visible=()=>{if(!document.hidden)refresh();};
     visible();window.addEventListener("online",visible);window.addEventListener("focus",visible);document.addEventListener("visibilitychange",visible);
     const poll=window.setInterval(visible,15000);

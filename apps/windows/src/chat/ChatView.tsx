@@ -2,6 +2,7 @@ import { SentAttachment } from "./SentAttachment";
 import {CopyAction} from "../ui/CopyAction";
 import { MarkdownText } from "../ui/MarkdownText";
 import { ChatResultSlot } from "./ChatResultSlot";
+import {VoiceSharing} from "./useVisualFeed";
 import { ToolActivity, placeTools, type ActivityMessage } from "./ToolActivity";
 import { lazy, Suspense, useContext, useDeferredValue, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -57,7 +58,7 @@ export function ChatView({
   // Commit interactive controls first. React can yield while preparing
   // the history and ambient canvas without delaying the opening gesture.
   const desktopReady=useDeferredValue(true,false);
-  const ready=!full||desktopReady;
+  const ready=desktopReady;
   const [ambient,setAmbient]=useState(!!full||reduced);
   useEffect(()=>{
     if (ambient || full || reduced) return;
@@ -103,7 +104,8 @@ export function ChatView({
       element.scrollTop+=saved.row.getBoundingClientRect().top-saved.top;
       anchor.current=null;
     }else if(follow){
-      element.scrollTop=element.scrollHeight;
+      const frame=requestAnimationFrame(()=>{element.scrollTop=Number.MAX_SAFE_INTEGER;});
+      return ()=>cancelAnimationFrame(frame);
     }
   },[state.messages,state.phase,state.voice,chat.tools,follow,start,ready]);
   useLayoutEffect(()=>{
@@ -121,11 +123,12 @@ export function ChatView({
   useLayoutEffect(()=>{
     const element=messages.current;
     if(!element||!follow||state.voice||replyTarget)return;
-    const resize=new ResizeObserver(()=>{element.scrollTop=element.scrollHeight;});
+    let frame=0;
+    const resize=new ResizeObserver(()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>{element.scrollTop=Number.MAX_SAFE_INTEGER;});});
     resize.observe(element);
     const newest=element.querySelectorAll(".chat-turn");
     if(newest.length)resize.observe(newest[newest.length-1]);
-    return ()=>resize.disconnect();
+    return ()=>{cancelAnimationFrame(frame);resize.disconnect();};
   },[follow,state.voice,replyTarget,state.messages.at(-1)?.id,ready]);
   const latest=()=>{
     anchor.current=null;
@@ -169,6 +172,7 @@ export function ChatView({
             exit={{ opacity: 0 }}
             transition={{ duration: reduced ? 0 : .25, ease:[.16,1,.3,1] }}
           >
+            {chat.live&&<VoiceSharing/>}
             <div className="voice-orb-space" aria-hidden="true"/>
             <Activity chat={chat} />
             <div

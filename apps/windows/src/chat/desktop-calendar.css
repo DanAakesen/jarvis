@@ -10,6 +10,9 @@
 .calendar-day span {font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .calendar-day[aria-pressed=true] {outline:1px solid var(--amber);background:var(--control-selected);}
 .calendar-agenda {display:grid;gap:6px;}.calendar-agenda small {margin-left:auto;}
+.calendar-pending {display:grid;gap:6px;color:var(--muted);}
+.calendar-pending small {margin-left:auto;}
+.calendar-pending strong {color:var(--text);font-weight:550;}
 .calendar-editor {background:var(--surface);border:1px solid var(--control-line);border-radius:12px;padding:14px;}
 .calendar-editor fieldset {border:0;display:grid;gap:10px;margin:0;padding:0;}.calendar-editor label {display:flex;gap:8px;align-items:center;}.calendar-editor legend {font-size:18px;margin-bottom:12px;}
 @media(max-width:700px){.calendar-day {padding:4px;}.calendar-day small {font-size:10px;}.calendar-periods {margin-left:0;}}

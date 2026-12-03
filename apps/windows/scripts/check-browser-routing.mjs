@@ -31,7 +31,7 @@ async function check(){
     await call(owner,id,"register");
     await call(owner,id,"bounds",{x:0,y:250*i,width:500,height:245});
     const tab=win.contentView.children.at(-1).webContents;
-    if(!i)tab.session.protocol.handle("https",r=>new Response("<title>Same title</title>"+(new URL(r.url).pathname==="/forecast"?"Forecast ready":'<a href="/forecast">Forecast</a>'),{headers:{"Content-Type":"text/html"}}));
+    if(!i)tab.session.protocol.handle("https",r=>new Response("<title>Same title</title>"+(new URL(r.url).pathname==="/forecast"?"Forecast ready":'<a href="/forecast">Forecast</a><input aria-label="City"><select aria-label="Days"><option>One</option><option>Two</option></select><input type="password" aria-label="Private">'),{headers:{"Content-Type":"text/html"}}));
     await call(owner,id,"navigate","https://example.org/page"+i);tabs.push(tab);
   }
   await call(owner,ids[0],"share",true);
@@ -103,6 +103,14 @@ async function check(){
   const signal=new AbortController().signal;
   const granted={...origin,grant:captured.share.windowsTab.grant};
   const inspect=()=>broker.requestWindowsBrowser(granted,{kind:"inspect",tabId:ids[0]},signal);
+  for(const [name,action,fields] of [["City","type",{text:"Vejle"}],["Days","select",{value:"Two"}]]){
+    const snap=await inspect();
+    assert(!snap.elements.some(el=>el.name==="Private"));
+    const field=snap.elements.find(el=>el.name===name);
+    assert(field);
+    await broker.requestWindowsBrowser(granted,{kind:"act",tabId:ids[0],input:{tabId:ids[0],snapshotId:snap.snapshotId,action,elementIndex:field.index,...fields}},signal);
+  }
+  assert.equal(await tabs[0].executeJavaScript("document.querySelector('input').value+document.querySelector('select').value"),"VejleTwo");
   const before=await inspect();
   const link=before.elements.find(e=>e.role==="link"&&e.name==="Forecast");
   assert(link);

@@ -14,7 +14,9 @@ void app.whenReady().then(async()=>{
    const dep=name=>performance.getEntriesByType('resource').find(r=>r.name.includes('/deps/'+name+'.js'))?.name;
    const {default:React}=await import(dep('react'));
    const {default:dom}=await import(dep('react-dom_client'));
-   const {EventDraft}=await import("/src/chat/EventDraft.tsx");
+   const source=await (await fetch("/src/chat/DesktopCalendar.tsx")).text();
+   const provider=source.match(/from "([^"]*EventDraft[.]tsx[^"]*)"/)?.[1];
+   const {EventDraft}=await import(provider);
    const {useEventEditor}=await import("/src/chat/DesktopCalendar.tsx");
    const pause=()=>new Promise(r=>setTimeout(r,100));
    const host=document.createElement("div");
@@ -31,8 +33,10 @@ void app.whenReady().then(async()=>{
      return event.editor;
    }
    async function show(owner){
+     event=null;
      root.render(React.createElement(EventDraft,{owner},React.createElement(Form,{owner})));
-     await pause();
+     for(let i=0;i<50&&!event;i++)await pause();
+     if(!event)throw Error("Calendar editor did not mount");
    }
    await show("first");
    event.open({id:'sample',etag:'"first"',subject:"Original",allDay:true,start:"2026-12-02",end:"2026-12-03"});

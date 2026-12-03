@@ -149,7 +149,8 @@ export default function FullChatApp({
           <header className="full-chat-heading">
             <h1>{navigationLabel(desktopPage??section)}</h1>
             <div className="full-heading-actions">
-              {(!window.jarvisWindow||account)&&<Activity key={account} feed={attention}/> }
+              {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
+              {(!window.jarvisWindow||account)&&<Activity key={account} feed={attention} library={library} openTask={inspectTask}/> }
               {!desktopPage&&section==="chat"&&<IconButton label={workspace.display.panelOpen?"Hide side panel":"Show side panel"} aria-expanded={workspace.display.panelOpen} aria-controls="chat-side-panel" onClick={()=>workspace.setPanel(!workspace.display.panelOpen)}><SidebarSimple size={19} style={{transform:"scaleX(-1)"}}/></IconButton>}
 
             </div>

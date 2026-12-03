@@ -1,4 +1,11 @@
 .map-result {display:grid;gap:10px;min-width:0;}
+.map-card-preview img {display:block;width:100%;max-height:220px;object-fit:contain;border-radius:14px;}
+.map-card-preview ol {list-style:none;margin:8px 0 0;padding:0;}
+.map-card-preview li {padding:4px 0;}
+.map-card-preview li+li {border-top:1px solid var(--chat-rule);}
+.map-card-preview li button {text-align:left;}
+.map-card-preview li button span {font-variant-numeric:tabular-nums;min-width:1.4em;color:var(--muted);}
+.map-card-preview li div {display:grid;gap:3px;padding:0 8px 4px 2.35em;}
 .map-result>div {display:flex;gap:6px;flex-wrap:wrap;}
 .map-result .ui-quiet {padding:4px 7px;gap:6px;min-height:30px;font-size:13px;}
 .map-result .ui-quiet[aria-pressed=true],.map-result>button:enabled {color:var(--amber);}

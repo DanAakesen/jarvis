@@ -7,7 +7,7 @@ type Choice = {id:string;name:string};
 type Feed = {source:"screen"|"camera";stream:MediaStream;label:string};
 const release=(stream?:MediaStream)=>stream?.getTracks().forEach(t=>t.stop());
 
-export function useVisualFeed() {
+export function useVisualFeed(voice=false) {
   const api=window.jarvisWindow;
   const video=useRef<HTMLVideoElement>(null);
   const live=useRef<Feed|null>(null);
@@ -99,7 +99,7 @@ export function useVisualFeed() {
     </div>}
     {feed&&<div className="visual-feed">
       <video ref={video} autoPlay muted playsInline aria-label="Sharing preview"/>
-      <div><strong>{feed.label}</strong><small>One frame with each sent message</small></div>
+      <div><strong>{feed.label}</strong><small>{voice?"One frame per spoken request":"One frame with each sent message"}</small></div>
       {close}
     </div>}
     {error&&<div className="visual-feed" role="alert">{error}<IconButton label="Dismiss" onClick={()=>setError("")}><X/></IconButton></div>}
@@ -108,5 +108,26 @@ export function useVisualFeed() {
     {label:"Share window or screen",Icon:Monitor,run:list},
     {label:"Live camera",Icon:Camera,run:()=>start("camera")},
   ]:[];
-  return {actions,controls,stop,sample,setError,starting};
+  return {actions,controls,stop,sample,setError,starting,source:feed?.source};
+}
+
+export function VoiceSharing() {
+  const feed=useVisualFeed(true);
+  const api=window.jarvisWindow;
+  const ref=useRef(feed);ref.current=feed;
+  useEffect(()=>{
+    if(!api||!feed.source)return;
+    const off=api.onVoiceEvent(e=>{
+      if(e.type==="jarvis.voice.visual.error")ref.current.setError("Jarvis could not see this frame.");
+      if(e.type==="jarvis.voice.visual.request"&&e.source===ref.current.source){
+        let frame;
+        try{frame=ref.current.sample()?.frame;}catch{ref.current.setError("Preview unavailable.");}
+        api.voiceFrame({type:"jarvis.voice.visual.result",id:e.id,frame});
+      }
+    });
+    api.voiceFrame({type:"jarvis.voice.visual.source",source:feed.source});
+    return ()=>{off();api.voiceFrame({type:"jarvis.voice.visual.source",source:null});};
+  },[feed.source,api]);
+  return <div className="voice-visual">{!feed.source&&!feed.starting&&feed.actions.map(({Icon,label,run})=>
+    <IconButton key={label} label={label} onClick={()=>void run()}><Icon size={19}/></IconButton>)}{feed.controls}</div>;
 }

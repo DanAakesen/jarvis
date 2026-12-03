@@ -32,7 +32,7 @@ export function libraryRecovery(directory,crypto,current){
   async function identity(){
     const session=await current();
     if(!session)throw Error("Sign in to recover edits.");
-    return createHash("sha256").update(session.token).digest("hex");
+    return createHash("sha256").update(session.ownerKey||session.token).digest("hex");
   }
   const erase=async()=>{
     await rm(file,{force:true});
@@ -49,6 +49,7 @@ export function libraryRecovery(directory,crypto,current){
         const {result}=await crypto.decryptStringAsync(bytes);
         const saved=JSON.parse(result);
         if(saved.owner===owner)data=validate(saved.data);
+        else await rename(file,file+"."+randomUUID()+".bak");
       }
       if(owner!==await identity())throw Error("Account changed.");
       lease=randomUUID();

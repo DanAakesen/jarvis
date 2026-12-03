@@ -24,7 +24,7 @@ export function WindowsSettings(){
   return <div>
     {error&&<p role="alert">{error}</p>}
     <fieldset className="settings-fields">
-      {([["solid","Reduce transparency"],["reduceMotion","Reduce motion"],["notifications","Notify me about replies, reminders, approvals and activity while Jarvis is running"]] as const).map(([key,label])=>
+      {([["solid","Reduce transparency"],["reduceMotion","Reduce motion"],["notifications","Keep Jarvis in the system tray for alerts when I close the window"]] as const).map(([key,label])=>
         <label className="settings-toggle" key={key}>{label}<input type="checkbox" checked={settings[key]} onChange={e=>change({[key]:e.target.checked})}/></label>)}
     </fieldset>
     <h3>Voice and camera</h3>
@@ -41,9 +41,10 @@ export function WindowsSettings(){
     </fieldset>
     <h3>Dictation</h3>
     <p>Windows Speech uses the system’s default microphone and installed speech languages.</p>
+    {languages.includes("mul")&&<p>Handy recognises the language on this PC. Stop dictation to transcribe up to one minute. Audio stays in memory.</p>}
     <SelectField label="Recognition language" value={settings.language} onChange={language=>change({language})}>
-      <option value="">Windows default</option>
-      {languages.map(code=><option key={code} value={code}>{names.of(code)??code}</option>)}
+      <option value="">{languages.includes("mul")?"Automatic · Handy on this PC":"Windows default"}</option>
+      {languages.map(code=><option key={code} value={code}>{code==="mul"?"Handy · Danish, English and more":names.of(code)??code}</option>)}
     </SelectField>
   </div>;
 }

@@ -12,7 +12,7 @@ const check = async()=>{
  let feed, notified, selected, chat=0;
  const id=crypto.randomUUID();
  const row={id,title:"Review the drawings",body:"Your task is due now.",state:"new",kind:"finding",
-   category:"todo",ownerRequested:true,runId:null,dueAt:new Date().toISOString()};
+   category:"todo",ownerRequested:true,runId:null,evidence:[{source:"todos",task:{path:"Personal.md",version:"current"}}],dueAt:new Date().toISOString()};
  window.jarvisWindow=new Proxy({
    notify:(kind,key)=>{if(kind==="reminder")notified=key;},
    workspace:async(op,input)=>{
@@ -24,9 +24,11 @@ const check = async()=>{
      throw Error("Unexpected operation "+op);
    }
  },{get:(o,k)=>o[k]??(String(k).startsWith("on")?()=>()=>{}:async()=>{})});
+ let picked;
+ const library={tasks:{items:[{id:"wrong",title:row.title,noteId:"Personal.md",version:"old"},{id:"right",title:row.title,noteId:"Personal.md",version:"current"}]}};
  function Test(){
    feed=useActivity("fixture",()=>false,()=>false,()=>{},()=>chat++,true);
-   return React.createElement(Activity,{feed});
+   return React.createElement(Activity,{feed,library,openTask:key=>{picked=key;}});
  }
  const root=document.body.appendChild(document.createElement("main"));
  root.className="full-chat-main";
@@ -42,6 +44,10 @@ const check = async()=>{
  if(selected||chat)throw Error("Opening reminder changed Chat");
  window.completeReminderTest=async()=>{
    root.querySelector("article footer button").click();
+   await until(()=>picked==="right"&&feed.target===null&&!root.querySelector("dialog[open]"));
+   feed.setTarget("reminder:"+id);
+   await until(()=>root.querySelector("dialog[open] article footer button"));
+   [...root.querySelectorAll("article footer button")].find(b=>b.textContent==="Discuss in Chat").click();
    await until(()=>selected===id&&chat===1&&!root.querySelector("dialog[open]"));
    return "Reminder dispatched, opened by occurrence, and selected only by Discuss in Chat.";
  };

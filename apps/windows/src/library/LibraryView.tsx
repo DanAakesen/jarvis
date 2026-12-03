@@ -1,4 +1,4 @@
-import { readLift, liftError } from "./gym-note";
+import { readLifts, liftError, gymSession, sessions, sessionTitle } from "./gym-note";
 import { NoteBody } from "./NoteBody";
 import { useNoteSearch } from "./useNoteSearch";
 import { LibraryOrganize, RemoveRecord } from "./LibraryActions";
@@ -240,8 +240,15 @@ export function NotesView({ library, full = false, detail }: { library: Library;
     library.setBranches(expanded);
   }
   function fields(note: Note, existing: boolean) {
-    const lift = readLift(note);
-    const problem = lift && liftError(lift.values);
+    const lifts=readLifts(note), session=gymSession(note);
+    const problem=lifts.map(l=>liftError(l.values)).find(Boolean);
+    function changeSession(name:string,stamp:string){
+      if(!session||!note.parts||!stamp)return;
+      const [day,time]=stamp.split("T");
+      const {head,body}=session.change(name,day,time);
+      const title=note.title==="Gym log: "+sessionTitle(session.name)?"Gym log: "+sessionTitle(name):note.title;
+      notes.change({...note,title,parts:{...note.parts,head},body});
+    }
     const bodyEditor = <NoteBody note={note} existing={existing} notes={notes.items} onChange={body=>notes.change({...note,body})} onOpen={library.openSource}/>;
     return (
       <RecordFields
@@ -282,7 +289,15 @@ export function NotesView({ library, full = false, detail }: { library: Library;
             </option>
           ))}
         </SelectField>
-        {lift ? <>
+        {lifts.length||session ? <>
+          {session&&<>
+            <SelectField label="Session" value={session.name} onChange={v=>changeSession(v,session.date+"T"+session.time)}>
+              {sessions.map(v=><option key={v} value={v}>{sessionTitle(v)}</option>)}
+            </SelectField>
+            <label>Performed<input className="ui-field" type="datetime-local" value={session.date+"T"+session.time}
+              onChange={e=>changeSession(session.name,e.currentTarget.value)}/></label>
+          </>}
+          {lifts.map((lift,i)=><div key={i} style={{display:"grid",gap:8,minWidth:0}}>
           <label>Exercise
             <input className="ui-field" maxLength={80} value={lift.values.exercise}
               onChange={e=>notes.change({...note,body:lift.change("exercise",e.currentTarget.value)})}/>
@@ -297,6 +312,7 @@ export function NotesView({ library, full = false, detail }: { library: Library;
                 }}/>
             </label>)}
           </div>
+          </div>)}
           {problem&&<small role="status">{problem}</small>}
           <details className="lift-source"><summary>Full note</summary>{bodyEditor}</details>
         </> : bodyEditor}
@@ -309,7 +325,7 @@ export function NotesView({ library, full = false, detail }: { library: Library;
   const parent=(path:string)=>path.split("/").slice(0,-1).join("/");
   const pinned=notes.rows.filter(n=>n.pinned).sort((a,b)=>library.prefs.pinnedNotePaths.indexOf(a.id)-library.prefs.pinnedNotePaths.indexOf(b.id));
   const displayed=search
-    ?library.remote?indexed.rows.map(n=>({...n,pinned:library.prefs.pinnedNotePaths.includes(n.id)}))
+    ?library.remote&&indexed.connected?indexed.rows.map(n=>({...n,pinned:library.prefs.pinnedNotePaths.includes(n.id)}))
       :notes.rows.filter(n=>[n.title,n.body,n.folder].some(v=>v.toLowerCase().includes(search)))
     :[...notes.rows];
   if(library.prefs.noteSort==="title")displayed.sort((a,b)=>a.title.localeCompare(b.title));

@@ -45,6 +45,8 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab) {
           if(!uuid.test(data?.sessionId))throw Error("Invalid workspace connection.");
           invalidate(c);c.voiceTab=data.windowsVoiceTab===true;c.session=data.sessionId;c.aware=data.windowsTurnOrigin===true;c.host=typeof data.trustedBlobHost==="string"&&/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(data.trustedBlobHost)?data.trustedBlobHost:undefined;
           c.backoff=1000;ready=true;emit({type:"ready",trustedBlobHost:c.host,windowsTurnOrigin:c.aware,windowsVoiceTab:c.voiceTab});
+        }else if(name==="windows-map"&&c.session&&uuid.test(data?.lookupId)){
+          emit({type:"map",id:data.lookupId});
         }else if(name==="windows-browser"&&c.session&&c.aware){
           void browserOperation(c,data).catch(()=>{});
         }else if(name==="windows-browser-cancel"){

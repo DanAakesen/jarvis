@@ -2,7 +2,7 @@ import {EventDraft} from "./chat/EventDraft";
 import {MapDrafts} from "./ui/MapDrafts";
 import { useAppearance, useTheme } from "./ui/useAppearance";
 import {
-  useLayoutEffect, type ReactNode,
+  useLayoutEffect, startTransition, Activity as ActivityBoundary,
   useCallback,
   useEffect,
   useReducer,
@@ -115,20 +115,6 @@ function subscribeReducedMotion(change: () => void) {
   return () => media.removeEventListener("change", change);
 }
 const readReducedMotion = () => window.matchMedia(reducedMotionQuery).matches;
-// Let the dock paint its first moving frame before mounting the composer
-// and its layout observers. Keep this update local to the panel.
-function WidgetBody({immediate,children}:{immediate:boolean;children:ReactNode}) {
-  const [shown,show]=useState(immediate);
-  useLayoutEffect(()=>{
-    if (immediate||shown) return;
-    let frame=requestAnimationFrame(()=>{
-      frame=requestAnimationFrame(()=>{frame=requestAnimationFrame(()=>show(true));});
-    });
-    return ()=>cancelAnimationFrame(frame);
-  },[immediate,shown]);
-  return immediate||shown?children:null;
-}
-
 export function App() {
   const native = Boolean(window.jarvisWindow);
   const appearance = useAppearance();
@@ -335,6 +321,15 @@ export function App() {
       : "right");
   const mode = state.mode;
   const panelOpen = mode === "open";
+  const [showPanel,setShowPanel]=useState(false);
+  useLayoutEffect(()=>{
+    if(!panelOpen||reduced){setShowPanel(panelOpen);return;}
+    // Paint the spring's first frame before activating transcript layout and focus.
+    let frame=requestAnimationFrame(()=>{
+      frame=requestAnimationFrame(()=>startTransition(()=>setShowPanel(true)));
+    });
+    return ()=>cancelAnimationFrame(frame);
+  },[panelOpen,reduced]);
   const layout = widgetLayout(
     viewport,
     anchor,
@@ -399,8 +394,30 @@ export function App() {
     () => (verticalDock ? 40 : surfaceWidth.get() / 2 + 8) - retraction.get(),
   );
   const optionWidth = useTransform(surfaceWidth, (width) => width - 16);
+  const previousMode=useRef(mode);
+  useLayoutEffect(()=>{
+    const wasOpen=previousMode.current==="open";
+    previousMode.current=mode;
+    const element=widget.current;
+    if(!element||!panelOpen||wasOpen||reduced||resizing||dragging)return;
+    // Commit the final layout once. Chromium can reveal it on the compositor while
+    // React activates the conversation, without resizing text and glass every frame.
+    const oldWidth=surfaceWidth.get(),oldHeight=surfaceHeight.get();
+    const oldCenterX=widgetLeft.get()+surfaceX.get()+oldWidth/2;
+    const oldCenterY=translatedY.get()+headerOffsets(oldHeight,actualEdge).rowTop+32;
+    const w=layout.width,h=layout.height, bottom=actualEdge==="bottom";
+    const finalX=verticalDock?anchor.x:side==="left"?anchor.x-32+w/2:anchor.x+32-w/2;
+    const finalY=verticalDock?anchor.y:layout.y+32;
+    const insetX=Math.max(0,(w-oldWidth)/2),insetY=Math.max(0,h-oldHeight);
+    const start={translate:(oldCenterX-finalX)+"px "+(oldCenterY-finalY)+"px",
+      clipPath:`inset(${bottom?insetY:0}px ${insetX}px ${bottom?0:insetY}px ${insetX}px round 32px)`};
+    const reveal=element.animate([start,{translate:"0px 0px",clipPath:"inset(0px 0px 0px 0px round 20px)"}],
+      {duration:360,easing:"cubic-bezier(.18,.84,.24,1)"});
+    return ()=>reveal.cancel();
+  },[mode,panelOpen,reduced,resizing,dragging,actualEdge,verticalDock,side,anchor.x,anchor.y,layout.width,layout.height,layout.y,
+    surfaceWidth,surfaceHeight,widgetLeft,surfaceX,translatedY]);
   useLayoutEffect(() => {
-    const transition = reduced || resizing ? { duration: 0 } : spring;
+    const transition = reduced || resizing || panelOpen ? { duration: 0 } : spring;
     const position = animateValue(surfaceY, layout.y, transition);
     const tuck = animateValue(
       retraction,
@@ -416,14 +433,14 @@ export function App() {
     const controls = animateValue(
       rawWidth,
       layout.width,
-      reduced || resizing
+      reduced || resizing || panelOpen
         ? { duration: 0 }
         : layout.width === 64
           ? closeSpring
           : { ...revealSpring, delay: verticalDock ? 0.035 : -0.012 },
     );
     return () => controls.stop();
-  }, [layout.width, rawWidth, reduced, resizing, verticalDock]);
+  }, [layout.width, rawWidth, reduced, resizing, verticalDock,panelOpen]);
   const rowWidth = widgetLayout(
     viewport,
     anchor,
@@ -617,6 +634,7 @@ export function App() {
   const [replyTarget,setReplyTarget]=useState<string|null>(null);
   useEffect(()=>setReplyTarget(null),[account]);
   const seenActivity=useRef<string|null>(null);
+  useEffect(()=>{window.jarvisWindow?.backgroundAlerts?.(!!account&&device.notifications);},[account,device.notifications]);
   const approvalId=attention.pending.at(-1)?.id;
   useEffect(()=>{
     const api=window.jarvisWindow;
@@ -714,7 +732,7 @@ export function App() {
               animate={{
                 height: layout.height,
               }}
-              transition={animate}
+              transition={panelOpen?{duration:0}:animate}
               style={{
                 position: "absolute",
                 left: widgetLeft,
@@ -933,8 +951,8 @@ export function App() {
                   aria-hidden={mode !== "open"}
                   inert={mode !== "open"}
                 >
-                  <AnimatePresence initial={false} mode="popLayout">
-                    {mode === "open" && (
+                  <ActivityBoundary mode={panelOpen&&showPanel?"visible":"hidden"}>
+                    <AnimatePresence initial={false} mode="popLayout">
                       <motion.section
                         key={state.section}
                         id={"panel-" + state.section}
@@ -964,13 +982,14 @@ export function App() {
                           ease: [0.16, 1, 0.3, 1],
                         }}
                       >
-                        <WidgetBody immediate={!!reduced||state.section!=="chat"}>
-                          <Activity key={account} feed={attention} widget/>
+                        <>
+                          {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
+                          <Activity key={account} feed={attention} widget library={library} openTask={id=>{library.tasks.open(id);select("tasks");}}/>
                           {renderSection(false)}
-                        </WidgetBody>
+                        </>
                       </motion.section>
-                    )}
-                  </AnimatePresence>
+                    </AnimatePresence>
+                  </ActivityBoundary>
                 </motion.div>
               </motion.div>
               <AnimatePresence>

@@ -6,6 +6,7 @@ import "./desktop-calendar.css";
 
 type Period="Day"|"Week"|"Month";
 import { previewCalendar, replacePreviewCalendar, type CalendarEntry as Entry } from "./calendar-data";
+import {online} from "../ui/connectivity";
 import {useEventDraft} from "./EventDraft";
 import {dayKey,fieldTime,eventFields} from "../../shared/event-time.mjs";
 function date(key:string){return new Date(key+"T00:00:00");}
@@ -24,7 +25,7 @@ export function occurs(e:Entry, day:Date){
 const fmt=(d:Date,opts:Intl.DateTimeFormatOptions)=>d.toLocaleDateString(undefined,opts);
 export function useEventEditor(account:string|null,selected:string) {
   const api=window.jarvisWindow;
-  const {draft,begin,setDraft,busy,setBusy,error,setError,revision,snapshot,accepted}=useEventDraft();
+  const {draft,begin,setDraft,busy,setBusy,error,setError,revision,snapshot,accepted,pending,syncingId,enqueue,update}=useEventDraft();
   const [confirmDelete,setConfirmDelete]=useState(false);
   function create(){
     setError("");setConfirmDelete(false);
@@ -38,6 +39,9 @@ export function useEventEditor(account:string|null,selected:string) {
       const payload=remove?draft:eventFields(draft);
       if(api){
         if(!account)throw new Error("Sign in to save changes.");
+        if(!remove&&!online()){
+          await enqueue(draft);return;
+        }
         if(remove)await api.workspace("deleteEvent",{id:draft.id,etag:draft.etag});
         else await api.workspace(draft.fresh?"createEvent":"saveEvent",{...payload,id:draft.id,...(draft.fresh?{}:{etag:draft.etag})});
       } else {
@@ -49,14 +53,21 @@ export function useEventEditor(account:string|null,selected:string) {
     finally{setBusy(false);}
   }
 
-  const editor=draft&&<form className="calendar-editor" onSubmit={e=>{e.preventDefault();void commit();}}><fieldset disabled={busy}><legend>{draft.fresh?"New event":"Event details"}</legend>
+  const queuedEvents=!draft&&pending.length>0&&<section className="calendar-pending" aria-label="Local calendar changes">
+    {pending.map(({draft:event,review})=><Button key={event.id} variant="row" disabled={event.id===syncingId}
+      onClick={()=>{begin(event,true);setError(review??"");}}>
+      <CalendarBlank size={17}/><strong>{event.subject}</strong><small>{event.id===syncingId?"Syncing":review?"Review changes":"Waiting to sync"}</small>
+    </Button>)}
+  </section>;
+  const editor=(!draft&&!pending.length)?null:<>{queuedEvents}{draft&&<form className="calendar-editor" onSubmit={e=>{e.preventDefault();void commit();}}><fieldset disabled={busy}><legend>{draft.fresh?"New event":"Event details"}</legend>
       {draft.location&&<small>{draft.location}</small>}
       <label>Title<input autoFocus className="ui-field" required maxLength={500} value={draft.subject} onChange={e=>setDraft({...draft,subject:e.target.value})}/></label>
       <label><input type="checkbox" checked={draft.allDay} onChange={e=>{const allDay=e.target.checked;setDraft({...draft,allDay,start:allDay?draft.start.slice(0,10):draft.start+"T09:00",end:allDay?dayKey(offset(date(draft.start.slice(0,10)),1)):draft.start+"T10:00"});}}/>All day</label>
       {(["start","end"] as const).map(key=><label key={key}>{key==="start"?"Start":draft.allDay?"End (exclusive)":"End"}<input className="ui-field" required type={draft.allDay?"date":"datetime-local"} value={draft[key]} onChange={e=>setDraft({...draft,[key]:e.target.value})}/></label>)}
+      {pending.some(item=>item.draft.id===draft.id&&item.review)&&<Button variant="quiet" onClick={()=>{const copy={...draft,id:crypto.randomUUID().replaceAll("-",""),fresh:true,etag:undefined,original:undefined};update({draft:copy,initial:null,pending:pending.filter(item=>item.draft.id!==draft.id),error:""});}}>Keep my edit as a new event</Button>}
       {error&&<p role="alert">{error}</p>}
       <div className="overview-actions"><Button type="submit" variant="primary">Save</Button><Button onClick={()=>{setError("");setDraft(null);}}>Cancel</Button>{!draft.fresh&&<Button onClick={()=>{if(confirmDelete)void commit(true);else setConfirmDelete(true);}}>{confirmDelete?"Confirm delete":"Delete"}</Button>}</div>
-    </fieldset></form>;
+    </fieldset></form>}</>;
   return {draft,begin,setConfirmDelete,busy,create,open,editor,revision};
 }
 

@@ -19,6 +19,24 @@ internal static class Dictation {
         return joined.Length > 4000 ? joined.Substring(0, 4000) : joined;
     }
     private static int Main(string[] args) {
+        if(args.Length==1&&args[0]=="--location"){
+            try {
+                using(var watcher=new System.Device.Location.GeoCoordinateWatcher(System.Device.Location.GeoPositionAccuracy.High)){
+                    watcher.Start(false);
+                    for(int i=0;i<150;i++){
+                        var p=watcher.Position;
+                        if(!p.Location.IsUnknown&&(DateTimeOffset.Now-p.Timestamp).TotalMinutes<5){
+                            Console.WriteLine(String.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                "{0:F6},{1:F6},{2:F0}",p.Location.Latitude,p.Location.Longitude,p.Location.HorizontalAccuracy));
+                            return 0;
+                        }
+                        if(watcher.Permission==System.Device.Location.GeoPositionPermission.Denied)return 2;
+                        System.Threading.Thread.Sleep(100);
+                    }
+                }
+            }catch{}
+            return 1;
+        }
         try {
             var installed = SpeechRecognitionEngine.InstalledRecognizers();
             if (args.Length == 1 && args[0] == "--check") {

@@ -64,5 +64,12 @@ export function useRecovery(account:string|null,notes:Collection<Note>,tasks:Col
     if(old.notes.some(e=>!notes.edits.has(e.draft.id))||old.tasks.some(e=>!tasks.edits.has(e.draft.id)))persist();
     else timer.current=window.setTimeout(persist,300);
   });
-  return error;
+  async function persistNow(){
+    if(!api||!lease)throw Error("Recovery is still loading. Try again shortly.");
+    window.clearTimeout(timer.current);
+    const data:Drafts={format:1,notes:[...notes.edits.values()],tasks:[...tasks.edits.values()]};
+    previous.current=data;
+    await api.storeLibraryDrafts(lease,data);
+  }
+  return {error,persistNow,ready:!!lease};
 }

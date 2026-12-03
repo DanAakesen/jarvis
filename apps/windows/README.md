@@ -27,7 +27,20 @@ browser preview adds edge, motion and surface controls around the widget.
 
 Run `npm run package:windows` to build the portable x64 distribution under
 `release/Jarvis-win32-x64/`. Keep the folder together and launch `Jarvis.exe`.
-The portable and checkout builds share the same Windows profile. The build is unsigned.
+The portable and checkout builds share the same Windows profile. For the private
+signed installation, run `pwsh -File scripts/install-private.ps1` after packaging.
+The stable launcher verifies the local update signature, checks the archive hash
+before extracting, and launches the selected release. Start Menu and taskbar
+shortcuts use that launcher. Quit a running build to switch to a newer release.
+
+## Offline work
+
+Opened notes, task lists and previously read calendar ranges have encrypted copies on
+this PC. Save note, task and calendar edits offline and Jarvis queues them for reconnect.
+If another device changes a note, its version stays available beside your draft.
+Queued calendar events survive a restart independently. Calendar conflicts retain the local edit for review or saving as a separate event.
+Chat drafts survive restarts. Sending a turn and live Voice require connectivity.
+The microphone can use the installed Handy Parakeet model for local Danish and English dictation.
 
 ## Interaction
 

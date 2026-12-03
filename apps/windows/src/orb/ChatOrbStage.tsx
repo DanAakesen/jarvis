@@ -10,7 +10,7 @@ export function ChatOrbStage({activity,voice,busy,still,levels}:{
   return <div className="chat-orb-world" aria-hidden="true" data-busy={busy} data-still={still}>
     <NeuralField activity={activity} still={still} voice={voice} levels={levels}/>
     <div className="chat-orb-anchor"><div className="chat-orb-depth">
-      <JarvisOrb awake={voice || busy} reduced={still} activity={activity} levels={voice ? levels : undefined}/>
+      <JarvisOrb large awake={voice || busy} reduced={still} activity={activity} levels={voice ? levels : undefined}/>
     </div></div>
   </div>;
 }

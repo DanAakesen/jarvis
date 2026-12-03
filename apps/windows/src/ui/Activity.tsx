@@ -63,7 +63,7 @@ export function useActivity(account:string|null,focus:(id:string)=>boolean,creat
   return {...feed,pending,account,focus,create,target,setTarget,factory,setFactory,navigate,chat};
 }
 
-export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity>;widget?:boolean}){
+export function Activity({feed,widget=false,library,openTask:inspectVaultTask}:{feed:ReturnType<typeof useActivity>;widget?:boolean;library?:import("../library/useLibrary").Library;openTask?:(id:string)=>void}){
   const dialog=useRef<HTMLDialogElement>(null);
   const [tab,setTab]=useState("Recent");
   const [version,setVersion]=useState(0);
@@ -175,7 +175,7 @@ export function Activity({feed,widget=false}:{feed:ReturnType<typeof useActivity
         <header>{reminderId&&<IconButton label="Back to activity" onClick={()=>feed.setTarget(null)}><CaretLeft size={17}/></IconButton>}
           <h2>{reminderId?"Task reminder":"Activity"}</h2><IconButton label="Refresh activity" onClick={()=>{feed.refresh();setVersion(n=>n+1);}}><ArrowClockwise size={17}/></IconButton>
           <IconButton label="Close activity" onClick={()=>dialog.current?.close()}><X size={17}/></IconButton></header>
-        {reminderId?<Reminder key={reminderId+":"+version} account={feed.account} id={reminderId} discuss={discuss}/>:<>
+        {reminderId?<Reminder key={reminderId+":"+version} account={feed.account} id={reminderId} discuss={discuss} library={library} openTask={id=>{dialog.current?.close();inspectVaultTask?.(id);}}/>:<>
         {missing&&!feed.error&&<p role="status">This item expired or was resolved on another device.</p>}
         {(error||feed.error)&&<p role="alert">{error||feed.error}</p>}
         {[...feed.pending].sort((a,b)=>Number(b.id===feed.target)-Number(a.id===feed.target)).map(c=><article key={c.id}><small>Needs approval · expires {new Date(c.expiresAt).toLocaleTimeString()}</small>

@@ -1,30 +1,9 @@
 import { useId, useLayoutEffect, useRef } from "react";
 import "./composer-glass.css";
 
-// R and G encode horizontal and vertical offsets. Flat glass in the
-// middle, with a smooth bend along the rounded perimeter.
-function lensMap(width:number,height:number,radius:number) {
-  const canvas=document.createElement("canvas");
-  canvas.width=Math.min(480,Math.ceil(width/2));
-  canvas.height=Math.min(240,Math.ceil(height/2));
-  const ctx=canvas.getContext("2d")!;
-  const pixels=ctx.createImageData(canvas.width,canvas.height);
-  for(let i=0;i<pixels.data.length;i+=4){
-    const x=((i/4%canvas.width+.5)/canvas.width-.5)*width;
-    const y=((Math.floor(i/4/canvas.width)+.5)/canvas.height-.5)*height;
-    const nx=Math.max(0,Math.abs(x)-width/2+radius);
-    const ny=Math.max(0,Math.abs(y)-height/2+radius);
-    const length=Math.hypot(nx,ny);
-    const t=Math.max(0,Math.min(1,(radius-length)/17));
-    const bend=length?116*Math.sin(Math.PI*t)*(1-t)/length:0;
-    pixels.data[i]=128-Math.sign(x)*nx*bend;
-    pixels.data[i+1]=128-Math.sign(y)*ny*bend;
-    pixels.data[i+2]=128;
-    pixels.data[i+3]=255;
-  }
-  ctx.putImageData(pixels,0,0);
-  return canvas.toDataURL();
-}
+import compact from './glass-compact.png';
+import wide from './glass-wide.png';
+import tall from './glass-tall.png';
 
 export function ComposerGlass() {
   const id="lens-"+useId().replace(/[^a-z0-9_-]/gi,"");
@@ -34,7 +13,7 @@ export function ComposerGlass() {
     const form=image.closest("form")!, lane=form.parentElement!;
     const feed=lane.querySelector<HTMLElement>(".chat-messages");
     const settled=performance.now()+(form.closest(".widget")?240:0);
-    let size="",timer=0;
+    let size="",timer=0,frame=0;
     function measure(){
       const width=form.offsetWidth,height=form.offsetHeight;
       const next=width+"x"+height;
@@ -45,16 +24,17 @@ export function ComposerGlass() {
       size=next;
       clearTimeout(timer);
       timer=window.setTimeout(()=>{
-        const radius=parseFloat(getComputedStyle(form).borderTopLeftRadius)||24;
-        image.setAttribute("href",lensMap(width,height,radius));
+        // The immutable textures encode rounded-edge refraction at common composer aspect ratios.
+        image.setAttribute("href",height>145?tall:width/height>6.5?wide:compact);
         form.style.setProperty("--composer-lens","url(#"+id+")");
       },Math.max(60,settled-performance.now()));
     }
-    measure();
-    const observer=new ResizeObserver(measure);
+    const schedule=()=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(measure);};
+    schedule();
+    const observer=new ResizeObserver(schedule);
     observer.observe(form);
     return ()=>{
-      clearTimeout(timer);observer.disconnect();
+      clearTimeout(timer);cancelAnimationFrame(frame);observer.disconnect();
       lane.style.removeProperty("--composer-room");
       form.style.removeProperty("--composer-lens");
     };

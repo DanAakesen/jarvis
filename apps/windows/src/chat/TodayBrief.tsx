@@ -65,7 +65,7 @@ export function TodayBrief({ account, today, openCalendar, reduced, refresh }: {
     <motion.section className="today-card today-schedule" initial={reduced?false:{opacity:0,y:8}} animate={{opacity:1,y:0}} transition={{delay:reduced?0:0.06}}>
       <header><h2><CalendarBlank size={19}/>Today’s schedule</h2><IconButton label="New event today" disabled={!!draft||!!window.jarvisWindow&&!account} onClick={create}><Plus size={18}/></IconButton>
         <IconButton label="Open Calendar" onClick={openCalendar}><ArrowUpRight size={17}/></IconButton></header>
-      {draft&&!rows?.some(e=>draft.id===e.id)&&fields}
+      {(!draft||!rows?.some(e=>draft.id===e.id))&&fields}
       {agenda.error ? retry(agenda.error) : events ? events.length ? rows?.map(e=>draft?.id===e.id?fields:<Button variant="row" key={e.id} disabled={!!draft} onClick={()=>open(e)} className="schedule-entry"><time dateTime={e.start}>{e.allDay?"All day":new Date(e.start).toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit"})}</time><span>{e.subject}</span></Button>) : !draft&&<small>No events scheduled today.</small> : <small>Loading your schedule…</small>}
       {events && events.length>3 && <Button variant="quiet" disabled={!!draft} aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?"Show fewer":"Show all "+events.length+" events"}</Button>}
       {agenda.data?.truncated&&<small>Some events were omitted by the calendar service.</small>}

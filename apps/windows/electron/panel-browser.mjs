@@ -9,14 +9,15 @@ export function fitPanelBounds(rect, size, zoom=1) {
   return right>x && bottom>y ? {x,y,width:right-x,height:bottom-y} : null;
 }
 
-export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsView,session}) {
+export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsView,session,profile=()=>null}) {
   const tabs=new Map();
   const awaitingView=new Map();
   let partition;
   const send=(value)=>{if(!window.isDestroyed())window.webContents.send("panel:state",value);};
   function browserSession(){
     if(partition)return partition;
-    partition=session.fromPartition("jarvis-browsing-"+randomUUID());
+    const key=profile();
+    partition=session.fromPartition(key?"persist:jarvis-"+key:"jarvis-browsing-"+randomUUID());
     partition.setPermissionRequestHandler((_contents,_permission,answer)=>answer(false));
     partition.setPermissionCheckHandler(()=>false);
     partition.on("will-download",event=>event.preventDefault());
@@ -33,10 +34,10 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     if(tab.grant)send({id,shared:false});
     tabs.delete(id);hide(tab);if(!tab.view.webContents.isDestroyed())tab.view.webContents.close();
   }
-  function reset(){
+  function reset(preserve=false){
     for(const id of [...tabs.keys()])close(id);
     const previous=partition;partition=undefined;
-    if(previous)void previous.clearStorageData().catch(()=>{});
+    if(previous&&!preserve)void previous.clearStorageData().catch(()=>{});
   }
   function create(id){
     if(tabs.size>=16)throw Error("Close a browser tab to open another.");

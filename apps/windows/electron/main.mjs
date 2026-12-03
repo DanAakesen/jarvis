@@ -6,7 +6,7 @@ import { createArtifactStore } from "./artifact-store.mjs";
 import { registerOwnerService } from "./owner-service.mjs";
 import {
   app,
-  BrowserWindow,
+  BrowserWindow, Tray,
   WebContentsView,
   session,
   ipcMain,
@@ -19,9 +19,9 @@ import {
   protocol,
   dialog,
 } from "electron";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { validWidgetSize } from "../shared/resize.mjs";
 import {
   createWindowChrome,
@@ -206,12 +206,18 @@ else {
           nodeIntegration: false,
           webSecurity: true,
           spellcheck: false,
+          backgroundThrottling: false,
         },
       });
+      win.on("hide",()=>win.webContents.setBackgroundThrottling(true));
+      win.on("show",()=>win.webContents.setBackgroundThrottling(false));
+      const executableDir=dirname(process.execPath);
+      const privateLauncher=resolve(executableDir,"../JarvisLauncher.exe");
+      const relaunch=app.isPackaged&&/^release-[A-F0-9]{24}$/i.test(basename(executableDir))&&existsSync(privateLauncher)?privateLauncher:process.execPath;
       if(process.platform==="win32")win.setAppDetails({
         appId:"com.jarvis.windows",appIconPath:app.isPackaged?process.execPath:resolve(root,"public/jarvis.ico"),appIconIndex:0,
         relaunchDisplayName:"Jarvis",
-        relaunchCommand:app.isPackaged ? '"'+process.execPath+'"' : '"'+process.execPath+'" "'+root+'"',
+        relaunchCommand:app.isPackaged ? '"'+relaunch+'"' : '"'+process.execPath+'" "'+root+'"',
       });
       const owns = (event) =>
         event.sender === win.webContents &&
@@ -222,7 +228,7 @@ else {
         await shell.openExternal(url);
       });
       registerNotifications({ipcMain,Notification,win,owns,setInteractive,icon:resolve(root,"public/jarvis.ico")});
-      const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,ipcMain,WebContentsView,session});
+      const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,WebContentsView,session});
       const artifacts=createArtifactStore();
       protocol.handle("jarvis-artifact",request=>artifacts.serve(request));
       const ownerService=registerOwnerService({ owns, userData, artifacts, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, sharedTab:browserPanel.sharedContext, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
@@ -443,7 +449,31 @@ else {
         }
       });
       guardExit(win, dialog);
-      win.on("close", () => {
+      let tray,quitting=false;
+      const reveal=()=>{win.show();win.focus();};
+      app.on("before-quit",()=>{quitting=true;});
+      ipcMain.on("app:background-alerts",(event,value)=>{
+        if(!owns(event))return;
+        if(value===true&&!tray){
+          tray=new Tray(resolve(root,"public/jarvis.ico"));
+          tray.setToolTip("Jarvis");
+          tray.on("click",reveal);
+          tray.setContextMenu(Menu.buildFromTemplate([
+            {label:"Open Jarvis",click:reveal},
+            {label:"Quit Jarvis and stop alerts",click:()=>app.quit()}
+          ]));
+        }else if(value===false&&tray){
+          if(!win.isVisible())reveal();
+          tray.destroy();tray=undefined;
+        }
+      });
+      win.on("close", (event) => {
+        if(tray&&!quitting){
+          event.preventDefault();
+          ownerService.stopMedia();
+          win.hide();
+        }
+        quitting=false;
         stopDrag();
         rememberDock();
       });

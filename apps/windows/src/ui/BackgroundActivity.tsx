@@ -8,7 +8,7 @@ import {reminder} from "../../shared/reminders.mjs";
 type Finding={
   id:string;title:string;body:string;dueAt:string|null;suggestionScope:string;
   feedback:string|null;fewerLikeThis?:boolean;state:string;createdAt:string;todoAdded:boolean;
-  evidence:{source:string;label:string;observedAt:string}[];
+  evidence:{source:string;label:string;task?:{path:string;version:string};observedAt:string}[];
 };
 export type TaskSuggestion=Pick<Finding,"title"|"dueAt"|"suggestionScope">;
 const api=window.jarvisWindow;
@@ -32,14 +32,19 @@ function Discuss({id,open}:{id:string;open:()=>void}){
 }
 const noReminder=():Finding=>{throw Error("Reminder unavailable.");};
 const validReminder=(item:Finding)=>reminder(item)&&typeof item.title==="string";
-export function Reminder({account,id,discuss}:{account:string|null;id:string;discuss:()=>void}){
+export function Reminder({account,id,discuss,library,openTask}:{account:string|null;id:string;discuss:()=>void;library?:import("../library/useLibrary").Library;openTask?:(id:string)=>void}){
   const report=useWorkspaceRead(account,"finding",{id},noReminder,validReminder);
   const item=report.data;
   if(report.error)return <p role="alert">Could not open this reminder. <Button variant="quiet" onClick={report.refresh}>Retry</Button></p>;
   if(!item)return <p role="status">Opening reminder…</p>;
   if(item.id!==id||!["seen","new"].includes(item.state))return <p role="status">This reminder is no longer active.</p>;
+  const ref=item.evidence?.find(f=>f.source==="todos"&&f.task)?.task;
+  const matches=ref&&library?.tasks.items.filter(t=>t.noteId===ref.path&&t.version===ref.version);
   return <article data-selected="true"><small>{new Date(item.dueAt!).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"})}</small>
-    <p><strong>{item.title}</strong></p><p>{item.body}</p><footer><Discuss id={item.id} open={discuss}/></footer></article>;
+    <p><strong>{item.title}</strong></p><p>{item.body}</p><footer>{ref&&library&&(matches?.length===1?
+      <Button variant="quiet" onClick={()=>openTask?.(matches[0].id)}>Open task</Button>:
+      <Button variant="quiet" onClick={library.refresh}>Refresh to find original task</Button>)}
+      <Discuss id={item.id} open={discuss}/></footer></article>;
 }
 export function Suggestions({account,create,discuss}:{account:string|null;create:(item:TaskSuggestion)=>void;discuss:()=>void}){
   const [previous,setPrevious]=useState(false);

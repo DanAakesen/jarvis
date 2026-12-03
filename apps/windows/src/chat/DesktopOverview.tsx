@@ -55,7 +55,7 @@ export function DesktopOverview({ records,pane,page, library, chat, reduced, nav
     ? library.tasks.items.filter(t => (!folder || t.noteId?.startsWith(folder+"/") || library.taskScope(t)===folder) && matches(t.title, t.due, t.priority, library.taskScope(t)))
     : library.tasks.items.filter(t => !t.done && t.due && t.due <= today).sort((a,b) => a.due.localeCompare(b.due) || a.time.localeCompare(b.time));
   const found = search
-    ? library.remote && terms.length ? indexed.rows : library.notes.items.filter(n => matches(n.title, n.folder, n.body))
+    ? library.remote && indexed.connected && terms.length ? indexed.rows : library.notes.items.filter(n => matches(n.title, n.folder, n.body))
     : library.notes.items.filter(n => n.pinned);
   const notes=search&&folder?found.filter(n=>n.folder===folder||n.folder.startsWith(folder+"/")):found;
   const pathKey=JSON.stringify(search&&query?[

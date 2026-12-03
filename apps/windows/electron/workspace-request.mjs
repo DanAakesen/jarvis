@@ -25,6 +25,14 @@ export function workspaceRequest(operation, input={}) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid workspace input.");
   if(simpleReads.has(operation)) return {method:"GET",path:simpleReads.get(operation)};
   switch(operation) {
+    case "nearestMap": {
+      const {query:place,origin}=input;
+      if(typeof place!=="string"||!place.trim()||place.length>200||origin!=null&&(typeof origin!=="string"||origin.length>300))throw Error("Enter a place and a starting address.");
+      return {method:"POST",path:"/now/workspace/maps/nearest",body:{query:place.trim(),...(origin?.trim()?{origin:origin.trim()}:{})}};
+    }
+    case "sharedMap":
+      if(!uuid.test(input.id))throw Error("Invalid map lookup.");
+      return {method:"GET",path:"/now/workspace/maps/"+input.id};
     case "htmlArtifact": {
       if(!uuid.test(input.id))throw Error("Invalid artifact ID.");
       return {method:"GET",path:"/factory/workspace-artifacts/html/"+input.id};

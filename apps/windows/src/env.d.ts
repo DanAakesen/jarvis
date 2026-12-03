@@ -39,7 +39,9 @@ interface Window {
     disconnectWorkspace:(lease:string)=>Promise<void>;
     publishWorkspace:(lease:string,snapshot:import("@jarvis/contracts").WorkspaceSnapshot,surface:"widget"|"desktop")=>Promise<void>;
     acknowledgeWorkspace:(lease:string,id:string,applied:boolean,reason?:string)=>Promise<void>;
-    onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"board"|"now"|"job"|"conversation";started?:boolean;command?:import("@jarvis/contracts").WorkspaceCommand;id?:string;expiresAt?:number;trustedBlobHost?:string})=>void)=>()=>void;
+    onConnectivity?:(cb:(online:boolean)=>void)=>()=>void;
+    onOfflineError?:(cb:()=>void)=>()=>void;
+    onWorkspaceEvent:(cb:(event:{type:"ready"|"disconnected"|"command"|"cancel"|"map"|"board"|"now"|"job"|"conversation";started?:boolean;command?:import("@jarvis/contracts").WorkspaceCommand;id?:string;expiresAt?:number;trustedBlobHost?:string})=>void)=>()=>void;
     loadLibraryDrafts:()=>Promise<{lease:string;data:import("./library/useRecovery").Drafts}>;
     storeLibraryDrafts:(lease:string,data:import("./library/useRecovery").Drafts)=>Promise<void>;
     workspace: <T>(operation:string,input?:Record<string,unknown>)=>Promise<T>;
@@ -73,6 +75,7 @@ interface Window {
     contextMenu: () => void;
     onPlacement: (callback: (placement: Placement) => void) => () => void;
     onDismiss: (callback: () => void) => () => void;
+    backgroundAlerts?:(enabled:boolean)=>void;
     notify:(kind:"reply"|"approval"|"activity"|"reminder"|"clear",id?:string)=>void;
     onNotificationOpen:(cb:(event:{kind:"reply"|"approval"|"activity"|"reminder";id:string})=>void)=>()=>void;
     onReveal: (callback: () => void) => () => void;

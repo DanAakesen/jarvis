@@ -161,7 +161,10 @@ export function DockAttachment({
           <motion.path d={innerCollar} fill="black" />
         </motion.mask>
       </defs>
-      <g mask={`url(#${id}-shape)`}>
+      {detached?<g>
+        <motion.path d={outerPanel} fill={`url(#${id}-fill)`} stroke="var(--chat-rule)" strokeWidth={.7}/>
+        {active&&<WidgetBorder width={width} height={height} bottom={edge==="bottom"} reduced={reduced} trigger={borderTrigger}/>}
+      </g>:<g mask={`url(#${id}-shape)`}>
         <motion.rect
           className="dock-fill"
           x="-128"
@@ -199,7 +202,7 @@ export function DockAttachment({
             )}
           </AnimatePresence>
         </g>
-      </g>
+      </g>}
     </svg>
   );
 }

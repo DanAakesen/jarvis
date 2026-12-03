@@ -1,5 +1,5 @@
 import {useRecovery} from "./useRecovery";
-import { readLift, liftError } from "./gym-note";
+import { readLifts, gymSession, liftError } from "./gym-note";
 import { useEffect, useRef, useState } from "react";
 
 import { collectNotes } from "./useNoteSearch";
@@ -115,7 +115,7 @@ function useCollection<T extends { id: string; title: string }>(
   const [query, setQuery] = useState("");
   // Keep the version the owner actually edited, even if a later refresh
   // replaces the row or changes its identity. Drafts stay in memory.
-  const edits = useRef(new Map<string,{anchor:T|null;draft:T}>());
+  const edits = useRef(new Map<string,Pending<T>>());
   const current = useRef<string|undefined>(undefined);
   const rows = anchor
     ? items.some(item=>item.id===anchor.id)
@@ -139,7 +139,7 @@ function useCollection<T extends { id: string; title: string }>(
       const changed=anchor
         ? Object.entries(next).some(([key,value])=>Reflect.get(anchor,key)!==value)
         : next.title.trim() || ("body" in next && next.body);
-      if(changed)edits.current.set(next.id,{anchor,draft:next});
+      if(changed)edits.current.set(next.id,{anchor,draft:next,conflict:edits.current.get(next.id)?.conflict});
       else edits.current.delete(next.id);
     }
     setDraft(next);
@@ -195,17 +195,48 @@ const defaultPreferences:Preferences={pinnedNotePaths:[],pinnedTaskIds:[],recent
 type Summary = {path:string;title:string;directory:string};
 function fromTask(t:RemoteTask):Task{return {id:t.id,title:t.text,notes:t.notes,timeZone:t.timeZone,remindAtDue:t.remindAtDue,done:t.done,noteId:t.path,line:t.line,version:t.version,scope:t.scope==="work"||(!t.scope&&/^Work\//i.test(t.path))?"Work":"Personal",due:t.dueDate||"",time:t.dueTime||"",priority:t.priority.charAt(0).toUpperCase()+t.priority.slice(1)};}
 type RemoteTask = Pick<Task,"notes"|"timeZone"|"remindAtDue"> & {id:string;text:string;done:boolean;path:string;line:number;version:string;scope?:"personal"|"work";dueDate?:string;dueTime?:string;priority:string};
+import {online,useOnline} from "../ui/connectivity";
+type NoteConflict={id:string;path:string;sha:string|null;content:string|null;message:string};
+type Pending<T>={anchor:T|null;draft:T;queued?:boolean;complete?:boolean;conflict?:NoteConflict};
 export function useLibrary(account: string | null) {
   const api=window.jarvisWindow;
   const remote=Boolean(api);
   const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote);
   const localTasks = useCollection<Task>(remote ? [] : sampleTasks,remote);
-  const recoveryError=useRecovery(account,localNotes,localTasks);
+  const {error:recoveryError,ready:restored,persistNow}=useRecovery(account,localNotes,localTasks);
+  const [saving,setSaving]=useState(false);
+  const connected=useOnline();
+  useEffect(()=>api?.onOfflineError?.(()=>setError("Windows could not store an offline copy.")),[api]);
+  const queued=[...localNotes.edits.values(),...localTasks.edits.values()].filter(e=>e.queued).length;
+  const wasOnline=useRef(connected);
+  useEffect(()=>{
+    if(connected&&!wasOnline.current)refresh();
+    wasOnline.current=connected;
+  },[connected]);
+  useEffect(()=>{
+    if(!connected||!restored||saving||!queued||!account)return;
+    const timer=setTimeout(()=>{
+      if(!online()||lock.current)return;
+      const note=[...localNotes.edits.values()].find(e=>e.queued);
+      const task=[...localTasks.edits.values()].find(e=>e.queued);
+      if(note)submitNote(note);
+      else if(task)submitTask(task);
+    },400);
+    return ()=>clearTimeout(timer);
+  },[connected,restored,saving,queued,account]);
+  async function prepare<T extends {id:string}>(edits:Map<string,Pending<T>>,edit:Pending<T>){
+    const delayed=!online();
+    if(delayed||edits.get(edit.draft.id)?.queued){
+      // Persist a claim before sending. A lost receipt must never duplicate a task.
+      edits.set(edit.draft.id,{...edit,queued:delayed});
+      await persistNow();
+    }
+    return !delayed;
+  }
   const [orders,setOrders]=useState<Record<string,string[]>>({});
   const [noteConflict,setConflict]=useState<{id:string;path:string;sha:string|null;content:string|null;message:string}|null>(null);
   const [directories,setDirectories]=useState<string[]>(remote?[]:folders);
   const [error,setError]=useState("");
-  const [saving,setSaving]=useState(false);
   const [loading,setLoading]=useState(false);
   const lock=useRef(false);
   const generation=useRef(0);
@@ -280,6 +311,7 @@ export function useLibrary(account: string | null) {
     const attempt=++opening.current;
     if(localNotes.edits.has(id)){
       localNotes.open(id);
+      setConflict(localNotes.edits.get(id)?.conflict??null);
       return;
     }
     try{
@@ -308,21 +340,32 @@ export function useLibrary(account: string | null) {
     }
     finally{lock.current=false;setSaving(false);}
   }
-  function saveNote(){
+  function saveNote(){submitNote();}
+  function submitNote(edit?:Pending<Note>){
     if(!api){localNotes.create();return;}
-    const note=localNotes.draft;if(!note?.title.trim())return;
-    const lift=readLift(note);
-    if(lift&&liftError(lift.values))return;
+    const note=edit?.draft??localNotes.draft;if(!note?.title.trim())return;
+    if(readLifts(note).some(lift=>liftError(lift.values)))return;
     const run=generation.current;
     void write(async()=>{
-      const previous=localNotes.anchor;
+      const previous=edit?edit.anchor:localNotes.anchor;
+      if(!await prepare(localNotes.edits,{anchor:previous,draft:note})||run!==generation.current)return;
       const content=note.parts?editedMarkdown(note.parts,note.title,note.body):"# "+note.title.trim()+"\n\n"+note.body;
       const path=previous?.id??createNotePath(note.folder,note.title);
-      const moved=previous && previous.folder!==note.folder;
-      const destination=moved?[note.folder,path.split("/").at(-1)].filter(Boolean).join("/"):undefined;
+      const original=path.split("/").at(-1);
+      const gym=gymSession(note);
+      const filename=gym&&previous&&gym.filename!==gymSession(previous)?.filename?gym.filename:original;
+      const moved=previous && (previous.folder!==note.folder||filename!==original);
+      const destination=moved?[note.folder,filename].filter(Boolean).join("/"):undefined;
       const receipt=await api.workspace<{path:string;commit:string}|{conflict:{currentSha:string|null;content:string|null;error:string}}>(previous?"saveNote":"createNote",{path,content,...(previous?{sha:previous.sha}:{}),...(destination?{destination}:{})});
       if(run!==generation.current)return;
-      if("conflict" in receipt){setConflict({id:note.id,path,sha:receipt.conflict.currentSha,content:receipt.conflict.content,message:receipt.conflict.error});return;}
+      if("conflict" in receipt){
+        const conflict={id:note.id,path,sha:receipt.conflict.currentSha,content:receipt.conflict.content,message:receipt.conflict.error};
+        const pending=localNotes.edits.get(note.id);
+        if(pending)localNotes.edits.set(note.id,{...pending,queued:false,conflict});
+        setConflict(conflict);
+        await persistNow();
+        return;
+      }
       setConflict(null);
       if(!receipt.commit||receipt.path!==(destination??path))throw new Error("The saved note could not be verified. Refresh to check the note.");
       localNotes.edits.delete(note.id);
@@ -368,12 +411,19 @@ export function useLibrary(account: string | null) {
       refresh();
     });
   }
-  function saveTask(){
+  function saveTask(){submitTask();}
+  function submitTask(edit?:Pending<Task>){
     if(!api){localTasks.create();return;}
-    const task=localTasks.draft;if(!task?.title.trim())return;
+    const task=edit?.draft??localTasks.draft;if(!task?.title.trim())return;
     const run=generation.current;
     void write(async()=>{
-      const previous=localTasks.anchor;
+      const previous=edit?edit.anchor:localTasks.anchor;
+      if(!await prepare(localTasks.edits,edit??{anchor:previous,draft:task})||run!==generation.current)return;
+      if(edit?.complete&&previous){
+        await api.workspace("completeTask",{path:previous.noteId,line:previous.line,text:previous.title,version:previous.version,done:task.done});
+        if(run!==generation.current)return;
+        localTasks.edits.delete(task.id);if(localTasks.selected()===task.id)localTasks.close();refresh();return;
+      }
       const common={scope:(task.scope??"Personal").toLowerCase(),priority:task.priority.toLowerCase(),due:task.due||null,time:task.time||null};
       const identity=previous?{path:previous.noteId,line:previous.line,text:previous.title,version:previous.version}:null;
       const exact=!!(task.remindAtDue&&task.priority==="High"&&task.due&&task.time);
@@ -511,6 +561,11 @@ export function useLibrary(account: string | null) {
     setError("");
   }
   function toggleTask(id: string) {
+    if(api&&!online()&&!localTasks.edits.has(id)){
+      const task=tasks.items.find(t=>t.id===id);
+      if(task)submitTask({anchor:task,draft:{...task,done:!task.done},complete:true});
+      return;
+    }
     if(api&&localTasks.edits.has(id)){setError("Save or discard the task changes before marking it complete or reopening it.");return;}
     if(api){const task=tasks.items.find(t=>t.id===id);if(!task)return;void write(async()=>{const owner=generation.current;await api.workspace("completeTask",{path:task.noteId,line:task.line,text:task.title,version:task.version,done:!task.done});if(owner!==generation.current)return;if(tasks.selected()===id)tasks.close();refresh();});return;}
     setPrefs(p=>({...p,pinnedTaskIds:p.pinnedTaskIds.filter(key=>key!==id)}));
@@ -519,7 +574,7 @@ export function useLibrary(account: string | null) {
     );
   }
   return {
-    account,remote,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,connected,queued,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,

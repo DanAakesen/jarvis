@@ -44,6 +44,38 @@ test("only sends audio after session ready and only through the authenticated re
     socket.receive({type:"jarvis.session.ended"});assert.equal(events.at(-1).type,"ended");
   }finally{voice.reset();}
 });
+for(const source of ["screen","camera"]){
+  test(source+" sharing uploads only the requested frame and ignores revoked or stale captions",async()=>{
+    const socket=new Socket(),uploads=[],events=[];
+    let finish;
+    const voice=createVoiceTransport({origin:"https://jarvis.example",owner:async()=>({token:"fixture"}),connect:()=>socket,
+      origins:{resolveOrigin:async()=>({surface:"desktop"})},emit:event=>events.push(event),
+      request:async(method,path,payload,headers,allowed,revalidate,signal)=>{
+        uploads.push({method,path,payload,signal});
+        await new Promise(resolve=>{finish=resolve;});
+        return Response.json({description:"A generated blue circle",capturedAt:"2026-12-03T10:00:00Z"});
+      }});
+    const request=id=>socket.receive({type:"jarvis.voice.visual.request",id,source,question:"Which shape?"});
+    const frame=id=>voice.send({type:"jarvis.voice.visual.result",id,frame:"/9j/2Q=="});
+    try{
+      await voice.start({surface:"desktop"});
+      socket.receive({type:"jarvis.session.ready",windowsVision:true,sessionId:"fixture-session"});
+      request("before-grant");frame("before-grant");assert.equal(uploads.length,0);
+      voice.send({type:"jarvis.voice.visual.source",source});
+      request("first");frame("stale");assert.equal(uploads.length,0);
+      frame("first");assert.equal(uploads[0].path,"/screen/frames");
+      assert.deepEqual(uploads[0].payload,{sessionId:"fixture-session",turnId:"first",question:"Which shape?",frame:"/9j/2Q=="});
+      finish();await new Promise(resolve=>setImmediate(resolve));
+      assert.deepEqual(socket.sent.at(-1),{type:"jarvis.voice.visual.result",id:"first",description:"A generated blue circle",capturedAt:"2026-12-03T10:00:00Z"});
+      request("revoked");frame("revoked");voice.send({type:"jarvis.voice.visual.source",source:null});
+      assert.equal(uploads[1].signal.aborted,true);
+      finish();await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(socket.sent.some(message=>message.id==="revoked"),false);
+      assert.equal(events.filter(event=>event.type==="jarvis.voice.visual.request").length,2);
+    }finally{voice.reset();}
+  });
+}
+
 test("reset invalidates an in-flight sign-in lookup",async()=>{
   let release,opens=0;
   const voice=createVoiceTransport({origin:"https://jarvis.example",owner:()=>new Promise(r=>{release=r;}),emit:()=>{},connect:()=>{opens++;return new Socket();}});

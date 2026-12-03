@@ -40,7 +40,7 @@ export function GeneratedResult({result,account,onNote,expand}:{expand?:React.Re
   const v=result.view;
   function body(){
     switch(v.renderer){
-      case "map":return <MapResult key={JSON.stringify(v.data)} data={v.data}/>;
+      case "map":return <MapResult key={JSON.stringify([account,v.data])} data={v.data}/>;
       case "text":return v.data.format==="markdown"?<MarkdownText source={v.data.content}/>:<p style={{whiteSpace:"pre-wrap"}}>{v.data.content}</p>;
       case "code":return <><small>{v.data.repo} · {v.data.path}</small><pre><code>{v.data.content}</code></pre></>;
       case "table":return <table><thead><tr>{v.data.columns.map((c,i)=><th key={i}>{c}</th>)}</tr></thead><tbody>{v.data.rows.map((r,i)=><tr key={i}>{r.map((c,j)=><td key={j}>{String(c??"—")}</td>)}</tr>)}</tbody></table>;
