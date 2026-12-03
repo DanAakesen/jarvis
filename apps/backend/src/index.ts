@@ -685,11 +685,15 @@ try {
       ...(usageStore ? { usageStore } : {}),
     })
     : undefined;
+  let triggerTaskReminderPlanning = () => {
+    logger.info({ runId: null, durationMs: 0, reason: 'vault_push_planner_unconfigured' }, 'proactive.reminder_plan');
+  };
   const notesPreferencesStore = database ? createNotesPreferencesStore(database.pool) : undefined;
   const vaultModule = memoryStore && vaultIndexStore && vaultClient
     ? createVaultModule({
       client: vaultClient,
       indexStore: vaultIndexStore,
+      onTaskWrite: () => triggerTaskReminderPlanning(),
       memoryStore,
       apiMemoryStore: memoryStore,
       ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
@@ -1078,10 +1082,6 @@ try {
     onStatusError: (error) => logger.warn(safeErrorFields(error), 'pc_bridge.status_update_failed'),
   });
   const frameStore = new FrameStore();
-  let vaultPushReminderHandler = () => {
-    logger.info({ runId: null, durationMs: 0, reason: 'vault_push_planner_unconfigured' },
-      'proactive.reminder_plan');
-  };
   let vaultWatchRefreshHandler = () => {};
   const githubWebhookModule = createGithubWebhookModule({
     deliveryStore: webhookDeliveryStore,
@@ -1116,7 +1116,7 @@ try {
           });
         }
         try {
-          vaultPushReminderHandler();
+          triggerTaskReminderPlanning();
           vaultWatchRefreshHandler();
         } catch {
           logger.warn({ runId: null, reason: 'vault_push_trigger_failed' }, 'proactive.reminder_plan');
@@ -1827,7 +1827,7 @@ try {
     ...(usageStore ? { usageStore } : {}),
     ...(taskStore ? { taskStore } : {}),
     ...(conversationStore ? { conversationStore } : {}),
-    registerVaultPushHandler: (handler: () => void) => { vaultPushReminderHandler = handler; },
+    registerVaultPushHandler: (handler: () => void) => { triggerTaskReminderPlanning = handler; },
     eventsEnabled: config.proactiveEventsEnabled,
     ...(alertActivityStore ? { nowCardFeed: alertActivityStore } : {}),
     registerEventSink: (sink: ProactiveEventSink) => { proactiveEventSink = sink; },
