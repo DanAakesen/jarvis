@@ -194,7 +194,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `repo_read` | factory | chat and voice | unclassified | ok | "read repository file" (en, #2) | ok (2 calls) | 125 |  |
 | `repo_search` | factory | chat and voice | unclassified | ok | "Search code in one repository and return up to 20 matching line snipp…" (derived, #1) | ok (3 calls) | 172 |  |
 | `research` | workspace | chat and voice | action | ok | "research the best noise cancelling headphones" (en, #1) | ok (2 calls) | 60 |  |
-| `resume_task` | factory | chat and voice | action | ok | "Resume a Software Factory task when its lifecycle state permits" (derived, #1) | ok | 39 |  |
+| `resume_task` | factory | chat and voice | action | ok | "Continue an existing Software Factory task" (derived, #3) | ok | 39 |  |
 | `retry_job` | workspace | chat and voice | action | ok | "try the research again" (en, #3) | ok | 50 |  |
 | `retry_task` | factory | chat and voice | action | ok | "Retry an eligible task that failed before sandbox work began" (derived, #1) | ok | 39 |  |
 | `set_away_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #1) | ok (2 calls) | 32 |  |
