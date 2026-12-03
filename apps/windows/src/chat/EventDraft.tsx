@@ -74,9 +74,9 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
   useEffect(()=>{
     const api=window.jarvisWindow;
     if(!connected||!owner||!api)return;
-    let active=true,flushing=false;
+    let active=true,flushing=false,retryTimer=0,retryDelay=30000;
     async function flush(){
-      if(!active||flushing||!online())return;
+      if(!active||flushing||retryTimer||!online())return;
       const state=store.snapshot();
       const next=state.pending.find(item=>!item.review&&item.draft.id!==state.draft?.id);
       if(!next||state.busy)return;
@@ -93,12 +93,22 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
         await store.persist();
         if(!active||!online()){change(next);return;}
         await api!.workspace(draft.fresh?"createEvent":"saveEvent",{...eventFields(draft),id:draft.id,...(draft.fresh?{}:{etag:draft.etag})});
-        change();
-      }catch(e){change({draft,review:e instanceof Error?e.message:"The event needs review."});}
+        retryDelay=30000;change();
+      }catch(e){
+        const message=e instanceof Error?e.message:"The event needs review.";
+        if(message.includes("server could not confirm the change")){
+          // Creates retain their event ID and updates retain their original If-Match.
+          if(active){
+            retryTimer=window.setTimeout(()=>{retryTimer=0;void flush();},retryDelay);
+            retryDelay=Math.min(300000,retryDelay*2);
+          }
+          change({draft});
+        }else change({draft,review:message});
+      }
       finally{store.update({syncingId:null},false);flushing=false;if(active&&online())void flush();}
     }
     const off=store.subscribe(()=>void flush());void flush();
-    return ()=>{active=false;off();};
+    return ()=>{active=false;clearTimeout(retryTimer);off();};
   },[connected,owner,store]);
   useExitGuard(()=>{
     const {busy,draft,initial}=store.snapshot();

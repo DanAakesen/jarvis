@@ -324,11 +324,12 @@ export function App() {
   const [showPanel,setShowPanel]=useState(false);
   useLayoutEffect(()=>{
     if(!panelOpen||reduced){setShowPanel(panelOpen);return;}
-    // Paint the spring's first frame before activating transcript layout and focus.
-    let frame=requestAnimationFrame(()=>{
-      frame=requestAnimationFrame(()=>startTransition(()=>setShowPanel(true)));
+    // Paint the opening frame before activating transcript layout and focus.
+    let timer=0;
+    const frame=requestAnimationFrame(()=>{
+      timer=window.setTimeout(()=>startTransition(()=>setShowPanel(true)),0);
     });
-    return ()=>cancelAnimationFrame(frame);
+    return ()=>{cancelAnimationFrame(frame);clearTimeout(timer);};
   },[panelOpen,reduced]);
   const layout = widgetLayout(
     viewport,

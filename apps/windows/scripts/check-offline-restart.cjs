@@ -53,7 +53,7 @@ async function exercise(stage){
   const {useEventEditor}=await import("/src/chat/DesktopCalendar.tsx");
   const prefs={noteSort:"updated",taskSort:"due",pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[]};
   const storedNotes=new Map([["Phone.md",{path:"Phone.md",sha:stage==="write"?"before":"after",content:stage==="write"?"# Phone\nOriginal":"# Phone\nPhone edit"}]]);
-  const calls={};let fixtureOnline=stage==="write";
+  const calls={};let uncertainEventId="";let fixtureOnline=stage==="write";
   const setOnline=v=>{fixtureOnline=v;Object.defineProperty(navigator,"onLine",{configurable:true,value:v});window.dispatchEvent(new Event(v?"online":"offline"));};
   setOnline(fixtureOnline);
   window.jarvisWindow={
@@ -70,6 +70,11 @@ async function exercise(stage){
       if(!fixtureOnline)throw Error("Attempted offline write");
       calls[op]=(calls[op]||0)+1;
       if(op==="saveEvent"){if(input.etag!=='"old"'||input.subject!=="Edited calendar entry")throw Error("Wrong saved calendar edit");throw Error("Event changed on phone");}
+      if(op==="createEvent"&&input.subject==="Unconfirmed event"){
+        if(!uncertainEventId){uncertainEventId=input.id;setOnline(false);throw Error("The server could not confirm the change. Refresh before retrying.");}
+        if(input.id!==uncertainEventId)throw Error("Retry changed event identity");
+        throw Error("Event already exists");
+      }
       if(op==="createEvent"){if(input.subject!=="Offline meeting")throw Error("Event title lost");return {};}
       if(op==="createTask")return {id:"saved-task",version:"1",path:"Phone.md",line:1,...input,dueDate:input.due||null};
       if(op==="createNote"){storedNotes.set(input.path,{path:input.path,sha:"new",content:input.content});return {path:input.path,commit:"new"};}
@@ -110,6 +115,12 @@ async function exercise(stage){
     if(library.notes.edits.get("Phone.md")?.draft.body!=="PC edit")throw Error("Lost draft");
     if(library.noteConflict?.content!=="# Phone\nPhone edit"||library.notes.edits.get("Phone.md")?.draft.body!=="PC edit")throw Error("Conflict lost");
     if(![...storedNotes.values()].some(n=>n.content.includes("Draft text")))throw Error("Created note lost");
+    form.create();await wait(()=>!!event.draft);event.setDraft({...event.draft,subject:"Unconfirmed event"});
+    await wait(()=>event.draft?.subject==="Unconfirmed event");host.querySelector("form").requestSubmit();
+    await wait(()=>!fixtureOnline&&event.pending.some(item=>item.draft.id===uncertainEventId&&!item.review));
+    setOnline(true);
+    await wait(()=>event.pending.some(item=>item.draft.id===uncertainEventId&&item.review==="Event already exists"));
+    if(calls.createEvent!==3)throw Error("Unexpected ambiguous-write replay count");
   }
   root.unmount();
 }

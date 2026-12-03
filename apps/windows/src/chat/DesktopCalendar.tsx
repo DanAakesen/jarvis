@@ -49,7 +49,12 @@ export function useEventEditor(account:string|null,selected:string) {
         replacePreviewCalendar(next);
       }
       setConfirmDelete(false);accepted();
-    }catch(e){setError(e instanceof Error?e.message:"Could not confirm the event.");}
+    }catch(e){
+      const message=e instanceof Error?e.message:"Could not confirm the event.";
+      if(!remove&&account&&message.includes("server could not confirm the change")){
+        try{await enqueue(draft);}catch{setError("Could not save this event on this PC.");}
+      }else setError(message);
+    }
     finally{setBusy(false);}
   }
 
