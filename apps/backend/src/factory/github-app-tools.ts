@@ -1149,9 +1149,25 @@ export async function executeFactoryDeliveryAction(
 ): Promise<void> {
   const base = `/repos/${repository.split('/').map(encodeURIComponent).join('/')}`;
   if (action.kind === 'merge') {
+    let settings: Record<string, unknown> | null;
+    try {
+      const readToken = await issuer.issueForRepositoryRead(repository);
+      settings = object(await githubJson(base, readToken, signal));
+    } catch {
+      throw new ToolRefusal('I couldn’t verify which merge methods this repository allows. Refresh and retry.');
+    }
+    if (!settings || typeof settings.allow_squash_merge !== 'boolean' ||
+        typeof settings.allow_merge_commit !== 'boolean' || typeof settings.allow_rebase_merge !== 'boolean') {
+      throw new ToolRefusal('I couldn’t verify which merge methods this repository allows. Refresh and retry.');
+    }
+    const mergeMethod = settings.allow_squash_merge ? 'squash' : settings.allow_merge_commit ? 'merge' :
+      settings.allow_rebase_merge ? 'rebase' : null;
+    if (!mergeMethod) {
+      throw new ToolRefusal('This repository has disabled squash, merge-commit and rebase merging.');
+    }
     const token = await issuer.issue(repository);
     const result = object(await githubJson(`${base}/pulls/${action.number}/merge`, token, signal, 'PUT', {
-      merge_method: 'squash', sha: action.headSha,
+      merge_method: mergeMethod, sha: action.headSha,
     }));
     if (result?.merged !== true) throw new Error('Merge outcome unverified');
   } else {

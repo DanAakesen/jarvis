@@ -46,6 +46,8 @@ Use GPT-6.2 Sol by default for new coding tasks. Dan can explicitly select GPT-6
 
 Show actual issues, PRs, worker state and releases, and surface what needs Dan's attention. From Chat or Voice, Dan can ask about the project, start work in an identified project, and follow or steer an existing worker. A coding change is not delivered just because a worker stopped: show the real PR/check/release state.
 
+Track delivery from Queued, Coding and PR open through the steps that apply to the pull request’s target branch. Show checks, approval and the merge queue only when supported by repository or PR evidence. Keep stage details and available actions in the task view, reflect progress in Live Activity and notify the originating chat once per verified milestone.
+
 ### Usage and Status
 
 People and topics on X are global settings. Each person needs a handle and a description of what matters. Topics use the description alone. Dan chooses Inbox delivery or Inbox plus a phone notification per entry.
