@@ -267,3 +267,5 @@ Foreground PI tracks input, cached input and output separately; background reser
 ## Windows app
 
 Electron main owns the encrypted Windows session, API transport, streaming, media permissions and isolated browser views. A sandboxed preload exposes domain operations. Windows shares the web/iOS Microsoft registration with a distinct localhost path `/jarvis-windows`. The owner API stores shared Appearance, preferences and draft revisions. Workspace registration binds each Chat or Voice turn to its Windows client and originating tab. Desktop placement remains local.
+
+On Windows, a fresh Chat browser tab can host a dedicated Google Chrome window using the locally named Dan profile. The native helper attaches only the Chrome window identified by a random launch marker. Chrome owns bookmarks, website sessions and autofill. Jarvis routes automated browsing through its separate Electron tabs.

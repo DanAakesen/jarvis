@@ -8,7 +8,7 @@ export function BrowserPane({tab,navigate}:{tab:BrowserTab;navigate:(id:string,u
   const [input,setInput]=useState(tab.url),[localError,setError]=useState("");
   useEffect(()=>{if(document.activeElement!==field.current)setInput(tab.url);},[tab.url]);
   useEffect(()=>{
-    if(!api||!tab.url||tab.error)return;
+    if(!api||(!tab.url&&!tab.chrome)||tab.error)return;
     const element = host.current;
     if (!element) return;
     let last="", frame=0, followUntil=0;
@@ -35,10 +35,11 @@ export function BrowserPane({tab,navigate}:{tab:BrowserTab;navigate:(id:string,u
       document.removeEventListener("scroll",followMotion,true);
       void api.panelBrowser(tab.id,"hide").catch(()=>{});
     };
-  },[api,tab.id,tab.url,tab.error]);
+  },[api,tab.id,tab.url,tab.error,tab.chrome]);
   async function act(action:"back"|"forward"|"reload"){try{setError("");await api?.panelBrowser(tab.id,action);}catch{setError("Browser action unavailable.");}}
+  const [opening,setOpening]=useState(false);
   return <div className="browser-pane">
-    <form className="browser-location" onSubmit={e=>{e.preventDefault();if(input.trim()){field.current?.blur();setError("");void navigate(tab.id,input);}}}>
+    {!tab.chrome&&<form className="browser-location" onSubmit={e=>{e.preventDefault();if(input.trim()){field.current?.blur();setError("");void navigate(tab.id,input);}}}>
       <IconButton label="Go back" disabled={!tab.back} onClick={()=>void act("back")}><ArrowLeft/></IconButton><IconButton label="Go forward" disabled={!tab.forward} onClick={()=>void act("forward")}><ArrowRight/></IconButton>
       <label><Globe size={14}/><input ref={field} aria-label="Website address" placeholder="Enter a web address" spellCheck={false} autoComplete="off" value={input} onChange={e=>setInput(e.target.value)}/></label>
       {input!==tab.url||!tab.url?<IconButton type="submit" label="Open address" disabled={!input.trim()}><ArrowUpRight/></IconButton>:<IconButton label="Reload page" onClick={()=>void act("reload")}><ArrowClockwise/></IconButton>}
@@ -46,8 +47,10 @@ export function BrowserPane({tab,navigate}:{tab:BrowserTab;navigate:(id:string,u
         onClick={()=>{void api.panelBrowser(tab.id,"share",!tab.shared).catch(()=>setError("Could not change tab sharing."));}}>
         <Broadcast size={16} color={tab.shared?"var(--amber)":undefined}/>
       </IconButton>}
-    </form>
+    </form>}
     {(tab.error||localError)&&<p role="alert">{tab.error||localError}</p>}
-    <div ref={host} className="browser-viewport">{!tab.url&&<span><Globe size={30} weight="light"/>New tab</span>}</div>
+    <div ref={host} className="browser-viewport">{!tab.url&&!tab.chrome&&<span><Globe size={30} weight="light"/>{api?<button className="secondary-button" disabled={opening} onClick={async()=>{
+        setOpening(true);setError("");try{await api.panelBrowser(tab.id,"chrome",input.trim() ? (/^https?:\/\//i.test(input)?input:"https://"+input) : undefined);}catch{setError("Could not open your Dan profile in this pane. Check Chrome and try again.");}finally{setOpening(false);}
+      }}>{opening?"Opening Chrome…":"Browse with Dan profile"}</button>:"New tab"}</span>}</div>
   </div>;
 }

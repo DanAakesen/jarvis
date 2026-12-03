@@ -1,3 +1,4 @@
+import { openChromeHost } from "./chrome-host.mjs";
 import { inspectOrFollow } from "./panel-reading.mjs";
 import { randomUUID } from "node:crypto";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
@@ -25,6 +26,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
   }
   function hide(tab){
     if(tab.attached&&!window.isDestroyed())window.contentView.removeChildView(tab.view);
+    tab.chrome?.hide();
     tab.attached=false;
   }
   function close(id){
@@ -32,7 +34,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     awaitingView.get(id)?.(false);
     tab.shareLife?.abort();
     if(tab.grant)send({id,shared:false});
-    tabs.delete(id);hide(tab);if(!tab.view.webContents.isDestroyed())tab.view.webContents.close();
+    tabs.delete(id);hide(tab);tab.chrome?.close();if(!tab.view.webContents.isDestroyed())tab.view.webContents.close();
   }
   function reset(preserve=false){
     for(const id of [...tabs.keys()])close(id);
@@ -60,6 +62,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     const {tabId:id} = command;
     if (!/^web-[a-f0-9-]{36}$/i.test(id) || Date.now() >= command.expiresAt || signal.aborted) throw Error("The browser operation expired.");
     let tab=tabs.get(id);
+    if(tab?.chrome||tab?.opening)throw Error("This Chrome profile tab is for personal browsing.");
     if(command.grant && tab?.grant!==command.grant)throw Error("Sharing ended for this tab.");
     if(command.grant)signal=AbortSignal.any([signal,tab.shareLife.signal]);
     if(command.kind==="open") {
@@ -100,6 +103,22 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     let tab=tabs.get(id);
     if(action==="hide"){if(tab)hide(tab);return;}
     if(!allowed()&&!(action==="share"&&value===false))throw Error("Open desktop Chat to browse.");
+    if(action==="chrome"){
+      if(!tab||tab.opening||tab.chrome||tab.grant||tab.view.webContents.getURL())throw Error("Open a new tab to use your Dan profile.");
+      const destination=value?externalWebUrl(value):"https://www.google.com/";
+      if(!destination)throw Error("Enter an HTTP or HTTPS address.");
+      tab.opening=true;
+      try {
+        const chrome=await openChromeHost(window,()=>{
+          if(tabs.get(id)===tab && tab.chrome){tab.chrome=null;close(id);send({id,closed:true});}
+        },destination);
+        if(tabs.get(id)!==tab||!allowed()){chrome.close();return;}
+        tab.chrome=chrome;
+        send({id,chrome:true,title:"Chrome · Dan"});
+      } finally {tab.opening=false;}
+      return;
+    }
+    if(tab?.chrome && !["bounds","register"].includes(action))throw Error("Use the Chrome toolbar in this pane.");
     if(action==="share"){
       if(!tab || value&&!tab.attached || typeof value!=="boolean")throw Error("Open this tab to share it.");
       tab.shareLife?.abort();
@@ -119,6 +138,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     if(action==="bounds"){
       const bounds=fitPanelBounds(value,window.getContentSize(),window.webContents.getZoomFactor());
       if(!bounds){hide(tab);return;}
+      if(tab.chrome){tab.chrome.bounds(bounds);return;}
       tab.view.setBounds(bounds);
       if(!tab.attached){window.contentView.addChildView(tab.view);tab.attached=true;}
       awaitingView.get(id)?.(true);

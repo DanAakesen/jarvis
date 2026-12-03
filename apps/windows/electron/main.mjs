@@ -223,9 +223,11 @@ else {
         relaunchDisplayName:"Jarvis",
         relaunchCommand:app.isPackaged ? '"'+relaunch+'"' : '"'+process.execPath+'" "'+root+'"',
       });
-      const owns = (event) =>
-        event.sender === win.webContents &&
-        event.senderFrame === win.webContents.mainFrame;
+      const ownerContents = win.webContents;
+      const isOwnerContents = contents =>
+        contents === ownerContents && !ownerContents.isDestroyed() && !!win && !win.isDestroyed();
+      const owns = event =>
+        isOwnerContents(event.sender) && event.senderFrame === ownerContents.mainFrame;
       ipcMain.handle("app:open-web-link",async(event,value)=>{
         const url=externalWebUrl(value);
         if(!owns(event)||!url)throw new Error("Unsupported link.");
@@ -411,15 +413,15 @@ else {
         event.preventDefault(),
       );
       const ownsMedia=(contents,permission,details)=>
-        contents===win.webContents && permission==="media" && details.isMainFrame===true &&
-        details.requestingUrl===win.webContents.getURL();
+        isOwnerContents(contents) && permission==="media" && details.isMainFrame===true &&
+        details.requestingUrl===ownerContents.getURL();
       win.webContents.session.setDisplayMediaRequestHandler((request,done)=>{
-        if(request.frame!==win.webContents.mainFrame||!request.videoRequested||request.audioRequested)return done({});
+        if(!isOwnerContents(ownerContents)||request.frame!==ownerContents.mainFrame||!request.videoRequested||request.audioRequested)return done({});
         const video=ownerService.takeDisplay();
         done(video?{video}:{});
       });
       const allowedDisplay=(contents,permission,details)=>
-        permission==="display-capture"&&contents===win.webContents&&details.isMainFrame===true&&ownerService.canShare();
+        permission==="display-capture"&&isOwnerContents(contents)&&details.isMainFrame===true&&ownerService.canShare();
       const allowedMedia=type=>type==="video"?ownerService.canUseCamera():type==="audio"&&ownerService.canUseMicrophone();
       for(const event of ["lock-screen","suspend"]){
         powerMonitor.on(event,ownerService.stopMedia);

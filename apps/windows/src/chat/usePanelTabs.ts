@@ -2,7 +2,7 @@ import { useLayoutEffect, useEffect, useRef, useState } from "react";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
 import { externalWebUrl } from "../../shared/markdown-links.mjs";
 
-type WebTab={id:string;title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
+type WebTab={chrome?:boolean;id:string;title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
 type Selection={first:string|null;second:string|null;active:0|1;split:boolean};
 const single=():Selection=>({first:null,second:null,active:0,split:false});
 const key=(id:string)=>"result:"+id;
