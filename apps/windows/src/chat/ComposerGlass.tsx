@@ -42,7 +42,8 @@ export function ComposerGlass() {
   return <svg width="0" height="0" aria-hidden="true" style={{position:"absolute",pointerEvents:"none"}}>
     <defs><filter id={id} x="0%" y="0%" width="100%" height="100%" colorInterpolationFilters="sRGB">
       <feImage ref={map} x="0%" y="0%" width="100%" height="100%" preserveAspectRatio="none" result="bend"/>
-      <feDisplacementMap in="SourceGraphic" in2="bend" scale="36" xChannelSelector="R" yChannelSelector="G"/>
+      {/* Keep the bend inside the bevel so text passing under the rim stays upright. */}
+      <feDisplacementMap in="SourceGraphic" in2="bend" scale="6" xChannelSelector="R" yChannelSelector="G"/>
     </filter></defs>
   </svg>;
 }
