@@ -8,6 +8,7 @@ describe('temporary map handoff',()=>{
     const owner='owner-a';
     server.decorate('ownerObjectId',owner);
     server.decorate('workspaceCommands',{
+      mapReady:()=>{},
       canShareMap:(id:string,_lookup:string,phone:string,count:number)=>id===owner&&phone==='phone-a'&&count===2
     } as never);
     server.addHook('onRequest',async req=>{req.principal={objectId:req.headers['x-fixture-owner']??owner} as never;});

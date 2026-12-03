@@ -29,6 +29,7 @@ const maxPendingCommands = 8;
 const maxCachedCommands = 128;
 
 type WorkspaceEventArgs =
+  | [event: 'windows-map', data: {lookupId:string}]
   | [
     event: 'workspace-command',
     data: Extract<WorkspaceSseEvent, { event: 'workspace-command' }>['data'],
@@ -468,6 +469,12 @@ export class WorkspaceCommandBroker {
       }
     }
     return this.waitFor(promise, signal);
+  }
+
+  mapReady(owner:string,lookupId:string){
+    for(const connection of this.connections.get(owner)?.values()??[]){
+      if(connection.windowsClientId)connection.send('windows-map',{lookupId});
+    }
   }
 
   canShareMap(owner:string, lookupId:string, sessionId:string, matches:number):boolean {

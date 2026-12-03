@@ -330,6 +330,10 @@ export function registerNowRoutes(app: FastifyInstance) {
     const browser = !windows && (request.query.client === 'browser' || typeof request.headers.origin === 'string' ||
       typeof request.headers['sec-fetch-mode'] === 'string');
     const workspaceConnection = app.workspaceCommands.connect(principal.objectId, (event, data) => {
+      if(event==='windows-map'){
+        if(!windows||closed||response.destroyed||response.writableEnded||response.writableLength>512*1024)return false;
+        return response.write(`event: windows-map\ndata: ${JSON.stringify(data)}\n\n`);
+      }
       const candidate = { event, data };
       if (!isNowSseEvent(candidate, viewValidation)) return false;
       const workspaceEvent: NowSseEvent = candidate;

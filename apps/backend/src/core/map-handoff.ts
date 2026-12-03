@@ -55,6 +55,7 @@ export function registerMapHandoff(app:FastifyInstance){
     const timer=setTimeout(()=>expire(key),deadline-now);
     timer.unref();
     records.set(key,{card:{...card,expiresAt:deadline},timer});
+    app.workspaceCommands.mapReady(owner,lookupId);
     return reply.code(204).send();
   });
   app.get<{Params:{lookupId:string}}>(route,{schema:{params}},async(req,reply)=>{
