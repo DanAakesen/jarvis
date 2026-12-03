@@ -164,3 +164,5 @@ Roll back the dependent backend before running it.
 `0112_conversation_drafts.sql` stores the owner's unsent Chat text and its edit revision. Rollback requires the draft to be empty.
 
 `0113_x_watch_reads.sql` records the UTC receipt date, X post ID and matching settings IDs for per-watch estimates. Matched rows temporarily hold the formatted Inbox notice and push choice so delivery can resume after a restart. Successful handoff clears the notice. The reverse migration preserves populated usage history.
+
+`0114_automatic_reminder_receipts.sql` records native delivery per planned task reminder and registration. Purging a reminder also deletes its receipts. Rollback preserves pending delivery evidence.
