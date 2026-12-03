@@ -1,6 +1,7 @@
 import { registerNotifications } from "./notifications.mjs";
 import {appUserModelId, toastActivatorClsid} from "../shared/windows-identity.mjs";
 import { guardExit } from "./exit-guard.mjs";
+import { readDanBookmarks } from "./chrome-bookmarks.mjs";
 import { registerPanelBrowser } from "./panel-browser.mjs";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
 import { createArtifactStore } from "./artifact-store.mjs";
@@ -234,6 +235,10 @@ else {
         await shell.openExternal(url);
       });
       registerNotifications({ipcMain,Notification,win,owns,setInteractive,icon:resolve(root,"public/jarvis.ico")});
+      ipcMain.handle("panel:bookmarks", event => {
+        if (!owns(event) || !fullApp) throw Error("Open desktop Chat to see bookmarks.");
+        return readDanBookmarks();
+      });
       const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,WebContentsView,session});
       const artifacts=createArtifactStore();
       protocol.handle("jarvis-artifact",request=>artifacts.serve(request));

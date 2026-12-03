@@ -2,7 +2,7 @@ import { useLayoutEffect, useEffect, useRef, useState } from "react";
 import type { WorkspaceDisplay } from "./useWorkspaceDisplay";
 import { externalWebUrl } from "../../shared/markdown-links.mjs";
 
-type WebTab={chrome?:boolean;id:string;title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
+type WebTab={id:string;title:string;url:string;back:boolean;forward:boolean;loading:boolean;shared?:boolean;error?:string};
 type Selection={first:string|null;second:string|null;active:0|1;split:boolean};
 const single=():Selection=>({first:null,second:null,active:0,split:false});
 const key=(id:string)=>"result:"+id;
@@ -22,17 +22,13 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
       return s.active?{...s,second:id}:{...s,first:id};
     });
   }
-  function newTab(url?:string,isolated=false){
+  function newTab(url?:string){
     const id="web-"+crypto.randomUUID();
     if(own.current.size>=16||own.current.size+workspace.display.windows.length>=32)return null;
     own.current.add(id);
     const item={id,title:"New tab",url:"",back:false,forward:false,loading:false};
     setWeb(v=>[...v,item]);select(id);
-    if(url && api && !isolated){
-      void api.panelBrowser(id,"chrome",url).catch(()=>{
-        setWeb(rows=>rows.map(r=>r.id===id?{...r,error:"Could not open your Dan profile."}:r));
-      });
-    }else if(url)void navigate(id,url);
+    if(url)void navigate(id,url);
     else void api?.panelBrowser(id,"register").catch(()=>{});
     return id;
   }
@@ -57,8 +53,8 @@ export function usePanelTabs(workspace:WorkspaceDisplay,account:string|null) {
       if(!ids.has(event.id))return;
       if(event.closed){ids.delete(event.id);setWeb(rows=>rows.filter(r=>r.id!==event.id));return;}
       if(event.focused){select(event.id);return;}
-      if(event.popup){newTab(event.popup,true);return;}
-      setWeb(rows=>rows.map(r=>r.id===event.id?{...r,...event,...(event.chrome?{error:""}:{}),title:event.title||(externalWebUrl(event.url)?new URL(event.url!).hostname:r.title)}:r));
+      if(event.popup){newTab(event.popup);return;}
+      setWeb(rows=>rows.map(r=>r.id===event.id?{...r,...event,title:event.title||(externalWebUrl(event.url)?new URL(event.url!).hostname:r.title)}:r));
     });
     return ()=>{unsubscribe?.();for(const id of ids)void api?.panelBrowser(id,"close").catch(()=>{});ids.clear();};
   },[api,account]);

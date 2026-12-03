@@ -5,6 +5,7 @@ const subscribe = (channel, callback) => {
   return () => ipcRenderer.removeListener(channel, listener);
 };
 contextBridge.exposeInMainWorld("jarvisWindow", {
+  readBrowserBookmarks: () => ipcRenderer.invoke("panel:bookmarks"),
   panelBrowser: (id,action,value)=>ipcRenderer.invoke("panel:browser",id,action,value),
   onPanelBrowser: callback=>subscribe("panel:state",callback),
   openWebLink: url=>ipcRenderer.invoke("app:open-web-link",url),

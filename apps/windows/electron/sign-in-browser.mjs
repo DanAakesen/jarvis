@@ -17,11 +17,16 @@ export async function chromeSignInCommand(link, env = process.env) {
   return { executable, args: ["--profile-directory=" + directory, url.href] };
 }
 
-export async function chromeProfileCommand(env = process.env) {
+export async function findDanProfile(env = process.env) {
   const root = join(env.LOCALAPPDATA, "Google", "Chrome", "User Data");
   const metadata = await readFile(join(root, "Local State"), "utf8").catch(() => { throw Error("Open your Dan profile in Chrome and try again."); });
   const directory = danProfileDirectory(JSON.parse(metadata));
   if (!(await stat(join(root, directory)).catch(() => null))?.isDirectory()) throw Error("The Dan profile directory is missing. Open it in Chrome and retry.");
+  return {root, directory};
+}
+
+export async function chromeProfileCommand(env = process.env) {
+  const {directory} = await findDanProfile(env);
   for (const base of [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA].filter(Boolean)) {
     const executable = join(base, "Google", "Chrome", "Application", "chrome.exe");
     if ((await stat(executable).catch(() => null))?.isFile()) {

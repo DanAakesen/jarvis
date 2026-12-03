@@ -11,8 +11,6 @@ if(process.platform==="win32"){
   const sdk=join(kits,readdirSync(kits).filter(d=>d.startsWith("10.")).sort().at(-1),"Windows.winmd");
   const rt=join(refs,readdirSync(refs).filter(d=>/^v4\.\d/.test(d)).sort().at(-1),"Facades","System.Runtime.dll");
   mkdirSync(dirname(target),{recursive:true});
-  const host=spawnSync(compiler,["/nologo","/optimize+","/out:"+join(dirname(target),"Jarvis.ChromeHost.exe"),join(root,"electron","ChromeHost.cs")],{stdio:"inherit",windowsHide:true});
-  if(host.status!==0)throw Error("Chrome host build failed.");
   const parakeet=spawnSync(compiler,["/nologo","/optimize+","/platform:x64","/r:System.Runtime.WindowsRuntime.dll",
     "/r:"+sdk,"/r:"+rt,"/out:"+join(dirname(target),"Jarvis.Parakeet.exe"),join(root,"electron","Parakeet.cs")],{stdio:"inherit",windowsHide:true});
   if(parakeet.status!==0)throw Error("Local dictation helper build failed.");

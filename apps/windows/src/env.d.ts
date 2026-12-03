@@ -29,8 +29,9 @@ interface Window {
     stopVoice:()=>Promise<void>;
     voiceFrame:(frame:Record<string,unknown>)=>void;
     onVoiceEvent:(callback:(event:Record<string,unknown>)=>void)=>()=>void;
-    panelBrowser:(id:string,action:"chrome"|"share"|"register"|"navigate"|"back"|"forward"|"reload"|"bounds"|"hide"|"close",value?:unknown)=>Promise<void>;
-    onPanelBrowser:(cb:(event:{id:string;chrome?:boolean;openUrl?:string;closed?:boolean;shared?:boolean;popup?:string;focused?:boolean;url?:string;title?:string;back?:boolean;forward?:boolean;loading?:boolean;error?:string})=>void)=>()=>void;
+    readBrowserBookmarks:()=>Promise<import("./chat/BrowserBookmarks").BookmarkSnapshot>;
+    panelBrowser:(id:string,action:"share"|"register"|"navigate"|"back"|"forward"|"reload"|"bounds"|"hide"|"close",value?:unknown)=>Promise<void>;
+    onPanelBrowser:(cb:(event:{id:string;openUrl?:string;closed?:boolean;shared?:boolean;popup?:string;focused?:boolean;url?:string;title?:string;back?:boolean;forward?:boolean;loading?:boolean;error?:string})=>void)=>()=>void;
     openWebLink:(url:string)=>Promise<void>;
     downloadAttachment:(id:string,name:string,size:number)=>Promise<boolean>;
     prepareArtifact:(kind:"html"|"image"|"saved-image"|"attachment",id:string)=>Promise<{url:string;title?:string}>;
