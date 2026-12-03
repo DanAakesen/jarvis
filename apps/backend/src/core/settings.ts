@@ -193,8 +193,10 @@ export const settingsOptions = {
   projectPolicies: ['deliver_pr', 'complete_without_deployment'],
 } as const;
 
+export const xWatchlistStoreKey = 'x_watchlist.watches';
+
 const settingKeys = {
-  xWatchlist: { watches: 'xWatchlist.watches' },
+  xWatchlist: { watches: xWatchlistStoreKey },
   identity: { description: 'identity.description' },
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },

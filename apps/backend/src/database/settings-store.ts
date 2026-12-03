@@ -1,7 +1,7 @@
 import sql from 'mssql';
 import { defaultTiboResetWatch, normalizeXWatches } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
-import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, XWatchlistConflict, type SettingsPatch, type SettingsStore } from '../core/settings.js';
+import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type SettingsPatch, type SettingsStore } from '../core/settings.js';
 
 export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
   return {
@@ -40,9 +40,9 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
       try {
         await transaction.begin();
         if (expectedXWatches) {
-          const result = await transaction.request().query<{ value: string }>(
+          const result = await transaction.request().input('key', sql.NVarChar(128), xWatchlistStoreKey).query<{ value: string }>(
             `SELECT value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK)
-             WHERE scope=N'global' AND [key]=N'xWatchlist.watches';`,
+             WHERE scope=N'global' AND [key]=@key;`,
           );
           const row = result.recordset[0];
           const current = row ? normalizeXWatches(JSON.parse(row.value)) : [defaultTiboResetWatch];

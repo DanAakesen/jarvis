@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { createLogger } from '../logging.js';
-import { flattenSettings, validateSettingsPatch, XWatchlistConflict } from './settings.js';
+import { flattenSettings, validateSettingsPatch, xWatchlistStoreKey, XWatchlistConflict } from './settings.js';
 
 const person: XWatch = { id: 'first', handle: '@Example', interest: 'Codex pricing changes', enabled: true, delivery: 'inbox' };
 
@@ -24,7 +24,7 @@ describe('global X settings', () => {
       settingsStore: {
         read: async () => ({ ...values }),
         write: async (patch, _appearance, expected) => {
-          const prior = values['xWatchlist.watches'] ?? JSON.stringify([defaultTiboResetWatch]);
+          const prior = values[xWatchlistStoreKey] ?? JSON.stringify([defaultTiboResetWatch]);
           if (expected && JSON.stringify(expected) !== prior) throw new XWatchlistConflict();
           for (const { key, value } of flattenSettings(patch)) values[key] = value;
         },

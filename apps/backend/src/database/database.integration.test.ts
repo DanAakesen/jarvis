@@ -1,4 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { defaultTiboResetWatch, type XWatch } from '@jarvis/contracts';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { createLogger } from '../logging.js';
 import { readFile } from 'node:fs/promises';
 import sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -56,6 +60,51 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('saves, reloads, pauses and removes X settings through the owner API using the production SQL constraints', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = '0001_core_tables.sql';
+    const xReads = '0113_x_watch_reads.sql';
+    const batchFile = async (name: string) => pool.request().batch(await readFile(new URL(name, migrations), 'utf8'));
+    await batchFile(core);
+    await batchFile(xReads);
+    const config = loadConfig({});
+    const app = buildApp(config, createLogger({ logLevel: 'fatal' }), {
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      settingsStore: createSettingsStore(pool),
+    });
+    const headers = { authorization: 'Bearer a.b.c' };
+    const get = async (): Promise<XWatch[]> => {
+      const response = await app.inject({ method: 'GET', url: '/settings', headers });
+      expect(response.statusCode).toBe(200);
+      return response.json().settings.xWatchlist.watches;
+    };
+    const save = async (watches: XWatch[], expectedXWatches: XWatch[]) => (await app.inject({
+      method: 'PATCH', url: '/settings', headers, payload: { settings: { xWatchlist: { watches } }, expectedXWatches },
+    })).statusCode;
+    try {
+      expect(await get()).toEqual([defaultTiboResetWatch]);
+      const watches = Array.from({ length: 50 }, (_, index) => ({
+        ...defaultTiboResetWatch, id: 'watch-' + index, interest: 'Codex ' + 'pricing '.repeat(32).trim(),
+      }));
+      expect(await save(watches, [defaultTiboResetWatch])).toBe(200);
+      expect(await get()).toEqual(watches);
+      const row = await pool.request().query('SELECT [key], DATALENGTH(value) AS bytes FROM dbo.settings');
+      expect(row.recordset).toHaveLength(1);
+      expect(row.recordset[0].key).toBe('x_watchlist.watches');
+      expect(row.recordset[0].bytes).toBeGreaterThan(8000);
+      expect(await save([], [defaultTiboResetWatch])).toBe(409);
+      const paused = watches.map((watch, i) => i === 0 ? { ...watch, enabled: false } : watch);
+      expect(await save(paused, watches)).toBe(200);
+      expect(await get()).toEqual(paused);
+      expect(await save([], paused)).toBe(200);
+      expect(await get()).toEqual([]);
+    } finally {
+      await app.close();
+      await batchFile('down/' + xReads);
+      await batchFile('down/' + core);
+    }
+  });
+
   it('counts an X post once per UTC day and shares estimated cost across overlapping watches', async () => {
     const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
     await pool.request().batch(await readFile(migrationPath, 'utf8'));
