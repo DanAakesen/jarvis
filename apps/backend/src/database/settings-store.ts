@@ -1,6 +1,7 @@
 import sql from 'mssql';
+import { defaultTiboResetWatch, normalizeXWatches } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
-import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, type SettingsPatch, type SettingsStore } from '../core/settings.js';
+import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type SettingsPatch, type SettingsStore } from '../core/settings.js';
 
 export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
   return {
@@ -14,7 +15,21 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
       );
       return Object.fromEntries(result.recordset.map(({ key, value }) => [key, value]));
     },
-    async write(settings: SettingsPatch, initializeAppearance) {
+    async readXUsage(month) {
+      const result = await databaseReadRequest(pool).input('start', sql.Char(10), month + '-01')
+        .query<{ id: string; postReads: number; estimatedUsd: number }>(`
+          WITH matches AS (
+            SELECT reads.utc_day, reads.post_id, ids.value AS id,
+              COUNT(*) OVER (PARTITION BY reads.utc_day, reads.post_id) AS sharing
+            FROM dbo.x_watch_reads AS reads CROSS APPLY OPENJSON(reads.watch_ids) AS ids
+            WHERE reads.utc_day >= CONVERT(date,@start,23)
+              AND reads.utc_day < DATEADD(month,1,CONVERT(date,@start,23))
+          )
+          SELECT id, COUNT(*) AS postReads, CONVERT(float,SUM(0.00500000 / sharing)) AS estimatedUsd
+          FROM matches GROUP BY id ORDER BY id;`);
+      return result.recordset;
+    },
+    async write(settings: SettingsPatch, initializeAppearance, expectedXWatches) {
       const updates = flattenSettings(settings);
       const explicit = new Set(updates.map(entry => entry.key));
       const initial = initializeAppearance ? flattenSettings({ appearance: initializeAppearance }).filter(entry => !explicit.has(entry.key)) : [];
@@ -24,6 +39,15 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
       const transaction = new sql.Transaction(pool);
       try {
         await transaction.begin();
+        if (expectedXWatches) {
+          const result = await transaction.request().input('key', sql.NVarChar(128), xWatchlistStoreKey).query<{ value: string }>(
+            `SELECT value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK)
+             WHERE scope=N'global' AND [key]=@key;`,
+          );
+          const row = result.recordset[0];
+          const current = row ? normalizeXWatches(JSON.parse(row.value)) : [defaultTiboResetWatch];
+          if (JSON.stringify(current) !== JSON.stringify(expectedXWatches)) throw new XWatchlistConflict();
+        }
         for (const { key, value } of entries) {
           await transaction.request()
             .input('scope', sql.NVarChar(64), 'global')
@@ -37,9 +61,10 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
               WHEN NOT MATCHED THEN INSERT (scope, [key], value) VALUES (source.scope, source.[key], source.value);`);
         }
         await transaction.commit();
-      } catch {
+      } catch (error) {
         try { await transaction.rollback(); } catch { /* Preserve the sanitized store error. */ }
-        throw new Error('Settings could not be saved');
+        if (error instanceof XWatchlistConflict) throw error;
+        throw new Error('Settings could not be saved', { cause: error });
       }
     },
   };

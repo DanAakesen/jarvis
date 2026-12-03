@@ -24,6 +24,8 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 
 | Feedback | Remaining verification |
 | --- | --- |
+| Shared Maps result ([#2157](https://github.com/DanAakesen/jarvis/pull/2157)) | Open a new result in iPhone Jarvis Chat, then check its map and ranked places in the same Windows conversation within five minutes. |
+| People and topics on X | Check iPhone and web show the same saved entry and delivery choice. A real matching post is needed to verify phone delivery. |
 | Pinned notes on Home and Notes | Check equal-height tiles, two-line titles and truncation. Long-press a tile and check Unpin and Delete from both screens. |
 | Watch typing and dictation | Dan confirmed one-tap typing and removal of the intermediate screen in build 155. Verify the compact empty row and three-line draft preview on Watch, then edit and send a dictated draft. |
 | Repeated Proactive findings | Verify swipe and × dismiss the same finding, including a previously dismissed Inbox nudge that recurs on a later day. |

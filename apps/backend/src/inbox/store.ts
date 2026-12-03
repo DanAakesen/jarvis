@@ -181,7 +181,7 @@ export function createInboxStore(options: {
   }
 
   async function create(
-    draft: NoteDraft & { readonly id?: string; readonly at?: Date },
+    draft: NoteDraft & { readonly id?: string; readonly at?: Date; readonly fileTitle?: string },
     signal: AbortSignal,
   ): Promise<{ readonly item: InboxItem; readonly created: boolean }> {
     if (draft.id !== undefined && !isInboxId(draft.id)) throw new InboxError('invalid', 'The inbox id is invalid.');
@@ -200,7 +200,7 @@ export function createInboxStore(options: {
     }
     for (let copy = 1; copy <= maxCreateAttempts; copy += 1) {
       signal.throwIfAborted();
-      const path = inboxPath(date, draft.title, copy);
+      const path = inboxPath(date, draft.fileTitle ?? draft.title, copy);
       try {
         await vault.write(path, content, 'jarvis: add an inbox item\n\nCo-authored-by: Jarvis', undefined, signal);
         log({ action: 'create', outcome: 'ok' });

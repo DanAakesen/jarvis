@@ -405,6 +405,21 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["models"], idempotent: true)
     }
 
+    public func loadXWatchUsage() async throws -> JarvisXWatchUsage {
+        try await send(.get, path: ["settings", "x-usage"], idempotent: true)
+    }
+
+    public func saveXWatches(_ watches: [JarvisXWatch], expected: [JarvisXWatch]) async throws -> JarvisSettingsResponse {
+        struct WatchPatch: Encodable {
+            let settings: [String: JarvisXWatchlist]
+            let expectedXWatches: [JarvisXWatch]
+        }
+        let patch = WatchPatch(settings: ["xWatchlist": .init(watches: watches)], expectedXWatches: expected)
+        let fresh: JarvisSettingsResponse = try await send(.patch, path: ["settings"], body: JSONEncoder().encode(patch))
+        _ = try fresh.xWatchlist()
+        return fresh
+    }
+
     public func requestDeployment(model: String, version: String, sku: String, capacity: Int) async throws -> JarvisDeploymentRequest {
         guard JarvisSettingsLogic.validDeploymentInput(model: model, version: version, sku: sku, capacity: capacity) else {
             throw JarvisSettingsClientError.invalidRequest

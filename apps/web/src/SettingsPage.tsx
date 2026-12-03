@@ -1,3 +1,5 @@
+import { normalizeXWatches, type XWatch } from '@jarvis/contracts';
+import { XWatchlistSettings } from './XWatchlistSettings';
 import { presenceModes } from './presence-store';
 import { useCallback, useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { backendFetch } from './backend-request';
@@ -17,6 +19,7 @@ import {
 import { formatDateTime, formatTimeOnly } from './format/date-time';
 
 interface Settings {
+  xWatchlist?: { watches: XWatch[] };
   identity: { description: string };
   appearance: { theme: 'light' | 'dark' | 'system' };
   jarvis: { model: string; reasoning: string };
@@ -135,6 +138,8 @@ function hasUnsupportedControlCharacters(value: string): boolean {
 function isSettingsResponse(value: unknown): value is SettingsResponse {
   if (!isObject(value) || !isObject(value.settings) || !isObject(value.options)) return false;
   const settings = value.settings;
+  if (settings.xWatchlist !== undefined && (!isObject(settings.xWatchlist) ||
+      !normalizeXWatches(settings.xWatchlist.watches))) return false;
   if (settings.homeBrief !== undefined && (!isObject(settings.homeBrief) ||
       typeof settings.homeBrief.instruction !== 'string' || settings.homeBrief.instruction.length > 2_000 ||
       hasUnsupportedControlCharacters(settings.homeBrief.instruction) ||
@@ -221,6 +226,8 @@ function changedSettings(before: Settings, after: Settings): SettingsPatch {
   const areas = after as unknown as Record<string, Record<string, unknown> | undefined>;
   const previous = before as unknown as Record<string, Record<string, unknown> | undefined>;
   for (const area of Object.keys(areas)) {
+    // Watch mutations submit their own compare-and-swap request.
+    if (area === 'xWatchlist') continue;
     const next = areas[area];
     if (!next || typeof next !== 'object') continue;
     for (const key of Object.keys(next)) {
@@ -230,11 +237,14 @@ function changedSettings(before: Settings, after: Settings): SettingsPatch {
   return patch as SettingsPatch;
 }
 
+class WatchConflict extends Error {}
+
 async function requestSettings(
   backendUrl: string,
   getAccessToken: () => Promise<string>,
   method: 'GET' | 'PATCH',
   settings?: SettingsPatch,
+  expectedXWatches?: readonly XWatch[],
 ): Promise<SettingsResponse> {
   let response: Response;
   try {
@@ -245,13 +255,14 @@ async function requestSettings(
         Authorization: `${bearerScheme} ${await getAccessToken()}`,
         ...(settings ? { 'Content-Type': 'application/json' } : {}),
       },
-      ...(settings ? { body: JSON.stringify({ settings }) } : {}),
+      ...(settings ? { body: JSON.stringify({ settings, expectedXWatches }) } : {}),
     });
   } catch (error) {
     if (error instanceof Error && error.message === 'Your Microsoft sign-in needs attention. Sign in again.') throw error;
     throw new Error('Jarvis could not reach the settings service. Try again.', { cause: error });
   }
   if (response.status === 401) throw new Error('Your Microsoft sign-in needs attention. Sign in again.');
+  if (expectedXWatches && response.status === 409) throw new WatchConflict();
   if (response.status === 503) throw new Error('Settings could not be loaded. Try again.');
   if (!response.ok) throw new Error(`Jarvis could not ${method === 'GET' ? 'load' : 'save'} settings (HTTP ${response.status}).`);
   let result: unknown;
@@ -324,7 +335,9 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
   const [settings, setSettings] = useState<Settings | null>(null);
   const [options, setOptions] = useState<SettingsOptions | null>(null);
   const [credentials, setCredentials] = useState<CredentialStatus[]>([]);
-  const [saving, setSaving] = useState(false);
+  const [savingGeneral, setSaving] = useState(false);
+  const [savingWatch, setSavingWatch] = useState(false);
+  const saving = savingGeneral || savingWatch;
   const [resettingPersonality, setResettingPersonality] = useState(false);
   const [projectDefaultsNotice, setProjectDefaultsNotice] = useState<{
     kind: 'saving' | 'saved' | 'error';
@@ -447,6 +460,24 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       setSaving(false);
       setResettingPersonality(false);
     }
+  };
+
+  const saveWatches = async (watches: XWatch[], expected: readonly XWatch[]) => {
+    if (!backendUrl || saving) throw new Error('Settings are busy. Try again.');
+    const updateWatches = (result: SettingsResponse) => {
+      const xWatchlist = result.settings.xWatchlist;
+      if (!xWatchlist) throw new Error('People and topics on X are unavailable on this backend.');
+      setSavedSettings(current => current && { ...current, xWatchlist });
+      setSettings(current => current && { ...current, xWatchlist });
+    };
+    setSavingWatch(true);
+    try {
+      updateWatches(await requestSettings(backendUrl, getAccessToken, 'PATCH', { xWatchlist: { watches } }, expected));
+    } catch (cause) {
+      if (!(cause instanceof WatchConflict)) throw cause;
+      updateWatches(await requestSettings(backendUrl, getAccessToken, 'GET'));
+      throw new Error('The list changed on another device. Review the refreshed list and try again.', { cause });
+    } finally { setSavingWatch(false); }
   };
 
   const saveSettings = async () => {
@@ -604,9 +635,9 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
         <p className="settings-feedback" role={error ? 'alert' : 'status'} aria-live="polite">
           {error || message}
         </p>
-        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={(saving && !resettingPersonality) || undefined} aria-label={saving && !resettingPersonality ? 'Saving…' : undefined}>
+        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={(savingGeneral && !resettingPersonality) || undefined} aria-label={savingGeneral && !resettingPersonality ? 'Saving…' : undefined}>
           <span className="button-label">Save settings</span>
-          {saving && !resettingPersonality && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
+          {savingGeneral && !resettingPersonality && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
         </button>
       </div>
       )}
@@ -903,6 +934,12 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       {trainingTargets}
       {healthUpload && <CollapsibleSection storageKey="settings.health-upload" id="health-upload" headingId="health-upload-heading"
         title="Health upload" initiallyOpen={healthUploadAnchor} persist={!healthUploadAnchor}>{healthUpload}</CollapsibleSection>}
+      {state === 'ready' && settings && backendUrl && (settings.xWatchlist
+        ? <XWatchlistSettings watches={settings.xWatchlist.watches} backendUrl={backendUrl} getAccessToken={getAccessToken}
+            disabled={saving} save={saveWatches} />
+        : <CollapsibleSection storageKey="settings.x-watches" headingId="x-watches-heading" title="People and topics on X">
+            <p className="settings-unavailable">People and topics on X are unavailable on this backend.</p>
+          </CollapsibleSection>)}
       {proactive}
       {state !== 'ready' && memory && <CollapsibleSection storageKey="settings.memory" id="memory" headingId="memory-settings-heading" title="Memory">{memory}</CollapsibleSection>}
       {backendUrl && <TaskRecipesSettings key={backendUrl} backendUrl={backendUrl} getAccessToken={getAccessToken} />}
@@ -917,9 +954,9 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
         <p className="settings-feedback" role={error ? 'alert' : 'status'} aria-live="polite">
           {error || message}
         </p>
-        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={(saving && !resettingPersonality) || undefined} aria-label={saving && !resettingPersonality ? 'Saving…' : undefined}>
+        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={(savingGeneral && !resettingPersonality) || undefined} aria-label={savingGeneral && !resettingPersonality ? 'Saving…' : undefined}>
           <span className="button-label">Save settings</span>
-          {saving && !resettingPersonality && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
+          {savingGeneral && !resettingPersonality && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
         </button>
       </div>
       )}

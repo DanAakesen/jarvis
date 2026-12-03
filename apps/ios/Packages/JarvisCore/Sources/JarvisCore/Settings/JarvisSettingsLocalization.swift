@@ -58,6 +58,7 @@ public enum JarvisSettingsLocalizationKey: String, CaseIterable, Hashable, Senda
     case identityRow = "settings.row.identity"
     case voiceRow = "settings.row.voice"
     case researchRow = "settings.row.research"
+    case xWatchlistRow = "settings.row.xWatchlist"
     case proactiveRow = "settings.row.proactive"
     case notificationsRow = "settings.row.notifications"
     case routinesRow = "settings.row.routines"

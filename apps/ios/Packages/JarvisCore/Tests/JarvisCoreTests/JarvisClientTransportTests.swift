@@ -4,6 +4,70 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testXWatchReadsCanonicalSettingsAndSendsAnExpectedSnapshot() async throws {
+        let serverWatch: [String: Any] = ["id": "fixture", "handle": "demo_account", "interest": "Release dates",
+                                           "delivery": "push", "enabled": true]
+        let initial = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [serverWatch]]], "options": [:], "credentials": []
+        ] as [String: Any])
+        let updated = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": []]], "options": [:], "credentials": []
+        ] as [String: Any])
+        let usage = jsonResponse(status: 200, body: ["month": "2026-12", "watches": [
+            ["id": "fixture", "postReads": 3, "estimatedUsd": 0.015]
+        ]] as [String: Any])
+        let topic = JarvisXWatch(id: "new-topic", interest: "Battery chemistry")
+        let topicJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(topic))
+        let receipt = jsonResponse(status: 200, body: [
+            "settings": ["xWatchlist": ["watches": [topicJSON]]], "options": [:], "credentials": []
+        ] as [String: Any])
+        let transport = FakeHTTPTransport([.response(initial), .response(HTTPResponse(statusCode: 409)),
+                                           .response(updated), .response(receipt), .response(usage)])
+        let api = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let watches = try await api.loadSettings().xWatchlist().watches
+        XCTAssertEqual(watches.map(\.id), ["fixture"])
+        do {
+            _ = try await api.saveXWatches(watches + [topic], expected: watches)
+            XCTFail("A stale snapshot must fail")
+        } catch JarvisSettingsClientError.conflict {}
+        let fresh = try await api.loadSettings().xWatchlist().watches
+        XCTAssertTrue(fresh.isEmpty)
+        let saved = try await api.saveXWatches([topic], expected: fresh).xWatchlist().watches
+        XCTAssertEqual(saved, [topic])
+        let report = try await api.loadXWatchUsage()
+        XCTAssertEqual(report.watches.first?.postReads, 3)
+        XCTAssertEqual(report.watches.first?.estimatedUsd, 0.015)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), ["/api/settings", "/api/settings", "/api/settings", "/api/settings", "/api/settings/x-usage"])
+        XCTAssertEqual(requests[1].method, .patch)
+        let data = try XCTUnwrap(requests[1].body)
+        let payload = try JSONDecoder().decode(JarvisSettingsValue.self, from: data)
+        XCTAssertEqual(payload["expectedXWatches"], try JSONDecoder().decode(JarvisSettingsValue.self, from: JSONEncoder().encode(watches)))
+        guard case .array(let sent)? = payload["settings"]?["xWatchlist"]?["watches"] else { return XCTFail("Missing watch array") }
+        XCTAssertEqual(sent.last?["handle"], .null)
+        XCTAssertEqual(sent.last?["delivery"], .string("inbox"))
+    }
+
+    func testXWatchValidationAndRebasePreserveChangesFromOtherDevices() {
+        XCTAssertEqual(JarvisXWatch.normalizedHandle(" @Demo_ACCOUNT "), "demo_account")
+        XCTAssertNil(JarvisXWatch.normalizedHandle("user name"))
+        XCTAssertNil(JarvisXWatch.normalizedHandle("@@name"))
+        XCTAssertEqual(JarvisXWatch.normalizedInterest("  Battery   chemistry "), "Battery chemistry")
+        XCTAssertNil(JarvisXWatch.normalizedInterest("😄"))
+        XCTAssertNil(JarvisXWatch.normalizedInterest("line\nbreak"))
+        XCTAssertNil(JarvisXWatch.normalizedInterest(String(repeating: "a", count: 241)))
+        let original = JarvisXWatch(id: "sample", interest: "Quarterly reports")
+        var edited = original
+        edited.interest = "Annual reports"
+        var elsewhere = original
+        elsewhere.enabled = false
+        elsewhere.delivery = .push
+        let merged = edited.applyingChanges(from: original, to: elsewhere)
+        XCTAssertEqual(merged.interest, "Annual reports")
+        XCTAssertEqual(merged.delivery, .push)
+        XCTAssertFalse(merged.enabled)
+    }
+
     func testNotePreferenceReorderKeepsUnseenPinsAndRemapsTasksAndVisits() throws {
         var preferences = JarvisNotesPreferences()
         for path in ["B.md", "A.md", "New.md"] { preferences.apply(.init(.pinNote, path: path)) }

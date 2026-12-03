@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { defaultTiboResetWatch, type XWatchlist } from '@jarvis/contracts';
 import { createTiboResetStream } from './tibo-reset-stream.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 import { memoryConversations } from '../pi/brain/brain.testkit.js';
@@ -9,8 +10,17 @@ const post = {
   matching_rules: [{ id: '42' }],
 };
 const active: ReturnType<typeof createTiboResetStream>[] = [];
-function start(options: Parameters<typeof createTiboResetStream>[0]) {
-  const stream = createTiboResetStream(options);
+type Options = Parameters<typeof createTiboResetStream>[0];
+function start(options: Omit<Options, 'getWatchlist' | 'receive'> & Partial<Pick<Options, 'getWatchlist'>> & {
+  deliver: (notice: NonNullable<Parameters<Options['receive']>[3]>, signal: AbortSignal) => Promise<void>;
+  onCandidate?: (postId: string, watchIds: string[], at: Date) => Promise<void>;
+}) {
+  const stream = createTiboResetStream({ getWatchlist: async () => ({ watches: [defaultTiboResetWatch] }), ...options,
+    receive: async (id, watchIds, at, notice, signal) => {
+      await options.onCandidate?.(id, watchIds, at);
+      if (notice) await options.deliver(notice, signal);
+    },
+  });
   active.push(stream);
   stream.start();
   return stream;
@@ -50,7 +60,7 @@ describe('direct X reset watch', () => {
       .mockResolvedValueOnce(Response.json({ data: [rule] }))
       .mockResolvedValueOnce(new Response(feed));
     const log = vi.fn();
-    start({ token: async () => 'x', fetcher, log, deliver: async (id, text, signal) => {
+    start({ token: async () => 'x', fetcher, log, deliver: async ({ id, text }, signal) => {
       await comms.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
     } });
     await vi.waitFor(() => expect(log.mock.calls.filter(([state]) => state === 'received_reset')).toHaveLength(2));
@@ -100,7 +110,7 @@ describe('direct X reset watch', () => {
     expect(log).toHaveBeenCalledWith('delivery_retry');
     expect(deliver).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1000);
-    expect(deliver.mock.calls[1]?.[0]).toBe(post.data.id);
+    expect(deliver.mock.calls[1]?.[0]).toMatchObject({ id: post.data.id });
     expect(fetcher).toHaveBeenCalledTimes(3);
     expect(fetcher.mock.calls[2]?.[1].method).toBeUndefined();
   });
@@ -142,5 +152,52 @@ describe('direct X reset watch', () => {
     expect(cancel).toHaveBeenCalledOnce();
     expect(log).toHaveBeenCalledWith('rule_error');
     expect(fetcher.mock.calls.every(([, init]) => init.method === undefined)).toBe(true);
+  });
+
+  it('groups overlapping watches, counts candidates before relevance, and refreshes only after relevant changes', async () => {
+    const person = { id: 'person', handle: 'example', interest: 'Azure outages but not maintenance', enabled: true, delivery: 'inbox' as const };
+    const topic = { ...person, id: 'topic', handle: null, delivery: 'push' as const };
+    let settings: XWatchlist = { watches: [person, topic] };
+    let remote: { id: string; value: string; tag: string }[] = [];
+    const calls: { method: string; url: URL; body?: string }[] = [];
+    let feed!: ReadableStreamDefaultController<Uint8Array>;
+    const fetcher = vi.fn(async (url: URL, init: RequestInit) => {
+      calls.push({ method: init.method ?? 'GET', url, body: init.body as string });
+      if (!url.pathname.endsWith('/rules')) return new Response(new ReadableStream({ start(controller) { feed = controller; } }));
+      if (!init.body) return Response.json({ data: remote });
+      const body = JSON.parse(String(init.body));
+      if (body.delete) {
+        remote = remote.filter(rule => !body.delete.ids.includes(rule.id));
+        return Response.json({ meta: { summary: { deleted: body.delete.ids.length } } });
+      }
+      const data = body.add.map((item: { value: string; tag: string }, i: number) => ({ ...item, id: String(i + 1) }));
+      remote.push(...data);
+      return Response.json({ data });
+    });
+    const log = vi.fn();
+    const deliver = vi.fn();
+    const onCandidate = vi.fn().mockResolvedValue(undefined);
+    const watcher = start({ getWatchlist: async () => settings, token: async () => 'test', fetcher: fetcher as typeof fetch, deliver, onCandidate, log });
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('connected'));
+    expect(remote).toHaveLength(2);
+    expect(remote.find(rule => rule.value.startsWith('from:example'))?.value).toContain('"azure"');
+    const matches = remote.map(({ id }) => ({ id }));
+    const emit = (id: string, text: string) => feed.enqueue(new TextEncoder().encode(JSON.stringify({
+      ...post, data: { ...post.data, id, author_id: '44', text }, matching_rules: matches,
+    }) + '\n'));
+    emit('103', 'Azure maintenance after an outage.');
+    emit('104', 'A regional Azure outage.');
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+    expect(onCandidate.mock.calls.map(([id, watches]) => [id, watches])).toEqual([
+      ['103', ['person', 'topic']], ['104', ['person', 'topic']],
+    ]);
+    expect(deliver.mock.calls[0]?.[0]).toMatchObject({ id: '104', title: 'Post from @example', push: true });
+    await watcher.refresh();
+    expect(calls).toHaveLength(3);
+    settings = { watches: [] };
+    await watcher.refresh();
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('idle'));
+    expect(remote).toEqual([]);
+    expect(calls.filter(call => !call.url.pathname.endsWith('/rules'))).toHaveLength(1);
   });
 });

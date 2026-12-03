@@ -154,7 +154,7 @@ The [owner Appearance profile](ios/integration-contract.md#shared-appearance-on-
 
 ## Proactive wake and Inbox review
 
-The optional Tibo reset subscription connects directly to X’s Filtered Stream. Matching posts from `@thsottiaux` enter the owner’s chat and reply notification outbox as soon as the running backend receives them. The X post ID identifies the delivery across reconnects. The subscription runs independently of scheduled PI reviews. [Setup and diagnostics](runbook.md#x-reset-alerts)
+The owner's global X settings drive one direct Filtered Stream. Every person or topic has a relevance description. The backend reconciles the associated X rules, checks matching posts locally and stores relevant posts in the Jarvis inbox. The selected delivery setting can also request a phone notification. X post IDs deduplicate overlapping matches and replays. The existing Tibo reset subscription is the initial entry. [Setup and diagnostics](runbook.md#x-reset-alerts)
 
 After admission, event and sweep wakes get up to six items per enabled source (Vault notes, open tasks and X). Notes adds up to 2,000 characters from Vault `p0.md`. **Show me fewer like this** lowers the priority of similar routine suggestions, not reminders. None triggers a wake.
 

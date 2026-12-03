@@ -38,6 +38,7 @@ Keep one Voice screen without provider or speech settings. Show the real connect
 
 ## Proactive and notification opening
 
+- In People and topics on X, label delivery by what happens: **Add to Jarvis inbox** or **Add to inbox and notify me**. Show monthly estimated X spend beside each saved entry.
 - Findings precede Reviews, which show the next check, last outcome and expandable history. A full left swipe or × moves a finding to Earlier. Show three initially and up to five more per tap. Accent-filled thumbs mark saved feedback: Useful or fewer similar findings; tap the latter again to undo. Web uses Useful/Wrong. Edit My preferences inline and keep the routine under collapsed Advanced. Preserve drafts on conflict; reload saved values and offer Retry.
 - **A reply push opens existing Chat.** Show one useful preview, not an approval summary. In Chat open the exact committed message without animating away from the target; allow Jump to latest. Watch waits until an active turn, dictation or Voice is idle and keeps the pending target across refresh. Proactive items and approval actions have distinct routes. If the target cannot load, show Chat's retry state, not another message.
 

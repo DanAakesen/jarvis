@@ -1941,3 +1941,33 @@ export const issueAttachmentFields = Object.freeze({
   },
   publish: { type: 'string', enum: ['description', 'public'], default: 'description' },
 });
+export const defaultTiboResetWatch = Object.freeze({
+  id: 'tibo-resets', handle: 'thsottiaux', interest: 'Codex usage resets', delivery: 'push', enabled: true,
+});
+
+export function normalizeXWatchHandle(input) {
+  if (typeof input !== 'string') return null;
+  const handle = input.trim().replace(/^@/, '');
+  return /^[A-Za-z0-9_]{1,15}$/.test(handle) ? handle.toLowerCase() : null;
+}
+
+export function normalizeXWatches(value) {
+  if (!Array.isArray(value) || value.length > 50) return null;
+  const watches = [];
+  const ids = new Set();
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) ||
+        Object.keys(entry).some(key => !['id', 'handle', 'interest', 'delivery', 'enabled'].includes(key)) ||
+        typeof entry.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(entry.id) ||
+        typeof entry.enabled !== 'boolean' || !['inbox', 'push'].includes(entry.delivery) ||
+        typeof entry.interest !== 'string' || /\p{Cc}/u.test(entry.interest)) return null;
+    const id = entry.id.toLowerCase();
+    const handle = entry.handle === null ? null : normalizeXWatchHandle(entry.handle);
+    const interest = entry.interest.trim().replace(/\s+/gu, ' ');
+    if (ids.has(id) || (entry.handle !== null && !handle) ||
+        !/[\p{L}\p{N}]/u.test(interest) || Array.from(interest).length > 240) return null;
+    ids.add(id);
+    watches.push({ id, handle, interest, delivery: entry.delivery, enabled: entry.enabled });
+  }
+  return watches;
+}
