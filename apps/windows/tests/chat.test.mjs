@@ -9,6 +9,21 @@ import {
   visibleReplyRows,
 } from "../shared/chat.mjs";
 
+test("progress moves a streamed prefix out of the reply without removing answer text or history", () => {
+  const saved = { id: "5", role: "assistant", text: "Checking.", historical: true };
+  const initial = { ...initialChat, phase: "working", messages: [saved] };
+  const stream = (state, text) => step(state, { type: "native-delta", at: "2026-12-03T12:00:00Z", text });
+  const progress = { type: "native-progress", text: "Checking." };
+  const partial = stream(stream(initial, "  Check"), "ing.");
+  const cleared = step(partial, progress);
+  assert.deepEqual(cleared.messages, [saved]);
+  assert.equal(cleared.phase, "working");
+  assert.equal(step(cleared, progress), cleared);
+  const mixed = step(stream(partial, "\n\nThe answer mentions Checking."), progress);
+  assert.equal(mixed.messages.at(-1).text, "\n\nThe answer mentions Checking.");
+  assert.equal(step(mixed, progress), mixed);
+});
+
 test("cross-client replies arriving during streaming are delivered once, including a catch-up batch",()=>{
   const row=id=>({id,role:"assistant",text:"Reply "+id,historical:true,at:"2026-12-03T12:00:00Z"});
   let state=step(initialChat,{type:"native-history",messages:[row("10")]});

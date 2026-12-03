@@ -132,7 +132,10 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         if(name==="done"||name==="interrupted")setActivity("");
       }else if(name==="delta" && typeof data?.text==="string"){reduce({type:"native-delta",text:data.text,at:new Date().toISOString()});}
       else if(name==="tool_activity" && data){setTools(prev=>mergeActivity(prev,data));reduce({type:"native-patch",patch:{phase:"working"}});}
-      else if(["commentary","acknowledgment","progress"].includes(name) && typeof data?.text==="string")setActivity(data.text);
+      else if(["commentary","acknowledgment","progress"].includes(name) && typeof data?.text==="string"){
+        reduce({type:"native-progress",text:data.text});
+        setActivity(data.text);
+      }
       else if(["error","superseded"].includes(name)){setError(typeof data?.error==="string"?data.error:"The turn ended. Check conversation history.");reduce({type:"native-patch",patch:{phase:"idle"}});}
     });
     void history();

@@ -105,6 +105,18 @@ export function chatTransition(state, event) {
       const prior=state.messages.find(m=>m.id==="streaming");
       return {...state,messages:[...state.messages.filter(m=>m.id!=="streaming"),{id:"streaming",role:"assistant",at:event.at,text:(prior?.text??"")+event.text}]};
     }
+    case "native-progress": {
+      // The server can identify narration after its text has already streamed.
+      const partial = state.messages.find(message => message.id === "streaming");
+      const text = partial?.text.trimStart();
+      const progress = event.text.trimStart();
+      if (!progress || !text?.startsWith(progress)) return state;
+      const remainder = text.slice(progress.length);
+      const messages = remainder.trim()
+        ? state.messages.map(message => message === partial ? { ...partial, text: remainder } : message)
+        : state.messages.filter(message => message !== partial);
+      return { ...state, messages };
+    }
     case "draft":
       return { ...state, draft: String(event.text).slice(0, 4000) };
     case "send": {

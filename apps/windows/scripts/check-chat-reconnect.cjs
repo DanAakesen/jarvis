@@ -36,6 +36,8 @@ const check = async()=>{
    sendChat:async()=>{sent++},onChatEvent:fn=>{event=fn;return ()=>{}},resumeChat:async()=>{resumes++;
      if(!remote)return false;
      event({name:'user',data:messages[0],turnId:"10"});
+     event({name:'delta',data:{text:"Checking the notes."},turnId:"10"});
+     event({name:'acknowledgment',data:{text:"Checking the notes."},turnId:"10"});
      event({name:'delta',data:{text:"Partial"},turnId:"10"});
      return true;}
  },{get:(o,key)=>o[key]??(String(key).startsWith("on")?()=>()=>{}:async()=>{})});
@@ -63,6 +65,7 @@ const check = async()=>{
  remote=true;add("Phone request");
  feed({type:"conversation",started:true});
  await until(()=>chat.busy&&chat.state.messages.at(-1)?.text==="Partial");
+ if(chat.status!=="Checking the notes.")throw Error("Live progress was lost or duplicated in the reply");
  chat.dispatch({type:"send",text:chat.state.draft});
  await until(()=>chat.state.draft===""&&chat.state.messages.length===3);
  add("Second phone instruction");
