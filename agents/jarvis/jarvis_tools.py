@@ -198,7 +198,8 @@ def _model_settings(value: Any) -> ModelSettings:
         names = {
             "chat", "vision", "research", "voice", "embedding", "codex", "copilot"
         }
-        if not isinstance(roles, dict) or not names <= roles.keys() <= names | {"transcription", "image"}:
+        optional_roles = {"transcription", "image"}
+        if not isinstance(roles, dict) or not names <= roles.keys() <= names | optional_roles:
             raise ValueError("invalid Jarvis settings")
         for role_settings in roles.values():
             if (

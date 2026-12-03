@@ -27,8 +27,9 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
     },
     async next() {
       const result = await pool.request().query<{ day: string; id: string; payload: string; waitMs: number }>(
-        `SELECT TOP (1) CONVERT(char(10),utc_day,23) AS day, post_id AS id, pending_notice AS payload,
-          CASE WHEN retry_at>SYSUTCDATETIME() THEN DATEDIFF(millisecond,SYSUTCDATETIME(),retry_at) ELSE 0 END AS waitMs
+        `DECLARE @now datetime2(3) = SYSUTCDATETIME();
+         SELECT TOP (1) CONVERT(char(10),utc_day,23) AS day, post_id AS id, pending_notice AS payload,
+          CASE WHEN retry_at>@now THEN DATEDIFF(millisecond,@now,retry_at) ELSE 0 END AS waitMs
          FROM dbo.x_watch_reads WHERE retry_at IS NOT NULL ORDER BY retry_at,utc_day,post_id;`);
       const row = result.recordset[0];
       return row ? { day: row.day, waitMs: row.waitMs, notice: { ...JSON.parse(row.payload), id: row.id } } : null;
