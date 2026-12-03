@@ -1,9 +1,10 @@
 # Private, per-user release feed. Nothing is published or added to a trust store.
+param([string]$PackageDirectory)
 $ErrorActionPreference='Stop'
 $base=Split-Path $PSScriptRoot
 $arch=node (Join-Path $PSScriptRoot 'windows-arch.cjs')
 if($LASTEXITCODE -ne 0 -or $arch -notin 'arm64','x64'){throw 'Unable to identify the Windows build architecture.'}
-$source=Join-Path $base "release/Jarvis-win32-$arch"
+$source=if($PackageDirectory){(Resolve-Path -LiteralPath $PackageDirectory).Path}else{Join-Path $base "release/Jarvis-win32-$arch"}
 $root=Join-Path $env:LOCALAPPDATA 'Programs/Jarvis'
 $feed=Join-Path $root 'Updates'
 New-Item -ItemType Directory -Force $feed | Out-Null
