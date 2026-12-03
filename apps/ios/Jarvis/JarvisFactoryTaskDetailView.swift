@@ -307,7 +307,10 @@ struct JarvisFactoryTaskDetailView: View {
     private func progressStages(for task: FactoryTaskRecord) -> [FactoryFlowStage] {
         if let stages = delivery?.flowStages, !stages.isEmpty { return stages }
         let ids = ["queued", "working", "pull_request", "checks", "review", "merge_queue", "merged"]
-        let labels = ["Queued", "Working", "Pull request", "Checks", "Review", "Merge queue", "Merged"]
+        let labels = [
+            "queued": "Queued", "working": "Working", "pull_request": "Pull request",
+            "checks": "Checks", "review": "Review", "merge_queue": "Merge queue", "merged": "Merged",
+        ]
         let currentID = delivery?.flowStep ?? {
             if delivery?.pullRequest?.state == "merged" || task.pullRequest?.state == "merged" { return "merged" }
             if task.pullRequest != nil {
@@ -346,7 +349,7 @@ struct JarvisFactoryTaskDetailView: View {
             } else {
                 state = "pending"
             }
-            return FactoryFlowStage(id: id, label: labels[index], state: state)
+            return FactoryFlowStage(id: id, label: labels[id] ?? id, state: state)
         }
     }
 
@@ -404,7 +407,12 @@ struct JarvisFactoryTaskDetailView: View {
                     ?? status.flowStep
             }
             await JarvisFactoryLiveActivityController.update(
-                task: task, flowStages: status.flowStages, language: language
+                task: task,
+                flowStages: JarvisFactoryLiveActivityController.activityFlowStages(
+                    status, fallbackPullRequestState: task.pullRequest?.state
+                ),
+                activityText: status.headline,
+                language: language
             )
         } catch {
             guard !Task.isCancelled, taskID == requestedID, loadedTaskID == requestedID else { return }

@@ -22,15 +22,22 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
         flowStages: [FactoryFlowStage]? = nil,
         activityText: String? = nil,
         language: JarvisAppLanguage,
-        reconciliationOnly: Bool = false
+        reconciliationOnly: Bool = false,
+        preserveExistingDelivery: Bool = false
     ) async {
+        let existing = Activity<FactoryTaskActivityAttributes>.activities.first {
+            $0.attributes.taskID == task.id
+        }?.content.state
+        let keepDelivery = preserveExistingDelivery && task.state == .done &&
+            task.pullRequest != nil && task.pullRequest?.state != "merged"
+        let effectiveStages = flowStages ?? (preserveExistingDelivery ? existing?.flowStages : nil)
         let taskPhase = task.state.activityPhase(latestSessionEndReason: task.latestSessionEndReason)
-        let deliveryInProgress = flowStages?.contains {
+        let deliveryInProgress = effectiveStages?.contains {
             ["pull_request", "checks", "review", "merge_queue"].contains($0.id) &&
                 ["current", "blocked"].contains($0.state)
-        } == true
+        } == true || (preserveExistingDelivery && existing?.phase == "delivery") || keepDelivery
         let phase = taskPhase == "done" && deliveryInProgress ? "delivery" : taskPhase
-        let activityStages = flowStages?.prefix(7).map {
+        let activityStages = effectiveStages?.prefix(7).map {
             FactoryFlowStage(id: $0.id, label: String($0.label.prefix(24)), state: $0.state)
         }
         await update(
@@ -47,6 +54,40 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
             flowStages: activityStages,
             reconciliationOnly: reconciliationOnly
         )
+    }
+
+    static func activityFlowStages(
+        _ status: FactoryDeliverySummary,
+        fallbackPullRequestState: String? = nil
+    ) -> [FactoryFlowStage]? {
+        if let stages = status.flowStages, !stages.isEmpty { return stages }
+        let step = status.flowStep ?? (status.pullRequest?.state == "merged" || fallbackPullRequestState == "merged"
+            ? "merged"
+            : (status.pullRequest != nil || fallbackPullRequestState == "open" ? "pull_request" : nil))
+        guard let step else { return nil }
+        let ids: [String]
+        let currentID: String
+        if step == "merged" {
+            ids = ["queued", "working", "pull_request", "merged"]
+            currentID = "merged"
+        } else {
+            let progression = ["queued", "working", "pull_request", "checks", "review", "merge_queue"]
+            guard let index = progression.firstIndex(of: step) else { return nil }
+            ids = Array(progression.prefix(index + 1))
+            currentID = step
+        }
+        let labels = [
+            "queued": "Queued", "working": "Working", "pull_request": "Pull request",
+            "checks": "Checks", "review": "Review", "merge_queue": "Merge queue", "merged": "Merged",
+        ]
+        let currentIndex = ids.firstIndex(of: currentID) ?? ids.count - 1
+        return ids.enumerated().map { index, id in
+            FactoryFlowStage(
+                id: id,
+                label: labels[id] ?? id,
+                state: step == "merged" || index < currentIndex ? "complete" : index == currentIndex ? "current" : "pending"
+            )
+        }
     }
 
     static func refreshExisting(client: JarvisClient) async throws {
@@ -82,8 +123,14 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
                 let detail = try await factoryClient.task(id: id, eventLimit: 1)
                 try Task.checkCancellation()
                 let delivery = try? await factoryClient.deliveryStatus(taskId: id)
-                await update(task: detail.task, flowStages: delivery?.flowStages,
-                             language: language, reconciliationOnly: true)
+                await update(
+                    task: detail.task,
+                    flowStages: delivery.flatMap { activityFlowStages($0, fallbackPullRequestState: detail.task.pullRequest?.state) },
+                    activityText: delivery?.headline,
+                    language: language,
+                    reconciliationOnly: true,
+                    preserveExistingDelivery: delivery == nil
+                )
             }
             // Missing jobs are not terminal evidence; retain their stale activity.
         }
@@ -124,7 +171,14 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
             // Absence from the running-only feed is not a terminal state.
             if let factoryClient,
                let detail = try? await factoryClient.task(id: activity.attributes.taskID) {
-                await update(task: detail.task, language: language)
+                let delivery = try? await factoryClient.deliveryStatus(taskId: activity.attributes.taskID)
+                await update(
+                    task: detail.task,
+                    flowStages: delivery.flatMap { activityFlowStages($0, fallbackPullRequestState: detail.task.pullRequest?.state) },
+                    activityText: delivery?.headline,
+                    language: language,
+                    preserveExistingDelivery: delivery == nil
+                )
             }
         }
     }
