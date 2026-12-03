@@ -705,6 +705,7 @@ function registerVoiceRoute(
         textLength: turnText.length,
         language,
       }, 'voice.pi_turn_started');
+      if (group.windowsOrigin) piTurns.cancel();
       const visualContext = group.windowsOrigin
         ? await windowsVision.capture(sendClient, AbortSignal.any([signal, controller.signal]), turnText)
         : undefined;
