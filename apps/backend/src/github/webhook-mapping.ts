@@ -82,6 +82,7 @@ type WorkflowRunMapping = {
   readonly branch: string;
   readonly headSha: string;
   readonly runNumber: number;
+  readonly runAttempt?: number;
   readonly pullRequestNumbers: readonly number[];
   readonly status: 'queued' | 'in_progress' | 'completed';
   readonly conclusion: 'success' | 'failure' | 'cancelled' | null;
@@ -300,7 +301,8 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
     const status = runStatus(workflowRun?.status);
     const result = conclusion(workflowRun?.conclusion);
     const startedAt = workflowRun?.run_started_at == null ? null : timestamp(workflowRun.run_started_at);
-    const completedAt = workflowRun?.completed_at == null ? null : timestamp(workflowRun.completed_at);
+    const completionTime = workflowRun?.completed_at ?? (status === 'completed' ? workflowRun?.updated_at : null);
+    const completedAt = completionTime == null ? null : timestamp(completionTime);
     if (!id || !name || !eventName || !branch || !headSha || !runNumber || !status || result === undefined ||
         startedAt === undefined || completedAt === undefined) return undefined;
     return {
@@ -315,6 +317,7 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
       branch,
       headSha,
       runNumber,
+      runAttempt: number(workflowRun?.run_attempt) ?? 1,
       pullRequestNumbers: pullRequestNumbers(workflowRun?.pull_requests),
       status,
       conclusion: result,

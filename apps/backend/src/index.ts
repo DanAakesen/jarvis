@@ -1004,7 +1004,10 @@ try {
   const checksLoop = database && archiveStorageAccount && credential && githubAppTokenIssuer &&
     taskStore && settingsStore && dispatcher
     ? createChecksLoop({
-      store: createChecksLoopStore(database.pool),
+      store: createChecksLoopStore(database.pool, () => {
+        announceSharedMessage();
+        nowEventHub.publish({ type: 'refresh' });
+      }),
       logs: createGitHubActionsLogClient(githubAppTokenIssuer),
       blobs: createChecksLoopBlobStore(
         new BlobServiceClient(

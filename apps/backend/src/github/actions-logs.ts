@@ -18,6 +18,12 @@ interface FailedJob {
   readonly name: string;
 }
 
+export class WorkflowJobsCancelled extends Error {
+  constructor(readonly beforeRunnerAssigned: boolean) {
+    super('GitHub Actions jobs were cancelled');
+  }
+}
+
 interface JobListResponse {
   total_count: number;
   jobs: unknown[];
@@ -77,6 +83,7 @@ function parseFailedJobs(value: unknown): FailedJob[] {
     throw new Error('GitHub Actions job response is invalid');
   }
   const jobs: FailedJob[] = [];
+  const cancelledBeforeAssignment: boolean[] = [];
   for (const value of response.jobs) {
     const job = object(value);
     if (!job || !positiveSafeInteger(job.id) || typeof job.name !== 'string' ||
@@ -89,9 +96,15 @@ function parseFailedJobs(value: unknown): FailedJob[] {
     }
     if (job.conclusion === 'failure' || job.conclusion === 'timed_out' || job.conclusion === 'startup_failure') {
       jobs.push({ id: job.id, name: job.name });
+    } else if (job.conclusion === 'cancelled') {
+      cancelledBeforeAssignment.push(!job.runner_id && !job.runner_name &&
+        Array.isArray(job.steps) && job.steps.length === 0);
     }
   }
   jobs.sort((left, right) => left.id - right.id);
+  if (jobs.length === 0 && cancelledBeforeAssignment.length > 0) {
+    throw new WorkflowJobsCancelled(cancelledBeforeAssignment.every(Boolean));
+  }
   if (jobs.length === 0) throw new Error('GitHub Actions run has no failed jobs');
   if (jobs.length > maxFailedJobs) throw new Error('GitHub Actions run has too many failed jobs');
   return jobs;
