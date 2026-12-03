@@ -1534,7 +1534,7 @@ try {
       };
     },
   }, deployedCommit && /^[\da-f]{7,64}$/iu.test(deployedCommit) ? deployedCommit.toLowerCase() : undefined,
-  Date.now, undefined, database ? createStatusEvidenceStore(database.pool) : undefined);
+  Date.now, database ? createStatusEvidenceStore(database.pool) : undefined);
   statusEvidenceWriter.current = systemStatusReader;
   // A cold managed-identity token took about 7 s on the first Watch dictation; keep one warm and refreshed.
   const watchSpeechToken = credential && config.foundryEndpoints ? createVoiceCredentialCache(async (scope, signal) => {

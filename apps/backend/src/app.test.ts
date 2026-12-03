@@ -7,6 +7,7 @@ import { loadConfig } from './config.js';
 import type { ConversationStore } from './core/conversation-store.js';
 import { ConversationAttachmentStore } from './database/conversation-attachment-store.js';
 import { createLogger } from './logging.js';
+import { createSystemStatusReader } from './system-status.js';
 import type { WatchTranscriber } from './voice/watch-transcription.js';
 
 const staticOrigin = 'https://fixture.azurestaticapps.net';
@@ -296,7 +297,29 @@ describe('Fastify backend', () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: 'ok' });
     expect(response.headers['content-type']).toContain('application/json');
+    expect(response.headers['cache-control']).toBe('no-store');
     expect(response.headers['access-control-allow-origin']).toBeUndefined();
+    const head = await app.inject({ method: 'HEAD', url: '/health' });
+    expect(head.statusCode).toBe(200);
+    expect(head.headers['cache-control']).toBe('no-store');
+    expect(head.body).toBe('');
+  });
+  it('returns fresh subsystem health and a full response on consecutive status checks', async () => {
+    let status: 'ok' | 'down' = 'ok';
+    const database = vi.fn(async () => ({ status }));
+    const systemStatusReader = createSystemStatusReader({ database }, undefined);
+    const { app } = fixture({ systemStatusReader });
+    const headers = { authorization: 'Bearer a.b.c', 'if-none-match': '*' };
+
+    for (const next of ['ok', 'down', 'ok'] as const) {
+      status = next;
+      const response = await app.inject({ url: '/status', headers });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers.etag).toBeUndefined();
+      expect(response.json().entries).toContainEqual(expect.objectContaining({ id: 'database', status: next }));
+    }
+    expect(database).toHaveBeenCalledTimes(3);
   });
   it.each(['http://localhost:5173', staticOrigin])('allows only the approved origin %s', async (origin) => {
     const { app } = fixture();
