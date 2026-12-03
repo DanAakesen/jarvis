@@ -53,7 +53,7 @@ and when this file no longer matches the registry.
 | 11 | `health_query` | 391 | 391 | 1182 |
 | 12 | `health_food` | 340 | 340 | 542 |
 | 13 | `github_read` | 337 | 337 | 657 |
-| 14 | `create_issue` | 297 | 297 | 375 |
+| 14 | `create_issue` | 302 | 302 | 381 |
 | 15 | `pc_browser_act` | 281 | 281 | 392 |
 
 Schemas above the ceiling, each with a ratchet (they may not grow):
@@ -100,7 +100,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `confirm_project_archive` | factory | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
 | `conversation_search` | core | chat and voice | unclassified | ok | "what did we talk about yesterday" (en, #1) | ok (2 calls) | 92 |  |
 | `create_html_view` | workspace | chat and voice | action | ok | "make an interactive html page" (en, #1) | ok | 122 |  |
-| `create_issue` | factory | chat and voice | action | ok | "create an issue for the login bug in jarvis" (en, #1) | ok (3 calls) | 297 |  |
+| `create_issue` | factory | chat and voice | action | ok | "create an issue for the login bug in jarvis" (en, #1) | ok (3 calls) | 302 |  |
 | `create_project` | factory | chat and voice | action | ok | "Create and scaffold a new managed project from its name and descripti…" (derived, #1) | ok | 69 |  |
 | `create_task` | factory | chat and voice | action | ok | "create a coding task to update the docs" (en, #1) | ok (2 calls) | 100 |  |
 | `folio_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #1) | ok (4 calls) | 105 |  |
@@ -208,7 +208,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |
 | `situation_patch` | pi | activation turn | action | ok | "Apply one bounded, evidence-linked patch to the server-initialized PI…" (derived, #1) | ok (2 calls) | 104 |  |
 | `situation_read` | pi | activation turn | read | ok | "Read my compact, owner-scoped PI situational state and its revision, …" (derived, #1) | ok | 16 |  |
-| `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 174 |  |
+| `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |
 | `task_recipes` | core | chat and voice | unclassified | ok | "Routines contain no entered text" (derived, #2) | ok (3 calls) | 69 |  |

@@ -77,7 +77,12 @@ describe('first worker selection from a chat issue request', () => {
   const draft = { title: 'Improve keyboard focus', body: 'Keep keyboard focus on the active row.' };
   const chat = (name: string, args: Record<string, unknown>) => executeCase(world, tool(name), 'chat', { label: 'owner worker selection', arguments: args });
 
-  it('creates a Ready Astra task from the very first Jarvis label delivery', async () => {
+  it.each([
+    { title: 'Inherit the Garden worker', choice: {}, agent: 'copilot', model: null, reasoning: null },
+    { title: 'Use the Garden worker for a model-only request', choice: { model: 'claude-sonnet-5.5' }, agent: 'copilot', model: 'claude-sonnet-5.5', reasoning: null },
+    { title: 'Use the Garden worker for a reasoning-only request', choice: { reasoning: 'high' }, agent: 'copilot', model: null, reasoning: 'high' },
+    { title: 'Override the Garden worker', choice: worker, agent: 'codex', model: worker.model, reasoning: worker.reasoning },
+  ])('creates the first Ready task from its issue label: $title', async ({ title, choice, agent, model, reasoning }) => {
     const { handleIssueLabel } = await import('../../../factory/issue-label.js');
     const { githubIssueClient: github, projectStore: projects, taskStore: tasks } = world.app;
     const label = github!.addLabels!;
@@ -90,11 +95,24 @@ describe('first worker selection from a chat issue request', () => {
       }
     };
     try {
-      expect((await chat('create_issue', { ...draft, ...worker })).outcome).toBe('ok');
-      expect(task).toMatchObject({ state: 'Ready', agent: 'codex', modelOverride: worker.model, reasoningOverride: worker.reasoning, source: 'chat' });
+      expect((await chat('create_issue', { ...draft, title, project: 'Garden Notes', ...choice })).outcome).toBe('ok');
+      expect(task).toMatchObject({ state: 'Ready', agent, modelOverride: model, reasoningOverride: reasoning, source: 'chat' });
       const first = task as { projectId: string; issueNumber: number };
-      expect(await tasks!.getIssueWorker!('DanAakesen/jarvis', first.issueNumber, first.projectId)).toBeNull();
+      expect(await tasks!.getIssueWorker!('DanAakesen/garden-notes', first.issueNumber, first.projectId)).toBeNull();
     } finally { github!.addLabels = label; }
+  });
+
+  it('starts an existing Jarvis issue with a model-only choice against its project worker', async () => {
+    const projects = world.app.projectStore!;
+    const project = (await projects.list()).find(({ name }) => name === 'Jarvis')!;
+    await projects.update(project.id, { default_agent: 'copilot' });
+    try {
+      const made = await chat('create_issue', { ...draft, title: 'Repair issue navigation', executor: 'none' });
+      expect(made.outcome).toBe('ok');
+      const { number: issue } = made.result as { number: number };
+      const started = await chat('start_issue', { issue, model: 'claude-sonnet-5.5' });
+      expect(started.result).toMatchObject({ task: { agent: 'copilot', model: 'claude-sonnet-5.5' } });
+    } finally { await projects.update(project.id, { default_agent: project.default_agent }); }
   });
 
   it('starts an existing unassigned issue with the requested CLI and preserves it on a duplicate start', async () => {
