@@ -127,6 +127,33 @@ public final class JarvisWorkspaceClient: Sendable {
         return url
     }
 
+    public func publishMapCard(lookupId: String, result: AppleMapsResult, jpeg: Data, expiresAt: Date) async throws {
+        struct Place: Encodable {
+            let name: String, address: String
+            let latitude: Double, longitude: Double
+            let straightLineMeters: Double?, distanceMeters: Double?, travelSeconds: Double?
+        }
+        struct Payload: Encodable {
+            let sessionId: String, jpeg: String
+            let expiresAt: Double
+            let places: [Place]
+        }
+        guard Self.validCommandID(lookupId), !result.places.isEmpty, result.places.count <= 3,
+              jpeg.count <= 260_000, expiresAt > Date(),
+              let sessionId = await connection.currentSessionID() else { return }
+        let places = result.places.map {
+            Place(name: String($0.name.prefix(300)), address: String($0.address.prefix(650)),
+                  latitude: $0.latitude, longitude: $0.longitude, straightLineMeters: $0.straightLineMeters,
+                  distanceMeters: $0.distanceMeters, travelSeconds: $0.travelSeconds)
+        }
+        let payload = Payload(sessionId: sessionId, jpeg: jpeg.base64EncodedString(),
+                              expiresAt: expiresAt.timeIntervalSince1970 * 1_000, places: places)
+        let response = try await client.performAuthenticatedRequest(
+            method: .put, path: ["now", "workspace", "maps", lookupId],
+            body: try JSONEncoder().encode(payload), idempotent: true, timeout: .seconds(6))
+        guard response.statusCode == 204 else { throw JarvisWorkspaceClientError.invalidResponse }
+    }
+
     public func acknowledge(
         commandId: String,
         expiresAtMilliseconds: Int64,

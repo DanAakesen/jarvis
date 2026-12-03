@@ -1,3 +1,4 @@
+import MapKit
 import JarvisCore
 import SwiftUI
 
@@ -337,6 +338,15 @@ final class WorkspaceRuntime: ObservableObject {
                                                   nearbyRadiusMeters: lookup.result.nearbyRadiusMeters, nearest: lookup.result.nearest,
                                                   origin: lookup.result.origin)
                 try await client.acknowledge(commandId: id, expiresAtMilliseconds: expiresAt, applied: true, mapReceipt: receipt)
+                if !lookup.result.places.isEmpty, let deadline = JarvisAppleMapsStore.shared.expiration(for: id) {
+                    // The conversation stores the lookup ID. The picture and ranked matches share the phone cache lifetime.
+                    Task {
+                        if let bytes = try? await makeSharedMapPreview(lookup.result),
+                           JarvisAppleMapsStore.shared.result(for: id) != nil {
+                            try? await client.publishMapCard(lookupId: id, result: lookup.result, jpeg: bytes, expiresAt: deadline)
+                        }
+                    }
+                }
             } catch {
                 if !Task.isCancelled, let error = error as? JarvisWorkspaceClientError, error == .staleConnection {
                     updateConnectionStatus(for: error)
