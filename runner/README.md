@@ -29,15 +29,22 @@ live in `tools/package.json` and `tools/package-lock.json`.
 | Node | 22.23.3 |
 | Copilot CLI | 1.0.91 |
 | Codex CLI | 0.157.0 |
-| Codex ACP adapter | 2.1.1 |
+| Codex ACP adapter | 2.12.1 (embedded Codex 0.172.0) |
 | GitHub CLI | 2.98.0 |
 | PowerShell | 7 (Microsoft Debian package) |
 | .NET SDK (separate image) | 8.0.419 |
 
 The aggregate `CI` workflow runs runner lint and tests in its Python job and calls
 `runner-ci.yml` for both image builds, packaged CLI checks, and an
-HTTP smoke request against the container's OpenAPI route. The cloud agent
-sandbox cannot run Docker; GitHub Actions owns those checks.
+HTTP smoke request against the container's OpenAPI route. The offline ACP check
+opens a session with the packaged adapter and verifies both Factory models and
+high reasoning. Run it against any built runner image from the repository root:
+
+```sh
+docker run --rm --network none -i -w /opt/cli "$RUNNER_IMAGE" node --input-type=module < runner/tools/check-codex-acp.mjs
+```
+
+GitHub Actions runs the Linux image checks.
 
 ## Invocations contract
 

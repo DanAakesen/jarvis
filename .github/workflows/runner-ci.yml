@@ -21,6 +21,8 @@ jobs:
         run: |
           docker run --rm jarvis-runner:local sh -ec 'test "$(id -u)" != 0; python --version; node --version; npm --version; gh version; copilot --version; codex --version; codex-acp --version; pwsh --version'
           docker run --rm jarvis-runner-dotnet:local dotnet --version
+      - name: Verify the packaged Codex ACP model and reasoning selections offline
+        run: docker run --rm --network none -i -w /opt/cli jarvis-runner:local node --input-type=module < runner/tools/check-codex-acp.mjs
       - name: Serve the invocation API from the image
         run: |
           docker run --detach --name runner-smoke --publish 8088:8088 jarvis-runner:local
