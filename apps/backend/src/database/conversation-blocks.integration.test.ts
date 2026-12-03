@@ -42,6 +42,28 @@ afterAll(async () => {
   await administrator.close();
 });
 
+it('shares one Jarvis message per reminder occurrence across concurrent delivery attempts', async () => {
+  let announced = 0;
+  const proactive = createProactiveStore(pool, randomUUID(), () => { announced++; });
+  const occurrence = {
+    shareReminderInChat: true, dedupeKey: randomUUID(), title: 'Bring the notebook',
+    body: 'Due now', category: 'todo', urgency: 'time_critical', ownerRequested: true,
+    dueAt: new Date().toISOString(), evidence: [], runId: null,
+  } as const;
+  const save = () => proactive.items.upsertFinding({ ...occurrence, evidence: [] });
+  const [first, retry] = await Promise.all([save(), save()]);
+  expect(first.id).toBe(retry.id);
+  expect(announced).toBe(1);
+  const next = await proactive.items.upsertFinding({ ...occurrence, evidence: [], dedupeKey: randomUUID() });
+  expect(next.id).not.toBe(first.id);
+  const chat = createConversationStore(pool);
+  const { messages } = await chat.getHistory({ limit: 10, excludeRuntimeTests: true });
+  expect(messages.filter(m => m.reminderItemId === first.id)).toHaveLength(1);
+  expect(messages.find(m => m.reminderItemId === next.id)).toMatchObject({
+    role: 'jarvis', text: 'Reminder: Bring the notebook',
+  });
+});
+
 it('synchronizes unsent chat drafts across replicas and consumes only the sent revision in the message transaction', async () => {
   const owner = randomUUID();
   const other = randomUUID();

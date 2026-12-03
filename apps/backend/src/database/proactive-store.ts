@@ -164,7 +164,7 @@ function itemSelect(prefix = ''): string {
   return itemColumns.map((column) => prefix ? `${prefix}.${column}` : column).join(', ');
 }
 
-export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string): ProactiveStore {
+export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
   const defaults = defaultProactiveSettings();
   const preferenceListeners = new Set<() => void>();
@@ -527,6 +527,30 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 @evidence, @state, @runId, N'en', @key);`);
           const row = saved.recordset[0];
           if (!row) throw new Error('Finding could not be saved');
+          // The finding lock also serializes retries for this reminder occurrence.
+          let newMessage = false;
+          if (input.shareReminderInChat) {
+            const result = await query<{ stored: number }>(new sql.Request(transaction)
+              .input('source', sql.NVarChar(128), 'task-reminder:' + id)
+              .input('text', sql.NVarChar(sql.MAX), 'Reminder: ' + input.title)
+              .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ reminderItemId: id })),
+            `IF NOT EXISTS (SELECT 1 FROM dbo.messages WHERE source_item_id = @source AND role = N'jarvis')
+              BEGIN
+                DECLARE @session bigint;
+                SELECT TOP (1) @session = m.jarvis_session_id FROM dbo.messages m
+                  WHERE NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = m.jarvis_session_id)
+                  ORDER BY m.id DESC;
+                IF @session IS NULL
+                BEGIN
+                  INSERT dbo.jarvis_sessions (channel, language) VALUES (N'chat', N'en');
+                  SET @session = CONVERT(bigint, SCOPE_IDENTITY());
+                END;
+                INSERT dbo.messages (jarvis_session_id, role, text, language, interrupted, source_item_id, metadata)
+                  VALUES (@session, N'jarvis', @text, N'en', 0, @source, @metadata);
+                SELECT 1 AS stored;
+              END;`);
+            newMessage = result.recordset?.[0]?.stored === 1;
+          }
           if (input.adoptDatedInboxKey) {
             await query(new sql.Request(transaction)
               .input('owner', sql.UniqueIdentifier, owner)
@@ -538,6 +562,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           }
           check();
           await transaction.commit();
+          if (newMessage) {
+            try { announceChat?.(); } catch { /* History retains the committed reminder on reconnect. */ }
+          }
           return mapItem(row);
         } catch (error) {
           try { await transaction.rollback(); } catch { /* Preserve the store failure. */ }

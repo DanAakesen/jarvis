@@ -188,6 +188,8 @@ The six-hour spike review compares ledger totals for today and the previous seve
 
 ## Reply push and reminders
 
+The delivery ticker saves each due task reminder and its everyday Chat message in one SQL transaction. The finding ID identifies the occurrence across retries and links the message to its task details. A committed message wakes connected chat clients. APNs and web push retain their existing delivery receipts.
+
 Successful task writes and external vault pushes both wake the same reminder planner. It reads eligible task files, coalesces changes, and deduplicates schedules in SQL. At delivery the ticker re-reads the task and includes its exact reference when the match is unique.
 
 ```mermaid
