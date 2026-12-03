@@ -55,6 +55,8 @@ Determine which agent serves the affected path before changing a pin. Normal Cha
 
 Use an X developer app with [Filtered Stream access](https://docs.x.com/x-api/posts/filtered-stream/quickstart). Store its app-only bearer token as `x-tibo-stream-bearer-token` in the backend’s configured Key Vault. The backend reads the secret on connection and retries while it is missing. A replacement version takes effect on reconnect. Keep the backend awake for live coverage.
 
+Dedicate the app’s stream rules to this subscription. X filters Tibo’s original posts and replies for reset, limit and quota terms before delivery. The backend requests post fields only, checks the author ID and recognizes announcements locally. If diagnostics show `mixed_rules`, check for other rules on the developer app. X bills for [resources returned](https://docs.x.com/x-api/getting-started/pricing), including candidate posts that Jarvis subsequently filters out.
+
 Check `proactive.tibo_stream` in backend logs. `connected` means X accepted the rule and opened the stream. For `credits_required`, check the balance for the X developer app. For `access_denied`, check the token and stream entitlement. `received_reset` follows successful chat storage. Check the reply notification outbox and APNs outcome for delivery to the phone. The banner opens the stored message, which links to the original post. A stream gap can leave posts unseen.
 
 ## Rotate credentials

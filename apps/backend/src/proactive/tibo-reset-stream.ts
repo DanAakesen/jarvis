@@ -3,7 +3,8 @@ import { readBoundedJson } from './sources/bounded-json.js';
 import { formatTiboResetPost } from './tibo-reset-message.js';
 
 const streamUrl = 'https://api.x.com/2/tweets/search/stream';
-const ruleValue = 'from:thsottiaux -is:retweet';
+const ruleValue = 'from:thsottiaux (reset OR resets OR resetting OR limit OR limits OR quota OR quotas) -is:retweet';
+const tiboAuthorId = '1953337039510003712';
 const ruleTag = 'jarvis-tibo-codex-resets';
 const ruleSchema = z.object({ id: z.string().regex(/^\d+$/u), value: z.string(), tag: z.string().optional() });
 const rulesSchema = z.object({
@@ -16,13 +17,12 @@ const postSchema = z.object({
     note_tweet: z.object({ text: z.string() }).optional(),
     referenced_tweets: z.array(z.object({ type: z.string() })).optional(),
   }),
-  includes: z.object({ users: z.array(z.object({ id: z.string(), username: z.string() })) }),
   matching_rules: z.array(z.object({ id: z.string() })),
 });
 
 export const tiboStreamStates = [
   'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
-  'credits_required', 'rule_error', 'disconnected', 'provider_error', 'credential_error',
+  'credits_required', 'rule_error', 'mixed_rules', 'disconnected', 'provider_error', 'credential_error',
 ] as const;
 type State = typeof tiboStreamStates[number];
 interface Options {
@@ -71,17 +71,20 @@ async function ensureRule(fetcher: typeof fetch, headers: Record<string, string>
   };
   const cursors = new Set<string>();
   let next: string | undefined;
+  let matchingId: string | undefined;
   do {
     if (next) url.searchParams.set('pagination_token', next);
     const page = await request();
-    // Reuse an identical rule even if another client owns it. Never delete or overwrite other rules.
-    const existing = page.data?.find(rule => rule.value === ruleValue);
-    if (existing) return existing.id;
-    if (page.data?.some(rule => rule.tag === ruleTag)) throw new StreamError('rule_error', 300_000);
+    // X applies every app rule to each connection. Read every page before incurring any Post reads.
+    for (const rule of page.data ?? []) {
+      if (rule.value !== ruleValue) throw new StreamError(rule.tag === ruleTag ? 'rule_error' : 'mixed_rules', 300_000);
+      matchingId = rule.id;
+    }
     next = page.meta?.next_token;
     if (next && cursors.has(next)) throw new StreamError('rule_error', 300_000);
     if (next) cursors.add(next);
   } while (next);
+  if (matchingId) return matchingId;
   url.search = '';
   const added = await request({ method: 'POST', body: JSON.stringify({ add: [{ value: ruleValue, tag: ruleTag }] }) });
   const newRule = added.data?.find(rule => rule.value === ruleValue && rule.tag === ruleTag);
@@ -95,8 +98,6 @@ async function readStream(options: Options, token: string, signal: AbortSignal) 
   const rule = await ensureRule(fetcher, headers, signal);
   const url = new URL(streamUrl);
   url.searchParams.set('tweet.fields', 'author_id,created_at,referenced_tweets,note_tweet');
-  url.searchParams.set('expansions', 'author_id');
-  url.searchParams.set('user.fields', 'username');
   const idle = new AbortController();
   const connection = AbortSignal.any([signal, idle.signal]);
   // X sends a blank line every 20 seconds. Allow transmission jitter on the next heartbeat.
@@ -127,11 +128,16 @@ async function readStream(options: Options, token: string, signal: AbortSignal) 
           if (line.length > 128 * 1024) throw new StreamError('provider_error');
           const event = JSON.parse(line);
           if (event?.errors && !event.data) throw new StreamError('provider_error', 60_000);
+          // A rule may be added while connected. Stop consuming if X starts sending that traffic.
+          if (event?.data?.id && Array.isArray(event.matching_rules) &&
+              event.matching_rules.some((match: { id?: unknown } | null) => typeof match?.id === 'string' && match.id !== rule)) {
+            throw new StreamError('mixed_rules', 300_000);
+          }
           const parsed = postSchema.safeParse(event);
           if (!parsed.success) continue;
-          const { data, includes, matching_rules } = parsed.data;
+          const { data, matching_rules } = parsed.data;
           if (!matching_rules.some(match => match.id === rule) || data.referenced_tweets?.some(ref => ref.type === 'retweeted') ||
-              !includes.users.some(user => user.id === data.author_id && user.username.toLowerCase() === 'thsottiaux')) continue;
+              data.author_id !== tiboAuthorId) continue;
           const text = formatTiboResetPost({ id: data.id, text: data.note_tweet?.text ?? data.text, createdAt: data.created_at });
           if (!text) continue;
           // Keep the event until the chat message and push outbox transaction commits.

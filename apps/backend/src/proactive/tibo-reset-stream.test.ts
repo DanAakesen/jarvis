@@ -3,10 +3,10 @@ import { createTiboResetStream } from './tibo-reset-stream.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 import { memoryConversations } from '../pi/brain/brain.testkit.js';
 
-const rule = { id: '42', value: 'from:thsottiaux -is:retweet', tag: 'jarvis-tibo-codex-resets' };
+const rule = { id: '42', value: 'from:thsottiaux (reset OR resets OR resetting OR limit OR limits OR quota OR quotas) -is:retweet', tag: 'jarvis-tibo-codex-resets' };
 const post = {
-  data: { id: '102', author_id: '11', text: 'Global reset tomorrow around 4pm PST.', created_at: '2026-12-01T06:13:50Z' },
-  includes: { users: [{ username: 'thsottiaux', id: '11' }] }, matching_rules: [{ id: '42' }],
+  data: { id: '102', author_id: '1953337039510003712', text: 'Global reset tomorrow around 4pm PST.', created_at: '2026-12-01T06:13:50Z' },
+  matching_rules: [{ id: '42' }],
 };
 const active: ReturnType<typeof createTiboResetStream>[] = [];
 function start(options: Parameters<typeof createTiboResetStream>[0]) {
@@ -37,16 +37,16 @@ describe('direct X reset watch', () => {
     const messages = memoryConversations();
     const push = vi.fn();
     const comms = createBrainComms({ conversations: messages.store, ownerObjectId: 'o', push, announce: vi.fn(), now: () => new Date() });
-    const invalidAuthor = { ...post, includes: { users: [{ username: 'other', id: '11' }] } };
-    const foreignRule = { ...post, matching_rules: [{ id: '99' }] };
+    const invalidAuthor = { ...post, data: { ...post.data, author_id: '11' } };
+    const noRule = { ...post, matching_rules: [] };
     const repost = { ...post, data: { ...post.data, referenced_tweets: [{ type: 'retweeted' }] } };
     const unrelated = { ...post, data: { ...post.data, text: 'Good coffee.' } };
     const reply = { ...post, data: { ...post.data, referenced_tweets: [{ type: 'replied_to' }] } };
-    const payload = '\r\n' + [invalidAuthor, foreignRule, repost, unrelated, reply, reply].map(x => JSON.stringify(x) + '\r\n').join('');
+    const payload = '\r\n' + [invalidAuthor, noRule, repost, unrelated, reply, reply].map(x => JSON.stringify(x) + '\r\n').join('');
     const encoded = new TextEncoder().encode(payload);
     const feed = new ReadableStream({ start(controller) { controller.enqueue(encoded.slice(0, 80)); controller.enqueue(encoded.slice(80)); } });
     const fetcher = vi.fn()
-      .mockResolvedValueOnce(Response.json({ data: [{ id: '99', value: 'cats', tag: 'another-user' }] }))
+      .mockResolvedValueOnce(Response.json({ data: [] }))
       .mockResolvedValueOnce(Response.json({ data: [rule] }))
       .mockResolvedValueOnce(new Response(feed));
     const log = vi.fn();
@@ -56,10 +56,35 @@ describe('direct X reset watch', () => {
     await vi.waitFor(() => expect(log.mock.calls.filter(([state]) => state === 'received_reset')).toHaveLength(2));
     expect(fetcher.mock.calls[1]?.[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ add: [{ value: rule.value, tag: rule.tag }] }) });
     expect(fetcher.mock.calls[2]?.[0].pathname).toBe('/2/tweets/search/stream');
+    expect([...fetcher.mock.calls[2]?.[0].searchParams.keys()]).toEqual(['tweet.fields']);
     expect(push).toHaveBeenCalledTimes(1);
     expect(messages.proactiveReceipts.size).toBe(1);
     expect(messages.addMessageInputs.at(-1)?.replyNotification).toBeDefined();
     expect(messages.messages.at(-1)?.text).toContain('https://x.com/thsottiaux/status/102');
+  });
+
+  it('declines a shared app even when the desired rule appears before a foreign rule on another page', async () => {
+    const log = vi.fn();
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ data: [rule], meta: { next_token: 'p2' } }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: '99', value: 'cats', tag: 'other' }] }));
+    start({ token: async () => 'x', fetcher, log, deliver: vi.fn() });
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('mixed_rules'));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls.every(([url, init]) => url.pathname.endsWith('/rules') && init.method === undefined)).toBe(true);
+  });
+
+  it('disconnects when another app rule starts delivering Posts after connection', async () => {
+    const log = vi.fn();
+    const deliver = vi.fn();
+    const foreign = { ...post, matching_rules: [{ id: '99' }] };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(Response.json({ data: [rule] }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(foreign) + '\n' + JSON.stringify(post) + '\n'));
+    start({ token: async () => 'x', fetcher, log, deliver });
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('mixed_rules'));
+    expect(deliver).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it('reuses a matching rule on a subsequent page and retries the same announcement if storage is unavailable', async () => {
