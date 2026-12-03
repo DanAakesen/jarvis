@@ -13,6 +13,8 @@ final class JarvisAppleMapsStore: ObservableObject {
     private var expiry: Task<Void, Never>?
     private var generation = 0
 
+    func expiration(for lookupId: String) -> Date? { entries[lookupId]?.expiresAt }
+
     func result(for lookupId: String) -> AppleMapsResult? {
         guard let entry = entries[lookupId], entry.expiresAt > Date() else { return nil }
         return entry.result

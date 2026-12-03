@@ -49,6 +49,7 @@ interface WorkspaceConnection {
 }
 
 interface CommandRecord {
+  mapPublisher?:{sessionId:string;matches:number};
   archive?: Promise<void>;
   view?: { viewId: string; view: GeneratedView };
   readonly fingerprint: string;
@@ -469,6 +470,12 @@ export class WorkspaceCommandBroker {
     return this.waitFor(promise, signal);
   }
 
+  canShareMap(owner:string, lookupId:string, sessionId:string, matches:number):boolean {
+    const publisher=this.records.get(owner)?.get(lookupId)?.mapPublisher;
+    return publisher?.sessionId===sessionId && publisher.matches===matches &&
+      this.connections.get(owner)?.has(sessionId)===true;
+  }
+
   acknowledge(
     ownerId: string,
     sessionId: string,
@@ -509,6 +516,7 @@ export class WorkspaceCommandBroker {
       clearTimeout(record.timer);
       if (record.abort) record.signal.removeEventListener('abort', record.abort);
       if (locationReceipt) this.locationReplies.get(commandId)?.(locationReceipt);
+      if(mapReceipt)record.mapPublisher={sessionId,matches:mapReceipt.matches};
       record.resolve(mapReceipt);
     } else if (record.receiptKind === 'location') {
       this.decline(record, sessionId, outcome, reason ?? 'The iPhone could not get a fresh precise location. Try again.');
@@ -570,7 +578,10 @@ export class WorkspaceCommandBroker {
   }
 }
 
+import {registerMapHandoff} from "./map-handoff.js";
+
 export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
+  registerMapHandoff(app);
   registerWindowsBrowserReceipt(app);
   app.post<{ Body: WorkspaceSnapshot & { sessionId: string } }>('/now/workspace/state', {
     schema: {
