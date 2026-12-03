@@ -687,7 +687,7 @@ html[data-motion="reduced"] .orb-reply-actions > button svg {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: rgb(9 15 23 / 96%);
+  background: var(--window-backdrop);
 }
 .full-app-body {
   display: flex;
@@ -912,10 +912,11 @@ html[data-motion="reduced"] .orb-reply-actions > button svg {
   padding: 6px;
 }
 html[data-transparency="solid"]
-  :is(.orb-reply-row, .chat-composer, .full-chat-app, .chat-message.is-user) {
+  :is(.orb-reply-row, .chat-composer, .chat-message.is-user) {
   background: var(--surface-solid);
   backdrop-filter: none;
 }
+html[data-transparency="solid"] .full-chat-app { background: var(--page); }
 html[data-motion="reduced"] .state-shimmer {
   background: none;
   -webkit-text-fill-color: currentColor;

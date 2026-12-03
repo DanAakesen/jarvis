@@ -20,8 +20,11 @@
   --chrome: #181818;
   --surface-raised: #252729;
   --surface-solid: #232629;
-  --widget-fill-start: #252a2f;
-  --widget-fill-end: #191e23;
+  --window-highlight: #657485;
+  --window-shade: #304354;
+  --window-fill-start: color-mix(in srgb, var(--page), var(--window-highlight) calc(12% + 12% * var(--finish-gradient, .5)));
+  --window-fill-end: color-mix(in srgb, var(--page), var(--window-shade) 8%);
+  --window-backdrop: linear-gradient(180deg, var(--window-fill-start), var(--window-fill-end));
   --widget-fill-start-opacity: 0.44;
   --widget-fill-end-opacity: 0.56;
   --widget-readability: #15191d;
@@ -540,7 +543,7 @@ button:focus:not(:focus-visible) {
   box-shadow: none;
 }
 html[data-transparency="solid"] .dock-fill {
-  fill: var(--surface-solid);
+  fill: var(--page);
 }
 html[data-transparency="solid"] .dock-readability {
   display: none;

@@ -93,12 +93,12 @@ export function DockAttachment({
         <linearGradient id={`${id}-fill`} x1="0" y1="0" x2="0" y2="1">
           <stop
             offset="0"
-            stopColor="var(--widget-fill-start)"
+            stopColor="var(--window-fill-start)"
             stopOpacity="var(--widget-fill-start-opacity)"
           />
           <stop
             offset="1"
-            stopColor="var(--widget-fill-end)"
+            stopColor="var(--window-fill-end)"
             stopOpacity="var(--widget-fill-end-opacity)"
           />
         </linearGradient>
@@ -162,7 +162,7 @@ export function DockAttachment({
         </motion.mask>
       </defs>
       {detached?<g>
-        <motion.path d={outerPanel} fill={`url(#${id}-fill)`} stroke="var(--chat-rule)" strokeWidth={.7}/>
+        <motion.path className="dock-fill" d={outerPanel} fill={`url(#${id}-fill)`} stroke="var(--chat-rule)" strokeWidth={.7}/>
         {active&&<WidgetBorder width={width} height={height} bottom={edge==="bottom"} reduced={reduced} trigger={borderTrigger}/>}
       </g>:<g mask={`url(#${id}-shape)`}>
         <motion.rect
