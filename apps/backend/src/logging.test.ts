@@ -543,6 +543,8 @@ describe('structured log export', () => {
     ['proactive.event_model_failed', { reason: 'invalid_json', outputTokens: 120 }],
     ['proactive.event_producer', { reason: 'source_poll_failed', source: 'weather' }],
     ['proactive.event_source', { reason: 'timeout', source: 'mail' }],
+    ['proactive.tibo_stream', { state: 'credits_required' }],
+    ['proactive.tibo_stream', { state: 'connected' }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -556,7 +558,7 @@ describe('structured log export', () => {
     expect(sink.trackTrace).toHaveBeenLastCalledWith(expect.objectContaining({ message: event, properties: { service: 'jarvis-backend', ...fields } }));
     logger.warn({
       kind: 'private kind', activationId: 'private id', code: 'private code', reason: 'private reason', source: 'Private Source',
-      classes: 'private,deadline_24h', runId: 'private run', count: -1, events: 1.5, outreach: Infinity, dropped: Number.NaN,
+      classes: 'private,deadline_24h', state: 'private token', runId: 'private run', count: -1, events: 1.5, outreach: Infinity, dropped: Number.NaN,
       outputTokens: 'x', durationMs: -5,
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 40, time: expect.any(Number), service: 'jarvis-backend', msg: event });

@@ -37,6 +37,8 @@ For an exception during the calendar forecast poll, look for `proactive.event_pr
 
 For the [daily Azure cost report](../../infra/README.md#daily-azure-cost-report), `proactive.billing` with reason `daily_cost_retry` marks a failed attempt, not a scope diagnosis or delivery outcome. It logs no amounts. Check the stored Chat breakdown, the APNs outcome and the subscription-only banner separately. No warning does not prove the report ran.
 
+For [X reset alerts](../runbook.md#x-reset-alerts), `proactive.tibo_stream` exports the watcher's connection, billing or delivery state. Use `received_reset` to find when Jarvis stored the announcement and check the reply notification outbox for its push outcome.
+
 The reader queries retained Container Apps console rows in the configured Log Analytics workspace, not Application Insights, live console streams or other apps. It serves one query at a time per backend process; a throttled or denied read is unavailable, not an empty observation. The [metadata preflight](../../.github/scripts/backend_log_sources.py) inventories named resources and candidate tables without reading rows or granting access.
 
 ## Native device diagnostics

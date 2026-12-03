@@ -87,7 +87,7 @@ export function memoryConversations(options: { empty?: boolean } = {}) {
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
-    if (today.filter(receipt => !receipt.runId.startsWith('azure-cost:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
+    if (today.filter(receipt => !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
     const session = sessions.find((candidate) => candidate.id === input.sessionId);
     if (!session) return { status: 'session_missing' as const, message: null };
     if (input.replyNotification) {

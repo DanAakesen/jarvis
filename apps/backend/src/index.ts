@@ -130,6 +130,7 @@ import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain } from './pi/brain/runner.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
+import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
 import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
@@ -1764,6 +1765,26 @@ try {
       });
     })()
     : undefined;
+  if (config.proactiveEnabled && chatDelivery && (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN'])) {
+    const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
+    const stream = createTiboResetStream({
+      token: async signal => {
+        const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
+        if (local) return local;
+        try { return (await secrets?.getSecret('x-tibo-stream-bearer-token', { abortSignal: signal }))?.value; }
+        catch (error) {
+          if ((error as { statusCode?: number }).statusCode === 404) return undefined;
+          throw error;
+        }
+      },
+      deliver: async (id, text, signal) => {
+        await chatDelivery.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+      },
+      log: state => logger.info({ state }, 'proactive.tibo_stream'),
+    });
+    app.addHook('onReady', async () => { stream.start(); });
+    app.addHook('onClose', async () => { await stream.stop(); });
+  }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
   if (credential && chatDelivery && config.proactiveEnabled && billingSubscription && billingGroup) {

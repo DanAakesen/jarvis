@@ -51,6 +51,14 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 Determine which agent serves the affected path before changing a pin. Normal Chat and Voice use `jarvis-pi` and `jarvis-pi-live`, not the isolated hosted `jarvis` agent. Use the [agent ownership rules](architecture.md#the-two-foundry-agents) and the [readback procedure](agent-context.md#verify-the-live-agents-read-only). A version rollback is an owner operation: pin the known-good version, verify what is serving and preserve `KEEP THIS BLOCK`. Do not change Active concurrently with Deploy, delete the affected version or infer that existing sessions restarted. If the problem is code-owned, reconcile the source through a PR.
 
+## X reset alerts
+
+Use an X developer app with [Filtered Stream access](https://docs.x.com/x-api/posts/filtered-stream/quickstart). Store its app-only bearer token as `x-tibo-stream-bearer-token` in the backend’s configured Key Vault. The backend reads the secret on connection and retries while it is missing. A replacement version takes effect on reconnect. Keep the backend awake for live coverage.
+
+Dedicate the app’s stream rules to this subscription. X filters Tibo’s original posts and replies for reset, limit and quota terms before delivery. The backend requests post fields only, checks the author ID and recognizes announcements locally. If diagnostics show `mixed_rules`, check for other rules on the developer app. X bills for [resources returned](https://docs.x.com/x-api/getting-started/pricing), including candidate posts that Jarvis subsequently filters out.
+
+Check `proactive.tibo_stream` in backend logs. `connected` means X accepted the rule and opened the stream. For `credits_required`, check the balance for the X developer app. For `access_denied`, check the token and stream entitlement. `received_reset` follows successful chat storage. Check the reply notification outbox and APNs outcome for delivery to the phone. The banner opens the stored message, which links to the original post. A stream gap can leave posts unseen.
+
 ## Rotate credentials
 
 - **GitHub App key:** Generate a replacement while the old key still works. Write the PEM to the `github-app-private-key` Key Vault secret from a protected temporary file, verify metadata and one authorised App-backed operation, then retire the old key and remove the temporary file. The key never goes to a sandbox.
