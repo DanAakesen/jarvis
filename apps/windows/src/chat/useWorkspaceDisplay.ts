@@ -1,0 +1,239 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { GeneratedView, WorkspaceCommand, WorkspaceSettingsSection, WorkspaceSnapshot } from "@jarvis/contracts";
+import { factoryLocation, resolveFactory, type FactoryLocation } from "./factory-navigation";
+import type { Project } from "./factory-data";
+import type { Destination } from "./DesktopNavigation";
+
+export type ResultWindow={id:string;view:GeneratedView;minimised:boolean;pinned:boolean};
+type Display={windows:ResultWindow[];front:string|null;focusRevision?:number;progressId?:string;panelOpen:boolean};
+const empty=():Display=>({windows:[],front:null,panelOpen:false});
+export type PanelController={
+  windows:WorkspaceSnapshot["windows"];
+  focus:(id:string)=>boolean;
+  close:(id:string)=>void;
+  arrange:(split:boolean,ids?:string[])=>boolean;
+  active:string|null;
+};
+type Surface = Destination | "widget";
+type Route=(id:Destination)=>void;
+
+const categories: Partial<Record<WorkspaceSettingsSection,string>> = {
+  jarvis:"Models", personality:"Instructions", voice:"Voice", memory:"Memory",
+  projects:"Project defaults", routines:"Routines", credentials:"Account",
+};
+function settingsSection(): WorkspaceSettingsSection | undefined {
+  const group = document.querySelector<HTMLElement>("[data-settings-category]")?.dataset.settingsCategory;
+  return (Object.keys(categories) as WorkspaceSettingsSection[]).find(key=>categories[key]===group);
+}
+
+function routeFor(command:Extract<WorkspaceCommand,{operation:"navigate"}>):Destination|undefined {
+  if(command.page==="settings")return command.section==="appearance"?"appearance":command.section&&!categories[command.section]?undefined:"settings";
+  if(command.page==="factory")return "factory";
+  const routes:Partial<Record<typeof command.page,Destination>>={daily:"calendar",health:"health",usage:"usage",status:"status",home:"home",notes:"notes",knowledge:"knowledge"};
+  return routes[command.page];
+}
+
+function snapshot(display:Display,page:Surface,panel:PanelController|null):WorkspaceSnapshot {
+  const aliases:Record<string,string>={widget:"home",appearance:"settings",calendar:"daily",chat:"home",tasks:"notes",search:"knowledge"};
+  return {device:{kind:"desktop",label:"Jarvis Windows"},contextPanelOpen:page==="chat"&&display.panelOpen,
+    view:{page:(aliases[page]??page) as NonNullable<WorkspaceSnapshot["view"]>["page"],...(page==="factory"?factoryLocation():{}),...(page==="appearance"?{section:"appearance" as const}:page==="settings"?{section:settingsSection()}:{}),...(page==="chat"&&display.panelOpen&&panel?.active?{focusedViewId:panel.active}:{})},
+    windows:[...display.windows.map(w=>({viewId:w.id,title:w.view.title,state:w.minimised?"minimised" as const:"open" as const,placement:"auto" as const,pinned:w.pinned,front:page==="chat"&&display.panelOpen&&panel?.active===w.id&&!w.minimised})),...(panel?.windows??[]).map(w=>({...w,front:page==="chat"&&display.panelOpen&&panel?.active===w.viewId}))].slice(0,32)};
+}
+export function useWorkspaceDisplay(account:string|null,page:Surface,navigate:Route,voice=false) {
+  const [display,setDisplay]=useState<Display>(empty),[status,setStatus]=useState<"connecting"|"connected"|"offline">("connecting");
+  const latest=useRef({page,navigate}),current=useRef(display);
+  useEffect(()=>{latest.current={page,navigate};},[page,navigate]);
+  const change=useCallback((next:Display)=>{current.current=next;setDisplay(next);},[]);
+  const panel=useRef<PanelController|null>(null);
+  const channel=useRef<{lease:string;publish:()=>void}|null>(null);
+  function openView(id:string,view:GeneratedView){
+    const values=current.current.windows;
+    if(!values.some(v=>v.id===id)&&values.length+(panel.current?.windows.length??0)>=32)throw Error("Close a result to open another.");
+    const previous=values.find(v=>v.id===id);
+    const next={id,view,minimised:false,pinned:previous?.pinned??false};
+    const windows=previous?values.map(v=>v.id===id?next:v):[...values,next];
+    const progress=id.startsWith("browserTask_")&&view.renderer==="text"&&view.source.id==="now";
+    if(progress&&panel.current?.windows.length){
+      change({...current.current,windows,progressId:id,panelOpen:true});
+    }else{
+      change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows,front:id});
+    }
+    if(latest.current.page!=="chat") latest.current.navigate("chat");
+  }
+  function focus(id:string){const values=current.current.windows;if(!values.some(v=>v.id===id))return false;
+    change({focusRevision:(current.current.focusRevision??0)+1,panelOpen:true,windows:values.map(v=>v.id===id?{...v,minimised:false}:v),front:id});if(latest.current.page!=="chat") latest.current.navigate("chat");return true;}
+  function close(id:string){const values=current.current.windows.filter(v=>v.id!==id);change({...current.current,windows:values,front:current.current.front===id?values .slice().reverse().find(v=>!v.minimised)?.id??null:current.current.front});}
+  useEffect(()=>{
+    const api=window.jarvisWindow;change(empty());setStatus(api?"connecting":"connected");
+    if(!api||!account)return;
+    const lease=crypto.randomUUID(),aborted=new Set<string>();
+    let alive=true,ready=false,queue=Promise.resolve();
+    async function publish(){
+      if(!alive||!ready)return;
+      try {
+        await api!.publishWorkspace(lease,snapshot(current.current,latest.current.page,panel.current),latest.current.page==="widget"?"widget":"desktop");
+        if(alive && ready)setStatus("connected");
+      } catch { if(alive && ready)setStatus("offline"); }
+    }
+    channel.current={lease,publish};
+    async function apply(cmd:WorkspaceCommand,until:number){
+      const valid=()=>alive&&ready&&!aborted.has(cmd.commandId)&&Date.now()<until;
+      if(!valid())return;
+      let factory:FactoryLocation|undefined, requested=false;
+      let reason="",expectedBrowser="",expectedLayout:boolean|undefined,expectedView="",expectedPage:Destination|undefined,expectedPanel:boolean|undefined;
+      const values=current.current.windows;
+      try{
+        const isBrowser="viewId" in cmd && panel.current?.windows.some(w=>w.viewId===cmd.viewId);
+        if(isBrowser && (cmd.operation==="show"||cmd.operation==="restore"||cmd.operation==="focus")){
+          if(!panel.current?.focus(cmd.viewId))throw Error("The browser tab has closed.");
+          change({...current.current,panelOpen:true});expectedBrowser=cmd.viewId;latest.current.navigate("chat");
+        }else if(isBrowser && cmd.operation==="close"){
+          panel.current?.close(cmd.viewId);
+        }else switch(cmd.operation){
+          case "create":case "update":
+            if(cmd.operation==="update"&&!values.some(v=>v.id===cmd.viewId))throw Error("The requested view is closed.");
+            openView(cmd.viewId,cmd.view);expectedView=cmd.viewId;break;
+          case "focus":case "show":case "restore":
+            if(!focus(cmd.viewId))throw Error("The requested view is closed.");
+            expectedView=cmd.viewId;break;
+          case "close":case "minimise":case "pin":case "unpin":{
+            if(!values.some(v=>v.id===cmd.viewId))throw Error("The requested view is closed.");
+            if(cmd.operation==="close"){close(cmd.viewId);break;}
+            const minimise=cmd.operation==="minimise";
+            const next=values.map(v=>v.id===cmd.viewId?{...v,...(minimise?{minimised:true}:{pinned:cmd.operation==="pin"})}:v);
+            change({...current.current,windows:next,front:minimise&&current.current.front===cmd.viewId?next .slice().reverse().find(v=>!v.minimised)?.id??null:current.current.front});break;
+          }
+          case "close-all":{
+            for (const tab of panel.current?.windows ?? []) panel.current?.close(tab.viewId);
+            change(empty());
+            expectedPanel=false;
+            break;
+          }
+          case "restore-all":case "minimise-all":{
+            const mini=cmd.operation==="minimise-all";change({...current.current,windows:values.map(v=>({...v,minimised:mini})),front:mini?null:values.at(-1)?.id??null});break;
+          }
+          case "layout":case "arrange":{
+            const split=cmd.operation==="layout"?cmd.arrangement==="tiled":cmd.layout!=="cascade";
+            const ids=cmd.operation==="arrange"?cmd.viewIds:undefined;
+            if(!panel.current?.arrange(split,ids))throw Error("This layout needs one or two open tabs.");
+            change({...current.current,panelOpen:true});latest.current.navigate("chat");
+            expectedPanel=true;expectedLayout=split;break;
+          }
+          case "context-panel":{
+            const open=cmd.action==="toggle"?!current.current.panelOpen:cmd.action==="open";
+            if(open && cmd.action==="open" && cmd.view){
+              expectedView="context-"+cmd.commandId;
+              openView(expectedView,cmd.view);
+            }else{
+              change({...current.current,panelOpen:open});
+              if(open && latest.current.page!=="chat") latest.current.navigate("chat");
+            }
+            expectedPanel=open;
+            if(open)expectedPage="chat";
+            break;
+          }
+          case "navigate":
+            expectedPage=routeFor(cmd);
+            if(!expectedPage)throw Error("This destination is unavailable on Windows.");
+            if(cmd.page==="factory" && (cmd.taskId || cmd.issueNumber)){
+              const projects=await api!.workspace<Project[]>("factoryProjects",{});
+              if(!valid())return;
+              const projectId=await resolveFactory(cmd,projects,
+                id=>api!.workspace("factoryTask",{id,eventLimit:"1"}),
+                project=>api!.workspace("factoryBoard",{project}));
+              if(!valid())return;
+              factory={projectId,commandId:cmd.commandId,taskId:cmd.taskId,issueNumber:cmd.issueNumber};
+            }
+            latest.current.navigate(expectedPage);
+            break;
+          case "conversation":expectedPage=cmd.action==="show"?"chat":"home";latest.current.navigate(expectedPage);break;
+          default:throw Error("This workspace action is unavailable on Windows.");
+        }
+        if(expectedView||expectedBrowser||expectedPage||expectedPanel!==undefined){
+          const category = cmd.operation==="navigate" && cmd.page==="settings" && cmd.section ? categories[cmd.section] : undefined;
+          let visible=false;
+          while(valid()){
+            if(expectedBrowser){visible=!!document.querySelector('[data-visible-tab="'+CSS.escape(expectedBrowser)+'"]')?.getClientRects().length;}
+            else if(expectedView){
+              const el=document.querySelector<HTMLElement>('[data-result-id="'+CSS.escape(expectedView)+'"]');
+              if(el?.dataset.renderStatus==="error")throw Error("The requested content could not be displayed.");
+              visible=!!el?.getClientRects().length&&el.dataset.renderStatus==="ready";
+            }else {
+              const matchesPage=!expectedPage||document.querySelector(".desktop-page-content")?.getAttribute("data-destination")===expectedPage;
+              const panel=document.getElementById("chat-side-panel");
+              const layout=panel?.querySelector(".context-tiles")?.getAttribute("data-layout");
+              const settings = category && document.querySelector<HTMLElement>("[data-settings-category]");
+              const matchesGroup = !category || !!settings && settings.dataset.settingsCategory === category && !settings.dataset.filtered;
+              if(matchesPage && settings && !matchesGroup)
+                window.dispatchEvent(new CustomEvent("jarvis-settings-category",{detail:category}));
+              let matchesFactory=!factory;
+              if(matchesPage && factory){
+                const page=document.querySelector<HTMLElement>("[data-factory-project]");
+                if(page && !requested){
+                  if(page.dataset.creating)throw Error("Finish creating the current Factory task first.");
+                  requested=true;
+                  window.dispatchEvent(new CustomEvent("jarvis-factory-target",{detail:factory}));
+                }
+                const location=factoryLocation();
+                matchesFactory=page?.dataset.factoryProject===factory.projectId &&
+                  page.dataset.command===factory.commandId &&
+                  location.taskId===factory.taskId &&
+                  (!factory.issueNumber || location.issueNumber===factory.issueNumber);
+                if(matchesFactory) page?.querySelector("[data-factory-task], [data-focused-issue]")?.scrollIntoView({block:"nearest",inline:"center"});
+              }
+              visible=matchesPage&&matchesGroup&&matchesFactory&&(expectedPanel===undefined||Boolean(panel?.getClientRects().length)===expectedPanel)&&(expectedLayout===undefined||(expectedLayout?layout==="columns":layout==="single"));
+            }
+            if(visible)break;
+            await new Promise(resolve=>setTimeout(resolve,35));
+          }
+          if(!visible)throw Error("The view did not open before the command expired.");
+        }
+      }catch(e){reason=e instanceof Error?e.message:"The command could not be applied.";}
+      if(valid()){
+        try{await api!.acknowledgeWorkspace(lease,cmd.commandId,!reason,reason||undefined);}catch{if(alive)setStatus("offline");}
+        void publish();
+      }
+      aborted.delete(cmd.commandId);
+    }
+    const unsubscribe=api.onWorkspaceEvent(event=>{
+      if(!alive)return;
+      if(event.type==="ready"){ready=true;setStatus("connected");void publish();return;}
+      if(event.type==="disconnected"){ready=false;setStatus("offline");return;}
+      if(event.type==="cancel"&&event.id){aborted.add(event.id);return;}
+      if(event.type==="command"&&event.command&&event.expiresAt){const cmd=event.command,end=event.expiresAt;queue=queue.catch(()=>{}).then(()=>apply(cmd,end));}
+      if(event.type==="now"||event.type==="board"||event.type==="job")window.dispatchEvent(new CustomEvent("jarvis-workspace-update",{detail:event.type}));
+    });
+    void api.connectWorkspace(lease).catch(()=>{if(alive)setStatus("offline");});
+    return ()=>{alive=false;ready=false;channel.current=null;unsubscribe();void api.disconnectWorkspace(lease).catch(()=>{});};
+  },[account,change]);
+  useEffect(()=>{
+    const before=current.current;
+    if(!voice||!before.windows.some(w=>!w.minimised))return;
+    let active=true;
+    async function applyVoicePreference(){
+      const api=window.jarvisWindow;
+      const minimise=api
+        ? (await api.workspace<{settings:{voice?:{minimizeWindowsOnVoiceStart?:boolean}}}>("settings",{})).settings.voice?.minimizeWindowsOnVoiceStart
+        : (await import("../ui/DesktopSettings")).previewVoiceMinimises();
+      // Never hide a new result, a manually restored view or an embedded tab.
+      if(!active||minimise!==true||before!==current.current)return;
+      change({...before,front:null,panelOpen:before.panelOpen&&!!panel.current?.windows.length,
+        windows:before.windows.map(w=>({...w,minimised:true}))});
+    }
+    // An unavailable preference must never stop the call or dismiss content.
+    void applyVoicePreference().catch(()=>{});
+    return ()=>{active=false;};
+  },[voice,account,change]);
+  useEffect(()=>{channel.current?.publish();},[display,page]);
+  useEffect(()=>{
+    const report=()=>{void channel.current?.publish();};
+    window.addEventListener("jarvis-settings-visible",report);
+    window.addEventListener("jarvis-factory-visible",report);
+    return ()=>{
+      window.removeEventListener("jarvis-settings-visible",report);
+      window.removeEventListener("jarvis-factory-visible",report);
+    };
+  },[]);
+  return {display,status,openView,focus,close,panel,showBrowser:()=>{change({...current.current,panelOpen:true});latest.current.navigate("chat");},publishPanel:()=>channel.current?.publish(),setPanel:(open:boolean)=>change({...current.current,panelOpen:open})};
+}
+export type WorkspaceDisplay=ReturnType<typeof useWorkspaceDisplay>;

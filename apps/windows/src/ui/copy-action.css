@@ -1,0 +1,10 @@
+.copy-action { display:inline-flex; flex:none; }
+.copy-action .ui-icon { width:28px; height:28px; min-height:28px; padding:0; background:none; border:none; }
+.copy-action[data-feedback=true] .ui-icon { color:var(--amber); }
+.chat-turn .chat-message.is-assistant:has(>.copy-action) { position:relative; padding-right:34px; }
+.is-assistant>.copy-action { position:absolute; right:0; top:0; transition:opacity .16s ease-out; }
+@media(hover:hover){.chat-turn:not(:hover):not(:focus-within) .is-assistant>.copy-action[data-feedback=false]{opacity:0}}
+@media(prefers-reduced-motion:reduce){.is-assistant>.copy-action{transition:none}}
+.ws-document>.result-heading {display:flex; gap:4px; align-items:center; margin-bottom:10px;}
+.ws-document .result-heading h2 {min-width:0; flex:1; margin:0; overflow-wrap:anywhere;}
+.result-heading .inline-popout {position:static;}

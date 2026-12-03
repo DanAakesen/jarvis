@@ -1,0 +1,88 @@
+.appearance-page { overflow:auto; flex:1; padding:0 6px 12px; }
+.appearance-page fieldset { border:0; margin:0; padding:0; min-width:0; }
+.appearance-columns { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); gap:clamp(20px,4vw,70px); }
+.appearance-page h2 { font-size:17px; margin:20px 0 12px; }
+.appearance-account,.appearance-save,.appearance-field,.appearance-field>label { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.appearance-field { min-height:46px; border-bottom:1px solid var(--control-line); padding:7px 0; font-size:14px; }
+.appearance-field>label { flex:1; }
+.appearance-field select { width:auto; }
+.appearance-field input { accent-color:var(--amber); }
+.appearance-field input[type=color] { padding:0; width:30px; height:30px; border:0; background:transparent; cursor:pointer; }
+.appearance-field.slider { display:grid; grid-template-columns:1fr auto; }
+.appearance-field.slider input { grid-column:1/-1; width:100%; }
+.appearance-presets { display:flex; flex-wrap:wrap; gap:clamp(6px,1vw,14px); margin-bottom:16px; }
+.appearance-presets .ui-button { padding:7px; flex-direction:column; background:transparent; color:var(--muted); border:0; gap:7px; }
+.appearance-presets img { border-radius:12px; box-shadow:0 2px 6px #0002; transition:transform 240ms var(--ease-icon),outline-color 160ms ease; outline:1px solid transparent; outline-offset:3px; }
+.appearance-presets button:is(:hover,:focus-visible) img { transform:translateY(-2px); }
+.appearance-presets button[aria-pressed=true] img { outline-color:var(--amber); }
+.appearance-presets button span { display:flex; align-items:center; gap:3px; }
+.appearance-presets button[aria-pressed=true] span { color:var(--text); }
+.appearance-presets button span svg { color:var(--amber); }
+.appearance-group { overflow:hidden; padding:2px 14px; background:var(--surface); border-radius:17px; border:1px solid var(--material-edge); box-shadow:inset 0 1px var(--material-highlight); }
+.appearance-group .appearance-field:last-child { border-bottom:0; }
+.appearance-group details summary { color:var(--text); font-size:14px; }
+.finish-preview { position:relative; isolation:isolate; display:grid; place-items:center; min-height:108px; overflow:hidden; margin:0 -14px; padding:14px; background:radial-gradient(ellipse at 42% 60%,color-mix(in srgb,var(--sample-glow) 12%,transparent),transparent 58%); }
+.finish-preview img { position:absolute; width:80px; height:80px; border-radius:50%; }
+.material-sample { position:relative; width:100%; display:flex; align-items:center; justify-content:space-between; padding:13px 15px; border:1px solid var(--material-edge); border-radius:16px; font-size:15px; font-weight:600; color:var(--text); box-shadow:inset 0 1px var(--material-highlight); background:linear-gradient(115deg,color-mix(in srgb,var(--sample-glow) calc(26% * var(--finish-gradient)),transparent),transparent 78%),color-mix(in srgb,var(--sample-fill) calc(95% - 35% * var(--finish-glass)),transparent); backdrop-filter:blur(calc(18px * var(--finish-frost))); }
+.material-sample svg { color:var(--sample-glow); }
+.appearance-page details { margin:12px 0; }
+.appearance-page summary { cursor:pointer; }
+.appearance-save { position:sticky;bottom:0;z-index:2;flex-wrap:wrap;background:color-mix(in srgb,var(--page) 90%,transparent);backdrop-filter:blur(20px);border-radius:16px;padding:12px;justify-content:flex-end; }
+.appearance-clashes {flex-basis:100%;max-height:32vh;overflow:auto;font-size:13px}
+.appearance-clashes strong {color:var(--amber);font-weight:600}
+.appearance-clashes>div {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:6px}
+.appearance-clashes b {margin-right:auto;font-weight:500}
+.appearance-clashes i {width:12px;height:12px;border-radius:50%;border:1px solid var(--control-line)}
+.appearance-save span { margin-right:auto; }
+html[data-theme=light] { color-scheme:light;--text:#20252b;--muted:#505a64;--stone:#675945;--page:#f4f3ef;--surface:#f0f0ef;--surface-raised:#fff;--surface-solid:#fff;--chrome:#e7e7e6;--window-highlight:#fff;--window-shade:#88919b;--widget-readability:#fafafa; }
+html[data-theme] .full-chat-app { color:var(--text); }
+html[data-theme=light] :is(.window-titlebar,.chat-prompts button,.chat-message,.chat-welcome p) { color:var(--text); }
+html[data-theme=light] .chat-composer {background:var(--field-fill,var(--surface-raised));color:var(--text);}
+html[data-theme=light] .ui-field {background:var(--field-fill,var(--surface-raised));color:var(--text);}
+
+/* The desktop finish uses the same normalized glass controls as the iPhone. */
+.full-chat-app,.panel-shell {
+  --material-edge:color-mix(in srgb,var(--text) calc(7% + 6% * var(--finish-glass,.65)),transparent);
+  --material-highlight:color-mix(in srgb,var(--text) calc(2% + 7% * var(--finish-glass,.65)),transparent);
+  --material-wash:color-mix(in srgb,var(--card-glow,var(--amber)) calc(2% + 7% * var(--finish-gradient,.5)),transparent);
+}
+.calendar-grid {background-color:var(--surface-calendar,transparent);border-radius:14px}
+.calendar-agenda {background-color:var(--surface-agenda,transparent);border-radius:14px}
+.full-app-body :is(.today-card,.insight-card,.calendar-editor,.factory-material) {
+  border-color:var(--material-edge);
+  box-shadow:inset 0 1px var(--material-highlight);
+  background-image:linear-gradient(160deg,var(--material-wash),transparent 62%);
+  backdrop-filter:blur(calc(3px + 14px * var(--finish-frost,.2)));
+}
+.full-app-body .today-brief { background-image:radial-gradient(ellipse at 0% 0%,color-mix(in srgb,var(--card-glow,var(--amber)) calc(5% + 20% * var(--finish-gradient,.5)),transparent),transparent 82%); }
+.full-app-body .chat-composer {
+  background:linear-gradient(155deg,var(--material-highlight),transparent 60%),var(--field-fill,var(--surface));
+  border-color:var(--material-edge);box-shadow:inset 0 1px var(--material-highlight);
+}
+html[data-transparency=solid] .full-app-body :is(.today-card,.insight-card,.calendar-editor,.factory-material,.chat-composer) {backdrop-filter:none;background-image:none;}
+@media(prefers-reduced-transparency:reduce){.full-app-body :is(.today-card,.insight-card,.calendar-editor,.factory-material,.chat-composer){backdrop-filter:none;background-image:none;}}
+
+html[data-theme=light] {
+  --control-line:rgb(35 48 59 / 18%);
+  --control-fill:rgb(64 83 99 / 4%);
+  --control-selected:rgb(48 74 97 / 10%);
+  --chat-control-glass:rgb(245 246 247 / 85%);
+  --chat-rule:rgb(40 50 60 / 19%);
+}
+html[data-theme=light] :is(.window-app-title,.window-menu button,.window-caption-controls>button,.window-menu-anchor>button,.preview-about p,.full-heading-actions) { color:var(--muted); }
+html[data-theme=light] .window-menu-anchor>button:enabled:hover { color:var(--text); }
+html[data-theme=light] .nav-destination[aria-current=page] { --nav-ink: color-mix(in srgb,var(--nav-accent) 57%,#15191e); }
+html[data-theme=light] .nav-destination[aria-current=page]>svg { color:var(--nav-ink); }
+html[data-theme=light] .chat-message-user { color:var(--text); }
+html[data-transparency=solid] .material-sample { background:var(--sample-fill); backdrop-filter:none; }
+@media(prefers-reduced-transparency:reduce){.material-sample{background:var(--sample-fill);backdrop-filter:none;}}
+@media(prefers-reduced-motion:reduce){.appearance-presets img{transition:none;}}
+
+html[data-orb=red] :is(.orb-canvas,.window-app-title img) { filter:hue-rotate(-35deg); }
+html[data-orb=teal] :is(.orb-canvas,.window-app-title img) { filter:hue-rotate(121deg); }
+html[data-orb=violet] :is(.orb-canvas,.window-app-title img) { filter:hue-rotate(235deg); }
+
+.appearance-swatch { position:relative; flex:none; width:24px; height:24px; border-radius:50%; padding:2px; background:conic-gradient(#f6cc52,#f18b66,#c066b4,#796cec,#3baed6,#6dc981,#f6cc52); }
+.appearance-swatch::before { content:""; display:block; height:100%; border:2px solid var(--surface-solid); border-radius:50%; background:var(--swatch); }
+.appearance-swatch>input[type=color] { position:absolute; inset:0; width:100%; height:100%; opacity:0; }
+.appearance-swatch:focus-within { outline:2px solid var(--focus); outline-offset:3px; }

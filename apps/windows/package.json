@@ -1,0 +1,42 @@
+{
+  "name": "@jarvis/windows",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Jarvis for Windows",
+  "main": "electron/main.mjs",
+  "engines": {
+    "node": ">=22.12.0 <23"
+  },
+  "scripts": {
+    "setup:electron": "install-electron",
+    "dev": "vite --host 127.0.0.1 --port 5178 --strictPort",
+    "build": "tsc --noEmit && vite build && node scripts/build-dictation.mjs",
+    "package:windows": "npm run build && node scripts/package-windows.mjs",
+    "start": "node scripts/start-electron.mjs --production",
+    "start:dev": "node scripts/build-dictation.mjs && node scripts/start-electron.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check:orb": "node scripts/sync-orb.mjs --check",
+    "sync:orb": "node scripts/sync-orb.mjs"
+  },
+  "dependencies": {
+    "@azure/msal-node": "7.2.3",
+    "@jarvis/contracts": "file:../../packages/contracts",
+    "@phosphor-icons/react": "2.1.10",
+    "motion": "14.10.1",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.0",
+    "@types/node": "22.20.5",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.1",
+    "electron": "45.2.3",
+    "typescript": "6.0.3",
+    "vite": "8.3.4"
+  }
+}

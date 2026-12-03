@@ -1,0 +1,521 @@
+import { registerNotifications } from "./notifications.mjs";
+import {appUserModelId, toastActivatorClsid} from "../shared/windows-identity.mjs";
+import { guardExit } from "./exit-guard.mjs";
+import { readDanBookmarks } from "./chrome-bookmarks.mjs";
+import { registerPanelBrowser } from "./panel-browser.mjs";
+import { externalWebUrl } from "../shared/markdown-links.mjs";
+import { createArtifactStore } from "./artifact-store.mjs";
+import { registerOwnerService } from "./owner-service.mjs";
+import {
+  app,
+  BrowserWindow, Tray,
+  WebContentsView,
+  session,
+  ipcMain,
+  screen,
+  shell,
+  Menu,
+  globalShortcut,
+  powerMonitor,
+  Notification,
+  protocol,
+  dialog,
+} from "electron";
+import { existsSync, mkdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { basename, dirname, resolve } from "node:path";
+import { validWidgetSize } from "../shared/resize.mjs";
+import {
+  createWindowChrome,
+  installTitlebarDoubleClick,
+} from "./window-chrome.mjs";
+import {
+  readDockPreference,
+  restoreDock,
+  saveDockPreference,
+} from "./dock-preference.mjs";
+import {orbDrag} from "./orb-drag.mjs";
+import {
+  nativeEnvelope,
+  nearestDock,
+  fullAppBounds,
+  widgetLayout,
+  EDGES,
+} from "../shared/geometry.mjs";
+protocol.registerSchemesAsPrivileged([{scheme:"jarvis-artifact",privileges:{standard:true,secure:true}}]);
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const development = !app.isPackaged && process.env.JARVIS_WINDOWS_DEV === "1";
+// Keep the existing preview profile (including Mini/Orb preference) when branding the app.
+const userData = app.isPackaged ? resolve(app.getPath("appData"), "@jarvis", "windows") : app.getPath("userData");
+mkdirSync(userData, { recursive: true });
+app.setName("Jarvis");
+app.setPath("userData", userData);
+const dockPreferenceFile = resolve(userData, "window-placement.json");
+if (process.platform === "win32") {
+  app.setAppUserModelId(appUserModelId);
+  app.setToastActivatorCLSID(toastActivatorClsid);
+}
+let win;
+let displayId;
+let dock = { edge: "right", ratio: 0.42 };
+let placement;
+let dragTimer;
+let drag;
+let interactive = true;
+let fullApp = false;
+let windowChrome;
+let widgetSize = null;
+let resizing = false;
+let placementWarningShown = false;
+function rememberDock() {
+  if (displayId === undefined) return;
+  try {
+    saveDockPreference(dockPreferenceFile, {
+      displayId,
+      ...dock,
+      size: widgetSize,
+    });
+  } catch (error) {
+    console.warn("Could not remember Jarvis position:", error.message);
+    if (!placementWarningShown && win && !win.isDestroyed()) {
+      placementWarningShown = true;
+      void dialog.showMessageBox(win, {
+        type: "warning",
+        message: "This position could not be saved",
+        detail:
+          "Jarvis can still move normally. The next launch may use its previous position. Check that the app's local settings folder is writable.",
+        buttons: ["OK"],
+      });
+    }
+  }
+}
+function place() {
+  if (!win || win.isDestroyed()) return;
+  const display =
+    screen.getAllDisplays().find((item) => item.id === displayId) ??
+    screen.getPrimaryDisplay();
+  displayId = display.id;
+  if (fullApp) {
+    if (windowChrome?.isMaximized()) windowChrome.fit();
+    else win.setBounds(fullAppBounds(display.workArea), false);
+    return;
+  }
+  const layout = nativeEnvelope(
+    display.workArea,
+    dock.edge,
+    dock.ratio,
+    widgetSize,
+  );
+  placement = {
+    ...layout,
+    dragging: !!drag?.moved,
+    resizing,
+    size: widgetSize,
+    workArea: display.workArea,
+  };
+  win.setBounds(layout.bounds, false);
+  win.webContents.send("widget:placement-changed", placement);
+}
+function setInteractive(value) {
+  // The full app is a normal window. Widget margin hit testing must never
+  // make its native draggable title bar or resize edges click-through.
+  if (fullApp || resizing) value = true;
+  if (!win || win.isDestroyed() || interactive === value) return;
+  interactive = value;
+  win.setIgnoreMouseEvents(!value, { forward: true });
+}
+function stopDrag() {
+  if (!dragTimer) return;
+  clearInterval(dragTimer);
+  dragTimer = undefined;
+  drag?.end();
+  drag=undefined;
+}
+function contextMenu() {
+  const items = EDGES.map((edge) => ({
+    label: edge[0].toUpperCase() + edge.slice(1),
+    type: "radio",
+    checked: dock.edge === edge,
+    click: () => {
+      dock = { edge, ratio: 0.5 };
+      place();
+      rememberDock();
+    },
+  }));
+  Menu.buildFromTemplate([
+    { label: "Dock to edge", submenu: items },
+    {
+      label: "Show options",
+      click: () => {
+        win.show();
+        win.focus();
+        win.webContents.send("widget:reveal");
+      },
+    },
+    { label: "Collapse", click: () => win.webContents.send("widget:dismiss") },
+    { type: "separator" },
+    { label: "Quit Jarvis", click: () => app.quit() },
+  ]).popup({ window: win });
+}
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on("second-instance", () => {
+    if (win) {
+      win.show();
+      win.focus();
+      win.webContents.send("widget:reveal");
+    }
+  });
+  app
+    .whenReady()
+    .then(async () => {
+      let saved = null;
+      try {
+        saved = readDockPreference(dockPreferenceFile);
+      } catch (error) {
+        console.warn("Could not read Jarvis position:", error.message);
+      }
+      const restored = restoreDock(
+        saved,
+        screen.getAllDisplays(),
+        screen.getPrimaryDisplay().id,
+      );
+      displayId = restored.displayId;
+      dock = { edge: restored.edge, ratio: restored.ratio };
+      widgetSize = restored.size ?? null;
+      const layout = nativeEnvelope(
+        screen.getAllDisplays().find((display) => display.id === displayId)
+          .workArea,
+        dock.edge,
+        dock.ratio,
+        widgetSize,
+      );
+      win = new BrowserWindow({
+        ...layout.bounds,
+        title: "Jarvis Widget",
+        icon: resolve(root, "public/jarvis.ico"),
+        frame: false,
+        transparent: true,
+        resizable: false,
+        maximizable: false,
+        hasShadow: false,
+        alwaysOnTop: true,
+        skipTaskbar: false,
+        show: false,
+        backgroundColor: "#00000000",
+        webPreferences: {
+          preload: resolve(root, "electron/preload.cjs"),
+          contextIsolation: true,
+          sandbox: true,
+          nodeIntegration: false,
+          webSecurity: true,
+          spellcheck: false,
+          backgroundThrottling: false,
+        },
+      });
+      win.on("hide",()=>win.webContents.setBackgroundThrottling(true));
+      win.on("show",()=>win.webContents.setBackgroundThrottling(false));
+      const executableDir=dirname(process.execPath);
+      const privateLauncher=resolve(executableDir,"../JarvisLauncher.exe");
+      const relaunch=app.isPackaged&&/^release-[A-F0-9]{24}$/i.test(basename(executableDir))&&existsSync(privateLauncher)?privateLauncher:process.execPath;
+      if(process.platform==="win32")win.setAppDetails({
+        appId:"com.jarvis.windows",appIconPath:app.isPackaged?process.execPath:resolve(root,"public/jarvis.ico"),appIconIndex:0,
+        relaunchDisplayName:"Jarvis",
+        relaunchCommand:app.isPackaged ? '"'+relaunch+'"' : '"'+process.execPath+'" "'+root+'"',
+      });
+      const ownerContents = win.webContents;
+      const isOwnerContents = contents =>
+        contents === ownerContents && !ownerContents.isDestroyed() && !!win && !win.isDestroyed();
+      const owns = event =>
+        isOwnerContents(event.sender) && event.senderFrame === ownerContents.mainFrame;
+      ipcMain.handle("app:open-web-link",async(event,value)=>{
+        const url=externalWebUrl(value);
+        if(!owns(event)||!url)throw new Error("Unsupported link.");
+        await shell.openExternal(url);
+      });
+      registerNotifications({ipcMain,Notification,win,owns,setInteractive,icon:resolve(root,"public/jarvis.ico")});
+      ipcMain.handle("panel:bookmarks", event => {
+        if (!owns(event) || !fullApp) throw Error("Open desktop Chat to see bookmarks.");
+        return readDanBookmarks();
+      });
+      const browserPanel=registerPanelBrowser({window:win,owns,allowed:()=>fullApp,profile:()=>ownerService.browserKey(),ipcMain,WebContentsView,session});
+      const artifacts=createArtifactStore();
+      protocol.handle("jarvis-artifact",request=>artifacts.serve(request));
+      const ownerService=registerOwnerService({ owns, userData, artifacts, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, sharedTab:browserPanel.sharedContext, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
+      windowChrome = createWindowChrome(
+        win,
+        () => screen.getDisplayMatching(win.getBounds()).workArea,
+        (maximized) => win.webContents.send("app:maximized", maximized),
+      );
+      if (process.platform === "win32")
+        installTitlebarDoubleClick(win, () => fullApp, windowChrome);
+      ipcMain.handle("widget:placement", (event) =>
+        owns(event) ? placement : null,
+      );
+      ipcMain.handle("widget:full-app", (event, value) => {
+        if (!owns(event) || typeof value !== "boolean")
+          throw new Error("Invalid window mode");
+        stopDrag();
+        resizing = false;
+        fullApp = value;
+        if(!value)browserPanel.hideAll();
+        if (!value) windowChrome.restore();
+        win.setResizable(value);
+        win.setMaximizable(value);
+        win.setTitle(
+          value ? "Jarvis" : "Jarvis Widget",
+        );
+        setInteractive(true);
+        win.setAlwaysOnTop(!value);
+        place();
+        win.focus();
+        return value;
+      });
+      let captionDrag;
+      ipcMain.on("app:title-drag",(event,phase)=>{
+        if(!owns(event)||!fullApp)return;
+        const cursor=screen.getCursorScreenPoint();
+        if(phase==="start"){
+          const bounds=win.getBounds();
+          captionDrag={fraction:(cursor.x-bounds.x)/bounds.width,y:cursor.y-bounds.y};
+        } else if(phase==="move"&&captionDrag){
+          windowChrome.restore();
+          win.setPosition(Math.round(cursor.x-win.getBounds().width*captionDrag.fraction),cursor.y-captionDrag.y,false);
+        } else captionDrag=undefined;
+      });
+      ipcMain.handle("app:window-action", (event, action) => {
+        if (!owns(event) || !fullApp) return false;
+        if (action === "minimize") win.minimize();
+        else if (action === "maximize") windowChrome.toggle();
+        else if (action === "close") win.close();
+        return win && !win.isDestroyed() ? windowChrome.isMaximized() : false;
+      });
+      ipcMain.on("app:menu", (event, name) => {
+        if (!owns(event) || !fullApp) return;
+        const menus = {
+          File: [
+            {
+              label: "Back to widget",
+              click: () => win.webContents.send("app:return-to-widget"),
+            },
+            { type: "separator" },
+            {
+              label: "Close window",
+              accelerator: "Alt+F4",
+              click: () => win.close(),
+            },
+          ],
+          Edit: [
+            { role: "undo" },
+            { role: "redo" },
+            { type: "separator" },
+            { role: "cut" },
+            { role: "copy" },
+            { role: "paste" },
+            { role: "selectAll" },
+          ],
+          View: [
+            {
+              label: windowChrome.isMaximized()
+                ? "Restore window"
+                : "Maximize window",
+              click: () => windowChrome.toggle(),
+            },
+          ],
+          Help: [
+            {
+              label: "About Jarvis",
+              click: () =>
+                dialog.showMessageBox(win, {
+                  type: "info",
+                  title: "Jarvis for Windows",
+                  message: "Jarvis for Windows",
+                  detail:
+                    "Jarvis for Windows · Desktop and floating widget. Sign in to use your shared conversation, notes and tasks.",
+                  buttons: ["Close"],
+                }),
+            },
+          ],
+        };
+        if (Object.hasOwn(menus, name))
+          Menu.buildFromTemplate(menus[name]).popup({ window: win });
+      });
+      ipcMain.on("widget:interactive", (event, value) => {
+        if (owns(event) && typeof value === "boolean" && !dragTimer)
+          setInteractive(value);
+      });
+      ipcMain.on("widget:menu", (event) => {
+        if (owns(event)) contextMenu();
+      });
+      ipcMain.on("widget:drag-start", (event) => {
+        if (!owns(event) || dragTimer || fullApp || resizing) return;
+        setInteractive(true);
+        drag=orbDrag(screen.getCursorScreenPoint(),point=>{
+          const display = screen.getDisplayNearestPoint(point);
+          displayId = display.id;
+          dock = nearestDock(point, display.workArea);
+          place();
+        },()=>{place();rememberDock();});
+        dragTimer=setInterval(()=>drag?.sample(screen.getCursorScreenPoint()),16);
+      });
+      ipcMain.on("widget:drag-end", (event) => {
+        if (!owns(event))return;
+        if(drag?.moved)drag.sample(screen.getCursorScreenPoint());
+        stopDrag();
+      });
+      ipcMain.on("widget:resize", (event, size, active) => {
+        if (
+          !owns(event) ||
+          fullApp ||
+          dragTimer ||
+          typeof active !== "boolean" ||
+          !validWidgetSize(size)
+        )
+          return;
+        const area =
+          screen.getAllDisplays().find((display) => display.id === displayId)
+            ?.workArea ?? screen.getPrimaryDisplay().workArea;
+        // A tall panel may have been lifted above its resting anchor. Start
+        // resizing from the visible header so shrinking never drags it down.
+        if (
+          active &&
+          !resizing &&
+          placement &&
+          ["left", "right"].includes(dock.edge)
+        ) {
+          const frame = widgetLayout(
+            placement.bounds,
+            placement.anchor,
+            placement.side,
+            "open",
+            dock.edge,
+            size.height - 64,
+            size.width,
+          );
+          dock.ratio =
+            (placement.bounds.y + frame.y + 32 - area.y) / area.height;
+        }
+        widgetSize = {
+          width: Math.round(
+            Math.min(Math.max(360, size.width), area.width - 16),
+          ),
+          height: Math.round(
+            Math.min(Math.max(320, size.height), area.height - 16),
+          ),
+        };
+        resizing = active;
+        setInteractive(true);
+        place();
+        if (!active) rememberDock();
+      });
+      win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      win.webContents.on("will-frame-navigate",event=>{
+        if(!event.isMainFrame && !artifacts.has(event.url))event.preventDefault();
+      });
+      win.webContents.on("will-navigate", (event) => event.preventDefault());
+      win.webContents.on("will-attach-webview", (event) =>
+        event.preventDefault(),
+      );
+      const ownsMedia=(contents,permission,details)=>
+        isOwnerContents(contents) && permission==="media" && details.isMainFrame===true &&
+        details.requestingUrl===ownerContents.getURL();
+      win.webContents.session.setDisplayMediaRequestHandler((request,done)=>{
+        if(!isOwnerContents(ownerContents)||request.frame!==ownerContents.mainFrame||!request.videoRequested||request.audioRequested)return done({});
+        const video=ownerService.takeDisplay();
+        done(video?{video}:{});
+      });
+      const allowedDisplay=(contents,permission,details)=>
+        permission==="display-capture"&&isOwnerContents(contents)&&details.isMainFrame===true&&ownerService.canShare();
+      const allowedMedia=type=>type==="video"?ownerService.canUseCamera():type==="audio"&&ownerService.canUseMicrophone();
+      for(const event of ["lock-screen","suspend"]){
+        powerMonitor.on(event,ownerService.stopMedia);
+        win.once("closed",()=>powerMonitor.off(event,ownerService.stopMedia));
+      }
+      win.webContents.session.setPermissionRequestHandler((contents,permission,callback,details)=>{
+        callback(allowedDisplay(contents,permission,details)||ownsMedia(contents,permission,details) && details.mediaTypes?.length===1 && allowedMedia(details.mediaTypes[0]));
+      });
+      win.webContents.session.setPermissionCheckHandler((contents,permission,_origin,details)=>
+        allowedDisplay(contents,permission,details)||ownsMedia(contents,permission,details) && allowedMedia(details.mediaType));
+      win.webContents.on("render-process-gone",ownerService.close);
+      win.once("closed",ownerService.close);
+      win.webContents.session.webRequest.onBeforeRequest(
+        (details, callback) => {
+          const url = new URL(details.url);
+          const local = artifacts.has(details.url) ||
+            ["file:", "devtools:"].includes(url.protocol) ||
+            (development &&
+              ["http:", "ws:"].includes(url.protocol) &&
+              url.hostname === "127.0.0.1" &&
+              url.port === "5178");
+          callback({ cancel: !local });
+        },
+      );
+      win.on("blur", () => {
+        stopDrag();
+        if (resizing) {
+          resizing = false;
+          place();
+          rememberDock();
+        }
+      });
+      guardExit(win, dialog);
+      let tray,quitting=false;
+      const reveal=()=>{win.show();win.focus();};
+      app.on("before-quit",()=>{quitting=true;});
+      ipcMain.on("app:background-alerts",(event,value)=>{
+        if(!owns(event))return;
+        if(value===true&&!tray){
+          tray=new Tray(resolve(root,"public/jarvis.ico"));
+          tray.setToolTip("Jarvis");
+          tray.on("click",reveal);
+          tray.setContextMenu(Menu.buildFromTemplate([
+            {label:"Open Jarvis",click:reveal},
+            {label:"Quit Jarvis and stop alerts",click:()=>app.quit()}
+          ]));
+        }else if(value===false&&tray){
+          if(!win.isVisible())reveal();
+          tray.destroy();tray=undefined;
+        }
+      });
+      win.on("close", (event) => {
+        if(tray&&!quitting){
+          event.preventDefault();
+          ownerService.stopMedia();
+          win.hide();
+        }
+        quitting=false;
+        stopDrag();
+        rememberDock();
+      });
+      win.on("session-end", rememberDock);
+      win.on("closed", () => {
+        clearInterval(dragTimer);
+        win = undefined;
+      });
+      screen.on("display-removed", () => place());
+      screen.on("display-metrics-changed", () => place());
+      place();
+      if (development) await win.loadURL("http://127.0.0.1:5178/?native=1");
+      else
+        await win.loadFile(resolve(root, "dist/index.html"), {
+          query: { native: "1" },
+        });
+      win.showInactive();
+      globalShortcut.register("CommandOrControl+Alt+J", () => {
+        setInteractive(true);
+        win.show();
+        win.focus();
+        win.webContents.send("widget:reveal");
+      });
+    })
+    .catch((error) => {
+      console.error("Could not start Jarvis widget:", error.message);
+      app.quit();
+    });
+  app.on("will-quit", () => {
+    clearInterval(dragTimer);
+    globalShortcut.unregisterAll();
+  });
+  app.on("window-all-closed", () => app.quit());
+}

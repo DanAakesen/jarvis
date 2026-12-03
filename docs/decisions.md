@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 3 December 2026 — One Windows app with an embedded browser
+
+One standalone Electron application in `apps/windows` owns the desktop and floating widget. Dan chose one ongoing conversation, click activation, a separate embedded browsing session, the shared Microsoft registration, and shared iPhone Appearance. The PC bridge remains independent.
+
 ### 2026-12-03 · Use the Codex subscription for image generation
 
 Dan selected a single subscription-backed image route. GPT-6 Luna handles image prompts and bounded tasks. GPT-6.1 Terra continues to handle ordinary Chat and interprets screenshots. GPT-6.2 Sol handles research and is the default coding worker. GPT-6.2 Astra is an explicit per-task coding choice. Voice keeps its realtime model. A failed image request reports the failure and never triggers a separately billed generation.

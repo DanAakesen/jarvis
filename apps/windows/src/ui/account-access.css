@@ -1,0 +1,7 @@
+.account-access {display:flex; flex:1; min-height:0; flex-direction:column; align-items:center; justify-content:safe center; overflow:auto; text-align:center; padding:18px; gap:14px}
+.account-access img {object-fit:contain;border-radius:50%}
+.panel-shell .account-access img {display:none}
+.account-access h2,.account-access p {margin:0;max-width:36ch}
+.account-access p {line-height:1.55;color:var(--muted)}
+.account-access button {margin:4px;flex:none}
+.account-devices {display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:16px}

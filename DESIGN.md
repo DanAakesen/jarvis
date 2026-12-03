@@ -71,3 +71,9 @@ Use native Schedule, Notes and Tasks tabs, each with two filters and the Voice o
 ## Acceptance
 
 Source and simulator results do not establish [device acceptance](PLAN.md#next-steps-and-blockers).
+
+## Windows app
+
+In the Chat browser pane, place Dan’s bookmarks bar below the address field. Folders and All bookmarks expand above the webpage. Selecting a bookmark opens it in the current embedded tab.
+
+Click the docked orb to open Chat. Orb only and Mini bar share the centered header, staggered icon motion and a temporary accent trace. Dragging keeps the current view. The desktop adds a collapsible navigation rail, quick actions and a split, tabbed Chat panel. Both views share inline Notes and Tasks, the composer, live orb, neural pulses and owner Appearance. Reduced motion keeps static state cues.

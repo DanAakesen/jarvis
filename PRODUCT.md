@@ -121,3 +121,7 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 - **Ask for a device test after delivery.** State the build and exactly what to test in daily-core order. Do not ask for a retest during an in-flight fix. Lead with the answer and keep replies short; put a legend on diagrams.
 
 [Dated rule sources](docs/decisions.md#standing-rules) · [Architecture](docs/architecture.md) · [Design](DESIGN.md).
+
+## Windows app
+
+The Windows desktop and floating widget share one ongoing conversation with iPhone. The widget offers quick Chat, Notes and Tasks. The desktop exposes the wider owner experience, including Settings, Activity, inline results and an isolated tabbed browser. Proactive activity belongs in Chat and Settings.

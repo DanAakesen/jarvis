@@ -184,3 +184,7 @@ Normal Chat and Voice use PI. The [legacy hosted agent](../agents/jarvis/README.
 For production symptoms, use the [runbook](runbook.md#triage).
 
 Proactive X search requires a server-side `JARVIS_X_BEARER_TOKEN`, the X source switch and a root Vault note `X watchlist.md` with a public `query:` line. Only that query goes to X. Admitted reviews request up to ten posts; the process can reuse results or failures for the same query for an hour. Polling does not fetch from X. Reads may incur provider charges.
+
+## Windows app
+
+Run `npm ci`, `npm run setup:electron`, `npm test` and `npm run package:windows` inside `apps/windows`. See the [Windows run instructions](../apps/windows/README.md). Browser previews use fixtures. Native builds use the live owner API. Verify owner reads separately from edits and device acceptance.

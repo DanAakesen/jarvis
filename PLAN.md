@@ -97,3 +97,7 @@ Use the table for active numbered work. `Complete` means task delivery, not phys
 | --- | --- | --- | --- | --- | --- |
 
 [Plan status](.github/workflows/plan-status.yml) reconciles only numbered rows. On a plan push or manual run it creates issues for new IDs and resolves `Depends on` by issue title against **all** GitHub issues, including closed ones. Never reuse an ID. Keep the Issue/Status columns and issue checklist links to [Development workflow](docs/agent-context.md#development-workflow), [Start a task](docs/agent-context.md#start-a-task) and [Finish a task](docs/agent-context.md#finish-a-task) intact.
+
+## Windows app
+
+Windows implements the live widget and desktop in `apps/windows`. The [parity inventory](apps/windows/desktop-parity.md) tracks the iPhone scope. Windows sign-in survived a restart. Production reads and navigation passed on 2 December. Backend release `0b81f3ed2` negotiated Windows origin. The portable package passed signed-in read checks and simulated media tests. Remaining acceptance includes real cross-device writes, hosted decisions, spoken Voice, physical capture and notification delivery. Cold notifications and iPhone-only hardware integrations remain open.

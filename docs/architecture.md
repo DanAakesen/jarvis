@@ -247,3 +247,9 @@ Foreground PI tracks input, cached input and output separately; background reser
 - **Model decides; code proves facts.** No new approval or confirmation gates for PI except delete. That product rule does not remove sign-in, owner identity, data provenance or safe delivery checks. An accepted request or APNs send is not proof of the final outcome.
 - **Unknown outcomes stay unknown.** Use actual receipts and require a readback before recommending a retry of a potentially committed action.
 - **Qualify the exact tree.** Merge through a PR with independent review and green checks for its current head on current `main`; the PR author may merge after those checks. See [merge and release](agent-context.md#merge-and-release).
+
+## Windows app
+
+Electron main owns the encrypted Windows session, API transport, streaming, media permissions and isolated browser views. A sandboxed preload exposes domain operations. Windows shares the web/iOS Microsoft registration with a distinct localhost path `/jarvis-windows`. The owner API stores shared Appearance, preferences and draft revisions. Workspace registration binds each Chat or Voice turn to its Windows client and originating tab. Desktop placement remains local.
+
+On Windows, Chat tabs render in an Electron view within the right pane. The pane reads bookmarks from the local Chrome profile named Dan when the tab view opens and when Jarvis regains focus. Website sign-ins are established inside Jarvis. The signed-in Jarvis account uses a persistent browser partition that survives app restarts.
