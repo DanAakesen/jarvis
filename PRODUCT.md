@@ -33,12 +33,16 @@ Dan, 21 November 2026 (excerpt; tracked in [#2012](https://github.com/DanAakesen
 
 ### Tools
 
+- Generate images in Chat and Voice using Dan’s Codex subscription. Report failures directly and preserve the private image in the originating conversation when generation succeeds.
+
 - Dan can inspect Foundry agents and model deployments, edit instructions or an agent model in a new version, and select the serving version from Chat or Voice. Preserve the protected backend tool contract.
 - Ordinary Chat and Voice use PI. `find_tools` and `call_tool` reach Jarvis tools and `gh_`/`az_` operations through the same MCP connection. Native harness work runs in Foundry; durable code changes use Factory workers. GPT-Live handles voice, not a second tool engine.
 - Discover daily-core tools on the first search in Danish or English. Distinguish empty, stale, partial and unavailable data. Preserve paging and receipts; report a write only with evidence.
 - Use model judgement for routing and answers. Keep deterministic checks where the exact result matters: access boundaries, identity, persistence, idempotency and receipts. The PI approval exception is DELETE; do not create an app-wide policy change from that product rule.
 
 ### Software Factory — task view
+
+Use GPT-6.2 Sol by default for new coding tasks. Dan can explicitly select GPT-6.2 Astra for an individual task, including from Chat or Voice.
 
 Show actual issues, PRs, worker state and releases, and surface what needs Dan's attention. From Chat or Voice, Dan can ask about the project, start work in an identified project, and follow or steer an existing worker. A coding change is not delivered just because a worker stopped: show the real PR/check/release state.
 

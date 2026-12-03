@@ -779,7 +779,7 @@ public enum JarvisSettingsLogic {
 
     public static func validateSettingsPatch(_ patch: JarvisSettingsPatch) throws {
         guard !patch.areas.isEmpty else { throw JarvisSettingsClientError.invalidRequest }
-        let roles: Set<String> = ["chat", "vision", "research", "voice", "embedding", "codex", "copilot"]
+        let roles: Set<String> = ["chat", "vision", "research", "image", "voice", "embedding", "codex", "copilot"]
         let reasoning: [String] = ["none", "minimal", "low", "medium", "high", "xhigh"]
         for (area, fields) in patch.areas {
             guard !fields.isEmpty else { throw JarvisSettingsClientError.invalidRequest }

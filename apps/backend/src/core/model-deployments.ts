@@ -4,7 +4,7 @@ import type { SettingsStore } from './settings.js';
 import { isPiCall } from './pi-authority.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
-import type { ModelCatalogueReader } from './model-catalog.js';
+import { routineModel, type ModelCatalogueReader } from './model-catalog.js';
 
 const armScope = 'https://management.azure.com/.default';
 const apiVersion = '2024-10-01';
@@ -159,7 +159,7 @@ function requireUnusedDeployment(
   }
   const deployment = catalogue.deployments.find((candidate) => candidate.name === name);
   if (!deployment) throw new ModelDeploymentError(404, 'Foundry model deployment not found.');
-  if (Object.values(settings.roles).some((role) => role.model === name)) {
+  if (name === routineModel || (['chat', 'vision', 'voice', 'embedding'] as const).some((role) => settings.roles[role].model === name)) {
     throw new ModelDeploymentError(409, 'This deployment is selected by a model role and cannot be deleted.');
   }
   return deployment;

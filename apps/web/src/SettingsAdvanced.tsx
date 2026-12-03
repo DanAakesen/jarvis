@@ -7,7 +7,7 @@ import { CollapsibleSection } from './CollapsibleSection';
 import { Loader } from './Loader';
 import {
   bounds, capabilityLabels, effortLabels, effortsFor, modelRoles, researchDepths, roleLabels,
-  type MemorySettings, type ModelCatalogue, type ModelRole, type ResearchSettings, type RoleOptions, type RoleSettings,
+  type AvailableRoles, type RoleSetting, type MemorySettings, type ModelCatalogue, type ModelRole, type ResearchSettings, type RoleOptions, type RoleSettings,
   type TimeoutSettings,
 } from './settings-advanced-data';
 
@@ -62,7 +62,7 @@ const keepEnterInside = (event: KeyboardEvent) => { if (event.key === 'Enter') e
 
 /** Models per role, with reasoning limited to what each model supports, and the Foundry deployments behind them. */
 export function ModelsSection({ roles, options, onChange, disabled, backendUrl, getAccessToken }: {
-  roles: RoleSettings; options: Record<ModelRole, RoleOptions>; onChange: (role: ModelRole, value: RoleSettings[ModelRole]) => void;
+  roles: RoleSettings; options: AvailableRoles<RoleOptions>; onChange: (role: ModelRole, value: RoleSetting) => void;
   disabled: boolean; backendUrl: string | null; getAccessToken: () => Promise<string>;
 }) {
   const [catalogue, setCatalogue] = useState<ModelCatalogue | null>(null);
@@ -94,16 +94,20 @@ export function ModelsSection({ roles, options, onChange, disabled, backendUrl, 
 
   const capabilitiesFor = (model: string) => catalogue?.deployments.find((deployment) => deployment.model === model || deployment.name === model)?.capabilities ?? [];
   const deploymentCount = catalogue?.deployments.length ?? 0;
-  const summary = `${modelRoles.length} roles${catalogue ? ` · ${deploymentCount} ${deploymentCount === 1 ? 'deployment' : 'deployments'}` : ''}`;
+  const availableRoles = modelRoles.flatMap(role => {
+    const current = roles[role];
+    const choices = options[role];
+    return current && choices ? [{ role, current, choices }] : [];
+  });
+  const summary = `${availableRoles.length} roles${catalogue ? ` · ${deploymentCount} ${deploymentCount === 1 ? 'deployment' : 'deployments'}` : ''}`;
 
   return (
     <CollapsibleSection storageKey="settings.models" headingId="models-settings-heading" title="Models" summary={summary}>
       <ul className="role-list">
-        {modelRoles.map((role) => {
-          const current = roles[role];
+        {availableRoles.map(({ role, current, choices }) => {
           const efforts = effortsFor(options, role, current.model);
           const agentRole = role === 'codex' || role === 'copilot';
-          const models = options[role].models.includes(current.model) ? options[role].models : [current.model, ...options[role].models];
+          const models = choices.models.includes(current.model) ? choices.models : [current.model, ...choices.models];
           return (
             <li key={role} className="role-row">
               <span className="role-name">{roleLabels[role].label}</span>
@@ -113,14 +117,14 @@ export function ModelsSection({ roles, options, onChange, disabled, backendUrl, 
                   onChange={(event) => {
                     const model = event.target.value;
                     const allowed = effortsFor(options, role, model);
-                    onChange(role, { model, reasoningEffort: (allowed.includes(current.reasoningEffort) ? current.reasoningEffort : allowed[0]) as RoleSettings[ModelRole]['reasoningEffort'] });
+                    onChange(role, { model, reasoningEffort: (allowed.includes(current.reasoningEffort) ? current.reasoningEffort : allowed[0]) as RoleSetting['reasoningEffort'] });
                   }}>
                   {models.map((model) => <option key={model} value={model}>{model === 'default' ? 'Provider default' : model}</option>)}
                 </select>
                 <label className="visually-hidden" htmlFor={`role-${role}-effort`}>{roleLabels[role].label} reasoning</label>
                 <select id={`role-${role}-effort`} value={current.reasoningEffort} disabled={disabled || efforts.length < 2}
                   title={efforts.length < 2 ? 'This model has no reasoning levels' : undefined}
-                  onChange={(event) => onChange(role, { ...current, reasoningEffort: event.target.value as RoleSettings[ModelRole]['reasoningEffort'] })}>
+                  onChange={(event) => onChange(role, { ...current, reasoningEffort: event.target.value as RoleSetting['reasoningEffort'] })}>
                   {efforts.map((effort) => <option key={effort} value={effort}>{agentRole && effort === 'none' ? 'Provider default' : effortLabels[effort] ?? effort}</option>)}
                 </select>
               </span>

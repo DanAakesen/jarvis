@@ -1,7 +1,7 @@
 import { canTransitionTask, type TaskState } from '../../../factory/task-lifecycle.js';
 import { ProjectConflictError, type CreateProject, type Project, type ProjectStore, type UpdateProject } from '../../../factory/projects.js';
 import type {
-  CreateTaskInput, RecordTaskEventInput, TaskControlCommand, TaskController, TaskControlResult, TaskDetail, TaskEventHub, TaskEventMessage,
+  CreateTaskInput, IssueWorkerChoice, RecordTaskEventInput, TaskControlCommand, TaskController, TaskControlResult, TaskDetail, TaskEventHub, TaskEventMessage,
   TaskEventRecord, TaskListFilters, TaskRecord, TaskStore, TaskTransitionResult, TaskUsageRecord,
 } from '../../../factory/task-store.js';
 import type { ReleaseGraphReader, ReleaseViewRecords, ReleaseViewStore } from '../../../factory/release-view.js';
@@ -73,6 +73,7 @@ export function createFakeTaskStore(options: { readonly projects: ProjectStore; 
   const events = new Map<string, TaskEventRecord[]>();
   const usage = new Map<string, TaskUsageRecord[]>();
   const origins = new Map<string, string>();
+  const workers = new Map<string, IssueWorkerChoice>();
   let nextTask = 100;
   let nextEvent = 1_000;
   let clock = Date.parse(timestamps.late);
@@ -108,6 +109,14 @@ export function createFakeTaskStore(options: { readonly projects: ProjectStore; 
   const store: FakeTaskStore = {
     tasks,
     events,
+    async rememberIssueWorker(repository, issueNumber, worker) {
+      const key = `${repository.toLowerCase()}#${issueNumber}`;
+      if (!workers.has(key)) workers.set(key, worker);
+    },
+    async getIssueWorker(repository, issueNumber, projectId) {
+      if ([...tasks.values()].some(task => task.projectId === projectId && task.issueNumber === issueNumber)) return null;
+      return workers.get(`${repository.toLowerCase()}#${issueNumber}`) ?? null;
+    },
     async rememberIssueOrigin(repository, issueNumber, messageId) {
       const key = `${repository.toLowerCase()}#${issueNumber}`;
       if (!origins.has(key)) origins.set(key, messageId);

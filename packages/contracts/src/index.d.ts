@@ -191,7 +191,7 @@ export interface PresenceState {
 export const presenceUpdateSchema: Readonly<Record<string, unknown>>;
 export const presenceStateSchema: Readonly<Record<string, unknown>>;
 export function isPresenceState(value: unknown): value is PresenceState;
-export const modelRoles: readonly ['chat', 'vision', 'research', 'voice', 'embedding', 'codex', 'copilot'];
+export const modelRoles: readonly ['chat', 'vision', 'research', 'image', 'voice', 'embedding', 'codex', 'copilot'];
 export type ModelRole = typeof modelRoles[number];
 export const reasoningEfforts: readonly ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 export type ReasoningEffort = typeof reasoningEfforts[number];

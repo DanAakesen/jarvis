@@ -7,7 +7,9 @@ import {
  * Settings for models per role, research, memory and retrieval, and timeouts (P9-13, #507). Roles are
  * the source of truth on the backend; when a backend sends them, they replace the older per-area model choices.
  */
-export type RoleSettings = Record<ModelRole, { model: string; reasoningEffort: ReasoningEffort }>;
+export type AvailableRoles<T> = Record<Exclude<ModelRole, 'image'>, T> & { image?: T };
+export interface RoleSetting { model: string; reasoningEffort: ReasoningEffort }
+export type RoleSettings = AvailableRoles<RoleSetting>;
 export interface RoleOptions { models: string[]; reasoningEffortsByModel: Record<string, string[]> }
 export type { MemorySettings, ModelCatalogue, ModelRole, ResearchSettings, TimeoutSettings };
 export { modelRoles, researchDepths };
@@ -16,6 +18,7 @@ export const roleLabels: Record<ModelRole, { label: string }> = {
   chat: { label: 'Chat' },
   vision: { label: 'Vision' },
   research: { label: 'Research' },
+  image: { label: 'Image prompts' },
   voice: { label: 'Voice' },
   embedding: { label: 'Embeddings' },
   codex: { label: 'Codex' },
@@ -43,14 +46,15 @@ const within = (value: unknown, range: { minimum: number; maximum: number }, int
   (!integer || Number.isInteger(value));
 
 export function isRoleSettings(value: unknown): value is RoleSettings {
-  return isObject(value) && modelRoles.every((role) => isObject(value[role]) &&
+  return isObject(value) && modelRoles.every((role) => (role === 'image' && value[role] === undefined) || (isObject(value[role]) &&
     typeof (value[role] as Record<string, unknown>).model === 'string' &&
-    typeof (value[role] as Record<string, unknown>).reasoningEffort === 'string');
+    typeof (value[role] as Record<string, unknown>).reasoningEffort === 'string'));
 }
 
-export function isRoleOptions(value: unknown): value is Record<ModelRole, RoleOptions> {
+export function isRoleOptions(value: unknown): value is AvailableRoles<RoleOptions> {
   return isObject(value) && modelRoles.every((role) => {
     const entry = value[role];
+    if (role === 'image' && entry === undefined) return true;
     return isObject(entry) && Array.isArray(entry.models) && entry.models.every((model) => typeof model === 'string') &&
       isObject(entry.reasoningEffortsByModel);
   });
@@ -82,7 +86,7 @@ export function advancedProblems(settings: {
 }
 
 /** Reasoning levels the chosen model supports; a model without reasoning offers only None. */
-export function effortsFor(options: Record<ModelRole, RoleOptions>, role: ModelRole, model: string): string[] {
+export function effortsFor(options: AvailableRoles<RoleOptions>, role: ModelRole, model: string): string[] {
   const efforts = options[role]?.reasoningEffortsByModel[model];
   return Array.isArray(efforts) && efforts.length ? efforts : ['none'];
 }

@@ -98,8 +98,8 @@ param vaultMirrorMaxChanged int = 25
 @maxValue(10)
 param vaultMirrorMaxDeletes int = 3
 
-@description('A ChatGPT-supported model for Codex hosted-runner tools.')
-param codexToolModel string = 'gpt-5.5'
+@description('The Codex orchestration model for research requests without a Settings role selection.')
+param codexToolModel string = 'gpt-6.2-sol'
 
 @description('Turns on the event-driven proactive path (#1858): queue, rules, GPT-6.1 Terra reasoning and three interrupt tiers. Off by default; the 07:00 and 18:00 checks run either way.')
 param proactiveEventsEnabled bool = false
@@ -518,31 +518,11 @@ resource backendFoundryUserAssignment 'Microsoft.Authorization/roleAssignments@2
 
 // Foundry allows one operation at a time per account: create the project first,
 // then each model deployment in turn (the first deploy failed with RequestConflict).
-resource gpt56LunaDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
-  parent: foundryAccount
-  name: 'gpt-5.6-luna'
-  dependsOn: [
-    foundryProject
-  ]
-  sku: {
-    name: 'GlobalStandard'
-    // Global Standard bills per token; capacity is only the rate limit (1 = 1K TPM, too low for one chat turn with tools, L91).
-    capacity: 100
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-5.6-luna'
-      version: '2026-07-09'
-    }
-  }
-}
-
 resource gptLive1Deployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
   name: 'gpt-live-1'
   dependsOn: [
-    gpt56LunaDeployment
+    foundryProject
   ]
   sku: {
     name: 'GlobalStandard'
@@ -596,7 +576,7 @@ resource memoryEmbeddingLargeDeployment 'Microsoft.CognitiveServices/accounts/de
   }
 }
 
-// Continuous screen and camera vision (Dan's choice, 6 October): cheapest capable vision model.
+// Current Luna deployment for bounded work.
 resource gpt6LunaVisionDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
   name: 'gpt-6-luna'
@@ -616,14 +596,10 @@ resource gpt6LunaVisionDeployment 'Microsoft.CognitiveServices/accounts/deployme
   }
 }
 
-// Dan's choice, 10 October: stronger models for research and Codex. Deployed one at a
-// time like the others (Foundry allows one operation per account). Capacity was 50 like gpt-6-luna and is
-// 150 since 23 October (#1232): the live acceptance run sends over 50K input tokens in one minute to the
-// Chat model and throttled itself with rate_limit_exceeded. Global Standard bills per token, so capacity is
-// only the rate limit.
-resource gpt6AstraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+// Serialize the model deployments. Global Standard capacity limits throughput.
+resource gpt62AstraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
-  name: 'gpt-6-astra'
+  name: 'gpt-6.2-astra'
   dependsOn: [
     gpt6LunaVisionDeployment
   ]
@@ -634,17 +610,17 @@ resource gpt6AstraDeployment 'Microsoft.CognitiveServices/accounts/deployments@2
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-6-astra'
-      version: '2026-09-03'
+      name: 'gpt-6.2-astra'
+      version: '2026-11-17'
     }
   }
 }
 
-resource gpt61SolDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
+resource gpt62SolDeployment 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = {
   parent: foundryAccount
-  name: 'gpt-6.1-sol'
+  name: 'gpt-6.2-sol'
   dependsOn: [
-    gpt6AstraDeployment
+    gpt62AstraDeployment
   ]
   sku: {
     name: 'GlobalStandard'
@@ -653,8 +629,8 @@ resource gpt61SolDeployment 'Microsoft.CognitiveServices/accounts/deployments@20
   properties: {
     model: {
       format: 'OpenAI'
-      name: 'gpt-6.1-sol'
-      version: '2026-09-29'
+      name: 'gpt-6.2-sol'
+      version: '2026-11-17'
     }
   }
 }
@@ -665,7 +641,7 @@ resource gpt61TerraChatDeployment 'Microsoft.CognitiveServices/accounts/deployme
   parent: foundryAccount
   name: 'gpt-6.1-terra'
   dependsOn: [
-    gpt61SolDeployment
+    gpt62SolDeployment
   ]
   sku: {
     name: 'GlobalStandard'

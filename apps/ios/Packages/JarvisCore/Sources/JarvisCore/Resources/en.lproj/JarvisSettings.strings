@@ -170,6 +170,7 @@
 "settings.role.chat" = "Chat";
 "settings.role.vision" = "Vision";
 "settings.role.research" = "Research";
+"settings.role.image" = "Image prompts";
 "settings.role.voice" = "Voice";
 "settings.role.embedding" = "Embedding";
 "settings.role.codex" = "Codex";

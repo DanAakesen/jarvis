@@ -437,6 +437,22 @@ export function createTaskStore(
   eventArchive?: TaskEventArchive,
 ): TaskStore {
   return {
+    async rememberIssueWorker(repository, issueNumber, worker) {
+      await pool.request().input('repository', sql.NVarChar(140), repository.toLowerCase())
+        .input('issue', sql.Int, issueNumber).input('agent', sql.NVarChar(20), worker.agent)
+        .input('model', sql.NVarChar(100), worker.model ?? null).input('reasoning', sql.NVarChar(32), worker.reasoning ?? null)
+        .query(`INSERT dbo.factory_issue_workers (repository, issue_number, agent, model, reasoning)
+          SELECT @repository, @issue, @agent, @model, @reasoning WHERE NOT EXISTS (
+            SELECT 1 FROM dbo.factory_issue_workers WITH (UPDLOCK, HOLDLOCK) WHERE repository = @repository AND issue_number = @issue);`);
+    },
+    async getIssueWorker(repository, issueNumber, projectId) {
+      const { recordset } = await pool.request().input('repository', sql.NVarChar(140), repository.toLowerCase())
+        .input('projectId', sql.BigInt, BigInt(projectId)).input('issue', sql.Int, issueNumber).query<{ agent: TaskRecord['agent']; model: string | null; reasoning: string | null }>(
+          `SELECT agent, model, reasoning FROM dbo.factory_issue_workers WHERE repository = @repository AND issue_number = @issue
+           AND NOT EXISTS (SELECT 1 FROM dbo.tasks WHERE project_id = @projectId AND issue_number = @issue);`);
+      const row = recordset[0];
+      return row ? { agent: row.agent, ...(row.model ? { model: row.model } : {}), ...(row.reasoning ? { reasoning: row.reasoning } : {}) } : null;
+    },
     async rememberIssueOrigin(repository, issueNumber, messageId) {
       await pool.request().input('repository', sql.NVarChar(140), repository.toLowerCase())
         .input('issue', sql.Int, issueNumber).input('messageId', sql.BigInt, BigInt(messageId))

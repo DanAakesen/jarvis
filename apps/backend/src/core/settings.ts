@@ -151,8 +151,8 @@ export const defaultSettings: Settings = {
     automaticCapture: true,
   },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
-  codex: { model: 'default', reasoning: 'default' },
-  copilot: { model: 'default' },
+  codex: { model: defaultRoleModels.codex, reasoning: 'default' },
+  copilot: { model: defaultRoleModels.copilot },
   roles: Object.fromEntries(modelRoles.map((role) => [role, {
     model: defaultRoleModels[role],
     reasoningEffort: 'none',
@@ -800,12 +800,6 @@ function isSettingsPatch(
 
 function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fallbackModelCatalogue()): Settings {
   const merged = structuredClone(defaultSettings);
-  // Prepare the new default without advertising an undeployed model. Preserve
-  // the previous chat default before provisioning or when ARM is unavailable.
-  const chatModels = modelsForRole(catalogue, 'chat');
-  if (!chatModels.includes(merged.roles.chat.model) && chatModels.includes('gpt-5.6-luna')) {
-    merged.roles.chat.model = 'gpt-5.6-luna';
-  }
   for (const area of Object.keys(settingKeys).filter((key) => key !== 'roles') as Exclude<keyof Settings, 'roles'>[]) {
     const values = stored[area];
     if (!values || typeof values !== 'object') continue;
@@ -837,13 +831,12 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
             : {};
     const saved = stored.roles?.[role];
     const model = saved?.model ?? legacy.model ?? merged.roles[role].model;
-    const supported = modelsForRole(catalogue, role).includes(model);
     const effort = saved?.reasoningEffort ?? legacy.reasoningEffort ?? 'none';
+    const supported = reasoningForModel(catalogue, role, model);
+    const knownEfforts = supported.length ? supported : reasoningEfforts;
     merged.roles[role] = {
-      model: supported ? model : merged.roles[role].model,
-      reasoningEffort: supported && isRoleModelSupported(catalogue, role, model, effort)
-        ? effort as ReasoningEffort
-        : 'none',
+      model,
+      reasoningEffort: (knownEfforts as readonly string[]).includes(effort) ? effort as ReasoningEffort : 'none',
     };
   }
   merged.jarvis = {
@@ -871,7 +864,9 @@ function parseStoredValues(
         if (persisted === undefined) continue;
         let value: unknown;
         try { value = JSON.parse(String(persisted)); } catch { continue; }
-        if (validSetting(area, key, value, catalogue)) (stored[area] ??= {})[key] = value;
+        const assignedModel = (area === 'jarvis' || area === 'codex' || area === 'copilot') && key === 'model' &&
+          typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value);
+        if (assignedModel || validSetting(area, key, value, catalogue)) (stored[area] ??= {})[key] = value;
       } else {
         const instructions: Record<string, string> = {};
         for (const [mode, nestedStoreKey] of Object.entries(storeKey as Record<string, string>)) {
@@ -894,7 +889,8 @@ function parseStoredValues(
     let effort: unknown;
     try { model = modelValue === undefined ? undefined : JSON.parse(String(modelValue)); } catch { /* Ignore invalid persisted values. */ }
     try { effort = effortValue === undefined ? undefined : JSON.parse(String(effortValue)); } catch { /* Ignore invalid persisted values. */ }
-    if (typeof model === 'string' && modelsForRole(catalogue, role).includes(model)) {
+    // A temporarily missing deployment must keep its assigned role until the owner changes it.
+    if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(model)) {
       (storedRoles[role] ??= {}).model = model;
     }
     if (typeof effort === 'string' && (reasoningEfforts as readonly string[]).includes(effort)) {
@@ -980,6 +976,19 @@ export function validateSettingsPatch(
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
   current: Settings = mergeSettings({}, catalogue),
 ): SettingsPatch | null {
+  // Older clients send "default" to reset a coding model. Resolve it before validating and persisting.
+  for (const role of ['codex', 'copilot'] as const) {
+    if (!isObject(value)) break;
+    const legacy = value[role];
+    if (isObject(legacy) && legacy.model === 'default') {
+      value = { ...value, [role]: { ...legacy, model: defaultRoleModels[role] } };
+    }
+    if (!isObject(value) || !isObject(value.roles)) continue;
+    const selected = value.roles[role];
+    if (isObject(selected) && selected.model === 'default') {
+      value = { ...value, roles: { ...value.roles, [role]: { ...selected, model: defaultRoleModels[role] } } };
+    }
+  }
   if (!isSettingsPatch(value, catalogue, current)) return null;
   const patch = withRoleSettings(value);
   if (patch.xWatchlist?.watches) {

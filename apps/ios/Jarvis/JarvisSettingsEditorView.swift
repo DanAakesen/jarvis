@@ -546,6 +546,7 @@ struct JarvisSettingsEditorView: View {
         case "chat": .roleChat
         case "vision": .roleVision
         case "research": .roleResearch
+        case "image": .roleImage
         case "voice": .roleVoice
         case "embedding": .roleEmbedding
         case "codex": .roleCodex

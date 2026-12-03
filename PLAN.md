@@ -14,6 +14,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 | Delivery | State |
 | --- | --- |
+| Model routing | Verify the subscription image result, production role settings, and retirement of the superseded deployments after cutover. |
 | TestFlight **159** | Apple [confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46745035223) on 1 December for the signed iPhone build with an embedded Watch companion. **Not accepted on device.** |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian tables, themes, Watch complications, iPhone Voice Thinking and windows, and Directions. Watch Voice testing is parked. |
 | Production | The [Deploy for #2148](https://github.com/DanAakesen/jarvis/actions/runs/46879476409) applied the backend and passed PI and deterministic readiness checks. It skipped live conversation acceptance. TestFlight 159 predates both [Windows routing changes](docs/architecture.md#chat-and-voice). |

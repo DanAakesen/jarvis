@@ -4,6 +4,8 @@ System map from source. See the [plan](../PLAN.md) for release status and the [o
 
 ## Stack overview
 
+Image generation sends the prompt to the hosted Codex runner with a single-use artifact upload key. The runner signs in with the Jarvis ChatGPT subscription login. The configured Codex model handles the prompt, and CLI 0.157.0’s image tool requests `gpt-image-2`. The backend validates the uploaded artifact receipt before delivering it to Chat or the voice workspace.
+
 | Component | Where it lives | Responsibility |
 | --- | --- | --- |
 | iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and push. Watch dictation POSTs over HTTPS with a scoped token or relays audio via the signed-in iPhone. The backend uses Azure Speech: 30 s to upload, 20 s to recognise. Watch allows 55 s direct; a phone retry starts fresh. |

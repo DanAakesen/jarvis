@@ -27,7 +27,7 @@ export interface FoundryApprovalModelOptions {
 }
 
 /**
- * The configured chat model at its lowest supported reasoning effort. A model that is not deployed for chat, or has no
+ * The selected model at its lowest supported reasoning effort. A model that is not deployed for chat, or has no
  * low-effort setting, is unavailable rather than guessed. Pricing is not required: the usage store records an unpriced
  * model as 'unverified', which the Usage view already shows honestly.
  */

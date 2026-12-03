@@ -63,7 +63,7 @@ import {
   normalizeFoundryProjectEndpoint,
 } from './voice/live-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
-import { createArmModelCatalogueReader, fallbackModelCatalogue } from './core/model-catalog.js';
+import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel } from './core/model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
 import { createArmModelDeploymentClient, createModelDeploymentWorkflow } from './core/model-deployments.js';
 import { createSleepModule } from './operations/sleep.js';
@@ -176,7 +176,6 @@ import { createAzureWatchTranscriber } from './voice/watch-transcription.js';
 import { createVoiceCredentialCache } from './voice/credential-cache.js';
 import { createWatchCredentialStore, WatchCredentials } from './auth/watch-credential.js';
 import { createAwayModeStore } from './database/away-mode-store.js';
-import { createOpenAIImageGenerator } from './core/openai-images.js';
 import { createImageGenerationModule } from './core/image-generation.js';
 import { WorkspaceArtifactStore } from './database/workspace-artifact-store.js';
 import { attachmentRetentionDays, ConversationAttachmentStore } from './database/conversation-attachment-store.js';
@@ -712,7 +711,7 @@ try {
           },
           selectModel: async () => {
             const catalogue = await modelCatalogue.read();
-            const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+            const selected = chooseApprovalModel(catalogue, routineModel);
             return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
@@ -786,7 +785,7 @@ try {
               },
               selectModel: async () => {
                 const catalogue = await modelCatalogue.read();
-                const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+                const selected = chooseApprovalModel(catalogue, routineModel);
                 return selected ? { ...selected, maxCompletionTokens: 2048 } : undefined;
               },
               recordUsage: async (usage) => {
@@ -1063,7 +1062,7 @@ try {
         },
         selectModel: async () => {
           const catalogue = await modelCatalogue.read();
-          return chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+          return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: (usage) => usageStore.recordFoundryUsage!(usage),
       }),
@@ -1137,14 +1136,10 @@ try {
     store: phoneSessionStore ?? null,
   });
   const browserAgentModule = browserAgent ? createBrowserAgentModule(browserAgent) : undefined;
-  const imageSecrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
-  const imageGenerationModule = workspaceArtifacts && imageSecrets
+  const imageGenerationModule = workspaceArtifacts && settingsStore && credential && config.foundryEndpoints && config.foundryRunnerAgentName
     ? createImageGenerationModule({
-      generator: createOpenAIImageGenerator({
-        model: config.imageModel,
-        getApiKey: async signal => (await imageSecrets.getSecret(config.openaiImageSecretName, { abortSignal: signal })).value,
-        logger,
-      }),
+      runner: clientFor(config.foundryRunnerAgentName),
+      selectModel: async () => (await readSettings(settingsStore, await modelCatalogue.read())).roles.image,
       artifacts: workspaceArtifacts,
       ...(workspaceItemsStore ? { workspaceItems: workspaceItemsStore } : {}),
     })
@@ -1328,7 +1323,7 @@ try {
           },
           selectModel: async () => {
             const catalogue = await modelCatalogue.read();
-            const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+            const selected = chooseApprovalModel(catalogue, routineModel);
             return selected ? { ...selected, maxCompletionTokens: Math.max(selected.maxCompletionTokens, 1024) } : undefined;
           },
           recordUsage: usage => usageStore.recordFoundryUsage!(usage),
@@ -1732,7 +1727,7 @@ try {
         },
         selectModel: async () => {
           const catalogue = await modelCatalogue.read();
-          const selected = chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+          const selected = chooseApprovalModel(catalogue, routineModel);
           return selected ? { ...selected, maxCompletionTokens: 4096 } : undefined;
         },
         recordUsage: async (usage) => { inboxUsage.push(usage); await usageStore.recordFoundryUsage!(usage); },
@@ -1885,7 +1880,7 @@ try {
         },
         selectModel: async () => {
           const catalogue = await modelCatalogue.read();
-          return chooseApprovalModel(catalogue, (await readSettings(settingsStore, catalogue)).roles.chat.model);
+          return chooseApprovalModel(catalogue, routineModel);
         },
         recordUsage: usage => usageStore.recordFoundryUsage!(usage),
       }),

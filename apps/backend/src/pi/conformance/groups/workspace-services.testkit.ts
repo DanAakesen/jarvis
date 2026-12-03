@@ -1,12 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { FoundryClientError, type CodexToolName, type CodexToolOptions, type InvocationAccepted, type InvocationSnapshot } from '../../../foundry/client.js';
-import type { ImageGenerator } from '../../../core/openai-images.js';
+import { FoundryClientError, type CodexToolName, type CodexToolRequest, type RequestOptions, type CodexToolOptions, type InvocationAccepted, type InvocationSnapshot } from '../../../foundry/client.js';
 import type { WebResearchClient } from '../../../core/web-research.js';
-import { tinyPng } from './workspace-stores.testkit.js';
+import { type InMemoryImageArtifacts, tinyPng } from './workspace-stores.testkit.js';
 
 /**
- * Stand-ins for everything the workspace tools reach outside the process: Open-Meteo, the Foundry runner that does web
- * research, and the OpenAI image API. None of them can open a socket. (Dan's open workspace tab is the core group's.)
+ * Stand-ins for everything the workspace tools reach outside the process: Open-Meteo, the Codex runner for web research and image generation.
+ * None of them can open a socket. (Dan's open workspace tab is the core group's.)
  */
 
 const escapeHtml = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -129,22 +128,28 @@ export function createFoundryStub(): FoundryStub {
   return { client: client as unknown as WebResearchClient, invocations };
 }
 
-// ---- OpenAI Images -----------------------------------------------------------------------------------------------------------
+// ---- Subscription image runner -----------------------------------------------------------------------------------------------
 
-export interface ImageGeneratorStub extends ImageGenerator {
-  /** Prompts it was asked to draw. */
-  readonly prompts: string[];
-}
-
-/** The paid image API, replaced: it returns a 1×1 PNG at once. */
-export function createImageGeneratorStub(): ImageGeneratorStub {
+export function createImageRunnerStub(artifacts: Pick<InMemoryImageArtifacts, 'upload'>) {
   const prompts: string[] = [];
+  const jobs = new Map<string, InvocationSnapshot>();
   return {
     prompts,
-    async generate(prompt, signal) {
-      signal.throwIfAborted();
-      prompts.push(prompt);
-      return { contentType: 'image/png', bytes: tinyPng };
+    async startCodexTool(request: CodexToolRequest, options?: RequestOptions): Promise<InvocationAccepted> {
+      const signal = options?.signal ?? new AbortController().signal;
+      const artifactId = await artifacts.upload(request.artifactUploadKey, 'image/png', tinyPng, signal);
+      prompts.push(request.task);
+      const accepted: InvocationAccepted = { invocationId: randomUUID(), sessionId: randomUUID(), status: 'queued', agent: 'codex' };
+      jobs.set(accepted.invocationId, { ...accepted, status: 'completed', startedAt: 0, finishedAt: 1, events: [], error: null,
+        result: { artifact_id: artifactId, content_type: 'image/png', size_bytes: tinyPng.length } });
+      return accepted;
     },
+    async status(id: string) {
+      const job = jobs.get(id);
+      if (!job) throw new Error('No such image job');
+      return job;
+    },
+    async cancel() {},
+    async deleteSession() {},
   };
 }

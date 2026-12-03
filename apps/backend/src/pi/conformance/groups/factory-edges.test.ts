@@ -72,6 +72,48 @@ describe.each([['the network is gone', 'github'], ['GitHub answers 503', 'github
   });
 });
 
+describe('first worker selection from a chat issue request', () => {
+  const worker = { agent: 'codex', model: 'gpt-6.2-astra', reasoning: 'high' };
+  const draft = { title: 'Improve keyboard focus', body: 'Keep keyboard focus on the active row.' };
+  const chat = (name: string, args: Record<string, unknown>) => executeCase(world, tool(name), 'chat', { label: 'owner worker selection', arguments: args });
+
+  it('creates a Ready Astra task from the very first Jarvis label delivery', async () => {
+    const { handleIssueLabel } = await import('../../../factory/issue-label.js');
+    const { githubIssueClient: github, projectStore: projects, taskStore: tasks } = world.app;
+    const label = github!.addLabels!;
+    let task: unknown;
+    github!.addLabels = async function (repository, issue, labels) {
+      await label.call(this, repository, issue, labels);
+      if (labels.includes('Jarvis')) {
+        const result = await handleIssueLabel({ projects: projects!, tasks: tasks!, github: github!, alerts: null, repository, issue, deliveryId: 'immediate-worker-delivery' });
+        if (result.kind === 'created') task = result.task;
+      }
+    };
+    try {
+      expect((await chat('create_issue', { ...draft, ...worker })).outcome).toBe('ok');
+      expect(task).toMatchObject({ state: 'Ready', agent: 'codex', modelOverride: worker.model, reasoningOverride: worker.reasoning, source: 'chat' });
+      const first = task as { projectId: string; issueNumber: number };
+      expect(await tasks!.getIssueWorker!('DanAakesen/jarvis', first.issueNumber, first.projectId)).toBeNull();
+    } finally { github!.addLabels = label; }
+  });
+
+  it('starts an existing unassigned issue with the requested CLI and preserves it on a duplicate start', async () => {
+    const proposal = await chat('create_issue', { ...draft, title: 'Fix keyboard hints', executor: 'none' });
+    expect(proposal.outcome).toBe('ok');
+    const { number: issue } = proposal.result as { number: number };
+    const selected = { ...worker, agent: 'copilot' };
+    const started = await chat('start_issue', { issue, ...selected });
+    expect(started.result).toMatchObject({ task: { agent: selected.agent, model: selected.model, reasoning: selected.reasoning } });
+    const repeated = await chat('start_issue', { issue });
+    expect(repeated.result).toMatchObject({ task: (started.result as { task: unknown }).task });
+  });
+
+  it('refuses an incompatible executor or unknown model before creating an issue', async () => {
+    expect((await chat('create_issue', { ...draft, ...worker, executor: 'copilot' })).outcome).toBe('refused');
+    expect((await chat('create_issue', { ...draft, model: 'missing-model' })).outcome).toBe('refused');
+  });
+});
+
 describe('a Factory service is missing', () => {
   let bare: ConformanceWorld;
   const blocked = globalThis.fetch;

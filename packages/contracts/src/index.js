@@ -33,7 +33,7 @@ export const systemSmokeCheckIds = Object.freeze([
   'chat_navigation', 'chat_no_timestamp', 'chat_plain_approval',
 ]);
 export const modelRoles = Object.freeze([
-  'chat', 'vision', 'research', 'voice', 'embedding', 'codex', 'copilot',
+  'chat', 'vision', 'research', 'image', 'voice', 'embedding', 'codex', 'copilot',
 ]);
 export const reasoningEfforts = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
 export const modelCapabilities = Object.freeze([
