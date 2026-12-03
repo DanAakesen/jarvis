@@ -131,7 +131,8 @@ import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain } from './pi/brain/runner.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
-import { createXWatchDelivery } from './proactive/x-watch-delivery.js';
+import { createXPostStore } from './database/x-post-store.js';
+import { createXDeliveryWorker, createXWatchDelivery } from './proactive/x-watch-delivery.js';
 import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
@@ -1766,11 +1767,19 @@ try {
       });
     })()
     : undefined;
-  if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN'])) {
+  if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && database) {
     const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
+    const posts = createXPostStore(database.pool);
+    const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal) => {
+      // Replays reuse the same chat message and native notification outbox receipt.
+      await chatDelivery.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+    }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
       getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
-      onCandidate: async (postId, watchIds, receivedAt) => { await settingsStore.recordXPostRead?.(postId, watchIds, receivedAt); },
+      receive: async (postId, watchIds, receivedAt, notice) => {
+        await posts.receive(postId, watchIds, receivedAt, notice);
+        if (notice) delivery.wake();
+      },
       token: async signal => {
         const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
         if (local) return local;
@@ -1780,15 +1789,11 @@ try {
           throw error;
         }
       },
-      deliver: createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal) => {
-        // Keep the deployed key for every X post, including when watches overlap or the delivery mode changes.
-        await chatDelivery.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
-      }),
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
-    app.addHook('onReady', async () => { stream.start(); });
-    app.addHook('onClose', async () => { unsubscribe(); await stream.stop(); });
+    app.addHook('onReady', async () => { delivery.start(); if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) stream.start(); });
+    app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];

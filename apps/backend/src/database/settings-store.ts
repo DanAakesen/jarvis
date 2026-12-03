@@ -15,18 +15,6 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
       );
       return Object.fromEntries(result.recordset.map(({ key, value }) => [key, value]));
     },
-    async recordXPostRead(postId, watchIds, receivedAt) {
-      const ids = [...new Set(watchIds)];
-      if (!ids.length) return;
-      await pool.request()
-        .input('day', sql.Char(10), receivedAt.toISOString().slice(0, 10))
-        .input('post', sql.VarChar(20), postId)
-        .input('watches', sql.NVarChar(sql.MAX), JSON.stringify(ids))
-        .query(`INSERT INTO dbo.x_watch_reads (utc_day, post_id, watch_ids)
-          SELECT CONVERT(date,@day,23), @post, @watches
-          WHERE NOT EXISTS (SELECT 1 FROM dbo.x_watch_reads WITH (UPDLOCK,HOLDLOCK)
-            WHERE utc_day=CONVERT(date,@day,23) AND post_id=@post);`);
-    },
     async readXUsage(month) {
       const result = await databaseReadRequest(pool).input('start', sql.Char(10), month + '-01')
         .query<{ id: string; postReads: number; estimatedUsd: number }>(`

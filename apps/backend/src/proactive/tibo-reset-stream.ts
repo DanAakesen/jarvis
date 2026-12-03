@@ -28,8 +28,7 @@ type State = typeof tiboStreamStates[number];
 interface Options {
   token: (signal: AbortSignal) => Promise<string | undefined>;
   getWatchlist: () => Promise<XWatchlist>;
-  onCandidate?: (postId: string, watchIds: string[], receivedAt: Date) => Promise<void>;
-  deliver: (notice: WatchNotice, signal: AbortSignal) => Promise<void>;
+  receive: (postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null, signal: AbortSignal) => Promise<void>;
   log: (state: State) => void;
   fetcher?: typeof fetch;
 }
@@ -172,8 +171,7 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
           for (;;) {
             shutdown.throwIfAborted();
             try {
-              await options.onCandidate?.(data.id, watchIds, receivedAt);
-              if (notice) await options.deliver(notice, shutdown);
+              await options.receive(data.id, watchIds, receivedAt, notice, shutdown);
               break;
             }
             catch {

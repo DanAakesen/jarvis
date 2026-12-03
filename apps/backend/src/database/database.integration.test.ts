@@ -10,6 +10,7 @@ import { createInboxIndexStore } from './inbox-index-store.js';
 import { createInboxOpsStore } from './inbox-ops-store.js';
 import { createPiStore } from './pi-store.js';
 import { createNotesPreferencesStore } from './notes-preferences-store.js';
+import { createXPostStore } from './x-post-store.js';
 import { createSettingsStore } from './settings-store.js';
 import { createNotesFolderOrderStore } from './notes-folder-order-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
@@ -59,11 +60,24 @@ describe('real SQL Server migration contract', () => {
     const migrationPath = new URL('../../../../db/migrations/0113_x_watch_reads.sql', import.meta.url);
     await pool.request().batch(await readFile(migrationPath, 'utf8'));
     const store = createSettingsStore(pool);
-    const record = store.recordXPostRead!;
+    const events = createXPostStore(pool);
+    const notice = { id: '123', title: 'An X announcement', text: 'Content', createdAt: '2026-12-01T00:00:00Z', push: true, reset: false };
     const at = new Date('2026-12-01T00:00:00Z');
-    await Promise.all([record('123', ['alpha', 'beta'], at), record('123', ['alpha', 'beta'], at)]);
-    await record('124', ['alpha'], at);
-    await record('123', ['alpha'], new Date('2026-11-30T23:59:59Z'));
+    await Promise.all([events.receive('123', ['alpha', 'beta'], at, notice), events.receive('123', ['alpha', 'beta'], at, notice)]);
+    await events.receive('124', ['alpha'], at, null);
+    await events.receive('123', ['alpha'], new Date('2026-11-30T23:59:59Z'), null);
+    const pending = await createXPostStore(pool).next();
+    expect(pending).toMatchObject({ day: '2026-12-01', waitMs: 0, notice: { id: '123', text: 'Content', push: true } });
+    await events.defer(pending!);
+    expect((await events.next())!.waitMs).toBeGreaterThan(0);
+    await events.receive('124', ['alpha'], at, { ...notice, id: '124', push: false });
+    const newer = (await events.next())!;
+    expect(newer).toMatchObject({ waitMs: 0, notice: { id: '124', push: false } });
+    await events.acknowledge(newer);
+    await events.acknowledge(pending!);
+    await events.receive('123', ['alpha', 'beta'], at, notice);
+    expect(await events.next()).toBeNull();
+    expect((await pool.request().query('SELECT COUNT(*) AS n FROM dbo.x_watch_reads WHERE pending_notice IS NOT NULL')).recordset[0].n).toBe(0);
     expect(await store.readXUsage!('2026-12')).toEqual([
       { id: 'alpha', postReads: 2, estimatedUsd: 0.0075 },
       { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },

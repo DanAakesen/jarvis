@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { createXWatchDelivery } from './x-watch-delivery.js';
+import { createXDeliveryWorker, createXWatchDelivery, type XPostDeliveryStore } from './x-watch-delivery.js';
 import { createInboxStore } from '../inbox/store.js';
 import { memoryConversations } from '../pi/brain/brain.testkit.js';
 import { createBrainComms } from '../pi/brain/comms.js';
@@ -44,4 +44,58 @@ it('archives an Inbox-only post once and uses one Inbox item and one push for re
   expect([...records.values()].every(row => row.content.startsWith('# Post from @example\n'))).toBe(true);
   await service({ ...notice, id: '12353' }, signal);
   expect(records.size).toBe(9);
+});
+
+it('resumes received posts after restart, only pushing after Inbox succeeds and reusing the chat receipt after a lost acknowledgement', async () => {
+  const post = { day: '2026-12-03', waitMs: 0, notice: { id: '456', title: 'X update', text: 'A launch', createdAt: '2026-12-03T07:00:00Z', push: true } };
+  let pending = true;
+  let acknowledgements = 0;
+  const store: XPostDeliveryStore = {
+    next: async () => pending ? post : null,
+    acknowledge: async () => {
+      if (++acknowledgements === 1) throw new Error('SQL interrupted after chat outbox write');
+      pending = false;
+    },
+    defer: async () => { post.waitMs = 30_000; },
+  };
+  const vaultFiles = new Map<string, VaultFile>();
+  const vault: InboxVault = {
+    tree: async () => [...vaultFiles.values()].map(({ path, sha }) => ({ path, sha })),
+    read: async path => vaultFiles.get(path) ?? null,
+    write: vi.fn(async (path, content) => {
+      const sha = blobSha(content);
+      vaultFiles.set(path, { path, content, sha });
+      return sha;
+    }).mockRejectedValueOnce(new Error('Vault offline')),
+    move: vi.fn(),
+  };
+  const conversations = memoryConversations();
+  const push = vi.fn();
+  const reopen = () => {
+    const chat = createBrainComms({ conversations: conversations.store, ownerObjectId: 'owner', push, announce: vi.fn(), now: () => new Date() });
+    const deliver = createXWatchDelivery(createInboxStore({ vault }), undefined, async (id, text, signal) => {
+      await chat.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+    });
+    const worker = createXDeliveryWorker(store, deliver, vi.fn());
+    post.waitMs = 0;
+    worker.start();
+    return worker;
+  };
+  const first = reopen();
+  try {
+    await vi.waitFor(() => expect(post.waitMs).toBe(30_000));
+    expect(push).toHaveBeenCalledTimes(0);
+    expect(vaultFiles.size).toBe(0);
+  } finally { await first.stop(); }
+  const second = reopen();
+  try {
+    await vi.waitFor(() => expect(post.waitMs).toBe(30_000));
+    expect(push).toHaveBeenCalledOnce();
+  } finally { await second.stop(); }
+  const third = reopen();
+  try {
+    await vi.waitFor(() => expect(pending).toBe(false));
+    expect(push).toHaveBeenCalledOnce();
+    expect(vaultFiles.size).toBe(1);
+  } finally { await third.stop(); }
 });

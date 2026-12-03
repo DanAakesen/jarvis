@@ -90,16 +90,14 @@ export function XWatchlistSettings({ watches, backendUrl, getAccessToken, disabl
     const previous = watches.find(watch => watch.id === entry.id);
     if (originalEntry && !previous) { setError('This entry was removed on another device. Create a new entry to save these details.'); return; }
     if (!previous && watches.length >= 50) { setError('Remove an entry before adding another. The limit is 50.'); return; }
-    let next: XWatch[];
-    if (previous && originalEntry) {
-      const merged = { ...previous };
+    const merged = { ...(previous ?? entry) };
+    if (originalEntry) {
+      // A conflict refresh may have changed other fields since the editor opened.
       if (entry.handle !== originalEntry.handle) merged.handle = entry.handle;
       if (entry.interest !== originalEntry.interest) merged.interest = entry.interest;
       if (entry.delivery !== originalEntry.delivery) merged.delivery = entry.delivery;
-      next = watches.map(watch => watch.id === merged.id ? merged : watch);
-    } else {
-      next = [...watches, entry];
     }
+    const next = previous ? watches.map(watch => watch.id === merged.id ? merged : watch) : [...watches, entry];
     void apply(next, 'Saved.', true);
   }
 

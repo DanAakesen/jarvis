@@ -1,0 +1,45 @@
+import sql from 'mssql';
+import type { WatchNotice } from '../proactive/x-watch-rules.js';
+import type { PendingXPost, XPostDeliveryStore } from '../proactive/x-watch-delivery.js';
+
+export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore & {
+  receive(postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null): Promise<void>;
+} {
+  function byPost(post: PendingXPost) {
+    return pool.request().input('day', sql.Char(10), post.day).input('post', sql.VarChar(20), post.notice.id);
+  }
+  return {
+    async receive(postId, watchIds, receivedAt, notice) {
+      const ids = [...new Set(watchIds)];
+      if (!ids.length) return;
+      const payload = notice && { title: notice.title, text: notice.text, createdAt: notice.createdAt, push: notice.push };
+      await pool.request().input('day', sql.Char(10), receivedAt.toISOString().slice(0, 10))
+        .input('post', sql.VarChar(20), postId).input('watches', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+        .input('notice', sql.NVarChar(sql.MAX), payload && JSON.stringify(payload))
+        .query(`MERGE dbo.x_watch_reads WITH (HOLDLOCK) AS target
+          USING (SELECT CONVERT(date,@day,23) AS utc_day, @post AS post_id) AS source
+          ON target.utc_day=source.utc_day AND target.post_id=source.post_id
+          WHEN MATCHED AND target.matched=0 AND @notice IS NOT NULL THEN
+            UPDATE SET matched=1, pending_notice=@notice, retry_at=SYSUTCDATETIME()
+          WHEN NOT MATCHED THEN
+            INSERT (utc_day,post_id,watch_ids,matched,pending_notice,retry_at)
+            VALUES (source.utc_day,@post,@watches,IIF(@notice IS NULL,0,1),@notice,IIF(@notice IS NULL,NULL,SYSUTCDATETIME()));`);
+    },
+    async next() {
+      const result = await pool.request().query<{ day: string; id: string; payload: string; waitMs: number }>(
+        `SELECT TOP (1) CONVERT(char(10),utc_day,23) AS day, post_id AS id, pending_notice AS payload,
+          CASE WHEN retry_at>SYSUTCDATETIME() THEN DATEDIFF(millisecond,SYSUTCDATETIME(),retry_at) ELSE 0 END AS waitMs
+         FROM dbo.x_watch_reads WHERE retry_at IS NOT NULL ORDER BY retry_at,utc_day,post_id;`);
+      const row = result.recordset[0];
+      return row ? { day: row.day, waitMs: row.waitMs, notice: { ...JSON.parse(row.payload), id: row.id } } : null;
+    },
+    async acknowledge(post) {
+      await byPost(post).query(`UPDATE dbo.x_watch_reads SET pending_notice=NULL,retry_at=NULL
+        WHERE utc_day=CONVERT(date,@day,23) AND post_id=@post AND pending_notice IS NOT NULL;`);
+    },
+    async defer(post) {
+      await byPost(post).query(`UPDATE dbo.x_watch_reads SET retry_at=DATEADD(second,30,SYSUTCDATETIME())
+        WHERE utc_day=CONVERT(date,@day,23) AND post_id=@post AND pending_notice IS NOT NULL;`);
+    },
+  };
+}

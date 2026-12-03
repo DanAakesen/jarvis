@@ -11,8 +11,16 @@ const post = {
 };
 const active: ReturnType<typeof createTiboResetStream>[] = [];
 type Options = Parameters<typeof createTiboResetStream>[0];
-function start(options: Omit<Options, 'getWatchlist'> & Partial<Pick<Options, 'getWatchlist'>>) {
-  const stream = createTiboResetStream({ getWatchlist: async () => ({ watches: [defaultTiboResetWatch] }), ...options });
+function start(options: Omit<Options, 'getWatchlist' | 'receive'> & Partial<Pick<Options, 'getWatchlist'>> & {
+  deliver: (notice: NonNullable<Parameters<Options['receive']>[3]>, signal: AbortSignal) => Promise<void>;
+  onCandidate?: (postId: string, watchIds: string[], at: Date) => Promise<void>;
+}) {
+  const stream = createTiboResetStream({ getWatchlist: async () => ({ watches: [defaultTiboResetWatch] }), ...options,
+    receive: async (id, watchIds, at, notice, signal) => {
+      await options.onCandidate?.(id, watchIds, at);
+      if (notice) await options.deliver(notice, signal);
+    },
+  });
   active.push(stream);
   stream.start();
   return stream;

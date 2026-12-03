@@ -109,7 +109,6 @@ export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'openin
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
   write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[]): Promise<void>;
-  recordXPostRead?(postId: string, watchIds: string[], receivedAt: Date): Promise<void>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
 
