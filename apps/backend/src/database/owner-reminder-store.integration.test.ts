@@ -5,6 +5,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadDatabaseConfig } from './config.js';
 import { applyMigrations, readMigrations } from './migrations.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
+import { createAutomaticReminderReceipts } from './automatic-reminder-receipts.js';
+import { createProactiveReminderStore } from './proactive-reminder-store.js';
+import { createNativeProactiveDelivery } from '../proactive/native-delivery.js';
+import type { ApprovalNotificationSender } from '../push/approval-notifications.js';
+import type { AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
 import { createOwnerReminderStore } from './owner-reminder-store.js';
 
 const configuration = loadDatabaseConfig();
@@ -64,6 +69,43 @@ async function register(owner: string, tokenByte: string) {
 }
 
 describe('durable owner reminder outbox', () => {
+  it('restarts automatic reminder batches with durable per-occurrence device receipts and stable APNs collapse IDs', async () => {
+    const owner = randomUUID();
+    const now = new Date();
+    const { registrations, token: first } = await register(owner, 'a1');
+    const { token: second } = await register(owner, 'b1');
+    const leaseUntil = new Date(now.getTime() + 120_000);
+    const reminderStore = createProactiveReminderStore(pool, owner);
+    const { inserted } = await reminderStore.plan(['First', 'Second', 'New'].map(title => ({
+      reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil,
+      dueAt: now, title, plannedRunId: null,
+    })), now);
+    const occurrences = inserted.map(row => ({ id: row.id, itemId: randomUUID(), title: row.title, dueAt: row.dueAt, leaseUntil }));
+    const calls: { token: string; collapse?: string; body: string }[] = [];
+    const sender: ApprovalNotificationSender = { send: async (token, payload, _expires, _signal, collapse) => {
+      calls.push({ token, ...(collapse ? { collapse } : {}), body: JSON.parse(payload.toString()).aps.alert.body });
+      return { accepted: token !== second || calls.filter(c => c.token === second).length > 1, invalidToken: false };
+    }};
+    const start = () => createNativeProactiveDelivery(owner, { store: registrations, sender }, () => now,
+      undefined, createAutomaticReminderReceipts(pool, owner));
+    const send = (worker: ReturnType<typeof start>, rows: AutomaticReminderOccurrence[]) => worker.send({
+      kind: 'overdue', count: rows.length, itemId: rows[0]!.itemId, origin: 'proactive_reminder', automaticOccurrences: rows,
+    }, AbortSignal.timeout(5_000));
+    expect((await send(start(), occurrences.slice(0, 2)))?.status).toBe('failed');
+    expect(calls).toHaveLength(2);
+    const original = calls[0]!.collapse;
+    expect(original).toMatch(/^reminder-[a-f0-9]{48}$/u);
+    expect(calls[1]!.collapse).toBe(original);
+    expect((await send(start(), occurrences))?.status).toBe('sent');
+    expect(calls.filter(c => c.token === first && c.collapse === original)).toHaveLength(1);
+    expect(calls.filter(c => c.token === second && c.collapse === original)).toHaveLength(2);
+    const added = calls.filter(c => c.collapse !== original);
+    expect(added).toHaveLength(2);
+    expect(added.every(c => c.body === 'New')).toBe(true);
+    expect((await send(start(), occurrences))?.status).toBe('sent');
+    expect(calls).toHaveLength(5);
+  });
+
   it('claims one schedule and queues one APNs row per immutable registration occurrence', async () => {
     const owner = randomUUID();
     const now = new Date('2026-11-20T10:00:00.000Z');

@@ -347,6 +347,7 @@ export function createReminderTicker(options: {
         count: items.length,
         itemId: items[0]!.item.id,
         origin: 'proactive_reminder',
+        automaticOccurrences: items.map(({ row, item }) => ({ id: row.id, itemId: item.id, title: row.title, dueAt: row.dueAt, leaseUntil: row.fireAt })),
         details: [...items].sort((left, right) => left.row.dueAt.getTime() - right.row.dueAt.getTime())
           .slice(0, 3).map(({ row }) => ({ title: row.title, dueAt: ownerRequested ? null : row.dueAt.toISOString() })),
       }, signal);

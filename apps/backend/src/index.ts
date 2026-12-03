@@ -209,6 +209,7 @@ import {
 } from './push/approval-notifications.js';
 import { createReplyNotificationWorker } from './push/reply-notifications.js';
 import { registerPushRoutes } from './push/routes.js';
+import { createAutomaticReminderReceipts } from './database/automatic-reminder-receipts.js';
 import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushSender } from './proactive/push-delivery.js';
 import { composeHealth } from './health/composition.js';
@@ -1705,6 +1706,7 @@ try {
       approvalNotifications,
       () => new Date(),
       ownerReminderStore,
+      database ? createAutomaticReminderReceipts(database.pool, config.auth.ownerObjectId) : undefined,
     )
     : undefined;
   const alertPushSender = alertPushStore && config.staticWebAppOrigin

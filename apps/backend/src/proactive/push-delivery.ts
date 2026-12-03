@@ -9,7 +9,10 @@ import { copenhagenDayStart, dayKey, isQuietHour, localTimeLabel } from './time.
 
 export type SystemPushKind = 'alert' | 'due_soon' | 'overdue' | 'mixed' | 'owner_reminder' | 'insight';
 
+export interface AutomaticReminderOccurrence { id: string; itemId: string; title: string; dueAt: Date; leaseUntil: Date }
+
 export interface SystemPushRequest {
+  automaticOccurrences?: readonly AutomaticReminderOccurrence[];
   kind: SystemPushKind;
   /** Set only after server-side verification of an explicit timed reminder. */
   ownerRequested?: true;
