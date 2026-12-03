@@ -107,6 +107,15 @@ describe('the brain\'s chat message', () => {
     expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 1);
   });
 
+  it('stores owner-requested X events once per post independently of spontaneous messages', async () => {
+    const { comms, pushes } = setup();
+    await comms.send({ text: 'First reset.' }, run('tibo-reset:123'), signal);
+    for (let n = 0; n < MAX_BRAIN_MESSAGES_PER_DAY; n++) await comms.send({ text: 'News ' + n }, run(), signal);
+    await comms.send({ text: 'Replayed first reset.' }, run('tibo-reset:123'), signal);
+    await comms.send({ text: 'Second reset.' }, run('tibo-reset:124'), signal);
+    expect(pushes).toHaveLength(MAX_BRAIN_MESSAGES_PER_DAY + 2);
+  });
+
   it('admits parallel sends one at a time, so neither the daily limit nor the repeat check can be passed by racing', async () => {
     const { comms, pushes } = setup();
     const same = await Promise.allSettled(Array.from({ length: 10 }, () => comms.send({ text: 'Same news.' }, run(), signal)));
