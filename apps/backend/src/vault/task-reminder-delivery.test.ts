@@ -4,6 +4,8 @@ import { loadConfig } from '../config.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
 import { createMemoryAlertLedgerStore } from '../proactive/alert-ledger.js';
 import { createMemoryProactiveReminderStore } from '../proactive/reminder-store.js';
+import { readVaultTasks } from '../proactive/todo-discovery.js';
+import { reminderKey } from '../proactive/reminders.js';
 import { createReminderTicker } from '../proactive/reminder-ticker.js';
 import { createTodosSource } from '../proactive/sources/todos.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
@@ -55,4 +57,34 @@ it('delivers the exact task created by the desktop API without waiting for a Git
     await ticker.stop();
     await app.close();
   }
+});
+
+it('completes each accepted task independently when a grouped reminder retry fails for another task', async () => {
+  const owner = loadConfig({}).auth.ownerObjectId, now = () => new Date('2026-12-03T12:00:00Z');
+  const vault = createMemoryVault();
+  vault.seed('Personal/Tasks.md', '- [ ] Old alert ⏫ 📅 2026-12-03 13:00\n- [ ] Fresh alert ⏫ 📅 2026-12-03 13:00');
+  const tasks = await readVaultTasks(vault, AbortSignal.timeout(5000));
+  expect(tasks).toHaveLength(2);
+  const reminders = createMemoryProactiveReminderStore(owner);
+  await reminders.plan(tasks.map(task => ({ reminderKey: reminderKey(task.text, new Date(task.dueAt!).toISOString()),
+    title: task.text, dueAt: new Date(task.dueAt!), fireAt: now(), deadlineAlertKey: null, plannedRunId: null })), now());
+  const items = createMemoryProactiveStore(owner, now);
+  const ticker = createReminderTicker({
+    store: items, reminders, vault, ownerObjectId: owner, now, ledger: createMemoryAlertLedgerStore(now),
+    pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
+    hasNativeRecipients: async () => true,
+    send: async request => ({
+      status: 'failed', reason: 'provider_unavailable', attempted: 1, accepted: 1, statusCode: null,
+      perOccurrence: Object.fromEntries(request.automaticOccurrences!.map(o => [
+        o.id, o.title.startsWith('Fresh') ? { status: 'sent', reason: null, statusCode: 200 } :
+          { status: 'failed', reason: 'provider_unavailable', statusCode: null },
+      ])),
+    }),
+  });
+  try {
+    await ticker.start();
+    await ticker.tick();
+    expect(reminders.snapshot().find(r => r.title.startsWith('Fresh'))).toMatchObject({ state: 'sent', sendAttempts: 0 });
+    expect(reminders.snapshot().find(r => r.title.startsWith('Old'))).toMatchObject({ state: 'pending', sendAttempts: 1 });
+  } finally { await ticker.stop(); }
 });

@@ -9,7 +9,8 @@ import { createAutomaticReminderReceipts } from './automatic-reminder-receipts.j
 import { createProactiveReminderStore } from './proactive-reminder-store.js';
 import { createNativeProactiveDelivery } from '../proactive/native-delivery.js';
 import type { ApprovalNotificationSender } from '../push/approval-notifications.js';
-import type { AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
+import { createSystemPushSender, type AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
+import { createPushStore } from './push-store.js';
 import { createOwnerReminderStore } from './owner-reminder-store.js';
 
 const configuration = loadDatabaseConfig();
@@ -104,6 +105,100 @@ describe('durable owner reminder outbox', () => {
     expect(added.every(c => c.body === 'New')).toBe(true);
     expect((await send(start(), occurrences))?.status).toBe('sent');
     expect(calls).toHaveLength(5);
+  });
+
+  it.each(['rejected', 'ambiguous'] as const)('handles split retries after a %s batch', async previous => {
+    const owner = randomUUID(), now = new Date(), leaseUntil = new Date(now.getTime() + 120_000);
+    const { registrations } = await register(owner, 'f1');
+    const { inserted } = await createProactiveReminderStore(pool, owner).plan(['Alpha', 'Beta'].map(title => ({
+      reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil, dueAt: now, title, plannedRunId: null,
+    })), now);
+    const rows = inserted.map(r => ({ id: r.id, itemId: r.id, title: r.title, dueAt: now, leaseUntil }));
+    const identifiers: string[] = [];
+    const send = (selected: AutomaticReminderOccurrence[]) => {
+      const worker = createNativeProactiveDelivery(owner, { store: registrations, sender: { send: async (_d, _p, _e, _s, id) => {
+        identifiers.push(id!);
+        if (previous === 'ambiguous' && identifiers.length === 1) throw new Error('Response lost');
+        return { accepted: identifiers.length > 1, invalidToken: false, statusCode: identifiers.length > 1 ? 200 : 503 };
+      } } }, () => now, undefined, createAutomaticReminderReceipts(pool, owner));
+      return worker.send({ kind: 'overdue', count: selected.length, itemId: selected[0]!.id,
+        origin: 'proactive_reminder', automaticOccurrences: selected }, AbortSignal.timeout(5000));
+    };
+    expect((await send(rows))?.status).toBe('failed');
+    const results = await Promise.all(rows.map(r => send([r])));
+    if (previous === 'rejected') {
+      expect(results.map(r => r?.status)).toEqual(['sent', 'sent']);
+      expect(new Set(identifiers).size).toBe(3);
+    } else {
+      expect(results.map(r => r?.status)).toEqual(['failed', 'failed']);
+      expect(identifiers).toHaveLength(1);
+      expect((await send(rows))?.status).toBe('sent');
+      expect(identifiers[1]).toBe(identifiers[0]);
+    }
+  });
+
+  it.each(['web', 'replacement'] as const)('routes a fresh occurrence to %s independently of an ambiguous older receipt', async route => {
+    const owner = randomUUID();
+    const now = new Date('2026-12-03T12:00:00Z');
+    const { registrations, token: retired } = await register(owner, 'd1');
+    const leaseUntil = new Date(now.getTime() + 120_000);
+    const { inserted } = await createProactiveReminderStore(pool, owner).plan(['Old', 'Fresh'].map(title => ({
+      reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil, dueAt: now, title, plannedRunId: null,
+    })), now);
+    const [old, fresh] = inserted.map(row => ({ id: row.id, itemId: randomUUID(), title: row.title, dueAt: now, leaseUntil }));
+    const phoneBodies: string[] = [];
+    const webBodies: string[] = [];
+    const sender: ApprovalNotificationSender = { send: async (token, payload) => {
+      if (token === retired) throw new Error('APNs reply lost');
+      phoneBodies.push(JSON.parse(payload.toString()).aps.alert.body);
+      return { accepted: true, invalidToken: false, statusCode: 200 };
+    }};
+    const store = createPushStore(pool);
+    await store.upsertSubscription(owner, { endpoint: 'https://push.example.test/reminder', p256dh: 'x', auth: 'y' });
+    const send = (rows: AutomaticReminderOccurrence[]) => {
+      const native = createNativeProactiveDelivery(owner, { store: registrations, sender }, () => now, undefined,
+        createAutomaticReminderReceipts(pool, owner));
+      const system = createSystemPushSender({ store, ownerObjectId: owner, publicOrigin: 'https://jarvis.example.test',
+        now: () => now, nativeSend: native.send, send: async (_subscription, payload) => {
+          webBodies.push(JSON.parse(payload.toString()).body);
+          return { accepted: true, attempted: 1, statusCode: 201, removed: false };
+        } });
+      return system({ kind: 'overdue', count: rows.length, itemId: rows[0]!.itemId, origin: 'proactive_reminder',
+        automaticOccurrences: rows }, AbortSignal.timeout(5000));
+    };
+    expect((await send([old!])).status).toBe('failed');
+    await registrations.remove(owner, retired);
+    if (route === 'replacement') await register(owner, 'd2');
+    const result = await send([old!, fresh!]);
+    expect(result.perOccurrence?.[old!.id]).toMatchObject({ status: 'failed' });
+    expect(result.perOccurrence?.[fresh!.id]).toMatchObject({ status: 'sent' });
+    expect(webBodies).toEqual(route === 'web' ? ['Fresh'] : []);
+    expect(phoneBodies).toEqual(route === 'replacement' ? ['Fresh'] : []);
+  });
+
+  it('releases claims for phone groups it never submitted after cancellation', async () => {
+    const owner = randomUUID();
+    const { registrations, token } = await register(owner, 'e1');
+    const now = new Date(), leaseUntil = new Date(now.getTime() + 120_000);
+    const { inserted: [r] } = await createProactiveReminderStore(pool, owner).plan([{
+      reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil, dueAt: now, title: 'After cancel', plannedRunId: null,
+    }], now);
+    const receipts = createAutomaticReminderReceipts(pool, owner);
+    const controller = new AbortController();
+    const send = (signal: AbortSignal, abortAfterClaim: boolean) => {
+      const native = createNativeProactiveDelivery(owner, { store: registrations, sender: { send: async () => {
+        throw new Error('No group should reach the retired device');
+      } } }, () => now, undefined, { ...receipts, claim: async (...args) => {
+        const claimed = await receipts.claim(...args);
+        if (abortAfterClaim) controller.abort();
+        return claimed;
+      } });
+      return native.send({ kind: 'overdue', count: 1, itemId: r!.id, origin: 'proactive_reminder',
+        automaticOccurrences: [{ id: r!.id, itemId: r!.id, title: r!.title, dueAt: now, leaseUntil }] }, signal);
+    };
+    expect((await send(controller.signal, true))?.status).toBe('skipped');
+    await registrations.remove(owner, token);
+    expect(await send(AbortSignal.timeout(5000), false)).toBeUndefined();
   });
 
   it.each(['rejected', 'invalid', 'accepted', 'ambiguous'] as const)(

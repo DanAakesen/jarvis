@@ -352,32 +352,26 @@ export function createReminderTicker(options: {
           .slice(0, 3).map(({ row }) => ({ title: row.title, dueAt: ownerRequested ? null : row.dueAt.toISOString() })),
       }, signal);
 
-      if (outcome.status === 'sent') {
-        const sentDayKey = dayKey(options.now());
-        await Promise.all(items.flatMap(({ row, item }) => [
-          update(row, {
-            state: 'sent',
-            itemId: item.id,
-            sentDayKey,
-          }),
-          options.pushStore.updateItemDelivery(item.id, 'accepted', outcome.statusCode),
-        ]));
-      } else if (outcome.status === 'failed') {
-        await Promise.all(items.flatMap(({ row, item }) => {
+      await Promise.all(items.map(async ({ row, item }) => {
+        const result = outcome.perOccurrence?.[row.id] ?? outcome;
+        if (result.status === 'sent') {
+          await Promise.all([
+            update(row, { state: 'sent', itemId: item.id, sentDayKey: dayKey(options.now()) }),
+            options.pushStore.updateItemDelivery(item.id, 'accepted', result.statusCode),
+          ]);
+        } else if (result.status === 'failed') {
           const sendAttempts = Math.min(255, row.sendAttempts + 1);
-          return [
-            update(row, sendAttempts < 2
-              ? { sendAttempts, fireAt: new Date(options.now().getTime() + retryDelayMs) }
-              : { state: 'failed', reason: outcome.reason, sendAttempts }),
-            options.pushStore.updateItemDelivery(item.id, 'failed', outcome.statusCode),
-          ];
-        }));
-      } else if (outcome.reason === 'no_subscription') {
-        await Promise.all(items.map(({ row }) =>
-          update(row, { state: 'suppressed', reason: 'no_subscription' })));
-      } else {
-        await Promise.all(items.map(({ row }) => update(row, { fireAt: now })));
-      }
+          await Promise.all([
+            update(row, sendAttempts < 2 ? { sendAttempts, fireAt: new Date(options.now().getTime() + retryDelayMs) }
+              : { state: 'failed', reason: result.reason, sendAttempts }),
+            options.pushStore.updateItemDelivery(item.id, 'failed', result.statusCode),
+          ]);
+        } else if (result.reason === 'no_subscription') {
+          await update(row, { state: 'suppressed', reason: 'no_subscription' });
+        } else {
+          await update(row, { fireAt: now });
+        }
+      }));
       log(outcome.status === 'failed' ? 'warn' : 'info', outcome.reason ?? outcome.status,
         now.getTime(), items.length);
     }

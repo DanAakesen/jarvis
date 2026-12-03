@@ -31,7 +31,18 @@ export interface SystemPushRequest {
   };
 }
 
+export function reminderBatch(request: SystemPushRequest, occurrences: readonly AutomaticReminderOccurrence[], now: Date): SystemPushRequest {
+  const rows = [...occurrences].sort((a, b) => a.dueAt.getTime() - b.dueAt.getTime() || a.id.localeCompare(b.id));
+  const kind = request.ownerRequested ? request.kind : rows.every(o => o.dueAt > now) ? 'due_soon' :
+    rows.every(o => o.dueAt <= now) ? 'overdue' : 'mixed';
+  return { ...request, automaticOccurrences: rows, kind, count: rows.length, itemId: rows[0]!.itemId,
+    details: rows.slice(0, 3).map(o => ({ title: o.title, dueAt: request.ownerRequested ? null : o.dueAt.toISOString() })) };
+}
+
+export type ReminderResult = Pick<SystemPushOutcome, 'status' | 'reason' | 'statusCode'>;
 export interface SystemPushOutcome {
+  /** Independent ticker updates for a grouped automatic task reminder. */
+  perOccurrence?: Record<string, ReminderResult>;
   status: 'sent' | 'failed' | 'skipped';
   reason: string | null;
   attempted: number;
@@ -217,7 +228,7 @@ export function createSystemPushSender(dependencies: {
     const startedAt = now().getTime();
     const outcome = (status: SystemPushOutcome['status'], reason: string | null,
       attempted = 0, accepted = 0, statusCode: number | null = null,
-      delivery: Pick<SystemPushOutcome, 'deliveryEvidence' | 'providerOutcome' | 'provider'> = {}): SystemPushOutcome => {
+      delivery: Pick<SystemPushOutcome, 'deliveryEvidence' | 'providerOutcome' | 'provider' | 'perOccurrence'> = {}): SystemPushOutcome => {
       log(status === 'failed' ? 'warn' : 'info', {
         reason: reason ?? 'none', attempted, accepted,
         durationMs: Math.max(0, now().getTime() - startedAt),
@@ -229,20 +240,7 @@ export function createSystemPushSender(dependencies: {
     const explicitReminder = request.ownerRequested === true && request.kind === 'owner_reminder' &&
       request.origin === 'proactive_reminder' && request.count === 1;
     if (isQuietHour(now()) && !explicitReminder && request.bypassQuietHours !== true) return outcome('skipped', 'quiet_hours');
-    try {
-      const native = await dependencies.nativeSend?.(request, signal);
-      if (native) return outcome(
-        native.status,
-        native.reason,
-        native.attempted,
-        native.accepted,
-        native.statusCode,
-        {
-          ...(native.deliveryEvidence ? { deliveryEvidence: native.deliveryEvidence } : {}),
-          ...(native.providerOutcome ? { providerOutcome: native.providerOutcome } : {}),
-          ...(native.provider ? { provider: native.provider } : {}),
-        },
-      );
+    async function sendWeb(request: SystemPushRequest) {
       const subscriptions = await dependencies.store.listSubscriptions(dependencies.ownerObjectId);
       if (subscriptions.length === 0) return outcome('skipped', 'no_subscription');
       if (signal.aborted) return outcome('skipped', 'aborted');
@@ -278,6 +276,26 @@ export function createSystemPushSender(dependencies: {
         statusCode,
         { provider: 'web_push' },
       );
+    }
+    try {
+      const native = await dependencies.nativeSend?.(request, signal);
+      if (!native) return await sendWeb(request);
+      const perOccurrence = native.perOccurrence;
+      const fallback = request.automaticOccurrences?.filter(o => perOccurrence?.[o.id]?.reason === 'no_subscription') ?? [];
+      if (perOccurrence && fallback.length) {
+        const web = await sendWeb(reminderBatch(request, fallback, now())).catch(() => outcome('failed', 'provider_unavailable'));
+        for (const o of fallback) perOccurrence[o.id] = { status: web.status, reason: web.reason, statusCode: web.statusCode };
+        const results = Object.values(perOccurrence);
+        const summary = results.find(r => r.status === 'failed') ?? results.find(r => r.status === 'skipped') ?? results[0]!;
+        return outcome(summary.status, summary.reason, native.attempted + web.attempted, native.accepted + web.accepted,
+          summary.statusCode, { perOccurrence });
+      }
+      return outcome(native.status, native.reason, native.attempted, native.accepted, native.statusCode, {
+        ...(perOccurrence ? { perOccurrence } : {}),
+        ...(native.deliveryEvidence ? { deliveryEvidence: native.deliveryEvidence } : {}),
+        ...(native.providerOutcome ? { providerOutcome: native.providerOutcome } : {}),
+        ...(native.provider ? { provider: native.provider } : {}),
+      });
     } catch {
       return request.ownerReminderDelivery
         ? outcome('skipped', 'delivery_evidence_unavailable')

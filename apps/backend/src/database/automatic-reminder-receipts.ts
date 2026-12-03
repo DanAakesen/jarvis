@@ -2,6 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import type { AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
 
+export function automaticReminderNotificationId(ids: readonly string[]) {
+  return 'reminder-' + createHash('sha256').update(ids.map(id => id.toLowerCase()).sort().join(',')).digest('hex').slice(0, 48);
+}
+
 interface Receipt {
   reminderId: string;
   registrationId: string;
@@ -15,12 +19,12 @@ export function createAutomaticReminderReceipts(pool: sql.ConnectionPool, owner:
   return {
     async claim(occurrences: readonly AutomaticReminderOccurrence[], registrations: string[], now: Date) {
       const token = randomUUID();
-      const key = createHash('sha256').update(occurrences.map(o => o.id.toLowerCase()).sort().join(',')).digest('hex').slice(0, 48);
+      const notificationId = automaticReminderNotificationId(occurrences.map(o => o.id));
       const result = await pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('occurrences', sql.NVarChar(sql.MAX), JSON.stringify(occurrences.map(o => ({ id: o.id, fireAt: o.leaseUntil.toISOString() }))))
         .input('devicesJson', sql.NVarChar(sql.MAX), JSON.stringify(registrations))
-        .input('notification', sql.VarChar(64), 'reminder-' + key)
+        .input('notification', sql.VarChar(64), notificationId)
         .input('token', sql.UniqueIdentifier, token)
         .input('now', sql.DateTime2(3), now)
         .query<Receipt>(`SET XACT_ABORT ON;
@@ -50,6 +54,14 @@ export function createAutomaticReminderReceipts(pool: sql.ConnectionPool, owner:
             FROM dbo.automatic_reminder_receipts r JOIN @rows p ON p.id=r.reminder_id;
           COMMIT TRANSACTION;`);
       return { token, rows: result.recordset };
+    },
+    async regroup(token: string, registrationId: string, previous: string, next: string, count: number) {
+      const result = await pool.request().input('token', sql.UniqueIdentifier, token)
+        .input('registration', sql.UniqueIdentifier, registrationId).input('previous', sql.VarChar(64), previous)
+        .input('next', sql.VarChar(64), next)
+        .query(`UPDATE dbo.automatic_reminder_receipts SET notification_id=@next
+          WHERE lease_token=@token AND registration_id=@registration AND notification_id=@previous AND uncertain=0;`);
+      if (result.rowsAffected[0] !== count) throw new Error('Automatic reminder receipt group changed');
     },
     async finish(token: string, registrationId: string, notificationId: string, accepted: boolean, uncertain: boolean) {
       const result = await pool.request()

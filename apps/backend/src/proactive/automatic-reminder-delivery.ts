@@ -1,6 +1,6 @@
-import type { AutomaticReminderReceipts } from '../database/automatic-reminder-receipts.js';
+import { automaticReminderNotificationId, type AutomaticReminderReceipts } from '../database/automatic-reminder-receipts.js';
 import type { ApprovalNotificationServices } from '../push/approval-notifications.js';
-import { buildPushPayload, type AutomaticReminderOccurrence, type SystemPushOutcome, type SystemPushRequest } from './push-delivery.js';
+import { buildPushPayload, reminderBatch, type ReminderResult, type AutomaticReminderOccurrence, type SystemPushOutcome, type SystemPushRequest } from './push-delivery.js';
 
 export async function sendAutomaticReminders(
   owner: string, services: Pick<ApprovalNotificationServices, 'store' | 'sender'>, receipts: AutomaticReminderReceipts,
@@ -21,19 +21,25 @@ export async function sendAutomaticReminders(
   let attempted = 0;
   let accepted = 0;
   for (const rows of groups.values()) {
-    if (signal.aborted) break;
-    const { registrationId, notificationId } = rows[0]!;
+    const { registrationId } = rows[0]!;
+    let notificationId = rows[0]!.notificationId;
     const device = devices.get(registrationId);
-    if (!device) {
+    if (!device || signal.aborted) {
       await receipts.finish(claim.token, registrationId, notificationId, false, false);
       continue;
     }
-    const batch = rows.map(row => byId.get(row.reminderId)!).sort((a, b) => a.dueAt.getTime() - b.dueAt.getTime() || a.id.localeCompare(b.id));
-    const kind = request.ownerRequested ? request.kind : batch.every(o => o.dueAt > now) ? 'due_soon' :
-      batch.every(o => o.dueAt <= now) ? 'overdue' : 'mixed';
-    const itemId = batch[0]!.itemId;
-    const scoped = { ...request, kind, count: batch.length, itemId,
-      details: batch.slice(0, 3).map(o => ({ title: o.title, dueAt: request.ownerRequested ? null : o.dueAt.toISOString() })) };
+    const nextId = automaticReminderNotificationId(rows.map(row => row.reminderId));
+    if (nextId !== notificationId) {
+      // Reusing an ambiguous batch ID for a different payload could replace the original alert on the phone.
+      if (rows.some(row => row.uncertain)) {
+        await receipts.finish(claim.token, registrationId, notificationId, false, true);
+        continue;
+      }
+      await receipts.regroup(claim.token, registrationId, notificationId, nextId, rows.length);
+      notificationId = nextId;
+    }
+    const scoped = reminderBatch(request, rows.map(row => byId.get(row.reminderId)!), now);
+    const { itemId, kind } = scoped;
     const { title, body } = JSON.parse(buildPushPayload(scoped, now).toString('utf8'));
     const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body }, sound: 'default',
       category: 'jarvis.proactive', 'thread-id': 'jarvis.proactive' }, proactiveItemID: itemId, kind }));
@@ -52,11 +58,22 @@ export async function sendAutomaticReminders(
       for (const row of rows) row.accepted = true;
     }
   }
-  // A retired device with an unknown provider result may already have displayed its alert.
-  if (claim.rows.every(row => !devices.has(row.registrationId) && !row.accepted && !row.uncertain)) return undefined;
-  const pending = claim.rows.some(row => !row.accepted && (devices.has(row.registrationId) || row.uncertain));
-  const sent = !pending && occurrences.every(o => claim.rows.some(row => row.reminderId === o.id.toLowerCase() && row.accepted));
-  return { status: sent ? 'sent' : signal.aborted ? 'skipped' : 'failed',
-    reason: sent ? null : signal.aborted ? 'aborted' : 'provider_unavailable',
-    accepted, attempted, statusCode: sent ? 200 : null, provider: 'apns' };
+  const perOccurrence: Record<string, ReminderResult> = {};
+  for (const o of occurrences) {
+    const rows = claim.rows.filter(row => row.reminderId === o.id.toLowerCase());
+    const pending = rows.some(row => !row.accepted && (devices.has(row.registrationId) || row.uncertain));
+    if (pending) {
+      perOccurrence[o.id] = signal.aborted ? { status: 'skipped', reason: 'aborted', statusCode: null } :
+        { status: 'failed', reason: 'provider_unavailable', statusCode: null };
+    } else if (rows.some(row => row.accepted)) {
+      perOccurrence[o.id] = { status: 'sent', reason: null, statusCode: 200 };
+    } else {
+      // No current or possibly successful native delivery for this occurrence. Only it may use Web Push.
+      perOccurrence[o.id] = { status: 'skipped', reason: 'no_subscription', statusCode: null };
+    }
+  }
+  const results = Object.values(perOccurrence);
+  if (results.every(r => r.reason === 'no_subscription')) return undefined;
+  const summary = results.find(r => r.status === 'failed') ?? results.find(r => r.status === 'skipped') ?? results[0]!;
+  return { ...summary, accepted, attempted, provider: 'apns', perOccurrence };
 }
