@@ -355,7 +355,7 @@ export function createReminderTicker(options: {
         const result = outcome.perOccurrence?.[row.id] ?? outcome;
         if (result.status === 'sent') {
           await Promise.all([
-            update(row, { state: 'sent', itemId: item.id, sentDayKey: dayKey(options.now()) }),
+            update(row, { state: 'sent', itemId: item.id }),
             options.pushStore.updateItemDelivery(item.id, 'accepted', result.statusCode),
           ]);
         } else if (result.status === 'failed') {
