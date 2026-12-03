@@ -84,11 +84,11 @@ describe('real SQL Server migration contract', () => {
     try {
       expect(await get()).toEqual([defaultTiboResetWatch]);
       const watches = Array.from({ length: 50 }, (_, index) => ({
-        ...defaultTiboResetWatch, id: 'watch-' + index, interest: 'Codex ' + 'pricing '.repeat(32).trim(),
+        ...defaultTiboResetWatch, id: 'watch-' + index, interest: 'Codex ' + 'pricing '.repeat(28) + 'launch day',
       }));
       expect(await save(watches, [defaultTiboResetWatch])).toBe(200);
       expect(await get()).toEqual(watches);
-      const row = await pool.request().query('SELECT [key], DATALENGTH(value) AS bytes FROM dbo.settings');
+      const row = await pool.request().query('SELECT [key], CONVERT(int,DATALENGTH(value)) AS bytes FROM dbo.settings');
       expect(row.recordset).toHaveLength(1);
       expect(row.recordset[0].key).toBe('x_watchlist.watches');
       expect(row.recordset[0].bytes).toBeGreaterThan(8000);
