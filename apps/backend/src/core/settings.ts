@@ -832,9 +832,11 @@ function mergeSettings(stored: Partial<Settings>, catalogue: ModelCatalogue = fa
     const saved = stored.roles?.[role];
     const model = saved?.model ?? legacy.model ?? merged.roles[role].model;
     const effort = saved?.reasoningEffort ?? legacy.reasoningEffort ?? 'none';
+    const supported = reasoningForModel(catalogue, role, model);
+    const knownEfforts = supported.length ? supported : reasoningEfforts;
     merged.roles[role] = {
       model,
-      reasoningEffort: (reasoningEfforts as readonly string[]).includes(effort) ? effort as ReasoningEffort : 'none',
+      reasoningEffort: (knownEfforts as readonly string[]).includes(effort) ? effort as ReasoningEffort : 'none',
     };
   }
   merged.jarvis = {

@@ -36,6 +36,11 @@ describe('model roles across providers', () => {
     expect(validateSettingsPatch({ roles: { chat: { model: 'custom-deployment' } } }, empty)).toBeNull();
   });
 
+  it('uses a supported effort when an older preference follows a role to Terra', async () => {
+    const stored = settings({ 'roles.vision.model': '"gpt-6.1-terra"', 'roles.vision.reasoning_effort': '"minimal"' });
+    expect((await readSettings(stored, catalogue)).roles.vision).toEqual({ model: 'gpt-6.1-terra', reasoningEffort: 'none' });
+  });
+
   it('offers a priced Terra for vision and excludes retired models and task-only Astra from defaults', () => {
     expect(modelsForRole(catalogue, 'vision')).toContain(defaultRoleModels.vision);
     for (const role of ['research', 'image', 'codex', 'copilot'] as const) {
