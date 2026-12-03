@@ -20,7 +20,11 @@ const postSchema = z.object({
   matching_rules: z.array(z.object({ id: z.string() })),
 });
 
-type State = 'awaiting_credential' | 'connected' | 'delivery_retry' | 'received_reset' | 'rate_limited' | 'access_denied' | 'credits_required' | 'rule_error' | 'disconnected' | 'provider_error' | 'credential_error';
+export const tiboStreamStates = [
+  'awaiting_credential', 'connected', 'delivery_retry', 'received_reset', 'rate_limited', 'access_denied',
+  'credits_required', 'rule_error', 'disconnected', 'provider_error', 'credential_error',
+] as const;
+type State = typeof tiboStreamStates[number];
 interface Options {
   token: (signal: AbortSignal) => Promise<string | undefined>;
   deliver: (id: string, text: string, signal: AbortSignal) => Promise<void>;

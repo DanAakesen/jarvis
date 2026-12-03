@@ -9,6 +9,7 @@ import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagno
 import { brainLogReasons, brainTickOutcomes } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
+import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -139,7 +140,7 @@ const events = new Set([
   'factory.issue_create_outcome_uncertain',
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
   'system.smoke_check',
-  'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing',
+  'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
   'proactive.event_source',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
@@ -248,6 +249,7 @@ const proactiveFailureStages = new Set([
 const piTurnKinds = new Set<string>(allTurnKinds);
 /** What a proactive push alert was about; `proactive.alert` lists them, comma-separated. */
 const proactiveAlertClasses = new Set(['deadline_24h', 'calendar_clash', 'travel_disruption', 'insight']);
+const streamStates = new Set<string>(tiboStreamStates);
 /** Who owned a harness call, and which rule decided: `native` calls ran inside the harness and were never answered. */
 const piHarnessCallClasses = new Set(['native', 'client_owned', 'unknown']);
 const piHarnessCallRules = new Set([
@@ -591,6 +593,9 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
   }
   if (input.msg === 'proactive.billing') {
     return input.reason === 'daily_cost_retry' ? { reason: input.reason } : {};
+  }
+  if (input.msg === 'proactive.tibo_stream') {
+    return typeof input.state === 'string' && streamStates.has(input.state) ? { state: input.state } : {};
   }
   if (input.msg === 'proactive.reminder_tick' || input.msg === 'proactive.alert' || input.msg === 'proactive.events' ||
       input.msg === 'proactive.events_disabled' || input.msg === 'proactive.event_model_failed' ||
