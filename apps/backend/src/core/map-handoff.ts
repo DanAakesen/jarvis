@@ -1,3 +1,4 @@
+import {isAppleMapsQuery} from '@jarvis/contracts';
 import type {FastifyInstance} from 'fastify';
 
 export interface SharedMapPlace {
@@ -38,6 +39,23 @@ export function registerMapHandoff(app:FastifyInstance){
     records.delete(key);
   }
   app.addHook('onClose',async()=>{for(const key of records.keys())expire(key);});
+  app.post<{Body:{query:string;origin?:string}}>('/now/workspace/maps/nearest',{schema:{body:{
+    type:'object',additionalProperties:false,required:['query'],properties:{
+      query:{type:'string',minLength:1,maxLength:200},origin:{type:'string',minLength:1,maxLength:300}
+    }
+  }}},async(req,reply)=>{
+    const owner=app.ownerObjectId;
+    if(req.principal?.objectId.toLowerCase()!==owner.toLowerCase())return reply.code(403).send();
+    const query={...req.body,nearest:true as const};
+    if(!isAppleMapsQuery(query))return reply.code(400).send({error:'Invalid map search'});
+    try{
+      const receipt=await app.workspaceCommands.appleMaps(owner,query,false,AbortSignal.timeout(45000));
+      if(!receipt.matches||!receipt.nearest)return reply.code(422).send({error:'The iPhone could not confirm a nearest match'});
+      return reply.send({lookupId:receipt.lookupId});
+    }catch{
+      return reply.code(503).send({error:'Open Jarvis on the iPhone to run a nearest search'});
+    }
+  });
   const route='/now/workspace/maps/:lookupId';
   const params={type:'object',required:['lookupId'],properties:{lookupId:{type:'string',format:'uuid'}}};
   app.put<{Params:{lookupId:string};Body:SharedMapCard&{sessionId:string}}>(route,{bodyLimit:400000,schema:{params,body:cardSchema}},async(req,reply)=>{
