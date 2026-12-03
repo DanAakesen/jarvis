@@ -215,6 +215,9 @@ describe('owner reminder ticker delivery boundary', () => {
         sendAttempts: 0,
       });
       expect(noRecipient.send).not.toHaveBeenCalled();
+      expect(await noRecipient.ownerReminders.hasTaskReminderNear(
+        noRecipient.schedule.taskIdentity, noRecipient.schedule.fireAt, 5 * 60_000,
+      )).toBe(true);
     } finally {
       await noRecipient.ticker.stop();
     }

@@ -261,6 +261,7 @@ const historySchema = {
           text: { type: 'string' },
           model: { type: ['string', 'null'] },
           replyToTurnId: idSchema,
+          reminderItemId: { type: 'string', format: 'uuid' },
           interrupted: { type: 'boolean' },
           voiceMinutes: { type: ['number', 'null'], minimum: 0 },
           metadata: {

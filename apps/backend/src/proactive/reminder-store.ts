@@ -99,7 +99,7 @@ export function createMemoryProactiveReminderStore(
         .map((row) => ({ ...row }));
     },
     async countSent(dayKey) {
-      return [...rows.values()].filter(({ state, sentDayKey }) => state === 'sent' && sentDayKey === dayKey).length;
+      return [...rows.values()].filter(({ sentDayKey }) => sentDayKey === dayKey).length;
     },
     async updatePending(id, update, expectedFireAt) {
       const row = [...rows.values()].find((candidate) => candidate.id === id && candidate.state === 'pending');

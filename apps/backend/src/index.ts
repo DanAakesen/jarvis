@@ -609,9 +609,10 @@ try {
   const piAuth = createPiAuth(config.auth.tenantId, config.pi?.mcpSecret);
   const piRegistry = createPiTurnRegistry();
   const piStore = database ? createPiStore(database.pool) : undefined;
+  let announceSharedMessage: () => void = () => {};
   const proactiveStore = config.proactiveEnabled || config.pi
     ? database
-      ? createProactiveStore(database.pool, config.auth.ownerObjectId)
+      ? createProactiveStore(database.pool, config.auth.ownerObjectId, () => announceSharedMessage())
       : createMemoryProactiveStore(config.auth.ownerObjectId)
     : undefined;
   let piSources: readonly ProactiveSource[] = [];
@@ -1201,13 +1202,12 @@ try {
   // The PI brain: its own tools (message to Dan, notes in PI's corner of the vault, an inbox trail line), its Proactive switch and its
   // status. The brain itself is built when the event queue exists (registerProactive below); it needs the vault for its decision log.
   const piArea = vaultClient ? createPiArea({ vault: vaultClient }) : undefined;
-  let announceBrainMessage: () => void = () => {};
   let brainHandle: Brain | undefined;
   const chatDelivery = conversationStore
     ? createBrainComms({
       conversations: conversationStore, ownerObjectId: config.auth.ownerObjectId,
       pushEnabled: notifyReply !== undefined,
-      push: (message) => notifyReply?.(message), announce: () => announceBrainMessage(), now: () => new Date(),
+      push: (message) => notifyReply?.(message), announce: () => announceSharedMessage(), now: () => new Date(),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
   // Standing watches: free-text notes in PI's corner of the vault, woken by the same ticker, listed and stopped from chat.
@@ -1687,7 +1687,7 @@ try {
     ...(ownerInteractions ? { ownerInteractions } : {}),
     ...(phoneSessionStore ? { phoneSessionStore } : {}),
   });
-  announceBrainMessage = () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' });
+  announceSharedMessage = () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' });
   registerPushRoutes(app, config.pushEnabled, () => ({
     store: createPushStore(database!.pool),
     ...(proactiveStore ? {

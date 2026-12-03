@@ -76,6 +76,7 @@ function ownerReminderFinding(
     dedupeKey: createHash('sha256')
       .update(`owner_reminder|${schedule.id}|${schedule.fireAt.toISOString()}`)
       .digest('hex').slice(0, 32),
+    shareReminderInChat: true,
     title: reminderTitle(task.text),
     body: 'Owner-requested reminder for a task.',
     category: 'todo',
@@ -109,6 +110,7 @@ function itemBody(row: ReminderRow, now: Date): string {
 function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScope, ownerRequested: boolean, task?: {path:string; version:string}): FindingInput {
   return {
     dedupeKey: reminderDedupeKey(row.reminderKey),
+    shareReminderInChat: true,
     title: row.title,
     body: itemBody(row, now),
     category: 'todo',
@@ -210,11 +212,6 @@ export function createReminderTicker(options: {
 
     const subscriptions = await options.pushStore.listSubscriptions(options.ownerObjectId);
     const hasRecipients = subscriptions.length > 0 || await options.hasNativeRecipients?.() === true;
-    if (!hasRecipients && !quiet) {
-      await Promise.all(remaining.map((row) =>
-        update(row, { state: 'suppressed', reason: 'no_subscription' })));
-      return;
-    }
     if (signal.aborted) return;
 
     let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; ownerRequested: boolean; task?: {path:string;version:string} }> | undefined;
@@ -268,10 +265,6 @@ export function createReminderTicker(options: {
       }
     }
     if (sendable.length === 0 || signal.aborted) return;
-    if (!hasRecipients) {
-      await Promise.all(sendable.map((row) => update(row, { state: 'suppressed', reason: 'no_subscription' })));
-      return;
-    }
 
     const eligible: ReminderRow[] = [];
     if (!options.ledger) return;
@@ -297,24 +290,30 @@ export function createReminderTicker(options: {
     const today = dayKey(now);
     const alreadySent = await options.reminders.countSent(today);
     const allowance = Math.max(0, maxHealthReminders - alreadySent);
-    const capped = eligible.slice(allowance);
+    // Provider retries already have a shared message and do not consume another slot.
+    const newOccurrences = eligible.filter(row => !row.sentDayKey);
+    const capped = newOccurrences.slice(allowance);
     await Promise.all(capped.map((row) => update(row, { state: 'suppressed', reason: 'daily_cap' })));
-    const allowed = eligible.slice(0, allowance);
+    const allowed = [...eligible.filter(row => row.sentDayKey), ...newOccurrences.slice(0, allowance)];
     if (allowed.length === 0 || signal.aborted) return;
 
     const items = [];
     for (const candidate of allowed) {
       if (signal.aborted) return;
-      items.push({
-        row: candidate,
-        item: await options.store.items.upsertFinding(findingFor(
+      const item = await options.store.items.upsertFinding(findingFor(
           candidate, now, verifiedScopes.get(candidate.reminderKey) ?? 'unknown',
           verifiedKeys?.get(candidate.reminderKey)?.ownerRequested === true,
           verifiedKeys?.get(candidate.reminderKey)?.task,
-        )),
-      });
+        ));
+      if (!candidate.sentDayKey && !await update(candidate, { itemId: item.id, sentDayKey: today })) continue;
+      items.push({ row: candidate, item });
     }
     if (items.length === 0 || signal.aborted) return;
+    if (!hasRecipients) {
+      await Promise.all(items.map(({ row, item }) =>
+        update(row, { itemId: item.id, state: 'suppressed', reason: 'no_subscription' })));
+      return;
+    }
 
     const latestSettings = await options.store.settings.read();
     if (signal.aborted || !proactiveSourceAllowed(latestSettings, 'todos') ||
@@ -352,12 +351,10 @@ export function createReminderTicker(options: {
       }, signal);
 
       if (outcome.status === 'sent') {
-        const sentDayKey = dayKey(options.now());
         await Promise.all(items.flatMap(({ row, item }) => [
           update(row, {
             state: 'sent',
             itemId: item.id,
-            sentDayKey,
           }),
           options.pushStore.updateItemDelivery(item.id, 'accepted', outcome.statusCode),
         ]));
@@ -440,9 +437,14 @@ export function createReminderTicker(options: {
       const stillClaimed = await schedules.get(schedule.id);
       if (stillClaimed?.state !== 'sending' || stillClaimed.claimToken !== schedule.claimToken) continue;
       const noCurrentRecipient = subscriptions.length === 0 && !await options.hasNativeRecipients?.();
+      const item = await options.store.items.upsertFinding(ownerReminderFinding(schedule, task!, now));
       if (noCurrentRecipient && schedule.recipientCount === 0 && schedule.sendAttempts === 0) {
+        const next = nextOwnerOccurrence(schedule, now);
         await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: 'suppressed',
+          state: next ? 'scheduled' : 'suppressed',
+          ...(next ? { fireAt: next } : {}),
+          itemId: item.id,
+          lastFireAt: schedule.fireAt,
           reason: 'no_subscription',
           lastDelivery: 'suppressed',
           lastProvider: null,
@@ -454,9 +456,6 @@ export function createReminderTicker(options: {
         });
         continue;
       }
-      const item = await options.store.items.upsertFinding(ownerReminderFinding(
-        schedule, task!, now,
-      ));
       if (signal.aborted) return;
       const latestClaim = await schedules.get(schedule.id);
       if (latestClaim?.state !== 'sending' || latestClaim.claimToken !== schedule.claimToken) continue;
@@ -552,8 +551,11 @@ export function createReminderTicker(options: {
           });
         }
       } else if (outcome.reason === 'no_subscription') {
+        const next = nextOwnerOccurrence(schedule, now);
         await schedules.finishClaim(schedule.id, schedule.claimToken!, {
-          state: 'suppressed',
+          state: next ? 'scheduled' : 'suppressed',
+          ...(next ? {fireAt: next} : {}),
+          lastFireAt: schedule.fireAt,
           reason: 'no_subscription',
           lastDelivery: 'suppressed',
           lastProvider: outcome.provider ?? null,
