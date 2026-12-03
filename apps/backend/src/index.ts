@@ -63,7 +63,7 @@ import {
   normalizeFoundryProjectEndpoint,
 } from './voice/live-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
-import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel } from './core/model-catalog.js';
+import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel, type ModelCatalogueReader } from './core/model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
 import { createArmModelDeploymentClient, createModelDeploymentWorkflow } from './core/model-deployments.js';
 import { createSleepModule } from './operations/sleep.js';
@@ -534,7 +534,7 @@ try {
       .finally(() => { webhookSecretRequest = undefined; });
     return webhookSecretRequest;
   };
-  const modelCatalogue = config.foundryAccountResourceId && credential
+  const modelCatalogue: ModelCatalogueReader = config.foundryAccountResourceId && credential
     ? createArmModelCatalogueReader({
       resourceId: config.foundryAccountResourceId,
       getToken: async (scope, signal) => {
@@ -544,8 +544,8 @@ try {
       },
     })
     : { read: async () => fallbackModelCatalogue() };
-  const embeddingModel = async () => settingsStore
-    ? (await readSettings(settingsStore, await modelCatalogue.read())).roles.embedding.model
+  const embeddingModel = async (options?: { fresh?: boolean }) => settingsStore
+    ? (await readSettings(settingsStore, await modelCatalogue.read(options))).roles.embedding.model
     : config.foundryMemoryEmbeddingDeploymentName ?? 'text-embedding-3-small';
   const embeddingClients = new Map<string, MemoryEmbedder>();
   const statusEvidenceWriter: { current?: Pick<SystemStatusReader, 'recordEvidence'> } = {};
@@ -1368,7 +1368,7 @@ try {
   ) => {
     if (!configured) return { status: 'down' as const, details: { configured: false } };
     try {
-      const catalogue = await modelCatalogue.read();
+      const catalogue = await modelCatalogue.read({ fresh: true });
       const deploymentAvailable = catalogue.deployments.some(({ capabilities }) => capabilities.includes(capability));
       if (catalogue.source !== 'arm') {
         return { status: 'unknown' as const, details: { configured: true, deploymentAvailable, catalogue: 'fallback' } };
@@ -1481,7 +1481,7 @@ try {
       if (!vaultIndexStore || !config.foundryProjectEndpoint || !credential) {
         return { status: 'down', details: { configured: false } };
       }
-      const model = await embeddingModel();
+      const model = await embeddingModel({ fresh: true });
       const summary = await vaultIndexStore.summary(model, AbortSignal.timeout(2_000));
       return assessVaultIndex(summary, vaultModule?.syncStatus() ?? {
         outcome: 'pending', latestAttemptAt: null, lastSuccessfulAt: null,
@@ -1492,7 +1492,7 @@ try {
       if (!githubAppTokenIssuer.readInstallationPermissions) {
         return { status: 'unknown', details: { configured: true, permissions: 'unavailable' } };
       }
-      const permissions = await githubAppTokenIssuer.readInstallationPermissions('DanAakesen/jarvis');
+      const permissions = await githubAppTokenIssuer.readInstallationPermissions('DanAakesen/jarvis', { fresh: true });
       return {
         status: 'ok',
         details: {
@@ -1534,7 +1534,7 @@ try {
       };
     },
   }, deployedCommit && /^[\da-f]{7,64}$/iu.test(deployedCommit) ? deployedCommit.toLowerCase() : undefined,
-  Date.now, undefined, database ? createStatusEvidenceStore(database.pool) : undefined);
+  Date.now, database ? createStatusEvidenceStore(database.pool) : undefined);
   statusEvidenceWriter.current = systemStatusReader;
   // A cold managed-identity token took about 7 s on the first Watch dictation; keep one warm and refreshed.
   const watchSpeechToken = credential && config.foundryEndpoints ? createVoiceCredentialCache(async (scope, signal) => {

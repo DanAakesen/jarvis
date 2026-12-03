@@ -537,6 +537,35 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests.first?.method, .delete)
     }
 
+    func testReopeningStatusWithAWarmSnapshotReadsCurrentHealth() async throws {
+        let checkedAt = "2026-11-22T10:00:00.000Z"
+        func response(_ databaseStatus: JarvisStatusValue) throws -> HTTPResponse {
+            let entries = JarvisStatusCheckID.allCases.map { check in
+                JarvisStatusEntry(id: check.rawValue, status: check == .database ? databaseStatus : .ok,
+                                  checkedAt: checkedAt)
+            }
+            let snapshot = JarvisStatusSnapshot(checkedAt: checkedAt, entries: entries)
+            return HTTPResponse(statusCode: 200, body: try JSONEncoder().encode(snapshot))
+        }
+        let transport = FakeHTTPTransport([.response(try response(.ok)), .response(try response(.down))])
+        let client = JarvisStatusClient(client: try makeClient(transport: transport))
+        let now = Date(timeIntervalSince1970: 1_795_344_000)
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { now })
+        await cache.bind(account: "fixture-owner")
+        let repository = JarvisRepository<JarvisStatusSnapshot>(cache: cache, kind: .status) { _ in
+            .modified(try await client.snapshot(), validator: nil)
+        }
+
+        let before = await repository.resolve()
+        let after = await repository.resolve()
+        XCTAssertEqual(before.value?.entries.first(where: { $0.check == .database })?.status, .ok)
+        XCTAssertEqual(after.value?.entries.first(where: { $0.check == .database })?.status, .down)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), ["/api/status", "/api/status"])
+        XCTAssertTrue(requests.allSatisfy { $0.headers["Cache-Control"] == "no-cache" })
+        XCTAssertTrue(requests.allSatisfy { $0.headers["If-None-Match"] == nil })
+    }
+
     func testReopeningWarmPersonalFolderShowsAnOutsideWriteWithoutPullToRefresh() async throws {
         let item = ["path": "Personal/Test 2.md", "title": "Test 2", "folder": "Personal",
                     "directory": "Personal", "updatedAt": "2026-11-22T10:00:00.000Z"]
