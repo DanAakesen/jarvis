@@ -83,7 +83,7 @@ function ownerReminderFinding(
     ownerRequested: true,
     urgency: 'normal',
     dueAt: schedule.fireAt.toISOString(),
-    evidence: [{ source: 'todos', label: 'Todo list', observedAt: now.toISOString() }],
+    evidence: [{ source: 'todos', label: 'Todo list', ...(task?.version ? {task:{path:task.path,version:task.version}} : {}), observedAt: now.toISOString() }],
     runId: null,
   };
 }
@@ -106,7 +106,7 @@ function itemBody(row: ReminderRow, now: Date): string {
   return `Was due at ${time}`;
 }
 
-function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScope, ownerRequested: boolean): FindingInput {
+function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScope, ownerRequested: boolean, task?: {path:string; version:string}): FindingInput {
   return {
     dedupeKey: reminderDedupeKey(row.reminderKey),
     title: row.title,
@@ -116,7 +116,7 @@ function findingFor(row: ReminderRow, now: Date, suggestionScope: SuggestionScop
     ...(ownerRequested ? { ownerRequested: true } : {}),
     urgency: 'time_critical',
     dueAt: row.dueAt.toISOString(),
-    evidence: [{ source: 'todos', label: 'Todo list', observedAt: now.toISOString() }],
+    evidence: [{ source: 'todos', label: 'Todo list', ...(task?.version ? {task:{path:task.path,version:task.version}} : {}), observedAt: now.toISOString() }],
     runId: null,
   };
 }
@@ -217,14 +217,24 @@ export function createReminderTicker(options: {
     }
     if (signal.aborted) return;
 
-    let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; ownerRequested: boolean }> | undefined;
+    let verifiedKeys: Map<string, { scope: SuggestionScope; taskIdentity: string; ownerRequested: boolean; task?: {path:string;version:string} }> | undefined;
     try {
       const todos = await readTodos(options.vault, signal);
+      const ambiguous = new Set<string>();
+      const seen = new Set<string>();
+      for (const todo of todos) {
+        if (!todo.dueAt || !Number.isFinite(Date.parse(todo.dueAt))) continue;
+        const key = reminderKey(todo.text, new Date(todo.dueAt).toISOString(), todo.remindAtDue);
+        if (seen.has(key)) ambiguous.add(key);
+        seen.add(key);
+      }
       verifiedKeys = new Map(todos.filter((todo) => !todo.done && todo.highPriority && todo.dueHasTime &&
         typeof todo.dueAt === 'string' && Number.isFinite(Date.parse(todo.dueAt)))
         .map((todo) => [reminderKey(todo.text, new Date(todo.dueAt!).toISOString(), todo.remindAtDue), {
           scope: todo.scopeOverride ?? taskFolderScope(todo.path) ?? 'unknown',
           taskIdentity: todo.taskIdentity,
+          ...(!ambiguous.has(reminderKey(todo.text, new Date(todo.dueAt!).toISOString(), todo.remindAtDue))
+            ? {task:{path:todo.path,version:todo.version}} : {}),
           ownerRequested: todo.remindAtDue === true,
         }]));
     } catch {
@@ -300,6 +310,7 @@ export function createReminderTicker(options: {
         item: await options.store.items.upsertFinding(findingFor(
           candidate, now, verifiedScopes.get(candidate.reminderKey) ?? 'unknown',
           verifiedKeys?.get(candidate.reminderKey)?.ownerRequested === true,
+          verifiedKeys?.get(candidate.reminderKey)?.task,
         )),
       });
     }

@@ -66,6 +66,10 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 
 ### Windows turns and embedded tabs
 
+On a voice socket advertising `windowsVision` in `jarvis.session.ready`, Windows opts in with `jarvis.voice.visual.source` (screen, camera or null). For each delegated Windows utterance, the relay may request one fresh caption via `jarvis.voice.visual.request`. Reply on the same socket with `jarvis.voice.visual.result`, matching `id`, `description` and ISO `capturedAt`. Changing the source invalidates the request. Frames use the existing authenticated frame budget.
+
+Task reminders may include `evidence[].task` with vault path and version. Match both before opening a task. Older and ambiguous reminders may lack this reference.
+
 On Windows, send the same installation-runtime UUID in `x-jarvis-windows-client` on `GET /now/events` and `POST /now/workspace/state`, including after reconnect. The ready event advertises `windowsTurnOrigin: true`. Include open panel tab IDs in the desktop snapshot.
 
 - When the ready event advertises `windowsVoiceTab: true`, the first Voice audio append may include a UUID `windowsTabGrant` beside a browser origin. It applies only to that original tab. The Windows client checks the grant on every shared-page operation. Revoking or replacing it invalidates pending reads. The grant stays out of audio-provider messages and model prompts.

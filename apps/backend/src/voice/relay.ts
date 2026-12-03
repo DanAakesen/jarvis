@@ -1,3 +1,4 @@
+import { WindowsVoiceVision } from './windows-vision.js';
 import { withVoiceTab, type WindowsTurnOrigin } from '../core/windows-origin.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger } from 'fastify';
@@ -211,6 +212,7 @@ function registerVoiceRoute(
     let sessionId: string | undefined;
     let carPlay = false;
     let windowsOrigin: WindowsTurnOrigin | undefined;
+    const windowsVision = new WindowsVoiceVision();
     let receivedAudio = false;
     let microphoneActive = false;
     let microphoneMuted = true;
@@ -703,7 +705,14 @@ function registerVoiceRoute(
         textLength: turnText.length,
         language,
       }, 'voice.pi_turn_started');
+      if (group.windowsOrigin) piTurns.cancel();
+      const visualContext = group.windowsOrigin
+        ? await windowsVision.capture(sendClient, AbortSignal.any([signal, controller.signal]), turnText)
+        : undefined;
+      if (signal.aborted || controller.signal.aborted || !termination.isActive ||
+          pendingDelegationGroup !== group) return;
       piTurns.start({
+        ...(visualContext ? {visualContext} : {}),
         text: turnText,
         messageId: message.id,
         sessionId: message.sessionId,
@@ -883,7 +892,7 @@ function registerVoiceRoute(
         diagnostics.clearWatchdog();
         diagnostics.stage('session_started');
         flushQueuedProviderEvents();
-        sendClient({ type: 'jarvis.session.ready', sessionId, audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 } });
+        sendClient({ type: 'jarvis.session.ready', windowsVision:true, sessionId, audio: { format: 'pcm16le', sampleRate: VOICE_SAMPLE_RATE, channels: 1 } });
         refreshActivity('microphone_active');
         if (sessionId && statusAnnouncer) {
           unregisterVisionVoice = visionWatch?.registerVoice(
@@ -1208,6 +1217,7 @@ function registerVoiceRoute(
         }
         return;
       }
+      if (windowsVision.receive(event)) return;
       if (event.type === 'jarvis.camera.state' && event.on === true ||
           event.type === 'jarvis.screen.context') {
         sendClient({
