@@ -13,7 +13,7 @@ void app.whenReady().then(async()=>{
  const win=new BrowserWindow({width:1280,height:840,useContentSize:true,show:false,webPreferences:{offscreen:true,backgroundThrottling:false,sandbox:true,contextIsolation:true}});
  const wc=win.webContents;
  wc.setFrameRate(30);
- await win.loadFile(join(__dirname,'../release/Jarvis-win32-x64/resources/app.asar/dist/index.html'));
+ await win.loadFile(join(__dirname,`../release/Jarvis-win32-${require('./windows-arch.cjs')()}/resources/app.asar/dist/index.html`));
  async function run(fn,arg){return wc.executeJavaScript('('+fn.toString()+')('+JSON.stringify(arg)+')');}
  async function click(label){
    for(let i=0;i<80;i++){

@@ -172,7 +172,7 @@ app.whenReady().then(async()=>{
   wc.setWindowOpenHandler(()=>({action:"deny"}));
   wc.on("will-navigate",e=>e.preventDefault());
   registerOwnerService({userData,owns:e=>e.sender===wc&&e.senderFrame===wc.mainFrame,send(){},resetPanel(){},artifacts:{clear(){}}});
-  await w.loadFile(join(__dirname,"../release/Jarvis-win32-x64/resources/app.asar/dist/index.html"));
+  await w.loadFile(join(__dirname,`../release/Jarvis-win32-${require("./windows-arch.cjs")()}/resources/app.asar/dist/index.html`));
   if(process.env.JARVIS_SETTINGS_AUDIT==="1"){
     const fields=require("node:module").stripTypeScriptTypes(readFileSync(join(__dirname,"../src/ui/settings-fields.ts"),"utf8")).replace(/^export /gm,"");
     const audit=await wc.executeJavaScript("(async()=>{"+fields+`

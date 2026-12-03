@@ -26,7 +26,7 @@ another. The same renderer is also reviewable at http://127.0.0.1:5178. That
 browser preview adds edge, motion and surface controls around the widget.
 
 Run `npm run package:windows` to build the portable x64 distribution under
-`release/Jarvis-win32-x64/`. Keep the folder together and launch `Jarvis.exe`.
+`release/Jarvis-win32-arm64/` on Snapdragon PCs and `release/Jarvis-win32-x64/` on x64 PCs. Packaging, private installation and installed-build checks use the native Windows architecture. Set `JARVIS_WINDOWS_ARCH` to select a different target. Keep the folder together and launch `Jarvis.exe`.
 The portable and checkout builds share the same Windows profile. For the private
 signed installation, run `pwsh -File scripts/install-private.ps1` after packaging.
 The stable launcher verifies the local update signature, checks the archive hash

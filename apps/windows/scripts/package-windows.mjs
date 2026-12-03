@@ -3,10 +3,12 @@ import {build} from "vite";
 import {cp, mkdir, mkdtemp, rm, writeFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
+import windowsArchitecture from "./windows-arch.cjs";
 import pkg from "../package.json" with {type:"json"};
 
 // Bundle only main-process dependencies. The installed application never resolves
 // packages through the development checkout or the shared contracts symlink.
+const arch=windowsArchitecture();
 const output=await mkdtemp(join(tmpdir(),"jarvis-output-"));
 const stage=await mkdtemp(join(tmpdir(),"jarvis-windows-"));
 try{
@@ -24,14 +26,14 @@ try{
     name:pkg.name,productName:"Jarvis",version:pkg.version,type:"module",main:pkg.main
   }));
   const paths=await packager({
-    tmpdir:false,dir:stage,out:output,platform:"win32",arch:"x64",
+    tmpdir:false,dir:stage,out:output,platform:"win32",arch,
     name:"Jarvis",electronVersion:pkg.devDependencies.electron,icon:resolve("public/jarvis.ico"),
     appVersion:pkg.version,asar:{unpack:"**/*.exe"},prune:false,overwrite:true,
     win32metadata:{CompanyName:"Jarvis",ProductName:"Jarvis",FileDescription:"Jarvis for Windows"}
   });
   // Windows can hold the staged binary open across the final directory
   // rename into the checkout. Publish the completed bundle by copying.
-  const dest=resolve(import.meta.dirname,"../release/Jarvis-win32-x64");
+  const dest=resolve(import.meta.dirname,`../release/Jarvis-win32-${arch}`);
   if(paths.length!==1)throw Error("Expected one Windows build.");
   await rm(dest,{recursive:true,force:true,maxRetries:5});
   await cp(paths[0],dest,{recursive:true});
