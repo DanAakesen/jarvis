@@ -1140,6 +1140,33 @@ async function writeHandler(
   throw new Error('GitHub write tool is not implemented');
 }
 
+/** Writes for an explicit owner action on a freshly verified Factory PR. */
+export async function executeFactoryDeliveryAction(
+  issuer: GitHubAppTokenIssuer,
+  repository: string,
+  action: { kind: 'merge'; number: number; headSha: string } | { kind: 'rerun'; runId: number; headSha: string },
+  signal: AbortSignal,
+): Promise<void> {
+  const base = `/repos/${repository.split('/').map(encodeURIComponent).join('/')}`;
+  if (action.kind === 'merge') {
+    const token = await issuer.issue(repository);
+    const result = object(await githubJson(`${base}/pulls/${action.number}/merge`, token, signal, 'PUT', {
+      merge_method: 'squash', sha: action.headSha,
+    }));
+    if (result?.merged !== true) throw new Error('Merge outcome unverified');
+  } else {
+    if (!issuer.issueWithPermissions) throw new Error('Rerun permission unavailable');
+    const token = await issuer.issueWithPermissions(repository, { actions: 'write' });
+    const path = `${base}/actions/runs/${action.runId}`;
+    const run = object(await githubJson(path, token, signal));
+    if (run?.status !== 'completed' || run.head_sha !== action.headSha || run.event !== 'pull_request' ||
+        !['failure', 'cancelled', 'timed_out', 'startup_failure'].includes(String(run.conclusion))) {
+      throw new ToolRefusal('This workflow attempt changed. Refresh its status before retrying.');
+    }
+    await githubJson(`${path}/rerun-failed-jobs`, token, signal, 'POST', {});
+  }
+}
+
 const writeDefinitionsComplete: readonly OperationDefinition[] = [
   { name: 'issue_update', description: 'Update issue fields, state, labels, assignees and milestone.', permission: { name: 'issues', access: 'write' }, properties: { ...repoProperties, number: issueNumber, title: { type: 'string', maxLength: 500 }, body: { type: 'string', maxLength: 50_000 }, state: { type: 'string', enum: ['open', 'closed'] }, stateReason: { type: 'string', enum: ['completed', 'not_planned', 'reopened'] }, labelsAdd: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 100 } }, labelsRemove: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 100 } }, labelsSet: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 100 } }, assignees: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 39 } }, milestone: { type: ['integer', 'null'], minimum: 1 } }, required: ['number'] },
   { name: 'pr_create', description: 'Create a pull request directly from a head branch into a base branch.', permission: { name: 'pull_requests', access: 'write' }, properties: { ...repoProperties, head: { type: 'string', minLength: 1, maxLength: 255 }, base: { type: 'string', minLength: 1, maxLength: 255 }, title: { type: 'string', minLength: 1, maxLength: 500 }, body: { type: 'string', maxLength: 50_000 }, draft: { type: 'boolean' } }, required: ['head', 'base', 'title'] },

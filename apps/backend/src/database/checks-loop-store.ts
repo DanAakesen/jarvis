@@ -1,4 +1,5 @@
 import sql from 'mssql';
+import { insertFactoryChatMessage } from './task-status-notification-store.js';
 import { insertActivityAlert } from './alert-store.js';
 
 export interface FailedCheckRun {
@@ -135,7 +136,7 @@ async function selectRuns(
   return result.recordset.map(mapRun);
 }
 
-export function createChecksLoopStore(pool: sql.ConnectionPool, announce?: () => void): ChecksLoopStore {
+export function createChecksLoopStore(pool: sql.ConnectionPool, announce?: () => void, pushOwner?: string): ChecksLoopStore {
   return {
     async getFailedRun(repository, runId) {
       return (await selectRuns(pool, { limit: 1, repository, runId, pendingOnly: false }))[0] ?? null;
@@ -171,8 +172,7 @@ export function createChecksLoopStore(pool: sql.ConnectionPool, announce?: () =>
           .input('runId', sql.BigInt, run.runId)
           .input('attempt', sql.Int, run.attempt)
           .input('taskId', sql.BigInt, BigInt(run.taskId))
-          .input('message', sql.NVarChar(sql.MAX), message)
-          .query<{ needsAlert: boolean }>(`UPDATE run SET notified_attempt = @attempt
+          .query<{ sessionId: string | null }>(`UPDATE run SET notified_attempt = @attempt
             FROM dbo.workflow_runs AS run
             INNER JOIN dbo.projects AS project ON project.id = run.project_id
             INNER JOIN dbo.pull_requests AS pr ON pr.id = run.pull_request_id
@@ -183,13 +183,13 @@ export function createChecksLoopStore(pool: sql.ConnectionPool, announce?: () =>
               AND run.status = N'completed' AND run.conclusion IN (N'failure', N'cancelled')
               AND run.run_attempt = @attempt AND ISNULL(run.notified_attempt, 0) < @attempt;
             IF @@ROWCOUNT = 0 RETURN;
-            INSERT dbo.messages (jarvis_session_id, role, text, model, language)
-            SELECT original.jarvis_session_id, N'jarvis', @message, NULL, N'en'
+            SELECT CONVERT(varchar(20), original.jarvis_session_id) AS sessionId
             FROM dbo.tasks AS task
-            INNER JOIN dbo.messages AS original ON original.id = task.origin_message_id
-            WHERE task.id = @taskId;
-            SELECT CAST(CASE WHEN @@ROWCOUNT = 0 THEN 1 ELSE 0 END AS bit) AS needsAlert;`);
-        if (recordset?.[0]?.needsAlert) {
+            LEFT JOIN dbo.messages AS original ON original.id = task.origin_message_id
+            WHERE task.id = @taskId;`);
+        if (recordset?.[0]?.sessionId) {
+          await insertFactoryChatMessage(transaction, { sessionId: recordset[0].sessionId, text: message, language: 'en' }, pushOwner);
+        } else if (recordset?.length) {
           await insertActivityAlert(transaction, {
             type: 'factory_workflow_failure',
             dedupeKey: `factory-ci:${run.repository}:${run.runId}:${run.attempt}`,

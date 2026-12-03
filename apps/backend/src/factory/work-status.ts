@@ -1,3 +1,4 @@
+import { describePullRequest, pullRequestFlowStep } from './delivery-summary.js';
 import type { FastifyInstance } from 'fastify';
 import type { WorkStatus, WorkStatusInput } from '@jarvis/contracts';
 import type { GitHubIssue } from '../github/issues.js';
@@ -211,6 +212,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     number: pull.number, url: pull.url, state: pull.state, draft: pull.draft,
     merged: pull.state === 'merged',
     checks: pull.checks, mergeSha: pull.mergeSha,
+    ...(pull.checkRuns ? { checkRuns: pull.checkRuns, deliveryHeadline: describePullRequest(pull), flowStep: pullRequestFlowStep(pull) } : {}),
   }));
   const merged = pulls.filter((pull) => pull.state === 'merged');
   const deliveryMerged = merged.filter((pull) => pull.linkedIssues.includes(issueNumber ?? 0) ||

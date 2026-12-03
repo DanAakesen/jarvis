@@ -1093,6 +1093,37 @@ export interface WorkStatusInput {
   query?: string;
   project?: string;
 }
+export interface FactoryDeliveryCheck {
+  name: string;
+  state: 'pending' | 'passed' | 'failed';
+  conclusion: string | null;
+  url: string | null;
+  runId: number | null;
+}
+
+export type FactoryFlowStep = 'queued' | 'working' | 'pull_request' | 'checks' | 'review' | 'merged';
+
+export interface FactoryDeliverySummary {
+  flowStep: FactoryFlowStep;
+  taskId: string;
+  projectName: string;
+  workerState: string;
+  headline: string;
+  explanation: string | null;
+  checkedAt: string;
+  pullRequest: {
+    number: number;
+    url: string;
+    state: 'open' | 'closed' | 'merged' | null;
+    headSha: string | null;
+    checks: 'pending' | 'passed' | 'failed' | null;
+    checkRuns: FactoryDeliveryCheck[];
+  } | null;
+  deployment: { status: 'verified' | 'failed' | 'pending' | 'unknown'; url: string | null } | null;
+  canMerge: boolean;
+  canRerun: boolean;
+}
+
 export interface WorkStatus {
   verdict: 'delivered' | 'in_progress' | 'needs_attention' | 'not_started';
   project: { id: string; name: string; repo: string } | null;
@@ -1101,7 +1132,8 @@ export interface WorkStatus {
     attemptCount: number; linked: boolean }[];
   pullRequests: { number: number; url: string; state: 'open' | 'closed' | 'merged'; draft: boolean;
     merged: boolean;
-    checks: 'pending' | 'passed' | 'failed'; mergeSha: string | null }[];
+    checks: 'pending' | 'passed' | 'failed'; mergeSha: string | null;
+    checkRuns?: FactoryDeliveryCheck[]; deliveryHeadline?: string; flowStep?: FactoryFlowStep }[];
   deployments: { sha: string; status: 'verified' | 'failed' | 'pending' | 'unknown';
     source: 'release' | 'actions'; url: string | null }[];
   warnings: string[];

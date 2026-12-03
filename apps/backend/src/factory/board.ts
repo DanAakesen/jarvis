@@ -1,3 +1,4 @@
+import type { FactoryDeliveryCheck } from '@jarvis/contracts';
 import type {
   BoardCard, FactoryBoard, FactoryBoardColumn, FactoryBoardColumnId, FactoryBoardTask,
 } from '@jarvis/contracts';
@@ -101,6 +102,9 @@ export interface WorkPullRequest {
   mergeSha: string | null;
   linkedIssues: number[];
   checksIncomplete?: boolean;
+  headSha?: string;
+  mergeableState?: string;
+  checkRuns?: FactoryDeliveryCheck[];
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -608,15 +612,37 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         !status || !Array.isArray(status.statuses) || !Number.isSafeInteger(status.total_count) ||
         status.total_count !== status.statuses.length ||
         !['pending', 'success', 'failure', 'error'].includes(String(status.state));
+      const failedConclusions = ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'];
       const failed = status?.state === 'failure' || status?.state === 'error' ||
-        runs.some((run) => ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure']
-          .includes(String(run?.conclusion)));
+        runs.some((run) => failedConclusions.includes(String(run?.conclusion)));
+      const checkRuns: FactoryDeliveryCheck[] = runs.flatMap((run) => {
+        if (!run || typeof run.name !== 'string') return [];
+        const prefix = `https://github.com/${repository}/actions/runs/`;
+        const details = typeof run.details_url === 'string' && run.details_url.startsWith(prefix)
+          ? /^([1-9][0-9]{0,15})(?:\/job\/[1-9][0-9]*)?$/u.exec(run.details_url.slice(prefix.length))
+          : null;
+        const id = details ? Number(details[1]) : null;
+        const runId = id !== null && Number.isSafeInteger(id) ? id : null;
+        const conclusion = typeof run.conclusion === 'string' ? run.conclusion : null;
+        return [{
+          name: run.name.slice(0, 160),
+          state: run.status !== 'completed' ? 'pending' :
+            failedConclusions.includes(conclusion ?? '') ? 'failed' :
+            ['success', 'neutral', 'skipped'].includes(conclusion ?? '') ? 'passed' : 'pending',
+          conclusion,
+          url: runId === null ? null : `${prefix}${runId}`,
+          runId,
+        }];
+      });
       const passed = !checksIncomplete && (runs.length > 0 || (status?.total_count as number) > 0) &&
         (status?.total_count === 0 || status?.state === 'success') &&
         runs.every((run) => run?.status === 'completed' && ['success', 'neutral', 'skipped'].includes(String(run.conclusion)));
       return { number, url: parsed.url, state: raw.merged ? 'merged' : raw.state,
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
         linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
+        headSha: head,
+        ...(typeof raw.mergeable_state === 'string' ? { mergeableState: raw.mergeable_state } : {}),
+        checkRuns,
         ...(checksIncomplete ? { checksIncomplete: true } : {}),
         checks: failed ? 'failed' : passed ? 'passed' : 'pending' };
     },

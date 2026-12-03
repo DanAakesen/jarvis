@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { applyMigrations, readMigrations } from './migrations.js';
+import { createApprovalNotificationStore } from './approval-notification-store.js';
+import { createTaskStatusNotificationStore } from './task-status-notification-store.js';
 import sql from 'mssql';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createChecksLoopStore } from './checks-loop-store.js';
@@ -17,15 +19,16 @@ const repository = 'example/jarvis';
 const branch = 'jarvis/task-1';
 const headSha = 'a'.repeat(40);
 const runId = 47205065179;
+const owner = randomUUID();
 
 beforeAll(async () => {
   await administrator.connect();
   await administrator.request().batch(`CREATE DATABASE [${database}];`);
   await pool.connect();
-  for (const migration of ['0001_core_tables', '0002_sandbox_operations', '0009_github_release_records',
-    '0011_alert_deduplication', '0020_chat_message_steering', '0117_factory_workflow_notifications']) {
-    await pool.request().batch(await readFile(new URL(`../../../../db/migrations/${migration}.sql`, import.meta.url), 'utf8'));
-  }
+  await applyMigrations(pool, await readMigrations());
+  await createApprovalNotificationStore(pool).upsert(owner, {
+    deviceToken: 'cb'.repeat(32), showActions: true, timeZone: 'Europe/Copenhagen',
+  });
   await pool.request().batch(`
     INSERT dbo.projects (name, repo, default_branch, default_agent, policy, sandbox_size, tech)
     VALUES (N'Jarvis', N'example/jarvis', N'main', N'copilot', N'deliver_pr', N'1x2', N'node');
@@ -51,7 +54,7 @@ afterAll(async () => {
 it('links by the current task branch and head and notifies the original chat once per workflow attempt', async () => {
   const deliveries = createWebhookDeliveryStore(pool);
   const announce = vi.fn();
-  const checks = createChecksLoopStore(pool, announce);
+  const checks = createChecksLoopStore(pool, announce, owner);
   const receive = (runAttempt: number, status: 'queued' | 'completed') => deliveries.record({
     deliveryId: randomUUID(), event: 'workflow_run', outcome: 'ok',
     mapping: {
@@ -80,4 +83,23 @@ it('links by the current task branch and head and notifies the original chat onc
   const { recordset } = await pool.request().query("SELECT text FROM dbo.messages WHERE role = N'jarvis' ORDER BY id;");
   expect(recordset).toEqual([{ text: 'First cancellation' }, { text: 'Second cancellation' }]);
   expect(announce).toHaveBeenCalledTimes(2);
+  const outbox = await pool.request().input('owner', sql.UniqueIdentifier, owner).query(
+    'SELECT preview FROM dbo.reply_notification_deliveries WHERE owner_object_id = @owner ORDER BY message_id;');
+  expect(outbox.recordset.map(row => row.preview)).toEqual(['First cancellation', 'Second cancellation']);
+});
+
+it('deduplicates concurrent phase messages and per-device pushes, ignores older phases, and only links the current head', async () => {
+  const store = createTaskStatusNotificationStore(pool, owner);
+  const mapping = { kind: 'check_run' as const, repository, headSha, pullRequestNumbers: [7],
+    status: 'completed' as const, conclusion: 'success' as const, id: 2, name: 'CI', branch, defaultBranch: 'main', completedAt: null };
+  expect(await store.linkedTasks!(mapping)).toEqual(['1']);
+  expect(await store.linkedTasks!({ ...mapping, headSha: 'b'.repeat(40) })).toEqual([]);
+  expect(await store.linkedTasks!({ ...mapping, pullRequestNumbers: [8] })).toEqual([]);
+  const message = { sessionId: '1', text: 'Ready for review.', language: 'en' as const };
+  expect((await Promise.all([store.deliver('1', 'review', message), store.deliver('1', 'review', message)])).sort()).toEqual([false, true]);
+  expect(await store.deliver('1', 'checks', message)).toBe(false);
+  const { recordset } = await pool.request().input('owner', sql.UniqueIdentifier, owner).query(
+    `SELECT m.text, d.preview, d.state FROM dbo.messages m LEFT JOIN dbo.reply_notification_deliveries d
+      ON d.message_id = m.id AND d.owner_object_id = @owner WHERE m.jarvis_session_id = 1 AND m.text = N'Ready for review.';`);
+  expect(recordset).toEqual([{ text: message.text, preview: message.text, state: 'pending' }]);
 });

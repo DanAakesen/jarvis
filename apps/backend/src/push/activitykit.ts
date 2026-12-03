@@ -1,3 +1,4 @@
+import type { FactoryFlowStep } from '@jarvis/contracts';
 import { connect, type ClientHttp2Session } from 'node:http2';
 import { importPKCS8, SignJWT } from 'jose';
 import { ConfigurationError } from '../config.js';
@@ -7,6 +8,7 @@ export interface ActivityContentState {
   state: string;
   activity: null;
   phase: ActivityPhase;
+  flowStep?: FactoryFlowStep;
 }
 export interface ActivityPushResult {
   accepted: boolean;

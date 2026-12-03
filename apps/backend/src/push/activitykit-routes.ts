@@ -1,3 +1,6 @@
+import type { FactoryDeliverySummary, FactoryFlowStep } from '@jarvis/contracts';
+import { readFactoryDelivery } from '../factory/delivery-summary.js';
+import type { TaskRecord } from '../factory/task-store.js';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type { ActivityRegistration, ActivityRegistrationStore } from '../database/activitykit-store.js';
@@ -49,10 +52,29 @@ export function activityContent(phase: ActivityPhase): ActivityContentState {
   return { state: states[phase], activity: null, phase };
 }
 
+export function factoryActivityContent(
+  task: Pick<TaskRecord, 'state' | 'latestSessionEndReason' | 'startedAt'>,
+  delivery?: Pick<FactoryDeliverySummary, 'flowStep' | 'pullRequest'> | null,
+): ActivityContentState {
+  const flowStep: FactoryFlowStep = delivery?.flowStep ?? (task.state === 'Ready' || !task.startedAt ? 'queued' : 'working');
+  const content = (phase: ActivityPhase, state: string) => ({ ...activityContent(phase), state, flowStep });
+  if (flowStep === 'merged') return content('done', 'Merged');
+  if (task.state === 'Cancelled') return content('cancelled', 'Cancelled');
+  if (delivery?.pullRequest?.state === 'closed') return content('done', 'PR closed');
+  if (task.latestSessionEndReason === 'crashed' && task.state === 'NeedsAttention') return content('failed', 'Worker failed');
+  if (flowStep === 'review') return content('waiting', 'Ready for review');
+  if (flowStep === 'checks') return content('waiting', delivery?.pullRequest?.checks === 'failed' ? 'CI needs attention' : 'Checks');
+  if (flowStep === 'pull_request') return content('waiting', 'Pull request');
+  if (task.state === 'Done') return content('done', 'Done');
+  if (task.state === 'NeedsAttention') return content('waiting', 'Needs attention');
+  if (task.state === 'Paused' || task.state === 'PauseRequested') return content('waiting', 'Paused');
+  return flowStep === 'queued' ? content('waiting', 'Queued') : content('running', 'Working');
+}
+
 export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
   app: FastifyInstance<Server, IncomingMessage, ServerResponse, Logger>,
   services?: ActivityKitServices,
-): void {
+): (taskId: string) => void {
   const owner = app.ownerObjectId;
   const controller = new AbortController();
   const known = new Map<string, Resource>();
@@ -80,17 +102,14 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
     return registrations;
   }
 
-  async function snapshot(resource: Resource): Promise<ActivityPhase | undefined> {
-    if (resource.kind === 'background_job') return (await app.backgroundJobs.details(resource.resourceId))?.details.job.status;
+  async function snapshot(resource: Resource): Promise<ActivityContentState | undefined> {
+    if (resource.kind === 'background_job') {
+      const job = await app.backgroundJobs.details(resource.resourceId);
+      return job ? activityContent(job.details.job.status) : undefined;
+    }
     const task = await app.taskStore?.get(resource.resourceId, 0, 0);
     if (!task) return;
-    switch (task.state) {
-      case 'Running': return 'running';
-      case 'Done': return 'done';
-      case 'Cancelled': return 'cancelled';
-      case 'NeedsAttention': return task.latestSessionEndReason === 'crashed' ? 'failed' : 'waiting';
-      case 'Ready': case 'PauseRequested': case 'Paused': return 'waiting';
-    }
+    return factoryActivityContent(task, task.pullRequest ? await readFactoryDelivery(app, task.id) : null);
   }
   async function flush() {
     if (!services || stopping) return;
@@ -101,13 +120,13 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
       try {
         const registrations = (await refreshKnown()).filter((registration) => key(registration) === key(resource));
         if (registrations.length === 0) { known.delete(key(resource)); continue; }
-        const phase = await snapshot(resource);
-        if (!phase) {
+        const content = await snapshot(resource);
+        if (!content) {
           for (const registration of registrations) await services.store.remove(owner, registration.activityId, registration.pushToken);
           known.delete(key(resource));
           continue;
         }
-        const isTerminal = ['done', 'failed', 'cancelled'].includes(phase);
+        const isTerminal = ['done', 'failed', 'cancelled'].includes(content.phase);
         if (isTerminal) {
           if (!terminal.has(key(resource))) retries.delete(key(resource));
           terminal.add(key(resource));
@@ -122,7 +141,7 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
               await services.store.remove(owner, registration.activityId, registration.pushToken);
               continue;
             }
-            const result = await services.sender.send(registration.pushToken, activityContent(phase), controller.signal);
+            const result = await services.sender.send(registration.pushToken, content, controller.signal);
             if (result.invalidToken || result.accepted && isTerminal) {
               retiredTokens.set(registration.activityId, registration.pushToken);
               await services.store.remove(owner, registration.activityId, registration.pushToken);
@@ -171,7 +190,9 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
       if (event.type === 'job') enqueue({ kind: 'background_job', resourceId: event.job.jobId });
     });
     const unsubscribeTasks = app.eventHub.subscribe((event) => {
-      enqueue({ kind: 'factory_task', resourceId: event.taskId });
+      if (['created', 'sandbox_started', 'state_changed', 'pull_request_opened', 'runner_completion_verified'].includes(event.type)) {
+        enqueue({ kind: 'factory_task', resourceId: event.taskId });
+      }
     });
     app.addHook('onReady', async () => {
       const registrations = await refreshKnown();
@@ -237,4 +258,5 @@ export function registerActivityKitRoutes<Logger extends FastifyBaseLogger>(
       return reply.code(503).send({ error: 'activitykit_unavailable' });
     }
   });
+  return (taskId) => enqueue({ kind: 'factory_task', resourceId: taskId });
 }

@@ -23,6 +23,7 @@ export interface TaskRecord {
   pullRequest?: { number: number; url: string; state: 'open' | 'closed' | 'merged' | null } | null;
   checks?: 'pending' | 'passed' | 'failed' | null;
   checkConclusion?: string | null;
+  workerFinished?: boolean;
   usageSummary?: { inputTokens: number | null; outputTokens: number | null; costDkk: number | null } | null;
   latestSessionEndReason?: 'done' | 'cancelled' | 'crashed' | 'idle' | 'idle_expired' | null;
   createdAt: string;
