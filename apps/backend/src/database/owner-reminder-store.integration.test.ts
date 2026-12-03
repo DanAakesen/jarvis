@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { connect, createServer } from 'node:http2';
+import type { AddressInfo } from 'node:net';
 import sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadDatabaseConfig } from './config.js';
@@ -8,7 +10,7 @@ import { createApprovalNotificationStore } from './approval-notification-store.j
 import { createAutomaticReminderReceipts } from './automatic-reminder-receipts.js';
 import { createProactiveReminderStore } from './proactive-reminder-store.js';
 import { createNativeProactiveDelivery } from '../proactive/native-delivery.js';
-import type { ApprovalNotificationSender } from '../push/approval-notifications.js';
+import { createApprovalNotificationSender, type ApprovalNotificationSender } from '../push/approval-notifications.js';
 import { createSystemPushSender, type AutomaticReminderOccurrence } from '../proactive/push-delivery.js';
 import { createPushStore } from './push-store.js';
 import { createOwnerReminderStore } from './owner-reminder-store.js';
@@ -212,6 +214,43 @@ describe('durable owner reminder outbox', () => {
     expect(submissions).toBe(0);
     await registrations.remove(owner, token);
     expect(await send(AbortSignal.timeout(5000))).toBeUndefined();
+  });
+
+  it.each(['signing', 'after submit'] as const)('tracks whether a real APNs request was submitted when cancelled during %s', async phase => {
+    const owner = randomUUID(), now = new Date();
+    const { registrations, token } = await register(owner, 'fc');
+    const leaseUntil = new Date(now.getTime() + 120_000);
+    const { inserted: [row] } = await createProactiveReminderStore(pool, owner).plan([{
+      reminderKey: randomUUID().replaceAll('-', ''), deadlineAlertKey: null, fireAt: leaseUntil, dueAt: now, title: 'Due', plannedRunId: null,
+    }], now);
+    const controller = new AbortController();
+    let connections = 0;
+    const server = createServer();
+    server.on('stream', () => controller.abort());
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const sender = await createApprovalNotificationSender({ teamId: 'TEST', keyId: 'TEST', environment: 'sandbox',
+        signingKey: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString() }, () => now.getTime(), () => {
+        connections++;
+        return connect('http://127.0.0.1:' + (server.address() as AddressInfo).port);
+      });
+      const worker = createNativeProactiveDelivery(owner, { store: registrations, sender: { send: (...args) => {
+        const result = sender.send(...args);
+        if (phase === 'signing') controller.abort();
+        return result;
+      } } }, () => now, undefined, createAutomaticReminderReceipts(pool, owner));
+      const request = { kind: 'overdue' as const, count: 1, itemId: row!.id, origin: 'proactive_reminder' as const,
+        automaticOccurrences: [{ id: row!.id, itemId: row!.id, title: row!.title, dueAt: now, leaseUntil }] };
+      expect(await worker.send(request, controller.signal)).toMatchObject({ status: 'skipped', attempted: phase === 'signing' ? 0 : 1 });
+      expect(connections).toBe(phase === 'signing' ? 0 : 1);
+      await registrations.remove(owner, token);
+      const retry = await worker.send(request, AbortSignal.timeout(5000));
+      if (phase === 'signing') expect(retry).toBeUndefined(); // Can fall back to Web Push.
+      else expect(retry?.status).toBe('failed'); // APNs may have delivered it.
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 
   it.each(['rejected', 'invalid', 'accepted', 'ambiguous'] as const)(

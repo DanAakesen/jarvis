@@ -47,9 +47,13 @@ export async function sendAutomaticReminders(
     const { title, body } = JSON.parse(buildPushPayload(scoped, now).toString('utf8'));
     const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body }, sound: 'default',
       category: 'jarvis.proactive', 'thread-id': 'jarvis.proactive' }, proactiveItemID: itemId, kind }));
-    attempted++;
     const result = await services.sender.send(device.deviceToken, payload, now.getTime() + 3_600_000,
       AbortSignal.any([signal, AbortSignal.timeout(6000)]), notificationId).catch(() => undefined);
+    if (result?.submitted === false) {
+      await receipts.finish(claim.token, registrationId, notificationId, false, false);
+      continue;
+    }
+    attempted++;
     const uncertain = !result?.accepted && !result?.invalidToken && result?.statusCode === undefined;
     await receipts.finish(claim.token, registrationId, notificationId, result?.accepted === true, uncertain);
     if (uncertain) for (const row of rows) row.uncertain = true;
