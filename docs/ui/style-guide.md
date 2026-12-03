@@ -282,14 +282,15 @@ node positions, not a screenshot.
 | Orb colours, motion model, lattice | `apps/web/src/jarvis-orb-appearance.ts`, `jarvis-orb-motion.ts`, `jarvis-lattice.ts`, `jarvis-lattice-painter.ts` |
 | Neural background | `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/`, `DESIGN.md` |
 | Opening layout | `apps/ios/Jarvis/JarvisOpeningView.swift` and `JarvisCore/Opening/JarvisOpening.swift` |
-| Dated design decisions | `DESIGN.md` (newest first; if two conflict, the newer wins), `docs/decisions.md` |
+| Current screen behaviour and composition | [DESIGN.md](../../DESIGN.md) |
+| Dated design decisions | [Decision log](../decisions.md) |
 | UI rules every builder follows | `.agents/skills/product-ui/SKILL.md`, `.github/copilot-instructions.md` |
-| Screens and pending designs | [UI map](../../ui.md) |
+| Screens in source | [UI map](../../ui.md) |
 
 ## 10. Platform notes
 
-- **iOS is the source of truth for behaviour:** states, the neural background, glass buttons, opening and recovery flows.
-  It was built first and is exercised on a device.
+- **iOS is the reference for behaviour:** states, the neural background, glass buttons, opening and recovery flows.
+  The [plan](../../PLAN.md) tracks device acceptance.
 - **The web has the tokens.** `styles.css` is the one canonical value source and the web orb already paints on Canvas 2D.
   A Windows widget should reuse web tokens (CSS variables) and the web orb code rather than re-measure the iOS look.
 - **The web has no neural background yet.** For the widget, port `JarvisNeuralNetwork`, `JarvisNeuralScene` and
