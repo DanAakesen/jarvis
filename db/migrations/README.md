@@ -168,3 +168,5 @@ Roll back the dependent backend before running it.
 `0114_automatic_reminder_receipts.sql` records native delivery per planned task reminder and registration. Purging a reminder also deletes its receipts. Rollback preserves pending delivery evidence.
 
 `0115_model_role_assignments.sql` moves stale global Chat, Vision, Research, Codex and Copilot choices to their current role defaults. Historical usage, existing tasks and unrelated preferences retain their original values. The down batch preserves subsequent model selections.
+
+`0116_factory_issue_workers.sql` stores an explicit Factory CLI, model and reasoning selection by repository and issue before its Jarvis label is applied. Existing issues use their ordinary worker defaults.

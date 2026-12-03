@@ -5,7 +5,7 @@ description: Start, follow, steer and judge Workers, the Software Factory coding
 
 # Workers
 
-For a new coding task, leave the model override empty to use the configured worker default (GPT-6.2 Sol). Choose GPT-6.2 Astra only when Dan explicitly requests Astra for that task. Preserve his selection when following up on that task.
+For a new coding task, leave the model override empty to use the configured worker default (GPT-6.2 Sol). Choose GPT-6.2 Astra only when Dan explicitly requests Astra for that task. Pass the requested `agent`, `model` and `reasoning` on the first `create_issue` or `start_issue` call. For a Factory worker, `executor: jarvis` supports both Codex and Copilot CLI. Choose `executor: copilot` only for an explicitly requested GitHub-hosted assignment. Preserve his selection when following up on that task.
 
 A Worker is a Factory coding session that works on one GitHub issue and ends in a pull request. Everything about Workers goes through Jarvis tools (find them with `find_tools`: "issue", "task", "work status", "project"). Reading GitHub itself (code, issues, pull requests, workflow runs) can also use the `gh_` GitHub tools (found with `find_tools`: "github ...") when they are attached, which also create issues and pull requests, comment, dispatch workflows and start and follow GitHub coding sessions.
 

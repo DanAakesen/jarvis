@@ -150,7 +150,15 @@ export interface TaskRuntimeVersion {
   latestTurnId: string | null;
 }
 
+export interface IssueWorkerChoice {
+  agent: TaskRecord['agent'];
+  model?: string;
+  reasoning?: string;
+}
+
 export interface TaskStore {
+  rememberIssueWorker?(repository: string, issueNumber: number, worker: IssueWorkerChoice): Promise<void>;
+  getIssueWorker?(repository: string, issueNumber: number, projectId: string): Promise<IssueWorkerChoice | null>;
   rememberIssueOrigin?(repository: string, issueNumber: number, messageId: string): Promise<void>;
   getIssueOrigin?(repository: string, issueNumber: number): Promise<string | null>;
   findByIssueDelivery?(deliveryId: string): Promise<TaskRecord | null>;
