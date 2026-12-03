@@ -19,11 +19,20 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
 
     static func update(
         task: FactoryTaskRecord,
+        flowStages: [FactoryFlowStage]? = nil,
         activityText: String? = nil,
         language: JarvisAppLanguage,
         reconciliationOnly: Bool = false
     ) async {
-        let phase = task.state.activityPhase(latestSessionEndReason: task.latestSessionEndReason)
+        let taskPhase = task.state.activityPhase(latestSessionEndReason: task.latestSessionEndReason)
+        let deliveryInProgress = flowStages?.contains {
+            ["pull_request", "checks", "review", "merge_queue"].contains($0.id) &&
+                ["current", "blocked"].contains($0.state)
+        } == true
+        let phase = taskPhase == "done" && deliveryInProgress ? "delivery" : taskPhase
+        let activityStages = flowStages?.prefix(7).map {
+            FactoryFlowStage(id: $0.id, label: String($0.label.prefix(24)), state: $0.state)
+        }
         await update(
             taskID: task.id,
             title: task.title,
@@ -35,6 +44,7 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
             startedAt: task.startedAt.flatMap(Self.date(from:)),
             language: language,
             phase: phase,
+            flowStages: activityStages,
             reconciliationOnly: reconciliationOnly
         )
     }
@@ -71,7 +81,9 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
             } else if UUID(uuidString: id) == nil {
                 let detail = try await factoryClient.task(id: id, eventLimit: 1)
                 try Task.checkCancellation()
-                await update(task: detail.task, language: language, reconciliationOnly: true)
+                let delivery = try? await factoryClient.deliveryStatus(taskId: id)
+                await update(task: detail.task, flowStages: delivery?.flowStages,
+                             language: language, reconciliationOnly: true)
             }
             // Missing jobs are not terminal evidence; retain their stale activity.
         }
@@ -125,6 +137,7 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
         startedAt: Date?,
         language: JarvisAppLanguage,
         phase: String,
+        flowStages: [FactoryFlowStage]? = nil,
         factoryTitle: String? = nil,
         reconciliationOnly: Bool = false
     ) async {
@@ -135,13 +148,14 @@ final class JarvisFactoryLiveActivityController: ObservableObject {
         let state = Activity<FactoryTaskActivityAttributes>.ContentState(
             state: state,
             activity: sanitizedActivity(activityText),
-            phase: phase
+            phase: phase,
+            flowStages: flowStages
         )
         let content = ActivityContent(
             state: state,
-            staleDate: phase == "running" || phase == "waiting" ? Date().addingTimeInterval(60) : nil
+            staleDate: ["running", "waiting", "delivery"].contains(phase) ? Date().addingTimeInterval(60) : nil
         )
-        guard phase == "running" || phase == "waiting" else {
+        guard ["running", "waiting", "delivery"].contains(phase) else {
             for activity in matching {
                 await activity.end(content, dismissalPolicy: .after(Date().addingTimeInterval(300)))
                 shared.tokenObservers.removeValue(forKey: activity.id)?.cancel()

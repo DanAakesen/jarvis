@@ -357,3 +357,60 @@ public struct FactoryTaskList: Decodable, Equatable, Sendable {
     public let limit: Int
     public let offset: Int
 }
+
+/// A server-derived stage in a Factory task's delivery path. Older servers omit
+/// `flowStages`; clients continue to derive a useful rail from `flowStep`.
+public struct FactoryFlowStage: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let state: String
+    public let detail: String?
+    public let url: String?
+
+    public init(id: String, label: String, state: String, detail: String? = nil, url: String? = nil) {
+        self.id = id
+        self.label = label
+        self.state = state
+        self.detail = detail
+        self.url = url
+    }
+}
+
+public struct FactoryDeliverySummary: Decodable, Equatable, Sendable {
+    public struct Check: Decodable, Equatable, Sendable {
+        public let name: String
+        public let state: String
+        public let conclusion: String?
+        public let url: String?
+        public let runId: Int?
+    }
+
+    public struct PullRequest: Decodable, Equatable, Sendable {
+        public let number: Int
+        public let url: String
+        public let state: String?
+        public let headSha: String?
+        public let checks: String?
+        public let checkRuns: [Check]
+    }
+
+    public struct Deployment: Decodable, Equatable, Sendable {
+        public let status: String
+        public let url: String?
+    }
+
+    public let taskId: String
+    public let flowStep: String?
+    public let flowStages: [FactoryFlowStage]?
+    public let projectName: String
+    public let baseBranch: String?
+    public let rulesVerified: Bool?
+    public let workerState: String
+    public let headline: String
+    public let explanation: String?
+    public let checkedAt: String
+    public let pullRequest: PullRequest?
+    public let deployment: Deployment?
+    public let canMerge: Bool
+    public let canRerun: Bool
+}
