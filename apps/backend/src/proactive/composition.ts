@@ -19,6 +19,7 @@ import type { ProactiveStore } from './store.js';
 import { createMemoryAlertLedgerStore, type AlertLedgerStore } from './alert-ledger.js';
 import { createMemoryProactiveReminderStore, type ProactiveReminderStore } from './reminder-store.js';
 import { buildSourceRegistry } from './sources/registry.js';
+import { createTodosSource } from './sources/todos.js';
 import { registerProactiveRoutes } from './routes.js';
 import { createProactiveScheduler } from './scheduler.js';
 import { createReminderTicker } from './reminder-ticker.js';
@@ -162,7 +163,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     ? createVaultPushReminderPass({
       store,
       reminders: reminderStore,
-      todos: sources.find(({ id }) => id === 'todos')!,
+      todos: createTodosSource(options.vaultClient),
       now,
       onPlanned: reminderTicker.considerFireAt,
       ...(options.logger ? { logger: options.logger } : {}),

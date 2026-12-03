@@ -871,6 +871,7 @@ export function createVaultModule(options: {
   readonly memoryStore: Pick<MemoryStore, 'getSourceMessage'>;
   readonly apiMemoryStore?: MemoryStore;
   readonly onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
+  readonly onTaskWrite?: () => void;
   readonly embedder?: MemoryEmbedder;
   readonly getEmbedder?: () => Promise<MemoryEmbedder | undefined>;
   readonly getEmbeddingModel?: () => Promise<string>;
@@ -1584,7 +1585,10 @@ export function createVaultModule(options: {
   const taskWriter = createTaskWriter({
     ...taskWriteHelpers,
     client: options.client,
-    onWrite: indexAfterNoteWrite,
+    onWrite() {
+      indexAfterNoteWrite();
+      options.onTaskWrite?.();
+    },
     onPreferenceChange: reconcilePreferences,
     log,
   });
