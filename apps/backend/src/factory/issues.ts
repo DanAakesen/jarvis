@@ -381,7 +381,7 @@ export async function startIssueTask(input: {
       source: originMessageId ? 'chat' : 'board',
       ...(originMessageId ? { originMessageId } : {}),
       ...(input.deliveryId ? { issueDeliveryId: input.deliveryId } : {}),
-      agent: worker?.agent ?? 'codex',
+      ...(worker ? { agent: worker.agent } : {}),
       ...(worker?.model ? { modelOverride: worker.model } : {}),
       ...(worker?.reasoning ? { reasoningOverride: worker.reasoning } : {}),
     });

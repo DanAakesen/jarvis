@@ -177,7 +177,7 @@ interface CreateTaskToolInput {
 type IssueWorkerInput = Pick<CreateTaskToolInput, 'agent' | 'model' | 'reasoning'>;
 
 const issueWorkerFields = {
-  agent: { type: 'string', enum: ['codex', 'copilot'], description: 'Factory CLI worker. Defaults to Codex for issues.' },
+  agent: { type: 'string', enum: ['codex', 'copilot'], description: 'Factory CLI worker. Omit to use the selected project’s default worker.' },
   model: { type: 'string', minLength: 1, maxLength: 100, description: 'Task-specific worker model. Set gpt-6.2-astra only when Dan explicitly requests Astra.' },
   reasoning: { type: 'string', minLength: 1, maxLength: 32 },
 };
@@ -223,10 +223,11 @@ function taskReasoningOptions(
   return [...(agent === 'codex' ? ['default'] : []), ...reasoningForModel(catalogue, agent, model)];
 }
 
-async function issueWorkerChoice(input: IssueWorkerInput, request: FastifyRequest, executor: IssueExecutor = 'jarvis'): Promise<IssueWorkerChoice | undefined> {
-  const { agent = 'codex', model, reasoning } = input;
+async function issueWorkerChoice(input: IssueWorkerInput, request: FastifyRequest, project: Project | undefined, executor: IssueExecutor = 'jarvis'): Promise<IssueWorkerChoice | undefined> {
+  const { model, reasoning } = input;
   if (input.agent === undefined && model === undefined && reasoning === undefined) return undefined;
   if (executor !== 'jarvis') throw new ToolRefusal('Worker choices are available on the Jarvis Factory executor. GitHub-hosted Copilot is a separate executor.');
+  const agent = input.agent ?? (project ?? await resolveProject(JARVIS_REPOSITORY, request.server.projectStore ?? null)).default_agent;
   if (!isOption(agent, settingsOptions.projectAgents)) throw new ToolRefusal('Unsupported Factory worker.');
   if (model || reasoning) {
     const catalogue = await request.server.modelCatalogue.read();
@@ -564,7 +565,7 @@ async function resolveCreateIssueProject(
 
 function issueApprovalSummary(action: Pick<PendingIssueCreation, 'repository' | 'title' | 'issueNumber' | 'startExisting' | 'publicAttachment'>): string {
   const target = action.startExisting
-    ? `Start Codex Factory work on issue #${action.issueNumber} in ${action.repository}: "${action.title}".`
+    ? `Start Factory work on issue #${action.issueNumber} in ${action.repository}: "${action.title}".`
     : action.issueNumber === undefined
     ? `Create a GitHub issue in ${action.repository} titled "${action.title}" and start its selected executor.`
     : `Add a comment to issue #${action.issueNumber} in ${action.repository}.`;
@@ -968,8 +969,8 @@ export const factoryTools: readonly JarvisTool[] = [
       const draft = input as { project?: string; title: string; body: string; executor?: IssueExecutor } & IssueWorkerInput & IssueAttachmentInput;
       try {
         const source = await currentDanMessage(request, 'issue creation');
-        const worker = await issueWorkerChoice(draft, request, draft.executor);
         const selectedProject = await resolveCreateIssueProject(request, draft, source);
+        const worker = await issueWorkerChoice(draft, request, selectedProject, draft.executor);
         validateIssueDraft(draft.title, draft.body);
         const targetRepository = selectedProject?.repo ?? JARVIS_REPOSITORY;
         return await oncePerIssueInstruction(request.server, source, { repository: targetRepository, ...draft }, async () => {
@@ -1114,7 +1115,6 @@ export const factoryTools: readonly JarvisTool[] = [
     execute: async (input, request, signal) => {
       const message = await currentDanMessage(request, 'issue start');
       const { project, issue } = input as StartIssueToolInput;
-      const worker = await issueWorkerChoice(input as StartIssueToolInput, request);
       const pi = isPiCall(request);
       if (!pi && project === undefined && requiresProjectSelector(message.text)) {
         throw new ToolRefusal('Which active project do you mean? I will not use Jarvis’s repository for a named project. No task was created.');
@@ -1124,6 +1124,7 @@ export const factoryTools: readonly JarvisTool[] = [
           : resolveProjectForMessage(project, message.text, request.server.projectStore ?? null))
         : undefined;
       const repository = selectedProject?.repo ?? JARVIS_REPOSITORY;
+      const worker = await issueWorkerChoice(input as StartIssueToolInput, request, selectedProject);
       if (repository.toLowerCase() === JARVIS_REPOSITORY.toLowerCase()) {
         let staged: Awaited<ReturnType<typeof stageIssueCreation>>;
         // Only the steps before any write are covered by "nothing was started"; confirming below can have written.
