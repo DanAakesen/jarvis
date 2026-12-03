@@ -76,7 +76,8 @@ interface Window {
     onPlacement: (callback: (placement: Placement) => void) => () => void;
     onDismiss: (callback: () => void) => () => void;
     backgroundAlerts?:(enabled:boolean)=>void;
-    notify:(kind:"reply"|"approval"|"activity"|"reminder"|"clear",id?:string)=>void;
+    notify:(kind:"reply"|"approval"|"activity"|"reminder"|"clear",id?:string,collapsed?:boolean)=>void;
+    onWidgetReply:(cb:(id:string)=>void)=>()=>void;
     onNotificationOpen:(cb:(event:{kind:"reply"|"approval"|"activity"|"reminder";id:string})=>void)=>()=>void;
     onReveal: (callback: () => void) => () => void;
   };

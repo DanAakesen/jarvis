@@ -1,10 +1,16 @@
 export function registerNotifications({ipcMain,Notification,win,owns,setInteractive,icon}){
   const alerts=new Map();
-  ipcMain.on("app:notify",(event,kind,id)=>{
+  ipcMain.on("app:notify",(event,kind,id,collapsed)=>{
     if(!owns(event)||!["reply","approval","activity","reminder","clear"].includes(kind))return;
     if(kind==="clear"){for(const toast of alerts.values())toast.close();alerts.clear();return;}
-    if(typeof id!=="string"||!id||id.length>256||!Notification.isSupported()||(kind!=="reminder"&&win.isFocused()))return;
-    const key=kind==="reminder"?kind+":"+id:kind;
+    if(typeof id!=="string"||!id||id.length>256)return;
+    if(kind==="reply" && collapsed===true && win.isVisible() && !win.isMinimized()){
+      win.webContents.send("app:widget-reply",id);
+      return;
+    }
+    if(!Notification.isSupported())return;
+    if(kind!=="reply"&&kind!=="reminder"&&win.isFocused())return;
+    const key=kind==="reminder"||kind==="reply"?kind+":"+id:kind;
     if(!alerts.has(key)&&alerts.size>=64){const oldest=alerts.keys().next().value;alerts.get(oldest)?.close();alerts.delete(oldest);}
     alerts.get(key)?.close();
     const toast=new Notification({title:"Jarvis",body:kind==="reminder"?"Task reminder":kind==="reply"?"New reply":kind==="activity"?"New activity":"A request needs your approval",silent:true,icon});

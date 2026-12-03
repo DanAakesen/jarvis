@@ -38,9 +38,10 @@ export function latestReplyId(messages) {
   }
   return null;
 }
-export function visibleReplyRows(state) {
+export function visibleReplyRows(state, widgetReplyIds) {
   const replies = state.messages
-    .filter((message) => message.role === "assistant" && !message.historical)
+    .filter((message) => message.role === "assistant" && !message.historical && !state.dismissedReplyIds?.has(message.id) &&
+      (!widgetReplyIds || message.id === "streaming" || widgetReplyIds.has(message.id)))
     .map((message) => ({ ...message, kind: "reply" }));
   if (
     replies.length === 0 &&
@@ -67,14 +68,16 @@ export function previewReply(text, agenda) {
 }
 export function chatTransition(state, event) {
   switch (event.type) {
-    case "native-reset": return {...initialChat};
+    case "native-reset": return {...initialChat,owner:event.owner??null};
     case "native-patch": return {...state,...event.patch};
     case "native-history": {
       const compare=(a,b)=>Number(a.id==="streaming")-Number(b.id==="streaming")||a.at.localeCompare(b.at)||a.id.length-b.id.length||a.id.localeCompare(b.id);
-      const tail=state.messages.at(-1);
+      const known=new Set(state.messages.map(m=>m.id));
+      const checkpoint=event.checkpoint === undefined ? state.messages.findLast(m=>m.id!=="streaming")?.id : event.checkpoint;
       let notify=false;
       const byId=new Map(event.messages.map(m=>{
-        if(event.sync && !isBusy(state.phase) && m.role==="assistant" && (!tail || compare(m,tail)>0)){
+        if(event.sync && m.role==="assistant" && !known.has(m.id) &&
+          (!checkpoint || BigInt(m.id)>BigInt(checkpoint))){
           notify=true;
           return [m.id,{...m,historical:false}];
         }
@@ -93,9 +96,9 @@ export function chatTransition(state, event) {
       // Replay can arrive after history has already supplied later steers
       // or hydrated attachments and receipts on the same row.
       const clean=chatTransition(state,{type:"native-clear-partial"});
-      const merged=chatTransition(clean,{type:"native-history",messages:[message],sync:false});
-      const fresh=message.role==="assistant"&&!isBusy(state.phase)&&
-        !state.messages.some(m=>m.id===message.id&&!m.historical);
+      const existing=state.messages.find(m=>m.id===message.id);
+      const merged=chatTransition(clean,{type:"native-history",messages:[existing?{...message,historical:existing.historical}:message],sync:false});
+      const fresh=message.role==="assistant"&&!existing;
       return {...merged,request:state.request+Number(fresh),...(event.continuing?{phase:"thinking"}:message.role==="user"?{phase:"thinking",request:state.request+1}:{phase:"idle"})};
     }
     case "native-delta": {
@@ -198,7 +201,9 @@ export function chatTransition(state, event) {
       return { ...state, muted: !state.muted, input: "typing", transcript: "" };
     case "dismiss-reply":
       return event.request === undefined || event.request === state.request
-        ? { ...state, dismissed: state.request }
+        ? { ...state, dismissed: state.request, dismissedReplyIds: new Set(state.messages
+            .filter(message => message.role === "assistant" && !message.historical && message.id !== "streaming")
+            .map(message => message.id).concat(`${state.request}-assistant`)) }
         : state;
     default:
       return state;

@@ -243,14 +243,14 @@ exercised lift creation from Home, correction, removal, calendar drag and save,
 graph zoom and reset, and a period-preserving Home drill-down. Native browser
 checks used two local test pages.
 
-With Windows notifications enabled, the running client checks open findings
-every 30 seconds, backing off on failure. It alerts once per new task
-reminder ID from the current run, up to one hour old. Activation reads
-the exact occurrence. Discuss in Chat selects its server context without
-submitting text. The feed has no stable Vault task ID. With Vite running,
-`npx electron scripts/check-reminder.cjs` simulates this path. A signed-in
-production read returned an empty open list. Device delivery, timing and
-hosted context selection are still unverified.
+Due task reminders are Jarvis messages in the owner's shared conversation.
+Each occurrence links to its reminder detail. Discuss in Chat selects its
+server context, and Open task uses the occurrence's Vault identity when available.
+While the desktop is open, each new Jarvis message gets a silent Windows
+notification with private wording. Clicking opens the exact message. The visible
+collapsed widget shows up to three amber reply rows for five seconds. A minimized
+or hidden widget uses the Windows notification. History loaded on sign-in stays
+quiet. Reconnect delivers each newly received message once.
 
 The local Vault integration created and reloaded an exact-time reminder with
 task notes. Lowering priority removed the reminder and kept the notes.

@@ -4,14 +4,15 @@ import { ArrowUpRight, Stop, X } from "@phosphor-icons/react";
 import { Activity } from "./ChatView";
 import { Button, IconButton } from "../ui/Controls";
 import type { PreviewChat } from "./usePreviewChat";
-import { visibleReplyRows } from "../../shared/chat.mjs";
 export function OrbReply({
   chat,
+  rows,
   layout,
   reduced,
   onOpen,
 }: {
   chat: PreviewChat;
+  rows: {id:string;kind:string;text:string}[];
   layout: {
     x: number;
     y: number;
@@ -44,7 +45,6 @@ export function OrbReply({
       );
     };
   }, [busy, state.request, hovered, focused, dispatch]);
-  const rows = visibleReplyRows(chat.state);
   const footerStatus =
     rows.some((row: { kind: string }) => row.kind === "reply") &&
     (chat.busy || chat.state.phase === "stopped");
@@ -134,7 +134,7 @@ export function OrbReply({
               Open chat
               <ArrowUpRight size={14} />
             </Button>
-            <span className="reply-preview">Preview</span>
+            {!chat.live && <span className="reply-preview">Preview</span>}
           </>
         )}
         <span className="orb-reply-controls">

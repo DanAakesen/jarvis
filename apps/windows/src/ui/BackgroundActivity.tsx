@@ -37,7 +37,7 @@ export function Reminder({account,id,discuss,library,openTask}:{account:string|n
   const item=report.data;
   if(report.error)return <p role="alert">Could not open this reminder. <Button variant="quiet" onClick={report.refresh}>Retry</Button></p>;
   if(!item)return <p role="status">Opening reminder…</p>;
-  if(item.id!==id||!["seen","new"].includes(item.state))return <p role="status">This reminder is no longer active.</p>;
+  if(item.id.toLowerCase()!==id.toLowerCase()||!["seen","new"].includes(item.state))return <p role="status">This reminder is no longer active.</p>;
   const ref=item.evidence?.find(f=>f.source==="todos"&&f.task)?.task;
   const matches=ref&&library?.tasks.items.filter(t=>t.noteId===ref.path&&t.version===ref.version);
   return <article data-selected="true"><small>{new Date(item.dueAt!).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"})}</small>

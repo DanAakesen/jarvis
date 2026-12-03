@@ -53,15 +53,15 @@ try {
   foreach($pin in Get-ChildItem $pins -Filter '*.lnk'){
     if($shell.CreateShortcut($pin.FullName).TargetPath.StartsWith("$root\")){$links+=$pin.FullName}
   }
-  foreach($link in $links){
-    $s=$shell.CreateShortcut($link)
-    $s.TargetPath="$root\JarvisLauncher.exe"
-    $s.WorkingDirectory=$root
-    $s.Arguments=''
-    $s.IconLocation="$root\JarvisLauncher.exe,0"
-    $s.Description='Jarvis'
-    $s.Save()
-  }
+  $electron = node -p "require(process.argv[1])" (Join-Path $base 'node_modules/electron')
+  $arguments = @("$PSScriptRoot/register-shortcuts.cjs","$root/JarvisLauncher.exe") + $links
+  $quoted = $arguments | ForEach-Object { '"' + $_ + '"' }
+  $runAsNode = $env:ELECTRON_RUN_AS_NODE
+  try {
+    Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+    $registration = Start-Process $electron -ArgumentList $quoted -Wait -PassThru -WindowStyle Hidden
+    if ($registration.ExitCode) { throw 'Jarvis notification shortcut registration failed' }
+  } finally { $env:ELECTRON_RUN_AS_NODE = $runAsNode }
   "Installed $target, updated $($links.Count) shortcuts"
 } finally {
   $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())

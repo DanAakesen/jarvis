@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowClockwise, ArrowUpRight, CaretLeft, Bell, Check, X } from "@phosphor-icons/react";
 import { Button, IconButton } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
-import {trackReminders} from "../../shared/reminders.mjs";
 import { Jobs, Reminder, Suggestions, type TaskSuggestion } from "./BackgroundActivity";
 import {type FactoryLocation} from "../chat/factory-navigation";
 import {resolveTask} from "../chat/resolve-task";
@@ -17,27 +16,8 @@ const sample:Feed={confirmations:[],running:[{id:"31",title:"Restore keyboard fo
 const preview=()=>({...sample});
 const valid=(s:Feed)=>Array.isArray(s?.confirmations)&&Array.isArray(s.running)&&Array.isArray(s.items);
 
-export function useActivity(account:string|null,focus:(id:string)=>boolean,create:(item:TaskSuggestion)=>boolean,navigate:()=>void,chat:()=>void,notifications:boolean){
+export function useActivity(account:string|null,focus:(id:string)=>boolean,create:(item:TaskSuggestion)=>boolean,navigate:()=>void,chat:()=>void){
   const feed=useWorkspaceRead(account,"activity",{},preview,valid);
-  useEffect(()=>{
-    const api=window.jarvisWindow;
-    if(!account||!notifications||!api)return;
-    const track=trackReminders();
-    let active=true,busy=false,timer=0,delay=30000;
-    async function poll(){
-      if(!active||busy||!api)return;
-      busy=true;clearTimeout(timer);
-      try{
-        const {items}=await api.workspace<{items:unknown[]}>("findings",{state:"open"});
-        if(active)for(const id of track(items))api.notify("reminder",id);
-        delay=30000;
-      }catch{delay=Math.min(delay*2,300000);}
-      finally{busy=false;if(active)timer=window.setTimeout(poll,delay);}
-    }
-    void poll();
-    window.addEventListener("online",poll);
-    return ()=>{active=false;clearTimeout(timer);window.removeEventListener("online",poll);};
-  },[account,notifications]);
   const refresh=useRef(feed.refresh);
   refresh.current=feed.refresh;
   useEffect(()=>{

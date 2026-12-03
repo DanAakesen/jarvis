@@ -74,7 +74,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       }
       if(!before)checkpoint.current=newest;
       setHistoryError("");
-      reduce({type:"native-history",sync,messages:rows.map(m=>message(m,true))});
+      reduce({type:"native-history",sync,checkpoint:previous,messages:rows.map(m=>message(m,true))});
       loaded.current=true;
     }catch(e){if(activeOwner.current===generation)setHistoryError(e instanceof Error?e.message:"Could not load history.");}
     finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);
@@ -83,7 +83,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   useEffect(()=>{
     if(!api)return;
     again.current=loaded.current=reading.current=false;turn.current=null;checkpoint.current=null;
-    reduce({type:"native-reset"});setTools([]);setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
+    reduce({type:"native-reset",owner});setTools([]);setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
     if(!owner)return;
     let active=true;
     let lost=false, retryTimer=0, attempts=0, recovering=false;
@@ -160,7 +160,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     // event. Probe one persisted row, then merge only when it is unknown.
     const probe=async()=>{
       try{
-        if(!document.hidden&&!reading.current&&!sending.current){
+        if(!reading.current&&!sending.current){
           if(lost)recover();
           const data=await api.workspace<{messages:OwnerMessage[]}>("history",{limit:1});
           if(!active)return;
@@ -173,7 +173,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         }
       }catch{failures=Math.min(3,failures+1);if(active&&failures===1)sync();}
       finally{
-        if(active)poll=window.setTimeout(probe,Math.min(30000,(isBusy(conversation.current.phase)?2000:6000)*2**failures));
+        if(active)poll=window.setTimeout(probe,document.hidden?30000:Math.min(30000,(isBusy(conversation.current.phase)?2000:6000)*2**failures));
       }
     };
     const visible=()=>{if(!document.hidden){attach=true;sync();}};

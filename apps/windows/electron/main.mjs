@@ -1,4 +1,5 @@
 import { registerNotifications } from "./notifications.mjs";
+import {appUserModelId, toastActivatorClsid} from "../shared/windows-identity.mjs";
 import { guardExit } from "./exit-guard.mjs";
 import { registerPanelBrowser } from "./panel-browser.mjs";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
@@ -49,7 +50,10 @@ mkdirSync(userData, { recursive: true });
 app.setName("Jarvis");
 app.setPath("userData", userData);
 const dockPreferenceFile = resolve(userData, "window-placement.json");
-if (process.platform === "win32") app.setAppUserModelId("com.jarvis.windows");
+if (process.platform === "win32") {
+  app.setAppUserModelId(appUserModelId);
+  app.setToastActivatorCLSID(toastActivatorClsid);
+}
 let win;
 let displayId;
 let dock = { edge: "right", ratio: 0.42 };

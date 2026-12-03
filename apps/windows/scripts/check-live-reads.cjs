@@ -65,7 +65,16 @@ function readBridge(){
       default:return false;
     }
   });
-  const ipcRenderer={on(){},removeListener(){},send(){},async invoke(channel,op,input){
+  // This hidden read-only harness represents a visible widget without showing OS notifications.
+  const widgetListeners=new Set();
+  const ipcRenderer={
+    on(channel,listener){if(channel==="app:widget-reply")widgetListeners.add(listener);},
+    removeListener(channel,listener){if(channel==="app:widget-reply")widgetListeners.delete(listener);},
+    send(channel,kind,id,collapsed){
+      if(channel==="app:notify"&&kind==="reply"&&collapsed)
+        for(const listener of widgetListeners)listener({},id);
+    },
+    async invoke(channel,op,input){
     if(channel==="owner:load-library-drafts")return {lease:"test",data:{format:1,notes:[],tasks:[]}};
     if(channel==="owner:account")return real.invoke(channel);
     if(channel==="owner:appearance"){

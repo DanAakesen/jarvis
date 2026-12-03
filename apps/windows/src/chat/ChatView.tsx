@@ -41,7 +41,7 @@ export function ChatView({
   chat,
   reduced,
   full = false,
-  backgroundMotion, openResult, onNote, account, replyTarget, clearTarget,
+  backgroundMotion, openResult, onNote, account, replyTarget, clearTarget, openReminder,
 }: {
   chat: PreviewChat;
   reduced: boolean;
@@ -49,6 +49,7 @@ export function ChatView({
   backgroundMotion: boolean;
   replyTarget:string|null;
   clearTarget:(id:null)=>void;
+  openReminder:(id:string)=>void;
   openResult:(id:string,view:GeneratedView)=>void;
   onNote:(path:string,directory:string)=>void;
   account:string|null;
@@ -327,6 +328,7 @@ export function ChatView({
                         message.role==="assistant"?<MarkdownText source={message.text}/>:<p>{message.text}</p>
                       )}
                     </motion.div>
+                      {message.reminderItemId && <Button variant="quiet" onClick={()=>openReminder(message.reminderItemId!)}>View reminder</Button>}
                       {Array.isArray(message.blocks)&&message.blocks.length>0&&<Suspense fallback={null}><InlineResults blocks={message.blocks} open={openResult} onNote={onNote} account={account}/></Suspense>}
                       {placement.has(message.id)&&<ToolActivity group={placement.get(message.id)!}/>}
                     </div>

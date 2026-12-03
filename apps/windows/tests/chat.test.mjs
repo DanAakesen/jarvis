@@ -9,6 +9,22 @@ import {
   visibleReplyRows,
 } from "../shared/chat.mjs";
 
+test("cross-client replies arriving during streaming are delivered once, including a catch-up batch",()=>{
+  const row=id=>({id,role:"assistant",text:"Reply "+id,historical:true,at:"2026-12-03T12:00:00Z"});
+  let state=step(initialChat,{type:"native-history",messages:[row("10")]});
+  state=step(state,{type:"native-message",message:{...row("10"),historical:false}});
+  assert.equal(latestReplyId(state.messages),null);
+  state=step(state,{type:"native-message",message:{...row("13"),historical:false}});
+  state=step(state,{type:"dismiss-reply"});
+  state=step(state,{type:"native-patch",patch:{phase:"working"}});
+  state=step(state,{type:"native-delta",at:row("13").at,text:"Partial"});
+  const batch={type:"native-history",checkpoint:"10",sync:true,messages:["9","10","11","12","13"].map(row)};
+  state=step(state,batch);
+  assert.deepEqual(state.messages.filter(m=>m.historical===false).map(m=>m.id),["11","12","13"]);
+  assert.deepEqual(visibleReplyRows(state).filter(row=>row.kind==="reply"&&row.id!=="streaming").map(row=>row.id),["11","12"]);
+  assert.equal(step(state,batch).request,state.request);
+});
+
 test("catch-up notifies a reply even when the next question is already persisted",()=>{
   const row=(id,role)=>({id,role,text:"sample",historical:true,at:"2026-12-02T09:00:00Z"});
   const first=step(initialChat,{type:"native-history",messages:[row("1","assistant")]});
@@ -151,6 +167,8 @@ test("Dismissed orb feedback stays hidden for its turn, but a new turn can appea
   assert.equal(state.dismissed, state.request);
   state = step(state, { type: "send", text: "Again" });
   assert.notEqual(state.dismissed, state.request);
+  state = step(state, { type: "reply", request: state.request });
+  assert.deepEqual(visibleReplyRows(state).map(row=>row.id),["2-assistant"]);
 });
 
 test("expiring reply previews preserves Chat history and cannot hide a newer turn", () => {
@@ -184,4 +202,11 @@ test("example conversation is visible in Chat without generating desktop reply r
     previewReply("What needs my attention today?", []),
     "You have no open tasks due today.",
   );
+});
+
+test("widget preview excludes replies already delivered by desktop after a restore",()=>{
+  const messages=["10","11"].map(id=>({id,role:"assistant",historical:false,text:id}));
+  const state={...initialChat,messages};
+  assert.deepEqual(visibleReplyRows(state,new Set()),[]);
+  assert.deepEqual(visibleReplyRows(state,new Set(["11"])).map(row=>row.id),["11"]);
 });

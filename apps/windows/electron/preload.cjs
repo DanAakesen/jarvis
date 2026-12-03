@@ -63,7 +63,8 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   onPlacement: (callback) => subscribe("widget:placement-changed", callback),
   onDismiss: (callback) => subscribe("widget:dismiss", callback),
   backgroundAlerts:value=>ipcRenderer.send("app:background-alerts",value),
-  notify:(kind,id)=>ipcRenderer.send("app:notify",kind,id),
+  notify:(kind,id,collapsed)=>ipcRenderer.send("app:notify",kind,id,collapsed),
+  onWidgetReply:callback=>subscribe("app:widget-reply",callback),
   onNotificationOpen:callback=>subscribe("app:notification-open",callback),
   onReveal: (callback) => subscribe("widget:reveal", callback),
 });

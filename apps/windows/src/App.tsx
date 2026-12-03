@@ -48,7 +48,7 @@ import { Button, IconButton } from "./ui/Controls";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
 import { useLibrary } from "./library/useLibrary";
-import { latestReplyId } from "../shared/chat.mjs";
+import { visibleReplyRows } from "../shared/chat.mjs";
 import { OrbReply } from "./chat/OrbReply";
 import { usePreviewChat } from "./chat/usePreviewChat";
 import "./chat/chat.css";
@@ -492,16 +492,11 @@ export function App() {
     layout,
     state.displayMode === "mini",
   );
-  const showReply =
-    !fullApp &&
-    mode !== "open" &&
-    chat.state.request > 0 &&
-    chat.state.dismissed !== chat.state.request &&
-    (chat.busy ||
-      chat.state.phase === "stopped" ||
-      chat.state.messages.some(
-        (message: { role: string }) => message.role === "assistant",
-      ));
+  const [widgetReplyIds,setWidgetReplyIds]=useState<Set<string>>(()=>new Set());
+  const canPreview = !fullApp && mode !== "open" && chat.state.request > 0 &&
+    chat.state.dismissed !== chat.state.request;
+  const replyRows = canPreview ? visibleReplyRows(chat.state, native ? widgetReplyIds : undefined) : [];
+  const showReply = canPreview && (chat.busy || chat.state.phase === "stopped" || replyRows.length > 0);
   const dragStart = (event: React.PointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return;
     orbPressOpen.current = stateRef.current.mode !== "open";
@@ -628,23 +623,34 @@ export function App() {
     library.suggestTask(item.title,item.dueAt,scope);
     openDestination("tasks");
     return true;
-  },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();},device.notifications);
+  },()=>openDestination("factory"),()=>{if(fullApp)openDestination("chat");else openChat();});
   const panelTabs = usePanelTabs(workspace, account);
-  const replyId=latestReplyId(chat.state.messages);
-  const previousReply=useRef<string|null>(null);
+  const deliveredReplies=useRef(new Set<string>());
   const [replyTarget,setReplyTarget]=useState<string|null>(null);
-  useEffect(()=>setReplyTarget(null),[account]);
+  useEffect(()=>{
+    setReplyTarget(null);
+    deliveredReplies.current.clear();
+    setWidgetReplyIds(new Set());
+    window.jarvisWindow?.notify("clear");
+  },[account]);
+  useEffect(()=>window.jarvisWindow?.onWidgetReply?.(id=>{
+    if(deliveredReplies.current.has(id))setWidgetReplyIds(ids=>new Set([...ids,id]));
+  }),[account]);
   const seenActivity=useRef<string|null>(null);
   useEffect(()=>{window.jarvisWindow?.backgroundAlerts?.(!!account&&device.notifications);},[account,device.notifications]);
   const approvalId=attention.pending.at(-1)?.id;
   useEffect(()=>{
     const api=window.jarvisWindow;
-    if(!api)return;
-    const previous=previousReply.current;
-    previousReply.current=replyId;
-    if(!device.notifications||!account){api.notify("clear");return;}
-    if(replyId&&previous!==replyId)api.notify("reply",replyId);
-  },[replyId,device.notifications,account]);
+    if(!api||!account||chat.state.owner!==account)return;
+    let delivered=false;
+    for(const message of chat.state.messages){
+      if(message.role!=="assistant"||message.historical!==false||deliveredReplies.current.has(message.id))continue;
+      deliveredReplies.current.add(message.id);
+      delivered=true;
+      api.notify("reply",message.id,!fullApp&&mode!=="open");
+    }
+    if(delivered&&fullApp)chat.dispatch({type:"dismiss-reply",request:chat.state.request});
+  },[chat.state.messages,chat.state.owner,account,fullApp,mode]);
   useEffect(()=>{
     if(account&&device.notifications&&approvalId)window.jarvisWindow?.notify("approval",approvalId);
   },[approvalId,device.notifications,account]);
@@ -682,6 +688,7 @@ export function App() {
         />
       );
     return <ChatView replyTarget={replyTarget} clearTarget={setReplyTarget} account={account} openResult={workspace.openView}
+      openReminder={id=>attention.setTarget("reminder:"+id)}
       onNote={(path,directory)=>{library.setFolder(directory);void library.notes.open(path);select("notes");}}
       chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
   }
@@ -1071,6 +1078,7 @@ export function App() {
               {showReply && (
                 <OrbReply
                   key="orb-reply"
+                  rows={replyRows}
                   chat={chat}
                   reduced={reduced}
                   layout={reply}
