@@ -65,7 +65,8 @@ async function exercise(stage){
       if(op==="noteTree")return {directories:[]};
       if(op==="folderOrder")return {orders:[]};
       if(op==="notes")return {notes:[...storedNotes.keys()].map(path=>({path,title:path.split(".")[0],directory:""})),hasMore:false};
-      if(op==="tasks")return {items:[]};
+      if(op==="tasks")return {items:[{id:"existing-task",path:"Phone.md",line:4,text:stage==="write"?"Original task":"Phone task edit",
+        version:stage==="write"?"before":"after",priority:"normal",scope:"personal",done:false}]};
       if(op==="note")return storedNotes.get(input.path);
       if(!fixtureOnline)throw Error("Attempted offline write");
       calls[op]=(calls[op]||0)+1;
@@ -76,6 +77,7 @@ async function exercise(stage){
         throw Error("Event already exists");
       }
       if(op==="createEvent"){if(input.subject!=="Offline meeting")throw Error("Event title lost");return {};}
+      if(op==="saveTask"){if(input.version!=="before")throw Error("Original version lost");throw Error("Task changed on phone");}
       if(op==="createTask")return {id:"saved-task",version:"1",path:"Phone.md",line:1,...input,dueDate:input.due||null};
       if(op==="createNote"){storedNotes.set(input.path,{path:input.path,sha:"new",content:input.content});return {path:input.path,commit:"new"};}
       if(op==="saveNote")return {conflict:{currentSha:"after",content:storedNotes.get("Phone.md").content,error:"Changed on phone"}};
@@ -96,6 +98,9 @@ async function exercise(stage){
     library.saveNote();await wait(()=>library.queued===2&&!library.saving);
     library.newTask();await wait(()=>library.tasks.draft);library.tasks.change({...library.tasks.draft,title:"Offline task"});
     await wait(()=>library.tasks.draft.title==="Offline task");library.saveTask();await wait(()=>library.queued===3&&!library.saving);
+    library.tasks.open("existing-task");await wait(()=>library.tasks.draft?.id==="existing-task");
+    library.tasks.change({...library.tasks.draft,title:"PC task edit"});await wait(()=>library.tasks.draft.title==="PC task edit");
+    library.saveTask();await wait(()=>library.queued===4&&!library.saving);
     form.create();await wait(()=>event.draft);event.setDraft({...event.draft,subject:"Offline meeting"});
     await wait(()=>event.draft.subject==="Offline meeting");host.querySelector("form").requestSubmit();
     await wait(()=>event.pending.length===1&&!event.busy);
@@ -106,10 +111,14 @@ async function exercise(stage){
     await pause();
     if((await fixture.invoke("loadLocal")).pending.length!==2||Object.keys(calls).length)throw Error("Offline queue failed");
   }else{
-    await wait(()=>library.queued===3&&event.pending.length===2);setOnline(true);
+    await wait(()=>library.queued===4&&event.pending.length===2);setOnline(true);
     await wait(()=>!library.queued&&!library.saving&&calls.createTask&&calls.createNote&&calls.createEvent);
     await new Promise(r=>setTimeout(r,700));
-    if(!["createNote","createTask","createEvent","saveEvent","saveNote"].every(k=>calls[k]===1))throw Error("Unexpected replay count "+JSON.stringify(calls));
+    if(!["createNote","createTask","createEvent","saveEvent","saveNote","saveTask"].every(k=>calls[k]===1))throw Error("Unexpected replay count "+JSON.stringify(calls));
+    const taskEdit=library.tasks.edits.get("existing-task");
+    if(taskEdit?.draft.title!=="PC task edit"||taskEdit.anchor.version!=="before"||
+       !library.tasks.items.some(item=>item.id==="existing-task"&&item.title==="Phone task edit"&&item.version==="after"))
+      throw Error("Lost one side of the task conflict");
     if(event.pending.length!==1||event.pending[0].draft.subject!=="Edited calendar entry"||event.pending[0].review!=="Event changed on phone")throw Error("Lost calendar conflict");
     await library.notes.open("Phone.md");await wait(()=>library.noteConflict?.id==="Phone.md");
     if(library.notes.edits.get("Phone.md")?.draft.body!=="PC edit")throw Error("Lost draft");
