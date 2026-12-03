@@ -104,6 +104,7 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,WebContentsVie
     if(action==="hide"){if(tab)hide(tab);return;}
     if(!allowed()&&!(action==="share"&&value===false))throw Error("Open desktop Chat to browse.");
     if(action==="chrome"){
+      tab??=create(id);
       if(!tab||tab.opening||tab.chrome||tab.grant||tab.view.webContents.getURL())throw Error("Open a new tab to use your Dan profile.");
       const destination=value?externalWebUrl(value):"https://www.google.com/";
       if(!destination)throw Error("Enter an HTTP or HTTPS address.");
