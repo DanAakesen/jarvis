@@ -15,7 +15,7 @@ public enum JarvisRepositoryKind: String, CaseIterable, Sendable {
         case .tasks: .seconds(300)
         case .factory: .seconds(60)
         case .usage: .seconds(120)
-        case .status: .seconds(60)
+        case .status: .zero
         case .proactive: .seconds(120)
         case .health: .seconds(300)
         case .settings: .seconds(600)
@@ -230,7 +230,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         let entry = await cache.read(key)
         let value = entry.flatMap { try? JSONDecoder().decode(Value.self, from: $0.data) }
         var isFresh = false
-        if let entry, value != nil { isFresh = await cache.age(of: entry) < freshness }
+        if freshness > 0, let entry, value != nil { isFresh = await cache.age(of: entry) < freshness }
         guard await cache.isCurrent(session, key: key, revision: revision), !Task.isCancelled else { return }
         if let value {
             continuation.yield(.cached(value, isStale: !isFresh || force))
