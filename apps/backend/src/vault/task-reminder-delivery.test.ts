@@ -1,0 +1,58 @@
+import { expect, it, vi } from 'vitest';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
+import { createMemoryAlertLedgerStore } from '../proactive/alert-ledger.js';
+import { createMemoryProactiveReminderStore } from '../proactive/reminder-store.js';
+import { createReminderTicker } from '../proactive/reminder-ticker.js';
+import { createTodosSource } from '../proactive/sources/todos.js';
+import { createMemoryProactiveStore } from '../proactive/store.js';
+import { createVaultPushReminderPass } from '../proactive/vault-push-reminders.js';
+import { createVaultModule } from './index.js';
+
+it('delivers the exact task created by the desktop API without waiting for a GitHub webhook', async () => {
+  const config = { ...loadConfig({}), logLevel: 'silent' as const };
+  const owner = config.auth.ownerObjectId;
+  let current = new Date('2026-12-03T13:16:00Z');
+  const now = () => current;
+  const vault = createMemoryVault();
+  const reminders = createMemoryProactiveReminderStore(owner);
+  const store = createMemoryProactiveStore(owner, now);
+  const ticker = createReminderTicker({
+    store, reminders, vault, ownerObjectId: owner, now, ledger: createMemoryAlertLedgerStore(now),
+    pushStore: { listSubscriptions: async () => [], updateItemDelivery: async () => {} },
+    hasNativeRecipients: async () => true,
+    send: async () => ({ status: 'sent', reason: null, attempted: 1, accepted: 1, statusCode: 200 }),
+  });
+  const planner = createVaultPushReminderPass({
+    store, reminders, now, todos: createTodosSource(vault), onPlanned: ticker.considerFireAt,
+  });
+  const app = buildApp(config, undefined, {
+    modules: [createVaultModule({
+      client: vault, indexStore: createVaultIndexFake(), memoryStore: { getSourceMessage: vi.fn() },
+      onTaskWrite: planner.trigger,
+    })],
+    auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
+  });
+  try {
+    const saved = await app.inject({
+      method: 'POST', url: '/vault/tasks', headers: { authorization: 'Bearer fixture.owner.signature' },
+      payload: { text: 'Windows verification reminder', scope: 'personal', due: '2026-12-03',
+        time: '14:18', timeZone: 'Europe/Copenhagen', priority: 'high', remindAtDue: true },
+    });
+    expect(saved.statusCode).toBe(200);
+    const due = new Date('2026-12-03T13:18:00Z');
+    await vi.waitFor(() => expect(ticker.nextWakeAt).toEqual(due));
+    current = due;
+    await ticker.tick();
+    const items = await store.items.list('open', 100, now());
+    expect(items).toHaveLength(1);
+    expect(items[0]?.evidence).toContainEqual(expect.objectContaining({
+      source: 'todos', task: { path: saved.json().path, version: saved.json().version },
+    }));
+  } finally {
+    await planner.stop();
+    await ticker.stop();
+    await app.close();
+  }
+});

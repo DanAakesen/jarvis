@@ -188,6 +188,8 @@ The six-hour spike review compares ledger totals for today and the previous seve
 
 ## Reply push and reminders
 
+Successful task writes and external vault pushes both wake the same reminder planner. It reads eligible task files, coalesces changes, and deduplicates schedules in SQL. At delivery the ticker re-reads the task and includes its exact reference when the match is unique.
+
 ```mermaid
 sequenceDiagram
     participant Chat as Chat and proactive comms
