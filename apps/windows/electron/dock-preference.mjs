@@ -1,8 +1,9 @@
 import {
   mkdirSync,
-  readFileSync,
+  closeSync,
+  openSync,
+  readSync,
   renameSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
@@ -21,13 +22,19 @@ function valid(value) {
 }
 
 export function readDockPreference(file) {
+  let descriptor;
   try {
-    if (statSync(file).size > 4096) return null;
-    const value = JSON.parse(readFileSync(file, "utf8"));
+    descriptor = openSync(file, "r");
+    const buffer = Buffer.alloc(4097);
+    const length = readSync(descriptor, buffer);
+    if (length === buffer.length) return null;
+    const value = JSON.parse(buffer.toString("utf8", 0, length));
     return valid(value) ? value : null;
   } catch (error) {
     if (error.code === "ENOENT" || error instanceof SyntaxError) return null;
     throw error;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 
