@@ -82,6 +82,7 @@ type WorkflowRunMapping = {
   readonly branch: string;
   readonly headSha: string;
   readonly runNumber: number;
+  readonly runAttempt?: number;
   readonly pullRequestNumbers: readonly number[];
   readonly status: 'queued' | 'in_progress' | 'completed';
   readonly conclusion: 'success' | 'failure' | 'cancelled' | null;
@@ -233,7 +234,7 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
   const repo = repository(payload);
   if (!repo) return undefined;
 
-  if (event === 'pull_request') {
+  if (event === 'pull_request' || event === 'pull_request_review') {
     const pullRequest = object(payload.pull_request);
     const numberValue = number(pullRequest?.number);
     const branch = text(object(pullRequest?.head)?.ref, 255);
@@ -246,6 +247,7 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
         (mergedAt === undefined) || (merged && !mergedAt)) return undefined;
     const teamSlug = clip(object(payload.requested_team)?.slug, 80);
     const action = clip(payload.action, 32);
+    const review = object(payload.review);
     return {
       kind: 'pull_request',
       repository: repo,
@@ -257,12 +259,14 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
       mergedAt,
       ...(action ? {
         activity: {
-          action,
+          action: event === 'pull_request_review' ? `review_${action ?? 'submitted'}` : action,
           title: clip(pullRequest?.title, 200) ?? '',
           author: person(object(pullRequest?.user)?.login),
           actor: person(object(payload.sender)?.login),
-          reviewer: person(object(payload.requested_reviewer)?.login) ?? (teamSlug ? `team:${teamSlug}` : null),
-          updatedAt: timestamp(pullRequest?.updated_at) ?? openedAt,
+          reviewer: event === 'pull_request_review' ? person(object(object(review)?.user)?.login) :
+            person(object(payload.requested_reviewer)?.login) ?? (teamSlug ? `team:${teamSlug}` : null),
+          updatedAt: event === 'pull_request_review' ? timestamp(review?.submitted_at) ?? openedAt :
+            timestamp(pullRequest?.updated_at) ?? openedAt,
         },
       } : {}),
     };
@@ -300,7 +304,8 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
     const status = runStatus(workflowRun?.status);
     const result = conclusion(workflowRun?.conclusion);
     const startedAt = workflowRun?.run_started_at == null ? null : timestamp(workflowRun.run_started_at);
-    const completedAt = workflowRun?.completed_at == null ? null : timestamp(workflowRun.completed_at);
+    const completionTime = workflowRun?.completed_at ?? (status === 'completed' ? workflowRun?.updated_at : null);
+    const completedAt = completionTime == null ? null : timestamp(completionTime);
     if (!id || !name || !eventName || !branch || !headSha || !runNumber || !status || result === undefined ||
         startedAt === undefined || completedAt === undefined) return undefined;
     return {
@@ -315,6 +320,7 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
       branch,
       headSha,
       runNumber,
+      runAttempt: number(workflowRun?.run_attempt) ?? 1,
       pullRequestNumbers: pullRequestNumbers(workflowRun?.pull_requests),
       status,
       conclusion: result,

@@ -1521,7 +1521,9 @@ export const factoryTools: readonly JarvisTool[] = [
   },
   ...(['pause', 'resume', 'cancel'] as const).map((action) => ({
     name: `${action}_task`,
-    description: `${action[0]!.toUpperCase()}${action.slice(1)} a Software Factory task when its lifecycle state permits.`,
+    description: action === 'resume'
+      ? 'Continue an existing Software Factory task. Resumes a paused worker or recovers from a crashed or expired sandbox using the same task and branch.'
+      : `${action[0]!.toUpperCase()}${action.slice(1)} a Software Factory task when its lifecycle state permits.`,
     inputSchema: {
       type: 'object',
       properties: { taskId: idSchema },

@@ -22,7 +22,8 @@ import { factoryTools } from './tools.js';
 import { steeringRestartsTask, taskRestartReason } from './work-status.js';
 import { repositoryTools } from './repository-tools.js';
 import { pullRequestTools } from './pull-request-tools.js';
-import { githubAppTools } from './github-app-tools.js';
+import { readFactoryDelivery } from './delivery-summary.js';
+import { executeFactoryDeliveryAction, githubAppTools } from './github-app-tools.js';
 import { registerReleaseViewRoutes } from './release-view.js';
 import {
   createJarvisIssue,
@@ -372,6 +373,93 @@ export const factoryModule: BackendModule = {
       if (!detail) return reply.code(404).send({ error: 'Task not found' });
       return sendBounded(reply, detail);
     });
+
+    app.get<{ Params: { id: string } }>('/factory/tasks/:id/status', {
+      schema: { params: { type: 'object', properties: { id: idSchema }, required: ['id'] } },
+    }, async (request, reply) => {
+      if (!isSqlBigInt(request.params.id)) return reply.code(400).send({ error: 'Invalid task ID' });
+      if (!app.taskStore) return reply.code(503).send({ error: 'Factory status unavailable' });
+      const status = await readFactoryDelivery(app, request.params.id);
+      if (!status) return reply.code(404).send({ error: 'Task not found' });
+      return reply.header('Cache-Control', 'no-store').send(status);
+    });
+
+    app.get<{ Params: { id: string }; Querystring: { view: 'diff' | 'reviews' | 'log'; runId?: number } }>(
+      '/factory/tasks/:id/pull-request', {
+        schema: {
+          params: { type: 'object', properties: { id: idSchema }, required: ['id'] },
+          querystring: {
+            type: 'object', additionalProperties: false, required: ['view'],
+            properties: {
+              view: { enum: ['diff', 'reviews', 'log'] },
+              runId: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            },
+          },
+        },
+      }, async (request, reply) => {
+        if (!isSqlBigInt(request.params.id)) return reply.code(400).send({ error: 'Invalid task ID' });
+        if (!app.taskStore) return reply.code(503).send({ error: 'Factory status unavailable' });
+        const task = await app.taskStore.get(request.params.id, 0, 0);
+        if (!task?.pullRequest) return reply.code(404).send({ error: 'Task has no linked pull request' });
+        const { view, runId } = request.query;
+        if (view === 'log') {
+          const status = await readFactoryDelivery(app, request.params.id);
+          if (!runId || !status?.pullRequest?.checkRuns.some((check) => check.runId === runId && check.state === 'failed')) {
+            return reply.code(404).send({ error: 'No matching failed workflow on the current pull request' });
+          }
+        }
+        const toolName = { diff: 'pr_diff', reviews: 'pr_reviews', log: 'ci_log' }[view];
+        const tool = pullRequestTools.find(({ name }) => name === toolName)!;
+        try {
+          const input = {
+            project: task.projectId, ...(view === 'log' ? { runId } : { number: task.pullRequest.number }),
+          };
+          const result = await tool.execute(input, request, AbortSignal.timeout(30_000));
+          return sendBounded(reply.header('Cache-Control', 'no-store'), result);
+        } catch (error) {
+          const message = error instanceof ToolRefusal || error instanceof ToolFailure
+            ? error.message : 'Pull request details are unavailable';
+          return reply.code(error instanceof ToolRefusal ? 409 : 503).send({ error: message });
+        }
+      },
+    );
+
+    app.post<{ Params: { id: string }; Body: { kind: 'merge' | 'rerun'; headSha: string; confirmed: true; runId?: number } }>(
+      '/factory/tasks/:id/pull-request-actions', {
+        schema: {
+          params: { type: 'object', properties: { id: idSchema }, required: ['id'] },
+          body: {
+            type: 'object', additionalProperties: false, required: ['kind', 'headSha', 'confirmed'],
+            properties: {
+              kind: { enum: ['merge', 'rerun'] }, headSha: { type: 'string', pattern: '^[a-f0-9]{40}$' },
+              confirmed: { const: true }, runId: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            },
+          },
+        },
+      }, async (request, reply) => {
+        if (!isSqlBigInt(request.params.id)) return reply.code(400).send({ error: 'Invalid task ID' });
+        if (!app.taskStore || !app.githubAppTokenIssuer) return reply.code(503).send({ error: 'Factory controls unavailable' });
+        const status = await readFactoryDelivery(app, request.params.id);
+        const pull = status?.pullRequest;
+        const { kind, headSha, runId } = request.body;
+        if (!status || !pull || pull.state !== 'open' || pull.headSha !== headSha) {
+          return reply.code(409).send({ error: 'The pull request changed. Refresh its status and review again.' });
+        }
+        const repository = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/[1-9][0-9]*$/u.exec(pull.url)?.[1];
+        if (!repository) return reply.code(409).send({ error: 'Could not verify the linked repository.' });
+        const action = kind === 'merge' && status.canMerge ? { kind, headSha, number: pull.number } as const :
+          kind === 'rerun' && status.canRerun && runId !== undefined &&
+            pull.checkRuns.some((check) => check.runId === runId && check.state === 'failed') ? { kind, runId, headSha } as const : null;
+        if (!action) return reply.code(409).send({ error: 'This action is unavailable for the current PR checks.' });
+        try {
+          await executeFactoryDeliveryAction(app.githubAppTokenIssuer, repository, action, AbortSignal.timeout(15_000));
+        } catch (error) {
+          if (error instanceof ToolRefusal) return reply.code(409).send({ error: error.message });
+          return reply.code(502).send({ error: 'GitHub could not confirm the action. Refresh before trying again.' });
+        }
+        return reply.send({ status: kind === 'merge' ? 'merged' : 'rerun_requested' });
+      },
+    );
 
     app.post<{ Params: { id: string } }>('/factory/tasks/:id/retry', {
       schema: {

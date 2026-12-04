@@ -20,3 +20,23 @@ test("Saves preserve original versions and use the owning Vault routes",()=>{
   const task={path:"Personal/tasks.md",line:2,text:"Review",version:"abc",newText:"Review draft"};
   assert.deepEqual(workspaceRequest("saveTask",task),{method:"PUT",path:"/vault/tasks",body:task});
 });
+test("Factory delivery reads and pull request views bind to a validated task",()=>{
+  assert.deepEqual(workspaceRequest("factoryTaskStatus",{id:"42"}),{method:"GET",path:"/factory/tasks/42/status"});
+  assert.deepEqual(workspaceRequest("factoryPullRequest",{id:"42",view:"diff"}),{method:"GET",path:"/factory/tasks/42/pull-request?view=diff"});
+  assert.deepEqual(workspaceRequest("factoryPullRequest",{id:"42",view:"log",runId:17}),{method:"GET",path:"/factory/tasks/42/pull-request?view=log&runId=17"});
+  assert.throws(()=>workspaceRequest("factoryTaskStatus",{id:"../42"}));
+  assert.throws(()=>workspaceRequest("factoryPullRequest",{id:"42",view:"other"}));
+  assert.throws(()=>workspaceRequest("factoryPullRequest",{id:"42",view:"log"}));
+});
+test("Factory merge and rerun actions require the current head and confirmation",()=>{
+  const headSha="a".repeat(40);
+  assert.deepEqual(workspaceRequest("factoryPullRequestAction",{id:"42",kind:"merge",headSha,confirmed:true}),{
+    method:"POST",path:"/factory/tasks/42/pull-request-actions",body:{kind:"merge",headSha,confirmed:true},
+  });
+  assert.deepEqual(workspaceRequest("factoryPullRequestAction",{id:"42",kind:"rerun",headSha,confirmed:true,runId:17}),{
+    method:"POST",path:"/factory/tasks/42/pull-request-actions",body:{kind:"rerun",headSha,confirmed:true,runId:17},
+  });
+  assert.throws(()=>workspaceRequest("factoryPullRequestAction",{id:"42",kind:"merge",headSha,confirmed:false}));
+  assert.throws(()=>workspaceRequest("factoryPullRequestAction",{id:"42",kind:"rerun",headSha,confirmed:true}));
+  assert.throws(()=>workspaceRequest("factoryPullRequestAction",{id:"42",kind:"merge",headSha:"../",confirmed:true}));
+});

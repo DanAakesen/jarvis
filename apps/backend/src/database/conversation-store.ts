@@ -1,3 +1,4 @@
+import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
 import sql from 'mssql';
@@ -301,41 +302,7 @@ async function addMessageWithReplyNotification(
       DECLARE @messageId bigint = (SELECT TOP (1) id FROM @inserted);
       IF @messageId IS NOT NULL
       BEGIN
-        INSERT dbo.reply_notification_deliveries (
-          id, owner_object_id, jarvis_session_id, message_id, turn_message_id,
-          registration_id, device_reference, notification_id, preview, state, last_result,
-          next_attempt_at, expires_at, completed_at, evidence_json
-        )
-        SELECT NEWID(), @owner, @sessionId, @messageId, @turnMessageId,
-          r.registration_id, CONVERT(char(36), r.registration_id),
-          CONCAT(N'reply-', CONVERT(nvarchar(20), @messageId)),
-          @preview,
-          CASE WHEN a.state = N'accepted' THEN N'suppressed' ELSE N'pending' END,
-          CASE WHEN a.state = N'accepted' THEN N'approval_delivered' ELSE NULL END,
-          SYSUTCDATETIME(), DATEADD(hour, 1, SYSUTCDATETIME()),
-          CASE WHEN a.state = N'accepted' THEN SYSUTCDATETIME() ELSE NULL END,
-          @evidence
-        FROM dbo.approval_notification_registrations r
-        OUTER APPLY (
-          SELECT TOP (1) a.state
-          FROM dbo.reply_notification_approval_claims c
-          INNER JOIN dbo.reply_notification_approval_deliveries a
-            ON a.confirmation_id = c.confirmation_id
-            AND a.device_reference = CONVERT(char(36), r.registration_id)
-          WHERE c.owner_object_id = @owner AND c.turn_message_id = @turnMessageId
-            AND a.state = N'accepted'
-          ORDER BY c.created_at DESC
-        ) a
-        WHERE r.owner_object_id = @owner AND r.expires_at > SYSUTCDATETIME()
-          AND NOT EXISTS (
-            SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
-            WHERE tombstone.owner_object_id = r.owner_object_id
-              AND tombstone.device_token_hash = CONVERT(
-                char(64),
-                HASHBYTES(N'SHA2_256', CONVERT(varbinary(512), LOWER(r.device_token))),
-                2
-              )
-          );
+        ${insertReplyNotificationDeliveries}
       END;
       SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), session_id) AS session_id,
         role, text, model, at, metadata
@@ -694,46 +661,12 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('owner', sql.UniqueIdentifier, delivery.ownerObjectId)
             .input('turnMessageId', sql.BigInt,
               delivery.turnMessageId === undefined ? null : BigInt(delivery.turnMessageId))
-            .input('session', sql.BigInt, BigInt(input.sessionId))
-            .input('message', sql.BigInt, BigInt(message.id))
+            .input('sessionId', sql.BigInt, BigInt(input.sessionId))
+            .input('messageId', sql.BigInt, BigInt(message.id))
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
               serializeReplyNotificationEvidence(delivery.evidence));
-          await activeRequest.query(`INSERT dbo.reply_notification_deliveries (
-              id, owner_object_id, jarvis_session_id, message_id, turn_message_id,
-              registration_id, device_reference, notification_id, preview, state, last_result,
-              next_attempt_at, expires_at, completed_at, evidence_json
-            )
-            SELECT NEWID(), @owner, @session, @message, @turnMessageId,
-              r.registration_id, CONVERT(char(36), r.registration_id),
-              CONCAT(N'reply-', CONVERT(nvarchar(20), @message)),
-              @preview,
-              CASE WHEN a.state = N'accepted' THEN N'suppressed' ELSE N'pending' END,
-              CASE WHEN a.state = N'accepted' THEN N'approval_delivered' ELSE NULL END,
-              SYSUTCDATETIME(), DATEADD(hour, 1, SYSUTCDATETIME()),
-              CASE WHEN a.state = N'accepted' THEN SYSUTCDATETIME() ELSE NULL END,
-              @evidence
-            FROM dbo.approval_notification_registrations r
-            OUTER APPLY (
-              SELECT TOP (1) a.state
-              FROM dbo.reply_notification_approval_claims c
-              INNER JOIN dbo.reply_notification_approval_deliveries a
-                ON a.confirmation_id = c.confirmation_id
-                AND a.device_reference = CONVERT(char(36), r.registration_id)
-              WHERE c.owner_object_id = @owner AND c.turn_message_id = @turnMessageId
-                AND a.state = N'accepted'
-              ORDER BY c.created_at DESC
-            ) a
-            WHERE r.owner_object_id = @owner AND r.expires_at > SYSUTCDATETIME()
-              AND NOT EXISTS (
-                SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
-                WHERE tombstone.owner_object_id = r.owner_object_id
-                  AND tombstone.device_token_hash = CONVERT(
-                    char(64),
-                    HASHBYTES(N'SHA2_256', CONVERT(varbinary(512), LOWER(r.device_token))),
-                    2
-                  )
-              );`);
+          await activeRequest.query(insertReplyNotificationDeliveries);
         }
         input.signal?.throwIfAborted();
         await transaction.commit();

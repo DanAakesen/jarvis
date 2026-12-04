@@ -237,6 +237,8 @@ flowchart LR
 
 Factory runtime sandboxes are not this repository's development environment. Credentials belong to the runner, its managed identity and protected secret storage. See the [runner](../runner/README.md) and [infra map](../infra/README.md) for those boundaries.
 
+Factory delivery uses one owner-scoped snapshot of the worker, linked pull request, current commit checks and target-branch requirements. iPhone, Windows and ActivityKit consume the same ordered stage evidence. Jarvis Work Status uses that evidence in Chat and Voice. Signed GitHub events advance receipts for the original conversation and feed the standard reply push outbox without a new model turn. Merge and rerun validate the current PR head at execution time.
+
 ### Cost
 
 Foreground PI tracks input, cached input and output separately; background reserves and reconciles its own allowance. See [cost and safety](agent-context.md#cost-and-safety) for approval rules.

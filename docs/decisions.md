@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-04 · Share Factory delivery progress across platforms
+
+Keep Queued, Coding and PR open as the first three steps. After that, follow the pull request’s repository and target branch. Checks and review can overlap, and a merge queue appears where the branch uses one. Use the same evidence in iPhone, Windows, Live Activity and Chat. Dan chose the labelled glass progress rail with the Appearance primary colour for the active stage and secondary for completed stages.
+
 ### 3 December 2026 — One Windows app with an embedded browser
 
 One standalone Electron application in `apps/windows` owns the desktop and floating widget. Dan chose one ongoing conversation, click activation, a separate embedded browsing session, the shared Microsoft registration, and shared iPhone Appearance. The PC bridge remains independent.

@@ -170,3 +170,5 @@ Roll back the dependent backend before running it.
 `0115_model_role_assignments.sql` moves stale global Chat, Vision, Research, Codex and Copilot choices to their current role defaults. Historical usage, existing tasks and unrelated preferences retain their original values. The down batch preserves subsequent model selections.
 
 `0116_factory_issue_workers.sql` stores an explicit Factory CLI, model and reasoning selection by repository and issue before its Jarvis label is applied. Existing issues use their ordinary worker defaults.
+
+`0118_factory_delivery_phases.sql` supports per-task chat and push receipts for delivery milestones.

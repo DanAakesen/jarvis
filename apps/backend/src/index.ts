@@ -930,7 +930,7 @@ try {
     throw new Error('Factory worker routing is enabled without its required dependencies');
   }
 
-  const taskStatusNotificationStore = database ? createTaskStatusNotificationStore(database.pool) : undefined;
+  const taskStatusNotificationStore = database ? createTaskStatusNotificationStore(database.pool, replyNotificationStore ? config.auth.ownerObjectId : undefined) : undefined;
   const ownerInteractions = database && nowFeedStore
     ? createOwnerInteractionService({
       ownerObjectId: config.auth.ownerObjectId,
@@ -1004,7 +1004,10 @@ try {
   const checksLoop = database && archiveStorageAccount && credential && githubAppTokenIssuer &&
     taskStore && settingsStore && dispatcher
     ? createChecksLoop({
-      store: createChecksLoopStore(database.pool),
+      store: createChecksLoopStore(database.pool, () => {
+        announceSharedMessage();
+        nowEventHub.publish({ type: 'refresh' });
+      }, replyNotificationStore ? config.auth.ownerObjectId : undefined),
       logs: createGitHubActionsLogClient(githubAppTokenIssuer),
       blobs: createChecksLoopBlobStore(
         new BlobServiceClient(
@@ -1125,6 +1128,7 @@ try {
           logger.warn({ runId: null, reason: 'vault_push_trigger_failed' }, 'proactive.reminder_plan');
         }
       }
+      await app.reconcileFactoryDelivery(mapping);
       await checksLoop?.handleMapping(mapping);
       await projectPolicyEvaluator?.handle(mapping);
       const event = githubEvent(mapping, new Date());

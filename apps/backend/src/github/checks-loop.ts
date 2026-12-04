@@ -3,7 +3,7 @@ import type { ChecksLoopBlobStore } from '../database/checks-loop-blob.js';
 import type { ChecksLoopEventType, ChecksLoopStore, FailedCheckRun } from '../database/checks-loop-store.js';
 import type { TaskController, TaskStore } from '../factory/task-store.js';
 import type { GithubWebhookMapping } from './webhook-mapping.js';
-import type { FailedJobLogs } from './actions-logs.js';
+import { WorkflowJobsCancelled, type FailedJobLogs } from './actions-logs.js';
 
 const startupRecoveryLimit = 100;
 const maxPromptLogCharacters = 12_000;
@@ -65,8 +65,7 @@ function steeringMessage(run: FailedCheckRun, attempt: number, maxAttempts: numb
 
 function isFailedPullRequestWorkflow(mapping: GithubWebhookMapping): mapping is Extract<GithubWebhookMapping, { kind: 'workflow_run' }> {
   return mapping.kind === 'workflow_run' && mapping.event === 'pull_request' &&
-    mapping.status === 'completed' && mapping.conclusion === 'failure' &&
-    mapping.pullRequestNumbers.length > 0;
+    mapping.status === 'completed' && (mapping.conclusion === 'failure' || mapping.conclusion === 'cancelled');
 }
 
 export function createChecksLoop(options: ChecksLoopOptions) {
@@ -98,22 +97,42 @@ export function createChecksLoop(options: ChecksLoopOptions) {
     await options.store.setLogArtifact(run.repository, run.runId, artifact);
   };
 
+  const notify = (run: FailedCheckRun, outcome: string, nextStep: string) => {
+    const workflow = withoutControlCharacters(run.workflow).replace(/\s+/gu, ' ').trim();
+    const title = `${workflow} ${outcome} on PR #${run.pullRequestNumber}. ${nextStep}`;
+    const url = `https://github.com/${run.repository}/actions/runs/${run.runId}`;
+    return options.store.notify(run, `${title} [GitHub Actions run](${url})`, title.slice(0, 400));
+  };
+
+  const suggestRerun = 'Rerun this workflow on the existing PR.';
   const processRun = async (repository: string, runId: number, signal: AbortSignal): Promise<void> => {
     const run = await options.store.getFailedRun(repository, runId);
     if (!run) return;
+    if (run.conclusion === 'cancelled') {
+      await notify(run, 'was cancelled', suggestRerun);
+      return;
+    }
 
     const artifact = `check-logs/${run.taskId}/${run.runId}.log`;
-    const [steered, exhausted, failed, started] = await Promise.all([
+    const [steered, exhausted, failed, started, cancelled] = await Promise.all([
       options.store.hasEvent(run.taskId, run.runId, 'steered'),
       options.store.hasEvent(run.taskId, run.runId, 'checks_attempts_exhausted'),
       options.store.hasEvent(run.taskId, run.runId, 'checks_retry_failed'),
       options.store.hasEvent(run.taskId, run.runId, 'checks_retry_started'),
+      options.store.hasEvent(run.taskId, run.runId, 'checks_cancelled', run.attempt ?? 1),
     ]);
+    if (cancelled) return;
     if (steered || exhausted || failed) {
+      if (run.attempt !== null && !run.notified) {
+        const nextStep = exhausted || failed ? 'Open the run to see which check needs attention.' :
+          'The worker has been asked to fix the failed check.';
+        await notify(run, 'failed', nextStep);
+      }
       if ((steered || exhausted) && !run.logArtifact) await finish(run, artifact);
       return;
     }
     if (started) {
+      await notify(run, 'failed and automatic repair was interrupted', 'Open the run to review the failing job.');
       await moveToNeedsAttention(run);
       await finish(run, artifact);
       await recordEvent(run, 'checks_retry_failed', 'Automatic check repair was interrupted; task needs attention', {
@@ -132,6 +151,13 @@ export function createChecksLoop(options: ChecksLoopOptions) {
       await options.blobs.upload(artifact, logs.content, signal);
     } catch (error) {
       if (signal.aborted) throw error;
+      if (error instanceof WorkflowJobsCancelled) {
+        const outcome = error.beforeRunnerAssigned ? 'was cancelled before a runner started' : 'had cancelled jobs';
+        await notify(run, outcome, suggestRerun);
+        await recordEvent(run, 'checks_cancelled', `GitHub Actions ${outcome}`, { workflowAttempt: run.attempt ?? 1 });
+        return;
+      }
+      await notify(run, 'failed and the job logs are unavailable', 'Open the run to check whether the job needs to be rerun.');
       await moveToNeedsAttention(run);
       await recordEvent(run, 'checks_retry_failed', 'The failed-job log could not be stored; task needs attention', {
         reason: 'check_log_unavailable',
@@ -140,6 +166,7 @@ export function createChecksLoop(options: ChecksLoopOptions) {
     }
 
     if (attemptsUsed >= maxAttempts) {
+      await notify(run, 'failed', 'Automatic repair attempts are exhausted. Open the run to review the failing job.');
       await moveToNeedsAttention(run);
       await finish(run, artifact);
       await recordEvent(run, 'checks_attempts_exhausted', 'Automatic check-fix attempts exhausted; task needs attention', {
@@ -150,6 +177,7 @@ export function createChecksLoop(options: ChecksLoopOptions) {
       return;
     }
     if (run.taskState !== 'Running') {
+      await notify(run, 'failed', 'Open the run to see what needs fixing on this PR.');
       await finish(run, artifact);
       await recordEvent(run, 'checks_retry_failed', 'The task is not running; the failed check needs attention', {
         reason: 'task_not_running',
@@ -169,6 +197,7 @@ export function createChecksLoop(options: ChecksLoopOptions) {
       message: steeringMessage(run, attempt, maxAttempts, logs.content),
     });
     if (result.kind !== 'ok') {
+      await notify(run, 'failed', 'The worker could not take the repair. Open the run to review the failing job.');
       await moveToNeedsAttention(run);
       await finish(run, artifact);
       await recordEvent(run, 'checks_retry_failed', 'I could not steer the task with the failed check; task needs attention', {
@@ -177,6 +206,7 @@ export function createChecksLoop(options: ChecksLoopOptions) {
       });
       return;
     }
+    await notify(run, 'failed', 'The worker has been asked to fix the failed check.');
     await finish(run, artifact);
   };
 

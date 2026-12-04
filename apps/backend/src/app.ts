@@ -1,3 +1,5 @@
+import type { GithubWebhookMapping } from './github/webhook-mapping.js';
+import { readFactoryDelivery } from './factory/delivery-summary.js';
 import type { BackendLogAuthorizationProbe } from './operations/backend-log-authorization.js';
 import { randomUUID } from 'node:crypto';
 import Fastify, { LogController } from 'fastify';
@@ -225,6 +227,7 @@ declare module 'fastify' {
     awayModeStore: AwayModeStore | null;
     phoneSessionStore: PhoneSessionStore | null;
     taskStatusNotificationStore: TaskStatusNotificationStore | null;
+    reconcileFactoryDelivery: (mapping: GithubWebhookMapping) => Promise<void>;
     workspaceCommands: WorkspaceCommandBroker;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
@@ -396,7 +399,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('backgroundJobs', backgroundJobs);
   app.decorate('onEmbeddingModelChanged', options.onEmbeddingModelChanged ?? null);
   app.addHook('onReady', async () => { await backgroundJobs.initialize(); });
-  registerActivityKitRoutes(app, options.activityKit);
+  const refreshFactoryActivity = registerActivityKitRoutes(app, options.activityKit);
   registerApprovalNotificationRoutes(app, options.approvalNotifications);
   if (options.replyNotificationWorker) {
     app.addHook('onReady', async () => { options.replyNotificationWorker!.start(); });
@@ -450,9 +453,13 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
       tasks: app.taskStore,
       conversations: app.conversationStore,
       notifications: app.taskStatusNotificationStore,
+      onMessage: () => app.jarvisActivityHub.publish({ type: 'ended', activityId: randomUUID(), source: 'chat' }),
       onError: () => app.log.warn('task_status_notification.failed'),
     })
     : undefined;
+  app.decorate('reconcileFactoryDelivery', async (mapping: GithubWebhookMapping) => {
+    await notifyTaskStatus?.webhook(mapping, (id) => readFactoryDelivery(app, id), refreshFactoryActivity);
+  });
   const issueProgressQueues = new Map<string, Promise<void>>();
   const unsubscribeTaskEvents = app.eventHub.subscribe((event) => {
     const tasks = app.taskStore;
@@ -484,7 +491,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
         away = false;
       }
 
-      const handled = await notifyTaskStatus?.(event) ?? false;
+      const handled = await notifyTaskStatus?.taskEvent(event) ?? false;
       if (!away || handled) return;
 
       const payload = event.payload;
