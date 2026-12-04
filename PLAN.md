@@ -15,9 +15,10 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | Delivery | State |
 | --- | --- |
 | Model routing | Verify the subscription image result, production role settings, and retirement of the superseded deployments after cutover. |
-| TestFlight **159** | Apple [confirmed internal availability](https://github.com/DanAakesen/jarvis/actions/runs/46745035223) on 1 December for the signed iPhone build with an embedded Watch companion. **Not accepted on device.** |
+| TestFlight **166** | Apple confirmed internal availability on 4 December for the signed iPhone build with the embedded Watch companion. Device acceptance remains open. [TestFlight build](https://github.com/DanAakesen/jarvis/actions/runs/47240359424) |
+| Windows Factory progress | The signed ARM64 app was built and installed locally. The progress rail and linked evidence passed browser fixture checks. Signed-in acceptance remains open. [Factory release](https://github.com/DanAakesen/jarvis/pull/2176) |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian tables, themes, Watch complications, iPhone Voice Thinking and windows, and Directions. Watch Voice testing is parked. |
-| Production | The [Deploy for #2148](https://github.com/DanAakesen/jarvis/actions/runs/46879476409) applied the backend and passed PI and deterministic readiness checks. It skipped live conversation acceptance. TestFlight 159 predates both [Windows routing changes](docs/architecture.md#chat-and-voice). |
+| Production | The Factory release applied backend revision `0000796` from `70879e6`, passed deterministic readiness, and produced an accepted receipt before the reporting job timed out. Live model acceptance was skipped. [Deploy receipt](https://github.com/DanAakesen/jarvis/actions/runs/47237564895/artifacts/15791127638) |
 
 ### Next steps and blockers
 
@@ -25,7 +26,7 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 
 | Feedback | Remaining verification |
 | --- | --- |
-| Factory delivery progress | After the owner starts a Factory task, follow its stages on iPhone, Windows and the Lock Screen. Verify that only applicable GitHub stages appear, each transition lands once in the originating Chat, and the task’s linked PR opens from both apps. |
+| Factory delivery progress | After the owner starts a Factory task, follow it on iPhone, Windows, the Lock Screen and Dynamic Island. Verify that only applicable GitHub stages appear, each transition lands once in the originating Chat and sends one push, and the linked PR opens from both apps. The live GitHub App review-event subscription still needs owner verification. |
 | Shared Maps result ([#2157](https://github.com/DanAakesen/jarvis/pull/2157)) | Open a new result in iPhone Jarvis Chat, then check its map and ranked places in the same Windows conversation within five minutes. |
 | People and topics on X | Check iPhone and web show the same saved entry and delivery choice. A real matching post is needed to verify phone delivery. |
 | Pinned notes on Home and Notes | Check equal-height tiles, two-line titles and truncation. Long-press a tile and check Unpin and Delete from both screens. |
