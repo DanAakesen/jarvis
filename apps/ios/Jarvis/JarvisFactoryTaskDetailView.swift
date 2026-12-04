@@ -100,7 +100,7 @@ struct JarvisFactoryTaskDetailView: View {
         let selected = stages.first(where: { $0.id == selectedStageID }) ??
             stages.first(where: { $0.state == "current" || $0.state == "blocked" }) ??
             stages.last(where: { $0.state == "complete" }) ?? stages.first
-        VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(delivery?.headline ?? copy.state(task.state))
                     .font(.subheadline.weight(.semibold))
