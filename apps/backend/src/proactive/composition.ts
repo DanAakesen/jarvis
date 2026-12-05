@@ -20,7 +20,7 @@ import { createMemoryAlertLedgerStore, type AlertLedgerStore } from './alert-led
 import { createMemoryProactiveReminderStore, type ProactiveReminderStore } from './reminder-store.js';
 import { buildSourceRegistry } from './sources/registry.js';
 import { createTodosSource } from './sources/todos.js';
-import { registerProactiveRoutes } from './routes.js';
+import { registerProactiveRoutes, type ProactiveRouteOptions } from './routes.js';
 import { createProactiveScheduler } from './scheduler.js';
 import { createReminderTicker } from './reminder-ticker.js';
 import { createVaultPushReminderPass } from './vault-push-reminders.js';
@@ -48,6 +48,7 @@ export interface ProactiveCompositionOptions extends ContextDependencies {
   vaultClient?: GitHubVaultClient;
   settingsStore?: SettingsStore;
   xSource?: import('./types.js').ProactiveSource;
+  xStatus?: NonNullable<ProactiveRouteOptions['xStatus']>;
   modelCatalogue?: ModelCatalogueReader;
   getCredentialToken?: (scope: string, signal?: AbortSignal) => Promise<string | undefined>;
   foundryProjectEndpoint?: string;
@@ -205,6 +206,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     ...(events?.runScheduled ? { run: events.runScheduled, worstCaseDkk: () => options.brain ? PI_WAKE_PREFLIGHT_DKK : 0.79 } : {}),
     ...(events?.outreach ? { outreach: events.outreach } : {}),
     ...(options.background ? { background: options.background } : {}),
+    ...(options.xStatus ? { xStatus: options.xStatus } : {}),
     ...(options.settingsStore ? {
       locationStatus: async () => {
         const location = (await readSettings(options.settingsStore!)).location;

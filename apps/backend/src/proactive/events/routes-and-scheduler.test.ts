@@ -1,14 +1,14 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
-import { registerProactiveRoutes } from '../routes.js';
+import { registerProactiveRoutes, type ProactiveRouteOptions } from '../routes.js';
 import { createMemoryProactiveStore } from '../store.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
 
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const NOW = new Date('2026-11-15T02:00:00.000Z');
 
-async function build(caller: string | null = OWNER) {
+async function build(caller: string | null = OWNER, xStatus?: ProactiveRouteOptions['xStatus']) {
   const app = Fastify();
   app.decorateRequest('principal', null);
   app.addHook('onRequest', async (request) => {
@@ -19,6 +19,7 @@ async function build(caller: string | null = OWNER) {
   registerProactiveRoutes(app as never, {
     store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
     databaseAvailable: false, registerItemDetail: true, now: () => NOW, outreach,
+    ...(xStatus ? { xStatus } : {}),
   });
   await app.ready();
   const item = await store.items.upsertFinding({
@@ -49,6 +50,27 @@ describe('finding dismissal', () => {
       expect(open.json().items).not.toContainEqual(expect.objectContaining({ id: item.id }));
       const earlier = await app.inject({ method: 'GET', url: '/proactive/items?state=earlier&limit=1' });
       expect(earlier.json().items).toMatchObject([{ id: item.id, state: 'dismissed' }]);
+    } finally { await app.close(); }
+  });
+});
+
+describe('X source status', () => {
+  it('uses the live stream status and honours the source switch', async () => {
+    type Status = ReturnType<NonNullable<ProactiveRouteOptions['xStatus']>>;
+    let live: Status = { state: 'ok', reason: null, observedAt: NOW.toISOString() };
+    const { app, store } = await build(OWNER, () => live);
+    await store.settings.patch({ sources: { x: true } });
+    async function readX() {
+      const result = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(result.statusCode).toBe(200);
+      return result.json().sources.find((entry: { id: string }) => entry.id === 'x');
+    }
+    try {
+      expect(await readX()).toMatchObject({ ...live, enabled: true });
+      live = { ...live, state: 'unavailable', reason: 'rate_limited' };
+      expect(await readX()).toMatchObject({ ...live, enabled: true });
+      await store.settings.patch({ sources: { x: false } });
+      expect(await readX()).toMatchObject({ enabled: false, state: 'disabled', reason: null });
     } finally { await app.close(); }
   });
 });

@@ -1768,6 +1768,7 @@ try {
       });
     })()
     : undefined;
+  let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
   if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && database) {
     const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
     const posts = createXPostStore(database.pool);
@@ -1793,7 +1794,11 @@ try {
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
-    app.addHook('onReady', async () => { delivery.start(); if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) stream.start(); });
+    if (config.keyVaultUri || process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']) xStatus = stream.status;
+    app.addHook('onReady', async () => {
+      delivery.start();
+      if (xStatus) stream.start();
+    });
     app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
@@ -1814,6 +1819,7 @@ try {
   }
   if (config.proactiveEnabled) registerProactive(app, {
     xSource,
+    ...(xStatus ? { xStatus } : {}),
     ...(piSituationService ? { situation: piSituationService } : {}),
     ...(brainControl ? { background: brainControl } : {}),
     ...(inboxNudgeHook ? { reviewInbox: inboxNudgeHook } : {}),
