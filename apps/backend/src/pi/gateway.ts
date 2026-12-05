@@ -9,7 +9,7 @@ import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './cl
 import { PiGatewayError } from './errors.js';
 import { ESTIMATED_PROMPT_TOKENS, piCostDkk, type PiUsage } from './pricing.js';
 import { windowsPresentation } from '../core/windows-origin.js';
-import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, voiceChannelNote } from './prompt.js';
+import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, personalContextNote, voiceChannelNote } from './prompt.js';
 import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
 import { azureToolPrefix } from './remote-mcp.js';
 import {
@@ -111,6 +111,9 @@ export interface PiGatewayOptions {
   readonly getToken: (scope: string, signal: AbortSignal) => Promise<string>;
   /** The owner-specific persona block; it is re-read each turn and sent only when it changed. */
   readonly context: (signal: AbortSignal) => Promise<string>;
+  readonly memoryContext?: (text: string, signal: AbortSignal) => Promise<{
+    readonly count: number; readonly context: string; readonly status: string;
+  }>;
   /** The environment note (Azure subscription and resource group, GitHub defaults); the smoke sends it on the turn that needs it. */
   readonly environment?: string | undefined;
   readonly recordUsage?: ((usage: { model: string; inputTokens: number; outputTokens: number; eventId: string }) => Promise<void>) | undefined;
@@ -1211,7 +1214,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const deadlineAt = Math.min(started + turnTimeoutMs, input.deadlineAt ?? Infinity);
     const timedOut = () => deadline.reason instanceof DOMException && deadline.reason.name === 'TimeoutError';
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
-    const notes: string[] = channel === 'voice' ? [carPlay ? carPlayVoiceNote : voiceChannelNote] : [];
+    const notes = [personalContextNote];
+    if (channel === 'voice') notes.push(carPlay ? carPlayVoiceNote : voiceChannelNote);
     if (input.windowsSurface) notes.push(windowsPresentation(input.windowsSurface));
     if (input.windowsVoiceTabShared && input.windowsSurface === 'browser') {
       notes.push('[The owner shared the originating Windows tab for this call. For a request about that page use browser_do_shared. If sharing ends, ask the owner to share again.]');
@@ -1281,9 +1285,22 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const spend = createSpendTracker();
     let clientItems = 0;
     let nativeCalls = 0;
+    let memoryRecall: { count: number; status: string } | undefined;
     try {
       const conversationId = await ensureConversation(deadline);
-      const context = await untilAborted(() => options.context(deadline), deadline);
+      const readMemory = options.memoryContext;
+      const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
+      const [context, recall] = await Promise.all([
+        untilAborted(() => options.context(deadline), deadline),
+        readMemory
+          ? untilAborted(() => readMemory(input.text, memoryDeadline), memoryDeadline)
+            .catch(() => ({ count: 0, context: '', status: 'unavailable' }))
+          : undefined,
+      ]);
+      if (recall) {
+        memoryRecall = { count: recall.count, status: recall.status };
+        if (recall.context) notes.push(recall.context);
+      }
       const stored = await options.store.getConversation(options.owner, deadline);
       const activation = await options.activations.begin({
         type: input.channel === 'voice' ? 'voice' : 'chat',
@@ -1408,6 +1425,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         estimated: usage === undefined && billed !== undefined, costDkk: billed ? piCostDkk(billed) : 0,
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
+        ...(memoryRecall ? { memoryRecall } : {}),
+        personalContextTools: (grant?.results ?? [])
+          .filter(result => ['memory_search', 'vault_search', 'vault_read', 'conversation_search'].includes(result.tool)),
         activationType: grant?.activation?.type ?? (input.channel === 'voice' ? 'voice' : 'chat'),
         activationSource: grant?.activation?.source ?? 'chat',
         stateRevision: grant?.activation?.stateRevision ?? null,

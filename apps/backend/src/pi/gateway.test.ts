@@ -7,6 +7,7 @@ import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice
 import { buildPiContext, buildPiEnvironment } from './context.js';
 import { failureCopy } from '@jarvis/contracts';
 import { PiGatewayError } from './errors.js';
+import { personalContextNote } from './prompt.js';
 import { createPiGateway, createUnconfiguredPiAgent } from './gateway.js';
 import { runPiSmoke } from './smoke.js';
 import { chatTurnKinds, createMemoryPiStore } from './store.js';
@@ -117,8 +118,9 @@ describe('PI gateway', () => {
     expect(responses[0]!.body).toMatchObject({ conversation: 'conv_1', stream: true });
     const first = (responses[0]!.body!.input as Array<{ content: string }>)[0]!.content;
     const second = (responses[1]!.body!.input as Array<{ content: string }>)[0]!.content;
-    expect(first).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]\nCONTEXT BLOCK\n\nhi$/u);
+    expect(first).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]\nCONTEXT BLOCK\n\n\[For this request,[^\]]+\]\n\nhi$/u);
     expect(second).not.toContain('CONTEXT BLOCK');
+    expect(second).toContain('conversation_search');
     expect(store.turns.map(turn => [turn.kind, turn.outcome, turn.inputTokens, turn.cachedTokens, turn.outputTokens])).toEqual([
       ['chat', 'ok', 11_000, 9_000, 20], ['chat', 'ok', 11_100, 11_000, 10],
     ]);
@@ -141,6 +143,27 @@ describe('PI gateway', () => {
     const text = (calls.at(-1)!.body!.input as Array<{ content: string }>)[0]!.content;
     const turn = /\[Turn (jt-[A-Za-z0-9_-]{22})/u.exec(text)![1]!;
     expect(registry.resolve(turn)).toBeUndefined();
+  });
+
+  it('refreshes personal recall on Chat and Voice turns within the same conversation', async () => {
+    const recall = vi.fn(async (text: string) => ({ context: 'Recall for ' + text, status: 'matched' as const, count: 1 }));
+    const { gateway, calls, conversations } = setup([
+      () => sse(delta('x'), completed(1, 0, 1)),
+      () => sse(delta('y'), completed(1, 0, 1)),
+    ], { memoryContext: recall });
+    const signal = new AbortController().signal;
+    for await (const chunk of gateway.stream({ messageId: '42', sessionId: '7', text: 'My training plan' }, '', signal)) void chunk;
+    for await (const chunk of gateway.stream({
+      messageId: '43', sessionId: '7', text: 'My Tuesday commute', channel: 'voice',
+    }, '', signal)) void chunk;
+    expect(conversations()).toBe(1);
+    expect(recall.mock.calls).toEqual([['My training plan', expect.any(AbortSignal)], ['My Tuesday commute', expect.any(AbortSignal)]]);
+    const requests = calls.filter(call => call.url.includes('/responses'));
+    const prompt = (call: Call) => (call.body!.input as Array<{ content: string }>)[0]!.content;
+    expect(prompt(requests[0]!)).toContain('Recall for My training plan');
+    expect(prompt(requests[1]!)).toContain('Recall for My Tuesday commute');
+    expect(prompt(requests[1]!)).toContain('vault_search');
+    expect(prompt(requests[1]!)).not.toContain('Recall for My training plan');
   });
 
   it('tells the agent a voice turn is spoken, and a chat turn nothing of the kind', async () => {
@@ -412,9 +435,10 @@ describe('PI gateway', () => {
       for (const text of [chat, wake]) {
         for (const block of [context, environment, situation, overview.text]) expect(text).toContain(block);
       }
-      // Structure, not wording: apart from the turn reference and the message itself, both turns are the same blocks in the same order.
+      // Both share the same authoritative blocks. Only the foreground turn gets the request-specific recall instruction.
+      expect(chat).toContain(personalContextNote);
       const shape = (text: string | undefined, message: string) => text?.replace(/jt-[A-Za-z0-9_-]{22}/u, '[turn]').replace(message, '[message]');
-      expect(shape(wake, 'WAKE MESSAGE')).toBe(shape(chat, 'CHAT MESSAGE'));
+      expect(shape(wake, 'WAKE MESSAGE')).toBe(shape(chat?.replace(personalContextNote + '\n\n', ''), 'CHAT MESSAGE'));
     });
   });
 

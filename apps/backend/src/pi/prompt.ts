@@ -13,6 +13,9 @@ export function formatLocalTime(now: Date, timeZone: string): string {
   return `${now.toLocaleString('sv-SE', { timeZone, hour12: false }).slice(0, 16)} ${timeZone}`;
 }
 
+export const personalContextNote =
+  '[For this request, including in an ongoing conversation, resolve references to Dan’s preferences, plans, people, projects and previous decisions before advising. Use relevant saved matches. If context is missing, find and use memory_search for preferences, conversation_search for earlier discussion, or vault_search and vault_read for notes and commitments. Refresh live facts when needed. Ask only for what remains unclear.]';
+
 export const chatSteeringNote = '[Chat follow-up to the active request. Apply this addition or correction in context and carry forward completed work.]';
 
 export interface PiTurnText {
