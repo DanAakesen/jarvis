@@ -26,6 +26,7 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 
 | Feedback | Remaining verification |
 | --- | --- |
+| Factory Live Activity notice | With background updates unavailable, open Chat and verify the header stays clear. Open Factory or the task detail to check where the notice appears. |
 | Factory delivery progress | After the owner starts a Factory task, follow it on iPhone, Windows, the Lock Screen and Dynamic Island. Verify that only applicable GitHub stages appear, each transition lands once in the originating Chat and sends one push, and the linked PR opens from both apps. The live GitHub App review-event subscription still needs owner verification. |
 | Personal context in Chat and Voice | After the backend deploy, ask about the same saved preference or project in separate Chat and Voice turns. Verify the answer and check the matching tool activity or recall log. The installed iPhone build can run both checks. |
 | Shared Maps result ([#2157](https://github.com/DanAakesen/jarvis/pull/2157)) | Open a new result in iPhone Jarvis Chat, then check its map and ranked places in the same Windows conversation within five minutes. |

@@ -17,7 +17,8 @@ def require_secrets(metadata):
 
 
 def settings():
-    return ['JARVIS_APPROVAL_NOTIFICATIONS_ENABLED=true', 'APNS_ENVIRONMENT=production',
+    return ['JARVIS_APPROVAL_NOTIFICATIONS_ENABLED=true', 'JARVIS_ACTIVITYKIT_ENABLED=true',
+            'APNS_ENVIRONMENT=production',
             'APNS_TEAM_ID=secretref:apns-team-id', 'APNS_KEY_ID=secretref:apns-key-id',
             'APNS_SIGNING_KEY=secretref:apns-signing-key']
 
@@ -45,6 +46,7 @@ def main():
     for _ in range(36):
         actual = summarize(azure('containerapp', 'show', '--resource-group', 'rg-jarvis', '--name', name))
         if (actual['revisionReady'] and actual['enabled']['JARVIS_APPROVAL_NOTIFICATIONS_ENABLED']
+                and actual['enabled']['JARVIS_ACTIVITYKIT_ENABLED']
                 and all(actual['apnsConfigured'].values()) and actual['apnsProduction']
                 and actual['signingKeyUsesSecretReference']):
             print('Native APNs configuration is active on the ready backend revision. Device receipt remains unverified.')
