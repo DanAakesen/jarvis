@@ -118,7 +118,7 @@ import { createInboxMcpRoutes } from './inbox/mcp.js';
 import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { buildPiContext, buildPiEnvironment } from './pi/context.js';
+import { buildPiContext, buildPiEnvironment, readPiMemoryContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
@@ -644,6 +644,7 @@ try {
         await awayModeStore?.read() ?? defaultAwayModeState,
         piEnvironment,
       ),
+      ...(memoryStore ? { memoryContext: (text, signal) => readPiMemoryContext(memoryStore, text, signal) } : {}),
       recordUsage: usageStore?.recordFoundryUsage
         ? (usage) => usageStore.recordFoundryUsage!({ role: 'chat', ...usage }) : undefined,
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),

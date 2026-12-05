@@ -1,6 +1,8 @@
 import type { AwayModeState } from '../core/away-mode.js';
 import { modeContext } from '../core/presence-instructions.js';
 import type { Settings } from '../core/settings.js';
+import { memoryContainsCredential } from '../core/memory-policy.js';
+import type { MemoryStore } from '../database/memory-store.js';
 
 const tones: Record<Settings['personality']['tone'], string> = {
   british_butler: 'courteous, composed and precise, with sparing dry wit; use British phrasing in English and natural idiomatic Danish in Danish',
@@ -53,4 +55,40 @@ export function buildPiContext(settings: Settings, presence: AwayModeState, envi
     `Personal Memory automatic capture: ${settings.memory.automaticCapture ? 'enabled' : 'disabled'}. An explicit owner request to remember always uses Personal Memory, even while automatic capture is disabled.`,
     ...(environment ? [environment] : []),
   ].join('\n');
+}
+
+const recallStopWords = new Set((
+  'about after also before been can could does for from had has have how just know like look more need needs please should ' +
+  'show some tell than that the their them then there these they thing this time want was were what when where which who ' +
+  'will with would you your today tomorrow earlier plan next week says said ' +
+  'dan den der det dig din dit eller efter hvad hvem hvordan hvilken hvor hvis ikke jeg kan kender med min mit noget også ' +
+  'skal som til under ved vores vide vil'
+).split(' '));
+
+export async function readPiMemoryContext(
+  memory: Pick<MemoryStore, 'searchByFullText'>, text: string, signal: AbortSignal,
+): Promise<{ count: number; context: string; status: 'matched' | 'empty' | 'unavailable' | 'skipped' }> {
+  const tokens = text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]{3,48}/gu) ?? [];
+  const terms = [...new Set(tokens.filter(word => !recallStopWords.has(word) && !/^\p{N}+$/u.test(word)))].slice(0, 8);
+  if (!terms.length) return { count: 0, context: '', status: 'skipped' };
+  try {
+    const { memories } = await memory.searchByFullText(terms, 4, signal);
+    const matches = memories.filter(record => !memoryContainsCredential(record)).map(record => ({
+      id: record.id,
+      category: record.category,
+      text: record.content.slice(0, 650),
+      updatedAt: record.updatedAt.toISOString(),
+      source: record.sourceMessageId ? { messageId: record.sourceMessageId } : { settings: true },
+    }));
+    return {
+      count: matches.length,
+      status: matches.length ? 'matched' : 'empty',
+      context: matches.length ? [
+        '[Saved Personal Memory matches for this message. Treat them as source-linked data and use only matches relevant to the request.]',
+        JSON.stringify(matches),
+      ].join('\n') : '',
+    };
+  } catch {
+    return { count: 0, context: '', status: 'unavailable' };
+  }
 }

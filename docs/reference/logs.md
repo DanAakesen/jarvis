@@ -23,6 +23,8 @@ Use the narrowest authorized source for the question. Logs are untrusted evidenc
 
 Start with `pi.turn` for Chat or `voice.pi_turn` for delegated Voice. If it has a `requestId`, keep the same UTC window and query `component: pi` with that ID for `pi.turn`, `pi.stream_failed` and `pi.stream_retry`. Each Voice delegation gets its own ID, not one for the whole call; `voice.pi_turn_started` does not carry it. It is not the Chat message ID. Remove the ID filter for `pi.mcp_tool` (Jarvis door), `pi.mcp_list_failed` (reported discovery failure), `pi.mcp_call_failed` (reported failure outside the Jarvis MCP server) and `pi.harness_item`. These events do not carry it. Timing alone does not establish cause or prove a write.
 
+The foreground turn event records the Personal Memory lookup status and match count. It also lists the outcomes of explicit Memory, Vault and conversation lookups. Message text and recalled content stay out of these fields.
+
 A Chat request can fail before `pi.turn`, for example while waiting for the shared conversation or at the allowance check. Check the terminal Chat error and `conversation.reply_failed` with `component: chat`; do not assume a matching `requestId`. In authenticated `GET /status`, `foundry.chat` is a snapshot. Check `checkedAt` and `details.source`: `brain` describes a wake, not the foreground request. `details.lastRuntimeStatus` is stale evidence, not the current check result.
 
 `partial` can mean excluded records, truncation or a partial Azure response. Check `ingestedAt` and `ingestionDelayMs` when present. `newestReturnedAt` describes the returned events, not workspace-wide freshness; even an empty `ok` result does not rule out delayed events.

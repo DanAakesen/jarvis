@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-05 · Recall relevant context on each Chat and Voice turn
+
+The shared PI gateway retrieves matching Personal Memory for the current request and instructs the agent to use the Vault, previous conversations and live sources when needed. This runs on the backend and follows the owner’s existing memory and tool permissions.
+
 ### 2026-12-05 · Put X monitoring in Proactive on iPhone
 
 Manage people and topics alongside Proactive findings. Chat and Voice can look up a public X handle and add a specific interest to the same list on request. The list shows delivery and pause state. Monthly read counts and estimated spend sit in their own disclosure.
