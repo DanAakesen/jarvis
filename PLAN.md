@@ -15,7 +15,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | Delivery | State |
 | --- | --- |
 | Model routing | Verify the subscription image result, production role settings, and retirement of the superseded deployments after cutover. |
-| TestFlight **166** | Apple confirmed internal availability on 4 December for the signed iPhone build with the embedded Watch companion. Device acceptance remains open. [TestFlight build](https://github.com/DanAakesen/jarvis/actions/runs/47240359424) |
+| TestFlight **167** | Apple confirmed internal availability on 5 December for source SHA `5f5cb88b4af73614155916c42184546c387f0e85`; signed iPhone build includes the Watch companion. Device acceptance remains open. [Upload](https://github.com/DanAakesen/jarvis/actions/runs/47562104451) · [availability receipt](https://github.com/DanAakesen/jarvis/actions/runs/47564780872) |
 | Windows Factory progress | The signed ARM64 app was built and installed locally. The progress rail and linked evidence passed browser fixture checks. Signed-in acceptance remains open. [Factory release](https://github.com/DanAakesen/jarvis/pull/2176) |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian tables, themes, Watch complications, iPhone Voice Thinking and windows, and Directions. Watch Voice testing is parked. |
 | Production | The Factory release applied backend revision `0000796` from `70879e6`, passed deterministic readiness, and produced an accepted receipt before the reporting job timed out. Live model acceptance was skipped. [Deploy receipt](https://github.com/DanAakesen/jarvis/actions/runs/47237564895/artifacts/15791127638) |
