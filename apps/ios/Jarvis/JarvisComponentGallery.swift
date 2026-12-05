@@ -9,6 +9,8 @@ import SwiftUI
 struct JarvisComponentGallery: View {
     @State private var galleryTab = "Notes"
     @State private var sectionActionCount = 0
+    @State private var searchText = "notes"
+    @State private var galleryPeriod = "Week"
     #if targetEnvironment(simulator)
     @State private var showingWidgets = false
     #endif
@@ -106,6 +108,25 @@ struct JarvisComponentGallery: View {
                     items: ["Notes", "Tasks", "List", "Graph"].map { JarvisTabItem(tag: $0, title: $0) },
                     selection: $galleryTab
                 )
+            }
+            JarvisPageHeroCard(title: "Search and period") {
+                VStack(spacing: 12) {
+                    JarvisSearchField(placeholder: "Search notes", text: $searchText,
+                                      identifier: "gallery.search", clearTitle: "Clear search")
+                    JarvisPeriodSelector(
+                        title: "Period",
+                        identifierPrefix: "gallery.period",
+                        items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) },
+                        selection: $galleryPeriod
+                    )
+                }
+            }
+            JarvisPageHeroCard(title: "Status and task state") {
+                HStack(spacing: 12) {
+                    JarvisStatusPill(title: "Connected", systemImage: "checkmark.circle", identifier: "gallery.status")
+                    JarvisCheckButton(title: "Open task", identifier: "gallery.task.open") {}
+                    JarvisCheckButton(title: "Completed task", identifier: "gallery.task.done", isChecked: true) {}
+                }
             }
             JarvisPageHeroCard(title: "Labelled buttons") {
                 VStack(alignment: .leading, spacing: 12) {
