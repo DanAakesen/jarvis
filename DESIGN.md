@@ -14,7 +14,7 @@ Use the shared orb and network. Chat, Voice and startup can be more active; othe
 
 ## Chat
 
-- **Composer.** Home and Chat share one resting row. Focus puts the editor above the controls; dismissing the keyboard folds it back to one line. Keep the dictation waveform visible and skip the transition with Reduce Motion.
+- **Composer.** Home and Chat share one resting row. Focus puts the editor above the controls; dismissing the keyboard folds it back to one line. Keep the dictation waveform visible and skip the transition with Reduce Motion. Stop dictation sends the recording for automatic language identification and appends the transcript to the editable draft.
 - **Turn first.** Show submitted photos in the outgoing bubble while they upload. Keep draft edits off the transcript layout path. Resume the active or saved reply without resending. Normally follow only at the end; otherwise show **Jump to latest**. During CarPlay Voice, foreground Chat follows the live transcript as rows grow. Queue one typed turn during Voice.
 - **Truthful status.** Show current Voice activity, not lingering Speaking. Name the known step; a slow stream isn't an error and a tap isn't proof of success. Share failure copy across channels; distinguish failed tools, interrupted replies and uncertain writes.
 - **Tool tree.** Use an icon, action label and inline disclosure. While running, trace the outline and shimmer the label; don't pulse the icon. Any running child takes precedence, then failure, then refusal; show success only when all succeed. Status works without colour or motion. Omit counts and filler.

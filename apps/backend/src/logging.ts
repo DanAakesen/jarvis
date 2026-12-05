@@ -308,9 +308,11 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       'speech_end_detected', 'first_recognizing', 'first_recognized', 'recognizer_stopped',
       'recognizer_cancelled', 'cleanup_started', 'cleanup_finished', 'deadline_exceeded', 'completed',
       'recognizer_starting', 'recognizer_start_failed', 'recognizer_start_timeout', 'service_connected', 'service_disconnected',
+      'transcription_requested', 'transcription_response',
     ];
     if (typeof input.stage === 'string' && stages.includes(input.stage)) fields.stage = input.stage;
     if (typeof input.lastStage === 'string' && stages.includes(input.lastStage)) fields.lastStage = input.lastStage;
+    if (input.stage === 'first_recognized' && (input.language === 'da' || input.language === 'en')) fields.language = input.language;
     for (const key of ['audioBytes', 'audioMs', 'errorCode'] as const) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;

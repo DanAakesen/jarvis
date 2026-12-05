@@ -8,7 +8,7 @@ Image generation sends the prompt to the hosted Codex runner with a single-use a
 
 | Component | Where it lives | Responsibility |
 | --- | --- | --- |
-| iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and push. Watch dictation POSTs over HTTPS with a scoped token or relays audio via the signed-in iPhone. The backend uses Azure Speech: 30 s to upload, 20 s to recognise. Watch allows 55 s direct; a phone retry starts fresh. |
+| iPhone and Apple Watch | [apps/ios](../apps/ios), SwiftUI and `JarvisCore` | Chat, Voice, capture and push. iPhone and Watch dictation upload PCM to the backend for Azure Speech MAI-Transcribe-2.5 with automatic language identification. The Watch uses its scoped credential or the paired iPhone relay. Requests allow 30 s for upload and 20 s for transcription. |
 | CarPlay | Native iPhone tabs and shared VoiceScreenModel | Uses the phone's authenticated data clients and Voice session. |
 | Web | [apps/web](../apps/web), React, TypeScript, Vite | Browser UI, Entra sign-in, Chat and Voice. |
 | Backend | [apps/backend](../apps/backend), Node 22, TypeScript, Fastify | Auth, Chat, `/voice`, tools and their receipts, PI gateway, scheduled jobs and push. Shared schemas and failure copy live in [packages/contracts](../packages/contracts). |

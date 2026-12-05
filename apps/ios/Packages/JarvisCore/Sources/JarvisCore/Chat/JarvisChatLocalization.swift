@@ -100,6 +100,7 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case torchOff = "chat.camera.torch.off"
     case dictate = "chat.composer.dictate"
     case stopDictation = "chat.composer.stopDictate"
+    case transcribing = "chat.composer.transcribing"
     case dictationUnavailable = "chat.composer.dictateUnavailable"
     case sendMessage = "chat.composer.send"
     case done = "chat.done"

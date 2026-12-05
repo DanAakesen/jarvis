@@ -71,6 +71,7 @@ struct JarvisChatScreen: View {
         navigation.cameFromToday ? { navigation.navigate(to: .today) } : nil
     }
     private let runtimeTestClient: JarvisChatClient?
+    private let dictationClient: JarvisClient?
     private let screenShareBridge = VoiceScreenShareBridge()
     @State private var expandedTools = Set<String>()
     @State private var selectedTimestampID: String?
@@ -104,6 +105,7 @@ struct JarvisChatScreen: View {
         )
         _model = StateObject(wrappedValue: chatModel)
         runtimeTestClient = client.map { JarvisChatClient(client: $0) }
+        dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
         self.replyTarget = replyTarget
@@ -827,33 +829,20 @@ struct JarvisChatScreen: View {
 
     private var dictateButton: some View {
         JarvisComposerIconButton(
-            title: copy(dictation.isListening ? .stopDictation : .dictate),
-            systemImage: dictation.isListening ? "stop.circle.fill" : "mic",
+            title: copy(dictation.buttonTitle),
+            systemImage: dictation.buttonImage,
             identifier: "chat.dictate",
-            isDisabled: model.fixtureMode,
+            isDisabled: model.fixtureMode || dictation.isTranscribing,
             action: toggleDictation
         )
     }
 
     private func toggleDictation() {
-        if dictation.isListening {
-            dictation.stop()
-            return
-        }
-        Task {
-            guard await ChatDictation.requestAccess() else {
-                model.actionError = copy(.dictationUnavailable)
-                return
-            }
-            do {
-                try dictation.start(
-                    locale: .current,
-                    base: model.composerDraft.value.text
-                ) { model.composerDraft.value.replace(with: $0) }
-                model.actionError = nil
-            } catch {
-                model.actionError = copy(.dictationUnavailable)
-            }
+        model.actionError = nil
+        dictation.toggle(client: dictationClient) {
+            model.composerDraft.value.appendDictation($0)
+        } failed: {
+            model.actionError = copy(.dictationUnavailable)
         }
     }
 

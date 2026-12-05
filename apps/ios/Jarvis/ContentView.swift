@@ -376,6 +376,7 @@ struct ContentView: View {
                 model: todayModel,
                 language: language,
                 fixtureMode: fixtureMode,
+                dictationClient: chatClient,
                 onChat: { handoff in
                     chatHandoff = handoff
                     navigate(to: .chat)

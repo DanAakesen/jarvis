@@ -37,6 +37,17 @@ final class ChatComposerDraftTests: XCTestCase {
         XCTAssertEqual(draft.value.text, "")
     }
 
+    func testDictationAppendsToTheCurrentEditableDraft() {
+        var draft = ComposerDraft(text: "Hej")
+        let revision = draft.revision
+        draft.appendDictation("verden")
+        XCTAssertEqual(draft.text, "Hej verden")
+        XCTAssertEqual(draft.revision, revision)
+        draft.replace(with: "Hej\n")
+        draft.appendDictation("Hello")
+        XCTAssertEqual(draft.text, "Hej\nHello")
+    }
+
     func testUnacknowledgedSendRestoresExactTextWithoutReplacingANewerDraft() {
         var draft = ComposerDraft(text: "Keep my text\n")
         let sent = draft.consume()

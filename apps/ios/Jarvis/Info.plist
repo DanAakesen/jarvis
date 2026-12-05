@@ -49,9 +49,7 @@
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>Jarvis does not write to Health. It only reads your Health data to show it in the app.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Jarvis uses the microphone for voice conversations.</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Jarvis uses speech recognition to turn what you say into text when you tap Dictate in Chat.</string>
+	<string>Jarvis uses the microphone for voice conversations and to turn dictation into an editable draft.</string>
 	<key>JARVIS_ENTRA_CLIENT_ID</key>
 	<string>$(JARVIS_ENTRA_CLIENT_ID)</string>
 	<key>JARVIS_ENTRA_AUTHORITY_URL</key>

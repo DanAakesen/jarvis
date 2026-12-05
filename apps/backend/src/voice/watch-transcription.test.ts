@@ -1,256 +1,71 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const sdk = vi.hoisted(() => {
-  const state = {
-    recognizer: undefined as FakeRecognizer | undefined,
-    config: undefined as { authorizationToken: string; speechRecognitionLanguage: string; setProperty: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> } | undefined,
-    stream: { write: vi.fn(), close: vi.fn() },
-    audioConfig: { close: vi.fn() },
-    startAutomatically: true,
-    languages: undefined as string[] | undefined,
-    connection: undefined as { connected?: () => void; disconnected?: () => void } | undefined,
-  };
-  class FakeRecognizer {
-    recognized?: (_sender: unknown, event: { result: { reason: number; text: string } }) => void;
-    canceled?: (_sender: unknown, event: { reason: number; errorCode?: number }) => void;
-    sessionStopped?: () => void;
-    sessionStarted?: () => void;
-    speechStartDetected?: () => void;
-    speechEndDetected?: () => void;
-    recognizing?: () => void;
-    startContinuousRecognitionAsync = vi.fn((success: () => void) => { if (state.startAutomatically) success(); });
-    stopContinuousRecognitionAsync = vi.fn();
-    close = vi.fn();
-    constructor() { state.recognizer = this; }
-    static FromConfig() { return new FakeRecognizer(); }
-  }
-  return { state, FakeRecognizer };
-});
-
-vi.mock('microsoft-cognitiveservices-speech-sdk', () => ({
-  SpeechConfig: { fromEndpoint: () => {
-    sdk.state.config = { authorizationToken: '', speechRecognitionLanguage: '', setProperty: vi.fn(), close: vi.fn() };
-    return sdk.state.config;
-  } },
-  PropertyId: { Recognizer_StopTimeoutMs: 1 },
-  AudioStreamFormat: { getWaveFormatPCM: vi.fn() },
-  AudioInputStream: { createPushStream: () => sdk.state.stream },
-  AudioConfig: { fromStreamInput: () => sdk.state.audioConfig },
-  AutoDetectSourceLanguageConfig: { fromLanguages: (languages: string[]) => { sdk.state.languages = languages; return {}; } },
-  Connection: { fromRecognizer: () => { sdk.state.connection = {}; return sdk.state.connection; } },
-  SpeechRecognizer: sdk.FakeRecognizer,
-  ResultReason: { RecognizedSpeech: 1 },
-  CancellationReason: { EndOfStream: 1 },
-}));
-
-import { createAzureWatchTranscriber } from './watch-transcription.js';
-import { SPEECH_AUTH_SCOPE } from './speech-recognizer.js';
+import { describe, expect, it, vi } from 'vitest';
+import { createAzureWatchTranscriber, SPEECH_AUTH_SCOPE } from './watch-transcription.js';
 
 const endpoint = 'https://fixture.cognitiveservices.azure.com/api/projects/test';
 
-describe('Watch transcription', () => {
-  beforeEach(() => {
-    sdk.state.recognizer = undefined;
-    sdk.state.config = undefined;
-    sdk.state.languages = undefined;
-    sdk.state.connection = undefined;
-    sdk.state.startAutomatically = true;
-    vi.clearAllMocks();
-  });
+describe('MAI dictation', () => {
+  it.each([
+    { text: 'Jeg går en tur med hunden.', locale: 'da-DK', language: 'da' },
+    { text: 'I am taking the dog for a walk.', locale: 'en-US', language: 'en' },
+  ])('transcribes $language without passing language options', async ({ text, locale, language }) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      combinedPhrases: [{ text }],
+      phrases: [{ locale }],
+    }));
+    const token = vi.fn(async () => 'fixture-token');
+    const stage = vi.fn();
+    const signal = new AbortController().signal;
+    const pcm = Buffer.from([1, 0, 0xff, 0xff]);
+    const transcribe = createAzureWatchTranscriber(endpoint, token, fetcher);
+    await expect(transcribe(pcm, signal, stage)).resolves.toBe(text);
 
-  afterEach(() => { vi.useRealTimers(); });
-
-  it('uses language identification for Danish and English and completes on end of stream without waiting for sessionStopped', async () => {
-    const token = vi.fn(async () => 'private-token');
-    const stages: string[] = [];
-    const reasons: string[] = [];
-    const promise = createAzureWatchTranscriber(endpoint, token)(Buffer.from([0, 0]), new AbortController().signal, (stage, reason) => {
-      stages.push(stage);
-      if (reason) reasons.push(reason);
-    });
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    const recognizer = sdk.state.recognizer!;
     expect(token).toHaveBeenCalledWith(SPEECH_AUTH_SCOPE, expect.any(AbortSignal));
-    expect(sdk.state.languages).toEqual(['da-DK', 'en-GB']);
-    expect(sdk.state.config?.setProperty).toHaveBeenCalledWith('SPEECH-TransmitLengthBeforThrottleMs', '60000');
-    recognizer.recognized?.(null, { result: { reason: 1, text: ' private speech ' } });
-    recognizer.recognized?.(null, { result: { reason: 1, text: ' next segment ' } });
-    recognizer.canceled?.(null, { reason: 1 });
-    await expect(promise).resolves.toBe('private speech next segment');
-    expect(stages).toEqual(['token_requested', 'token_acquired', 'recognizer_starting', 'recognizer_started', 'audio_written', 'first_recognized',
-      'recognizer_cancelled', 'cleanup_started', 'cleanup_finished']);
-    expect(reasons).toEqual(['end_of_stream']);
-    expect(recognizer.stopContinuousRecognitionAsync).toHaveBeenCalledOnce();
-    expect(recognizer.close).toHaveBeenCalledOnce();
-    expect(sdk.state.audioConfig.close).toHaveBeenCalledOnce();
-    expect(sdk.state.config?.close).toHaveBeenCalledOnce();
+    const [url, options] = fetcher.mock.calls[0]!;
+    expect(String(url)).toBe('https://fixture.cognitiveservices.azure.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15');
+    expect(options).toMatchObject({
+      method: 'POST', headers: { authorization: 'Bearer fixture-token' }, signal, redirect: 'error',
+    });
+    const body = options!.body as FormData;
+    expect(JSON.parse(body.get('definition') as string)).toEqual({ enhancedMode: { enabled: true, model: 'MAI-Transcribe-2.5' } });
+    expect([...body.keys()]).toEqual(['audio', 'definition']);
+    const file = body.get('audio') as File;
+    const audio = Buffer.from(await file.arrayBuffer());
+    expect(file.type).toBe('audio/wav');
+    expect(audio.toString('ascii', 0, 4)).toBe('RIFF');
+    expect(audio.readUInt32LE(4)).toBe(audio.length - 8);
+    expect(audio.readUInt16LE(22)).toBe(1);
+    expect(audio.readUInt32LE(24)).toBe(24_000);
+    expect(audio.readUInt16LE(34)).toBe(16);
+    expect(audio.readUInt32LE(40)).toBe(pcm.length);
+    expect(audio.subarray(44)).toEqual(pcm);
+    expect(stage.mock.calls).toEqual([
+      ['token_requested'], ['token_acquired'], ['transcription_requested'],
+      ['transcription_response', undefined], ['first_recognized', { language }],
+    ]);
   });
 
-  it('writes the entire maximum 60-second recording and retains all recognized segments', async () => {
-    const audio = Buffer.alloc(2_880_000, 42);
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(audio, new AbortController().signal);
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    const recognizer = sdk.state.recognizer!;
-    expect(recognizer.startContinuousRecognitionAsync).toHaveBeenCalledOnce();
-    expect(sdk.state.stream.write).toHaveBeenCalledOnce();
-    expect(Buffer.from(sdk.state.stream.write.mock.calls[0]![0] as ArrayBuffer).equals(audio)).toBe(true);
-    recognizer.recognized?.(null, { result: { reason: 1, text: 'first segment' } });
-    recognizer.recognized?.(null, { result: { reason: 1, text: 'last segment' } });
-    recognizer.canceled?.(null, { reason: 1 });
-    await expect(promise).resolves.toBe('first segment last segment');
+  it('passes provider rejection without reading its body or logging the response text', async () => {
+    const response = new Response('private provider text', { status: 429 });
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response);
+    const stage = vi.fn();
+    const transcribe = createAzureWatchTranscriber(endpoint, async () => 'fixture-token', fetcher);
+    await expect(transcribe(Buffer.alloc(2), new AbortController().signal, stage)).rejects.toThrow('Speech transcription failed');
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(stage).toHaveBeenLastCalledWith('transcription_response', { errorCode: 429 });
+    expect(JSON.stringify(stage.mock.calls)).not.toContain('private provider text');
   });
 
-  it('aborts and cleans up when recognition never completes, without awaiting SDK callbacks', async () => {
-    const controller = new AbortController();
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(Buffer.from([0, 0]), controller.signal);
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    const recognizer = sdk.state.recognizer!;
-    controller.abort();
-    await expect(promise).rejects.toThrow('Speech recognition cancelled');
-    expect(recognizer.stopContinuousRecognitionAsync).toHaveBeenCalledOnce();
-    expect(recognizer.close).toHaveBeenCalledOnce();
+  it('avoids a provider request after cancellation and keeps an empty transcript empty', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ combinedPhrases: [] }));
+    const transcribe = createAzureWatchTranscriber(endpoint, async () => 'fixture-token', fetcher);
+    await expect(transcribe(Buffer.alloc(2), AbortSignal.abort())).rejects.toThrow();
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(transcribe(Buffer.alloc(2), new AbortController().signal)).resolves.toBe('');
   });
 
-  it('waits after sessionStopped for end of stream and preserves recognized segments', async () => {
-    const stages: string[] = [];
-    const transcribe = createAzureWatchTranscriber(endpoint, async () => 'token');
-    const first = transcribe(Buffer.from([0, 0]), new AbortController().signal, (stage) => stages.push(stage));
-    let settled = false;
-    void first.then(() => { settled = true; }, () => { settled = true; });
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    sdk.state.recognizer!.recognized?.(null, { result: { reason: 1, text: 'first segment' } });
-    sdk.state.recognizer!.recognized?.(null, { result: { reason: 1, text: 'second segment' } });
-    sdk.state.recognizer!.sessionStopped?.();
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    sdk.state.recognizer!.canceled?.(null, { reason: 1 });
-    await expect(first).resolves.toBe('first segment second segment');
-    expect(stages).toContain('recognizer_stopped');
-  });
-
-  it('fails rather than returning partial speech when provider cancellation follows sessionStopped', async () => {
-    const stages: Array<[string, string | undefined]> = [];
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(
-      Buffer.from([0, 0]), new AbortController().signal, (stage, reason) => stages.push([stage, reason]),
-    );
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    const recognizer = sdk.state.recognizer!;
-    recognizer.recognized?.(null, { result: { reason: 1, text: 'partial speech' } });
-    recognizer.sessionStopped?.();
-    await Promise.resolve();
-    recognizer.canceled?.(null, { reason: 2 });
-    await expect(promise).rejects.toThrow('Speech recognition failed');
-    expect(stages).toContainEqual(['recognizer_stopped', 'stop_awaiting_cancellation']);
-    expect(stages).toContainEqual(['recognizer_cancelled', 'provider_cancelled']);
-  });
-
-  it('aborts if sessionStopped is not followed by a cancellation', async () => {
-    const controller = new AbortController();
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(Buffer.from([0, 0]), controller.signal);
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    sdk.state.recognizer!.sessionStopped?.();
-    controller.abort();
-    await expect(promise).rejects.toThrow('Speech recognition cancelled');
-  });
-
-  it('rejects a stopped session before audio is written', async () => {
-    sdk.state.startAutomatically = false;
-    const stages: Array<[string, string | undefined]> = [];
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(
-      Buffer.from([0, 0]), new AbortController().signal, (stage, reason) => stages.push([stage, reason]),
-    );
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    sdk.state.recognizer!.sessionStopped?.();
-    await expect(promise).rejects.toThrow('Speech recognition ended early');
-    expect(sdk.state.stream.write).not.toHaveBeenCalled();
-    expect(stages).toContainEqual(['recognizer_stopped', 'early_stop']);
-  });
-
-  it('aborts token acquisition even when the credential provider never settles', async () => {
-    const controller = new AbortController();
-    const promise = createAzureWatchTranscriber(endpoint, () => new Promise(() => {}))(Buffer.from([0, 0]), controller.signal);
-    controller.abort();
-    await expect(promise).rejects.toThrow('Speech authentication cancelled');
-    expect(sdk.state.recognizer).toBeUndefined();
-  });
-  it('logs provider progress and numeric cancellation codes without provider text', async () => {
-    const stages: Array<[string, string | undefined, number | undefined]> = [];
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(
-      Buffer.from([0, 0]), new AbortController().signal,
-      (stage, reason, detail) => stages.push([stage, reason, detail?.errorCode]),
-    );
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    const recognizer = sdk.state.recognizer!;
-    recognizer.sessionStarted?.();
-    recognizer.speechStartDetected?.();
-    recognizer.recognizing?.();
-    recognizer.recognizing?.();
-    recognizer.speechEndDetected?.();
-    recognizer.canceled?.(null, { reason: 2, errorCode: 4 });
-    await expect(promise).rejects.toThrow('Speech recognition failed');
-    expect(stages.map(([stage]) => stage)).toEqual(['token_requested', 'token_acquired', 'recognizer_starting', 'recognizer_started',
-      'audio_written', 'session_started', 'speech_start_detected', 'first_recognizing', 'speech_end_detected',
-      'recognizer_cancelled', 'cleanup_started', 'cleanup_finished']);
-    expect(stages).toContainEqual(['recognizer_cancelled', 'provider_cancelled', 4]);
-  });
-
-  it('returns recognized speech when a stopped session is never followed by end of stream', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const stages: Array<[string, string | undefined]> = [];
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(
-      Buffer.from([0, 0]), new AbortController().signal, (stage, reason) => stages.push([stage, reason]),
-    );
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    const recognizer = sdk.state.recognizer!;
-    recognizer.recognized?.(null, { result: { reason: 1, text: 'spoken words' } });
-    recognizer.sessionStopped?.();
-    await vi.advanceTimersByTimeAsync(1_999);
-    expect(stages).not.toContainEqual(['recognizer_stopped', 'stop_grace_elapsed']);
-    await vi.advanceTimersByTimeAsync(1);
-    await expect(promise).resolves.toBe('spoken words');
-    expect(stages).toContainEqual(['recognizer_stopped', 'stop_grace_elapsed']);
-  });
-
-  it('fails promptly when a stopped session produced no speech and no end of stream', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(Buffer.from([0, 0]), new AbortController().signal);
-    const assertion = expect(promise).rejects.toThrow('Speech recognition ended without a result');
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    sdk.state.recognizer!.sessionStopped?.();
-    await vi.advanceTimersByTimeAsync(2_000);
-    await assertion;
-  });
-
-  it('fails with a logged stage when the Speech connection never starts', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    sdk.state.startAutomatically = false;
-    const stages: string[] = [];
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(
-      Buffer.from([0, 0]), new AbortController().signal, (stage) => stages.push(stage),
-    );
-    const assertion = expect(promise).rejects.toThrow('Speech recognition could not start');
-    await vi.advanceTimersByTimeAsync(1);
-    expect(sdk.state.recognizer).toBeDefined();
-    sdk.state.connection?.connected?.();
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(stages).not.toContain('recognizer_start_timeout');
-    await vi.advanceTimersByTimeAsync(1_100);
-    await assertion;
-    expect(stages).toContain('recognizer_start_timeout');
-    expect(sdk.state.stream.write).not.toHaveBeenCalled();
-  });
-
-  it('reports a failed start', async () => {
-    sdk.state.startAutomatically = false;
-    const stages: string[] = [];
-    const promise = createAzureWatchTranscriber(endpoint, async () => 'token')(
-      Buffer.from([0, 0]), new AbortController().signal, (stage) => stages.push(stage),
-    );
-    const assertion = expect(promise).rejects.toThrow('Speech recognition could not start');
-    await vi.waitFor(() => expect(sdk.state.recognizer).toBeDefined());
-    const [, failure] = sdk.state.recognizer!.startContinuousRecognitionAsync.mock.calls[0] as unknown as [() => void, () => void];
-    failure();
-    await assertion;
-    expect(stages).toContain('recognizer_start_failed');
+  it('rejects endpoint paths and hosts outside the configured Foundry resource shape', () => {
+    const token = async () => 'fixture-token';
+    expect(() => createAzureWatchTranscriber('https://fixture.test/api/projects/test', token)).toThrow(TypeError);
+    expect(() => createAzureWatchTranscriber('https://fixture.cognitiveservices.azure.com/other', token)).toThrow(TypeError);
   });
 });

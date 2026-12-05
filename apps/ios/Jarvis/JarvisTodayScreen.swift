@@ -26,6 +26,7 @@ struct JarvisTodayScreen: View {
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
     let fixtureMode: Bool
+    var dictationClient: JarvisClient? = nil
     let onChat: (JarvisChatHandoff) -> Void
     let onVoice: () -> Void
     var onCalendar: () -> Void = {}
@@ -661,24 +662,11 @@ struct JarvisTodayScreen: View {
     }
 
     private func toggleDictation() {
-        if dictation.isListening {
-            dictation.stop()
-            return
-        }
-        Task {
-            guard await ChatDictation.requestAccess() else {
-                dictationFailed = true
-                return
-            }
-            do {
-                try dictation.start(
-                    locale: .current,
-                    base: draft
-                ) { draft = $0 }
-                dictationFailed = false
-            } catch {
-                dictationFailed = true
-            }
+        dictationFailed = false
+        dictation.toggle(client: dictationClient) {
+            composerDraft.appendDictation($0)
+        } failed: {
+            dictationFailed = true
         }
     }
 
@@ -720,10 +708,10 @@ struct JarvisTodayScreen: View {
                 },
                 actions: {
                     JarvisComposerIconButton(
-                        title: chatCopy(dictation.isListening ? .stopDictation : .dictate),
-                        systemImage: dictation.isListening ? "stop.circle.fill" : "mic",
+                        title: chatCopy(dictation.buttonTitle),
+                        systemImage: dictation.buttonImage,
                         identifier: "today.dictate",
-                        isDisabled: fixtureMode,
+                        isDisabled: fixtureMode || dictation.isTranscribing,
                         action: toggleDictation
                     )
                     if canSend {

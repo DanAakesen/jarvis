@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-06 · Automatically detect dictation language
+
+Use [MAI-Transcribe-2.5](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe) on the shared iPhone and Watch transcription path in Sweden Central. The backend sends no locale or language candidates. One recording produces one editable draft update. The existing managed identity authenticates to Azure Speech.
+
 ### 2026-12-05 · Recall relevant context on each Chat and Voice turn
 
 The shared PI gateway retrieves matching Personal Memory for the current request and instructs the agent to use the Vault, previous conversations and live sources when needed. This runs on the backend and follows the owner’s existing memory and tool permissions.

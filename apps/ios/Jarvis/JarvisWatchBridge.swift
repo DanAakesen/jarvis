@@ -817,7 +817,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             let finishDeadline = ContinuousClock.now.advanced(by: WatchLimits.dictationFinishTimeout)
             let task = Task {
                 try await WatchDashboardReader.boundedRead(timeout: max(.zero, ContinuousClock.now.duration(to: finishDeadline))) {
-                    try await client.transcribeWatchAudio(audio)
+                    try await client.transcribeDictationAudio(audio)
                 }
             }
             transcription = task
