@@ -1,7 +1,7 @@
 import sql from 'mssql';
 import { defaultTiboResetWatch, normalizeXWatches } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
-import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type SettingsPatch, type SettingsStore } from '../core/settings.js';
+import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type ProfileChange, type ProfileHistoryEntry, type SettingsPatch, type SettingsStore } from '../core/settings.js';
 
 export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
   return {
@@ -29,7 +29,16 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
           FROM matches GROUP BY id ORDER BY id;`);
       return result.recordset;
     },
-    async write(settings: SettingsPatch, initializeAppearance, expectedXWatches) {
+    async readProfileHistory() {
+      const result = await databaseReadRequest(pool).query<{
+        field: 'soul' | 'about_me'; revision: number; content: string; changed_by: string;
+        source_message_id: string | null; changed_at: Date;
+      }>(`SELECT field, revision, content, changed_by, CONVERT(varchar(30), source_message_id) AS source_message_id, changed_at
+          FROM dbo.profile_history ORDER BY field, revision DESC;`);
+      return result.recordset.map(row => ({ field: row.field, revision: row.revision, content: row.content,
+        changedBy: row.changed_by, sourceMessageId: row.source_message_id, changedAt: row.changed_at.toISOString() }));
+    },
+    async write(settings: SettingsPatch, initializeAppearance, expectedXWatches, profileChange: ProfileChange = { changedBy: 'owner' }) {
       const updates = flattenSettings(settings);
       const explicit = new Set(updates.map(entry => entry.key));
       const initial = initializeAppearance ? flattenSettings({ appearance: initializeAppearance }).filter(entry => !explicit.has(entry.key)) : [];
@@ -49,6 +58,26 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
           if (JSON.stringify(current) !== JSON.stringify(expectedXWatches)) throw new XWatchlistConflict();
         }
         for (const { key, value } of entries) {
+          const profileField = key === 'identity.description' ? 'soul' : key === 'profile.about_me' ? 'about_me' : undefined;
+          if (profileField) {
+            const existing = await transaction.request().input('scope', sql.NVarChar(64), 'global')
+              .input('key', sql.NVarChar(128), key)
+              .query<{ value: string }>(`SELECT value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK) WHERE scope=@scope AND [key]=@key;`);
+            const before = existing.recordset[0] ? JSON.parse(existing.recordset[0].value) as string : '';
+            const after = JSON.parse(value) as string;
+            if (before !== after) {
+              const next = await transaction.request().input('field', sql.NVarChar(24), profileField)
+                .query<{ revision: number }>(`SELECT ISNULL(MAX(revision),0)+1 AS revision FROM dbo.profile_history WITH (UPDLOCK,HOLDLOCK) WHERE field=@field;`);
+              await transaction.request()
+                .input('field', sql.NVarChar(24), profileField)
+                .input('revision', sql.Int, next.recordset[0]!.revision)
+                .input('content', sql.NVarChar(3000), after)
+                .input('changedBy', sql.NVarChar(24), profileChange.changedBy)
+                .input('source', sql.BigInt, profileChange.sourceMessageId ? BigInt(profileChange.sourceMessageId) : null)
+                .query(`INSERT dbo.profile_history (field, revision, content, changed_by, source_message_id)
+                        VALUES (@field, @revision, @content, @changedBy, @source);`);
+            }
+          }
           await transaction.request()
             .input('scope', sql.NVarChar(64), 'global')
             .input('key', sql.NVarChar(128), key)

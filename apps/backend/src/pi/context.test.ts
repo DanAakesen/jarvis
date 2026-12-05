@@ -29,6 +29,7 @@ describe('the trusted PI owner context', () => {
   it('carries Personal Memory capture policy and current owner-instruction authority', () => {
     const settings = {
       ...defaultSettings,
+      aboutMe: { text: 'I prefer outdoor meetings and live in Copenhagen.' },
       memory: { ...defaultSettings.memory, automaticCapture: false },
       personality: {
         ...defaultSettings.personality,
@@ -40,8 +41,9 @@ describe('the trusted PI owner context', () => {
     expect(context).toContain('explicit owner request to remember always uses Personal Memory');
     expect(context).toContain('current Dan message authorizes only its stated, resolved scope');
     expect(context).toContain('<jarvis_soul>');
+    expect(context).toContain('<about_me>\nI prefer outdoor meetings and live in Copenhagen.\n</about_me>');
     expect(context).toContain('Prefer dry humour.');
-    expect(context).toContain('Response length: give enough context to be useful without unnecessary detail');
+    expect(context).toContain('Response length: prefer brief answers that include only what is useful');
     expect(context).toContain('</jarvis_soul>');
   });
 });

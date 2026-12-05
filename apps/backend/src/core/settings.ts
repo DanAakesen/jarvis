@@ -32,6 +32,7 @@ export interface Settings {
   identity: {
     description: string;
   };
+  aboutMe: { text: string };
   presentation: {
     showWork: boolean;
   };
@@ -108,9 +109,13 @@ type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
 export interface SettingsStore {
   read(area?: 'appearance'): Promise<Record<string, unknown>>;
-  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[]): Promise<void>;
+  write(settings: SettingsPatch, initializeAppearance?: LegacyAppearance, expectedXWatches?: XWatch[], profileChange?: ProfileChange): Promise<void>;
+  readProfileHistory?(): Promise<ProfileHistoryEntry[]>;
   readXUsage?(month: string): Promise<{ id: string; postReads: number; estimatedUsd: number }[]>;
 }
+
+export interface ProfileChange { readonly changedBy: 'owner' | 'pi_turn' | 'reflection'; readonly sourceMessageId?: string | null }
+export interface ProfileHistoryEntry { readonly field: 'soul' | 'about_me'; readonly revision: number; readonly content: string; readonly changedBy: string; readonly sourceMessageId: string | null; readonly changedAt: string }
 
 export class XWatchlistConflict extends Error {}
 
@@ -121,6 +126,7 @@ export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>
 export const defaultSettings: Settings = {
   xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
   identity: { description: '' },
+  aboutMe: { text: '' },
   presentation: { showWork: true },
   homeBrief: {
     instruction: 'Give a concise, useful brief of my day. Prioritise time-sensitive commitments and helpful connections in the available data. Be specific and honest about missing or stale sources.',
@@ -198,6 +204,7 @@ export const xWatchlistStoreKey = 'x_watchlist.watches';
 const settingKeys = {
   xWatchlist: { watches: xWatchlistStoreKey },
   identity: { description: 'identity.description' },
+  aboutMe: { text: 'profile.about_me' },
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
@@ -289,6 +296,7 @@ function validSetting(
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
 ): boolean {
   if (area === 'identity') return key === 'description' && validInstruction(value);
+  if (area === 'aboutMe') return key === 'text' && validInstruction(value) && [...value].length <= 3_000;
   if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
@@ -451,6 +459,10 @@ const settingsPatchSchema = {
         identity: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: { description: { type: 'string', maxLength: 2_000 } },
+        },
+        aboutMe: {
+          type: 'object', minProperties: 1, additionalProperties: true,
+          properties: { text: { type: 'string', maxLength: 3_000 } },
         },
         homeBrief: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -980,8 +992,9 @@ export async function buildAgentSettingsPayload(
     reasoningEffort: settings.jarvis.reasoning,
     roles: settings.roles,
     identity: settings.identity,
+    aboutMe: settings.aboutMe,
     identityContractVersion: identityContract.version,
-    compositionRevision: identityCompositionRevision(settings.identity, settings.personality, presence),
+    compositionRevision: identityCompositionRevision(settings.identity, settings.aboutMe, settings.personality, presence),
     memory: settings.memory,
     research: { timeoutSeconds: settings.research.timeoutSeconds },
     capabilityInstructions: capabilityInstructions(
@@ -1081,6 +1094,14 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     };
   });
 
+  app.get('/settings/profile-history', async (request, reply) => {
+    if (request.principal?.objectId.toLowerCase() !== app.ownerObjectId.toLowerCase()) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
+    if (!app.settingsStore?.readProfileHistory) return reply.code(503).send({ error: 'Profile history unavailable' });
+    return { entries: await app.settingsStore.readProfileHistory() };
+  });
+
   app.get('/agent/settings', {
     config: { jarvisAgent: true },
     schema: {
@@ -1109,6 +1130,10 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
               properties: { description: { type: 'string', maxLength: 2_000 } },
               required: ['description'],
               additionalProperties: false,
+            },
+            aboutMe: {
+              type: 'object', properties: { text: { type: 'string', maxLength: 3_000 } },
+              required: ['text'], additionalProperties: false,
             },
             identityContractVersion: { type: 'integer', enum: [identityContract.version] },
             compositionRevision: { type: 'string', pattern: '^[a-f0-9]{64}$' },
@@ -1165,7 +1190,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
             },
           },
           required: [
-            'model', 'reasoningEffort', 'roles', 'identity', 'identityContractVersion',
+            'model', 'reasoningEffort', 'roles', 'identity', 'aboutMe', 'identityContractVersion',
             'compositionRevision', 'memory', 'research', 'timeouts',
             'personality', 'awayMode', 'mode', 'changedAt', 'capabilityInstructions',
           ],

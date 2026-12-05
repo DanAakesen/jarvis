@@ -1,0 +1,16 @@
+import { describe, expect, it } from 'vitest';
+import { readSettings, validateSettingsPatch } from './settings.js';
+
+describe('shared profile settings', () => {
+  it('accepts a bounded About me field and includes it in global reads', async () => {
+    expect(validateSettingsPatch({ aboutMe: { text: 'Dan prefers a short morning summary.' } })).toEqual({
+      aboutMe: { text: 'Dan prefers a short morning summary.' },
+    });
+    expect(validateSettingsPatch({ aboutMe: { text: 'x'.repeat(3_001) } })).toBeNull();
+    const settings = await readSettings({
+      read: async () => ({ 'profile.about_me': JSON.stringify('Dan prefers a short morning summary.') }),
+      write: async () => {},
+    });
+    expect(settings.aboutMe.text).toBe('Dan prefers a short morning summary.');
+  });
+});

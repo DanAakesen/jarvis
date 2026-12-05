@@ -173,4 +173,6 @@ Roll back the dependent backend before running it.
 
 `0118_factory_delivery_phases.sql` supports per-task chat and push receipts for delivery milestones.
 
+`0119_profile_history.sql` stores dated Soul and About me snapshots for review and restore. Profile writes append a revision in the same SQL transaction as the settings update; optional message provenance links PI edits to the owner's source message. The down batch drops the history table and therefore loses undo history.
+
 `0120_proactive_digest_windows.sql` adds a durable owner-scoped reservation for each proactive digest window.
