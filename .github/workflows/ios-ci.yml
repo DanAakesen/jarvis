@@ -16,6 +16,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check iOS design guard
+        run: |
+          python3 .github/scripts/ios_design_guard.py
+          python3 .github/scripts/test_ios_design_guard.py
       - name: Build and test JarvisCore
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$GITHUB_WORKSPACE:/work" \
