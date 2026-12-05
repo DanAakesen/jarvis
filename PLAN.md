@@ -28,7 +28,7 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 | --- | --- |
 | Factory delivery progress | After the owner starts a Factory task, follow it on iPhone, Windows, the Lock Screen and Dynamic Island. Verify that only applicable GitHub stages appear, each transition lands once in the originating Chat and sends one push, and the linked PR opens from both apps. The live GitHub App review-event subscription still needs owner verification. |
 | Shared Maps result ([#2157](https://github.com/DanAakesen/jarvis/pull/2157)) | Open a new result in iPhone Jarvis Chat, then check its map and ranked places in the same Windows conversation within five minutes. |
-| People and topics on X | Check iPhone and web show the same saved entry and delivery choice. A real matching post is needed to verify phone delivery. |
+| People and topics on X | On iPhone, open the list from Proactive. Check add, edit, delivery, pause and monthly usage. Ask Jarvis to find a public X handle and add a specific interest. Open Proactive and check the same entry appears without duplicates. Verify phone delivery with a real matching post. |
 | Pinned notes on Home and Notes | Check equal-height tiles, two-line titles and truncation. Long-press a tile and check Unpin and Delete from both screens. |
 | Watch typing and dictation | Dan confirmed one-tap typing and removal of the intermediate screen in build 155. Verify the compact empty row and three-line draft preview on Watch, then edit and send a dictated draft. |
 | Repeated Proactive findings | Verify swipe and × dismiss the same finding, including a previously dismissed Inbox nudge that recurs on a later day. |

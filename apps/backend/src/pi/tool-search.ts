@@ -38,6 +38,8 @@ interface IntentAlias {
 
 export const intentAliases: readonly IntentAlias[] = [
   // Nouns: what the request is about.
+  { stems: ['x', 'twitter'], also: ['follow*', 'følg*', 'watch*', 'monitor*', 'overvåg*', 'handle*', 'profile*', 'profil*', 'topic*', 'emne*', 'alert*', 'notif*', 'besked*'], terms: ['proactive', 'x', 'watch'] },
+  { stems: [], phrases: ['people and topics on x', 'x watchlist', 'personer og emner på x'], terms: ['proactive', 'x', 'watch'] },
   { stems: ['vejr*', '*vejr', 'weather', 'forecast*', 'prognose*', 'temperatur*', 'regn*', 'rain*', 'snow*', 'sne', 'wind*', 'blæst*', 'storm*', 'solskin*', 'paraply*', 'varm*', 'kold*', 'kulde', 'udenfor', 'warm', 'cold', 'hot', 'outside'], terms: ['weather'] },
   { stems: ['remember', 'memory', 'memories', 'hukommelse*', 'erindring*', 'huskeregel*', 'huskeseddel*', 'huskesedl*'], terms: ['memory'] },
   // The forms of "husk" are listed, not `husk*`: that would also match huskeliste*, a to-do list (below).

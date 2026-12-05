@@ -47,6 +47,12 @@ actor JarvisSettingsFixtureTransport: HTTPTransport {
                 "appearance": appearance, "effective": appearance, "options": [:] as [String: Any]
             ]))
         }
+        if request.method == .get, request.url.path == "/api/settings/x-usage" {
+            let entry: [String: Any] = ["id": "sample-person", "postReads": 3, "estimatedUsd": 0.015]
+            return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: [
+                "month": "2026-12", "watches": [entry],
+            ] as [String: Any]))
+        }
         if request.url.path == "/api/settings" {
             if request.method == .patch, let data = request.body,
                let patch = try JSONSerialization.jsonObject(with: data) as? [String: Any] {

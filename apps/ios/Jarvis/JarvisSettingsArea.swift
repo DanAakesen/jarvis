@@ -58,7 +58,6 @@ enum JarvisSettingsDetail: String, Hashable {
     case instructions
     case voice
     case research
-    case xWatchlist
     case routines
     case memory
     case jarvisModel
@@ -210,7 +209,7 @@ struct JarvisSettingsArea: View {
             [
                 .init(id: "appearance", title: copy(.appearanceRow), rowIDs: ["appearance"]),
                 .init(id: "jarvis", title: "Jarvis", rowIDs: ["instructions", "voice", "research"]),
-                .init(id: "behaviour", title: copy(.behaviour), rowIDs: ["proactive", "xWatchlist", "notifications", "routines"]),
+                .init(id: "behaviour", title: copy(.behaviour), rowIDs: ["proactive", "notifications", "routines"]),
                 .init(id: "memory", title: copy(.memoryRow), rowIDs: ["memory"]),
             ]
         case .models:
@@ -385,7 +384,7 @@ struct JarvisSettingsArea: View {
         switch detail {
         case .appearance:
             JarvisNativeAppearance.shared.editorResponse(response) == nil
-        case .xWatchlist, .routines, .memory, .deployments, .newDeployment,
+        case .routines, .memory, .deployments, .newDeployment,
              .trainingTargets, .nutritionTargets, .healthGoals, .healthCredential, .owner:
             false
         default:
@@ -426,7 +425,6 @@ struct JarvisSettingsArea: View {
                 row("voice", .voiceRow, .voice),
                 row("research", .researchRow, .research, setting: "research", key: "depth"),
                 row("proactive", .proactiveSuggestions, nil),
-                row("xWatchlist", .xWatchlistRow, .xWatchlist),
                 row(
                     "notifications", .notificationsRow, nil,
                     value: copy(.unavailable), disabledHint: .notificationsUnavailable
@@ -532,7 +530,6 @@ struct JarvisSettingsArea: View {
         case "voice": "waveform"
         case "research": "magnifyingglass"
         case "proactive": "bolt"
-        case "xWatchlist": "at"
         case "notifications": "bell"
         case "routines": "calendar"
         case "memory": "brain"
@@ -552,8 +549,6 @@ struct JarvisSettingsArea: View {
     @ViewBuilder
     private func detailView(for detail: JarvisSettingsDetail) -> some View {
         switch detail {
-        case .xWatchlist:
-            JarvisXWatchSettingsView(client: client, readOnly: readOnly, onSaved: acceptSettings, onFailure: noteResourceFailure)
         case .routines:
             JarvisRoutinesSettingsView(client: client, language: language, readOnly: readOnly, onFailure: noteResourceFailure)
         case .memory:

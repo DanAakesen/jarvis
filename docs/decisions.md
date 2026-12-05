@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-05 · Put X monitoring in Proactive on iPhone
+
+Manage people and topics alongside Proactive findings. Chat and Voice can look up a public X handle and add a specific interest to the same list on request. The list shows delivery and pause state. Monthly read counts and estimated spend sit in their own disclosure.
+
 ### 2026-12-04 · Share Factory delivery progress across platforms
 
 Keep Queued, Coding and PR open as the first three steps. After that, follow the pull request’s repository and target branch. Checks and review can overlap, and a merge queue appears where the branch uses one. Use the same evidence in iPhone, Windows, Live Activity and Chat. Dan chose the labelled glass progress rail with the Appearance primary colour for the active stage and secondary for completed stages.
