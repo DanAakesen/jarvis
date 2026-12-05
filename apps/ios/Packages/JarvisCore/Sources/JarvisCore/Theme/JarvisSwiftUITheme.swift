@@ -1,0 +1,107 @@
+#if canImport(SwiftUI)
+import SwiftUI
+
+/// SwiftUI-facing values derived from the platform-independent specification.
+public struct JarvisSwiftUITheme {
+    public struct Spacing {
+        public let xSmall: CGFloat
+        public let small: CGFloat
+        public let medium: CGFloat
+        public let large: CGFloat
+        public let xLarge: CGFloat
+        public let xxLarge: CGFloat
+        public let xxxLarge: CGFloat
+        public let listRowVertical: CGFloat
+    }
+
+    public struct Radius {
+        public let control: CGFloat
+        public let card: CGFloat
+        public let surface: CGFloat
+        public let pill: CGFloat
+    }
+
+    public struct Size {
+        public let touchTarget: CGFloat
+        public let icon: CGFloat
+        public let statMinimumWidth: CGFloat
+        public let skeletonLineHeight: CGFloat
+        public let skeletonHeroHeight: CGFloat
+        public let compactChartHeight: CGFloat
+    }
+
+    public struct Typography {
+        public let caption: CGFloat
+        public let small: CGFloat
+        public let body: CGFloat
+        public let subsection: CGFloat
+        public let lead: CGFloat
+        public let subheading: CGFloat
+        public let title: CGFloat
+    }
+
+    public struct Motion {
+        public let short: TimeInterval
+        public let standard: TimeInterval
+        public let long: TimeInterval
+    }
+
+    public struct Material {
+        public let darkFillOpacity: Double
+        public let lightFillOpacity: Double
+        public let darkSolidFallback: Color
+        public let lightSolidFallback: Color
+    }
+
+    public struct Colors {
+        public let pageDark: Color
+        public let pageLight: Color
+        public let primaryAccentDark: Color
+        public let secondaryAccentDark: Color
+        public let textDark: Color
+        public let textLight: Color
+    }
+
+    public let spacing: Spacing
+    public let radius: Radius
+    public let size: Size
+    public let typography: Typography
+    public let motion: Motion
+    public let material: Material
+    public let colors: Colors
+
+    public static let baseline = JarvisSwiftUITheme(spec: .baseline)
+
+    public init(spec: JarvisThemeSpec = .baseline) {
+        spacing = .init(
+            xSmall: CGFloat(spec.spacing.xSmall), small: CGFloat(spec.spacing.small), medium: CGFloat(spec.spacing.medium),
+            large: CGFloat(spec.spacing.large), xLarge: CGFloat(spec.spacing.xLarge), xxLarge: CGFloat(spec.spacing.xxLarge),
+            xxxLarge: CGFloat(spec.spacing.xxxLarge), listRowVertical: CGFloat(spec.spacing.listRowVertical)
+        )
+        radius = .init(control: CGFloat(spec.radius.control), card: CGFloat(spec.radius.card),
+                       surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill))
+        size = .init(touchTarget: CGFloat(spec.size.touchTarget), icon: CGFloat(spec.size.icon),
+                     statMinimumWidth: CGFloat(spec.size.statMinimumWidth),
+                     skeletonLineHeight: CGFloat(spec.size.skeletonLineHeight),
+                     skeletonHeroHeight: CGFloat(spec.size.skeletonHeroHeight),
+                     compactChartHeight: CGFloat(spec.size.compactChartHeight))
+        typography = .init(caption: CGFloat(spec.typography.caption), small: CGFloat(spec.typography.small),
+                           body: CGFloat(spec.typography.body), subsection: CGFloat(spec.typography.subsection),
+                           lead: CGFloat(spec.typography.lead), subheading: CGFloat(spec.typography.subheading),
+                           title: CGFloat(spec.typography.title))
+        motion = .init(short: spec.motion.short, standard: spec.motion.standard, long: spec.motion.long)
+        material = .init(darkFillOpacity: spec.material.darkFillOpacity,
+                         lightFillOpacity: spec.material.lightFillOpacity,
+                         darkSolidFallback: spec.material.darkSolidFallback.color,
+                         lightSolidFallback: spec.material.lightSolidFallback.color)
+        colors = .init(pageDark: spec.colors.pageDark.color, pageLight: spec.colors.pageLight.color,
+                       primaryAccentDark: spec.colors.primaryAccentDark.color,
+                       secondaryAccentDark: spec.colors.secondaryAccentDark.color,
+                       textDark: spec.colors.textDark.color, textLight: spec.colors.textLight.color)
+    }
+}
+
+private extension JarvisThemeSpec.RGB {
+    var color: Color { Color(red: red, green: green, blue: blue) }
+}
+#endif

@@ -25,7 +25,7 @@ struct JarvisStatusArea: View {
     var body: some View {
         VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                     content
                 }
                     .padding(.horizontal)
@@ -447,7 +447,7 @@ struct JarvisStatusArea: View {
             } detail: {
                 if let smoke {
                     ForEach(smoke.entries) { entry in
-                        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                             Text(JarvisStatusLogic.readable(entry.id) + " · " + text(entry.status.localizationKey))
                             if let reason = entry.reason { Text(JarvisStatusLogic.readable(reason)).foregroundStyle(.secondary) }
                         }.font(.subheadline)
@@ -501,7 +501,7 @@ private struct JarvisStatusRow<Detail: View>: View {
                         .foregroundStyle(tint)
                         .frame(width: 24)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                         Text(title).font(.body).foregroundStyle(.primary).lineLimit(2)
                         if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                         if dynamicTypeSize.isAccessibilitySize {

@@ -178,8 +178,8 @@ struct JarvisDetailRow: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-        .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
         .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -227,8 +227,8 @@ struct JarvisChoiceRow: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
             .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
             .contentShape(Rectangle())
         }

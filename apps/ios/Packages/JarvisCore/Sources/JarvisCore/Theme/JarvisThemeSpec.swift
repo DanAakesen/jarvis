@@ -8,10 +8,12 @@ public struct JarvisThemeSpec: Sendable, Equatable {
         public let xLarge: Double
         public let xxLarge: Double
         public let xxxLarge: Double
+        public let listRowVertical: Double
 
-        public init(xSmall: Double, small: Double, medium: Double, large: Double, xLarge: Double, xxLarge: Double, xxxLarge: Double) {
+        public init(xSmall: Double, small: Double, medium: Double, large: Double, xLarge: Double, xxLarge: Double, xxxLarge: Double, listRowVertical: Double = 10) {
             self.xSmall = xSmall; self.small = small; self.medium = medium; self.large = large
             self.xLarge = xLarge; self.xxLarge = xxLarge; self.xxxLarge = xxxLarge
+            self.listRowVertical = listRowVertical
         }
     }
 
@@ -29,9 +31,16 @@ public struct JarvisThemeSpec: Sendable, Equatable {
     public struct Size: Sendable, Equatable {
         public let touchTarget: Double
         public let icon: Double
+        public let statMinimumWidth: Double
+        public let skeletonLineHeight: Double
+        public let skeletonHeroHeight: Double
+        public let compactChartHeight: Double
 
-        public init(touchTarget: Double, icon: Double) {
-            self.touchTarget = touchTarget; self.icon = icon
+        public init(touchTarget: Double, icon: Double, statMinimumWidth: Double = 72,
+                    skeletonLineHeight: Double = 18, skeletonHeroHeight: Double = 156, compactChartHeight: Double = 96) {
+            self.touchTarget = touchTarget; self.icon = icon; self.statMinimumWidth = statMinimumWidth
+            self.skeletonLineHeight = skeletonLineHeight; self.skeletonHeroHeight = skeletonHeroHeight
+            self.compactChartHeight = compactChartHeight
         }
     }
 
@@ -113,9 +122,9 @@ public struct JarvisThemeSpec: Sendable, Equatable {
 
     /// Values match the current Jarvis iPhone type ramp, common geometry and web/iPhone colour decisions.
     public static let baseline = JarvisThemeSpec(
-        spacing: Spacing(xSmall: 4, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48),
+        spacing: Spacing(xSmall: 4, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48, listRowVertical: 10),
         radius: Radius(control: 10, card: 16, surface: 24, pill: 999),
-        size: Size(touchTarget: 44, icon: 20),
+        size: Size(touchTarget: 44, icon: 20, statMinimumWidth: 72, skeletonLineHeight: 18, skeletonHeroHeight: 156, compactChartHeight: 96),
         typography: Typography(caption: 13, small: 14, body: 16, subsection: 17, lead: 18, subheading: 22, title: 32),
         motion: Motion(short: 0.18, standard: 0.3, long: 0.55),
         material: Material(
@@ -186,7 +195,7 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
             xSmall: spec.spacing.xSmall * density, small: spec.spacing.small * density,
             medium: spec.spacing.medium * density, large: spec.spacing.large * density,
             xLarge: spec.spacing.xLarge * density, xxLarge: spec.spacing.xxLarge * density,
-            xxxLarge: spec.spacing.xxxLarge * density
+            xxxLarge: spec.spacing.xxxLarge * density, listRowVertical: spec.spacing.listRowVertical * density
         )
         if let radius = profile.radius {
             self.radius = .init(control: radius, card: radius, surface: radius, pill: spec.radius.pill)

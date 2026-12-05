@@ -18,7 +18,7 @@ struct JarvisXWatchView: View {
             VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
                 content
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.inset)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
             .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
         }
         .jarvisPageHeader {
@@ -56,7 +56,7 @@ struct JarvisXWatchView: View {
                 JarvisRowGroup {
                     ForEach(watches) { watch in
                         if watch.id != watches.first?.id {
-                            Divider().padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
+                            Divider().padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
                         }
                         watchRow(watch)
                     }
@@ -78,12 +78,12 @@ struct JarvisXWatchView: View {
 
     private func watchRow(_ watch: JarvisXWatch) -> some View {
         JarvisRowButton(identifier: "proactive.xWatch.\(watch.id)", action: { selection = watch }) {
-            HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.spacing) {
+            HStack(alignment: .center, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                 Image(systemName: watch.handle == nil ? "number" : "at")
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .frame(width: 24)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                     Text(watch.handle.map { "@\($0)" } ?? watch.interest).font(.headline)
                     if watch.handle != nil { Text(watch.interest).font(.subheadline) }
                     Label(watch.enabled ? (watch.delivery == .push ? "Inbox + phone notification" : "Inbox only") : "Paused",
@@ -96,8 +96,8 @@ struct JarvisXWatchView: View {
                     .foregroundStyle(.secondary).accessibilityHidden(true)
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
         }
     }
 
@@ -108,7 +108,7 @@ struct JarvisXWatchView: View {
                 let entry = usage.watches.first { $0.id == watch.id }
                 let reads = entry?.postReads ?? 0
                 let cost = (entry?.estimatedUsd ?? 0).formatted(.currency(code: "USD").precision(.fractionLength(2...5)))
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                     Text(watch.handle.map { "@\($0) · \(watch.interest)" } ?? watch.interest)
                         .font(.subheadline)
                     Text(reads == 1 ? "1 post read · \(cost) estimated" : "\(reads) post reads · \(cost) estimated")
@@ -214,7 +214,7 @@ private struct JarvisXWatchEditor: View {
                             isDestructive: true) { confirmRemove = true }
                     }
                 }
-                .padding(JarvisPageHeaderMetrics.inset)
+                .padding(JarvisSwiftUITheme.baseline.spacing.large)
             }
             .scrollDismissesKeyboard(.interactively)
             .disabled(working || readOnly)
@@ -245,7 +245,7 @@ private struct JarvisXWatchEditor: View {
             JarvisSegmentedBar(title: "Watch type", identifierPrefix: "proactive.xWatch.type",
                 items: [.init(tag: true, title: "Person"), .init(tag: false, title: "Topic")], selection: $person)
             if person {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                     Text("X handle").font(.subheadline.weight(.semibold))
                     TextField("X handle", text: $handle, prompt: Text("@handle"))
                         .textInputAutocapitalization(.never)
@@ -258,7 +258,7 @@ private struct JarvisXWatchEditor: View {
                 }
                 Divider()
             }
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                 Text("What matters").font(.subheadline.weight(.semibold))
                 TextField("What matters", text: $draft.interest,
                     prompt: Text("e.g. Codex usage resets"), axis: .vertical)
@@ -290,7 +290,7 @@ private struct JarvisXWatchEditor: View {
     private func deliveryRow(_ title: String, symbol: String, choice: JarvisXWatch.Delivery) -> some View {
         JarvisRowButton(identifier: "proactive.xWatch.delivery.\(choice.rawValue)",
             action: { draft.delivery = choice }) {
-            HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+            HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                 Label(title, systemImage: symbol)
                 Spacer(minLength: 0)
                 if draft.delivery == choice {

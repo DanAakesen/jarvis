@@ -87,7 +87,7 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
         .chartLegend(.hidden)
         .frame(width: JarvisDesignTokens.healthHeroRingSize, height: JarvisDesignTokens.healthHeroRingSize)
         .overlay {
-            VStack(spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+            VStack(spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                 Text(workoutTotal.map { formatNumber($0, language: language) } ?? "—").font(.title.weight(.semibold))
                 Text(totalTarget.map { String(format: copy.text(.totalTarget), formatNumber($0, language: language)) }
                     ?? (data.trainingTargets == nil ? "—" : copy.text(.noTarget))).font(.caption2).foregroundStyle(.secondary)
@@ -111,7 +111,7 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
     }
 
     private func trainingStat(_ value: String, title: JarvisHealthLocalizationKey) -> some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
             Text(value).font(.title2.weight(.semibold))
             Text(copy.text(title)).font(.caption).foregroundStyle(.secondary)
         }
@@ -277,7 +277,7 @@ struct JarvisHealthSessionsSection: View {
                 .foregroundStyle(JarvisDesignTokens.healthAccent)
                 .frame(width: JarvisDesignTokens.healthControlHeight)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                 Text(title)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
@@ -414,7 +414,7 @@ struct JarvisHealthPanel<Content: View>: View {
                 content
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(JarvisPageHeaderMetrics.heroInset)
+            .padding(JarvisSwiftUITheme.baseline.spacing.large)
             .jarvisDashboardSurface()
         }
     }

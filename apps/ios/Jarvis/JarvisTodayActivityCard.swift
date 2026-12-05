@@ -64,8 +64,8 @@ struct JarvisTodayActivityCard: View {
                 }
             }
         }
-        .padding([.horizontal, .top], JarvisPageHeaderMetrics.heroInset)
-        .padding(.bottom, showAll ? JarvisPageHeaderMetrics.heroInset : JarvisPageHeaderMetrics.rowLineSpacing)
+        .padding([.horizontal, .top], JarvisSwiftUITheme.baseline.spacing.large)
+        .padding(.bottom, showAll ? JarvisSwiftUITheme.baseline.spacing.large : JarvisSwiftUITheme.baseline.spacing.xSmall)
         .frame(maxWidth: .infinity, alignment: .leading)
         .jarvisDashboardSurface().environment(\.jarvisCardRole, "activity")
         .accessibilityElement(children: .contain)
@@ -157,7 +157,7 @@ struct JarvisTodayActivityCard: View {
                 .lineLimit(isLargeText ? nil : 1)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, isLargeText ? JarvisPageHeaderMetrics.actionSpacing : 0)
+        .padding(.vertical, isLargeText ? JarvisSwiftUITheme.baseline.spacing.small : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)

@@ -209,8 +209,8 @@ extension JarvisNotesArea {
                         .accessibilityHidden(true)
                 }
                 .frame(minHeight: JarvisDesignTokens.notesRowMinimumHeight - 20)
-                .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-                .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+                .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+                .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
                 .overlay(alignment: .bottom) { rowDivider(last) }
             }
         }
@@ -236,7 +236,7 @@ extension JarvisNotesArea {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset - 2)
+            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical - 2)
             .frame(minHeight: 44)
         }
     }
@@ -459,8 +459,8 @@ extension JarvisNotesArea {
                                     Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
                                         .foregroundStyle(Color.secondary.opacity(0.7)).accessibilityHidden(true)
                                 }
-                                .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-                                .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset - 2)
+                                .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+                                .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical - 2)
                                 .overlay(alignment: .bottom) { rowDivider(isLast) }
                             }
                             .disabled(openingNotePaths.contains(node.path))

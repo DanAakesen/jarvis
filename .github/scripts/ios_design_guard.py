@@ -14,6 +14,7 @@ DEFAULT_BASELINE = ROOT / ".github" / "scripts" / "ios_design_guard_baseline.jso
 RULES = {
     "glassEffect": re.compile(r"\.glassEffect\s*\("),
     "ButtonStyle": re.compile(r"\b(?:struct|enum|class)\s+\w+\s*:\s*ButtonStyle\b"),
+    "JarvisPageHeaderMetrics": re.compile(r"\bJarvisPageHeaderMetrics\b"),
 }
 CENTRAL_COMPONENTS = {
     "apps/ios/Jarvis/JarvisControls.swift",

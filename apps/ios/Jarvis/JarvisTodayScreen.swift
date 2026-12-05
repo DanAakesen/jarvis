@@ -73,7 +73,7 @@ struct JarvisTodayScreen: View {
 
     var body: some View {
         JarvisList(customRowBackgrounds: true) {
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                 JarvisHealthSyncIssue(state: healthSyncState, language: language)
                 upNext
                 JarvisTodayActivityCard(model: model, language: language, fixtureMode: fixtureMode)
@@ -85,7 +85,7 @@ struct JarvisTodayScreen: View {
                 }
             }
             .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-            .padding(.bottom, JarvisPageHeaderMetrics.spacing)
+            .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.medium)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 Color.clear
@@ -100,7 +100,7 @@ struct JarvisTodayScreen: View {
         .listStyle(.plain)
         .listRowSpacing(0)
         .contentMargins(.top, 0, for: .scrollContent)
-        .contentMargins(.bottom, JarvisPageHeaderMetrics.spacing, for: .scrollContent)
+        .contentMargins(.bottom, JarvisSwiftUITheme.baseline.spacing.medium, for: .scrollContent)
         .jarvisPageHeader { JarvisPageHeader(title: JarvisDestination.today.localizedTitle(language: language), language: language) }
         .environment(\.timeZone, JarvisHealthSyncWindow.calendar.timeZone)
         .accessibilityIdentifier("today.list")
@@ -344,8 +344,8 @@ struct JarvisTodayScreen: View {
                     JarvisDashboardDisclosure(title: nextExpanded ? "Show less" : "Show more", expanded: nextExpanded) { nextExpanded.toggle() }
                 }
             }
-            .padding([.horizontal, .top], JarvisPageHeaderMetrics.heroInset)
-            .padding(.bottom, hasDisclosure ? JarvisPageHeaderMetrics.rowLineSpacing : JarvisPageHeaderMetrics.heroInset)
+            .padding([.horizontal, .top], JarvisSwiftUITheme.baseline.spacing.large)
+            .padding(.bottom, hasDisclosure ? JarvisSwiftUITheme.baseline.spacing.xSmall : JarvisSwiftUITheme.baseline.spacing.large)
             .jarvisDashboardSurface().environment(\.jarvisCardRole, "next")
         }
     }
@@ -419,7 +419,7 @@ struct JarvisTodayScreen: View {
         let radius = JarvisDesignTokens.surfaceRadius
         let shape = UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0, bottomLeadingRadius: last ? radius : 0,
                                            bottomTrailingRadius: last ? radius : 0, topTrailingRadius: first ? radius : 0)
-        return VStack(alignment: .leading, spacing: 0) { content() }.padding(.horizontal, JarvisPageHeaderMetrics.heroInset)
+        return VStack(alignment: .leading, spacing: 0) { content() }.padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background { JarvisDashboardCardFill(shape: shape, horizontal: true) }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)

@@ -5,8 +5,13 @@ final class JarvisThemeSpecTests: XCTestCase {
     func testBaselinePreservesCurrentSharedGeometryAndTypeRamp() {
         let theme = JarvisResolvedTheme()
         XCTAssertEqual(theme.spacing, .init(xSmall: 4, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48))
+        XCTAssertEqual(theme.spacing.listRowVertical, 10)
         XCTAssertEqual(theme.radius, .init(control: 10, card: 16, surface: 24, pill: 999))
         XCTAssertEqual(theme.size, .init(touchTarget: 44, icon: 20))
+        XCTAssertEqual(theme.size.statMinimumWidth, 72)
+        XCTAssertEqual(theme.size.skeletonLineHeight, 18)
+        XCTAssertEqual(theme.size.skeletonHeroHeight, 156)
+        XCTAssertEqual(theme.size.compactChartHeight, 96)
         XCTAssertEqual(theme.typography, .init(caption: 13, small: 14, body: 16, subsection: 17, lead: 18, subheading: 22, title: 32))
         XCTAssertEqual(theme.motion, .init(short: 0.18, standard: 0.3, long: 0.55))
         XCTAssertEqual(theme.material.darkFillOpacity, 0.36)

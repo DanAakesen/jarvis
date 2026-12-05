@@ -67,14 +67,14 @@ struct JarvisTaskListRow: View {
 
     var body: some View {
         JarvisRowButton(identifier: "\(accessibilityPrefix).open", action: onOpen) {
-            HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.spacing) {
+            HStack(alignment: .center, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                 Image(systemName: "checklist")
                     .font(.system(size: iconSize, weight: .regular))
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                    .frame(width: iconSize + JarvisPageHeaderMetrics.rowLineSpacing,
-                           height: iconSize + JarvisPageHeaderMetrics.rowLineSpacing)
+                    .frame(width: iconSize + JarvisSwiftUITheme.baseline.spacing.xSmall,
+                           height: iconSize + JarvisSwiftUITheme.baseline.spacing.xSmall)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                     title
                     if dynamicTypeSize.isAccessibilitySize {
                         metadata
@@ -82,7 +82,7 @@ struct JarvisTaskListRow: View {
                     } else {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             metadata
-                            Spacer(minLength: JarvisPageHeaderMetrics.actionSpacing)
+                            Spacer(minLength: JarvisSwiftUITheme.baseline.spacing.small)
                             dueLabel
                                 .frame(maxWidth: maximumDueWidth, alignment: .trailing)
                                 .fixedSize(horizontal: false, vertical: true)

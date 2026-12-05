@@ -84,7 +84,7 @@ struct JarvisProactiveArea: View {
     var body: some View {
         VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                     if let notificationItem {
                         itemRow(notificationItem, actionable: notificationItem.state == .new || notificationItem.state == .seen)
                     }
@@ -350,8 +350,8 @@ struct JarvisProactiveArea: View {
 
     private func nextCheckCard(_ loaded: JarvisProactiveStatus?) -> some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
-            HStack(spacing: JarvisPageHeaderMetrics.spacing) {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+            HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                     if let loaded {
                         Text(sentence(loaded))
                             .font(.subheadline.weight(.medium))
@@ -518,7 +518,7 @@ struct JarvisProactiveArea: View {
                         .foregroundStyle(symbol.tint)
                         .frame(width: 24, height: 24)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                         Text(item.title)
                             .font(.body)
                             .foregroundStyle(.primary)

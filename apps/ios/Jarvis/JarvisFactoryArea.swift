@@ -282,7 +282,7 @@ struct JarvisFactoryArea: View {
 
     /// The full-width toggle above the search row, below the page's scrolling content.
     private var segmentRow: some View {
-        HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+        HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
             JarvisSegmentedBar(
                 title: copy.text(.title),
                 identifierPrefix: "factory.segment",
@@ -294,7 +294,7 @@ struct JarvisFactoryArea: View {
             filterButton
         }
         .padding(.horizontal, JarvisDesignTokens.factoryHorizontalInset)
-        .padding(.bottom, JarvisPageHeaderMetrics.actionSpacing)
+        .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.small)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("factory.segmentRow")
     }
@@ -508,7 +508,7 @@ struct JarvisFactoryArea: View {
     @State private var releaseViewForDestination: FactoryReleaseView?
 
     private var bottomDock: some View {
-        HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+        HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
             JarvisSearchField(
                 placeholder: copy.text(segment == .releases ? .searchReleases : .search),
                 text: $searchText,
@@ -521,7 +521,7 @@ struct JarvisFactoryArea: View {
             plusButton
         }
         .padding(.horizontal, JarvisDesignTokens.factoryHorizontalInset)
-        .padding(.vertical, JarvisPageHeaderMetrics.spacing)
+        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.medium)
     }
 
     private var emptyBoardTitle: String {

@@ -45,7 +45,7 @@ struct JarvisUsageArea: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+            LazyVStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                 if refreshFailedWithCache, summary != nil {
                     HStack {
                         Text(text(.refreshFailedShowingSaved))
@@ -201,7 +201,7 @@ struct JarvisUsageArea: View {
         let value = summary.value(in: bucket)
         let amount = summary.usesCost
             ? cost(value) : number(value)
-        return VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.actionSpacing) {
+        return VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.small) {
             (Text(amount + " ") + Text(text(summary.usesCost ? .currencyUnit : .usageRecords)).font(.caption.weight(.semibold)))
                 .font(.largeTitle.weight(.bold))
                 .lineLimit(1)
@@ -279,7 +279,7 @@ struct JarvisUsageArea: View {
             .chartXAxis(.hidden)
             .chartYAxis(.hidden)
             .chartXSelection(value: $chartSelection)
-            .frame(height: JarvisPageHeaderMetrics.compactChartHeight)
+            .frame(height: JarvisSwiftUITheme.baseline.size.compactChartHeight)
             .accessibilityLabel(title)
             .accessibilityHint(text(.usageBarHint))
             .accessibilityIdentifier("usage.chart")
@@ -387,11 +387,11 @@ struct JarvisUsageArea: View {
             selectedSliceID = selectedSliceID == slice.id ? nil : slice.id
         } label: {
             let layout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing))
-                : AnyLayout(HStackLayout(spacing: JarvisPageHeaderMetrics.actionSpacing))
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall))
+                : AnyLayout(HStackLayout(spacing: JarvisSwiftUITheme.baseline.spacing.small))
             VStack(alignment: .leading, spacing: 4) {
                 layout {
-                    HStack(spacing: JarvisPageHeaderMetrics.actionSpacing) {
+                    HStack(spacing: JarvisSwiftUITheme.baseline.spacing.small) {
                         Circle()
                             .fill(palette[index % palette.count])
                             .frame(width: 10, height: 10)
@@ -403,7 +403,7 @@ struct JarvisUsageArea: View {
                             .layoutPriority(1)
                     }
                     if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                    HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+                    HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                         Text((total > 0 ? slice.value / total : 0).formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale)))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)

@@ -137,7 +137,7 @@ struct WorkspacesView: View {
     private var isInitialLoading: Bool { !isCurrentFilter || (loadState == .loading && !hasLoadedPage) }
 
     @ViewBuilder private var pageHead: some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
             if isCurrentFilter && hasLoadedPage {
                 JarvisPageHeadline(phrase: JarvisPagePhrase(markup: formatted(.pageSummary, items.count)))
             }
@@ -172,7 +172,7 @@ struct WorkspacesView: View {
                 JarvisLabelledButton(title: text(.retry)) { refresh() }
             }
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.inset)
+        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
     }
 
     private var results: some View {
@@ -264,7 +264,7 @@ struct WorkspacesView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: JarvisDesignTokens.iconSize, height: JarvisDesignTokens.iconSize)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.title)
                                 .font(.body.weight(.semibold))
@@ -321,7 +321,7 @@ struct WorkspacesView: View {
                 }
             }
         }
-        .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
         .jarvisSwipeRow(leading: [
             .init(id: "workspaces.swipe.pin.\(item.id)", title: text(item.pinned ? .unpin : .pin),
                 systemImage: item.pinned ? "pin.slash" : "pin") {
@@ -334,9 +334,9 @@ struct WorkspacesView: View {
         ], isEnabled: !busyItems.contains(item.id))
         .listRowInsets(EdgeInsets(
             top: 0,
-            leading: JarvisPageHeaderMetrics.rowInset,
+            leading: JarvisSwiftUITheme.baseline.spacing.large,
             bottom: 0,
-            trailing: JarvisPageHeaderMetrics.rowInset
+            trailing: JarvisSwiftUITheme.baseline.spacing.large
         ))
     }
 

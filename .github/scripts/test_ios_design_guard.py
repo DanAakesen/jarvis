@@ -38,6 +38,14 @@ class DesignGuardTests(unittest.TestCase):
             file.write_text("struct PrivateStyle: ButtonStyle {}\n", encoding="utf-8")
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["ButtonStyle"], 1)
 
+    def test_retired_page_metrics_vocabulary_stays_deleted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("let inset = JarvisPageHeaderMetrics.inset\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["JarvisPageHeaderMetrics"], 1)
+
     def test_annotated_exception_is_ignored(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

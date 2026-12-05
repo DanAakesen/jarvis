@@ -70,7 +70,7 @@ struct JarvisNotesGraphView: View {
     private var legend: some View {
         if let layout = current?.layout {
             ScrollView(.horizontal) {
-                HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+                HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                     ForEach(legendClusters(layout), id: \.key) { cluster in
                         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
                             Circle().fill(JarvisNotesGraphPalette.color(cluster.scope))
@@ -346,7 +346,7 @@ struct JarvisNotesGraphView: View {
                     .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                     Text(node.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(location.isEmpty ? copy.vaultRoot : location).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -354,8 +354,8 @@ struct JarvisNotesGraphView: View {
                 Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
                 taskLabel(summary)
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset - 2)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical - 2)
         }
         .jarvisRowSurface(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
         .accessibilityElement(children: .combine)

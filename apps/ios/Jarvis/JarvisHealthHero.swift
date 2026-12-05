@@ -118,7 +118,7 @@ struct JarvisHealthHeroStat: View {
     var tint: Color = .primary
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
             Text(value).font(.title.weight(.bold)).foregroundStyle(tint).minimumScaleFactor(0.7).lineLimit(1)
             Text(title).font(.caption).foregroundStyle(.secondary)
         }

@@ -591,7 +591,7 @@ struct JarvisHealthArea: View {
             HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
                 Image(systemName: "dumbbell").foregroundStyle(JarvisDesignTokens.healthAccent)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                     Text(lift["exerciseName"]?.stringValue ?? copy.text(.workout)).font(.body)
                     let metrics = [
                         lift["weightKg"]?.numberValue.map { "\($0.formatted(.number.locale(language.locale))) kg" },

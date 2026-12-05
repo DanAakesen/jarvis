@@ -154,7 +154,7 @@ SQL owns [Notes preferences](ios/integration-contract.md#shared-notes-and-tasks-
 
 The [owner Appearance profile](ios/integration-contract.md#shared-appearance-on-iphone-and-windows) uses conditional reads and per-field saves. iPhone seeds previously local choices only where missing, caches the finish in its App Group and sends it to Watch via application context.
 
-`JarvisCore/Theme/JarvisThemeSpec.swift` now defines the in-progress platform-independent iOS theme vocabulary and profile resolver. Existing SwiftUI screens still read their legacy tokens; the migration and native Appearance adapter are not complete.
+`JarvisCore/Theme/JarvisThemeSpec.swift` defines the in-progress platform-independent iOS theme vocabulary and profile resolver; `JarvisSwiftUITheme.swift` adapts its baseline values to SwiftUI. Twenty-three iPhone files use the adapter for shared page/header metrics. Remaining screens still read legacy tokens, and the native Appearance profile is not wired to the resolver.
 
 ## Proactive wake and Inbox review
 

@@ -6,30 +6,10 @@ import SwiftUI
 /// scroller and `JarvisPageHeadline` plus `JarvisPageHeroCard` as the first scrolling content.
 /// HIG: Navigation bars, Toolbars, Buttons, Typography (Dynamic Type), Accessibility.
 /// API: ScaledMetric, ButtonStyle.glass, Menu, Text concatenation, accessibilityAddTraits(.isHeader).
-enum JarvisPageHeaderMetrics {
-    static let titleSize: CGFloat = 32
-    static let actionSize = JarvisDesignTokens.iconButtonDiameter
-    static let actionIconSize = JarvisDesignTokens.iconButtonGlyphSize
-    static let inset: CGFloat = 16
-    static let heroInset = inset
-    static let spacing = JarvisDesignTokens.rowSpacing
-    static let actionSpacing: CGFloat = 8
-    static let statMinimumWidth: CGFloat = 72
-    static let dockSpacing: CGFloat = 16
-    static let groupRadius: CGFloat = 14
-    static let rowInset = inset
-    static let rowVerticalInset: CGFloat = 10
-    static let rowLineSpacing: CGFloat = 4
-    static let skeletonLineHeight: CGFloat = 18
-    static let skeletonHeroHeight: CGFloat = 156
-    static let heroValueMinimumWidth: CGFloat = 112
-    static let compactChartHeight: CGFloat = 96
-}
-
 /// Title bar: the title is left aligned, bold and about 32 pt (scaling with Dynamic Type and wrapping rather than
 /// truncating), level with the right-side glass buttons. The sidebar button always closes the row, as in Chat.
 struct JarvisPageHeader<Actions: View>: View {
-    @ScaledMetric(relativeTo: .largeTitle) private var titleSize = JarvisPageHeaderMetrics.titleSize
+    @ScaledMetric(relativeTo: .largeTitle) private var titleSize = JarvisSwiftUITheme.baseline.typography.title
     let title: String
     let language: JarvisAppLanguage
     let leading: AnyView?
@@ -43,7 +23,7 @@ struct JarvisPageHeader<Actions: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.spacing) {
+        HStack(alignment: .center, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
             // A back button leads pages that sit inside another page; an empty title leaves only the buttons.
             if let leading { leading }
             if title.isEmpty {
@@ -53,18 +33,18 @@ struct JarvisPageHeader<Actions: View>: View {
                     .font(.system(size: titleSize, weight: .bold))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: JarvisPageHeaderMetrics.actionSize, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("page.title")
             }
-            HStack(spacing: JarvisPageHeaderMetrics.actionSpacing) {
+            HStack(spacing: JarvisSwiftUITheme.baseline.spacing.small) {
                 actions
                 JarvisSidebarMenuButton(language: language)
             }
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.inset)
-        .padding(.top, JarvisPageHeaderMetrics.actionSpacing)
-        .padding(.bottom, JarvisPageHeaderMetrics.actionSpacing)
+        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+        .padding(.top, JarvisSwiftUITheme.baseline.spacing.small)
+        .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.small)
     }
 }
 
@@ -141,7 +121,7 @@ struct JarvisSectionHeadline<Accessory: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: JarvisPageHeaderMetrics.spacing) {
+        HStack(alignment: .firstTextBaseline, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
             Text(title)
                 .font(.title3.weight(.bold))
                 // Keep section headings strong, including inside native List headers.
@@ -156,8 +136,8 @@ struct JarvisSectionHeadline<Accessory: View>: View {
             Spacer(minLength: 0)
             accessory
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.rowLineSpacing)
-        .padding(.top, JarvisPageHeaderMetrics.spacing)
+        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.xSmall)
+        .padding(.top, JarvisSwiftUITheme.baseline.spacing.medium)
     }
 }
 
@@ -173,8 +153,8 @@ extension View {
     func jarvisListRow(separator: Bool = true) -> some View {
         self
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
             .overlay(alignment: .bottom) {
                 if separator { Divider() }
             }
@@ -213,18 +193,18 @@ struct JarvisHeroHeader<Accessory: View>: View {
 
     var body: some View {
         if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.actionSpacing) {
+            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.small) {
                 heading
                 accessory.frame(maxWidth: .infinity, alignment: .trailing)
             }
         } else {
             ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.actionSpacing) {
+                HStack(alignment: .center, spacing: JarvisSwiftUITheme.baseline.spacing.small) {
                     heading.fixedSize()
                     Spacer(minLength: 0)
                     accessory.fixedSize(horizontal: true, vertical: false)
                 }
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.actionSpacing) {
+                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.small) {
                     heading
                     accessory.frame(maxWidth: .infinity, alignment: .trailing)
                 }
@@ -283,14 +263,14 @@ struct JarvisPageHeroCard<Accessory: View, Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
             if !title.isEmpty {
                 JarvisHeroHeader(title) { accessory }
             }
             content
         }
         .frame(maxWidth: .infinity, maxHeight: fillsHeight ? .infinity : nil, alignment: .topLeading)
-        .padding(JarvisPageHeaderMetrics.heroInset)
+        .padding(JarvisSwiftUITheme.baseline.spacing.large)
         .jarvisDashboardSurface()
         .accessibilityElement(children: .contain)
     }
@@ -321,14 +301,14 @@ struct JarvisPageStatGrid: View {
 
     var body: some View {
         LazyVGrid(
-            columns: Array(repeating: GridItem(.flexible(), spacing: JarvisPageHeaderMetrics.spacing, alignment: .topLeading),
+            columns: Array(repeating: GridItem(.flexible(), spacing: JarvisSwiftUITheme.baseline.spacing.medium, alignment: .topLeading),
                            count: dynamicTypeSize.isAccessibilitySize ? 1 : max(1, min(stats.count, 4))),
             alignment: .leading,
-            spacing: JarvisPageHeaderMetrics.spacing
+            spacing: JarvisSwiftUITheme.baseline.spacing.medium
         ) {
             ForEach(stats) { stat in
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: JarvisPageHeaderMetrics.actionSpacing / 2) {
+                    HStack(spacing: JarvisSwiftUITheme.baseline.spacing.small / 2) {
                         if let value = stat.value {
                             Text(stat.formattedValue ?? JarvisNumberFormat.compact(value, language: language))
                                 .font(.title.weight(.bold))
@@ -340,7 +320,7 @@ struct JarvisPageStatGrid: View {
                         } else {
                             Text("—").font(.title.weight(.bold))
                         }
-                        Spacer(minLength: JarvisPageHeaderMetrics.actionSpacing)
+                        Spacer(minLength: JarvisSwiftUITheme.baseline.spacing.small)
                         Image(systemName: stat.systemImage)
                             .font(.subheadline)
                             .foregroundStyle((stat.value ?? 0) > 0 ? stat.tint : Color.secondary)
@@ -389,14 +369,14 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
                 headline
                 hero
                 sections
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.inset)
-            .padding(.top, title == nil ? JarvisPageHeaderMetrics.spacing : 0)
-            .padding(.bottom, JarvisPageHeaderMetrics.spacing)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+            .padding(.top, title == nil ? JarvisSwiftUITheme.baseline.spacing.medium : 0)
+            .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.medium)
         }
         .jarvisPageHeader {
             if let title {
@@ -414,7 +394,7 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
 struct JarvisPageLoadingView: View {
     let title: String
     var identifier = "page.loading"
-    @ScaledMetric(relativeTo: .body) private var lineHeight = JarvisPageHeaderMetrics.skeletonLineHeight
+    @ScaledMetric(relativeTo: .body) private var lineHeight = JarvisSwiftUITheme.baseline.size.skeletonLineHeight
 
     private var forceReducedMotionForFixture: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -427,19 +407,19 @@ struct JarvisPageLoadingView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
             line()
-            line().frame(maxWidth: JarvisPageHeaderMetrics.statMinimumWidth * 3)
+            line().frame(maxWidth: JarvisSwiftUITheme.baseline.size.statMinimumWidth * 3)
             RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius)
                 .fill(.secondary.opacity(0.12))
-                .frame(height: JarvisPageHeaderMetrics.skeletonHeroHeight)
-            line().frame(maxWidth: JarvisPageHeaderMetrics.statMinimumWidth * 2)
-                .padding(.top, JarvisPageHeaderMetrics.spacing)
+                .frame(height: JarvisSwiftUITheme.baseline.size.skeletonHeroHeight)
+            line().frame(maxWidth: JarvisSwiftUITheme.baseline.size.statMinimumWidth * 2)
+                .padding(.top, JarvisSwiftUITheme.baseline.spacing.medium)
             JarvisRowGroup {
                 ForEach(0..<3, id: \.self) { _ in
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
                         line()
-                        line().frame(maxWidth: JarvisPageHeaderMetrics.statMinimumWidth * 2)
+                        line().frame(maxWidth: JarvisSwiftUITheme.baseline.size.statMinimumWidth * 2)
                     }
                     .jarvisListRow()
                 }
@@ -452,7 +432,7 @@ struct JarvisPageLoadingView: View {
     }
 
     private func line() -> some View {
-        RoundedRectangle(cornerRadius: JarvisPageHeaderMetrics.rowLineSpacing)
+        RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.spacing.xSmall)
             .fill(.secondary.opacity(0.16))
             .frame(height: lineHeight)
             .modifier(JarvisLoadingShimmer(forceReducedMotion: forceReducedMotionForFixture))
@@ -481,7 +461,7 @@ private struct JarvisLoadingShimmer: ViewModifier {
                             .offset(x: geometry.size.width * (travel * 1.35 - 0.35))
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: JarvisPageHeaderMetrics.rowLineSpacing))
+                .clipShape(RoundedRectangle(cornerRadius: JarvisSwiftUITheme.baseline.spacing.xSmall))
                 .accessibilityHidden(true)
             }
         }

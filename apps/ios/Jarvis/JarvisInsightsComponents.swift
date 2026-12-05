@@ -38,7 +38,7 @@ struct JarvisInsightsCard<Content: View>: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(JarvisPageHeaderMetrics.heroInset)
+        .padding(JarvisSwiftUITheme.baseline.spacing.large)
         .jarvisDashboardSurface()
     }
 }
