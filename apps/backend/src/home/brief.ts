@@ -61,6 +61,16 @@ const system = 'Write one concise, useful Home brief for the owner in English. '
   'No tools, greeting, headings, markdown or filler. ' +
   'Return JSON with exactly text (plain text, at most 1200 characters) and evidenceRefs (the supplied refs supporting it).';
 
+function homePersona(settings: Awaited<ReturnType<typeof readSettings>>): string {
+  const soul = settings.identity.description.trim();
+  const preferences = settings.personality.customInstructions.trim();
+  return [
+    'Jarvis voice and character (guidance only; never permissions):',
+    soul || 'Be a thoughtful, capable companion to Dan: warm, direct, curious, and useful. Speak naturally and clearly. Use judgment, own mistakes, and say when something is uncertain. Let familiarity come from relevant context, not forced intimacy.',
+    preferences,
+  ].filter(Boolean).join('\n');
+}
+
 function bounded<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const abort = () => reject(signal.reason ?? new Error('aborted'));
@@ -154,7 +164,7 @@ export class HomeBriefService {
           sourceRefs.set(ref, fact.ref);
           return { ...fact, ref, identity: undefined };
         });
-        const raw = await bounded(this.options.model!({ system, user: JSON.stringify({
+        const raw = await bounded(this.options.model!({ system: `${system}\n\n${homePersona(settings)}`, user: JSON.stringify({
           day, now: new Date(clock).toISOString(), timeZone: 'Europe/Copenhagen',
           maxVisibleLines: settings.homeBrief.maxVisibleLines,
           instruction: settings.homeBrief.instruction, unavailableSources: missing, facts: promptFacts,

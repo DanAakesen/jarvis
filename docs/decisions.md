@@ -4,7 +4,7 @@
 
 | Date | Decision |
 | --- | --- |
-| 2026-12-06 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | U0 guard uses a Linux Python ratchet for screen-owned `glassEffect` and `ButtonStyle`; shared controls/renderers are the documented owners. U1's pure-data theme vocabulary lives in `JarvisCore/Theme`. U2 profile density and U3 radius/motion now reach migrated shared UI recipes, preserving defaults; OS Reduce Motion wins. The app root still needs the separately owned profile injection. |
+| 2026-12-06 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | U0 guard uses a Linux Python ratchet for screen-owned `glassEffect` and `ButtonStyle`; shared controls/renderers are the documented owners. U1's pure-data theme vocabulary lives in `JarvisCore/Theme`. U2 profile density and U3 radius/motion now reach migrated shared UI recipes, preserving defaults; OS Reduce Motion wins. The iPhone root reads the shared Appearance profile. |
 
 Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for what to do next. Merged code and offline fixtures are not live provider or physical-device acceptance.
 
@@ -20,6 +20,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 | 2026-11-21 — [#2011](https://github.com/DanAakesen/jarvis/issues/2011), [#2012](https://github.com/DanAakesen/jarvis/issues/2012) | Prefer model judgement and deterministic checks for exact results. No new PI approvals, confirmations or guardrails except for DELETE. Banking is outside this rule. |
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
+
+### 2026-12-06 · Load one shared Soul on PI and Home
+
+PI now receives the owner's character guidance as a plain-text `jarvis_soul` context block. Existing tone and style notes remain inside that block; response length and mode instructions remain separate. The default Soul gives PI a warm, direct companion voice when no owner text is saved. The Home brief uses the same saved character and style notes. This guidance cannot grant tool permissions; the kernel and tool rules remain authoritative. Chat, Voice through PI, and wakes use the shared PI context. The separate GPT-Live voice front end still needs Dan's Foundry text update. This is local implementation evidence only; no provider call or live verification was performed.
 
 ### 2026-12-06 · Collect changed facts for PI digests
 

@@ -39,7 +39,10 @@ describe('the trusted PI owner context', () => {
     expect(context).toContain('Personal Memory automatic capture: disabled');
     expect(context).toContain('explicit owner request to remember always uses Personal Memory');
     expect(context).toContain('current Dan message authorizes only its stated, resolved scope');
-    expect(context).toContain('"Prefer dry humour."');
+    expect(context).toContain('<jarvis_soul>');
+    expect(context).toContain('Prefer dry humour.');
+    expect(context).toContain('Response length: give enough context to be useful without unnecessary detail');
+    expect(context).toContain('</jarvis_soul>');
   });
 });
 
