@@ -30,13 +30,15 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
         if relative in CENTRAL_COMPONENTS or "/Tests/" in relative:
             continue
         content = path.read_text(encoding="utf-8")
+        lines = content.splitlines()
         file_counts = {}
         for rule, pattern in RULES.items():
-            # Explicit, reasoned exceptions are visible to reviewers and don't count.
-            lines = [line for line in content.splitlines() if not re.search(
-                rf"design-guard:\s*allow\s+{re.escape(rule)}\s+[—-]\s+\S", line
-            )]
-            file_counts[rule] = sum(len(pattern.findall(line)) for line in lines)
+            # Scan the full file so multiline Swift call formatting cannot bypass the ratchet.
+            unexcepted = "\n".join(
+                line for line in lines
+                if not re.search(rf"design-guard:\s*allow\s+{re.escape(rule)}\s+[—-]\s+\S", line)
+            )
+            file_counts[rule] = len(pattern.findall(unexcepted))
         if any(file_counts.values()):
             result[relative] = file_counts
     return result

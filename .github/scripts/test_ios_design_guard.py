@@ -22,6 +22,14 @@ class DesignGuardTests(unittest.TestCase):
                 "apps/ios/Jarvis/Feature.swift: glassEffect count 1 exceeds baseline 0"
             ])
 
+    def test_multiline_glass_violation_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("Text(\"x\").glassEffect\n( .regular )\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["glassEffect"], 1)
+
     def test_seeded_button_style_violation_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
