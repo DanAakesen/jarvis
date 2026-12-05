@@ -94,7 +94,9 @@ extension JarvisNotesArea {
                             }
                         }
                     }
-                    .padding().jarvisDashboardSurface()
+                    .padding()
+                    .jarvisDashboardSurface()
+                    .padding(.top, pinned.isEmpty ? 0 : JarvisDesignTokens.notesSectionSpacing)
                 }
                 if !folders.isEmpty {
                     sectionHeader(copy[.folders])
