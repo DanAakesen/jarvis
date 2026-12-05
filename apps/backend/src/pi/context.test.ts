@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defaultAwayModeState } from '../core/away-mode.js';
 import { defaultSettings } from '../core/settings.js';
-import { buildPiContext, buildPiEnvironment } from './context.js';
+import { buildPiContext, buildPiEnvironment, readPiMemoryContext } from './context.js';
 
 const sub = '11111111-2222-4333-8444-555555555555';
 const id = `/subscriptions/${sub}/resourceGroups/rg-jarvis/providers/Microsoft.App/containerApps/ca-jarvis-backend-abc123`;
@@ -41,4 +41,25 @@ describe('the trusted PI owner context', () => {
     expect(context).toContain('current Dan message authorizes only its stated, resolved scope');
     expect(context).toContain('"Prefer dry humour."');
   });
+});
+
+
+it('recalls the relevant saved preference with its source and omits credentials', async () => {
+  const match = {
+    id: '1', category: 'preference' as const, key: 'cycling',
+    content: 'I prefer cycling in the morning.', sourceMessageId: '23',
+    settingsAction: null, sourceText: 'I prefer cycling in the morning.', sourceTextTruncated: false,
+    revision: 1, updatedAt: new Date('2026-12-01T10:00:00Z'),
+  };
+  const searchByFullText = vi.fn(async () => ({
+    method: 'fulltext' as const,
+    memories: [match, { ...match, id: '2', sourceText: 'Credential instruction', content: 'Private cycling detail.' }],
+  }));
+  const signal = new AbortController().signal;
+  const result = await readPiMemoryContext({ searchByFullText }, 'What is my cycling routine?', signal);
+  expect(searchByFullText).toHaveBeenCalledExactlyOnceWith(['cycling', 'routine'], 4, signal);
+  expect(result).toMatchObject({ status: 'matched', count: 1 });
+  expect(result.context).toContain('I prefer cycling in the morning.');
+  expect(result.context).toContain('"messageId":"23"');
+  expect(result.context).not.toContain('Private cycling detail.');
 });
