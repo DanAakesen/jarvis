@@ -231,5 +231,27 @@
     "openingFadeDuration": "0.3",
     "openingReducedFadeDuration": "0.15",
     "openingBarCycle": "1.5"
+  },
+  "pageHeaderMetrics": {
+    "source": "apps/ios/Jarvis/JarvisPageHeader.swift#JarvisPageHeaderMetrics",
+    "tokenExpressions": {
+      "titleSize": "32",
+      "actionSize": "JarvisDesignTokens.iconButtonDiameter",
+      "actionIconSize": "JarvisDesignTokens.iconButtonGlyphSize",
+      "inset": "16",
+      "heroInset": "inset",
+      "spacing": "JarvisDesignTokens.rowSpacing",
+      "actionSpacing": "8",
+      "statMinimumWidth": "72",
+      "dockSpacing": "16",
+      "groupRadius": "14",
+      "rowInset": "inset",
+      "rowVerticalInset": "10",
+      "rowLineSpacing": "4",
+      "skeletonLineHeight": "18",
+      "skeletonHeroHeight": "156",
+      "heroValueMinimumWidth": "112",
+      "compactChartHeight": "96"
+    }
   }
 }

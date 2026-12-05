@@ -10,10 +10,11 @@
 | **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2011](https://github.com/DanAakesen/jarvis/issues/2011). |
 | **P2** | Polish and everything else. |
 
-The iOS design-system preparation in [#2181](https://github.com/DanAakesen/jarvis/issues/2181) has U0's initial
-guard implemented locally: screen-owned glass and button-style APIs are ratcheted in Linux CI with seeded tests.
-A baseline of 229 legacy token expressions is captured and the gallery has more shared-control examples; U0 remains
-in progress because the full component/state gallery review and CI run are outstanding. U1–U7 have not started.
+The iOS design-system preparation in [#2181](https://github.com/DanAakesen/jarvis/issues/2181) has U0's guard,
+seeded tests, visible-component gallery inventory and baseline captures implemented locally. The baseline records 229
+`JarvisDesignTokens` and 17 `JarvisPageHeaderMetrics` expressions. U0 awaits exact-head CI and macOS app compilation.
+U1's pure-data theme vocabulary and baseline tests are implemented locally, but screen migration and the legacy-token
+golden comparison are still outstanding. U2–U7 have not started.
 
 These are priority ranks, not the historical phase IDs. Dan's daily core, in order: **1. Jarvis project** (issues, PRs, workers, releases), **2. Notes**, **3. Tasks**, **4. Workouts**, **5. Nutrition** when logging food (kcal logged and left today, protein still needed), **6. Banking** later (see F).
 

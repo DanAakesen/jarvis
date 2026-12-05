@@ -4,7 +4,7 @@
 
 | Date | Decision |
 | --- | --- |
-| 2026-12-06 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | U0 guard uses a Linux Python ratchet for screen-owned `glassEffect` and `ButtonStyle`; shared controls/renderers are the documented owners. The baseline currently records zero screen violations. |
+| 2026-12-06 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | U0 guard uses a Linux Python ratchet for screen-owned `glassEffect` and `ButtonStyle`; shared controls/renderers are the documented owners. The baseline currently records zero screen violations. U1's pure-data theme vocabulary lives in `JarvisCore/Theme`; native screens still need migration. |
 
 Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for what to do next. Merged code and offline fixtures are not live provider or physical-device acceptance.
 

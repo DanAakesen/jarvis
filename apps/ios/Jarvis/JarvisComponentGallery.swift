@@ -11,6 +11,10 @@ struct JarvisComponentGallery: View {
     @State private var sectionActionCount = 0
     @State private var searchText = "notes"
     @State private var galleryPeriod = "Week"
+    @State private var galleryHistoryPeriod = "Week"
+    @State private var galleryShowsAll = false
+    @State private var gallerySetting = true
+    @State private var galleryDisclosureExpanded = false
     #if targetEnvironment(simulator)
     @State private var showingWidgets = false
     #endif
@@ -109,6 +113,21 @@ struct JarvisComponentGallery: View {
                     selection: $galleryTab
                 )
             }
+            JarvisPageHeroCard(title: "Segmented bar and page stats") {
+                VStack(alignment: .leading, spacing: 12) {
+                    JarvisSegmentedBar(
+                        title: "Segmented tabs",
+                        identifierPrefix: "gallery.segmented",
+                        items: ["Notes", "Tasks", "Graph"].map { JarvisTabItem(tag: $0, title: $0) },
+                        selection: $galleryTab
+                    )
+                    JarvisPageStatGrid(stats: [
+                        JarvisPageStat(id: "gallery.stat.value", value: 128, label: "Available", systemImage: "checkmark.circle", formattedValue: "128", isLoading: false),
+                        JarvisPageStat(id: "gallery.stat.loading", value: nil, label: "Updating", systemImage: "arrow.clockwise", isLoading: true),
+                        JarvisPageStat(id: "gallery.stat.empty", value: nil, label: "No result", systemImage: "minus.circle", isLoading: false),
+                    ], language: .en)
+                }
+            }
             JarvisPageHeroCard(title: "Search and period") {
                 VStack(spacing: 12) {
                     JarvisSearchField(placeholder: "Search notes", text: $searchText,
@@ -128,6 +147,51 @@ struct JarvisComponentGallery: View {
                     JarvisCheckButton(title: "Completed task", identifier: "gallery.task.done", isChecked: true) {}
                 }
             }
+            JarvisPageHeroCard(title: "Rows and tiles") {
+                VStack(spacing: 8) {
+                    JarvisRowButton(identifier: "gallery.rowButton", action: {}) {
+                        Label("Navigation row", systemImage: "note.text")
+                    }
+                    JarvisEditableRow(identifier: "gallery.editableRow", editTitle: "Edit", deleteTitle: "Delete",
+                                      onEdit: {}, onDelete: {}) {
+                        Label("Editable row", systemImage: "pencil")
+                    }
+                    JarvisContentTileButton(identifier: "gallery.contentTile", width: 220, action: {}) {
+                        Text("Content tile")
+                    }
+                    JarvisTileButton(title: "Quick action", subtitle: "Supporting detail",
+                                     systemImage: "bolt", identifier: "gallery.tile") {}
+                }
+            }
+            JarvisPageHeroCard(title: "Menus, settings and disclosure") {
+                VStack(spacing: 8) {
+                    JarvisLabelledMenu(title: "Choose an action", identifier: "gallery.labelledMenu") {
+                        Button("First action") {}
+                        Button("Second action") {}
+                    }
+                    JarvisSettingsSwitch(title: "Example setting", isOn: $gallerySetting)
+                    JarvisDashboardDisclosure(
+                        title: galleryDisclosureExpanded ? "Show less" : "Show more",
+                        expanded: galleryDisclosureExpanded
+                    ) { galleryDisclosureExpanded.toggle() }
+                }
+            }
+            JarvisPageHeroCard(title: "History and voice controls") {
+                VStack(spacing: 8) {
+                    JarvisHistoryPeriodSelector(
+                        title: "History period", identifierPrefix: "gallery.historyPeriod",
+                        items: ["Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) },
+                        selection: $galleryHistoryPeriod, all: $galleryShowsAll
+                    )
+                    HStack(spacing: 12) {
+                        JarvisOrbButton(title: "Voice", identifier: "gallery.orbButton") {}
+                        JarvisShutterButton(title: "Take photo", identifier: "gallery.shutter") {}
+                        JarvisShutterButton(title: "Taking photo", identifier: "gallery.shutter.busy", isBusy: true) {}
+                        JarvisPanelGrabber(title: "Expand panel") {}
+                    }
+                    JarvisWaveform(levels: [0.2, 0.6, 0.35, 0.8, 0.25, 0.5])
+                }
+            }
             JarvisPageHeroCard(title: "Labelled buttons") {
                 VStack(alignment: .leading, spacing: 12) {
                     JarvisLabelledButton(title: "Label", identifier: "gallery.label") {}
@@ -142,10 +206,19 @@ struct JarvisComponentGallery: View {
                     JarvisSheetConfirmButton(title: "Confirm") {}
                     JarvisSheetCloseButton(title: "Close") {}
                     JarvisComposerIconButton(title: "Send", systemImage: "paperplane.fill", identifier: "gallery.composer") {}
+                    JarvisComposerMenuButton(title: "Add", systemImage: "plus", identifier: "gallery.composerMenu") {
+                        Button("Add note") {}
+                        Button("Add task") {}
+                    }
                 }
             }
             JarvisSectionHeadline("Section heading") {
                 JarvisTextButton(title: "Log", identifier: "gallery.section.action") { sectionActionCount += 1 }
+            }
+            JarvisPageHeroCard(title: "Hero header") {
+                JarvisHeroHeader("Activity") {
+                    JarvisTextButton(title: "View all", identifier: "gallery.hero.action") {}
+                }
             }
             JarvisRowGroup {
                 ForEach(0..<2, id: \.self) { index in

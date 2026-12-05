@@ -154,6 +154,8 @@ SQL owns [Notes preferences](ios/integration-contract.md#shared-notes-and-tasks-
 
 The [owner Appearance profile](ios/integration-contract.md#shared-appearance-on-iphone-and-windows) uses conditional reads and per-field saves. iPhone seeds previously local choices only where missing, caches the finish in its App Group and sends it to Watch via application context.
 
+`JarvisCore/Theme/JarvisThemeSpec.swift` now defines the in-progress platform-independent iOS theme vocabulary and profile resolver. Existing SwiftUI screens still read their legacy tokens; the migration and native Appearance adapter are not complete.
+
 ## Proactive wake and Inbox review
 
 People and topics on X share the global settings store with the iPhone and web editors. The foreground PI tool `proactive_x_watch` appends one specific interest at a time through the existing compare-and-write contract and deduplicates by handle and interest. Public handle discovery uses web research. One filtered X stream consumes the saved entries and applies their delivery choices.

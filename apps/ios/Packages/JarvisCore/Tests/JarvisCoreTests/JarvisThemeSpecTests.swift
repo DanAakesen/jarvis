@@ -1,0 +1,46 @@
+import XCTest
+@testable import JarvisCore
+
+final class JarvisThemeSpecTests: XCTestCase {
+    func testBaselinePreservesCurrentSharedGeometryAndTypeRamp() {
+        let theme = JarvisResolvedTheme()
+        XCTAssertEqual(theme.spacing, .init(xSmall: 4, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48))
+        XCTAssertEqual(theme.radius, .init(control: 10, card: 16, surface: 24, pill: 999))
+        XCTAssertEqual(theme.size, .init(touchTarget: 44, icon: 20))
+        XCTAssertEqual(theme.typography, .init(caption: 13, small: 14, body: 16, subsection: 17, lead: 18, subheading: 22, title: 32))
+        XCTAssertEqual(theme.motion, .init(short: 0.18, standard: 0.3, long: 0.55))
+        XCTAssertEqual(theme.material.darkFillOpacity, 0.36)
+        XCTAssertEqual(theme.material.darkSolidFallback, .init(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255))
+        XCTAssertEqual(theme.colors.pageDark, .init(red: 7.0 / 255, green: 9.0 / 255, blue: 15.0 / 255))
+        XCTAssertEqual(theme.colors.primaryAccentDark, .init(red: 1, green: 180.0 / 255, blue: 92.0 / 255))
+    }
+
+    func testProfileScalesDensityMotionAndClampsRadiusAndTouchTargets() {
+        let spec = JarvisThemeSpec(
+            spacing: .init(xSmall: 4, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48),
+            radius: .init(control: 10, card: 16, surface: 24, pill: 999),
+            size: .init(touchTarget: 30, icon: 20),
+            typography: .init(caption: 13, small: 14, body: 16, subsection: 17, lead: 18, subheading: 22, title: 32),
+            motion: .init(short: 0.2, standard: 0.3, long: 0.5),
+            material: .init(darkFillOpacity: 0.36, lightFillOpacity: 0.44,
+                            darkSolidFallback: .init(red: 0, green: 0, blue: 0),
+                            lightSolidFallback: .init(red: 1, green: 1, blue: 1)),
+            colors: .init(
+                pageDark: .init(red: 0, green: 0, blue: 0), pageLight: .init(red: 1, green: 1, blue: 1),
+                primaryAccentDark: .init(red: 1, green: 0.7, blue: 0.3),
+                secondaryAccentDark: .init(red: 0.3, green: 0.8, blue: 1),
+                textDark: .init(red: 1, green: 1, blue: 1), textLight: .init(red: 0, green: 0, blue: 0)
+            )
+        )
+        let compact = JarvisResolvedTheme(spec: spec, profile: .init(density: .compact, radius: -12, motionScale: 3))
+        XCTAssertEqual(compact.spacing.medium, 9.6, accuracy: 0.0001)
+        XCTAssertEqual(compact.radius.surface, 0)
+        XCTAssertEqual(compact.size.touchTarget, 44)
+        XCTAssertEqual(compact.motion.long, 1)
+
+        let largeRadius = JarvisResolvedTheme(spec: spec, profile: .init(radius: 80, motionScale: .nan))
+        XCTAssertEqual(largeRadius.radius.surface, 24)
+        XCTAssertEqual(largeRadius.motion.standard, 0.3)
+        XCTAssertEqual(JarvisThemeSpec.RGB(red: .infinity, green: -0.5, blue: 2), .init(red: 0, green: 0, blue: 1))
+    }
+}

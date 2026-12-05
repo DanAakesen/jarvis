@@ -20,6 +20,7 @@ jobs:
         run: |
           python3 .github/scripts/ios_design_guard.py
           python3 .github/scripts/test_ios_design_guard.py
+          python3 .github/scripts/test_ios_component_gallery.py
       - name: Build and test JarvisCore
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$GITHUB_WORKSPACE:/work" \
