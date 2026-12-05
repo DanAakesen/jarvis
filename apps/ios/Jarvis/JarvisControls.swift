@@ -507,9 +507,8 @@ struct JarvisRowButton<Content: View>: View {
     }
 }
 
-/// Two-stage reveal for rows in a ScrollView. Native List swipeActions cannot
-/// provide the requested one-action detent in this existing grouped-card layout.
-struct JarvisEditableSwipeRow<Content: View>: View {
+/// Tapping an editable row still opens its editor. Its swipe actions use the shared reveal.
+struct JarvisEditableRow<Content: View>: View {
     let identifier: String
     let editTitle: String
     let deleteTitle: String
@@ -517,65 +516,14 @@ struct JarvisEditableSwipeRow<Content: View>: View {
     let onEdit: () -> Void
     let onDelete: () -> Void
     @ViewBuilder let content: () -> Content
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var revealed: CGFloat = 0
-    @GestureState private var drag: CGFloat = 0
-    private let actionWidth: CGFloat = 60
-    private var width: CGFloat { min(max(revealed - drag, 0), actionWidth * 2) }
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            content()
-                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
-                .contentShape(Rectangle())
-                // A tap must fail when this touch becomes a drag. A Button with
-                // a simultaneous drag could still open the editor on release.
-                .onTapGesture { if !isBusy { revealed = 0; onEdit() } }
-                .allowsHitTesting(!isBusy)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityIdentifier(identifier)
-                .accessibilityAction { if !isBusy { revealed = 0; onEdit() } }
-                .offset(x: -width)
-
-            // Sibling controls keep their hit regions independent of the row.
-            HStack(spacing: 0) {
-                JarvisIconButton(title: editTitle, systemImage: "pencil", identifier: identifier + ".edit", isDisabled: isBusy) {
-                    revealed = 0; onEdit()
-                }
-                .frame(width: actionWidth)
-                JarvisIconButton(title: deleteTitle, systemImage: "trash", identifier: identifier + ".delete", isBusy: isBusy, tint: .red) {
-                    revealed = 0; onDelete()
-                }
-                .frame(width: actionWidth)
-                .allowsHitTesting(width >= actionWidth * 1.5)
-                .accessibilityHidden(width < actionWidth * 1.5)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(width: width, alignment: .leading).clipped()
-            .contentShape(Rectangle())
-            .allowsHitTesting(width >= actionWidth)
-            .accessibilityHidden(width < actionWidth)
-        }
-            .clipped()
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 20)
-                    .updating($drag) { value, state, _ in
-                        if !isBusy && abs(value.translation.width) > abs(value.translation.height) {
-                            state = value.translation.width
-                        }
-                    }
-                    .onEnded { value in
-                        guard !isBusy, abs(value.translation.width) > abs(value.translation.height) else { return }
-                        let distance = min(max(revealed - value.translation.width, 0), actionWidth * 2)
-                        withAnimation(reduceMotion ? nil : .snappy) {
-                            revealed = distance < actionWidth / 2 ? 0 : (distance < actionWidth * 1.5 ? actionWidth : actionWidth * 2)
-                        }
-                    }
-            )
-            .accessibilityElement(children: .contain)
-            .accessibilityAction(named: editTitle) { if !isBusy { onEdit() } }
-            .accessibilityAction(named: deleteTitle) { if !isBusy { onDelete() } }
+        JarvisRowButton(identifier: identifier, action: onEdit, content: content)
+            .disabled(isBusy)
+            .jarvisSwipeRow(trailing: [
+                .init(id: identifier + ".edit", title: editTitle, systemImage: "pencil", perform: onEdit),
+                .init(id: identifier + ".delete", title: deleteTitle, systemImage: "trash", isDestructive: true, perform: onDelete),
+            ], isEnabled: !isBusy)
     }
 }
 
@@ -1322,43 +1270,5 @@ struct JarvisWaveform: View {
         .frame(height: JarvisDesignTokens.chatMinimumTapTarget)
         .animation(reduceMotion ? nil : .linear(duration: 0.05), value: levels)
         .accessibilityHidden(true)
-    }
-}
-
-/// Swipe a row to the left to dismiss it. VoiceOver gets the same action by name, and the row snaps back when the
-/// drag is short or mostly vertical, so it never fights the page scroll. HIG: Gestures, Lists (swipe actions).
-private struct JarvisSwipeToDismiss: ViewModifier {
-    let label: String
-    let isEnabled: Bool
-    let action: () -> Void
-    @State private var offset: CGFloat = 0
-    private let threshold: CGFloat = 96
-
-    func body(content: Content) -> some View {
-        content
-            // Keep task links and dismiss buttons individually reachable inside the swipe group.
-            .accessibilityElement(children: .contain)
-            .offset(x: offset)
-            .opacity(1 - min(abs(offset) / (threshold * 3), 0.4))
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 24)
-                    .onChanged { value in
-                        guard isEnabled, abs(value.translation.width) > abs(value.translation.height) else { return }
-                        offset = min(0, value.translation.width)
-                    }
-                    .onEnded { value in
-                        let commit = isEnabled && value.translation.width < -threshold
-                            && abs(value.translation.width) > abs(value.translation.height)
-                        withAnimation(.snappy) { offset = 0 }
-                        if commit { action() }
-                    }
-            )
-            .accessibilityAction(named: label) { if isEnabled { action() } }
-    }
-}
-
-extension View {
-    func jarvisSwipeToDismiss(label: String, isEnabled: Bool, perform action: @escaping () -> Void) -> some View {
-        modifier(JarvisSwipeToDismiss(label: label, isEnabled: isEnabled, action: action))
     }
 }

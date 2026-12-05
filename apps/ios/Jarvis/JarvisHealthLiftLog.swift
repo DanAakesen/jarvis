@@ -51,7 +51,7 @@ struct JarvisHealthLiftLog: View {
 
     @ViewBuilder private func liftRow(_ lift: [String: JSONValue]) -> some View {
         if let editable = JarvisEditableLift(row: lift) {
-            JarvisEditableSwipeRow(
+            JarvisEditableRow(
                 identifier: "health.lift.history." + editable.id,
                 editTitle: "Edit",
                 deleteTitle: "Delete",

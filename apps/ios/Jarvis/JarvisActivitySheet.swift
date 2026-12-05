@@ -223,10 +223,12 @@ struct JarvisActivitySheet: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisSwipeToDismiss(
-            label: String(format: copy(.dismissLabel), task.title),
-            isEnabled: !model.fixtureMode && !model.dismissingBackgroundTaskIDs.contains(task.id)
-        ) { Task { await model.dismissBackgroundTask(task) } }
+        .jarvisSwipeRow(trailing: [
+            .init(id: "activity.swipe.background.\(task.id)", title: copy(.dismiss), systemImage: "xmark",
+                accessibilityTitle: String(format: copy(.dismissLabel), task.title)) {
+                Task { await model.dismissBackgroundTask(task) }
+            },
+        ], isEnabled: !model.fixtureMode && !model.dismissingBackgroundTaskIDs.contains(task.id))
     }
 
     private func runningSection(_ tasks: [NowFeedRunningTask]) -> some View {
@@ -262,6 +264,9 @@ struct JarvisActivitySheet: View {
 
     private func groupRow(_ group: NowFeedActivityGroup) -> some View {
         let busy = group.items.contains { model.dismissingActivityIDs.contains($0.id) }
+        let isGroup = group.olderCount > 0
+        let dismissLabel = String(format: copy(isGroup ? .clearGroupLabel : .dismissLabel),
+                                  isGroup ? title(for: group.category) : group.latest.title)
         return VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
             HStack(alignment: .center, spacing: JarvisDesignTokens.chatComposerSpacing) {
                 taskLink(group.latest.factoryTaskID, identifier: "activity.open.\(group.latest.id)") {
@@ -294,6 +299,16 @@ struct JarvisActivitySheet: View {
                     ) { Task { await model.dismissActivity(group.latest) } }
                 }
             }
+            .jarvisSwipeRow(trailing: [
+                .init(id: "activity.swipe.\(group.id)", title: isGroup ? copy(.clearGroup) : copy(.dismiss),
+                    systemImage: isGroup ? "trash" : "xmark", accessibilityTitle: dismissLabel) {
+                    if isGroup {
+                        Task { await model.dismissActivities(group.items) }
+                    } else {
+                        Task { await model.dismissActivity(group.latest) }
+                    }
+                },
+            ], isEnabled: !model.fixtureMode && !busy)
             if group.olderCount > 0 {
                 JarvisRowButton(identifier: "activity.older.\(group.id)") {
                     withAnimation(reduceMotion ? nil : .snappy) {
@@ -325,6 +340,12 @@ struct JarvisActivitySheet: View {
                                     isDisabled: model.fixtureMode || model.dismissingActivityIDs.contains(item.id)
                                 ) { Task { await model.dismissActivity(item) } }
                             }
+                            .jarvisSwipeRow(trailing: [
+                                .init(id: "activity.swipe.item.\(item.id)", title: copy(.dismiss), systemImage: "xmark",
+                                    accessibilityTitle: String(format: copy(.dismissLabel), item.title)) {
+                                    Task { await model.dismissActivity(item) }
+                                },
+                            ], isEnabled: !model.fixtureMode && !model.dismissingActivityIDs.contains(item.id))
                         }
                     }
                     .padding(.top, JarvisDesignTokens.chatMessageSpacing)
@@ -332,17 +353,6 @@ struct JarvisActivitySheet: View {
             }
         }
         .jarvisListRow(separator: false)
-        .jarvisSwipeToDismiss(
-            label: String(format: copy(group.olderCount > 0 ? .clearGroupLabel : .dismissLabel),
-                          group.olderCount > 0 ? title(for: group.category) : group.latest.title),
-            isEnabled: !model.fixtureMode && !busy
-        ) {
-            if group.olderCount > 0 {
-                Task { await model.dismissActivities(group.items) }
-            } else {
-                Task { await model.dismissActivity(group.latest) }
-            }
-        }
     }
 
     @ViewBuilder

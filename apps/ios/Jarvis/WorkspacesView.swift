@@ -322,25 +322,22 @@ struct WorkspacesView: View {
             }
         }
         .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+        .jarvisSwipeRow(leading: [
+            .init(id: "workspaces.swipe.pin.\(item.id)", title: text(item.pinned ? .unpin : .pin),
+                systemImage: item.pinned ? "pin.slash" : "pin") {
+                Task { await setPinned(item, pinned: !item.pinned) }
+            },
+        ], trailing: [
+            .init(id: "workspaces.swipe.remove.\(item.id)", title: text(.remove), systemImage: "trash", isDestructive: true) {
+                Task { await remove(item) }
+            },
+        ], isEnabled: !busyItems.contains(item.id))
         .listRowInsets(EdgeInsets(
             top: 0,
             leading: JarvisPageHeaderMetrics.rowInset,
             bottom: 0,
             trailing: JarvisPageHeaderMetrics.rowInset
         ))
-        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            Button(text(item.pinned ? .unpin : .pin), systemImage: item.pinned ? "pin.slash" : "pin") {
-                Task { await setPinned(item, pinned: !item.pinned) }
-            }
-            .tint(.accentColor)
-            .disabled(busyItems.contains(item.id))
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(text(.remove), systemImage: "trash", role: .destructive) {
-                Task { await remove(item) }
-            }
-            .disabled(busyItems.contains(item.id))
-        }
     }
 
     private var errorTitle: String {

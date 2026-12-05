@@ -169,7 +169,7 @@ extension JarvisNotesArea {
     @ViewBuilder func noteRow(_ note: VaultNoteSummary, first: Bool, last: Bool, tile: Bool = false, grouped: Bool = false) -> some View {
         let isPinned = pinnedPaths.contains(note.path)
         let location = JarvisNoteTitle.location(path: note.path)
-        let row = JarvisPinDeleteSwipeRow(
+        let row = JarvisNoteActionRow(
             title: note.title,
             accessibilityValue: [location.isEmpty ? copy.vaultRoot : location, isPinned ? copy.pinned : ""]
                 .filter { !$0.isEmpty }.joined(separator: ", "),
@@ -295,7 +295,7 @@ extension JarvisNotesArea {
 
     func taskRow(_ task: VaultTask, today: String, isPinned: Bool, first: Bool, last: Bool) -> some View {
         let isBusy = pendingTaskIDs.contains(task.id)
-        return JarvisPinDeleteSwipeRow(
+        return JarvisNoteActionRow(
             title: JarvisTaskTitle.plain(task.text),
             accessibilityValue: [JarvisTaskFormat.sourceName(task), JarvisTaskFormat.priority(task.priority, copy: copy),
                                  JarvisTaskFormat.due(date: task.dueDate, time: task.dueTime, today: today, language: language) ?? ""]
@@ -316,8 +316,8 @@ extension JarvisNotesArea {
                 task: task, copy: copy, today: today, isPinned: isPinned, isBusy: isBusy,
                 onComplete: { Task { await completeTask(task) } }
             )
-            .overlay(alignment: .bottom) { JarvisHairline().padding(.leading, 52).opacity(last ? 0 : 1) }
         }
+        .overlay(alignment: .bottom) { JarvisHairline().padding(.leading, 52).opacity(last ? 0 : 1) }
         .jarvisLazyRowSurface(first: first, last: last)
     }
 

@@ -190,19 +190,6 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
-    func testNoteSwipeThresholds() {
-        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 71), .none)
-        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 72), .pin)
-        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 159), .pin)
-        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 160), .delete)
-    }
-
-    func testPinnedRowSwipeUnpinsAtAnyLengthAndNeverDeletes() {
-        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 71, allowsDelete: false), .none)
-        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 72, allowsDelete: false), .pin)
-        XCTAssertEqual(JarvisNotesLogic.swipeAction(distance: 400, allowsDelete: false), .pin)
-    }
-
     func testNoteDeletionUsesExactVersionAndDoesNotRetryUnknownOutcome() async throws {
         let transport = FakeHTTPTransport([
             .response(HTTPResponse(statusCode: 204)),

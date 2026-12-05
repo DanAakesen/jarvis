@@ -44,6 +44,7 @@
 "chat.dismissing" = "Dismissing…";
 "chat.dismissLabel" = "Dismiss %@";
 "chat.clearAll" = "Clear all";
+"chat.clearGroup" = "Clear group";
 "chat.clearGroupLabel" = "Clear all %@";
 "chat.groupMore" = "+ %ld earlier";
 "chat.backgroundTaskDismissed" = "Dismissed.";

@@ -553,10 +553,12 @@ struct JarvisProactiveArea: View {
                     .padding(.bottom, 10)
             }
         }
+        .jarvisSwipeRow(trailing: actionable ? [
+            .init(id: "proactive.swipe.dismiss.\(item.id)", title: text(.proactiveDismiss), systemImage: "xmark") {
+                Task { await perform(.dismiss, on: item) }
+            },
+        ] : [], isEnabled: !busyIDs.contains(item.id))
         .jarvisListRow()
-        .jarvisSwipeToDismiss(label: text(.proactiveDismiss), isEnabled: actionable && !busyIDs.contains(item.id)) {
-            Task { await perform(.dismiss, on: item) }
-        }
     }
 
     private func expanded(_ item: JarvisProactiveItem, actionable: Bool) -> some View {

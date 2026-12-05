@@ -413,7 +413,7 @@ struct JarvisTodayScreen: View {
         }
     }
 
-    /// Slices of one card keep the list's native swipe and accessibility actions on each task.
+    /// Slices of one card keep each task independently accessible.
     private func scheduleSlice<Content: View>(first: Bool = false, last: Bool = false, @ViewBuilder content: () -> Content) -> some View {
         let radius = JarvisDesignTokens.surfaceRadius
         let shape = UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0, bottomLeadingRadius: last ? radius : 0,
@@ -439,6 +439,12 @@ struct JarvisTodayScreen: View {
             }
         }
         ForEach(Array(all.prefix(expansion.visible).enumerated()), id: \.element.id) { index, row in
+            let task: VaultTask? = if case .task(let task) = row { task } else { nil }
+            let actions: [JarvisSwipeAction] = task.map { task in
+                [.init(id: "today.task.done.\(task.id)", title: copy(.markDone), systemImage: "checkmark") {
+                    Task { await completeTask(task) }
+                }]
+            } ?? []
             scheduleSlice(last: expansion.hidden == 0 && index == expansion.visible - 1) {
                 Divider()
                 Button { open(row) } label: {
@@ -470,13 +476,7 @@ struct JarvisTodayScreen: View {
                         Spacer(minLength: 0)
                     }.padding(.vertical, 8).frame(minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityIdentifier("today." + row.id)
-            }
-            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                if case .task(let task) = row {
-                    Button { Task { await completeTask(task) } } label: { Label(copy(.markDone), systemImage: "checkmark") }
-                        .tint(JarvisDesignTokens.primaryAccent).disabled(pendingTaskIDs.contains(task.id))
-                        .accessibilityIdentifier("today.task.done.\(task.id)")
-                }
+                    .jarvisSwipeRow(trailing: actions, isEnabled: task.map { !pendingTaskIDs.contains($0.id) } ?? false)
             }
         }
         if expansion.hidden > 0 {

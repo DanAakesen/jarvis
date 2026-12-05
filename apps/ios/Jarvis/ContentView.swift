@@ -12,6 +12,7 @@ struct ContentView: View {
     @StateObject private var healthSyncModel = JarvisHealthSyncModel()
     @Namespace private var carryOver
     @State private var chatHandoff: JarvisChatHandoff?
+    @State private var openSwipeRow: JarvisOpenSwipeRow?
     @State private var openingProactiveItemID: String?
     @State private var proactiveOpenError: String?
     @State private var openingReplyTarget: JarvisReplyNotificationTarget?
@@ -153,6 +154,7 @@ struct ContentView: View {
             )
         }
         .ignoresSafeArea(.container)
+        .environment(\.jarvisOpenSwipeRow, $openSwipeRow)
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }

@@ -20,6 +20,9 @@ Add confirmed decisions here, newest first. When an entry is older than 14 days,
 ### 2026-12-05 · Put X monitoring in Proactive on iPhone
 
 Manage people and topics alongside Proactive findings. Chat and Voice can look up a public X handle and add a specific interest to the same list on request. The list shows delivery and pause state. Monthly read counts and estimated spend sit in their own disclosure.
+### 2026-12-05 · Share one iPhone swipe-to-reveal control
+
+Dan chose a row that slides aside to reveal separate icons and labels. All iPhone row actions use the shared control. Full swipes just reveal the actions. A separate tap invokes the chosen action.
 
 ### 2026-12-04 · Share Factory delivery progress across platforms
 

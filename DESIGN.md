@@ -6,6 +6,8 @@ Composition and behaviour. See the [style guide](docs/ui/style-guide.md) for app
 
 Use Watch Up Next for depth. iPhone cards use 16 pt insets, 24 pt continuous corners and the [shared finish](docs/ui/style-guide.md#3-glass-and-surfaces). Card glow supplies the upper-left highlight. Centre controls in their hit targets; space them in the parent, use row surfaces for rows and keep pending buttons in place.
 
+Use the shared swipe row for iPhone row actions. A horizontal drag slides the row aside and reveals individually spaced glass icon buttons with labels underneath. Tap a button to act. A reverse swipe or a tap on the exposed row closes the actions. Keep VoiceOver actions available and vertical scrolling responsive.
+
 ## One living neural background
 
 Use the shared orb and network. Chat, Voice and startup can be more active; other pages stay calm. Skip orbs in forms and sheets. Startup is not listening. Pushed iPhone pages keep left-edge Back and an accessible Back control. The right edge opens the drawer outside Voice results. Keep focus, the last row and the bottom safe area clear.
@@ -39,7 +41,8 @@ Keep one Voice screen without provider or speech settings. Show the real connect
 ## Proactive and notification opening
 
 - On iPhone, open **People and topics on X** from Proactive, directly below Findings. Put Add above the list. A row shows the handle or topic, what to look for, and delivery or pause state. Group post reads and estimated spend under **Monthly X usage**. The editor groups the Person or Topic match in one card and **Inbox only**, **Inbox + phone notification** and the follow switch in another.
-- Findings precede Reviews, which show the next check, last outcome and expandable history. A full left swipe or × moves a finding to Earlier. Show three initially and up to five more per tap. Accent-filled thumbs mark saved feedback: Useful or fewer similar findings; tap the latter again to undo. Web uses Useful/Wrong. Edit My preferences inline and keep the routine under collapsed Advanced. Preserve drafts on conflict; reload saved values and offer Retry.
+- In People and topics on X, label delivery by what happens: **Add to Jarvis inbox** or **Add to inbox and notify me**. Show monthly estimated X spend beside each saved entry.
+- Findings precede Reviews, which show the next check, last outcome and expandable history. Swipe left to reveal Dismiss. Tap Dismiss or × to move a finding to Earlier. Show three initially and up to five more per tap. Accent-filled thumbs mark saved feedback: Useful or fewer similar findings; tap the latter again to undo. Web uses Useful/Wrong. Edit My preferences inline and keep the routine under collapsed Advanced. Preserve drafts on conflict; reload saved values and offer Retry.
 - **A reply push opens existing Chat.** Show one useful preview, not an approval summary. In Chat open the exact committed message without animating away from the target; allow Jump to latest. Watch waits until an active turn, dictation or Voice is idle and keeps the pending target across refresh. Proactive items and approval actions have distinct routes. If the target cannot load, show Chat's retry state, not another message.
 
 ## Watch
