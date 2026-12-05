@@ -28,10 +28,10 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 | --- | --- |
 | Factory delivery progress | After the owner starts a Factory task, follow it on iPhone, Windows, the Lock Screen and Dynamic Island. Verify that only applicable GitHub stages appear, each transition lands once in the originating Chat and sends one push, and the linked PR opens from both apps. The live GitHub App review-event subscription still needs owner verification. |
 | Shared Maps result ([#2157](https://github.com/DanAakesen/jarvis/pull/2157)) | Open a new result in iPhone Jarvis Chat, then check its map and ranked places in the same Windows conversation within five minutes. |
-| People and topics on X | Check iPhone and web show the same saved entry and delivery choice. A real matching post is needed to verify phone delivery. |
-| Pinned notes on Home and Notes | Check equal-height tiles, two-line titles and truncation. Long-press a tile and check Unpin and Delete from both screens. |
+| People and topics on X | On iPhone, open the list from Proactive. Check add, edit, delivery, pause and monthly usage. Ask Jarvis to find a public X handle and add a specific interest. Open Proactive and check the same entry appears without duplicates. Verify phone delivery with a real matching post. |
+| Pinned notes on Home and Notes | Check equal-height tiles, two-line titles and truncation. On Notes, check the gap above Recently opened with one and multiple rows of pins. Long-press a tile and check Unpin and Delete from both screens. |
 | Watch typing and dictation | Dan confirmed one-tap typing and removal of the intermediate screen in build 155. Verify the compact empty row and three-line draft preview on Watch, then edit and send a dictated draft. |
-| Repeated Proactive findings | Verify swipe and × dismiss the same finding, including a previously dismissed Inbox nudge that recurs on a later day. |
+| Swipe actions | On Notes, Tasks, Home, Health lift history, Proactive, Activity and Workspaces, check that a full swipe just reveals options. Tap an action, reverse the swipe, and test vertical scrolling and VoiceOver. For Proactive, verify the revealed Dismiss and × move the same finding to Earlier. |
 | Daily Azure cost report | Verify the push shows subscription spend for the current month and Chat also shows the Jarvis resource-group share. On the first, both totals start with the new month. |
 | False monthly Azure budget alert | Verify the deployed alert uses charges from the named month and fires once at the threshold. |
 | Photos linger in the iPhone composer | Check the photos appear in the outgoing bubble immediately, including on a slow upload. |

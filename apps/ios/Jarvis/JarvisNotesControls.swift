@@ -294,13 +294,11 @@ extension View {
     }
 }
 
-/// A row with the approved swipe: short left swipe pins, long left swipe deletes. On a pinned row (`isPinned`) the
-/// swipe only unpins, however far it goes. Pin and Delete are also named accessibility actions, so nothing depends
-/// on the gesture. The owner confirms deletion; this row only asks.
-struct JarvisPinDeleteSwipeRow<Content: View>: View {
+/// Notes and task rows share the same open, pin and confirmed-delete interactions.
+struct JarvisNoteActionRow<Content: View>: View {
     let title: String
     var accessibilityValue = ""
-    var identifier: String
+    let identifier: String
     let pinTitle: String
     let pinImage: String
     let deleteTitle: String
@@ -312,63 +310,22 @@ struct JarvisPinDeleteSwipeRow<Content: View>: View {
     let onPin: () -> Void
     let onDelete: () -> Void
     @ViewBuilder let content: () -> Content
-    @GestureState private var offset: CGFloat = 0
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    private let pinWidth = CGFloat(JarvisNotesLogic.pinSwipeDistance)
-    private let deleteWidth = CGFloat(JarvisNotesLogic.deleteSwipeDistance)
 
-    private var isDeleting: Bool { !isPinned && -offset >= deleteWidth }
+    private var actions: [JarvisSwipeAction] {
+        let pin = JarvisSwipeAction(id: identifier + ".pin", title: pinTitle, systemImage: pinImage, perform: onPin)
+        if isPinned { return [pin] }
+        return [pin, .init(id: identifier + ".delete", title: deleteTitle, systemImage: "trash",
+                            isDestructive: true, perform: onDelete)]
+    }
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            VStack(spacing: 2) {
-                Image(systemName: isDeleting ? "trash" : pinImage).font(.system(size: 20, weight: .medium))
-                Text(isDeleting ? deleteTitle : pinTitle).font(.caption2.weight(.semibold)).lineLimit(1)
-            }
-            .foregroundStyle(isDeleting ? Color.white : Color.primary)
-            .frame(width: pinWidth)
-            .frame(maxHeight: .infinity)
-            .background(isDeleting ? Color.red : (reduceTransparency ? JarvisDesignTokens.glassSolid : Color.primary.opacity(0.16)))
-            .frame(width: max(0, -offset), alignment: .trailing)
-            .clipped()
-            .accessibilityHidden(true)
-
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { if !isDisabled && offset == 0 { onOpen() } }
-                .offset(x: offset)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(title)
-                .accessibilityValue(accessibilityValue)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { if !isDisabled { onOpen() } }
-                .accessibilityAction(named: Text(pinTitle)) { if !isDisabled { onPin() } }
-                .accessibilityAction(named: Text(deleteTitle)) { if !isDisabled { onDelete() } }
-                .modifier(JarvisOptionalAccessibilityAction(title: extraActionTitle, action: isDisabled ? nil : onExtra))
-                .accessibilityIdentifier(identifier)
-                .disabled(isDisabled)
-        }
-        .frame(maxWidth: .infinity)
-        .clipShape(Rectangle())
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
-                .updating($offset) { value, state, _ in
-                    guard !isDisabled, abs(value.translation.width) > abs(value.translation.height) else {
-                        state = 0
-                        return
-                    }
-                    state = min(0, max(isPinned ? -pinWidth : -deleteWidth, value.translation.width))
-                }
-                .onEnded { value in
-                    guard !isDisabled, abs(value.translation.width) > abs(value.translation.height) else { return }
-                    switch JarvisNotesLogic.swipeAction(distance: Double(-value.translation.width), allowsDelete: !isPinned) {
-                    case .delete: onDelete()
-                    case .pin: onPin()
-                    case .none: break
-                    }
-                }
-        )
+        JarvisRowButton(identifier: identifier, action: onOpen, content: content)
+            .accessibilityLabel(title)
+            .accessibilityValue(accessibilityValue)
+            .modifier(JarvisOptionalAccessibilityAction(title: isPinned ? deleteTitle : nil, action: isDisabled ? nil : onDelete))
+            .modifier(JarvisOptionalAccessibilityAction(title: extraActionTitle, action: isDisabled ? nil : onExtra))
+            .disabled(isDisabled)
+            .jarvisSwipeRow(trailing: actions, isEnabled: !isDisabled)
     }
 }
 

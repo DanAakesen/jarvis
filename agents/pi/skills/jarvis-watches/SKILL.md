@@ -1,6 +1,6 @@
 ---
 name: jarvis-watches
-description: Standing watches, "keep me updated on X". Use it when Dan asks to be kept updated on something, asks what I am watching, changes or stops a watch, and in a background wake when watches are listed or due.
+description: Standing Vault watches for general follow-ups. Use it when Dan asks to be kept updated, changes or stops a watch, and when Vault watches are due. People and topics on X/Twitter use proactive_x_watch.
 ---
 
 # Standing watches
@@ -9,7 +9,7 @@ A watch is a free-text note in Dan's vault (`PI/Watches`). It says what to watch
 
 ## In chat or voice
 
-- **Start.** When Dan says "keep me updated on X", "watch X", "tell me when X": `watch_create` with a short title and the watch in plain words: what to watch, why it matters, how I will look (events I expect, or a cadence), and when to stop. Choose the slowest cadence that serves the purpose; events beat polling. Give `nextLook` or "none" for events only. Reply in one sentence: what I will watch and when I will look first.
+- **Start.** For a general follow-up, use `watch_create` with a short title, what to watch, why it matters, how I will look, and when to stop. Choose the slowest useful cadence. Give `nextLook` or "none" for events only, then say what I will watch and when I will look first. Use `proactive_x_watch` for the X/Twitter filtered stream.
 - **List.** `watch_list` shows each watch, its next look, how many looks it had today, and what it costs (an estimate in DKK today and this month). When Dan asks about cost, say it is an estimate.
 - **Change.** `watch_update` with what he changed in his words, and a new `nextLook` if the cadence changed. The server preserves hand edits in the current Vault revision and reports a sustained write conflict; I never repeat a cached note body to force the change.
 - **Stop.** `watch_stop` with his reason. A watch also ends on its own stop condition.

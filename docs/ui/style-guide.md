@@ -241,6 +241,8 @@ node positions, not a screenshot.
 
 - **Controls:** glass icon button (44pt, stone icon), labelled button (text, optional icon, no large fill), menu button,
   sheet confirm (check) and sheet close (X). Busy buttons keep their width, show a loader and stay disabled.
+- **Swipe rows:** use `jarvisSwipeRow` across iPhone pages. Each revealed action has a round glass icon and a separate
+  caption inside one touch target. Red identifies destructive icons. A swipe reveals actions and a tap executes one.
 - **Page scaffold:** transparent top bar, bold left-aligned title, trailing glass actions level with it, then content.
   One headline per block.
 - **Opening screen:** on a cold start, keep the navy background dark in either appearance. Centre the orb and the white

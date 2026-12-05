@@ -258,6 +258,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'settings', en: 'set Jarvis to away mode', da: 'sæt Jarvis i fraværstilstand', tools: ['set_presence_mode', 'set_away_mode'] },
   { intent: 'inbox', en: 'put this with my loose ends', da: 'læg det her i mine løse ender', tools: ['inbox_capture'] },
   { intent: 'proactive', en: 'that finding was not useful', da: 'den observation var ikke nyttig', tools: ['proactive_item_feedback', 'proactive_recent_items', 'proactive_preferences'] },
+  { intent: 'proactive', en: 'Find the company on X and follow their product launches', da: 'Find virksomheden på X og følg deres produktlanceringer', tools: ['proactive_x_watch'] },
   { intent: 'workspace', en: 'rename the browser routine', da: 'omdøb browserrutinen', tools: ['task_routines', 'task_recipes'] },
 ];
 

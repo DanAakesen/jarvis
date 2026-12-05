@@ -7,6 +7,7 @@ import SwiftUI
 /// HIG: Disclosure controls, Segmented controls, Sheets, Loading, Notifications. API: Task, ScenePhase, ProgressView.
 struct JarvisProactiveArea: View {
     let client: JarvisProactiveClient?
+    let settingsClient: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
     /// Turns a suggestion into a task through the Notes client; the backend has no proactive route for it.
@@ -57,6 +58,7 @@ struct JarvisProactiveArea: View {
     @State private var checkingNow = false
     @State private var checkMessage: CheckMessage?
     @State private var reloadToken = 0
+    @State private var showsXWatches = false
 
     private var now: Date { fixedNow ?? Date() }
     private var loadedStatus: JarvisProactiveStatus? {
@@ -106,6 +108,9 @@ struct JarvisProactiveArea: View {
         }
         .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
+        .navigationDestination(isPresented: $showsXWatches) {
+            JarvisXWatchView(client: settingsClient, language: language)
+        }
         .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) { await poll() }
         .task(id: tab) { await loadEarlierIfNeeded() }
         .task(id: pendingNotificationID) { await openNotification() }
@@ -259,6 +264,11 @@ struct JarvisProactiveArea: View {
                         reloadToken += 1
                     }
                 }
+            }
+            JarvisLabelledButton(title: "People and topics on X", systemImage: "at",
+                trailingSystemImage: "chevron.right", identifier: "proactive.xWatch.open",
+                isFullWidth: true, isLeading: true) {
+                showsXWatches = true
             }
             JarvisProactiveInlineSettings(client: client, language: language, status: loadedStatus,
                 sourceLine: sourceLine, onSaved: { Task { await settingsSaved() } }) {
@@ -543,10 +553,12 @@ struct JarvisProactiveArea: View {
                     .padding(.bottom, 10)
             }
         }
+        .jarvisSwipeRow(trailing: actionable ? [
+            .init(id: "proactive.swipe.dismiss.\(item.id)", title: text(.proactiveDismiss), systemImage: "xmark") {
+                Task { await perform(.dismiss, on: item) }
+            },
+        ] : [], isEnabled: !busyIDs.contains(item.id))
         .jarvisListRow()
-        .jarvisSwipeToDismiss(label: text(.proactiveDismiss), isEnabled: actionable && !busyIDs.contains(item.id)) {
-            Task { await perform(.dismiss, on: item) }
-        }
     }
 
     private func expanded(_ item: JarvisProactiveItem, actionable: Bool) -> some View {

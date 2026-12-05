@@ -72,6 +72,11 @@ private actor JarvisNotesPreviewTransport: HTTPTransport {
 
     init(boardTasks: Bool = false) {
 #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--screenshot-notes-state=pinned") {
+            var visit = NotePreferenceChange(.visit, path: "welcome.md")
+            visit.openedAt = timestamp
+            preferences.apply(visit)
+        }
         if ProcessInfo.processInfo.arguments.contains("--ui-test-large-notes") {
             // Synthetic inventory: exercise a real, growing library without owner data or network writes.
             notes += (0..<1_000).map { index in

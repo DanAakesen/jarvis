@@ -44,6 +44,9 @@ export async function applySettingsPatch(
   value: unknown,
   signal: AbortSignal,
 ) {
+  if (isObject(value) && Object.hasOwn(value, 'xWatchlist')) {
+    throw new ToolRefusal('Use proactive_x_watch to add people or topics on X.');
+  }
   const store = request.server.settingsStore;
   if (!store) throw new ToolRefusal('Settings are unavailable.');
   const catalogue = await request.server.modelCatalogue.read();

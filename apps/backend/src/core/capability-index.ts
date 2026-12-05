@@ -53,8 +53,8 @@ const categories: readonly Category[] = [
       'set_presence_mode', 'set_away_mode', 'set_jarvis_model', 'manage_model_deployment', 'manage_foundry_agent', 'renew_credential',
       'read_backend_logs'),
     examples: ['get_settings', 'set_presence_mode', 'get_system_health', 'get_usage'] },
-  { label: 'Proactive findings', matches: prefix('proactive_'),
-    examples: ['proactive_recent_items', 'proactive_item_feedback', 'proactive_preferences'] },
+  { label: 'Proactive findings and X', matches: prefix('proactive_'),
+    examples: ['proactive_recent_items', 'proactive_x_watch', 'proactive_item_feedback'] },
 ];
 
 function examplesFor(category: Category, tools: readonly RegisteredTool[], count: number): string[] {

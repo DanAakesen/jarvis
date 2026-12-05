@@ -126,6 +126,10 @@ enum JarvisFixtureScenario {
               "homeBrief": {"instruction": "Synthetic grounded Home brief instruction", "maxVisibleLines": 3},
               "identity": {"description": "Synthetic assistant identity"},
               "presentation": {"showWork": true},
+              "xWatchlist": {"watches": [
+                {"id": "sample-person", "handle": "fixture_lab", "interest": "Battery recall notices", "delivery": "push", "enabled": true},
+                {"id": "sample-topic", "handle": null, "interest": "Local rail service closures", "delivery": "inbox", "enabled": false}
+              ]},
               "voice": {"minimizeWindowsOnVoiceStart": false},
               "research": {"depth": "standard", "maxSources": 5},
               "jarvis": {"model": "fixture-model", "reasoning": "medium"},

@@ -114,6 +114,7 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case dismissing = "chat.dismissing"
     case dismissLabel = "chat.dismissLabel"
     case clearAll = "chat.clearAll"
+    case clearGroup = "chat.clearGroup"
     case clearGroupLabel = "chat.clearGroupLabel"
     case groupMore = "chat.groupMore"
     case backgroundTaskDismissed = "chat.backgroundTaskDismissed"

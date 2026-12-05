@@ -108,6 +108,16 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'vision budget', arguments: { settings: { global: { visionDailyBudgetUsd: 2 } } } },
       { label: 'personality', arguments: { settings: { personality: { tone: 'warm', responseStyle: 'balanced' } } } },
     ],
+    proactive_x_watch: [
+      { label: 'list watched people and topics', arguments: { operation: 'list' },
+        check: (result) => expectList(result, 'watches') },
+      { label: 'add a verified handle with push delivery',
+        arguments: { operation: 'add', kind: 'person', handle: '@example', interest: 'Codex release dates', delivery: 'push' },
+        check: (result) => expectFields(result, { status: 'saved' }) },
+      { label: 'add a topic to Inbox',
+        arguments: { operation: 'add', kind: 'topic', interest: 'Local train service closures' },
+        check: (result) => expectFields(result, { status: 'saved' }) },
+    ],
     set_jarvis_model: [
       { label: 'another chat model', arguments: { model: 'gpt-6-luna' }, check: (result) => expectFields(result, { model: 'gpt-6-luna' }) },
       { label: 'reasoning only', arguments: { reasoning: 'low' }, check: (result) => expectFields(result, { reasoning: 'low' }) },
