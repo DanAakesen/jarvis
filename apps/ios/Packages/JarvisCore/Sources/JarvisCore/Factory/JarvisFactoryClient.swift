@@ -145,6 +145,88 @@ public final class JarvisFactoryClient: Sendable {
         return detail
     }
 
+    public func deliveryStatus(taskId: String) async throws -> FactoryDeliverySummary {
+        guard isValidFactoryID(taskId) else { throw JarvisFactoryClientError.invalidRequest }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["factory", "tasks", taskId, "status"], idempotent: true
+        )
+        guard response.statusCode == 200,
+              response.body.count <= Self.maximumResponseBytes,
+              let status = try? JSONDecoder().decode(FactoryDeliverySummary.self, from: response.body),
+              status.taskId == taskId else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        let stages = status.flowStages ?? []
+        let stageIDs = Set(stages.map(\.id))
+        let validHeadSHA = status.pullRequest?.headSha.map {
+            $0.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil
+        } ?? true
+        let stageIDAllowlist: Set<String> = ["queued", "working", "pull_request", "checks", "review", "merge_queue", "merged"]
+        guard stages.count <= 7,
+              stages.count == stageIDs.count,
+              stages.allSatisfy({
+                  stageIDAllowlist.contains($0.id) &&
+                      ["complete", "current", "pending", "blocked", "unknown"].contains($0.state) &&
+                      !$0.label.isEmpty && $0.label.count <= 80 &&
+                      ($0.detail?.count ?? 0) <= 2_000 && ($0.url?.count ?? 0) <= 2_048
+              }),
+              (status.pullRequest?.checkRuns.count ?? 0) <= 100,
+              (status.pullRequest?.checkRuns.allSatisfy({ !$0.name.isEmpty && $0.name.count <= 300 && ($0.runId ?? 1) > 0 }) ?? true),
+              validHeadSHA else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return status
+    }
+
+    /// Fetches review material only after the user opens a corresponding rail detail.
+    public func pullRequestDetails(taskId: String, view: String, runId: Int? = nil) async throws -> String {
+        guard isValidFactoryID(taskId), ["diff", "reviews", "log"].contains(view),
+              (view == "log") == (runId != nil), runId.map({ $0 > 0 }) ?? true else {
+            throw JarvisFactoryClientError.invalidRequest
+        }
+        var query = [URLQueryItem(name: "view", value: view)]
+        if let runId { query.append(URLQueryItem(name: "runId", value: String(runId))) }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get, path: ["factory", "tasks", taskId, "pull-request"],
+            queryItems: query, idempotent: true
+        )
+        guard response.statusCode == 200, response.body.count <= Self.maximumResponseBytes,
+              let value = try? JSONSerialization.jsonObject(with: response.body, options: [.fragmentsAllowed]),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed]
+              ),
+              let text = String(data: data, encoding: .utf8) else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return text
+    }
+
+    public func performDeliveryAction(taskId: String, kind: String, headSha: String, runId: Int? = nil) async throws {
+        guard isValidFactoryID(taskId), ["merge", "rerun"].contains(kind),
+              headSha.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
+              (kind == "rerun") == (runId != nil), runId.map({ $0 > 0 }) ?? true else {
+            throw JarvisFactoryClientError.invalidRequest
+        }
+        struct Action: Encodable {
+            let kind: String
+            let headSha: String
+            let confirmed = true
+            let runId: Int?
+        }
+        let body = try JSONEncoder().encode(Action(kind: kind, headSha: headSha, runId: runId))
+        let response = try await client.performAuthenticatedRequest(
+            method: .post, path: ["factory", "tasks", taskId, "pull-request-actions"],
+            body: body, idempotent: false
+        )
+        guard response.statusCode == 200 else {
+            struct ActionError: Decodable { let error: String }
+            if let message = try? JSONDecoder().decode(ActionError.self, from: response.body) {
+                throw JarvisFactoryClientError.taskConflict(message.error)
+            }
+            throw JarvisFactoryClientError.invalidResponse
+        }
+    }
+
     public func createTask(_ submission: FactoryTaskSubmission) async throws -> FactoryTaskRecord {
         guard submission.isValid else { throw JarvisFactoryClientError.invalidRequest }
         let body = try JSONEncoder().encode(submission)

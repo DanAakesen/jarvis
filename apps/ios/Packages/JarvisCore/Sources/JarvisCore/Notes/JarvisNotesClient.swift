@@ -201,21 +201,6 @@ public struct VaultTaskGroups: Equatable, Sendable {
 public enum JarvisNotesLogic {
     public static let maximumNoteBytes = 256 * 1024
 
-    public enum SwipeAction: Equatable, Sendable {
-        case none, pin, delete
-    }
-
-    public static let pinSwipeDistance = 72.0
-    public static let deleteSwipeDistance = 160.0
-
-    /// A pinned row has one swipe action, unpin, at any length past the short detent: overshooting it must never
-    /// ask to delete the note (`allowsDelete` is false there).
-    public static func swipeAction(distance: Double, allowsDelete: Bool = true) -> SwipeAction {
-        if allowsDelete, distance >= deleteSwipeDistance { return .delete }
-        if distance >= pinSwipeDistance { return .pin }
-        return .none
-    }
-
     public static func notePath(folder: String, title: String) -> String? {
         guard validFolder(folder), !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let decomposed = title.precomposedStringWithCanonicalMapping

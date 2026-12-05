@@ -156,6 +156,8 @@ The [owner Appearance profile](ios/integration-contract.md#shared-appearance-on-
 
 ## Proactive wake and Inbox review
 
+People and topics on X share the global settings store with the iPhone and web editors. The foreground PI tool `proactive_x_watch` appends one specific interest at a time through the existing compare-and-write contract and deduplicates by handle and interest. Public handle discovery uses web research. One filtered X stream consumes the saved entries and applies their delivery choices.
+
 The owner's global X settings drive one direct Filtered Stream. Every person or topic has a relevance description. The backend reconciles the associated X rules, checks matching posts locally and stores relevant posts in the Jarvis inbox. The selected delivery setting can also request a phone notification. X post IDs deduplicate overlapping matches and replays. The existing Tibo reset subscription is the initial entry. [Setup and diagnostics](runbook.md#x-reset-alerts)
 
 After admission, event and sweep wakes get up to six items per enabled source (Vault notes, open tasks and X). Notes adds up to 2,000 characters from Vault `p0.md`. **Show me fewer like this** lowers the priority of similar routine suggestions, not reminders. None triggers a wake.
@@ -236,6 +238,8 @@ flowchart LR
 ### Coding sandbox
 
 Factory runtime sandboxes are not this repository's development environment. Credentials belong to the runner, its managed identity and protected secret storage. See the [runner](../runner/README.md) and [infra map](../infra/README.md) for those boundaries.
+
+Factory delivery uses one owner-scoped snapshot of the worker, linked pull request, current commit checks and target-branch requirements. iPhone, Windows and ActivityKit consume the same ordered stage evidence. Jarvis Work Status uses that evidence in Chat and Voice. Signed GitHub events advance receipts for the original conversation and feed the standard reply push outbox without a new model turn. Merge and rerun validate the current PR head at execution time.
 
 ### Cost
 

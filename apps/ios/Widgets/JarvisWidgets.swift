@@ -38,10 +38,30 @@ struct JarvisFactoryLiveActivityWidget: Widget {
                 Image(systemName: symbol(for: context.state.phase))
                     .accessibilityLabel(context.attributes.title)
             } compactTrailing: {
-                Text(context.state.state)
-                    .font(.caption2)
-                    .lineLimit(1)
-                    .accessibilityLabel(context.state.state)
+                if let stages = context.state.flowStages, !stages.isEmpty {
+                    VStack(spacing: 1) {
+                        HStack(spacing: 2) {
+                            ForEach(stages) { stage in
+                                Capsule()
+                                    .fill(stage.state == "complete" ? JarvisPalette.shared.secondaryColor :
+                                          stage.state == "current" ? JarvisPalette.shared.primaryColor :
+                                          stage.state == "blocked" ? .red : .white.opacity(0.35))
+                                    .frame(width: 3, height: 3)
+                            }
+                        }
+                        if context.state.phase == "running", let startedAt = context.attributes.startedAt {
+                            Text(startedAt, style: .timer)
+                                .font(.system(size: 8, weight: .medium, design: .rounded))
+                                .monospacedDigit()
+                        }
+                    }
+                    .accessibilityLabel(stages.map { "\($0.label): \($0.state)" }.joined(separator: ", "))
+                } else {
+                    Text(context.state.state)
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .accessibilityLabel(context.state.state)
+                }
             } minimal: {
                 Image(systemName: symbol(for: context.state.phase))
                     .accessibilityLabel("\(context.attributes.title), \(context.state.state)")
@@ -77,6 +97,7 @@ private struct LockScreenFactoryTaskActivity: View {
             language: language,
             taskTitle: context.attributes.title,
             phase: context.state.phase,
+            flowStages: context.state.flowStages,
             isStale: context.isStale,
             accent: accent
         )

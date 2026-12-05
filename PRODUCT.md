@@ -46,9 +46,9 @@ Use GPT-6.2 Sol by default for new coding tasks. Dan can explicitly select GPT-6
 
 Show actual issues, PRs, worker state and releases, and surface what needs Dan's attention. From Chat or Voice, Dan can ask about the project, start work in an identified project, and follow or steer an existing worker. A coding change is not delivered just because a worker stopped: show the real PR/check/release state.
 
-### Usage and Status
+Track delivery from Queued, Coding and PR open through the steps that apply to the pull request’s target branch. Show checks, approval and the merge queue only when supported by repository or PR evidence. Keep stage details and available actions in the task view, reflect progress in Live Activity and notify the originating chat once per verified milestone.
 
-People and topics on X are global settings. Each person needs a handle and a description of what matters. Topics use the description alone. Dan chooses Inbox delivery or Inbox plus a phone notification per entry.
+### Usage and Status
 
 Usage must show the selected period, its source breakdown and any linked Factory work. Make missing counts distinct from zero. Status must show configured Foundry services and the runner as working between uses. Keep a reported failure visible until recovery, show when a status read fails, and retain the check times and maintenance evidence.
 
@@ -79,6 +79,8 @@ Chat and Voice save a clear food label and consumed portion directly on the Cope
 Answer for the current Copenhagen day: kcal logged, kcal left and protein still needed. Show missing targets or incomplete data. Chat and Voice can log or correct food; kcal and optional protein grams add one meal on iPhone. In all three, remaining kcal = resting target + total daily active energy − deficit − logged intake. With unknown meal protein, protein still needed is an upper bound.
 
 ### Proactive
+
+Manage People and topics on X from Proactive on iPhone. Each person needs a handle and a description of what matters. Topics use the description alone. Dan can also ask Jarvis in Chat or Voice to look up a named person's public X handle and add the person or a specific topic to the shared list. Delivery is Inbox only unless Dan selects or asks for a phone notification.
 
 Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. On iPhone, the default-off **Proactive suggestions** switch belongs only in Settings. Preserve edits to My preferences (interests) and Advanced (routine); Vault `p0.md` holds focus. Notes, tasks, configured X and reversible **Show me fewer like this** feedback inform PI after wake admission; none triggers a wake. Report ran, skipped or failed.
 

@@ -427,7 +427,9 @@ export class TaskDispatcher implements TaskController {
       return { kind: 'invalid-transition', reason: `Task is already ${task.state}` };
     }
     const continueWithSteering = command.action === 'steer' && task.latestSessionEndReason === 'idle_expired';
-    if (command.action === 'recover' || continueWithSteering) {
+    const resumeWithRecovery = command.action === 'resume' && task.state === 'NeedsAttention' &&
+      (task.latestSessionEndReason === 'crashed' || task.latestSessionEndReason === 'idle_expired');
+    if (command.action === 'recover' || continueWithSteering || resumeWithRecovery) {
       if (task.state === 'Running' && task.latestSessionEndReason === 'idle_expired') {
         const attention = await this.store.withTaskPolicyLock(taskId, async () => {
           const current = await this.tasks.get(taskId, 1, 0);

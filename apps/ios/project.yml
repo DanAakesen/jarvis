@@ -139,6 +139,7 @@ targets:
       - path: Jarvis/JarvisDesignSystem.swift
       - path: Jarvis/JarvisSurfacePalette.swift
       - path: Jarvis/JarvisControls.swift
+      - path: Jarvis/JarvisSwipeRow.swift
       - path: Jarvis/JarvisLoadingView.swift
     dependencies:
       - package: JarvisCore

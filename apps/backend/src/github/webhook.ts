@@ -7,6 +7,7 @@ import type { WebhookDeliveryStore } from './webhook-delivery.js';
 /** The events this receiver acts on. The GitHub App must subscribe to each one (docs/github-app-manifest.json). */
 export const githubWebhookEvents = [
   'pull_request',
+  'pull_request_review',
   'check_run',
   'workflow_run',
   'deployment_status',
@@ -57,7 +58,8 @@ function repositoryName(payload: unknown): string | undefined {
 }
 
 function invalidatesFactoryBoard(event: string): boolean {
-  return event === 'issues' || event === 'pull_request' || event === 'check_run' || event === 'workflow_run';
+  return event === 'issues' || event === 'pull_request' || event === 'pull_request_review' ||
+    event === 'check_run' || event === 'workflow_run';
 }
 
 export function createGithubWebhookModule(options: WebhookOptions): BackendModule {

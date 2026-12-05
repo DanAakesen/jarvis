@@ -532,7 +532,7 @@ struct JarvisHealthArea: View {
                     ForEach(recent.indices, id: \.self) { index in
                         let lift = recent[index]
                         if let editable = JarvisEditableLift(row: lift) {
-                            JarvisEditableSwipeRow(
+                            JarvisEditableRow(
                                 identifier: "health.lift." + editable.id,
                                 editTitle: "Edit",
                                 deleteTitle: "Delete",

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, SelectField } from "../ui/Controls";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
+import { FactoryDelivery } from "./FactoryDelivery";
 import { FactoryReadStatus, useFactoryRefresh } from "./FactoryReadStatus";
 import { sampleControl, sampleCreate, sampleDetail, samplePolicy, titleCase } from "./factory-data";
 import type { Job, JobDetail, Project } from "./factory-data";
@@ -88,8 +89,8 @@ export function FactoryDetail({account,id}:{account:string|null;id:string}) {
   const task=read.data, actions=task?controls(task):[];
   useEffect(()=>{window.dispatchEvent(new Event("jarvis-factory-visible"));},[task?.id,task?.issueNumber]);
   return <><FactoryReadStatus read={read}/>{task&&<article className="factory-detail factory-material" data-factory-task={task.id} data-focused-issue={task.issueNumber}>
-    <small>{titleCase(task.state)} · {titleCase(task.agent)}{task.issueNumber?" · #"+task.issueNumber:""}</small><h2>{task.title}</h2><p className="factory-request">{task.request}</p>
-    {task.activity&&<p>{task.activity}</p>}<dl>{[["Branch",task.branch],["Pull request",task.pullRequest?"#"+task.pullRequest.number:undefined],["Checks",task.checkConclusion||task.checks],["Attempts",String(task.attemptCount)]].filter(([,v])=>v).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+    <small>{titleCase(task.state)} · {titleCase(task.agent)}{task.issueNumber?" · #"+task.issueNumber:""}</small><h2>{task.title}</h2><FactoryDelivery key={task.id} account={account} id={task.id}/><p className="factory-request">{task.request}</p>
+    {task.activity&&<p>{task.activity}</p>}<dl>{[["Branch",task.branch],["Pull request",task.pullRequest?"#"+task.pullRequest.number:undefined],["Attempts",String(task.attemptCount)]].filter(([,v])=>v).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
     {actions.includes("steer")&&<label>Steer task<textarea className="ui-field" value={message} maxLength={65536} onChange={e=>setMessage(e.target.value)} rows={2}/></label>}
     <div className="factory-tools">{actions.map(action=><Button key={action} variant="quiet" disabled={busy||!!choice||action==="steer"&&!message.trim()} onClick={()=>void run(action,message.trim())}>{titleCase(action)}</Button>)}</div>
     {choice&&<div role="group" aria-label="Confirm action"><p>{choice.explanation}</p><Button onClick={()=>void run(choice.action,choice.message,true)}>Confirm {choice.action}</Button><Button variant="quiet" onClick={()=>setChoice(null)}>Go back</Button></div>}

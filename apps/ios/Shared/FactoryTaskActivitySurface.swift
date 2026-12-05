@@ -9,6 +9,7 @@ struct FactoryTaskActivitySurface: View {
     let language: JarvisAppLanguage
     var taskTitle: String? = nil
     var phase: String? = nil
+    var flowStages: [FactoryFlowStage]? = nil
     var isStale = false
     var accent = JarvisPalette.shared.primaryColor
 
@@ -55,15 +56,56 @@ struct FactoryTaskActivitySurface: View {
                 Text(JarvisFactoryLocalization.string(.liveActivityLocalOnly, language: language))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if isRunning {
-                ProgressView()
-                    .progressViewStyle(.linear)
-                    .tint(accent)
-                    .accessibilityLabel(
-                        JarvisFactoryLocalization.string(.activityProgress, language: language)
-                    )
+            }
+            if let flowStages, !flowStages.isEmpty {
+                FactoryActivityProgressRail(stages: flowStages, accent: accent)
+            } else if !isStale && isRunning {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                        .tint(accent)
+                        .accessibilityLabel(
+                            JarvisFactoryLocalization.string(.activityProgress, language: language)
+                        )
             }
         }
         .padding(16)
+    }
+}
+
+private struct FactoryActivityProgressRail: View {
+    let stages: [FactoryFlowStage]
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 3) {
+                ForEach(stages) { stage in
+                    Capsule()
+                        .fill(color(for: stage.state))
+                        .frame(height: 4)
+                }
+            }
+            HStack(alignment: .top, spacing: 3) {
+                ForEach(stages) { stage in
+                    Text(stage.label)
+                        .font(.system(size: 9, weight: stage.state == "current" ? .semibold : .regular))
+                        .foregroundStyle(stage.state == "current" ? accent : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(stages.map { "\($0.label): \($0.state)" }.joined(separator: ", "))
+    }
+
+    private func color(for state: String) -> Color {
+        switch state {
+        case "complete": JarvisPalette.shared.secondaryColor.opacity(0.85)
+        case "current": accent
+        case "blocked": .red
+        default: Color.secondary.opacity(0.35)
+        }
     }
 }

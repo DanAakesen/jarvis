@@ -383,6 +383,40 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
     let history: Data
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.method == .get, request.url.path == "/api/factory/tasks/21/status" {
+            let scenario = Data(#"{"version":1,"interactions":[\#(deliveryStatusResponse)]}"#.utf8)
+            return try await FixtureTransport(scenario: scenario).send(request)
+        }
+        if request.method == .get, request.url.path == "/api/factory/tasks/21/pull-request" {
+            var query: [String: String] = [:]
+            for item in URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? [] {
+                guard let value = item.value, query[item.name] == nil else {
+                    throw FixtureTransportError.requestMismatch
+                }
+                query[item.name] = value
+            }
+            let body: [String: Any]
+            switch query["view"] {
+            case "diff": body = ["pullRequest": 19, "files": [["path": "README.md", "additions": 2, "deletions": 1, "patch": "Synthetic fixture diff"]]]
+            case "reviews": body = ["pullRequest": 19, "reviews": [["author": "fixture-reviewer", "state": "COMMENTED", "body": "Synthetic review evidence"]]]
+            case "log": body = ["runId": query["runId"] ?? "0", "jobs": [["name": "Synthetic iOS checks", "steps": ["Checkout", "Build"]]]]
+            default: throw FixtureTransportError.requestMismatch
+            }
+            let interaction: [String: Any] = [
+                "method": "GET", "path": request.url.path, "query": query,
+                "response": ["statusCode": 200, "body": body],
+            ]
+            let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
+            return try await FixtureTransport(scenario: scenario).send(request)
+        }
+        if request.method == .post, request.url.path == "/api/factory/tasks/21/pull-request-actions" {
+            let interaction: [String: Any] = [
+                "method": "POST", "path": request.url.path,
+                "response": ["statusCode": 200, "body": ["status": "accepted"]],
+            ]
+            let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
+            return try await FixtureTransport(scenario: scenario).send(request)
+        }
         if request.url.path == "/api/factory/tasks/21" {
             guard let scenario = try JSONSerialization.jsonObject(with: history) as? [String: Any],
                   let interactions = scenario["interactions"] as? [[String: Any]] else {
@@ -408,6 +442,34 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
             return try await FixtureTransport(scenario: page).send(request)
         }
         return try await base.send(request)
+    }
+
+    private var deliveryStatusResponse: String {
+        #"""
+        {
+          "method":"GET","path":"/api/factory/tasks/21/status",
+          "response":{"statusCode":200,"body":{
+            "taskId":"21","flowStep":"review","projectName":"Example project",
+            "flowStages":[
+              {"id":"queued","label":"Queued","state":"complete"},
+              {"id":"working","label":"Working","state":"complete"},
+              {"id":"pull_request","label":"Pull request","state":"complete","url":"https://github.com/example/example/pull/19"},
+              {"id":"checks","label":"Checks","state":"complete","detail":"All required checks passed."},
+              {"id":"review","label":"Review","state":"current","detail":"The worker is verifying the review outcome."},
+              {"id":"merge_queue","label":"Merge queue","state":"pending"},
+              {"id":"merged","label":"Merged","state":"pending"}
+            ],
+            "workerState":"Running","headline":"Review changes",
+            "explanation":"CI passed. Jarvis is still verifying that the worker finished.",
+            "checkedAt":"2026-10-30T09:15:00Z","baseBranch":"main","rulesVerified":true,
+            "pullRequest":{"number":19,"url":"https://github.com/example/example/pull/19","state":"open",
+              "headSha":"abcdef0123456789abcdef0123456789abcdef01","checks":"passed","checkRuns":[
+                {"name":"Synthetic iOS checks","state":"passed","conclusion":"success","url":null,"runId":52}
+              ]},
+            "deployment":null,"canMerge":false,"canRerun":false
+          }}
+        }
+        """#
     }
 
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {

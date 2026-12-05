@@ -655,7 +655,7 @@ struct JarvisNotesArea: View {
         refreshVersion += 1
     }
 
-    /// A swipe or menu asks to delete: read the note's current version first, then wait for the owner's confirmation.
+    /// Delete reads the note's current version first, then waits for the owner's confirmation.
     func requestDeleteNote(path: String, title: String) async {
         guard let client, !openingNotePaths.contains(path) else { return }
         openingNotePaths.insert(path)

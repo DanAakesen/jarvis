@@ -45,6 +45,19 @@ export function workspaceRequest(operation, input={}) {
     case "factoryBoard": return {method:"GET",path:query("/factory/board",{project:factoryId(input.project)},["project"])};
     case "factoryTasks": return {method:"GET",path:query("/factory/tasks",{...input,projectId:factoryId(input.projectId)},["projectId","agent","state","offset","limit"])};
     case "factoryTask": return {method:"GET",path:query("/factory/tasks/"+factoryId(input.id),input,["eventLimit","eventOffset"])};
+    case "factoryTaskStatus": return {method:"GET",path:"/factory/tasks/"+factoryId(input.id)+"/status"};
+    case "factoryPullRequest": {
+      const view=input.view;
+      if(!["diff","reviews","log"].includes(view))throw new Error("Unknown pull request view.");
+      const params={view,...(input.runId!==undefined?{runId:input.runId}:{})};
+      if(view==="log"&&(!Number.isSafeInteger(input.runId)||input.runId<1))throw new Error("Invalid workflow run.");
+      return {method:"GET",path:query("/factory/tasks/"+factoryId(input.id)+"/pull-request",params,["view","runId"])};
+    }
+    case "factoryPullRequestAction": {
+      const {id,kind,headSha,confirmed,runId}=input;
+      if(!["merge","rerun"].includes(kind)||typeof headSha!=="string"||!/^[a-f0-9]{40}$/.test(headSha)||confirmed!==true||kind==="rerun"&&(!Number.isSafeInteger(runId)||runId<1))throw new Error("Confirm the action against the current pull request head.");
+      return {method:"POST",path:"/factory/tasks/"+factoryId(id)+"/pull-request-actions",body:{kind,headSha,confirmed,...(kind==="rerun"?{runId}:{})}};
+    }
     case "factoryReleases": return {method:"GET",path:"/factory/projects/"+factoryId(input.projectId)+"/releases"};
     case "createFactoryTask": {
       factoryId(input.projectId);

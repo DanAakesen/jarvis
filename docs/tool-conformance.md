@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 170 |
-| Visible to chat and voice | 156 |
+| Registered tools | 171 |
+| Visible to chat and voice | 157 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
-| Static contract ok | 170 |
-| Discoverable, top 3 | 164 |
+| Static contract ok | 171 |
+| Discoverable, top 3 | 165 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 162 |
+| Callable: ok | 163 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -184,6 +184,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `proactive_message_feedback` | pi | chat and voice | action | ok | "that message was useful" (en, #1) | ok | 52 |  |
 | `proactive_preferences` | notes | chat and voice | unclassified | ok | "Read current proactive preferences or capability-backed help, or chan…" (derived, #1) | ok (8 calls) | 152 |  |
 | `proactive_recent_items` | notes | chat and voice | read | ok | "that finding was not useful" (en, #3) | ok (2 calls) | 49 |  |
+| `proactive_x_watch` | core | chat and voice | unclassified | ok | "Find the company on X and follow their product launches" (en, #1) | ok (3 calls) | 140 |  |
 | `read_backend_logs` | core | chat and voice | read | ok | "why did you fail yesterday" (en, #1) | ok (2 calls) | 205 |  |
 | `read_html_view` | workspace | chat and voice | unclassified | ok | "Read an existing HTML report or app by artifactId or workspace viewId…" (derived, #1) | ok (3 calls) | 84 |  |
 | `read_window` | core | chat and voice | unclassified | ok | "Read a workspace window by viewId from the latest snapshot" (derived, #1) | ok (2 calls) | 37 |  |
@@ -194,7 +195,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `repo_read` | factory | chat and voice | unclassified | ok | "read repository file" (en, #2) | ok (2 calls) | 125 |  |
 | `repo_search` | factory | chat and voice | unclassified | ok | "Search code in one repository and return up to 20 matching line snipp…" (derived, #1) | ok (3 calls) | 172 |  |
 | `research` | workspace | chat and voice | action | ok | "research the best noise cancelling headphones" (en, #1) | ok (2 calls) | 60 |  |
-| `resume_task` | factory | chat and voice | action | ok | "Resume a Software Factory task when its lifecycle state permits" (derived, #1) | ok | 39 |  |
+| `resume_task` | factory | chat and voice | action | ok | "Continue an existing Software Factory task" (derived, #3) | ok | 39 |  |
 | `retry_job` | workspace | chat and voice | action | ok | "try the research again" (en, #3) | ok | 50 |  |
 | `retry_task` | factory | chat and voice | action | ok | "Retry an eligible task that failed before sandbox work began" (derived, #1) | ok | 39 |  |
 | `set_away_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #1) | ok (2 calls) | 32 |  |
