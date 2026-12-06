@@ -1264,7 +1264,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
         throw new RangeError('Vault path search bounds are invalid');
       }
       const request = databaseReadRequest(pool)
-        .input('pathHash', sql.Binary(32), pathHash(path))
+        .input('pathHash', sql.VarBinary(32), pathHash(path))
         .input('take', sql.Int, limit);
       const result = await execute(request, signal, () => request.query<{
         path: string; heading: string; content: string;

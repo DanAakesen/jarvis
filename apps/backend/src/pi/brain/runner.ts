@@ -65,6 +65,10 @@ export interface BrainOptions {
   readonly readDigestLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
   readonly readDigestRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
   readonly readOwnerContext?: () => Promise<string>;
+  readonly readMorningProfileSeed?: (
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+    signal: AbortSignal,
+  ) => Promise<string>;
   readonly runReflection?: (context: {
     at: Date;
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>;
@@ -582,8 +586,12 @@ export function createBrain(options: BrainOptions) {
       ? bounded(options.piStore.recentMorningCheckIns(options.owner, current,
         AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => undefined)
       : undefined;
-    const [context, nearbyChanges, recentMorning] = await Promise.all([
-      wakeSources(settings, current, signal), digestSections(folded, settings, signal), previousCheckIns,
+    const profileSeed = morningCheckIn && options.readMorningProfileSeed
+      ? bounded(options.readMorningProfileSeed(settings,
+        AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => '')
+      : undefined;
+    const [context, nearbyChanges, recentMorning, seed] = await Promise.all([
+      wakeSources(settings, current, signal), digestSections(folded, settings, signal), previousCheckIns, profileSeed,
     ]);
     const morningHistory = morningCheckIn
       ? recentMorning === undefined
@@ -603,7 +611,7 @@ export function createBrain(options: BrainOptions) {
         now: current,
         timeZone: options.timeZone,
         events: folded,
-        sections: [...extra.sections, ...context, ...nearbyChanges, ...morningHistory],
+        sections: [...extra.sections, ...context, ...nearbyChanges, ...morningHistory, ...(seed ? [seed] : [])],
         brainInstructions: claim.run.slot?.endsWith('T07:00')
           ? [settings.brainInstructions, morningRitualInstruction].filter(Boolean).join('\n')
           : settings.brainInstructions,
