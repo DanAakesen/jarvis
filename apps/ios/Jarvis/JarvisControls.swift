@@ -1,6 +1,81 @@
 import JarvisCore
 import SwiftUI
 
+enum JarvisSpacingRole {
+    case xxSmall, xSmall, compact, small, medium, large, xLarge, xxLarge, xxxLarge, listRowVertical
+
+    func resolve(_ spacing: JarvisSwiftUITheme.Spacing) -> CGFloat {
+        switch self {
+        case .xxSmall: spacing.xxSmall
+        case .xSmall: spacing.xSmall
+        case .compact: spacing.compact
+        case .small: spacing.small
+        case .medium: spacing.medium
+        case .large: spacing.large
+        case .xLarge: spacing.xLarge
+        case .xxLarge: spacing.xxLarge
+        case .xxxLarge: spacing.xxxLarge
+        case .listRowVertical: spacing.listRowVertical
+        }
+    }
+}
+
+struct JarvisThemeVStack<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
+    let alignment: HorizontalAlignment
+    let spacing: JarvisSpacingRole?
+    let content: Content
+
+    init(alignment: HorizontalAlignment = .center, spacing: JarvisSpacingRole? = nil,
+         @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: alignment, spacing: spacing.map { $0.resolve(theme.spacing) }) { content }
+    }
+}
+
+struct JarvisThemeHStack<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
+    let alignment: VerticalAlignment
+    let spacing: JarvisSpacingRole?
+    let content: Content
+
+    init(alignment: VerticalAlignment = .center, spacing: JarvisSpacingRole? = nil,
+         @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(alignment: alignment, spacing: spacing.map { $0.resolve(theme.spacing) }) { content }
+    }
+}
+
+private struct JarvisThemePadding: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
+    let edges: Edge.Set
+    let role: JarvisSpacingRole
+
+    func body(content: Content) -> some View {
+        content.padding(edges, role.resolve(theme.spacing))
+    }
+}
+
+extension View {
+    func jarvisPadding(_ role: JarvisSpacingRole) -> some View {
+        modifier(JarvisThemePadding(edges: .all, role: role))
+    }
+
+    func jarvisPadding(_ edges: Edge.Set, _ role: JarvisSpacingRole) -> some View {
+        modifier(JarvisThemePadding(edges: edges, role: role))
+    }
+}
+
 /// The shared control layer. Screens use these instead of building their own button chrome:
 /// icon-only, SF Symbols, 44 pt hit targets and the system glass or prominent styles.
 /// HIG: Buttons, Toolbars, Sheets, Toggles, Pickers. API: ButtonStyle.glass, ToolbarContent, Label, LabelStyle.iconOnly.
@@ -12,6 +87,7 @@ struct JarvisGlassBackground: ViewModifier {
     var isCircle = false
     var isInteractive = false
     @Environment(\.jarvisCardRole) private var cardRole
+    @Environment(\.jarvisTheme) private var theme
     var customShape: AnyShape?
     private var surfaceTint: Color? {
         if let tint { return tint }
@@ -22,7 +98,14 @@ struct JarvisGlassBackground: ViewModifier {
     }
 
     private var shape: AnyShape {
-        if let customShape { customShape } else if isCircle { AnyShape(Circle()) } else if let cornerRadius { AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)) } else { AnyShape(Capsule()) }
+        if let customShape { return customShape }
+        if isCircle { return AnyShape(Circle()) }
+        if let cornerRadius {
+            let baseline = JarvisSwiftUITheme.baseline.radius.surface
+            let scale = baseline > 0 ? theme.radius.surface / baseline : 1
+            return AnyShape(RoundedRectangle(cornerRadius: cornerRadius * scale, style: .continuous))
+        }
+        return AnyShape(Capsule())
     }
 
     func body(content: Content) -> some View {
@@ -126,6 +209,7 @@ enum JarvisRimState {
 /// API: ShapeStyle.strokeBorder, AngularGradient, TimelineView, Animation.easeInOut.
 struct JarvisRim: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     let cornerRadius: CGFloat
     let state: JarvisRimState
     let isAnimated: Bool
@@ -133,7 +217,7 @@ struct JarvisRim: ViewModifier {
     @State private var clock = RimClock()
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: cornerRadius, style: .continuous) }
-    private var isStatic: Bool { reduceMotion || !isAnimated }
+    private var isStatic: Bool { reduceMotion || !isAnimated || theme.motion.scale == 0 }
 
     func body(content: Content) -> some View {
         content.overlay {
@@ -143,7 +227,7 @@ struct JarvisRim: ViewModifier {
                 } else {
                     TimelineView(.animation(minimumInterval: 1.0 / 15)) { timeline in
                         ZStack {
-                            rim(angle: clock.advance(to: timeline.date, lap: state.lap))
+                            rim(angle: clock.advance(to: timeline.date, lap: state.lap / theme.motion.scale))
                             ripple(at: timeline.date)
                         }
                     }
@@ -193,10 +277,16 @@ struct JarvisRim: ViewModifier {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(Double.random(in: 2.5...7)))
             let duration = Double.random(in: 1.2...2.6)
-            withAnimation(.easeInOut(duration: duration)) { pulse = 1 - Double.random(in: state.pulseDepth) }
-            try? await Task.sleep(for: .seconds(duration))
-            withAnimation(.easeInOut(duration: duration)) { pulse = 1 }
-            try? await Task.sleep(for: .seconds(duration))
+            guard let scaledDuration = theme.motion.duration(duration, reduceMotion: reduceMotion) else {
+                pulse = 1
+                return
+            }
+            JarvisMotion.animate(.easeInOut(duration: duration), profileScale: theme.motion.scale,
+                                 reduceMotion: reduceMotion) { pulse = 1 - Double.random(in: state.pulseDepth) }
+            try? await Task.sleep(for: .seconds(scaledDuration))
+            JarvisMotion.animate(.easeInOut(duration: duration), profileScale: theme.motion.scale,
+                                 reduceMotion: reduceMotion) { pulse = 1 }
+            try? await Task.sleep(for: .seconds(scaledDuration))
         }
     }
 }
@@ -223,9 +313,10 @@ struct JarvisShimmer: ViewModifier {
     let isActive: Bool
     let duration: TimeInterval
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
 
     func body(content: Content) -> some View {
-        if isActive && !reduceMotion {
+        if isActive, let duration = theme.motion.duration(duration, reduceMotion: reduceMotion) {
             TimelineView(.animation(minimumInterval: 1.0 / 30)) { frame in
                 let fraction = frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: duration) / duration
                 let x = CGFloat(fraction) * 2 - 0.5
@@ -259,6 +350,7 @@ extension View {
 /// Optional busy state, count badge, selected state, tint, short text glyph and compact photo-removal chrome.
 /// HIG: Buttons, Toolbars, Materials. API: ButtonStyle.glass, ButtonBorderShape.circle.
 struct JarvisIconButton: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var systemImage: String?
     var identifier: String
@@ -276,13 +368,13 @@ struct JarvisIconButton: View {
     var body: some View {
         Button(action: action) {
             if isCompact {
-                Image(systemName: systemImage ?? "xmark")
+                JarvisIcon(systemName: systemImage ?? JarvisIconName.xmark.rawValue)
                     .font(.system(size: JarvisDesignTokens.photoRemoveGlyphSize, weight: .regular))
                     .foregroundStyle(tint ?? JarvisDesignTokens.controlInk)
                     .opacity(isDisabled ? 0.4 : 1)
                     .frame(width: JarvisDesignTokens.photoRemoveDiameter, height: JarvisDesignTokens.photoRemoveDiameter)
                     .jarvisGlassCircle()
-                    .padding(2)
+                    .padding(theme.spacing.xxSmall)
                     .frame(
                         width: JarvisDesignTokens.chatMinimumTapTarget,
                         height: JarvisDesignTokens.chatMinimumTapTarget,
@@ -321,7 +413,7 @@ struct JarvisCheckButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+            JarvisIcon(isChecked ? .checkmarkCircleFill : .circle)
                 .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize))
                 .foregroundStyle(tint)
                 .opacity(isWorking ? 0.5 : 1)
@@ -422,7 +514,7 @@ private struct JarvisLabelledContent: View {
             if let subtitle {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(subtitle).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
                 }
             } else {
                 Text(title).font(isCompact ? .footnote.weight(.semibold) : .body.weight(.semibold)).lineLimit(1)
@@ -529,6 +621,7 @@ struct JarvisEditableRow<Content: View>: View {
 
 /// A horizontally browsable action tile. Surface and geometry belong to the control layer.
 struct JarvisContentTileButton<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     let identifier: String
     let width: CGFloat
     let action: () -> Void
@@ -539,8 +632,8 @@ struct JarvisContentTileButton<Content: View>: View {
             content()
                 .frame(width: width, alignment: .leading)
                 .padding(JarvisDesignTokens.labelledHorizontalPadding)
-                .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-                .foregroundStyle(.primary)
+                .jarvisGlassSurface(cornerRadius: theme.radius.surface)
+                .foregroundStyle(JarvisTextTone.primary.style)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)
@@ -551,6 +644,7 @@ struct JarvisContentTileButton<Content: View>: View {
 /// share the row equally.
 struct JarvisTileButton: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var subtitle: String?
     let systemImage: String
@@ -575,21 +669,21 @@ struct JarvisTileButton: View {
                     if let subtitle {
                         Text(subtitle)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.vertical, 8)
-            .padding(.leading, 10)
-            .padding(.trailing, 12)
+            .padding(.vertical, theme.spacing.small)
+            .padding(.leading, theme.spacing.listRowVertical)
+            .padding(.trailing, theme.spacing.medium)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
         }
         .buttonStyle(.plain)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+        .jarvisGlassSurface(cornerRadius: theme.radius.surface)
         .accessibilityLabel(subtitle.map { "\(title). \($0)" } ?? title)
         .accessibilityIdentifier(identifier)
     }
@@ -607,18 +701,21 @@ struct JarvisTabItem<Tag: Hashable> {
 private struct JarvisSelectionPressStyle: ButtonStyle {
     var isEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
 
     func makeBody(configuration: Configuration) -> some View {
+        let duration = isEnabled
+            ? theme.motion.duration(JarvisDesignTokens.selectionResponseDuration, reduceMotion: reduceMotion)
+            : nil
+        let animation: Animation? = isEnabled ? .spring(duration: JarvisDesignTokens.selectionResponseDuration,
+                                                        bounce: JarvisDesignTokens.selectionBounce) : nil
         configuration.label
             .scaleEffect(
-                x: isEnabled && configuration.isPressed && !reduceMotion ? JarvisDesignTokens.selectionPressScaleX : 1,
-                y: isEnabled && configuration.isPressed && !reduceMotion ? JarvisDesignTokens.selectionPressScaleY : 1
+                x: isEnabled && configuration.isPressed && duration != nil ? JarvisDesignTokens.selectionPressScaleX : 1,
+                y: isEnabled && configuration.isPressed && duration != nil ? JarvisDesignTokens.selectionPressScaleY : 1
             )
             .brightness(isEnabled && configuration.isPressed ? 0.03 : 0)
-            .animation(reduceMotion || !isEnabled ? nil : .spring(
-                duration: JarvisDesignTokens.selectionResponseDuration,
-                bounce: JarvisDesignTokens.selectionBounce
-            ), value: configuration.isPressed)
+            .jarvisAnimation(animation, value: configuration.isPressed)
     }
 }
 
@@ -653,7 +750,6 @@ private struct JarvisSelectionLens: ViewModifier {
 /// Shared anatomy and motion for equal-width segments, compact ranges and scrolling tabs.
 private struct JarvisSelectionRow<Tag: Hashable>: View {
     enum Layout { case segments, period, scrolling }
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var namespace
     let title: String
     let identifierPrefix: String
@@ -670,6 +766,8 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
     }
 
     var body: some View {
+        let animation = Animation.spring(duration: JarvisDesignTokens.selectionResponseDuration,
+                                         bounce: JarvisDesignTokens.selectionBounce)
         // A glass container composites detached lenses above its children and can
         // refract their labels. Keep the material behind the entire button row.
         Group {
@@ -685,10 +783,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                 choices.jarvisGlassCapsule()
             }
         }
-        .animation(reduceMotion ? nil : .spring(
-            duration: JarvisDesignTokens.selectionResponseDuration,
-            bounce: JarvisDesignTokens.selectionBounce
-        ), value: selection)
+        .jarvisAnimation(animation, value: selection)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
     }
@@ -729,6 +824,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
 
 /// Scrolling alternatives use the same glass lens and press behavior as equal-width segments.
 struct JarvisTabStrip<Tag: Hashable>: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     let identifierPrefix: String
     let items: [JarvisTabItem<Tag>]
@@ -738,7 +834,7 @@ struct JarvisTabStrip<Tag: Hashable>: View {
         ScrollView(.horizontal) {
             JarvisSelectionRow(title: title, identifierPrefix: identifierPrefix,
                                items: items, selection: $selection, layout: .scrolling)
-                .padding(.vertical, 2)
+                .padding(.vertical, theme.spacing.xxSmall)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -780,8 +876,8 @@ struct JarvisSearchField: View {
 
     var body: some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
+            JarvisIcon(.magnifyingGlass)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             TextField(placeholder, text: $text)
                 .textInputAutocapitalization(.never)
@@ -792,9 +888,9 @@ struct JarvisSearchField: View {
             if !text.isEmpty {
                 // Part of the field, not a second glass control: a bare glyph in a 44 pt target at the trailing edge.
                 Button { text = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
+                    JarvisIcon(.xmarkCircleFill)
                         .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
                         .contentShape(Rectangle())
                 }
@@ -875,6 +971,7 @@ struct JarvisTextButton: View {
 /// A small non-interactive status pill: an icon and text on glass, for state the owner must always see, such as
 /// the test chat engine in the Chat header. Meaning comes from the icon and the text, never from colour alone.
 struct JarvisStatusPill: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     let systemImage: String
     var accessibilityTitle: String?
@@ -885,7 +982,7 @@ struct JarvisStatusPill: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(JarvisDesignTokens.secondaryAccent)
             .lineLimit(1)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, theme.spacing.listRowVertical)
             .frame(minHeight: 28)
             .jarvisGlassSurface()
             .accessibilityElement(children: .ignore)
@@ -965,6 +1062,7 @@ struct JarvisShutterButton: View {
 
 /// Icon, short text or progress view with a 44 pt target and an optional count badge.
 private struct JarvisControlGlyph: View {
+    @Environment(\.jarvisTheme) private var theme
     var systemImage: String?
     var text: String?
     let badge: Int
@@ -1000,7 +1098,7 @@ private struct JarvisControlGlyph: View {
                     .font(.system(size: 10, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(JarvisDesignTokens.primaryAccentForeground)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, theme.spacing.xSmall)
                     .frame(minWidth: 18, minHeight: 16)
                     .background(JarvisDesignTokens.primaryAccent, in: Capsule())
                     .offset(x: -2, y: 2)
@@ -1248,7 +1346,6 @@ private struct JarvisComposerGlyph: View {
 /// One Canvas, no per-frame work beyond the level updates it is given.
 struct JarvisWaveform: View {
     let levels: [Float]
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Canvas { context, size in
@@ -1268,7 +1365,7 @@ struct JarvisWaveform: View {
             )
         }
         .frame(height: JarvisDesignTokens.chatMinimumTapTarget)
-        .animation(reduceMotion ? nil : .linear(duration: 0.05), value: levels)
+        .jarvisAnimation(.linear(duration: 0.05), value: levels)
         .accessibilityHidden(true)
     }
 }

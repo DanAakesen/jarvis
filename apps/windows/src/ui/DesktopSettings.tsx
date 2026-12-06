@@ -14,13 +14,16 @@ import { HealthTargets } from "./HealthTargets";
 import "./desktop-settings.css";
 
 const demo:SettingsReport={
-  settings:{identity:{description:"Jarvis is a personal assistant for everyday work."},personality:{tone:"direct",responseStyle:"concise",customInstructions:"",modeInstructions:{present:"",away:"",on_the_move:""}},homeBrief:{instruction:"",maxVisibleLines:3},presentation:{showWork:true},voice:{minimizeWindowsOnVoiceStart:false},research:{depth:"standard",maxSources:6,timeoutSeconds:90},memory:{automaticCapture:true,searchTopK:6,similarityThreshold:0.7,graphTextSimilarityThreshold:0.8},decisions:{provider:"jev"},global:{maxParallelTasks:1,maxCheckAttempts:3,screenShareDailyFrameCap:300,visionDailyBudgetUsd:1,conversationSummaryDailyLimit:24},newProjects:{owner:"",defaultBranch:"main",visibility:"private",templatesRepository:"",defaultAgent:"codex",policy:"deliver_pr",maxParallelTasks:1}},
+  settings:{identity:{description:""},aboutMe:{text:""},personality:{tone:"direct",responseStyle:"concise",customInstructions:"",modeInstructions:{present:"",away:"",on_the_move:""}},homeBrief:{instruction:"",maxVisibleLines:3},presentation:{showWork:true},voice:{minimizeWindowsOnVoiceStart:false},research:{depth:"standard",maxSources:6,timeoutSeconds:90},memory:{automaticCapture:true,searchTopK:6,similarityThreshold:0.7,graphTextSimilarityThreshold:0.8},decisions:{provider:"jev"},global:{maxParallelTasks:1,maxCheckAttempts:3,screenShareDailyFrameCap:300,visionDailyBudgetUsd:1,conversationSummaryDailyLimit:24},newProjects:{owner:"",defaultBranch:"main",visibility:"private",templatesRepository:"",defaultAgent:"codex",policy:"deliver_pr",maxParallelTasks:1}},
   options:{personalityTones:["british_butler","warm","direct","playful"],personalityResponseStyles:["concise","balanced","detailed"],researchDepths:["quick","standard","deep"],decisionProviders:["jev","microsoft"],projectVisibilities:["private","public"],projectAgents:["codex","copilot"],projectPolicies:["deliver_pr","complete_without_deployment"]},credentials:[]
 };
 let preview=structuredClone(demo);
 const previewReport=()=>preview;
 export const previewVoiceMinimises=()=>getPath(preview.settings,"voice.minimizeWindowsOnVoiceStart")===true;
 const valid=(s:SettingsReport)=>!!s?.settings && !!s.options && Array.isArray(s.credentials);
+type ProfileHistoryEntry={field:"soul"|"about_me";revision:number;content:string;changedBy:string;sourceMessageIds:string[];changedAt:string};
+const validProfileHistory=(value:{entries?:unknown}):value is {entries:ProfileHistoryEntry[]}=>Array.isArray(value?.entries)&&value.entries.every(item=>!!item&&typeof item==="object"&&((item as ProfileHistoryEntry).field==="soul"||(item as ProfileHistoryEntry).field==="about_me")&&Number.isInteger((item as ProfileHistoryEntry).revision)&&typeof (item as ProfileHistoryEntry).content==="string"&&typeof (item as ProfileHistoryEntry).changedBy==="string"&&Array.isArray((item as ProfileHistoryEntry).sourceMessageIds)&&(item as ProfileHistoryEntry).sourceMessageIds.every(id=>typeof id==="string")&&typeof (item as ProfileHistoryEntry).changedAt==="string");
+const emptyProfileHistory=()=>({entries:[] as ProfileHistoryEntry[]});
 const optionLabel=(value:string)=>value.replaceAll("_"," ");
 function LocationStatus({settings}:{settings:ObjectTree}){
   const city=getPath(settings,"location.city"),permission=getPath(settings,"location.permission");
@@ -38,9 +41,33 @@ function merged(tree:ObjectTree,changes:ObjectTree):ObjectTree {
   for(const [key,value] of Object.entries(changes))result[key]=value && typeof value==="object" && !Array.isArray(value)?merged((result[key]??{}) as ObjectTree,value):value;
   return result;
 }
+function ProfileHistory({entries,error,busy,onRetry,onRestore}:{
+  entries:ProfileHistoryEntry[];
+  error:string|null;
+  busy:boolean;
+  onRetry:()=>void;
+  onRestore:(entry:ProfileHistoryEntry)=>void;
+}){
+  const newest={soul:0,about_me:0};
+  for(const entry of entries)newest[entry.field]=Math.max(newest[entry.field],entry.revision);
+  const recent=[...entries].sort((a,b)=>Date.parse(b.changedAt)-Date.parse(a.changedAt)).slice(0,20);
+  return <section className="profile-history" aria-labelledby="profile-history-title">
+    <h3 id="profile-history-title">History and undo</h3>
+    {error?<p role="status">{error}<Button variant="quiet" onClick={onRetry}>Retry</Button></p>
+      :recent.length?recent.map(entry=><div className="profile-history-row" key={entry.field+entry.revision}>
+        <span>{entry.field==="soul"?"Soul":"About me"} · revision {entry.revision}
+          <small>{new Date(entry.changedAt).toLocaleString()} · {entry.changedBy.replace("_"," ")}
+            {entry.sourceMessageIds.length?` · Dan messages ${entry.sourceMessageIds.join(", ")}`:""}</small></span>
+        {entry.revision===newest[entry.field]?<span>Current</span>
+          :<Button variant="quiet" disabled={busy} onClick={()=>onRestore(entry)}>Restore</Button>}
+      </div>):<p>Changes to Soul and About me will appear here.</p>}
+  </section>;
+}
+
 export function DesktopSettings({controller,openAppearance}:{controller:AppearanceController;openAppearance:()=>void}) {
   const account=controller.account?.name??null;
   const remote=useWorkspaceRead(account,"settings",{},previewReport,valid);
+  const history=useWorkspaceRead(account,"profileHistory",{},emptyProfileHistory,validProfileHistory);
   const [targetRefresh,setTargetRefresh]=useState(0);
   const [group,setGroup]=useState("Instructions"),[query,setQuery]=useState("");
   useEffect(()=>{
@@ -125,6 +152,17 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
       draft.saved(edits);
     }catch(e){setError(e instanceof Error?e.message:"Could not save your settings.");}finally{setBusy(false);}
   }
+  async function restoreProfile(entry:ProfileHistoryEntry){
+    if(!window.jarvisWindow||busy||dirty)return;
+    setBusy(true);setError("");
+    try{
+      const patch=entry.field==="soul"?{identity:{description:entry.content}}:{aboutMe:{text:entry.content}};
+      const saved=await window.jarvisWindow.workspace<SettingsReport>("saveSettings",patch);
+      if(!valid(saved))throw Error("Refresh to confirm the restored profile.");
+      setReceipt(saved);remote.refresh();history.refresh();
+    }catch(e){setError(e instanceof Error?e.message:"Could not restore that profile revision.");}
+    finally{setBusy(false);}
+  }
   function fieldControl(f:Field){
     const value=edits[f.path]??getPath(report.settings,f.path) as Scalar;
     if(f.kind==="choice"){
@@ -140,6 +178,8 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
       {(remote.error||error)&&<p role="alert">{error||remote.error}</p>}
       {visible==="Location"?<LocationStatus settings={report.settings}/>:visible==="Chart goals"?<ChartGoals/>:visible==="Windows"?<WindowsSettings/>:visible==="Model deployments"?<ModelDeployments account={account}/>:visible==="Saved memories"||visible==="Routines"?<SavedKnowledge key={account+visible} account={account} isRoutine={visible==="Routines"}/>:visible==="Proactive"?<ProactiveSettings key={account} account={account}/>:visible==="Appearance"?<Button onClick={openAppearance}>Open Appearance<ArrowUpRight size={14}/></Button>:health.includes(visible)?<HealthTargets key={account+visible+targetRefresh} draft={controller.drafts[visible===health[0]?"training":"nutrition"]} account={account} training={visible===health[0]}/>:visible==="Account"?<section className="insight-card"><h3>{account??"Preview account"}</h3>{report.credentials.map(c=><div className="insight-pair" key={c.name}><span>{c.name}<small>{c.expiresAt?"Expires "+new Date(c.expiresAt).toLocaleString():""}</small></span><strong>{c.status}</strong>{account&&c.name==="codex-login"&&<Button disabled={busy} onClick={()=>void renew()}>Renew</Button>}</div>)}{account&&<DeviceAccess controller={controller}/>}</section>
       :<form onSubmit={save}><fieldset className="settings-fields" disabled={busy}>{visibleFields.map(fieldControl)}</fieldset>
+        {visible==="Instructions"&&<ProfileHistory entries={history.data?.entries??[]} error={history.error??null}
+          busy={busy||!!dirty} onRetry={history.refresh} onRestore={entry=>void restoreProfile(entry)}/>}
         {conflicts.map(path=>{
           const value=getPath(report.settings,path);
           const label=Object.values(groups).flat().find(field=>field.path===path)?.label??path;

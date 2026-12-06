@@ -33,6 +33,25 @@ import UIKit
         return fields
     }
 
+    var themeProfile: JarvisThemeProfile {
+        let values = state.values(fallback: [:])
+        let motionScale: Double = switch values["motion"]?.stringValue {
+        case "reduced": 0
+        case "calm": 0.6
+        default: 1
+        }
+        let radius: Double? = switch values["radius"] {
+        case .integer(let value): Double(value)
+        case .number(let value): value
+        default: nil
+        }
+        return JarvisThemeProfile(
+            density: values["density"]?.stringValue == "compact" ? .compact : .standard,
+            radius: radius,
+            motionScale: motionScale
+        )
+    }
+
     func editorResponse(_ base: JarvisSettingsResponse?) -> JarvisSettingsResponse? {
         var areas: [String: JarvisSettingsValue] = [:]
         if case .object(let values)? = base?.settings { areas = values }
@@ -49,6 +68,7 @@ import UIKit
             ?? .array(["light", "dark", "system"].map { .string($0) })
         options["orbPresets"] = metadata?["orbPresets"]
         options["appearanceDefaults"] = .object(state.inheritedDefaults)
+        options["appearanceRegistry"] = metadata?["registry"]
         return JarvisSettingsResponse(settings: .object(areas), options: .object(options), credentials: base?.credentials ?? [])
     }
 
@@ -114,6 +134,7 @@ import UIKit
         iconTask?.cancel()
         validator = nil
         state = JarvisAppearanceState()
+        JarvisSharedThemeProfile.clear()
         UserDefaults.standard.removeObject(forKey: Self.stateKey)
     }
 
@@ -137,8 +158,11 @@ import UIKit
         if let enabled = values["opening-screen"]?.booleanValue { defaults.set(enabled, forKey: JarvisOpening.enabledKey) }
         if let enabled = values["background-motion"]?.booleanValue { defaults.set(enabled, forKey: JarvisNeuralEffects.motionEnabledKey) }
         if state.server != nil {
+            let profile = themeProfile
+            let profileChanged = JarvisSharedThemeProfile.load() != profile
+            if profileChanged { JarvisSharedThemeProfile.save(profile) }
             JarvisSettingsResponse(settings: .object(["appearance": .object(values)]), options: .object([:]),
-                                   credentials: []).applyNativePalette()
+                                   credentials: []).applyNativePalette(profileChanged: profileChanged)
         }
         applyIconIfNeeded()
     }

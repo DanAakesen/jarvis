@@ -11,7 +11,7 @@ struct JarvisWatchApp: App {
     var body: some Scene {
         WindowGroup {
             WatchRoot().environmentObject(model).environmentObject(model.connection)
-                .tint(WatchStyle.accent)
+                .tint(JarvisPalette.shared.primaryDarkColor)
         }
     }
 }
@@ -111,6 +111,7 @@ struct WatchRoot: View {
                 }
             }
         }
+        .environment(\.jarvisThemeProfile, connection.themeProfile)
         .alert("Jarvis", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") { model.error = nil }
         } message: { Text(model.error ?? "") }
@@ -248,7 +249,7 @@ struct WatchRoot: View {
         NavigationLink(value: route) {
             VStack(alignment: .leading, spacing: 5) {
                 Image(systemName: symbol)
-                    .foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
+                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
                 Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
             }

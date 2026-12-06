@@ -39,7 +39,8 @@ describe('global X settings', () => {
     try {
       const defaults = (await get('/settings')).json().settings.xWatchlist.watches;
       expect(defaults).toEqual([defaultTiboResetWatch]);
-      const topic: XWatch = { ...person, id: 'second', handle: null, enabled: false, delivery: 'push' };
+      const interest = Array.from({ length: 20 }, () => 'Codex pricing changes').join('\n');
+      const topic: XWatch = { ...person, id: 'second', handle: null, interest, enabled: false, delivery: 'push' };
       expect((await save([person, topic], defaults)).statusCode).toBe(200);
       const saved = (await get('/settings')).json().settings.xWatchlist.watches;
       expect(saved).toEqual([{ ...person, handle: 'example' }, topic]);

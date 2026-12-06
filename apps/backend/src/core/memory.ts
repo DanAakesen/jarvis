@@ -12,7 +12,7 @@ import { embeddingFailureStatus, type MemoryEmbedder } from './memory-embeddings
 import {
   hasCredentialMarker,
   hasSensitiveMarker,
-  memoryContainsCredential,
+  memoryContainsCredential, normalizeMemoryCategory, normalizeMemoryKey,
 } from './memory-policy.js';
 import type { UsageStore } from './usage.js';
 import { ToolRefusal } from './tool-registry.js';
@@ -25,7 +25,6 @@ const MAX_MEMORY_API_OFFSET = 10_000;
 const MAX_MEMORY_API_HISTORY = 10;
 const MAX_SQL_BIGINT = 9_223_372_036_854_775_807n;
 const idPattern = /^[1-9]\d{0,18}$/u;
-const categories = new Set<MemoryCategory>(['preference', 'project_fact', 'decision', 'unfinished_task']);
 const explicitCapturePattern = [
   /^\s*(?:please\s+)?(?:remember|memorise|memorize)\b/iu,
   /\b(?:remember|memorise|memorize)\s+(?:that|this|it|i\b|my\b|me\b|we\b)/iu,
@@ -85,16 +84,17 @@ function memoryId(value: unknown): string {
 }
 
 function category(value: unknown): MemoryCategory {
-  if (typeof value !== 'string' || !categories.has(value as MemoryCategory)) {
-    throw new ToolRefusal('Choose preference, project fact, decision or unfinished task.');
+  const categoryName = normalizeMemoryCategory(value);
+  if (!categoryName) {
+    throw new ToolRefusal('The memory category must be nonblank text of at most 80 characters.');
   }
-  return value as MemoryCategory;
+  return categoryName;
 }
 
 function memoryKey(value: unknown): string {
   // Letters of any language are fine (træningstid); NFC keeps one spelling per key, as the column compares bytes.
-  const key = requiredString(value, 'key', 100).toLowerCase().normalize('NFC');
-  if (key.length > 100 || !/^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*$/u.test(key)) {
+  const key = normalizeMemoryKey(requiredString(value, 'key', 100));
+  if (!key) {
     throw new ToolRefusal('Use a short, stable memory key made of letters in any language, numbers, dots, hyphens or underscores, starting with a letter or number.');
   }
   return key;
@@ -357,12 +357,12 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
   const tools = [
     {
       name: 'memory_remember',
-      description: 'Save a preference, project fact, decision or unfinished task that Dan clearly stated in this owner message or its resolved context. Explicit remember, don’t forget, remember this and equivalent English or Danish requests always use Personal Memory, never Vault. sourceIntent labels the model’s interpretation but the stored Dan message proves authority. Never save a secret or credential. Automatic capture saves only clearly stated durable facts while automatic capture is enabled, and never sensitive health or financial details. Use a stable key; search first and preserve corrections under the same key.',
+      description: 'Save a clearly stated fact using a concise, model-selected category label. Explicit remember, don’t forget, remember this and equivalent English or Danish requests always use Personal Memory, never Vault. sourceIntent labels the model’s interpretation but the stored Dan message proves authority. Never save a secret or credential. Automatic capture saves only clearly stated durable facts while automatic capture is enabled, and never sensitive health or financial details. Use a stable key; search first and preserve corrections under the same key.',
       execution: { defaultEffect: 'action' },
       inputSchema: {
         type: 'object',
         properties: {
-          category: { type: 'string', enum: ['preference', 'project_fact', 'decision', 'unfinished_task'] },
+          category: { type: 'string', minLength: 1, maxLength: 80 },
           key: { type: 'string', minLength: 1, maxLength: 100 },
           content: { type: 'string', minLength: 1, maxLength: 2000 },
           sourceIntent: { type: 'string', enum: ['requested', 'automatic'] },

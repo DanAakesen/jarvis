@@ -490,6 +490,8 @@ describe('real SQL Server migration contract', () => {
       const generationDown = await readFile(new URL('../../../../db/migrations/down/0100_pi_observation_generations.sql', import.meta.url), 'utf8');
       const pendingAuthoritySchema = await readFile(new URL('../../../../db/migrations/0101_pi_pending_lookup_authority.sql', import.meta.url), 'utf8');
       const pendingAuthorityDown = await readFile(new URL('../../../../db/migrations/down/0101_pi_pending_lookup_authority.sql', import.meta.url), 'utf8');
+      const digestSchema = await readFile(new URL('../../../../db/migrations/0120_proactive_digest_windows.sql', import.meta.url), 'utf8');
+      const digestDown = await readFile(new URL('../../../../db/migrations/down/0120_proactive_digest_windows.sql', import.meta.url), 'utf8');
       await pool.request().batch(proactiveSchema);
       await pool.request().batch(foundationSchema);
       await pool.request().batch(preferencesSchema);
@@ -505,6 +507,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(pendingAuthoritySchema);
       const instructionsMigration = '0105_proactive_brain_instructions.sql';
       await pool.request().batch(await readFile(new URL(`../../../../db/migrations/${instructionsMigration}`, import.meta.url), 'utf8'));
+      await pool.request().batch(digestSchema);
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -601,6 +604,19 @@ describe('real SQL Server migration contract', () => {
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true });
 
+        const digestOwner = randomUUID();
+        const digestSlots = createPiBackgroundSlotService({
+          queue: createProactiveEventStore(pool, digestOwner),
+          proactive: createProactiveStore(pool, digestOwner),
+          now: () => new Date('2026-11-15T20:00:00.000Z'),
+        });
+        const reserveReflection = () => digestSlots.reserve({
+          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', digestWindow: '2026-11-15T21:00',
+        });
+        const digestReservations = await Promise.all([reserveReflection(), reserveReflection()]);
+        expect(digestReservations.filter(({ allowed }) => allowed)).toHaveLength(1);
+        expect(digestReservations.find(({ allowed }) => !allowed)).toMatchObject({ reason: 'digest_reserved' });
+
         const budgetOwner = randomUUID();
         const budgetStore = createProactiveStore(pool, budgetOwner);
         await budgetStore.settings.patch({ monthlyBudgetDkk: 1 });
@@ -683,6 +699,70 @@ describe('real SQL Server migration contract', () => {
           policyRevision: budgetPolicy,
           worstCaseDkk: 0.85,
         })).resolves.toMatchObject({ allowed: true });
+        const continuationOwner = randomUUID();
+        const continuationStore = createProactiveStore(pool, continuationOwner);
+        await continuationStore.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+        let continuationAt = new Date('2026-11-15T10:00:00.000Z');
+        const continuationQueue = createProactiveEventStore(pool, continuationOwner);
+        const continuationSlots = createPiBackgroundSlotService({
+          queue: continuationQueue,
+          proactive: continuationStore,
+          now: () => continuationAt,
+        });
+        const continuationPolicy = proactiveSettingsRevision(await continuationStore.settings.read());
+        const continuationRun = randomUUID();
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.4,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        const continuedBatch = await pool.request()
+          .input('owner', sql.UniqueIdentifier, continuationOwner)
+          .query<{ id: string; reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT LOWER(CONVERT(char(36), id)) AS id, reserved_dkk, actual_dkk
+            FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(continuedBatch.recordset).toMatchObject([{ id: continuationRun, reserved_dkk: 1, actual_dkk: null }]);
+        continuationAt = new Date(continuationAt.getTime() + 1_000);
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.5,
+        })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted', status: { used: 1 } });
+        expect(await continuationSlots.status()).toMatchObject({ used: 1, allowed: 1 });
+        const rejectedTopUp = await pool.request()
+          .input('owner', sql.UniqueIdentifier, continuationOwner)
+          .query<{ reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(rejectedTopUp.recordset).toMatchObject([{ reserved_dkk: 1, actual_dkk: null }]);
+
+        const rolloverOwner = randomUUID();
+        const rolloverStore = createProactiveStore(pool, rolloverOwner);
+        await rolloverStore.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+        let rolloverAt = new Date('2026-11-30T22:59:00.000Z');
+        const rolloverQueue = createProactiveEventStore(pool, rolloverOwner);
+        const rolloverSlots = createPiBackgroundSlotService({
+          queue: rolloverQueue,
+          proactive: rolloverStore,
+          now: () => rolloverAt,
+        });
+        const rolloverPolicy = proactiveSettingsRevision(await rolloverStore.settings.read());
+        const rolloverRun = randomUUID();
+        await expect(rolloverSlots.reserve({
+          runId: rolloverRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: rolloverPolicy, worstCaseDkk: 0.6,
+        })).resolves.toMatchObject({ allowed: true });
+        rolloverAt = new Date('2026-11-30T23:01:00.000Z');
+        await expect(rolloverSlots.reserve({
+          runId: rolloverRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: rolloverPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.2,
+        })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+        const rolloverBatch = await pool.request()
+          .input('owner', sql.UniqueIdentifier, rolloverOwner)
+          .query<{ month_key: string; reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT month_key, reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(rolloverBatch.recordset).toMatchObject([{ month_key: '2026-11', reserved_dkk: 0.6, actual_dkk: null }]);
         const stalePolicy = budgetPolicy;
         await budgetStore.settings.patch({ sources: { x: true } });
         budgetAt = new Date(budgetAt.getTime() + 11 * 60_000);
@@ -1374,6 +1454,7 @@ describe('real SQL Server migration contract', () => {
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0120', digestDown);
         await rollback('0105', await readFile(new URL(`../../../../db/migrations/down/${instructionsMigration}`, import.meta.url), 'utf8'));
         await rollback('0101', pendingAuthorityDown);
         await rollback('0100', generationDown);

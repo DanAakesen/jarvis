@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 import WatchKit
 
@@ -15,7 +16,7 @@ struct WatchTextInput: View {
             HStack(alignment: alignment, spacing: 6) {
                 Button { editing = true } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        if !text.isEmpty { Text(title).font(.caption).foregroundStyle(.secondary) }
+                        if !text.isEmpty { Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                         Text(text.isEmpty ? title : text).font(.body).lineLimit(multiline ? nil : 2)
                             .frame(maxWidth: .infinity, minHeight: multiline ? minimumMultilineHeight : 38, alignment: .topLeading)
                     }.contentShape(Rectangle())
@@ -23,7 +24,7 @@ struct WatchTextInput: View {
                     .accessibilityValue(text.isEmpty ? "Empty" : text)
                 WatchDictateButton(title: title, text: $text, failure: $failure)
             }
-            if let failure { Text(failure).font(.caption).foregroundStyle(.secondary) }
+            if let failure { Text(failure).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
         }
         .sheet(isPresented: $editing) { NavigationStack { WatchTextEditor(title: title, text: $text, multiline: multiline) } }
     }
@@ -58,8 +59,8 @@ private struct WatchDictateButton: View {
     @State private var presenting = false
     var body: some View {
         Button { beginDictation() } label: {
-            Image(systemName: "mic.fill").frame(width: 32, height: 38)
-        }.buttonStyle(.plain).foregroundStyle(WatchStyle.accent)
+            JarvisIcon(.micFill).frame(width: 32, height: 38)
+        }.buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
             .disabled(presenting).accessibilityLabel("Dictate " + title)
     }
     private func beginDictation() {
@@ -114,8 +115,8 @@ struct WatchAddButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(action: action) { Image(systemName: "plus").font(.title3).frame(width: 44, height: 44) }
-            .buttonStyle(.plain).foregroundStyle(WatchStyle.accent).accessibilityLabel(title)
+        Button(action: action) { JarvisIcon(.plus).font(.title3).frame(width: 44, height: 44) }
+            .buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityLabel(title)
     }
 }
 
@@ -148,7 +149,7 @@ struct WatchChoiceBar<Value: Hashable>: View {
                     if let count = counts[value] {
                         Text(count).font(.caption2).monospacedDigit()
                             .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(WatchStyle.accent.opacity(0.18), in: Capsule())
+                            .background(JarvisPalette.shared.primaryDarkColor.opacity(0.18), in: Capsule())
                     }
                 }
                 .font(.system(compact ? .caption : .body, design: .rounded, weight: .semibold))
@@ -156,10 +157,10 @@ struct WatchChoiceBar<Value: Hashable>: View {
                 .contentShape(Rectangle())
                 .background {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(selection == value ? WatchStyle.surface : .clear)
+                        .fill(selection == value ? JarvisSwiftUITheme.baseline.material.watchSolidFallback : .clear)
                 }
             }.buttonStyle(.plain)
-                .foregroundStyle(selection == value ? WatchStyle.accent : WatchStyle.secondaryAccent)
+                .foregroundStyle(selection == value ? JarvisPalette.shared.primaryDarkColor : JarvisPalette.shared.secondaryDarkColor)
                 .accessibilityLabel(title)
                 .accessibilityValue(counts[value].map { "\($0) open tasks" } ?? "")
                 .accessibilityAddTraits(selection == value ? .isSelected : [])

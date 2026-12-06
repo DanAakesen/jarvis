@@ -34,24 +34,12 @@ enum JarvisDesignTokens {
     )
     static var ambientCool: Color { secondaryAccent }
     static var ambientWarm: Color { primaryAccent }
-    static let ambientGreen = adaptiveColor(
-        light: UIColor(red: 45.0 / 255, green: 179.0 / 255, blue: 93.0 / 255, alpha: 1),
-        dark: UIColor(red: 61.0 / 255, green: 220.0 / 255, blue: 132.0 / 255, alpha: 1)
-    )
-    static let ambientBlue = adaptiveColor(
-        light: UIColor(red: 47.0 / 255, green: 128.0 / 255, blue: 237.0 / 255, alpha: 1),
-        dark: UIColor(red: 59.0 / 255, green: 139.0 / 255, blue: 255.0 / 255, alpha: 1)
-    )
     static let glassSolid = adaptiveColor(
         light: UIColor(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255, alpha: 1),
         dark: UIColor(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255, alpha: 1)
     )
 
     static let controlMinimumHeight: CGFloat = 44
-    static let liveActivityOrbSize: CGFloat = 46
-    static let liveActivityWaveformHeight: CGFloat = 28
-    static let liveActivityInset: CGFloat = 12
-    static let liveActivitySpacing: CGFloat = 8
     static let contentInset: CGFloat = 20
     static let contentSpacing: CGFloat = 16
     static let voicePanelEdgeInset: CGFloat = 14
@@ -74,32 +62,9 @@ enum JarvisDesignTokens {
     static let iconSize: CGFloat = 20
     static let sidebarWidthFraction: CGFloat = 0.74
     static let sidebarMaximumWidth: CGFloat = 320
-    static let sidebarGestureStartFraction: CGFloat = 0.62
     static let sidebarGestureMinimumDistance: CGFloat = 8
     static let sidebarEdgeGestureWidth: CGFloat = 20
-    static let sidebarOpenThreshold: CGFloat = 0.5
-    static let sidebarCloseThreshold: CGFloat = 0.3
-    static let sidebarBrandFontSize: CGFloat = 22
-    /// Blur on the front page when the sidebar is fully open; it grows with the swipe.
-    static let sidebarPageBlurRadius: CGFloat = 8
-    static let sidebarSettingsButtonSize: CGFloat = 44
-    static let sidebarHeaderLeadingInset: CGFloat = 26
-    static let sidebarHeaderTrailingInset: CGFloat = 10
-    static let sidebarHeaderRuleInset: CGFloat = 12
-    static let sidebarHeaderRuleVerticalInset: CGFloat = 8
-    static let sidebarHeaderRuleHeight: CGFloat = 0.5
-    static let sidebarRowHeight: CGFloat = 52
-    static let sidebarRowSpacing: CGFloat = 2
-    static let sidebarRowLabelSpacing: CGFloat = 14
-    static let sidebarHorizontalInset: CGFloat = 26
-    static let sidebarVerticalInset: CGFloat = 16
-    static let sidebarIconSize: CGFloat = 21
-    static let sidebarIconColumnWidth: CGFloat = 25
     static let sidebarPressedOpacity: CGFloat = 0.58
-    static let sidebarSpringResponse: CGFloat = 0.36
-    static let sidebarSpringDamping: CGFloat = 0.88
-    static let screenDimOpacity: CGFloat = 0.12
-    static let screenBlurRadius: CGFloat = 4
     static let chatHorizontalInset: CGFloat = 16
     static let chatVerticalInset: CGFloat = 12
     static let chatMessageSpacing: CGFloat = 8
@@ -116,19 +81,12 @@ enum JarvisDesignTokens {
     static let chatUserBubbleRadius: CGFloat = surfaceRadius
     static let chatUserBubbleBorderOpacity: Double = 0.34
     static let chatUserBubbleBorderWidth: CGFloat = 1
-    static let toolbarQuietActionFillOpacity: Double = 0.08
-    static let toolbarQuietActionPressedOpacity: Double = 0.16
-    static let chatComposerRadius: CGFloat = surfaceRadius
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerIconSize: CGFloat = 20
-    static let chatComposerSendDiameter: CGFloat = 34
     static let chatComposerTextInset: CGFloat = 14
     static let chatVideoTileWidth: CGFloat = 156
     static let chatVideoTileHeight: CGFloat = 208
     static let chatVideoTileRadius: CGFloat = surfaceRadius
-    static let nowBarHeight: CGFloat = 36
-    /// The small core shown in the assistant's bubble while its answer is on the way.
-    static let chatMiniCoreSize: CGFloat = 28
     /// How far the composer rim's pulse travels outwards before it fades.
     static let rimRippleReach: CGFloat = 7
     static let chatMinimumTapTarget: CGFloat = 44
@@ -137,66 +95,32 @@ enum JarvisDesignTokens {
     static let iconButtonGlyphSize: CGFloat = 20
     static let chatSheetCornerRadius: CGFloat = 28
     static let chatSheetRowSpacing: CGFloat = 16
-    static let chatPlusMenuWidth: CGFloat = 272
-    static let chatPlusMenuInset: CGFloat = 16
-    static let chatPlusMenuSpacing: CGFloat = 2
-    static let chatPlusMenuRowHeight: CGFloat = 44
-    static let chatPlusMenuRadius: CGFloat = surfaceRadius
-    static let chatLivePreviewHeight: CGFloat = 126
     static let chatVisualPreviewMaxHeight: CGFloat = 280
-    static let chatVisualFadeDepth: CGFloat = 14
     static let chatGlassInset: CGFloat = 12
     static let chatGlassOpacity: CGFloat = 0.16
-    static let chatBadgeInset: CGFloat = 6
-    static let chatModeWidthFraction: CGFloat = 0.28
     static let chatMessageAnimationDuration: Double = 0.18
     static let chatComposerMaximumLines = 5
-    static let chatConfirmationSummaryLines = 3
     static let chatPhotoCompressionQuality: CGFloat = 0.88
     static let voiceOrbStrokeWidth: CGFloat = 1.5
-    static let voiceOrbHaloInset: CGFloat = 28
     /// Floating glass buttons share the chat header button size everywhere.
     static let voiceControlDiameter: CGFloat = chatMinimumTapTarget
-    static let voiceControlSpacing: CGFloat = 16
     static let voiceControlBottomInset: CGFloat = 24
-    static let voiceCameraTileWidth: CGFloat = 122
-    static let voiceCameraTileHeight: CGFloat = 164
     static let voiceCameraTileCornerRadius: CGFloat = surfaceRadius
-    static let voiceCameraTileInset: CGFloat = 18
-    static let voiceCameraTileControlClearance: CGFloat = 108
-    static let voiceCameraCloseButtonDiameter: CGFloat = 36
-    static let voiceCameraShadowOpacity: CGFloat = 0.18
-    static let voiceCameraShadowYOffset: CGFloat = 6
     static let voiceCameraFrameInterval = VoiceScreenShareContract.frameInterval
     static let voiceCameraMaximumFrameWidth = VoiceScreenShareContract.maximumFrameWidth
     static let voiceCameraMaximumFrameHeight = VoiceScreenShareContract.maximumFrameHeight
     static let voiceCameraMaximumFrameBytes = VoiceScreenShareContract.maximumFrameBytes
     static let voiceCameraJPEGQuality = VoiceScreenShareContract.jpegQuality
-    static let voiceScreenShareBarHeight: CGFloat = 58
-    static let voiceScreenShareBarSpacing: CGFloat = 14
-    static let voiceIdleCaptionReservation: CGFloat = 132
-    static let voiceCaptionMaximumHeight: CGFloat = 236
-    static let voiceAccessibilityCaptionMaximumHeight: CGFloat = 360
-    static let voiceCaptionFadeDepth: CGFloat = 16
-    static let voiceCaptionSpeakerSpacing: CGFloat = 6
-    static let voiceCaptionLineSpacing: CGFloat = 4
-    static let voiceStatusFontSize: CGFloat = 24
-    static let voiceContentSpacing: CGFloat = 14
     static let voiceVerticalSwipeDistance: CGFloat = 32
-    static let voiceMinimizeSpringResponse: CGFloat = 0.38
-    static let voiceMinimizeSpringDamping: CGFloat = 0.9
     /// The orb stepping back for generated content and returning: one eased, critically damped spring, never linear.
     /// It keeps its velocity when interrupted, and Reduce Motion replaces it with no animation.
     static let voicePanelMotion: Animation = .smooth(duration: 0.55)
     static let voiceStatusSpacing: CGFloat = 12
-    static let voiceEndActionColor = Color.red
     static let notesHorizontalInset: CGFloat = 16
     static let notesSectionSpacing: CGFloat = 12
-    static let notesControlHeight: CGFloat = 44
     static let notesRowMinimumHeight: CGFloat = 52
     static let notesIconSize: CGFloat = 18
     static let notesChipSpacing: CGFloat = 8
-    static let notesRecentTileWidth: CGFloat = 168
     static let notesFolderPersonal = adaptiveColor(
         light: UIColor(red: 45.0 / 255, green: 179.0 / 255, blue: 93.0 / 255, alpha: 1),
         dark: UIColor(red: 61.0 / 255, green: 220.0 / 255, blue: 132.0 / 255, alpha: 1)
@@ -224,76 +148,36 @@ enum JarvisDesignTokens {
     static let selectionPressScaleY: CGFloat = 0.94
     static let selectionResponseDuration: TimeInterval = 0.28
     static let selectionBounce: Double = 0.18
-    static let notesMetadataSpacing: CGFloat = 8
-    static let notesChevronSize: CGFloat = 12
-    static let notesTaskActionSize: CGFloat = 22
     static let notesEmptyIconSize: CGFloat = 28
-    static let notesCompactInset: CGFloat = 2
-    static let notesEditorInset: CGFloat = 4
-    static let notesEditorMinimumHeight: CGFloat = 120
-    static let notesConflictPreviewMaximumHeight: CGFloat = 120
-    static let notesConflictPanelRadius: CGFloat = 16
     static let notesSearchSnippetLineLimit = 2
-    static let settingsHorizontalInset = notesHorizontalInset
     static let settingsSectionSpacing = notesSectionSpacing
-    static let settingsControlHeight = notesControlHeight
     static let settingsRowMinimumHeight = notesRowMinimumHeight
     static let settingsIconSize = notesIconSize
-    static let settingsSearchRadius: CGFloat = 20
     static var settingsAccent: Color { primaryAccent }
-    static var settingsSecondaryAccent: Color { secondaryAccent }
     static let healthHorizontalInset: CGFloat = 16
     static let healthSectionSpacing: CGFloat = 16
     static let healthRowSpacing: CGFloat = 12
     static let healthControlHeight: CGFloat = 44
-    static let healthRingSize: CGFloat = 64
-    static let healthRingStroke: CGFloat = 5
     static let healthChartHeight: CGFloat = 100
     static let healthLegendDotSize: CGFloat = 8
     static let healthDonutInnerRatio: CGFloat = 0.78
-    static let healthHeroHeight: CGFloat = 416
     static let healthHeroRingSize: CGFloat = 96
     static let healthBarRadius: CGFloat = 4
     static let healthMenuSpacing: CGFloat = 6
-    static let healthSparklineWidth: CGFloat = 82
-    static let healthSparklineHeight: CGFloat = 34
     static let healthChartLineWidth: CGFloat = 2
     static let healthTargetLineWidth: CGFloat = 1
     static let healthTargetLineDash: [CGFloat] = [4, 3]
     static var healthAccent: Color { primaryAccent }
-    static var healthAccentForeground: Color { primaryAccentForeground }
-    static var accentSecondary: Color { secondaryAccent }
     static var healthAccentSecondary: Color { secondaryAccent }
     static let factoryHorizontalInset: CGFloat = 16
     static let factorySectionSpacing: CGFloat = 12
     static let factoryControlHeight: CGFloat = 44
     static let factoryIconSize: CGFloat = 18
     static let factoryRowSpacing: CGFloat = 8
-    static let factoryPlusDiameter: CGFloat = 48
     static let factoryStateIconSize: CGFloat = 28
-    static let factorySkeletonRowCount = 4
-    static let factorySkeletonCornerRadius: CGFloat = 5
-    static let factorySkeletonTitleHeight: CGFloat = 17
-    static let factorySkeletonSecondaryWidth: CGFloat = 132
-    static let factorySkeletonSecondaryHeight: CGFloat = 12
     static let factoryMultilineMinimumLines = 4
     static let factoryMultilineMaximumLines = 10
-    static var factoryAccent: Color { primaryAccent }
-    static var factoryAccentForeground: Color { primaryAccentForeground }
-    static var factorySecondaryAccent: Color { secondaryAccent }
-    static let gateContentInset: CGFloat = 32
     static let gateOrbSize: CGFloat = 250
-    static let gateOrbCenterTop: CGFloat = 296
-    static let gateSignInTitleTop: CGFloat = 368
-    static let gateSignInTitleHeight: CGFloat = 44
-    static let gateSignInHorizontalInset: CGFloat = 24
-    static let gateSignInBottomInset: CGFloat = 34
-    static let gateControlSpacing: CGFloat = 24
-    static let gateBackgroundBlurRadius: CGFloat = 36
-    static let gateStateFadeDuration: Double = 0.3
-    static var gateActionAccent: Color { primaryAccent }
-    static var gateActionForeground: Color { primaryAccent }
-    static let gateFaceIDSymbolSize: CGFloat = 44
     /// The board's light glass fill (`--g-fill-bar`): white in light, deep blue-grey in dark.
     static let dashboardCardTone = adaptiveColor(
         light: UIColor(red: 0.93, green: 0.95, blue: 0.97, alpha: 1),
@@ -307,12 +191,8 @@ enum JarvisDesignTokens {
     static var rimGlint: Color { primaryAccent }
 
     // The cold-start opening screen is always dark, whatever the theme.
-    static let openingBackground = Color(red: 2.0 / 255, green: 7.0 / 255, blue: 15.0 / 255)
     static var openingTrack: Color { JarvisPalette.shared.secondaryDarkColor.opacity(0.25) }
     static var openingAccent: Color { JarvisPalette.shared.primaryDarkColor }
-    static let openingFadeDuration: Double = 0.3
-    static let openingReducedFadeDuration: Double = 0.15
-    static let openingBarCycle: Double = 1.5
 
     private static func adaptiveColor(light: UIColor, dark: UIColor) -> Color {
         Color(uiColor: UIColor { traits in

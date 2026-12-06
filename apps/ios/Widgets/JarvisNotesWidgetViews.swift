@@ -4,21 +4,22 @@ import WidgetKit
 
 /// One list row in the Software Factory style: a small dot, the title and one muted line.
 struct JarvisWidgetListRow: View {
+    @Environment(\.jarvisTheme) private var theme
     let dot: Color
     let title: String
     var detail: String?
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: theme.spacing.small) {
             Circle().fill(dot).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: theme.spacing.xxSmall / 2) {
                 Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
                 if let detail {
                     Text(detail).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText).lineLimit(1)
                 }
             }
-            Spacer(minLength: 4)
+            Spacer(minLength: theme.spacing.xSmall)
         }
         .accessibilityElement(children: .combine)
     }
@@ -26,15 +27,16 @@ struct JarvisWidgetListRow: View {
 
 /// Rows inside one outlined, rounded container with hairline separators, as the Software Factory page lists them.
 struct JarvisWidgetOutlinedList<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) { content }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+        VStack(alignment: .leading, spacing: theme.spacing.compact) { content }
+            .padding(.horizontal, theme.spacing.listRowVertical)
+            .padding(.vertical, theme.spacing.small)
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay {
-                RoundedRectangle(cornerRadius: 12)
+                RoundedRectangle(cornerRadius: theme.radius.surface / 2)
                     .strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.5)
             }
             .padding(.leading, 8)
@@ -86,7 +88,7 @@ struct JarvisUpcomingWidgetView: View {
                 Label {
                     Text(JarvisWidgetCopy.upToDate.text(language: entry.language)).font(.subheadline.weight(.semibold))
                 } icon: {
-                    Image(systemName: "checkmark").foregroundStyle(JarvisPalette.shared.primaryColor)
+                    JarvisIcon(.checkmark).foregroundStyle(JarvisPalette.shared.primaryColor)
                 }
             }
             if let next = data?.futureTasks?.first {
@@ -108,7 +110,7 @@ struct JarvisUpcomingWidgetView: View {
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: future ? "circle" : "circle.fill")
+                    JarvisIcon(future ? .circle : .circleFill)
                         .font(.system(size: 6)).foregroundStyle(JarvisPalette.shared.primaryColor)
                         .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
                         .accessibilityHidden(true)

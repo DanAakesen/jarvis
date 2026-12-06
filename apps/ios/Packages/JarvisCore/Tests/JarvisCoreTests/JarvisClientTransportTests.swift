@@ -54,8 +54,10 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertNil(JarvisXWatch.normalizedHandle("@@name"))
         XCTAssertEqual(JarvisXWatch.normalizedInterest("  Battery   chemistry "), "Battery chemistry")
         XCTAssertNil(JarvisXWatch.normalizedInterest("😄"))
-        XCTAssertNil(JarvisXWatch.normalizedInterest("line\nbreak"))
-        XCTAssertNil(JarvisXWatch.normalizedInterest(String(repeating: "a", count: 241)))
+        XCTAssertEqual(JarvisXWatch.normalizedInterest("line\r\nbreak"), "line\nbreak")
+        let longInterest = String(repeating: "Codex resets ", count: 30).trimmingCharacters(in: .whitespaces)
+        XCTAssertEqual(JarvisXWatch.normalizedInterest(longInterest), longInterest)
+        XCTAssertNil(JarvisXWatch.normalizedInterest("Codex\u{0}resets"))
         let original = JarvisXWatch(id: "sample", interest: "Quarterly reports")
         var edited = original
         edited.interest = "Annual reports"

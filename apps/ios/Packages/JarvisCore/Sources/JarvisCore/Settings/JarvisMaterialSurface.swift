@@ -13,6 +13,9 @@ public extension JarvisMaterialSettings {
 
 public extension EnvironmentValues {
     @Entry var jarvisMaterialPreview: JarvisMaterialSettings? = nil
+    #if DEBUG
+    @Entry var jarvisReduceTransparencyPreview: Bool = false
+    #endif
 }
 
 /// Paints only the background. Content, touch targets and text stay fully opaque.
@@ -26,6 +29,9 @@ public struct JarvisMaterialSurface<S: Shape>: View {
     private let interactive: Bool
     @Environment(\.jarvisMaterialPreview) private var preview
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    #if DEBUG
+    @Environment(\.jarvisReduceTransparencyPreview) private var reduceTransparencyPreview
+    #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
 
@@ -45,7 +51,7 @@ public struct JarvisMaterialSurface<S: Shape>: View {
         let card = style != .control
         let horizontal = style == .joinedRow
         let accent = highlight ?? (card ? finish.cardHighlight(palette: JarvisPalette.shared.selection) : nil)
-        if reduceTransparency {
+        if usesSolidSurface {
             shape.fill(solid)
         } else {
             ZStack {
@@ -80,6 +86,14 @@ public struct JarvisMaterialSurface<S: Shape>: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+    }
+
+    private var usesSolidSurface: Bool {
+        #if DEBUG
+        reduceTransparency || reduceTransparencyPreview
+        #else
+        reduceTransparency
+        #endif
     }
 }
 #endif

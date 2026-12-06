@@ -14,7 +14,7 @@ struct JarvisChatWorkHeader: View {
                  + " " + ChatWorkProgress.elapsed(from: startedAt, to: context.date))
                 .font(.footnote)
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier(identifier)
         }

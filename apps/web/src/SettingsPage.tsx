@@ -21,6 +21,7 @@ import { formatDateTime, formatTimeOnly } from './format/date-time';
 interface Settings {
   xWatchlist?: { watches: XWatch[] };
   identity: { description: string };
+  aboutMe: { text: string };
   appearance: { theme: 'light' | 'dark' | 'system' };
   jarvis: { model: string; reasoning: string };
   personality: {
@@ -81,6 +82,7 @@ interface CredentialStatus {
 }
 
 interface SettingsResponse { settings: Settings; options: SettingsOptions; credentials: CredentialStatus[] }
+interface ProfileHistoryEntry { field: 'soul' | 'about_me'; revision: number; content: string; changedBy: string; sourceMessageId: string | null; sourceMessageIds: string[]; changedAt: string }
 type LoadState = 'loading' | 'ready' | 'error';
 
 const optionLabels: Record<string, string> = {
@@ -110,11 +112,33 @@ const optionLabels: Record<string, string> = {
 
 const settingsDeepLinkIds = new Set(['jarvis-instructions', 'identity-settings-heading', 'personality-settings-heading', 'health-upload', 'projects', 'proactive-settings', 'nutrition-targets', 'training-targets']);
 
-const defaultPersonality: Settings['personality'] = {
-  tone: 'british_butler',
-  responseStyle: 'concise',
-  customInstructions: '',
-};
+function ProfileHistory({
+  entries, error, busy, onRestore, onRetry,
+}: {
+  entries: ProfileHistoryEntry[];
+  error: string;
+  busy: boolean;
+  onRestore: (entry: ProfileHistoryEntry) => void;
+  onRetry: () => void;
+}) {
+  const newest = { soul: 0, about_me: 0 };
+  for (const entry of entries) newest[entry.field] = Math.max(newest[entry.field], entry.revision);
+  const recent = [...entries].sort((a, b) => Date.parse(b.changedAt) - Date.parse(a.changedAt)).slice(0, 20);
+  return <section className="settings-section" aria-labelledby="profile-history-heading">
+    <h3 id="profile-history-heading">History and undo</h3>
+    {error ? <p role="status" className="settings-feedback">{error} <button className="secondary-button" type="button" onClick={onRetry}>Retry</button></p>
+      : recent.length === 0 ? <p className="settings-explanation">Changes to Soul and About me will appear here.</p>
+        : <ul className="settings-list">
+          {recent.map(entry => <li key={`${entry.field}-${entry.revision}`}>
+            <span>{entry.field === 'soul' ? 'Soul' : 'About me'} · revision {entry.revision}<small>{new Date(entry.changedAt).toLocaleString()} · {entry.changedBy.replace('_', ' ')}{entry.sourceMessageIds.length ? ` · Dan messages ${entry.sourceMessageIds.join(', ')}` : ''}</small></span>
+            {entry.revision === newest[entry.field] ? <span>Current</span>
+              : <button className="secondary-button" type="button" disabled={busy}
+                aria-label={`Restore ${entry.field === 'soul' ? 'Soul' : 'About me'} revision ${entry.revision}`}
+                onClick={() => onRestore(entry)}>Restore</button>}
+          </li>)}
+        </ul>}
+  </section>;
+}
 
 function cacheVoiceWorkspacePreference(minimizeWindowsOnVoiceStart: boolean) {
   try {
@@ -169,8 +193,10 @@ function isSettingsResponse(value: unknown): value is SettingsResponse {
     isObject(settings.appearance) &&
     isObject(settings.identity) &&
     typeof settings.identity.description === 'string' &&
-    settings.identity.description.length <= 2_000 &&
+    settings.identity.description.length <= 3_000 &&
     !hasUnsupportedControlCharacters(settings.identity.description) &&
+    isObject(settings.aboutMe) && typeof settings.aboutMe.text === 'string' &&
+    settings.aboutMe.text.length <= 3_000 && !hasUnsupportedControlCharacters(settings.aboutMe.text) &&
     (settings.appearance.theme === 'light' || settings.appearance.theme === 'dark' ||
       settings.appearance.theme === 'system') &&
     isObject(settings.jarvis) && isObject(settings.personality) && isObject(settings.voice) && isObject(settings.codex) &&
@@ -267,6 +293,9 @@ async function requestSettings(
   if (!response.ok) throw new Error(`Jarvis could not ${method === 'GET' ? 'load' : 'save'} settings (HTTP ${response.status}).`);
   let result: unknown;
   try { result = await response.json(); } catch { throw new Error('Jarvis returned invalid settings. Try again.'); }
+  if (isObject(result) && isObject(result.settings) && result.settings.aboutMe === undefined) {
+    result = { ...result, settings: { ...result.settings, aboutMe: { text: '' } } };
+  }
   if (!isSettingsResponse(result)) throw new Error('Jarvis returned invalid settings. Try again.');
   return result;
 }
@@ -335,19 +364,42 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
   const [settings, setSettings] = useState<Settings | null>(null);
   const [options, setOptions] = useState<SettingsOptions | null>(null);
   const [credentials, setCredentials] = useState<CredentialStatus[]>([]);
+  const [profileHistory, setProfileHistory] = useState<ProfileHistoryEntry[]>([]);
+  const [profileHistoryError, setProfileHistoryError] = useState('');
   const [savingGeneral, setSaving] = useState(false);
   const [savingWatch, setSavingWatch] = useState(false);
   const saving = savingGeneral || savingWatch;
-  const [resettingPersonality, setResettingPersonality] = useState(false);
   const [projectDefaultsNotice, setProjectDefaultsNotice] = useState<{
     kind: 'saving' | 'saved' | 'error';
     message: string;
   } | null>(null);
   const [message, setMessage] = useState('');
-  const [personalityResetMessage, setPersonalityResetMessage] = useState('');
   const [error, setError] = useState(backendUrl ? '' : 'Settings unavailable.');
   const hashId = typeof window !== 'undefined' ? window.location.hash.slice(1) : '';
   const healthUploadAnchor = hashId === 'health-upload';
+
+  const loadProfileHistory = useCallback(async () => {
+    if (!backendUrl) return;
+    try {
+      const response = await backendFetch(`${backendUrl}/settings/profile-history`, {
+        headers: { Authorization: `${['Bear', 'er'].join('')} ${await getAccessToken()}` },
+      });
+      if (!response.ok) throw new Error('Profile history is unavailable.');
+      const value = await response.json() as { entries?: unknown };
+      if (!Array.isArray(value.entries) || !value.entries.every(item => isObject(item) &&
+          (item.field === 'soul' || item.field === 'about_me') && Number.isInteger(item.revision) &&
+          typeof item.content === 'string' && typeof item.changedBy === 'string' &&
+          (item.sourceMessageId === null || typeof item.sourceMessageId === 'string') &&
+          Array.isArray(item.sourceMessageIds) && item.sourceMessageIds.every(id => typeof id === 'string') &&
+          typeof item.changedAt === 'string')) {
+        throw new Error('Profile history response was invalid.');
+      }
+      setProfileHistory(value.entries as ProfileHistoryEntry[]);
+      setProfileHistoryError('');
+    } catch (cause) {
+      setProfileHistoryError(cause instanceof Error ? cause.message : 'Profile history could not be loaded.');
+    }
+  }, [backendUrl, getAccessToken]);
 
   const load = useCallback(async () => {
     if (!backendUrl) {
@@ -363,13 +415,14 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       setSettings(result.settings);
       setOptions(result.options);
       setCredentials(result.credentials);
+      void loadProfileHistory();
       cacheVoiceWorkspacePreference(result.settings.voice.minimizeWindowsOnVoiceStart);
       setState('ready');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Settings could not be loaded. Try again.');
       setState('error');
     }
-  }, [backendUrl, getAccessToken]);
+  }, [backendUrl, getAccessToken, loadProfileHistory]);
 
   useEffect(() => {
     if (!backendUrl) return;
@@ -380,6 +433,7 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       setSettings(result.settings);
       setOptions(result.options);
       setCredentials(result.credentials);
+      void loadProfileHistory();
       cacheVoiceWorkspacePreference(result.settings.voice.minimizeWindowsOnVoiceStart);
       setState('ready');
     }).catch((cause: unknown) => {
@@ -388,7 +442,22 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       setState('error');
     });
     return () => { active = false; };
-  }, [backendUrl, getAccessToken]);
+  }, [backendUrl, getAccessToken, loadProfileHistory]);
+
+  const restoreProfile = async (entry: ProfileHistoryEntry) => {
+    if (!backendUrl || !settings || saving) return;
+    setSaving(true); setError(''); setMessage('');
+    try {
+      const patch: SettingsPatch = entry.field === 'soul'
+        ? { identity: { description: entry.content } }
+        : { aboutMe: { text: entry.content } };
+      const result = await requestSettings(backendUrl, getAccessToken, 'PATCH', patch);
+      setSettings(result.settings); setSavedSettings(result.settings); setOptions(result.options);
+      await loadProfileHistory(); setMessage(`Restored ${entry.field === 'soul' ? 'Soul' : 'About me'} revision ${entry.revision}.`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Profile revision could not be restored.');
+    } finally { setSaving(false); }
+  };
 
   useEffect(() => {
     if (state !== 'ready' || !settingsDeepLinkIds.has(hashId)) return;
@@ -406,7 +475,6 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       ...current,
       [area]: { ...current[area], [key]: value },
     }) : current);
-    if (area === 'personality') setPersonalityResetMessage('');
     if (area === 'newProjects') setProjectDefaultsNotice(null);
     setMessage('');
   };
@@ -437,28 +505,6 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       setRenewals((current) => ({ ...current, [name]: { busy: false, message, tone: response.ok ? 'ok' : 'error' } }));
     } catch {
       setRenewals((current) => ({ ...current, [name]: { busy: false, message: 'Jarvis could not be reached. Try again.', tone: 'error' } }));
-    }
-  };
-
-  const resetPersonality = async () => {
-
-    if (!settings || !savedSettings || !backendUrl || saving || personalityIsDefault) return;
-    setSaving(true);
-    setResettingPersonality(true);
-    setError('');
-    setMessage('');
-    setPersonalityResetMessage('');
-    try {
-      const result = await requestSettings(backendUrl, getAccessToken, 'PATCH', { personality: defaultPersonality });
-      setSavedSettings(result.settings);
-      setSettings((current) => current ? ({ ...current, personality: { ...result.settings.personality } }) : current);
-      setOptions(result.options);
-      setPersonalityResetMessage('Reset');
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Personality could not be reset. Try again.');
-    } finally {
-      setSaving(false);
-      setResettingPersonality(false);
     }
   };
 
@@ -495,7 +541,7 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       setSettings(result.settings);
       setOptions(result.options);
       cacheVoiceWorkspacePreference(result.settings.voice.minimizeWindowsOnVoiceStart);
-      setPersonalityResetMessage('');
+      await loadProfileHistory();
       setMessage('Saved');
       if (savingProjectDefaults) setProjectDefaultsNotice({ kind: 'saved', message: 'Project defaults saved.' });
     } catch (cause) {
@@ -520,9 +566,6 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
     settings.global.maxParallelTasks >= 1 && settings.global.maxParallelTasks <= 100;
   const newProjectMaxTasksValid = settings !== null && Number.isSafeInteger(settings.newProjects.maxParallelTasks) &&
     settings.newProjects.maxParallelTasks >= 1 && settings.newProjects.maxParallelTasks <= 100;
-  const personalityInstructionsValid = settings !== null &&
-    settings.personality.customInstructions.length <= 2_000 &&
-    !hasUnsupportedControlCharacters(settings.personality.customInstructions);
   const homeBriefValid = settings !== null && (!settings.homeBrief ||
     (settings.homeBrief.instruction.length <= 2_000 && !hasUnsupportedControlCharacters(settings.homeBrief.instruction) &&
       Number.isInteger(settings.homeBrief.maxVisibleLines) && settings.homeBrief.maxVisibleLines >= 1 &&
@@ -533,24 +576,22 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       return text.length <= 2_000 && !hasUnsupportedControlCharacters(text);
     }));
   const identityDescriptionValid = settings !== null &&
-    settings.identity.description.length <= 2_000 &&
+    settings.identity.description.length <= 3_000 &&
     !hasUnsupportedControlCharacters(settings.identity.description);
+  const aboutMeValid = settings !== null && settings.aboutMe.text.length <= 3_000 &&
+    !hasUnsupportedControlCharacters(settings.aboutMe.text);
   // Role-based models replace the older per-area model menus when the backend provides them.
   const roleModels = settings && options && isRoleSettings(settings.roles) && isRoleOptions(options.roles) ? options.roles : null;
   const problems = settings ? advancedProblems(settings) : {};
   const advancedValid = Object.keys(problems).length === 0;
-  const personalityIsDefault = settings !== null &&
-    settings.personality.tone === defaultPersonality.tone &&
-    settings.personality.responseStyle === defaultPersonality.responseStyle &&
-    settings.personality.customInstructions === defaultPersonality.customInstructions;
   const projectDefaultsDirty = settings !== null && savedSettings !== null &&
     Object.keys(changedSettings(savedSettings, settings)).includes('newProjects');
   const saveDisabled = !dirty || !advancedValid || !globalLimitsValid || !maxTasksValid ||
-    !newProjectMaxTasksValid || !personalityInstructionsValid || !identityDescriptionValid || !homeBriefValid || !modeInstructionsValid || saving;
+    !newProjectMaxTasksValid || !identityDescriptionValid || !aboutMeValid || !homeBriefValid || !modeInstructionsValid || saving;
   const projectDefaultsDisabledReason = !newProjectMaxTasksValid
     ? 'Parallel tasks must be 1–100.'
     : !advancedValid || !globalLimitsValid || !maxTasksValid ||
-      !personalityInstructionsValid || !identityDescriptionValid
+      !identityDescriptionValid || !aboutMeValid
       ? 'Fix the invalid fields to save.'
       : '';
   const projectDefaults = state === 'loading' ? (
@@ -635,9 +676,9 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
         <p className="settings-feedback" role={error ? 'alert' : 'status'} aria-live="polite">
           {error || message}
         </p>
-        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={(savingGeneral && !resettingPersonality) || undefined} aria-label={savingGeneral && !resettingPersonality ? 'Saving…' : undefined}>
+        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={savingGeneral || undefined} aria-label={savingGeneral ? 'Saving…' : undefined}>
           <span className="button-label">Save settings</span>
-          {savingGeneral && !resettingPersonality && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
+          {savingGeneral && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
         </button>
       </div>
       )}
@@ -718,18 +759,17 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
           <CollapsibleSection storageKey="settings.instructions" id="jarvis-instructions"
             headingId="instructions-settings-heading" title="Instructions">
           <p className="settings-explanation">Identity, style, presence and Home keep separate scopes. Home instructions apply only to the Home brief.</p>
-          <CollapsibleSection storageKey="settings.identity" headingId="identity-settings-heading" title="Identitet og rolle">
+          <CollapsibleSection storageKey="settings.identity" headingId="identity-settings-heading" title="Jarvis's Soul">
             <div className="settings-field">
-              <label htmlFor="identity-description">Identity and role description</label>
-              <textarea id="identity-description" rows={5} maxLength={2_000}
+              <label htmlFor="identity-description">Soul</label>
+              <textarea id="identity-description" rows={6} maxLength={3_000}
                 value={settings.identity.description} disabled={saving}
                 aria-describedby={`identity-description-help${identityDescriptionValid ? '' : ' identity-description-error'}`}
                 aria-invalid={!identityDescriptionValid}
                 onChange={(event) => update('identity', 'description', event.target.value)} />
               <p className="settings-explanation" id="identity-description-help">
-                Describe the shared identity Jarvis should use in chat and voice. Leave this blank to use the default personal-assistant identity.
-                Identity and role guide perspective; Tone and Response style below guide how replies sound. This setting cannot grant permissions or capabilities.
-                {' '}{settings.identity.description.length} / 2,000 characters
+                Describe the companion voice Jarvis should use in Chat, Voice, Home and proactive messages. This guidance cannot grant permissions or capabilities.
+                {' '}{settings.identity.description.length} / 3,000 characters
               </p>
               {!identityDescriptionValid && (
                 <p className="settings-validation-error" id="identity-description-error" role="alert">
@@ -739,44 +779,30 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
             </div>
           </CollapsibleSection>
 
-          <CollapsibleSection storageKey="settings.personality" headingId="personality-settings-heading" title="Jarvis Personality">
+          <CollapsibleSection storageKey="settings.personality" headingId="personality-settings-heading" title="About me">
             <div className="settings-grid">
-              <SelectField id="personality-tone" label="Tone" value={settings.personality.tone}
-                options={options.personalityTones} disabled={saving}
-                onChange={(value) => update('personality', 'tone', value as Settings['personality']['tone'])} />
-              <SelectField id="personality-response-style" label="Response style" value={settings.personality.responseStyle}
+              <SelectField id="personality-response-style" label="Response length" value={settings.personality.responseStyle}
                 options={options.personalityResponseStyles} disabled={saving}
                 onChange={(value) => update('personality', 'responseStyle', value as Settings['personality']['responseStyle'])} />
               <div className="settings-field">
-                <label htmlFor="personality-instructions">Custom instructions</label>
-                <textarea id="personality-instructions" rows={5} maxLength={2_000}
-                  value={settings.personality.customInstructions} disabled={saving}
-                  aria-describedby={`personality-instructions-help${personalityInstructionsValid ? '' : ' personality-instructions-error'}`}
-                  aria-invalid={!personalityInstructionsValid}
-                  onChange={(event) => update('personality', 'customInstructions', event.target.value)} />
-                <p className="settings-explanation" id="personality-instructions-help">
-                  {settings.personality.customInstructions.length} / 2,000 characters
+                <label htmlFor="about-me-text">About me</label>
+                <textarea id="about-me-text" rows={6} maxLength={3_000}
+                  value={settings.aboutMe.text} disabled={saving}
+                  aria-describedby={`about-me-help${aboutMeValid ? '' : ' about-me-error'}`}
+                  aria-invalid={!aboutMeValid}
+                  onChange={(event) => update('aboutMe', 'text', event.target.value)} />
+                <p className="settings-explanation" id="about-me-help">
+                  A concise profile of your preferences, priorities, projects and routines, used across Chat, Voice, wakes and the Home brief. {settings.aboutMe.text.length} / 3,000 characters.
                 </p>
-                {!personalityInstructionsValid && (
-                  <p className="settings-validation-error" id="personality-instructions-error" role="alert">
+                {!aboutMeValid && (
+                  <p className="settings-validation-error" id="about-me-error" role="alert">
                     Remove control characters other than line breaks, tabs, and spaces.
                   </p>
                 )}
               </div>
             </div>
-            <p className="visually-hidden" id="personality-reset-help">
-              {saving ? 'Personality is saving.' : personalityIsDefault ? 'The default personality is already selected.' : 'Reset the personality to the default.'}
-            </p>
-            <div className="settings-actions">
-              <button className="secondary-button" type="button" disabled={saving || personalityIsDefault}
-                aria-describedby="personality-reset-help"
-                onClick={() => { void resetPersonality(); }}>Reset personality</button>
-            </div>
-            {(resettingPersonality || personalityResetMessage) && (
-              <p className="settings-explanation" role="status">
-                {resettingPersonality ? 'Resetting personality…' : personalityResetMessage}
-              </p>
-            )}
+            <ProfileHistory entries={profileHistory} error={profileHistoryError}
+              busy={saving} onRestore={(entry) => void restoreProfile(entry)} onRetry={() => void loadProfileHistory()} />
           </CollapsibleSection>
 
           {settings.personality.modeInstructions ? (
@@ -954,9 +980,9 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
         <p className="settings-feedback" role={error ? 'alert' : 'status'} aria-live="polite">
           {error || message}
         </p>
-        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={(savingGeneral && !resettingPersonality) || undefined} aria-label={savingGeneral && !resettingPersonality ? 'Saving…' : undefined}>
+        <button className="primary-button" type="submit" form="settings-form" disabled={saveDisabled} aria-busy={savingGeneral || undefined} aria-label={savingGeneral ? 'Saving…' : undefined}>
           <span className="button-label">Save settings</span>
-          {savingGeneral && !resettingPersonality && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
+          {savingGeneral && <span className="button-loading-indicator" aria-hidden="true"><Loader variant="inline" announce={false} label="Saving settings…" /></span>}
         </button>
       </div>
       )}

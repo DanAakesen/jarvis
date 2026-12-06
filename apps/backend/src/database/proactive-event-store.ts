@@ -3,6 +3,7 @@ import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import {
   normalizeEvent,
+  digestDecision,
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
@@ -210,9 +211,9 @@ async function cancelInTransaction(
 
 export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectId: string): EventQueueStore {
   const owner = ownerObjectId.toLowerCase();
-  const dueClause = `processed_at IS NULL AND (retry_at IS NULL OR retry_at <= @now)
-    AND (claimed_until IS NULL OR claimed_until <= @now)
-    AND (not_before_at IS NULL OR not_before_at <= @now)`;
+  const availableClause = `processed_at IS NULL AND (retry_at IS NULL OR retry_at <= @now)
+    AND (claimed_until IS NULL OR claimed_until <= @now)`;
+  const dueClause = `${availableClause} AND (not_before_at IS NULL OR not_before_at <= @now)`;
   return {
     supportsSituationOutbox: true,
     async reconcileSituationOutbox(at, signal) {
@@ -522,15 +523,20 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset[0] ? date(recordset[0].due_at) : null;
     },
 
-    async claim(now, limit, leaseMs) {
+    async claim(now, limit, leaseMs, digestBefore) {
+      const eligible = digestBefore
+        ? `${availableClause} AND (not_before_at IS NULL OR not_before_at <= @digestBefore)
+          AND JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, '$.digest') = N'true'`
+        : dueClause;
       const { recordset } = await pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('now', sql.DateTime2, now)
         .input('until', sql.DateTime2, new Date(now.getTime() + leaseMs))
         .input('limit', sql.Int, limit)
+        .input('digestBefore', sql.DateTime2, digestBefore ?? null)
         .query<EventRow>(`WITH due AS (
             SELECT TOP (@limit) * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
-            WHERE owner_object_id = @owner AND ${dueClause}
+            WHERE owner_object_id = @owner AND ${eligible}
             ORDER BY received_at, id)
           UPDATE due SET claimed_until = @until, attempts = attempts + 1
           OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
@@ -577,6 +583,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             id, owner_object_id, created_at, event_count, activation_type, satisfied_slot
           ) VALUES (@id, @owner, @now, @count, @activationType, @satisfiedSlot);`);
     },
+
+    // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
+    async reconcileBatch() { /* SQL reconciles reservations in spend.record. */ },
 
     async reserveBatch(input) {
       const transaction = new sql.Transaction(pool);
@@ -626,6 +635,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('budgetLimit', sql.Decimal(9, 4), effectiveProactiveBudget(settings.monthlyBudgetDkk))
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
+          .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
+          .input('continuation', sql.Bit, input.continuationObservedDkk !== undefined)
+          .input('observedDkk', sql.Decimal(9, 4), input.continuationObservedDkk ?? 0)
           .query<{
             allowed: boolean;
             reason: EventBatchReserveResult['reason'] | null;
@@ -658,18 +670,46 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             );
             DECLARE @existingPolicy char(64);
             DECLARE @existingBatch bit = 0;
+            DECLARE @currentReserved decimal(9,4) = 0;
+            DECLARE @currentActual decimal(9,4) = NULL;
+            DECLARE @currentMonthKey char(7) = NULL;
             SELECT @existingPolicy = policy_revision FROM dbo.proactive_event_batches
               WHERE owner_object_id = @owner AND id = @id;
-            SELECT @existingBatch = 1 FROM dbo.proactive_event_batches
+            SELECT @existingBatch = 1, @currentReserved = reserved_dkk, @currentActual = actual_dkk,
+                @currentMonthKey = month_key
+              FROM dbo.proactive_event_batches
               WHERE owner_object_id = @owner AND id = @id;
             DECLARE @reason varchar(16);
+            DECLARE @targetReserved decimal(9,4) = @currentReserved;
+            IF @observedDkk + @worstCase > @targetReserved
+              SET @targetReserved = @observedDkk + @worstCase;
 
             IF @policyMatches = 0 OR @existingBatch = 1
                 AND (@existingPolicy IS NULL OR @existingPolicy <> @policyRevision)
               SET @reason = 'policy_changed';
-            ELSE IF EXISTS (SELECT 1 FROM dbo.proactive_event_batches
-                WHERE owner_object_id = @owner AND id = @id)
+            ELSE IF @existingBatch = 1 AND @continuation = 0
               SET @reason = NULL;
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND @currentActual IS NOT NULL
+              SET @reason = 'budget_exhausted';
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND
+                (@currentMonthKey IS NULL OR @currentMonthKey <> @monthKey)
+              SET @reason = 'budget_exhausted';
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND @paused = 1
+              SET @reason = 'paused';
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND
+                @spent + (@reserved - @currentReserved) + @targetReserved > @budgetLimit
+              SET @reason = 'budget_exhausted';
+            ELSE IF @existingBatch = 1 AND @continuation = 1
+            BEGIN
+              UPDATE dbo.proactive_event_batches SET reserved_dkk = @targetReserved
+                WHERE owner_object_id = @owner AND id = @id AND actual_dkk IS NULL;
+              SET @reason = NULL;
+            END
+            ELSE IF @digestWindow IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_event_batches
+                WHERE owner_object_id = @owner AND digest_window = @digestWindow)
+              SET @reason = 'digest_reserved';
+            ELSE IF @continuation = 1
+              SET @reason = 'policy_changed';
             ELSE IF @paused = 1
               SET @reason = 'paused';
             ELSE IF @quiet = 1 AND @allowQuiet = 0
@@ -685,10 +725,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             BEGIN
               INSERT dbo.proactive_event_batches (
                 id, owner_object_id, created_at, event_count, activation_type, satisfied_slot,
-                policy_revision, month_key, reserved_dkk
+                policy_revision, month_key, reserved_dkk, digest_window
               ) VALUES (
                 @id, @owner, @at, @count, @activationType, @satisfiedSlot,
-                @policyRevision, @monthKey, @worstCase
+                @policyRevision, @monthKey, @worstCase, @digestWindow
               );
               SET @used += 1;
               SET @lastAt = @at;
@@ -776,6 +816,19 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('source', sql.NVarChar(64), source)
         .query(`SELECT TOP (1) 1 AS found FROM dbo.proactive_events WHERE owner_object_id = @owner AND source = @source;`);
       return recordset.length > 0;
+    },
+
+    async lastDigest() {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .query<{ processed_at: Date | string; outcome: string }>(`SELECT TOP (1) processed_at, outcome
+          FROM dbo.proactive_events
+          WHERE owner_object_id = @owner AND processed_at IS NOT NULL AND batch_id IS NOT NULL
+            AND (outcome IN (N'digest sent outreach', N'digest chose silence', N'digest outreach held')
+              OR outcome LIKE N'digest outreach held:%')
+          ORDER BY processed_at DESC, id DESC;`);
+      const result = recordset[0];
+      return result ? digestDecision(date(result.processed_at), result.outcome) : null;
     },
 
     async purge(olderThan) {

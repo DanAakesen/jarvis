@@ -102,6 +102,12 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'appearance', arguments: { area: 'appearance' } },
       { label: 'home brief', arguments: { area: 'homeBrief' } },
     ],
+    update_profile: [
+      { label: 'update the owner profile', arguments: { aboutMe: 'Short project updates are useful.' },
+        check: (result) => expectFields(result, { updated: ['About me'] }) },
+      { label: 'stop profile questions', arguments: { interview: false },
+        check: (result) => expectFields(result, { updated: ['Morning questions'] }) },
+    ],
     update_settings: [
       { label: 'presentation', arguments: { settings: { presentation: { showWork: false } } } },
       { label: 'chat reasoning role', arguments: { settings: { roles: { chat: { reasoningEffort: 'low' } } } } },

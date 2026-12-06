@@ -28,6 +28,7 @@ export function composeIdentityInstructions(identity: Settings['identity']): str
 
 export function identityCompositionRevision(
   identity: Settings['identity'],
+  aboutMe: Settings['aboutMe'],
   personality: Settings['personality'],
   presence: AwayModeState,
 ): string {
@@ -35,6 +36,7 @@ export function identityCompositionRevision(
     contractVersion: identityContract.version,
     contractRevision: identityContract.revision ?? 1,
     identity,
+    aboutMe,
     personality,
     mode: presence.mode,
     changedAt: presence.changedAt,

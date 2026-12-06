@@ -45,7 +45,7 @@ struct JarvisAccessoryToolMenu<Content: View>: View {
         } label: {
             Image(systemName: systemImage)
                 .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
                 .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
                 .contentShape(Rectangle())
         }
@@ -75,7 +75,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                     .font(.body.weight(.medium))
                     .foregroundStyle(Color.primary.opacity(isCancelDisabled ? 0.4 : 1))
                     .lineLimit(1)
-                    .padding(.horizontal, 12)
+                    .jarvisPadding(.horizontal, .medium)
                     .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
                     .contentShape(Rectangle())
             }
@@ -98,7 +98,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 12)
+                .jarvisPadding(.horizontal, .medium)
                 .frame(minWidth: JarvisDesignTokens.chatMinimumTapTarget, minHeight: JarvisDesignTokens.chatMinimumTapTarget)
                 .contentShape(Rectangle())
             }
@@ -108,10 +108,10 @@ struct JarvisEditorAccessory<Tools: View>: View {
             .accessibilityHint(saveHint)
             .accessibilityIdentifier("editor.save")
         }
-        .padding(.horizontal, 8)
+        .jarvisPadding(.horizontal, .small)
         .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
         .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-        .padding(.vertical, 6)
+        .jarvisPadding(.vertical, .compact)
     }
 }
 
@@ -129,7 +129,7 @@ struct JarvisInlineBanner<Actions: View>: View {
                 Image(systemName: systemImage).foregroundStyle(.red).accessibilityHidden(true)
                 Text(message)
                     .font(.subheadline)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) { actions() }
@@ -162,24 +162,24 @@ struct JarvisDetailRow: View {
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).fixedSize(horizontal: false, vertical: true)
                 if let subtitle {
-                    Text(subtitle).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
             if let value {
-                Text(value).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                Text(value).font(.body).foregroundStyle(JarvisTextTone.secondary.style).multilineTextAlignment(.trailing)
             }
             if action != nil {
-                Image(systemName: "chevron.right")
+                JarvisIcon(.chevronRight)
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(JarvisTextTone.tertiary.style)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-        .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .listRowVertical)
         .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -214,7 +214,7 @@ struct JarvisChoiceRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
                     .font(.title3)
                     .foregroundStyle(isSelected ? JarvisDesignTokens.notesTaskRing : Color.secondary)
                     .accessibilityHidden(true)
@@ -222,13 +222,13 @@ struct JarvisChoiceRow: View {
                     Image(systemName: systemImage).foregroundStyle(JarvisDesignTokens.secondaryAccent).accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body).foregroundStyle(.primary)
-                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(.secondary) }
+                    Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style)
+                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .listRowVertical)
             .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
@@ -255,7 +255,7 @@ struct JarvisTaskRing: View {
             if isBusy {
                 JarvisLoadingView(size: .inline)
             } else if isDone {
-                Image(systemName: "checkmark.circle.fill")
+                JarvisIconName.checkmarkCircleFill.image
                     .resizable().scaledToFit()
                     .foregroundStyle(JarvisDesignTokens.notesTaskRing)
             } else {

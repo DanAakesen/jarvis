@@ -62,7 +62,7 @@ struct JarvisNoteBodyView: View {
                                     ForEach(table.rows[index].indices, id: \.self) { column in
                                         Text(inline(table.rows[index][column]))
                                             .fontWeight(index == 0 ? .semibold : .regular)
-                                            .padding(8)
+                                            .jarvisPadding(.small)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .background(Color.primary.opacity(index == 0 ? 0.15 : 0.075))
                                     }
@@ -96,18 +96,18 @@ struct JarvisNoteBodyView: View {
             } else {
                 Text(block.text.isEmpty ? " " : block.text)
                     .font(.callout.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         } else if block.prefix.isEmpty && trimmed.isEmpty {
             Color.clear.frame(height: 6).accessibilityHidden(true)
         } else if block.headingLevel > 0 {
             Text(inline(block.text))
                 .font(headingFont(block.headingLevel))
-                .padding(.top, 8)
+                .jarvisPadding(.top, .small)
                 .accessibilityAddTraits(.isHeader)
         } else if block.isChecklist {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Image(systemName: block.isChecked ? "checkmark.square.fill" : "square")
+                JarvisIcon(block.isChecked ? .checkmarkSquareFill : .square)
                     .foregroundStyle(JarvisDesignTokens.notesTaskRing)
                     .accessibilityHidden(true)
                 Text(inline(block.text))
@@ -119,15 +119,15 @@ struct JarvisNoteBodyView: View {
         } else if block.isBullet {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(block.prefix.trimmingCharacters(in: .whitespaces).first.map { $0.isNumber ? block.prefix.trimmingCharacters(in: .whitespaces) : "•" } ?? "•")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
                 Text(inline(block.text))
             }
         } else if block.prefix.trimmingCharacters(in: .whitespaces) == ">" {
             Text(inline(block.text))
                 .italic()
-                .foregroundStyle(.secondary)
-                .padding(.leading, 12)
+                .foregroundStyle(JarvisTextTone.secondary.style)
+                .jarvisPadding(.leading, .medium)
         } else {
             Text(inline(block.text)).font(.body)
         }
@@ -194,7 +194,7 @@ struct JarvisNoteReaderView: View {
                     .accessibilityIdentifier("reader.title")
                 Label(location, systemImage: "folder")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("reader.location")
                 if let message {
                     Text(message).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("reader.message")
@@ -206,7 +206,7 @@ struct JarvisNoteReaderView: View {
                     },
                     onOpenTarget: openTarget
                 )
-                .padding(.top, 4)
+                .jarvisPadding(.top, .xSmall)
                 JarvisRowGroup {
                     JarvisDetailRow(
                         title: copy[.linkedNotes], identifier: "reader.linked",
@@ -352,7 +352,7 @@ struct JarvisConnectionsSheet: View {
                 LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
                     if sections.isEmpty || showsEmptyForAll {
                         VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
-                            Text(emptyText).foregroundStyle(.secondary)
+                            Text(emptyText).foregroundStyle(JarvisTextTone.secondary.style)
                             if let onRetry {
                                 JarvisLabelledButton(title: copy.retry, identifier: "connections.retry", isEmphasised: true, action: onRetry)
                             }
@@ -375,8 +375,7 @@ struct JarvisConnectionsSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("connections.sheet")
     }
 }

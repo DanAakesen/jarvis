@@ -13,12 +13,19 @@ const MAX_ACTIVE_REQUESTS = 2;
 interface TranscriptionRequest {
   controller: AbortController;
   lastStage: string;
-  reason?: string;
   beginRecognition(): void;
 }
 const transcriptionRequests = new WeakMap<FastifyRequest, TranscriptionRequest>();
 
-interface StageFields { status?: string; reason?: string; lastStage?: string; audioBytes?: number; audioMs?: number; errorCode?: number }
+interface StageFields {
+  status?: string;
+  reason?: string;
+  lastStage?: string;
+  audioBytes?: number;
+  audioMs?: number;
+  errorCode?: number;
+  language?: 'da' | 'en';
+}
 
 function logStage(request: FastifyRequest, stage: string, fields: StageFields = {}): void {
   const state = transcriptionRequests.get(request);
@@ -63,8 +70,8 @@ export function installWatchTranscriptionDeadline(app: FastifyInstance<Server, I
       clearTimeout(timer);
       reply.raw.removeListener('close', close);
       const status = timedOut ? 'timeout' : reply.statusCode < 400 ? 'success' : 'failure';
-      logStage(request, 'completed', { status, reason: timedOut ? 'deadline_exceeded'
-        : state.reason ?? (status === 'success' ? 'completed' : 'request_failed') });
+      logStage(request, 'completed', { status,
+        reason: timedOut ? 'deadline_exceeded' : status === 'success' ? 'completed' : 'request_failed' });
     });
   });
 }
@@ -147,9 +154,8 @@ export function registerWatchTranscriptionRoute(app: FastifyInstance<Server, Inc
     try {
       if (request.raw.aborted || reply.raw.destroyed || app.isStopping) abort();
       const text = await Promise.race([
-        transcribe(pcm, controller.signal, (stage, reason, detail) => {
-          if (reason) state.reason = reason;
-          logStage(request, stage, { ...(reason ? { reason } : {}), ...(detail?.errorCode === undefined ? {} : { errorCode: detail.errorCode }) });
+        transcribe(pcm, controller.signal, (stage, detail) => {
+          logStage(request, stage, detail);
         }),
         new Promise<never>((_resolve, reject) => {
           if (controller.signal.aborted) {

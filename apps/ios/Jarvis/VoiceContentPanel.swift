@@ -28,7 +28,7 @@ struct VoiceContentSlot: View {
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: hasVisuals)
+        .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: hasVisuals)
         .onChange(of: hasVisuals, initial: true) { _, visible in
             if !visible {
                 height = 0
@@ -96,6 +96,7 @@ private struct VoiceVisualCarousel: View {
     let toggleExpanded: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var horizontalDrag: CGFloat = 0
 
     private var entries: [PresentedWorkspaceView] { runtime.voiceVisuals?.entries ?? [] }
@@ -135,13 +136,14 @@ private struct VoiceVisualCarousel: View {
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
             .contentShape(Rectangle())
             .clipped()
-            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: selectedID)
+            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: selectedID)
             .gesture(VoiceWindowPan(
                 canPage: entries.count > 1, isExpanded: isExpanded,
                 drag: { horizontalDrag = $0 },
                 finish: { projected in
                     let next = index + (projected < 0 ? 1 : -1)
-                    withAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion) {
+                    JarvisMotion.animate(JarvisDesignTokens.voicePanelMotion, profileScale: theme.motion.scale,
+                                         reduceMotion: reduceMotion) {
                         horizontalDrag = 0
                         if abs(projected) > stride * 0.2, entries.indices.contains(next) {
                             runtime.selectVoiceVisual(entries[next].id)
@@ -367,7 +369,7 @@ private struct VoiceVisualPage: View {
                 Text(title)
                     .padding(.trailing, JarvisDesignTokens.controlMinimumHeight)
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .accessibilityAddTraits(.isHeader)
             }
             sourceNote
@@ -382,7 +384,7 @@ private struct VoiceVisualPage: View {
             if let notice {
                 Text(notice)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
@@ -408,16 +410,15 @@ private struct VoiceVisualPage: View {
         let source = presented.view.workspaceSource
         switch source?.status {
         case .running:
-            ProgressView(text(.voicePanelUpdating))
-                .controlSize(.small)
+            JarvisProgressIndicator(title: Text(text(.voicePanelUpdating)), controlSize: .small)
         case .partial:
             Label(source?.reason ?? text(.voicePanelPartial), systemImage: "exclamationmark.triangle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         case .unavailable:
             Label(source?.reason ?? text(.voicePanelUnavailable), systemImage: "exclamationmark.circle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         default:
             EmptyView()
         }

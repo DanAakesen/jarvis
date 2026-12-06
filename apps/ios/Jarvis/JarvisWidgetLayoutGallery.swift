@@ -37,10 +37,10 @@ struct JarvisWidgetLayoutGallery: View {
                         widget("factory") { JarvisFactoryMediumWidgetView(entry: sample) }
                         widget("notes") { JarvisUpcomingWidgetView(entry: sample, family: .systemMedium) }
                     }
-                    .padding(.bottom, 16)
+                    .jarvisPadding(.bottom, .large)
                 }
             }
-            .padding(.horizontal, 16)
+            .jarvisPadding(.horizontal, .large)
             .navigationTitle("Synthetic widget samples")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -51,7 +51,7 @@ struct JarvisWidgetLayoutGallery: View {
         }
         .preferredColorScheme(appearance == "dark" ? .dark : .light)
         .environment(\.dynamicTypeSize, .large)
-        .presentationDetents([.large])
+        .jarvisSheetChrome(detents: [.large])
     }
 
     private var sample: JarvisWidgetEntry { JarvisWidgetSamples.entry(language: appLanguage) }
@@ -60,7 +60,7 @@ struct JarvisWidgetLayoutGallery: View {
         _ identifier: String, size: CGSize = CGSize(width: 329, height: 155), @ViewBuilder content: () -> Content
     ) -> some View {
         content()
-            .padding(16) // Identical to Jarvis*MediumWidget's existing configuration inset.
+            .jarvisPadding(.large) // Identical to Jarvis*MediumWidget's existing configuration inset.
             .frame(width: size.width, height: size.height)
             .background(Color(uiColor: .systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 22))

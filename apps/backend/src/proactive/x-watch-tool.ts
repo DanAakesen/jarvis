@@ -20,7 +20,7 @@ export const proactiveXWatchTool: JarvisTool = {
       operation: { type: 'string', enum: ['list', 'add'] },
       kind: { type: 'string', enum: ['person', 'topic'], description: 'Required for add.' },
       handle: { type: 'string', maxLength: 16, description: 'X handle for a person. Omit for a topic.' },
-      interest: { type: 'string', maxLength: 240, description: 'The exact subject or type of update Dan wants.' },
+      interest: { type: 'string', description: 'The subjects, types of updates and exclusions Dan wants. Keep his instructions and line breaks.' },
       delivery: { type: 'string', enum: ['inbox', 'push'], description: 'Defaults to inbox. Push also requests a phone notification.' },
     },
     required: ['operation'],
@@ -40,11 +40,13 @@ export const proactiveXWatchTool: JarvisTool = {
       return (await readSettings(store)).xWatchlist;
     }
     const candidate = parseWatch(input);
+    const matchingInterest = (interest: string) => interest.toLowerCase().replace(/\s+/gu, ' ');
+    const candidateInterest = matchingInterest(candidate.interest);
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const { watches } = (await readSettings(store)).xWatchlist;
       signal.throwIfAborted();
       const existing = watches.find(watch => watch.handle === candidate.handle &&
-        watch.interest.toLowerCase() === candidate.interest.toLowerCase());
+        matchingInterest(watch.interest) === candidateInterest);
       if (existing) return { status: 'already_exists', watch: existing };
       if (watches.length >= 50) throw new ToolRefusal('The X list is full. Remove one of its 50 entries before adding another.');
       try {

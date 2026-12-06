@@ -61,7 +61,7 @@ struct JarvisNotesGraphView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
             isCheap = JarvisNeuralRendering.usesCheapPath
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: focusFeedback)
+        .jarvisHaptics(.impact(weight: .light), trigger: focusFeedback)
     }
 
     // MARK: Legend
@@ -70,14 +70,14 @@ struct JarvisNotesGraphView: View {
     private var legend: some View {
         if let layout = current?.layout {
             ScrollView(.horizontal) {
-                HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+                JarvisThemeHStack(spacing: .medium) {
                     ForEach(legendClusters(layout), id: \.key) { cluster in
                         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
                             Circle().fill(JarvisNotesGraphPalette.color(cluster.scope))
                                 .frame(width: JarvisDesignTokens.notesChipSpacing, height: JarvisDesignTokens.notesChipSpacing)
                             Text(name(of: cluster))
                         }
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityElement(children: .combine)
                     }
                 }
@@ -342,22 +342,22 @@ struct JarvisNotesGraphView: View {
         let summary = JarvisGraphTaskSummary(openTaskCount: node.openTaskCount)
         return JarvisRowButton(identifier: "notes.graph.title", action: { Task { await onOpen(node) } }) {
             HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
-                Image(systemName: "doc.text")
+                JarvisIcon(.docText)
                     .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                    Text(node.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                    Text(node.title).font(.subheadline.weight(.semibold)).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(location.isEmpty ? copy.vaultRoot : location).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(location.isEmpty ? copy.vaultRoot : location).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
                 }
                 Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
                 taskLabel(summary)
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset - 2)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .small)
         }
-        .jarvisRowSurface(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+        .jarvisRoundedRowSurface()
         .accessibilityElement(children: .combine)
         .accessibilityHint(copy.openNote)
         .accessibilityIdentifier("notes.graph.selection")
@@ -372,7 +372,7 @@ struct JarvisNotesGraphView: View {
                     .frame(width: JarvisDesignTokens.notesChipSpacing * 2, height: JarvisDesignTokens.notesChipSpacing * 2)
                     .accessibilityHidden(true)
             }
-            Text(copy.graphTasks(summary)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(copy.graphTasks(summary)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
         }
     }
 }

@@ -35,12 +35,14 @@ describe('direct X reset watch', () => {
     vi.useFakeTimers();
     const token = vi.fn<() => Promise<string | undefined>>().mockResolvedValueOnce(undefined).mockResolvedValue('test');
     const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 403 }));
-    start({ token, fetcher, deliver: vi.fn(), log: vi.fn() });
+    const stream = start({ token, fetcher, deliver: vi.fn(), log: vi.fn() });
     await vi.advanceTimersByTimeAsync(299_999);
     expect(fetcher).not.toHaveBeenCalled();
+    expect(stream.status()).toMatchObject({ state: 'unavailable', reason: 'no_provider' });
     await vi.advanceTimersByTimeAsync(1);
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0]?.[1].headers.authorization).toBe('Bearer test');
+    expect(stream.status()).toMatchObject({ state: 'unavailable', reason: 'not_authorised' });
   });
 
   it('only adds the one managed rule and sends a split original post once through the chat and push ledger', async () => {
@@ -60,13 +62,15 @@ describe('direct X reset watch', () => {
       .mockResolvedValueOnce(Response.json({ data: [rule] }))
       .mockResolvedValueOnce(new Response(feed));
     const log = vi.fn();
-    start({ token: async () => 'x', fetcher, log, deliver: async ({ id, text }, signal) => {
+    const stream = start({ token: async () => 'x', fetcher, log, deliver: async ({ id, text }, signal) => {
       await comms.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
     } });
     await vi.waitFor(() => expect(log.mock.calls.filter(([state]) => state === 'received_reset')).toHaveLength(2));
     expect(fetcher.mock.calls[1]?.[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ add: [{ value: rule.value, tag: rule.tag }] }) });
     expect(fetcher.mock.calls[2]?.[0].pathname).toBe('/2/tweets/search/stream');
     expect(fetcher.mock.calls[2]?.[0].searchParams.toString()).toBe('tweet.fields=author_id%2Ccreated_at%2Creferenced_tweets%2Cnote_tweet');
+    expect(stream.status()).toMatchObject({ state: 'ok', reason: null, observedAt: expect.any(String) });
+    expect(fetcher).toHaveBeenCalledTimes(3);
     expect(push).toHaveBeenCalledTimes(1);
     expect(messages.proactiveReceipts.size).toBe(1);
     expect(messages.addMessageInputs.at(-1)?.replyNotification).toBeDefined();
@@ -91,8 +95,9 @@ describe('direct X reset watch', () => {
     const fetcher = vi.fn()
       .mockResolvedValueOnce(Response.json({ data: [rule] }))
       .mockResolvedValueOnce(new Response(JSON.stringify(foreign) + '\n' + JSON.stringify(post) + '\n'));
-    start({ token: async () => 'x', fetcher, log, deliver });
+    const stream = start({ token: async () => 'x', fetcher, log, deliver });
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith('mixed_rules'));
+    expect(stream.status()).toMatchObject({ state: 'unavailable', reason: 'read_failed' });
     expect(deliver).not.toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledTimes(2);
   });

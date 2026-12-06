@@ -71,6 +71,7 @@ struct JarvisChatScreen: View {
         navigation.cameFromToday ? { navigation.navigate(to: .today) } : nil
     }
     private let runtimeTestClient: JarvisChatClient?
+    private let dictationClient: JarvisClient?
     private let screenShareBridge = VoiceScreenShareBridge()
     @State private var expandedTools = Set<String>()
     @State private var selectedTimestampID: String?
@@ -104,6 +105,7 @@ struct JarvisChatScreen: View {
         )
         _model = StateObject(wrappedValue: chatModel)
         runtimeTestClient = client.map { JarvisChatClient(client: $0) }
+        dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
         self.replyTarget = replyTarget
@@ -133,10 +135,7 @@ struct JarvisChatScreen: View {
     }
 
     private var layout: some View {
-        VStack(spacing: 0) {
-            JarvisTaskActivityNotice(language: appLanguage)
-            conversation
-        }
+        conversation
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
@@ -249,13 +248,11 @@ struct JarvisChatScreen: View {
                     pendingActivityTaskID = taskID
                     presentedSheet = nil
                 }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
                     .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
             case .runtimeTest:
                 JarvisRuntimeTestSheet(client: runtimeTestClient, appLanguage: appLanguage, fixtureMode: model.fixtureMode)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
+                    .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
                     .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
             case .camera:
                 // Always built, so the shutter and lens buttons exist even without a capture device.
@@ -270,8 +267,7 @@ struct JarvisChatScreen: View {
                     onCapture: captureCameraPhoto,
                     onCancel: cancelCameraPhoto
                 )
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+                .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
                 .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
             }
         }
@@ -335,7 +331,7 @@ struct JarvisChatScreen: View {
             stopVideo()
             if isScreenSharing { stopScreenSharing() }
         }
-        .animation(
+        .jarvisAnimation(
             reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.chatMessageAnimationDuration),
             value: model.messages.count
         )
@@ -381,21 +377,27 @@ struct JarvisChatScreen: View {
     @ViewBuilder
     private var conversation: some View {
         if model.isLoading && model.messages.isEmpty {
-            JarvisLoadingView(title: "Loading")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            JarvisStateView(
+                title: "Loading",
+                isLoading: true,
+                loadingTitleInside: true,
+                fillsAvailableHeight: true,
+                identifier: "chat.history.loading"
+            )
         } else if let error = model.historyError, model.messages.isEmpty {
-            ContentUnavailableView {
-                Label("Chat unavailable", systemImage: "wifi.slash")
-            } description: {
-                Text(error)
-            } actions: {
-                JarvisLabelledButton(
+            JarvisStateView(
+                title: "Chat unavailable",
+                detail: error,
+                systemImage: "wifi.slash",
+                fillsAvailableHeight: true,
+                identifier: "chat.history.error",
+                action: AnyView(JarvisLabelledButton(
                     title: "Retry",
                     isDisabled: model.fixtureMode,
                     hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
                 ) { Task { await model.retryHistory() } }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                )
+            )
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -505,7 +507,7 @@ struct JarvisChatScreen: View {
             if selectedTimestampID == row.id {
                 Text(timeString(row.message.at))
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
                     .accessibilityLabel("Message time, \(timeString(row.message.at))")
                     .accessibilityIdentifier("chat.timestamp.\(row.id)")
@@ -589,13 +591,13 @@ struct JarvisChatScreen: View {
                 if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
             }) {
                 HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
-                    Image(systemName: "wrench.and.screwdriver")
+                    JarvisIcon(.wrenchAndScrewdriver)
                     Text(copy(.toolActivity))
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    JarvisIcon(expanded ? .chevronDown : .chevronRight)
                         .accessibilityHidden(true)
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             }
             .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
             if expanded {
@@ -622,14 +624,14 @@ struct JarvisChatScreen: View {
             HStack(alignment: .center, spacing: JarvisDesignTokens.chatMessageSpacing) {
                 messageText(text, role: role, messageID: messageID, onTap: onTap)
                     .font(.body)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .textSelection(.enabled)
                     .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
             }
             if let note {
                 Text(note)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         return Group {
@@ -680,11 +682,11 @@ struct JarvisChatScreen: View {
                 Text(model.isReconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
-                Image(systemName: liveToolsExpanded ? "chevron.down" : "chevron.right")
+                JarvisIcon(liveToolsExpanded ? .chevronDown : .chevronRight)
                     .accessibilityHidden(true)
             }
             .font(.footnote)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityValue(copy(liveToolsExpanded ? .menuExpanded : .menuCollapsed))
     }
@@ -702,7 +704,7 @@ struct JarvisChatScreen: View {
             if let shared = model.sharedDraft, let other = shared.conflict {
                 VStack(alignment: .leading) {
                     Text(other.text.isEmpty ? "The draft was cleared on another device." : "Draft on your other device")
-                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(.secondary) }
+                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(JarvisTextTone.secondary.style) }
                     HStack {
                         JarvisLabelledButton(title: "Keep mine", isCompact: true) { shared.choose(useLocal: true) }
                         JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }
@@ -790,7 +792,7 @@ struct JarvisChatScreen: View {
                             .accessibilityIdentifier("chat.pendingPhoto.\(attachment.id)")
                         } else {
                             HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
-                                Image(systemName: "doc")
+                                JarvisIcon(.doc)
                                     .accessibilityHidden(true)
                                 Text(attachment.name)
                                     .lineLimit(1)
@@ -827,33 +829,20 @@ struct JarvisChatScreen: View {
 
     private var dictateButton: some View {
         JarvisComposerIconButton(
-            title: copy(dictation.isListening ? .stopDictation : .dictate),
-            systemImage: dictation.isListening ? "stop.circle.fill" : "mic",
+            title: copy(dictation.buttonTitle),
+            systemImage: dictation.buttonImage,
             identifier: "chat.dictate",
-            isDisabled: model.fixtureMode,
+            isDisabled: model.fixtureMode || dictation.isTranscribing,
             action: toggleDictation
         )
     }
 
     private func toggleDictation() {
-        if dictation.isListening {
-            dictation.stop()
-            return
-        }
-        Task {
-            guard await ChatDictation.requestAccess() else {
-                model.actionError = copy(.dictationUnavailable)
-                return
-            }
-            do {
-                try dictation.start(
-                    locale: .current,
-                    base: model.composerDraft.value.text
-                ) { model.composerDraft.value.replace(with: $0) }
-                model.actionError = nil
-            } catch {
-                model.actionError = copy(.dictationUnavailable)
-            }
+        model.actionError = nil
+        dictation.toggle(client: dictationClient) {
+            model.composerDraft.value.appendDictation($0)
+        } failed: {
+            model.actionError = copy(.dictationUnavailable)
         }
     }
 

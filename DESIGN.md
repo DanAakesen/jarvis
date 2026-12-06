@@ -4,9 +4,13 @@ Composition and behaviour. See the [style guide](docs/ui/style-guide.md) for app
 
 ## Shared control geometry
 
-Use Watch Up Next for depth. iPhone cards use 16 pt insets, 24 pt continuous corners and the [shared finish](docs/ui/style-guide.md#3-glass-and-surfaces). Card glow supplies the upper-left highlight. Centre controls in their hit targets; space them in the parent, use row surfaces for rows and keep pending buttons in place.
+Use Watch Up Next for depth. iPhone cards use the shared 16 pt baseline insets, 24 pt baseline corners and the [shared finish](docs/ui/style-guide.md#3-glass-and-surfaces). Card glow supplies the upper-left highlight. Centre controls in their hit targets; space them in the parent, use row surfaces for rows and keep pending buttons in place.
 
 Use the shared swipe row for iPhone row actions. A horizontal drag slides the row aside and reveals individually spaced glass icon buttons with labels underneath. Tap a button to act. A reverse swipe or a tap on the exposed row closes the actions. Keep VoiceOver actions available and vertical scrolling responsive.
+
+`JarvisPageScaffold` and `JarvisScrollPageScaffold` share `jarvisPageChrome` for the floating title, safe-area inset, page background and navigation-bar treatment. Status, Usage and Proactive use the scroll recipe; Workspaces uses the same chrome and keeps its search footer as the next safe-area inset. Each screen keeps its own content, refresh action, selected state and navigation destinations. Preserve this division when adding pages; list and form page variants remain open U3 work.
+
+Sheets with explicit detents use `jarvisSheetChrome` for the shared background, grabber and sizing modifier. Keep the detent set at the callsite for full, medium and fit-to-content variants; keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action.
 
 ## One living neural background
 
@@ -14,9 +18,10 @@ Use the shared orb and network. Chat, Voice and startup can be more active; othe
 
 ## Chat
 
-- **Composer.** Home and Chat share one resting row. Focus puts the editor above the controls; dismissing the keyboard folds it back to one line. Keep the dictation waveform visible and skip the transition with Reduce Motion.
+- **Composer.** Home and Chat share one resting row. Focus puts the editor above the controls; dismissing the keyboard folds it back to one line. Keep the dictation waveform visible and skip the transition with Reduce Motion. Stop dictation sends the recording for automatic language identification and appends the transcript to the editable draft.
 - **Turn first.** Show submitted photos in the outgoing bubble while they upload. Keep draft edits off the transcript layout path. Resume the active or saved reply without resending. Normally follow only at the end; otherwise show **Jump to latest**. During CarPlay Voice, foreground Chat follows the live transcript as rows grow. Queue one typed turn during Voice.
 - **Truthful status.** Show current Voice activity, not lingering Speaking. Name the known step; a slow stream isn't an error and a tap isn't proof of success. Share failure copy across channels; distinguish failed tools, interrupted replies and uncertain writes.
+- **Chat header.** Keep Factory Live Activity notices in Factory and its task detail. Use the existing conversation controls for Chat failures and recovery.
 - **Tool tree.** Use an icon, action label and inline disclosure. While running, trace the outline and shimmer the label; don't pulse the icon. Any running child takes precedence, then failure, then refusal; show success only when all succeed. Status works without colour or motion. Omit counts and filler.
 - **Result blocks.** Place results on the conversation background and retain them in history. Maps and HTML omit the host title. An HTML window starts as a compact, soft-edged preview; a vertical swipe scrolls Chat. Expand from the ellipsis to an interactive full-screen view. Close returns to the same conversation. Use a borderless ellipsis where available. Show date, place and units; put actions, source and issue time in the result menu. Charts use one scale per unit, gaps for missing data and View/Copy data. Keep a text alternative and ordinary prose unboxed.
 
@@ -65,7 +70,7 @@ Circular complications draw their symbols and task count on a clear background. 
 - **Factory** leads with Needs you, then the grouped pipeline. The task detail uses a glass progress rail with titles below the markers. Use the primary accent for the current stage and secondary for completed stages, with text or glyphs to distinguish outcomes. Selecting a stage shows its evidence and actions without changing the current stage. Live Activity shows the same stages as segments, with the Factory symbol, task status and elapsed time where space allows. Keep actions scoped to the project and never show a previous task's result while a new one loads.
 - **Usage and Status** put the summary first. Usage discloses resource details for the selected period. Status leads with service issues and one segment per check. Keep maintenance separate. Show failures and their time until recovery; show a refresh error beside the last snapshot.
 - **Health** stacks Training, Steps, Sleep and Nutrition with independent periods. Body trend filters actual readings by metric and period. Lift and workout sheets fit the weight/reps/sets row or session grid. Training pairs workout count with workout kcal. Today shows the selected session's measured heart rate; longer periods show daily kcal with drill-down. All has monthly kcal and a labelled last-30-days type breakdown. Label partial energy as a lower bound. Expand Workout types and Saved max lifts, including editable history. The footer has search and +. Scan meal attaches a photo to Chat without sending.
-- **Settings** shows saved values and actionable errors. Appearance shares the Gradient, Frost and Glass finish; per-card overrides change colour only. Keep the sign-in and lock cover in effect during a pending response.
+- **Settings** shows saved values and actionable errors. Appearance groups colours and material controls with the orb and theme. Advanced changes density, corner radius and motion on supported native surfaces. Per-card overrides change colour. Edit Soul and About me in Settings and review past versions in History and undo. Keep the sign-in and lock cover in effect during a pending response.
 
 ## CarPlay
 

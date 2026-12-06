@@ -5,11 +5,12 @@ struct WatchSnapshotAge: View {
     let date: Date
     var body: some View {
         (Text("Saved") + Text(" ") + Text(date, style: .relative))
-            .font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+            .font(.system(size: 9)).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
     }
 }
 
 struct WatchDashboardView: View {
+    @Environment(\.jarvisTheme) private var theme
     let voiceActive: Bool
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -26,16 +27,16 @@ struct WatchDashboardView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     dashboardActions
                     if loading && connection.dashboard == nil {
-                        ProgressView("Loading dashboard").font(.caption)
+                        JarvisProgressIndicator(title: Text("Loading dashboard")).font(.caption)
                     }
                     if let failure = connection.dashboardError, connection.reachable {
-                        Text(failure).font(.caption).foregroundStyle(.secondary)
+                        Text(failure).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     if !connection.reachable {
                         if connection.connecting {
-                            Text("Connecting to iPhone…").font(.caption).foregroundStyle(.secondary)
+                            Text("Connecting to iPhone…").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         } else {
-                            Text("Open Jarvis on your iPhone to connect.").font(.caption).foregroundStyle(.secondary)
+                            Text("Open Jarvis on your iPhone to connect.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
                     let snapshot = connection.dashboard
@@ -60,13 +61,13 @@ struct WatchDashboardView: View {
                                     WatchTaskPreviewRows(titles: preview.tasks.map(\.text))
                                 } else if preview.totalCount == 0 { missing("No tasks due today") }
                                 else {
-                                    Text("\(preview.totalCount) today, including overdue").font(.caption2).foregroundStyle(.secondary)
+                                    Text("\(preview.totalCount) today, including overdue").font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                                     WatchTaskPreviewRows(titles: preview.tasks.map(\.text))
                                 }
                             } else if let health = connection.snapshot, let count = health.tasksToday {
                                 if !health.isCurrent(at: context.date) { WatchSnapshotAge(date: health.generatedAt) }
                                 Text(count == 0 ? "No tasks due today" : "\(count) today, including overdue")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                 if count > 0 { missing("Task titles unavailable. Open the full list.") }
                             } else { missing(loading ? "Loading today's tasks…" : "Today's tasks unavailable") }
                         }.id("tasks")
@@ -126,7 +127,7 @@ struct WatchDashboardView: View {
                     WatchOrb().frame(width: 22, height: 22)
                     Text(voiceActive ? "Resume" : "Chat")
                 }
-                .frame(maxWidth: .infinity, minHeight: WatchStyle.controlHeight)
+                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel(voiceActive ? "Resume voice" : "Chat")
@@ -136,10 +137,10 @@ struct WatchDashboardView: View {
                 .accessibilityHidden(true)
             NavigationLink(value: WatchRoute.menu) {
                 HStack(spacing: 4) {
-                    Image(systemName: "square.grid.2x2").foregroundStyle(WatchStyle.accent)
+                    JarvisIcon(.squareGrid2x2).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     Text("Menu")
                 }
-                .frame(maxWidth: .infinity, minHeight: WatchStyle.controlHeight)
+                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
         }
@@ -156,11 +157,11 @@ struct WatchDashboardView: View {
                 let next = entries.first
                 HStack(alignment: .firstTextBaseline) {
                     Label { WatchDashboardHeading(title: "Up Next") } icon: {
-                        Image(systemName: "calendar").foregroundStyle(WatchStyle.accent)
+                        JarvisIcon(.calendar).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     }
                     Spacer(minLength: 3)
-                    Image(systemName: "chevron.forward")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    JarvisIcon(.chevronForward)
+                        .font(.caption.weight(.semibold)).foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityHidden(true)
                 }
                 if snapshot == nil {
@@ -171,20 +172,20 @@ struct WatchDashboardView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         if current {
                             Text(next.start > now ? next.start.formatted(.relative(presentation: .named)) : "Happening now")
-                                .font(.system(.body, design: .rounded, weight: .semibold)).foregroundStyle(WatchStyle.accent)
+                                .font(.system(.body, design: .rounded, weight: .semibold)).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                         }
                         Text(next.start.formatted(date: .omitted, time: .shortened) + "–" +
                              next.end.formatted(date: Calendar.current.isDate(next.start, inSameDayAs: next.end) ? .omitted : .abbreviated,
                                                 time: .shortened))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         if current && entries.count > 1 {
                             WatchAgendaTimeline(intervals: entries.map { DateInterval(start: $0.start, end: max($0.start, $0.end)) }, now: now)
                         }
                     } else if current { missing("No more events today") }
-                    else { Text("No events in saved agenda").font(.caption).foregroundStyle(.secondary) }
+                    else { Text("No events in saved agenda").font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                 } else { missing("Agenda unavailable") }
             }
-            .padding(WatchStyle.cardInset)
+            .padding(theme.spacing.watchCardInset)
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(WatchSurface())
             .contentShape(Rectangle())
@@ -201,30 +202,30 @@ struct WatchDashboardView: View {
                     workoutCount("Run", count: health.runs, goal: health.runGoal)
                 }
                 Text("Week of \(health.weekStart.formatted(.dateTime.month(.abbreviated).day()))")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if let rows = workoutRows {
                 if workoutFailed || workoutReadAt.map({ now.timeIntervalSince($0) >= 900 }) != false {
-                    Text("Saved workouts · not current").font(.caption2).foregroundStyle(.secondary)
+                    Text("Saved workouts · not current").font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let row = rows.max(by: { workoutDate($0) < workoutDate($1) }) {
                     Text(JarvisHealthLocalization.workoutName(row["workout_type"]?.stringValue, language: .en))
                         .font(.system(.title3, design: .rounded, weight: .semibold))
                     if let stamp = row["start_at"]?.stringValue, let date = WatchDashboardDates.instant(stamp) {
                         Text(date, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute())
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     if let duration = row["duration_seconds"]?.numberValue {
                         Label("\((duration / 60).formatted(.number.precision(.fractionLength(0)))) min", systemImage: "stopwatch")
-                            .font(.caption).foregroundStyle(WatchStyle.accent)
+                            .font(.caption).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     }
                 } else {
-                    Text("No workouts in the last 7 days").font(.caption).foregroundStyle(.secondary)
+                    Text("No workouts in the last 7 days").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             } else if workoutFailed || (!connection.reachable && !connection.connecting) {
-                Text("Workouts unavailable").font(.caption).foregroundStyle(.secondary)
+                Text("Workouts unavailable").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             } else {
-                Text("Loading workouts…").font(.caption).foregroundStyle(.secondary)
+                Text("Loading workouts…").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -237,9 +238,9 @@ struct WatchDashboardView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(count.map(String.init) ?? "—").font(.system(.title2, design: .rounded, weight: .semibold))
-                if let goal, goal > 0 { Text("/ \(goal)").font(.caption).foregroundStyle(.secondary) }
+                if let goal, goal > 0 { Text("/ \(goal)").font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
             }
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }.frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title + " this week")
@@ -257,7 +258,7 @@ struct WatchDashboardView: View {
         }
     }
     private func missing(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(text).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).fixedSize(horizontal: false, vertical: true)
     }
     private func refresh() async {
         guard !loading else { return }
@@ -330,15 +331,15 @@ struct WatchDashboardSection<Content: View>: View {
         VStack(alignment: .leading, spacing: 9) {
             NavigationLink(value: route) {
                 HStack {
-                    Image(systemName: symbol).foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
+                    Image(systemName: symbol).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
                     WatchDashboardHeading(title: title)
                     Spacer()
-                    Image(systemName: "chevron.forward")
+                    JarvisIcon(.chevronForward)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: WatchStyle.controlHeight)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -361,7 +362,7 @@ struct WatchComplicationPreviewView: View {
             let height = width * 82 / 193
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if kind == nil { Text("Synthetic data").font(.caption).foregroundStyle(.secondary) }
+                    if kind == nil { Text("Synthetic data").font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                     if kind == nil || kind == "nutrition" {
                         WatchNutritionComplicationView(entry: entry).frame(width: width, height: height)
                     }
@@ -393,7 +394,7 @@ struct WatchAgendaTimeline: View {
     private var end: Date { start.addingTimeInterval(3 * 3600) }
     var body: some View {
         VStack(spacing: 4) {
-            Canvas { [accent = WatchStyle.accent, markerColor = WatchStyle.secondaryAccent] context, size in
+            Canvas { [accent = JarvisPalette.shared.primaryDarkColor, markerColor = JarvisPalette.shared.secondaryDarkColor] context, size in
                 let width = max(0, size.width)
                 let height = max(0, size.height)
                 let total = end.timeIntervalSince(start)
@@ -422,7 +423,7 @@ struct WatchAgendaTimeline: View {
                     if hour > 0 { Spacer(minLength: 0) }
                     Text(start.addingTimeInterval(Double(hour) * 3600), format: .dateTime.hour())
                 }
-            }.font(.system(.caption2, design: .rounded)).foregroundStyle(.secondary)
+            }.font(.system(.caption2, design: .rounded)).foregroundStyle(JarvisTextTone.secondary.style)
         }.accessibilityHidden(true)
     }
 }

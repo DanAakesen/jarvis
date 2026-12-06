@@ -19,7 +19,7 @@ struct JarvisGymStepsWidgetView: View {
         JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Image(systemName: "figure.walk").foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
+                    JarvisIcon(.figureWalk).foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
                     Text(JarvisWidgetFormat.count(data.stepsToday, language: language))
                         .font(.title.weight(.bold))
                         .lineLimit(1)
@@ -88,7 +88,7 @@ struct JarvisGymMediumWidgetView: View {
                     JarvisWidgetStateView(state: entry.composition, language: entry.language, emptyCopy: .emptyGym, skeletonRows: 3) { _, _ in EmptyView() }
                 }
                 GridRow {
-                    Image(systemName: "figure.walk").font(.caption).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
+                    JarvisIcon(.figureWalk).font(.caption).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
                     Text(JarvisTodayLocalization.string(.dailySteps, language: entry.language))
                         .font(.caption.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
                         .accessibilityValue(Text(today.map { "Today, \($0.formatted()) steps" } ?? "No reading today"))
@@ -229,7 +229,7 @@ struct JarvisGymLargeWidgetView: View {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "figure.walk").foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
+                        JarvisIcon(.figureWalk).foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
                         Text(JarvisWidgetFormat.count(data.averageSteps, language: language))
                             .font(.title.weight(.bold))
                         Text(JarvisWidgetCopy.average.text(language: language))

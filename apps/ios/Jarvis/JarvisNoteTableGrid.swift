@@ -14,7 +14,7 @@ struct JarvisNoteTableGrid: View {
                                 ForEach(table.rows[row].indices, id: \.self) { column in
                                     TextField(row == 0 ? "Heading \(column + 1)" : "", text: cell(row, column))
                                         .font(row == 0 ? .body.weight(.semibold) : .body)
-                                        .padding(.horizontal, 8).frame(width: 145, height: 44)
+                                        .jarvisPadding(.horizontal, .small).frame(width: 145, height: 44)
                                         .background((JarvisSurfacePalette.shared.color("field") ?? Color.primary).opacity(row == 0 ? 0.15 : 0.075))
                                         .accessibilityLabel("Row \(row + 1), column \(column + 1)")
                                 }

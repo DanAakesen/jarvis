@@ -63,3 +63,29 @@ it('cites distinct long calendar IDs through the bounded completion transport', 
     expect(await brief.read()).toMatchObject({ state: 'generated', evidenceRefs: events.slice(-12).map(fact => fact.ref) });
   } finally { brief.close(); }
 });
+
+it('reuses the Home brief until the supplied owner profile changes', async () => {
+  const now = '2026-12-06T07:00:00Z';
+  let aboutMe = 'Working on project A';
+  let calls = 0;
+  const brief = new HomeBriefService({
+    now: () => Date.parse(now), ownerObjectId: 'owner',
+    settingsStore: { read: async () => ({ 'profile.about_me': JSON.stringify(aboutMe) }), write: async () => {} },
+    sources: (['calendar', 'todos'] as const).map(id => ({
+      id, label: id, read: async () => ({ source: id, state: 'ok', facts: [], reason: null, observedAt: now }),
+    })),
+    model: async ({ user }) => {
+      calls += 1;
+      const profile = (JSON.parse(user) as { aboutMe: string }).aboutMe;
+      return JSON.stringify({ text: profile, evidenceRefs: [] });
+    },
+  });
+  try {
+    expect(await brief.read()).toMatchObject({ text: aboutMe, state: 'generated' });
+    expect(await brief.read()).toMatchObject({ text: aboutMe });
+    expect(calls).toBe(1);
+    aboutMe = 'Working on project B';
+    expect(await brief.read()).toMatchObject({ text: aboutMe, state: 'generated' });
+    expect(calls).toBe(2);
+  } finally { brief.close(); }
+});

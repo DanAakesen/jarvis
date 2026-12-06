@@ -104,6 +104,7 @@ export interface PiStore {
   latestProactiveMessage(owner: string, since: Date, signal: AbortSignal): Promise<PiProactiveMessageContext | undefined>;
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
   latestProactiveMessageFeedback(owner: string, signal: AbortSignal): Promise<PiProactiveMessageFeedback | undefined>;
+  recentMorningCheckIns(owner: string, before: Date, signal: AbortSignal): Promise<readonly string[]>;
   /** One look at a standing watch, recorded when the wake records it. The cost is filled in when the wake ends. */
   recordLook(watch: string, runId: string, at: Date, signal: AbortSignal): Promise<void>;
   /** Gives every look of a wake its share of what the wake cost. */
@@ -171,6 +172,7 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       feedback.set(`${owner}:${messageId}`, { owner, messageId, rating, text: message.text, at });
       return true;
     },
+    async recentMorningCheckIns() { return []; },
     async latestProactiveMessageFeedback(owner) {
       const latest = [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())
         .sort((a, b) => b.at.getTime() - a.at.getTime())[0];

@@ -11,6 +11,10 @@ type Preferences = {
 type Status = {
   paused:boolean; quietNow:boolean; nextSlotAt:string|null;
   budget:{estimatedSpendDkk:number;monthlyLimitDkk:number};
+  background?: {
+    lastDigest?: {at:string;outcome:string;reason?:string}|null;
+    lastReflection?: {at:string;profileChanged:boolean}|null;
+  }|null;
 };
 const switches=(names:string)=>names.split(" ").map(id=>({id,enabled:true}));
 let sample:Preferences={
@@ -76,6 +80,11 @@ export function ProactiveSettings({account}:{account:string|null}) {
   };
   if(!base||remote.loading)return <p role="status">{remote.error??"Loading proactive settings…"} {remote.error&&<Button onClick={refresh}>Retry</Button>}</p>;
   const values={...base,...changes}, live=status.data;
+  const digest=live?.background?.lastDigest;
+  const reflection=live?.background?.lastReflection;
+  const digestLabel=digest?.outcome==="digest sent outreach"?"Sent an update"
+    :digest?.outcome==="digest chose silence"?"Reviewed changes and stayed quiet"
+    :digest?.outcome==="digest outreach held"?`Reviewed changes. ${digest.reason??"Delivery was held."}`:null;
   const change=(patch:Partial<Preferences>)=>setChanges(previous=>({...previous,...patch}));
   const dirty=Object.keys(changes).length>0;
   async function save(event:FormEvent){
@@ -105,6 +114,8 @@ export function ProactiveSettings({account}:{account:string|null}) {
     {live&&<section className="insight-card">
       <div className="insight-pair"><strong>{live.paused?"Paused":live.quietNow?"Quiet hours":"Active"}</strong>
         {live.nextSlotAt&&<span>Next check · {new Date(live.nextSlotAt).toLocaleString()}</span>}</div>
+      {digest&&digestLabel&&<div className="insight-pair"><span>Last digest</span><span>{digestLabel} · {new Date(digest.at).toLocaleString()}</span></div>}
+      {reflection&&<div className="insight-pair"><span>{reflection.profileChanged?"About me updated":"Profile reviewed"}</span><span>{new Date(reflection.at).toLocaleString()}</span></div>}
       <div className="insight-pair"><span>Estimated this month</span><span>{live.budget.estimatedSpendDkk.toFixed(2)} / {live.budget.monthlyLimitDkk} DKK</span></div>
     </section>}
     <RecentChecks account={account} paused={base.paused}/>
@@ -116,7 +127,6 @@ export function ProactiveSettings({account}:{account:string|null}) {
       </SelectField>
       <label>Monthly budget (DKK)<input className="ui-field" type="number" min={0} max={100} required value={Number.isFinite(values.monthlyBudgetDkk)?values.monthlyBudgetDkk:""} onChange={e=>change({monthlyBudgetDkk:e.target.valueAsNumber})}/></label>
       <label>Background turns per day<input className="ui-field" type="number" min={1} max={12} required value={Number.isFinite(values.backgroundTurnsPerDay)?values.backgroundTurnsPerDay:""} onChange={e=>change({backgroundTurnsPerDay:e.target.valueAsNumber})}/></label>
-      <label>Guidance<textarea className="ui-field" rows={3} maxLength={1000} value={values.guidance} onChange={e=>change({guidance:e.target.value})}/></label>
       {(["sources","categories"] as const).map(key=><details key={key} className="settings-disclosure">
         <summary>{label(key)}<small>{values[key].filter(x=>x.enabled).length} enabled</small></summary>
         <div className="settings-fields">{values[key].map(item=><label className="settings-toggle" key={item.id}>{label(item.id)}

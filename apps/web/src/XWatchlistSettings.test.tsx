@@ -49,7 +49,7 @@ afterEach(() => vi.unstubAllGlobals());
 it('creates person and topic watches through the global settings endpoint and preserves independent settings drafts', async () => {
   const patches = openSettings();
   expect(await screen.findByText(/\$0\.015 · 3 post reads/)).toBeTruthy();
-  fireEvent.change(screen.getByLabelText('Identity and role description'), { target: { value: 'Unsaved identity' } });
+  fireEvent.change(screen.getByLabelText('Soul'), { target: { value: 'Unsaved identity' } });
   fireEvent.click(screen.getByRole('button', { name: 'Add person or topic' }));
   expect((screen.getByLabelText('How should Jarvis tell me?') as HTMLSelectElement).value).toBe('inbox');
   fireEvent.change(screen.getByLabelText('X handle'), { target: { value: '@Example' } });
@@ -58,7 +58,7 @@ it('creates person and topic watches through the global settings endpoint and pr
   await screen.findByText('@example');
   const person = { id: expect.stringMatching(/^[\da-f-]{36}$/u), handle: 'example', interest: 'Product releases', delivery: 'inbox', enabled: true };
   expect(patches[0]).toEqual({ expectedXWatches: [defaultTiboResetWatch], settings: { xWatchlist: { watches: [defaultTiboResetWatch, person] } } });
-  expect((screen.getByLabelText('Identity and role description') as HTMLTextAreaElement).value).toBe('Unsaved identity');
+  expect((screen.getByLabelText('Soul') as HTMLTextAreaElement).value).toBe('Unsaved identity');
   fireEvent.click(screen.getByRole('button', { name: 'Add person or topic' }));
   fireEvent.change(screen.getByLabelText('Entry type'), { target: { value: 'topic' } });
   expect(screen.queryByLabelText('X handle')).toBeNull();
@@ -69,13 +69,13 @@ it('creates person and topic watches through the global settings endpoint and pr
   expect(patches[1]?.settings.xWatchlist.watches.at(-1)).toMatchObject({ handle: null, delivery: 'push', interest: 'Space launches' });
 });
 
-it('retries the edited interest while preserving the phone�s new delivery choice and additional entry', async () => {
+it('retries the edited interest while preserving the phone’s new delivery choice and additional entry', async () => {
   const patches = openSettings({ conflict: true });
   fireEvent.click(await screen.findByRole('button', { name: 'Edit @thsottiaux' }));
   fireEvent.change(screen.getByLabelText('What should Jarvis look for?'), { target: { value: 'New limits' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save entry' }));
   await screen.findByText(/list changed on another device/);
-  expect((screen.getByLabelText('What should Jarvis look for?') as HTMLInputElement).value).toBe('New limits');
+  expect((screen.getByLabelText('What should Jarvis look for?') as HTMLTextAreaElement).value).toBe('New limits');
   expect(screen.getByText(serverWatch.interest)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Save entry' }));
   await screen.findByText('Saved.');

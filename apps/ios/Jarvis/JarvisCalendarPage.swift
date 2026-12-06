@@ -98,7 +98,7 @@ struct JarvisCalendarPage: View {
         }, sections: {
             VStack(alignment: .leading, spacing: 8) {
                 Text(search.isEmpty ? label(date, .dateTime.weekday(.wide).day().month(.wide)) : "Search results").font(.headline)
-                if loading { ProgressView() }
+                if loading { JarvisProgressIndicator() }
                 if let error {
                     Text(error).font(.footnote)
                     JarvisLabelledButton(title: "Refresh", systemImage: "arrow.clockwise") { refresh = UUID() }
@@ -116,7 +116,7 @@ struct JarvisCalendarPage: View {
                     .id(draft.id)
                 }
                 if listed.isEmpty && !loading && error == nil {
-                    Text(search.isEmpty ? "No appointments" : "No matching appointments").foregroundStyle(.secondary)
+                    Text(search.isEmpty ? "No appointments" : "No matching appointments").foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 ForEach(listed) { event in
                     VStack(alignment: .leading, spacing: 8) {
@@ -131,7 +131,7 @@ struct JarvisCalendarPage: View {
                                 }
                                 Text(event.title).font(.body.weight(.semibold)).multilineTextAlignment(.leading)
                                 Spacer()
-                                Image(systemName: draft?.id == event.id ? "chevron.down" : "chevron.right").font(.caption)
+                                JarvisIcon(draft?.id == event.id ? .chevronDown : .chevronRight).font(.caption)
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         if let draft, !draft.isNew, draft.id == event.id { Divider(); editor(draft) }
@@ -151,7 +151,7 @@ struct JarvisCalendarPage: View {
                         startDraft(at: calendar.date(bySettingHour: 9, minute: 0, second: 0, of: date) ?? date)
                     }
                 }
-            }.padding(.horizontal).padding(.vertical, 4)
+            }.padding(.horizontal).jarvisPadding(.vertical, .xSmall)
         }
         .disabled(busy)
         .environment(\.calendar, calendar).environment(\.timeZone, calendar.timeZone)
@@ -181,7 +181,7 @@ struct JarvisCalendarPage: View {
             if let current = conflict, current.id == value.id {
                 Text("Google Calendar has a newer version.").font(.subheadline.bold())
                 Text(current.title + " · " + label(current.start, .dateTime.day().month().year().hour().minute()) + " – " + label(current.end, .dateTime.day().month().year().hour().minute()))
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 Button("Use calendar version") { draft = CalendarDraft(current); conflict = nil }
                 Button("Keep my changes") {
                     var updated = CalendarDraft(current)

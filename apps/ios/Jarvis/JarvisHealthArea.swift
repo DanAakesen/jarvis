@@ -320,11 +320,11 @@ struct JarvisHealthArea: View {
                             failureRow(firstFailure(in: dashboard))
                         }
                         if let capabilities = dashboard.capabilities, capabilities.availableSources.isEmpty {
-                            ContentUnavailableView(
-                                copy.text(.notAuthorised),
-                                systemImage: "heart.text.square"
+                            JarvisStateView(
+                                title: copy.text(.notAuthorised),
+                                systemImage: "heart.text.square",
+                                identifier: "health.empty"
                             )
-                            .accessibilityIdentifier("health.empty")
                         }
                         JarvisHealthCards(data: dashboard, goals: goals, language: language, client: client,
                                           dashboardLoadID: dashboardLoadID, steps: deviceSteps, night: sleepTimeline, onPhoto: onMealPhoto,
@@ -375,7 +375,7 @@ struct JarvisHealthArea: View {
             }
         }
         .jarvisPageHeader { header }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: dashboard?.preset)
+        .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: dashboard?.preset)
         .onAppear { goals = JarvisHealthGoals.load() }
         .jarvisPageBackground()
         .tint(JarvisDesignTokens.healthAccent)
@@ -519,14 +519,14 @@ struct JarvisHealthArea: View {
                 if ((liftsLoading && !liftsLoaded) || (vaultLiftsLoading && !vaultLiftsLoaded)) && combinedLiftRows.isEmpty {
                     JarvisHealthStateLine(state: .loading, language: language).jarvisListRow(separator: false)
                 } else if let liftFailure, combinedLiftRows.isEmpty, vaultLiftsFailed || gymModel?.notesClient == nil {
-                    Text(liftFailure.title(language: language)).foregroundStyle(.secondary)
+                    Text(liftFailure.title(language: language)).foregroundStyle(JarvisTextTone.secondary.style)
                         .jarvisListRow(separator: false)
                 } else if combinedLiftRows.isEmpty {
-                    Text(copy.text(vaultLiftsPartial || vaultNextOffset != nil || vaultLiftsFailed ? .partial : .noLifts)).foregroundStyle(.secondary).jarvisListRow(separator: false)
+                    Text(copy.text(vaultLiftsPartial || vaultNextOffset != nil || vaultLiftsFailed ? .partial : .noLifts)).foregroundStyle(JarvisTextTone.secondary.style).jarvisListRow(separator: false)
                 } else {
                     let recent = maximumLifts
                     if liftCursor != nil || vaultLiftsPartial || vaultNextOffset != nil || vaultLiftsFailed || (liftFailure != nil && liftFailure != .unavailable) {
-                        Text(copy.text(.partial)).font(.caption).foregroundStyle(.secondary)
+                        Text(copy.text(.partial)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             .jarvisListRow(separator: false)
                     }
                     ForEach(recent.indices, id: \.self) { index in
@@ -571,8 +571,8 @@ struct JarvisHealthArea: View {
             HStack {
                 Text("Saved max lifts").font(.headline)
                 Spacer()
-                Text("All time").font(.footnote).foregroundStyle(.secondary)
-            }.foregroundStyle(.primary)
+                Text("All time").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+            }.foregroundStyle(JarvisTextTone.primary.style)
         }
         .tint(.secondary)
         .accessibilityElement(children: .contain)
@@ -589,9 +589,9 @@ struct JarvisHealthArea: View {
 
     private func lastLiftContent(_ lift: [String: JSONValue]) -> some View {
             HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-                Image(systemName: "dumbbell").foregroundStyle(JarvisDesignTokens.healthAccent)
+                JarvisIcon(.dumbbell).foregroundStyle(JarvisDesignTokens.healthAccent)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(lift["exerciseName"]?.stringValue ?? copy.text(.workout)).font(.body)
                     let metrics = [
                         lift["weightKg"]?.numberValue.map { "\($0.formatted(.number.locale(language.locale))) kg" },
@@ -599,12 +599,12 @@ struct JarvisHealthArea: View {
                         lift["sets"]?.numberValue.map { "\(formatNumber($0, language: language)) \(copy.text(.sets))" }
                     ].compactMap { $0 }
                     Text(metrics.joined(separator: " · "))
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Spacer(minLength: 0)
                 if let date = lift["performedAt"]?.stringValue {
                     Text(JarvisHealthLocalization.formattedDateTime(date, language: language))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             .accessibilityElement(children: .combine)
@@ -882,7 +882,7 @@ struct JarvisHealthArea: View {
 
     private func failureRow(_ failure: JarvisHealthFailure) -> some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-            Image(systemName: failure == .offline ? "wifi.slash" : "exclamationmark.triangle")
+            JarvisIcon(failure == .offline ? .wifiSlash : .exclamationmarkTriangle)
                 .accessibilityHidden(true)
             Text(failure.title(language: language))
                 .font(.subheadline)
@@ -903,11 +903,11 @@ struct JarvisHealthArea: View {
 
     private func freshnessLine(_ data: JarvisHealthDashboardData) -> some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-            Image(systemName: data.isStale ? "clock.arrow.circlepath" : "arrow.triangle.2.circlepath")
+            JarvisIcon(data.isStale ? .clockArrowCirclepath : .arrowTriangle2Circlepath)
                 .accessibilityHidden(true)
             Text(freshnessText(data))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(1)
         }
         .accessibilityElement(children: .combine)

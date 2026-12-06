@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 import UIKit
 
@@ -17,7 +18,7 @@ private struct JarvisSuccessFeedbackModifier: ViewModifier {
                 if let confirmation {
                     Label(confirmation.message, systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(JarvisTextTone.primary.style)
                         .padding(.horizontal, JarvisDesignTokens.contentInset)
                         .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
                         .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceCornerRadius)
@@ -29,8 +30,8 @@ private struct JarvisSuccessFeedbackModifier: ViewModifier {
                         .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.filterAnimationDuration), value: confirmation?.id)
-            .sensoryFeedback(.success, trigger: confirmation?.id) { _, new in new != nil }
+            .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.filterAnimationDuration), value: confirmation?.id)
+            .jarvisHaptics(.success, trigger: confirmation?.id) { _, new in new != nil }
             .onDisappear { confirmation = nil }
             .task(id: confirmation?.id) {
                 guard let current = confirmation else { return }

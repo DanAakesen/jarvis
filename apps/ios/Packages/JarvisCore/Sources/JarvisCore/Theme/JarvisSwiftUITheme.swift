@@ -1,0 +1,222 @@
+#if canImport(SwiftUI)
+import SwiftUI
+
+/// SwiftUI-facing values derived from the platform-independent specification.
+public struct JarvisSwiftUITheme {
+    public struct Spacing {
+        public let xSmall: CGFloat
+        public let xxSmall: CGFloat
+        public let compact: CGFloat
+        public let small: CGFloat
+        public let medium: CGFloat
+        public let large: CGFloat
+        public let xLarge: CGFloat
+        public let xxLarge: CGFloat
+        public let xxxLarge: CGFloat
+        public let listRowVertical: CGFloat
+        public let watchCardInset: CGFloat
+    }
+
+    public struct Radius {
+        public let tiny: CGFloat
+        public let control: CGFloat
+        public let card: CGFloat
+        public let surface: CGFloat
+        public let pill: CGFloat
+    }
+
+    public struct Size {
+        public let touchTarget: CGFloat
+        public let icon: CGFloat
+        public let statMinimumWidth: CGFloat
+        public let skeletonLineHeight: CGFloat
+        public let skeletonHeroHeight: CGFloat
+        public let compactChartHeight: CGFloat
+    }
+
+    public struct Typography {
+        public let caption: CGFloat
+        public let small: CGFloat
+        public let body: CGFloat
+        public let subsection: CGFloat
+        public let lead: CGFloat
+        public let subheading: CGFloat
+        public let title: CGFloat
+    }
+
+    public struct Motion {
+        public let short: TimeInterval
+        public let standard: TimeInterval
+        public let long: TimeInterval
+        public let scale: Double
+    }
+
+    public struct Material {
+        public let darkFillOpacity: Double
+        public let lightFillOpacity: Double
+        public let darkSolidFallback: Color
+        public let lightSolidFallback: Color
+        public let watchSolidFallback: Color
+    }
+
+    public struct Colors {
+        public let pageDark: Color
+        public let pageLight: Color
+        public let primaryAccentDark: Color
+        public let secondaryAccentDark: Color
+        public let textDark: Color
+        public let textLight: Color
+    }
+
+    public let spacing: Spacing
+    public let radius: Radius
+    public let size: Size
+    public let typography: Typography
+    public let motion: Motion
+    public let material: Material
+    public let colors: Colors
+
+    public static var baseline: JarvisSwiftUITheme { JarvisSwiftUITheme(spec: .baseline) }
+
+    public init(spec: JarvisThemeSpec = .baseline, profile: JarvisThemeProfile = .init()) {
+        self.init(resolved: JarvisResolvedTheme(spec: spec, profile: profile))
+    }
+
+    public init(resolved spec: JarvisResolvedTheme) {
+        spacing = .init(
+            xSmall: CGFloat(spec.spacing.xSmall), xxSmall: CGFloat(spec.spacing.xxSmall), compact: CGFloat(spec.spacing.compact),
+            small: CGFloat(spec.spacing.small), medium: CGFloat(spec.spacing.medium),
+            large: CGFloat(spec.spacing.large), xLarge: CGFloat(spec.spacing.xLarge), xxLarge: CGFloat(spec.spacing.xxLarge),
+            xxxLarge: CGFloat(spec.spacing.xxxLarge), listRowVertical: CGFloat(spec.spacing.listRowVertical),
+            watchCardInset: CGFloat(spec.spacing.watchCardInset)
+        )
+        radius = .init(tiny: CGFloat(spec.radius.tiny), control: CGFloat(spec.radius.control), card: CGFloat(spec.radius.card),
+                       surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill))
+        size = .init(touchTarget: CGFloat(spec.size.touchTarget), icon: CGFloat(spec.size.icon),
+                     statMinimumWidth: CGFloat(spec.size.statMinimumWidth),
+                     skeletonLineHeight: CGFloat(spec.size.skeletonLineHeight),
+                     skeletonHeroHeight: CGFloat(spec.size.skeletonHeroHeight),
+                     compactChartHeight: CGFloat(spec.size.compactChartHeight))
+        typography = .init(caption: CGFloat(spec.typography.caption), small: CGFloat(spec.typography.small),
+                           body: CGFloat(spec.typography.body), subsection: CGFloat(spec.typography.subsection),
+                           lead: CGFloat(spec.typography.lead), subheading: CGFloat(spec.typography.subheading),
+                           title: CGFloat(spec.typography.title))
+        motion = .init(short: spec.motion.short, standard: spec.motion.standard,
+                       long: spec.motion.long, scale: spec.motion.scale)
+        material = .init(darkFillOpacity: spec.material.darkFillOpacity,
+                         lightFillOpacity: spec.material.lightFillOpacity,
+                         darkSolidFallback: spec.material.darkSolidFallback.color,
+                         lightSolidFallback: spec.material.lightSolidFallback.color,
+                         watchSolidFallback: spec.material.watchSolidFallback.color)
+        colors = .init(pageDark: spec.colors.pageDark.color, pageLight: spec.colors.pageLight.color,
+                       primaryAccentDark: spec.colors.primaryAccentDark.color,
+                       secondaryAccentDark: spec.colors.secondaryAccentDark.color,
+                       textDark: spec.colors.textDark.color, textLight: spec.colors.textLight.color)
+    }
+}
+
+/// The native text hierarchy applied consistently over Jarvis surfaces.
+public enum JarvisTextTone {
+    case primary, secondary, tertiary
+
+    public var style: HierarchicalShapeStyle {
+        switch self {
+        case .primary: .primary
+        case .secondary: .secondary
+        case .tertiary: .tertiary
+        }
+    }
+}
+
+/// Native semantic status treatments across Apple surfaces.
+public enum JarvisStatusRole {
+    case running, attention, success, failure
+
+    public var color: Color {
+        switch self {
+        case .running: .orange
+        case .attention: .yellow
+        case .success: .green
+        case .failure: .red
+        }
+    }
+}
+
+private extension JarvisThemeSpec.RGB {
+    var color: Color { Color(red: red, green: green, blue: blue) }
+}
+
+private struct JarvisThemeProfileKey: EnvironmentKey {
+    static let defaultValue = JarvisThemeProfile()
+}
+
+public extension EnvironmentValues {
+    var jarvisThemeProfile: JarvisThemeProfile {
+        get { self[JarvisThemeProfileKey.self] }
+        set { self[JarvisThemeProfileKey.self] = newValue }
+    }
+
+    var jarvisTheme: JarvisSwiftUITheme {
+        JarvisSwiftUITheme(profile: jarvisThemeProfile)
+    }
+}
+
+public extension View {
+    /// Loads the latest profile from the shared App Group for extension and widget entry roots.
+    func jarvisSharedThemeProfile() -> some View {
+        environment(\.jarvisThemeProfile, JarvisSharedThemeProfile.load())
+    }
+
+    func jarvisHaptics<T: Equatable>(_ feedback: SensoryFeedback, trigger: T) -> some View {
+        sensoryFeedback(feedback, trigger: trigger)
+    }
+
+    func jarvisHaptics<T: Equatable>(_ feedback: SensoryFeedback, trigger: T,
+                                     condition: @escaping (T, T) -> Bool) -> some View {
+        sensoryFeedback(feedback, trigger: trigger, condition: condition)
+    }
+
+    func jarvisAnimation<Value: Equatable>(_ animation: Animation?, value: Value) -> some View {
+        modifier(JarvisMotionAnimation(animation: animation, value: value))
+    }
+}
+
+private struct JarvisMotionAnimation<Value: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
+    let animation: Animation?
+    let value: Value
+
+    func body(content: Content) -> some View {
+        content.animation(JarvisMotion.resolved(animation, profileScale: theme.motion.scale,
+                                                reduceMotion: reduceMotion), value: value)
+    }
+}
+
+public enum JarvisMotion {
+    public static func resolved(_ animation: Animation?, profileScale: Double, reduceMotion: Bool) -> Animation? {
+        guard let animation, let scale = duration(1, profileScale: profileScale, reduceMotion: reduceMotion) else {
+            return nil
+        }
+        return scale == 1 ? animation : animation.speed(1 / scale)
+    }
+
+    public static func duration(_ base: TimeInterval, profileScale: Double, reduceMotion: Bool) -> TimeInterval? {
+        guard !reduceMotion, profileScale > 0 else { return nil }
+        return base * min(2, max(0, profileScale.isFinite ? profileScale : 1))
+    }
+
+    public static func animate(_ animation: Animation?, profileScale: Double, reduceMotion: Bool,
+                               changes: () -> Void) {
+        withAnimation(resolved(animation, profileScale: profileScale, reduceMotion: reduceMotion), changes)
+    }
+}
+
+public extension JarvisSwiftUITheme.Motion {
+    /// OS Reduce Motion always disables optional animation. A zero profile scale does the same.
+    func duration(_ base: TimeInterval, reduceMotion: Bool) -> TimeInterval? {
+        guard !reduceMotion, scale > 0 else { return nil }
+        return base * scale
+    }
+}
+#endif

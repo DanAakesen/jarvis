@@ -22,7 +22,7 @@ struct JarvisChatPhotoPreview: View {
             } else if failed {
                 VStack(spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
                     if localData != nil {
-                        Image(systemName: "photo.badge.exclamationmark")
+                        JarvisIcon(.photoBadgeExclamationmark)
                             .accessibilityLabel("\(copy(.photoUnavailable)), \(name)")
                     } else {
                         Label(copy(.photoUnavailable), systemImage: "photo.badge.exclamationmark")

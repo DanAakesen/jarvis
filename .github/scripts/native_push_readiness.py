@@ -20,7 +20,7 @@ def summarize(app):
     properties = app['properties']
     container = next(c for c in properties['template']['containers'] if c['name'] == 'backend')
     env = {item['name']: item for item in container.get('env', [])}
-    flags = ['JARVIS_APPROVAL_NOTIFICATIONS_ENABLED', 'JARVIS_PROACTIVE_ENABLED',
+    flags = ['JARVIS_APPROVAL_NOTIFICATIONS_ENABLED', 'JARVIS_ACTIVITYKIT_ENABLED', 'JARVIS_PROACTIVE_ENABLED',
              'JARVIS_PROACTIVE_ALERTS_ENABLED', 'JARVIS_PUSH_ENABLED', 'JARVIS_HEALTH_ENABLED']
     required = ['APNS_TEAM_ID', 'APNS_KEY_ID', 'APNS_SIGNING_KEY', 'APNS_ENVIRONMENT']
     return {

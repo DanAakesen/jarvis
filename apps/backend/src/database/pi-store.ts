@@ -198,6 +198,19 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         );`, signal);
       return result.rowsAffected[0] === 1;
     },
+    async recentMorningCheckIns(owner, before, signal) {
+      const result = await query<{ text: string }>(databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('before', sql.DateTime2, before),
+      `SELECT TOP (5) LEFT(receipt.message_text, 450) AS text
+        FROM dbo.pi_message AS receipt
+        INNER JOIN dbo.proactive_runs AS run
+          ON run.id = TRY_CONVERT(uniqueidentifier, receipt.run_id) AND run.owner_object_id = receipt.owner_object_id
+        WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
+          AND receipt.at BETWEEN DATEADD(day, -7, @before) AND @before
+          AND RIGHT(run.slot_key, 6) = N'T07:00'
+        ORDER BY receipt.at DESC, receipt.id DESC;`, signal);
+      return result.recordset.map(row => row.text);
+    },
     async latestProactiveMessageFeedback(owner, signal) {
       const result = await query<PiProactiveMessageFeedback>(databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner),

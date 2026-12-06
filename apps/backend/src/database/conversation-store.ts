@@ -746,6 +746,35 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset.map((row) => ({ id: row.id, text: row.text, at: row.at }));
     },
 
+    async readDanMessagesAfter(messageId, limit) {
+      if (!/^(?:0|[1-9][0-9]{0,18})$/u.test(messageId) || BigInt(messageId) > 9_223_372_036_854_775_807n ||
+          !Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new RangeError('Reflection cursor or message limit is invalid');
+      }
+      const result = await databaseReadRequest(pool)
+        .input('limit', sql.Int, limit)
+        .input('afterId', sql.BigInt, BigInt(messageId))
+        .query<{ id: string; text: string; at: Date }>(`IF @afterId=0
+          BEGIN
+            WITH eligible AS (
+              SELECT m.id, m.text, m.at FROM dbo.messages AS m
+              INNER JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
+              WHERE m.role=N'dan'
+                AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id=s.id)
+            ), bounded AS (SELECT TOP (@limit) id,text,at FROM eligible ORDER BY id DESC)
+            SELECT CONVERT(varchar(20),id) AS id,text,at FROM bounded ORDER BY id ASC;
+          END
+          ELSE
+          BEGIN
+            SELECT TOP (@limit) CONVERT(varchar(20),m.id) AS id,m.text,m.at
+            FROM dbo.messages AS m INNER JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
+            WHERE m.role=N'dan' AND m.id>@afterId
+              AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id=s.id)
+            ORDER BY m.id ASC;
+          END`);
+      return result.recordset.map(row => ({ id: row.id, text: row.text, at: row.at }));
+    },
+
     async readRecentUserMessages(limit = 5) {
       if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
         throw new RangeError('Recent user message limit must be an integer from 1 to 20');

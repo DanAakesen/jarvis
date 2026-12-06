@@ -51,6 +51,9 @@ struct JarvisSettingsEditorView: View {
     @State private var saving = false
     @State private var selectedCard = "next"
     @State private var error: String?
+    @State private var profileHistory: [JarvisProfileHistoryEntry] = []
+    @State private var historyError: String?
+    @State private var restoringProfile = false
 
     private var fields: [JarvisSettingsField] {
         switch detail {
@@ -64,10 +67,9 @@ struct JarvisSettingsEditorView: View {
             ] + JarvisSurfaceSettings.keys.map { colour("appearance." + $0, .primaryColour) }
         case .instructions, .personality, .identity:
             return [
-                multiline("identity.description", .identityDescription, maximumLength: 2_000),
-                choice("personality.tone", .tone, response?.options["personalityTones"]?.arrayValues ?? []),
+                multiline("identity.description", .soul, maximumLength: 3_000),
+                multiline("aboutMe.text", .aboutMe, maximumLength: 3_000),
                 choice("personality.responseStyle", .responseStyle, response?.options["personalityResponseStyles"]?.arrayValues ?? []),
-                multiline("personality.customInstructions", .generalInstructions, maximumLength: 2_000),
                 multiline("personality.modeInstructions.present", .presentInstructions, maximumLength: 2_000),
                 multiline("personality.modeInstructions.away", .awayInstructions, maximumLength: 2_000),
                 multiline("personality.modeInstructions.on_the_move", .onTheMoveInstructions, maximumLength: 2_000),
@@ -188,7 +190,7 @@ struct JarvisSettingsEditorView: View {
                         Image("Theme" + theme.rawValue).resizable().scaledToFit().frame(width: 48, height: 48)
                             .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
                         HStack(spacing: 2) {
-                            if selected { Image(systemName: "checkmark") }
+                            if selected { JarvisIcon(.checkmark) }
                             Text(label)
                         }.font(.caption)
                     }
@@ -196,6 +198,21 @@ struct JarvisSettingsEditorView: View {
                     .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+    }
+
+    private var appearanceRegistry: JarvisSettingsValue? {
+        response?.options["appearanceRegistry"]
+    }
+
+    private var advancedAppearanceKeys: [String] {
+        guard case .object(let fields)? = appearanceRegistry else { return [] }
+        return fields.keys.sorted().filter { key in
+            fields[key]?["group"]?.stringValue == "advanced" && fields[key]?["nativeEditor"]?.booleanValue == true
+        }
+    }
+
+    private func appearanceLabel(_ key: String, fallback: String) -> String {
+        appearanceRegistry?[key]?["label"]?[language.rawValue]?.stringValue ?? fallback
     }
 
     private var draftMaterial: JarvisMaterialSettings {
@@ -239,12 +256,50 @@ struct JarvisSettingsEditorView: View {
                     .foregroundStyle(.red)
             }
             if detail == .appearance {
-                Section("Orb theme") { themeChoices }.disabled(response == nil || readOnly || saving)
+                Section("Basic") { themeChoices }.disabled(response == nil || readOnly || saving)
             }
             ForEach(fields.filter { !$0.id.contains(".surface-") && !$0.id.hasPrefix("appearance.card-glow") }) { field in
                 fieldRow(field)
                     .disabled(response == nil || readOnly || saving)
                     .accessibilityHint(response == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
+            }
+            if detail == .instructions {
+                Section(copy(.profileHistory)) {
+                    if let historyError {
+                        Text(historyError).foregroundStyle(JarvisTextTone.secondary.style)
+                        JarvisLabelledButton(title: copy(.retry), systemImage: "arrow.clockwise", isDisabled: restoringProfile) {
+                            Task { await loadProfileHistory() }
+                        }
+                    } else {
+                        let newestRevisions = Dictionary(grouping: profileHistory, by: \.field)
+                            .compactMapValues { $0.map(\.revision).max() }
+                        if profileHistory.isEmpty {
+                            Text(copy(.profileHistoryEmpty)).foregroundStyle(JarvisTextTone.secondary.style)
+                        }
+                        ForEach(profileHistory.sorted { $0.changedAt > $1.changedAt }) { entry in
+                            let isCurrent = newestRevisions[entry.field] == entry.revision
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(entry.field == "soul" ? copy(.soul) : copy(.aboutMe)) · \(copy(.revision)) \(entry.revision)")
+                                    Text(entry.changedAt).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                    if let sourceIds = entry.sourceMessageIds, !sourceIds.isEmpty {
+                                        Text("\(copy(.profileSources)): \(sourceIds.joined(separator: ", "))")
+                                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                if isCurrent {
+                                    Text(copy(.currentProfileRevision))
+                                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                } else {
+                                    JarvisLabelledButton(title: copy(.restore), isBusy: restoringProfile, isDisabled: readOnly) {
+                                        Task { await restoreProfile(entry) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if detail == .appearance {
                 Section("Surface appearance") {
@@ -254,7 +309,7 @@ struct JarvisSettingsEditorView: View {
                         HStack {
                             Text("Up Next").font(.headline)
                             Spacer()
-                            Image(systemName: "calendar").foregroundStyle(previewPalette.primaryColor)
+                            JarvisIcon(.calendar).foregroundStyle(previewPalette.primaryColor)
                         }
                         .padding().background {
                             JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous),
@@ -269,12 +324,12 @@ struct JarvisSettingsEditorView: View {
                     }
                     ForEach(JarvisMaterialControl.allCases, id: \.self) { control in
                         let percent = material.percentages[control.rawValue] ?? control.defaultPercent
-                        let label = control.rawValue.capitalized
+                        let label = appearanceLabel(control.rawValue, fallback: control.rawValue.capitalized)
                         VStack(alignment: .leading) {
                             HStack {
                                 Text(label)
                                 Spacer()
-                                Text(Double(percent) / 100, format: .percent).monospacedDigit().foregroundStyle(.secondary)
+                                Text(Double(percent) / 100, format: .percent).monospacedDigit().foregroundStyle(JarvisTextTone.secondary.style)
                             }.accessibilityHidden(true)
                             Slider(value: Binding(get: { Double(percent) },
                                                   set: { setMaterial(Int($0.rounded()), for: control) }),
@@ -288,7 +343,12 @@ struct JarvisSettingsEditorView: View {
                         for control in JarvisMaterialControl.allCases { setMaterial(control.defaultPercent, for: control) }
                     }.disabled(material.percentages == JarvisMaterialSettings().percentages)
                 }.disabled(response == nil || readOnly || saving)
-                Section("Background colors") {
+                Section("Advanced") {
+                    ForEach(advancedAppearanceKeys, id: \.self) { key in
+                        if let field = appearanceRegistry?[key] {
+                            advancedAppearanceRow(key, field: field)
+                        }
+                    }
                     ForEach(fields.filter { field in JarvisSurfaceSettings.roles.contains(surfaceRole(field)) }) { field in
                         fieldRow(field)
                     }
@@ -329,7 +389,10 @@ struct JarvisSettingsEditorView: View {
             }
             .sharedBackgroundVisibility(.hidden)
         }
-        .task { initializeDraft() }
+        .task {
+            initializeDraft()
+            if detail == .instructions { await loadProfileHistory() }
+        }
         .onChange(of: response) { _, _ in
             if detail == .appearance, !hasChanges {
                 editState = nil
@@ -340,6 +403,45 @@ struct JarvisSettingsEditorView: View {
         .onChange(of: readOnly) { _, isReadOnly in
             if isReadOnly { error = copy(.readOnly) }
         }
+    }
+
+    @ViewBuilder
+    private func advancedAppearanceRow(_ key: String, field: JarvisSettingsValue) -> some View {
+        let label = appearanceLabel(key, fallback: key.capitalized)
+        let initial = key == "radius" ? JarvisSettingsValue.number(JarvisThemeSpec.baseline.radius.surface) : field["default"]
+        let current = editState?.value["appearance"]?[key] ?? initial
+        if let options = field["schema"]?["enum"]?.arrayValues, let selected = current?.stringValue {
+            Picker(label, selection: Binding(
+                get: { selected },
+                set: { setAppearanceValue(.string($0), key: key) }
+            )) {
+                ForEach(options, id: \.self) { value in Text(value.capitalized).tag(value) }
+            }
+        } else if let minimum = field["schema"]?["minimum"]?.integerValue,
+                  let maximum = field["schema"]?["maximum"]?.integerValue, minimum < maximum {
+            let value: Double = switch current {
+            case .number(let number): number
+            case .integer(let number): Double(number)
+            default: Double(minimum)
+            }
+            VStack(alignment: .leading) {
+                LabeledContent(label) {
+                    Text(value, format: .number.precision(.fractionLength(0...1))).monospacedDigit()
+                }
+                .accessibilityHidden(true)
+                Slider(value: Binding(get: { min(max(value, Double(minimum)), Double(maximum)) },
+                                      set: { setAppearanceValue(.number($0), key: key) }),
+                       in: Double(minimum)...Double(maximum), step: 1)
+                    .accessibilityLabel(label)
+            }
+        }
+    }
+
+    private func setAppearanceValue(_ value: JarvisSettingsValue, key: String) {
+        guard var state = editState else { return }
+        state.set(value, area: "appearance", key: key)
+        editState = state
+        error = nil
     }
 
     private func setMaterial(_ percent: Int, for control: JarvisMaterialControl) {
@@ -552,6 +654,32 @@ struct JarvisSettingsEditorView: View {
         case "codex": .roleCodex
         case "copilot": .roleCopilot
         default: .model
+        }
+    }
+
+    private func loadProfileHistory() async {
+        guard let client else { historyError = copy(.unavailable); return }
+        do {
+            profileHistory = try await client.loadProfileHistory()
+            historyError = nil
+        } catch {
+            historyError = copy(.loadFailed)
+        }
+    }
+
+    private func restoreProfile(_ entry: JarvisProfileHistoryEntry) async {
+        guard let client, !readOnly, !restoringProfile else { return }
+        restoringProfile = true
+        defer { restoringProfile = false }
+        let area = entry.field == "soul" ? "identity" : "aboutMe"
+        let key = entry.field == "soul" ? "description" : "text"
+        do {
+            let saved = try await client.saveSettings(.init(areas: [area: [key: .string(entry.content)]]))
+            onSaved(saved)
+            dismiss()
+        } catch {
+            historyError = copy(.saveFailed)
+            onFailure(error)
         }
     }
 

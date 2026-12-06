@@ -76,7 +76,7 @@ struct JarvisCalendarTimeline: View {
                         ForEach(0..<25) { index in
                             HStack(spacing: 3) {
                                 Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary).frame(width: gutter - 3, alignment: .leading)
+                                    .foregroundStyle(JarvisTextTone.secondary.style).frame(width: gutter - 3, alignment: .leading)
                                 Rectangle().fill(.secondary.opacity(0.22)).frame(height: 0.5)
                             }
                             .frame(height: 12).offset(y: CGFloat(index) * hour)
@@ -146,7 +146,7 @@ struct JarvisCalendarTimeline: View {
             let time = clock(start)
             Text(start, style: .time)
                 .font(.caption.weight(.semibold)).monospacedDigit()
-                .padding(.horizontal, 4)
+                .jarvisPadding(.horizontal, .xSmall)
                 .frame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
                 .foregroundStyle(JarvisDesignTokens.primaryAccent)
                 .background(JarvisDesignTokens.primaryAccent.opacity(0.25), in: RoundedRectangle(cornerRadius: 5))
@@ -197,7 +197,7 @@ struct JarvisCalendarTimeline: View {
             if !compact {
                 Text(event.start, style: .time).font(.caption2)
             }
-        }.padding(.horizontal, compact ? 2 : 6).padding(.top, 2)
+        }.padding(.horizontal, compact ? 2 : 6).jarvisPadding(.top, .xxSmall)
         .foregroundStyle(JarvisDesignTokens.primaryAccent)
         .accessibilityLabel(Text(event.title) + Text(", ") + Text(event.start, style: .time))
     }

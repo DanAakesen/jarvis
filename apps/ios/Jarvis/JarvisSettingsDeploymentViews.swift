@@ -24,13 +24,13 @@ struct JarvisDeploymentsSettingsView: View {
                 Text(error).foregroundStyle(.red)
             }
             if let notice {
-                Text(notice).foregroundStyle(.secondary)
+                Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if loading && catalogue == nil {
                 JarvisLoadingView(title: copy(.loading))
             } else if let catalogue {
                 if catalogue.deployments.isEmpty {
-                    Text(copy(.noItems)).foregroundStyle(.secondary)
+                    Text(copy(.noItems)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 ForEach(catalogue.deployments) { deployment in
                     VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
@@ -51,14 +51,14 @@ struct JarvisDeploymentsSettingsView: View {
                         }
                         Text("\(deployment.model) · \(deployment.version) · \(deployment.sku)")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         Text("\(copy(.deploymentCapacity)): \(deployment.capacity)")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         if !deployment.capabilities.isEmpty {
                             Text(deployment.capabilities.joined(separator: " · "))
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
                     .frame(minHeight: JarvisDesignTokens.settingsRowMinimumHeight)
@@ -182,7 +182,7 @@ struct JarvisNewDeploymentView: View {
                 Text(error).foregroundStyle(.red)
             }
             if let notice {
-                Text(notice).foregroundStyle(.secondary)
+                Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
             JarvisSettingsTextField(title: copy(.deploymentModel), text: $model,
                                     identifier: "settings.deployment.model")

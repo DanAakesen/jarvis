@@ -4,6 +4,7 @@ import SwiftUI
 struct WorkspacesView: View {
     @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var loadState: LoadState = .loading
     @State private var signInRequired = false
     @State private var items: [SavedWorkspaceItem] = []
@@ -28,9 +29,7 @@ struct WorkspacesView: View {
 
     var body: some View {
         results
-        .jarvisPageHeader { JarvisPageHeader(title: text(.title), language: language) }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
+        .jarvisPageChrome(title: text(.title), language: language) { EmptyView() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             searchField
                 .padding(.top, JarvisDesignTokens.contentSpacing / 2)
@@ -99,7 +98,8 @@ struct WorkspacesView: View {
             isSelected: selected,
             usesSelectionFeedback: true
         ) {
-            withAnimation(reduceMotion ? nil : .snappy(duration: JarvisDesignTokens.filterAnimationDuration)) {
+            JarvisMotion.animate(.snappy(duration: JarvisDesignTokens.filterAnimationDuration),
+                                 profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                 selectedKind = selected ? nil : kind
             }
         }
@@ -107,8 +107,8 @@ struct WorkspacesView: View {
 
     private var searchField: some View {
         HStack(spacing: JarvisDesignTokens.rowSpacing) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
+            JarvisIcon(.magnifyingGlass)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             TextField(text(.search), text: $query)
                 .textInputAutocapitalization(.never)
@@ -137,7 +137,7 @@ struct WorkspacesView: View {
     private var isInitialLoading: Bool { !isCurrentFilter || (loadState == .loading && !hasLoadedPage) }
 
     @ViewBuilder private var pageHead: some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if isCurrentFilter && hasLoadedPage {
                 JarvisPageHeadline(phrase: JarvisPagePhrase(markup: formatted(.pageSummary, items.count)))
             }
@@ -165,14 +165,14 @@ struct WorkspacesView: View {
                     .accessibilityIdentifier("workspaces.refreshing")
             }
             if let notice {
-                Text(notice).font(.footnote).foregroundStyle(.secondary)
+                Text(notice).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
             if loadState == .stale {
                 JarvisLabelledButton(title: text(.retry)) { refresh() }
             }
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.inset)
+        .jarvisPadding(.horizontal, .large)
     }
 
     private var results: some View {
@@ -189,7 +189,7 @@ struct WorkspacesView: View {
                     Section {
                         Label(text(.offlineSaved), systemImage: "wifi.slash")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
                             .listRowSeparator(.hidden)
                     }
@@ -261,34 +261,34 @@ struct WorkspacesView: View {
                 HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
                     Image(systemName: symbol(for: item.kind))
                         .font(.system(size: JarvisDesignTokens.iconSize))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(width: JarvisDesignTokens.iconSize, height: JarvisDesignTokens.iconSize)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.title)
                                 .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(JarvisTextTone.primary.style)
                                 .multilineTextAlignment(.leading)
                                 .lineLimit(2)
                             Spacer(minLength: 4)
                             if openedItemID == item.id {
                                 Label(text(.opened), systemImage: "checkmark")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                             }
                             Text(formatWhen(item.createdAt))
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(1)
                         }
                         Text(kindLabel(item.kind))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         if !item.promptSummary.isEmpty {
                             Text(item.promptSummary)
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }
@@ -321,7 +321,7 @@ struct WorkspacesView: View {
                 }
             }
         }
-        .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+        .jarvisPadding(.vertical, .listRowVertical)
         .jarvisSwipeRow(leading: [
             .init(id: "workspaces.swipe.pin.\(item.id)", title: text(item.pinned ? .unpin : .pin),
                 systemImage: item.pinned ? "pin.slash" : "pin") {
@@ -334,9 +334,9 @@ struct WorkspacesView: View {
         ], isEnabled: !busyItems.contains(item.id))
         .listRowInsets(EdgeInsets(
             top: 0,
-            leading: JarvisPageHeaderMetrics.rowInset,
+            leading: JarvisSwiftUITheme.baseline.spacing.large,
             bottom: 0,
-            trailing: JarvisPageHeaderMetrics.rowInset
+            trailing: JarvisSwiftUITheme.baseline.spacing.large
         ))
     }
 

@@ -143,9 +143,9 @@ struct JarvisToolActivityRow: View {
             JarvisToolActivityIcon(kind: kind, status: status)
             JarvisToolActivityLabel(title: title, status: status, statusText: statusText)
             if let isExpanded {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                JarvisIcon(isExpanded ? .chevronDown : .chevronRight)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)

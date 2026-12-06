@@ -22,10 +22,12 @@ struct JarvisTodayScreen: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
     let fixtureMode: Bool
+    var dictationClient: JarvisClient? = nil
     let onChat: (JarvisChatHandoff) -> Void
     let onVoice: () -> Void
     var onCalendar: () -> Void = {}
@@ -72,19 +74,19 @@ struct JarvisTodayScreen: View {
 
     var body: some View {
         JarvisList(customRowBackgrounds: true) {
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 JarvisHealthSyncIssue(state: healthSyncState, language: language)
                 upNext
                 JarvisTodayActivityCard(model: model, language: language, fixtureMode: fixtureMode)
                 if model.isShowingOfflineCopy {
                     Label(copy(.offline), systemImage: "wifi.slash")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityIdentifier("today.offline")
                 }
             }
             .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-            .padding(.bottom, JarvisPageHeaderMetrics.spacing)
+            .jarvisPadding(.bottom, .medium)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 Color.clear
@@ -99,7 +101,7 @@ struct JarvisTodayScreen: View {
         .listStyle(.plain)
         .listRowSpacing(0)
         .contentMargins(.top, 0, for: .scrollContent)
-        .contentMargins(.bottom, JarvisPageHeaderMetrics.spacing, for: .scrollContent)
+        .contentMargins(.bottom, JarvisSwiftUITheme.baseline.spacing.medium, for: .scrollContent)
         .jarvisPageHeader { JarvisPageHeader(title: JarvisDestination.today.localizedTitle(language: language), language: language) }
         .environment(\.timeZone, JarvisHealthSyncWindow.calendar.timeZone)
         .accessibilityIdentifier("today.list")
@@ -199,7 +201,7 @@ struct JarvisTodayScreen: View {
                         .accessibilityIdentifier("today.pin." + path)
                     }
                 }
-                if let pinError { Text(pinError).font(.footnote).foregroundStyle(.secondary) }
+                if let pinError { Text(pinError).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
             }
             .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
                 get: { pendingPinDeletion != nil }, set: { if !$0 { pendingPinDeletion = nil } }
@@ -260,7 +262,7 @@ struct JarvisTodayScreen: View {
             JarvisIconButton(title: "Calendar", systemImage: "calendar", identifier: "today.calendar",
                              tint: JarvisDesignTokens.primaryAccent, action: onCalendar)
         }
-        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: tab)
+        .jarvisAnimation(reduceMotion ? nil : .snappy(duration: 0.25), value: tab)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy(.agendaAndTasks))
         .accessibilityIdentifier("today.agenda")
@@ -343,8 +345,8 @@ struct JarvisTodayScreen: View {
                     JarvisDashboardDisclosure(title: nextExpanded ? "Show less" : "Show more", expanded: nextExpanded) { nextExpanded.toggle() }
                 }
             }
-            .padding([.horizontal, .top], JarvisPageHeaderMetrics.heroInset)
-            .padding(.bottom, hasDisclosure ? JarvisPageHeaderMetrics.rowLineSpacing : JarvisPageHeaderMetrics.heroInset)
+            .padding([.horizontal, .top], JarvisSwiftUITheme.baseline.spacing.large)
+            .padding(.bottom, hasDisclosure ? JarvisSwiftUITheme.baseline.spacing.xSmall : JarvisSwiftUITheme.baseline.spacing.large)
             .jarvisDashboardSurface().environment(\.jarvisCardRole, "next")
         }
     }
@@ -400,15 +402,15 @@ struct JarvisTodayScreen: View {
                         .background(JarvisDesignTokens.primaryAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title(row)).font(.headline)
-                        Text(time(row)).font(.subheadline).foregroundStyle(.secondary)
+                        Text(time(row)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     Spacer()
-                    Image(systemName: nextDetailID == row.id ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    JarvisIcon(nextDetailID == row.id ? .chevronDown : .chevronRight).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             if nextDetailID == row.id, case .entry(let event) = row {
                 Text([event.start.formatted(.dateTime.weekday(.wide).day().month(.wide)), event.location].compactMap { $0 }.joined(separator: " · "))
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -418,7 +420,7 @@ struct JarvisTodayScreen: View {
         let radius = JarvisDesignTokens.surfaceRadius
         let shape = UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0, bottomLeadingRadius: last ? radius : 0,
                                            bottomTrailingRadius: last ? radius : 0, topTrailingRadius: first ? radius : 0)
-        return VStack(alignment: .leading, spacing: 0) { content() }.padding(.horizontal, JarvisPageHeaderMetrics.heroInset)
+        return VStack(alignment: .leading, spacing: 0) { content() }.jarvisPadding(.horizontal, .large)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background { JarvisDashboardCardFill(shape: shape, horizontal: true) }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
@@ -462,15 +464,15 @@ struct JarvisTodayScreen: View {
                             Text(title(row)).font(.body.weight(.semibold))
                             switch row {
                             case .entry(let event):
-                                Text(event.location ?? copy(.calendarEvent)).font(.caption).foregroundStyle(.secondary)
+                                Text(event.location ?? copy(.calendarEvent)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                 ForEach(model.correlatedNotes(for: event)) { note in
-                                    Label(note.title, systemImage: "note.text").font(.caption).foregroundStyle(.secondary)
+                                    Label(note.title, systemImage: "note.text").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                 }
                             case .task(let task):
                                 let strings = JarvisNotesCopy(language: language)
                                 let scope = task.scope == .work ? strings.work : strings.personal
                                 let priority = task.priority == .high ? strings.priorityHigh : task.priority == .medium ? strings.priorityMedium : nil
-                                Text([scope, priority].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                                Text([scope, priority].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             }
                         }
                         Spacer(minLength: 0)
@@ -574,7 +576,7 @@ struct JarvisTodayScreen: View {
     private var loadingRow: some View {
         HStack(spacing: 8) {
             JarvisLoadingView()
-            Text(copy(.loading)).font(.footnote).foregroundStyle(.secondary)
+            Text(copy(.loading)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
         .accessibilityElement(children: .combine)
@@ -585,7 +587,7 @@ struct JarvisTodayScreen: View {
             Image(systemName: systemImage)
                 .foregroundStyle(JarvisDesignTokens.secondaryAccent)
                 .accessibilityHidden(true)
-            Text(text).font(.subheadline).foregroundStyle(.secondary)
+            Text(text).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             Spacer(minLength: 0)
             if retry {
                 JarvisIconButton(
@@ -616,9 +618,11 @@ struct JarvisTodayScreen: View {
         }
         flightRisen = false
         flyingText = text
-        withAnimation(.easeOut(duration: 0.45)) { flightRisen = true }
+        let duration = theme.motion.duration(0.45, reduceMotion: reduceMotion) ?? 0
+        JarvisMotion.animate(.easeOut(duration: 0.45), profileScale: theme.motion.scale,
+                             reduceMotion: reduceMotion) { flightRisen = true }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(450))
+            try? await Task.sleep(for: .seconds(duration))
             flyingText = nil
             onChat(JarvisChatHandoff(text: text))
         }
@@ -661,24 +665,11 @@ struct JarvisTodayScreen: View {
     }
 
     private func toggleDictation() {
-        if dictation.isListening {
-            dictation.stop()
-            return
-        }
-        Task {
-            guard await ChatDictation.requestAccess() else {
-                dictationFailed = true
-                return
-            }
-            do {
-                try dictation.start(
-                    locale: .current,
-                    base: draft
-                ) { draft = $0 }
-                dictationFailed = false
-            } catch {
-                dictationFailed = true
-            }
+        dictationFailed = false
+        dictation.toggle(client: dictationClient) {
+            composerDraft.appendDictation($0)
+        } failed: {
+            dictationFailed = true
         }
     }
 
@@ -720,10 +711,10 @@ struct JarvisTodayScreen: View {
                 },
                 actions: {
                     JarvisComposerIconButton(
-                        title: chatCopy(dictation.isListening ? .stopDictation : .dictate),
-                        systemImage: dictation.isListening ? "stop.circle.fill" : "mic",
+                        title: chatCopy(dictation.buttonTitle),
+                        systemImage: dictation.buttonImage,
                         identifier: "today.dictate",
-                        isDisabled: fixtureMode,
+                        isDisabled: fixtureMode || dictation.isTranscribing,
                         action: toggleDictation
                     )
                     if canSend {
@@ -805,7 +796,11 @@ struct JarvisTodayScreen: View {
 private struct JarvisTodayShimmer<Content: View>: View {
     let isAnimated: Bool
     let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var phase: CGFloat = 0
+
+    private var animates: Bool { isAnimated && !reduceMotion && theme.motion.scale > 0 }
 
     init(isAnimated: Bool, @ViewBuilder content: () -> Content) {
         self.isAnimated = isAnimated
@@ -815,7 +810,7 @@ private struct JarvisTodayShimmer<Content: View>: View {
     var body: some View {
         content
             .overlay {
-                if isAnimated {
+                if animates {
                     GeometryReader { geometry in
                         LinearGradient(
                             colors: [.clear, Color.white.opacity(0.45), .clear],
@@ -831,8 +826,9 @@ private struct JarvisTodayShimmer<Content: View>: View {
                 }
             }
             .onAppear {
-                guard isAnimated else { return }
-                withAnimation(.linear(duration: 6).repeatForever(autoreverses: false)) { phase = 1 }
+                guard animates else { return }
+                JarvisMotion.animate(.linear(duration: 6).repeatForever(autoreverses: false),
+                                     profileScale: 1 / theme.motion.scale, reduceMotion: false) { phase = 1 }
             }
     }
 }

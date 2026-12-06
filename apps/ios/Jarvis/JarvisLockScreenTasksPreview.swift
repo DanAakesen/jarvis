@@ -33,12 +33,12 @@ struct JarvisLockScreenTasksPreview: View {
                     )
                 )
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                 Text(Date.now, style: .time)
                     .font(.system(size: 78, weight: .light, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(.primary)
-                    .padding(.bottom, 24)
+                    .foregroundStyle(JarvisTextTone.primary.style)
+                    .jarvisPadding(.bottom, .xLarge)
 
                 Spacer(minLength: 0)
 
@@ -57,7 +57,7 @@ struct JarvisLockScreenTasksPreview: View {
 
                 Spacer(minLength: 24)
             }
-            .padding(.horizontal, 16)
+            .jarvisPadding(.horizontal, .large)
             .padding(.top, 56)
             .padding(.bottom, 64)
         }
@@ -75,14 +75,14 @@ struct JarvisLockScreenTasksPreview: View {
                 Spacer()
                 Text(JarvisApprovalLocalization.string(.notificationNow, language: language))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Text(approvalText)
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
             Text(expirationText)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
 
             HStack {
                 Text(JarvisApprovalLocalization.string(.approve, language: language))
@@ -91,14 +91,14 @@ struct JarvisLockScreenTasksPreview: View {
             }
             .font(.body.weight(.medium))
             .foregroundStyle(JarvisDesignTokens.primaryAccent)
-            .padding(.top, 10)
+            .jarvisPadding(.top, .listRowVertical)
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(.primary.opacity(0.12))
                     .frame(height: 1)
             }
         }
-        .padding(16)
+        .jarvisPadding(.large)
         .jarvisGlassSurface(cornerRadius: 28)
     }
 }

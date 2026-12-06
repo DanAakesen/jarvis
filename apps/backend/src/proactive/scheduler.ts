@@ -11,6 +11,8 @@ export interface ProactiveSchedulerOptions {
   now: () => Date;
   /** What a 07:00 or 18:00 slot starts. Without it only the event tick runs, so no slot is ever claimed. */
   run?: ((claim: { run: RunSummary; generation: number }, signal?: AbortSignal) => Promise<void>) | undefined;
+  /** Temporarily defer a slot before its durable one-per-slot claim (for example while wake spacing expires). */
+  deferSlot?: ((slot: string, now: Date) => Promise<boolean>) | undefined;
   logger?: { warn: (fields: object, message: string) => void } | undefined;
   /** Runs on every tick after the slot check, also at night. The event pipeline reads its queue here. */
   onTick?: ((signal: AbortSignal) => Promise<unknown>) | undefined;
@@ -47,6 +49,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions) {
       handledSlots.add(slot.key);
       return;
     }
+    if (options.deferSlot && await options.deferSlot(slot.key, now)) return;
     const settings = await options.store.settings.read();
     if (stopped) return;
     const claim = await options.store.runs.claim({

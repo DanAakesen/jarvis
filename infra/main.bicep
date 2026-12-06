@@ -1099,6 +1099,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             }
           ], nativePushEnabled ? [
             { name: 'JARVIS_APPROVAL_NOTIFICATIONS_ENABLED', value: 'true' }
+            { name: 'JARVIS_ACTIVITYKIT_ENABLED', value: 'true' }
             { name: 'APNS_ENVIRONMENT', value: 'production' }
             { name: 'APNS_TEAM_ID', secretRef: 'apns-team-id' }
             { name: 'APNS_KEY_ID', secretRef: 'apns-key-id' }

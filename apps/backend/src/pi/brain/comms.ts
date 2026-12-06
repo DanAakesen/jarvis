@@ -11,7 +11,7 @@ export const MAX_BRAIN_MESSAGE_CHARACTERS = 1_500;
 
 export class BrainCommsRefusal extends Error {
   /** `duplicate`: Dan already has exactly this today. Anything else is a refusal that may pass later. */
-  constructor(message: string, readonly reason: 'duplicate' | 'other' = 'other') {
+  constructor(message: string, readonly reason: 'duplicate' | 'daily_limit' | 'other' = 'other') {
     super(message);
     this.name = 'BrainCommsRefusal';
   }
@@ -117,7 +117,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         maxMessages: subscription ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
       }).catch((error: unknown) => { throw storeRefusal(error) ?? error; });
       if (atomic.status === 'daily_limit') {
-        throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`);
+        throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
       }
       if (atomic.status === 'duplicate') {
         throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent.', 'duplicate');

@@ -17,7 +17,7 @@ struct WatchHealthList: View {
                 HStack { Spacer(minLength: 0); WatchAddButton(title: "Add lift") { showAdd = true } }
                     .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
             }
-            if loading { ProgressView() }
+            if loading { JarvisProgressIndicator() }
             if let failure {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(failure).font(.footnote)
@@ -43,7 +43,7 @@ struct WatchHealthList: View {
                     } label: {
                         VStack(alignment: .leading) {
                             Text(workoutName(row))
-                            if let seconds = row["duration_seconds"]?.numberValue { Text("\(Int(seconds / 60)) min").font(.caption).foregroundStyle(.secondary) }
+                            if let seconds = row["duration_seconds"]?.numberValue { Text("\(Int(seconds / 60)) min").font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                         }
                     }
                 }
@@ -66,9 +66,9 @@ struct WatchHealthList: View {
         VStack(alignment: .leading) {
             Text(row["exerciseName"]?.stringValue ?? "Lift")
             Text("\(row["weightKg"]?.numberValue.map { String(format: "%g", $0) } ?? "—") kg · \(row["reps"]?.numberValue.map { String(Int($0)) } ?? "—") × \(row["sets"]?.numberValue.map { String(Int($0)) } ?? "—")")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             if let date = row["performedAt"]?.stringValue {
-                Text(JarvisHealthLocalization.formattedDateTime(date, language: .en)).font(.caption2).foregroundStyle(.secondary)
+                Text(JarvisHealthLocalization.formattedDateTime(date, language: .en)).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -120,7 +120,7 @@ struct WatchLiftEditor: View {
                     WatchCountPicker(title: "Reps", value: $reps, range: 1...1000)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Reps").font(.caption).foregroundStyle(.secondary)
+                        Text("Reps").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         Text(reps.formatted()).font(.title3)
                     }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
                 }.accessibilityLabel("Reps").accessibilityValue(reps.formatted())
@@ -128,7 +128,7 @@ struct WatchLiftEditor: View {
                     WatchCountPicker(title: "Sets", value: $sets)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Sets").font(.caption).foregroundStyle(.secondary)
+                        Text("Sets").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         Text(sets.formatted()).font(.title3)
                     }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
                 }.accessibilityLabel("Sets").accessibilityValue(sets.formatted())
@@ -182,7 +182,7 @@ struct WatchFactoryView: View {
     @State private var loading = true
     var body: some View {
         List {
-            if loading { ProgressView() }
+            if loading { JarvisProgressIndicator() }
             if let error { Text(error); Button("Retry") { Task { await load() } } }
             else if !loading && projects.isEmpty { Text("No projects") }
             ForEach(projects) { project in
@@ -192,7 +192,7 @@ struct WatchFactoryView: View {
                     Label {
                         Text(project.name).font(.system(.headline, design: .rounded))
                     } icon: {
-                        Image(systemName: "folder").foregroundStyle(WatchStyle.accent)
+                        JarvisIcon(.folder).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     }
                 }
             }
@@ -225,7 +225,7 @@ struct WatchFactoryTasks: View {
         List {
             WatchLabelledButton(title: "New task", systemName: "plus") { showCreate = true }
                 .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            if loading { ProgressView() }
+            if loading { JarvisProgressIndicator() }
             if let error { Text(error); Button("Retry") { Task { await load() } } }
             else if !loading && tasks.isEmpty { Text("No tasks") }
             let states = Dictionary(grouping: tasks, by: \.state)
@@ -240,7 +240,7 @@ struct WatchFactoryTasks: View {
                                 Text(task.title).font(.headline)
                                 Text(task.state)
                                 Text(task.request)
-                                if let activity = task.activity { Text(activity).foregroundStyle(.secondary) }
+                                if let activity = task.activity { Text(activity).foregroundStyle(JarvisTextTone.secondary.style) }
                             }.navigationTitle("Task")
                         } label: {
                             Text(task.title).font(.system(.body, design: .rounded)).lineLimit(2)
@@ -251,7 +251,7 @@ struct WatchFactoryTasks: View {
                         Text(state)
                         Spacer()
                         Text((states[state]?.count ?? 0).formatted())
-                            .foregroundStyle(WatchStyle.accent).monospacedDigit()
+                            .foregroundStyle(JarvisPalette.shared.primaryDarkColor).monospacedDigit()
                     }
                 }
             }

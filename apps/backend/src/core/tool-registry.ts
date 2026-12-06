@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { isBrainOnlyTool } from '../pi/brain/policy.js';
+import { isBrainOnlyTool, isInteractiveOnlyTool } from '../pi/brain/policy.js';
 import { gmailAccessGuard } from './gmail-access-policy.js';
 import { writingTools } from './tool-effects.js';
 
@@ -20,7 +20,7 @@ export function isCurrentAssistantTool(name: string): boolean {
 
 /** A fresh precise iPhone location is requested during an interactive turn. Wakes use passive observations. */
 export function isWakeTool(name: string): boolean {
-  return !legacyConfirmationTools.has(name) && name !== 'get_current_location';
+  return !legacyConfirmationTools.has(name) && name !== 'get_current_location' && !isInteractiveOnlyTool(name);
 }
 
 export interface JarvisTool {

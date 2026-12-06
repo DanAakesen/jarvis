@@ -269,8 +269,8 @@ struct JarvisNoteEditorSheet: View {
                     }
                 }
             }.frame(maxHeight: 120)
-        } label: { Label(copy[.linkedNotes] + "  " + String(unique.count), systemImage: "link").foregroundStyle(.primary) }
-            .padding(.horizontal).padding(.vertical, 10).jarvisDashboardSurface()
+        } label: { Label(copy[.linkedNotes] + "  " + String(unique.count), systemImage: "link").foregroundStyle(JarvisTextTone.primary.style) }
+            .padding(.horizontal).jarvisPadding(.vertical, .listRowVertical).jarvisDashboardSurface()
     }
 
     private var linkPicker: some View {
@@ -544,8 +544,7 @@ struct JarvisNoteConflictSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents(reviewing ? [.large] : [.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: reviewing ? [.large] : [.medium, .large], dragIndicator: .visible)
         .interactiveDismissDisabled()
         .accessibilityIdentifier("editor.conflict")
         .confirmationDialog(copy[.overwriteTitle], isPresented: $confirmOverwrite, titleVisibility: .visible) {
@@ -564,7 +563,7 @@ struct JarvisNoteConflictSheet: View {
 
     private var summary: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
-            Text(copy[.noteChangedBody]).font(.body).foregroundStyle(.secondary)
+            Text(copy[.noteChangedBody]).font(.body).foregroundStyle(JarvisTextTone.secondary.style)
             card(copy[.yourDraft], excerpt(draft))
             card(copy.latestVersion, excerpt(latest.content))
             Spacer(minLength: 0)
@@ -582,7 +581,7 @@ struct JarvisNoteConflictSheet: View {
             Text(title).font(.subheadline.weight(.semibold))
             Text(text.isEmpty ? "—" : text)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(5)
         }
         .padding(JarvisDesignTokens.notesSectionSpacing)
@@ -594,13 +593,13 @@ struct JarvisNoteConflictSheet: View {
     @ViewBuilder
     private var review: some View {
         if draft == latest.content {
-            Text(copy[.noDifferences]).foregroundStyle(.secondary)
+            Text(copy[.noDifferences]).foregroundStyle(JarvisTextTone.secondary.style)
         } else if let rows = JarvisLineDiff.rows(latest: latest.content, draft: draft) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(rows) { row in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: row.kind == .added ? "plus" : row.kind == .removed ? "minus" : "circle.fill")
+                            JarvisIcon(row.kind == .added ? .plus : row.kind == .removed ? .minus : .circleFill)
                                 .font(.caption2)
                                 .frame(width: 14)
                                 .foregroundStyle(row.kind == .same ? Color.secondary.opacity(0.4) : Color.primary)
@@ -611,7 +610,7 @@ struct JarvisNoteConflictSheet: View {
                                 .strikethrough(row.kind == .removed)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.vertical, 2)
+                        .jarvisPadding(.vertical, .xxSmall)
                         .background(row.kind == .same ? Color.clear : Color.primary.opacity(0.08))
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel(
@@ -631,7 +630,7 @@ struct JarvisNoteConflictSheet: View {
         }
         Text("− \(copy[.onlyInLatest])    + \(copy[.onlyInDraft])")
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
         HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
             JarvisLabelledButton(title: copy[.useLatest], identifier: "editor.conflict.useLatest", isFullWidth: true) {
                 confirmUseLatest = true

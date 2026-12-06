@@ -12,6 +12,16 @@ const secretValuePattern = new RegExp(
   'iu',
 );
 
+export function normalizeMemoryCategory(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 80) return undefined;
+  return value.trim().normalize('NFC') || undefined;
+}
+
+export function normalizeMemoryKey(value: string): string | undefined {
+  const key = value.trim().toLowerCase().normalize('NFC');
+  return key.length <= 100 && /^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*$/u.test(key) ? key : undefined;
+}
+
 export function normalizeMemoryPolicyText(value: string): string {
   return value.normalize('NFKC')
     .replace(/([\p{Ll}\p{Nd}])(\p{Lu})/gu, '$1 $2')

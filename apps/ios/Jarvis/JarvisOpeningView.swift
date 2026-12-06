@@ -1,6 +1,10 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisOpeningMetrics {
+    static let openingBarCycle: Double = 1.5
+}
+
 /// The quick off switch for the cold-start opening screen: Settings > General > Opening screen, or the
 /// `--no-opening` launch argument in debug builds.
 enum JarvisOpening {
@@ -89,7 +93,7 @@ struct JarvisActivityBar: View {
                     Capsule()
                         .fill(JarvisDesignTokens.openingAccent)
                         .frame(width: width * fraction)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
+                        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
                 } else if reduceMotion || isPaused {
                     TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: isPaused)) { timeline in
                         let beat = 0.5 + 0.5 * sin(timeline.date.timeIntervalSinceReferenceDate * 2 * .pi / 1.6)
@@ -102,7 +106,7 @@ struct JarvisActivityBar: View {
                 } else {
                     TimelineView(.animation) { timeline in
                         let cycle = timeline.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: JarvisDesignTokens.openingBarCycle) / JarvisDesignTokens.openingBarCycle
+                            .truncatingRemainder(dividingBy: JarvisOpeningMetrics.openingBarCycle) / JarvisOpeningMetrics.openingBarCycle
                         let eased = cycle * cycle * (3 - 2 * cycle)
                         let segment = width * segmentFraction
                         Capsule()

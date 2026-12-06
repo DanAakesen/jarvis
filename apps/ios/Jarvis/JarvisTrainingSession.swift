@@ -86,7 +86,7 @@ struct JarvisTrainingSession: View {
                     } else if failed {
                         JarvisLabelledButton(title: "Retry heart rate", systemImage: "arrow.clockwise", isCompact: true) { attempt += 1 }
                     } else if row["avg_heart_rate"]?.numberValue == nil && reading.average == nil {
-                        Text("Heart rate unavailable").font(.footnote).foregroundStyle(.secondary)
+                        Text("Heart rate unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 } else { JarvisLoadingView(size: .inline) }
             }

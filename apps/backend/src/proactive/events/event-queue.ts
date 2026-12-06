@@ -3,6 +3,33 @@ import {
   EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
+import { monthKey } from '../time.js';
+
+export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
+export type DigestOutcome = (typeof digestOutcomes)[number];
+const outreachHoldLabels = {
+  missing_evidence: 'The source evidence could not be verified.',
+  source_policy: 'The source, category or scope is turned off.',
+  repeat: 'This update was already sent.',
+  message_limit: 'The daily notification limit was reached.',
+  invalid_message: 'The message or delivery details were incomplete.',
+  delivery_error: 'Jarvis could not add the update to Chat.',
+} as const;
+export type OutreachHoldReason = keyof typeof outreachHoldLabels;
+export interface DigestDecision {
+  readonly at: Date;
+  readonly outcome: DigestOutcome;
+  readonly reason?: string;
+}
+
+export function digestDecision(at: Date, stored: string | null): DigestDecision | null {
+  const [status, reason] = stored?.split(':', 2) ?? [];
+  const outcome = digestOutcomes.find(value => value === status);
+  if (!outcome) return null;
+  const label = reason && Object.hasOwn(outreachHoldLabels, reason)
+    ? outreachHoldLabels[reason as OutreachHoldReason] : undefined;
+  return { at, outcome, ...(label ? { reason: label } : {}) };
+}
 
 export interface EventSettlement {
   id: string;
@@ -35,13 +62,20 @@ export interface EventBatchReserveInput {
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
   readonly worstCaseDkk: number;
+  readonly digestWindow?: string;
   /** Memory-store fallback; SQL reads the owner setting inside the reservation transaction. */
   readonly fallbackAllowed: number;
+  /** Existing batch only: actual cumulative cost observed so far before another PI response. */
+  readonly continuationObservedDkk?: number;
+  /** Memory-store fallback for the same admission check; SQL reads both values in its transaction. */
+  readonly fallbackBudgetDkk?: number;
+  readonly fallbackSpentDkk?: number;
+  readonly fallbackSpentDkkForMonth?: (month: string) => Promise<number>;
 }
 
 export interface EventBatchReserveResult {
   readonly allowed: boolean;
-  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted';
+  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted' | 'digest_reserved';
   readonly status: {
     readonly used: number;
     readonly allowed: number;
@@ -62,7 +96,8 @@ export interface EventQueueStore {
   hasWork(now: Date): Promise<boolean>;
   /** When the earliest unprocessed event becomes due, or null when none is waiting. */
   nextDueAt(): Promise<Date | null>;
-  claim(now: Date, limit: number, leaseMs: number): Promise<QueuedEvent[]>;
+  /** A scheduled wake can also claim only digest changes due by its next collection window. */
+  claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
   retryLater(ids: readonly string[], retryAt: Date): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
@@ -74,6 +109,8 @@ export interface EventQueueStore {
   ): Promise<void>;
   /** Atomically checks the owner allowance and persists the model batch. */
   reserveBatch(input: EventBatchReserveInput): Promise<EventBatchReserveResult>;
+  /** Memory-store reservation cleanup after the spend ledger has committed; SQL reconciles in spend.record. */
+  reconcileBatch(batchId: string): Promise<void>;
   modelBatchesSince(since: Date): Promise<number>;
   lastBatch(): Promise<EventBatchReservation | null>;
   recovery(now: Date): Promise<{
@@ -83,6 +120,7 @@ export interface EventQueueStore {
   }>;
   escalatedSince(source: string, since: Date): Promise<number>;
   hasSource(source: string): Promise<boolean>;
+  lastDigest(): Promise<DigestDecision | null>;
   purge(olderThan: Date): Promise<number>;
 }
 
@@ -175,6 +213,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
   const byKey = new Map<string, string>();
   const batches: EventBatchReservation[] = [];
   const batchIds = new Map<string, EventBatchReservation>();
+  const digestWindows = new Set<string>();
+  const reservedDkk = new Map<string, { amount: number; month: string }>();
+  let continuationReservationInFlight = false;
   const view = (row: MemoryRow): QueuedEvent => ({
     id: row.id, source: row.source, kind: row.kind, dedupeKey: row.dedupeKey, summary: row.summary,
     detail: structuredClone(row.detail), occurredAt: row.occurredAt, receivedAt: row.receivedAt, attempts: row.attempts,
@@ -182,8 +223,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
     ...(row.materialHash !== undefined ? { materialHash: row.materialHash } : {}),
     ...(row.notBeforeAt !== undefined ? { notBeforeAt: row.notBeforeAt } : {}),
   });
-  const due = (row: MemoryRow, now: Date) => row.processedAt === null &&
-    (row.notBeforeAt == null || row.notBeforeAt <= now) &&
+  const due = (row: MemoryRow, now: Date, digestBefore?: Date) => row.processedAt === null &&
+    (!digestBefore || row.detail.digest === true) &&
+    (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
   return {
     supportsSituationOutbox: false,
@@ -271,8 +313,8 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         ));
       return times.length ? new Date(Math.min(...times)) : null;
     },
-    async claim(now, limit, leaseMs) {
-      const claimed = [...rows.values()].filter((row) => due(row, now))
+    async claim(now, limit, leaseMs, digestBefore) {
+      const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
         .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit);
       for (const row of claimed) {
         row.claimedUntil = new Date(now.getTime() + leaseMs);
@@ -309,23 +351,50 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       batches.push(reservation);
       batchIds.set(batchId, reservation);
     },
+    async reconcileBatch(batchId) { reservedDkk.delete(batchId); },
     async reserveBatch(input) {
       const existing = batchIds.get(input.batchId);
       const last = batches.at(-1) ?? null;
       const sampled = input.sampleTime();
       const { at, dayStart, quiet, satisfiedSlot } = sampled;
       const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
-      if (existing) {
-        return {
-          allowed: true,
-          status: { used, allowed: input.fallbackAllowed, last },
-        };
-      }
       const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
         allowed: false,
         reason,
         status: { used, allowed: input.fallbackAllowed, last },
       });
+      if (existing) {
+        if (input.continuationObservedDkk !== undefined) {
+          if (continuationReservationInFlight) return denied('budget_exhausted');
+          continuationReservationInFlight = true;
+          try {
+            const currentMonth = monthKey(at);
+            const currentReserved = reservedDkk.get(input.batchId);
+            if (!currentReserved || currentReserved.month !== currentMonth) return denied('budget_exhausted');
+            const target = Math.max(currentReserved.amount, input.continuationObservedDkk + input.worstCaseDkk);
+            const fallbackSpent = input.fallbackSpentDkkForMonth
+              ? await input.fallbackSpentDkkForMonth(currentMonth)
+              : input.fallbackSpentDkk ?? 0;
+            const otherReserved = [...reservedDkk.entries()]
+              .filter(([id, reservation]) => id !== input.batchId && reservation.month === currentMonth)
+              .reduce((sum, [, reservation]) => sum + reservation.amount, 0);
+            // Memory mode tracks only unreconciled batches; SQL uses its owner lock and spend rows for production admission.
+            if (input.fallbackBudgetDkk !== undefined &&
+                fallbackSpent + otherReserved + target > input.fallbackBudgetDkk + 1e-9) {
+              return denied('budget_exhausted');
+            }
+            reservedDkk.set(input.batchId, { amount: target, month: currentMonth });
+          } finally {
+            continuationReservationInFlight = false;
+          }
+        }
+        return {
+          allowed: true,
+          status: { used, allowed: input.fallbackAllowed, last },
+        };
+      }
+      if (input.continuationObservedDkk !== undefined) return denied('budget_exhausted');
+      if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
@@ -336,6 +405,8 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       } as const;
       batches.push(reservation);
       batchIds.set(input.batchId, reservation);
+      reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
+      if (input.digestWindow) digestWindows.add(input.digestWindow);
       return {
         allowed: true,
         status: {
@@ -364,6 +435,15 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         row.processedAt !== null && row.processedAt >= since).length;
     },
     async hasSource(source) { return [...rows.values()].some((row) => row.source === source); },
+    async lastDigest() {
+      let last: DigestDecision | null = null;
+      for (const row of rows.values()) {
+        if (row.processedAt && (!last || row.processedAt > last.at)) {
+          last = digestDecision(row.processedAt, row.outcome) ?? last;
+        }
+      }
+      return last;
+    },
     async purge(olderThan) {
       let removed = 0;
       for (const [id, row] of rows) {

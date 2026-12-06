@@ -1,0 +1,162 @@
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).with_name("ios_design_guard.py")
+SPEC = importlib.util.spec_from_file_location("ios_design_guard", MODULE_PATH)
+guard = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader
+SPEC.loader.exec_module(guard)
+
+
+class DesignGuardTests(unittest.TestCase):
+    def test_seeded_glass_violation_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("Text(\"x\").glassEffect()\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["glassEffect"], 1)
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: glassEffect count 1 exceeds baseline 0"
+            ])
+
+    def test_multiline_glass_violation_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("Text(\"x\").glassEffect\n( .regular )\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["glassEffect"], 1)
+
+    def test_seeded_button_style_violation_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("struct PrivateStyle: ButtonStyle {}\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["ButtonStyle"], 1)
+
+    def test_seeded_literal_icon_violation_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                'Image(systemName: "trash")\n'
+                'Image(systemName: expanded ? "chevron.down" : "chevron.right")\n'
+                'UIImage(systemName: "circle")\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["literalIcon"], 3)
+
+    def test_raw_text_tone_requires_a_named_role(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('Text("x").foregroundStyle( .secondary )', encoding="utf-8")
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: literalTextTone count 1 exceeds baseline 0"
+            ])
+
+    def test_sheet_and_state_recipes_block_new_private_implementations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('ContentUnavailableView("Empty").presentationDetents([.medium])', encoding="utf-8")
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: sheetChrome count 1 exceeds baseline 0",
+                "apps/ios/Jarvis/Feature.swift: unavailableState count 1 exceeds baseline 0",
+            ])
+
+    def test_raw_indeterminate_progress_uses_shared_recipe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                'ProgressView()\nProgressView("Loading")\nProgressView { Text("Loading") }\n'
+                'ProgressView(value: progress)\nProgressView(\n    value: progress\n)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawLoadingIndicator"], 3)
+
+    def test_shared_progress_indicator_owns_native_progress_view(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisProgressIndicator.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("ProgressView()\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root), {})
+
+    def test_seeded_haptic_call_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('SomeView().sensoryFeedback(.success, trigger: saved)\n', encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["hapticCall"], 1)
+
+    def test_seeded_animation_modifier_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('Text("x")\n    .animation(.default, value: visible)\n', encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["animationModifier"], 1)
+
+    def test_seeded_with_animation_call_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('withAnimation(.default) { value.toggle() }\n', encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["withAnimationCall"], 1)
+
+    def test_retired_page_metrics_vocabulary_stays_deleted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("let inset = JarvisPageHeaderMetrics.inset\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["JarvisPageHeaderMetrics"], 1)
+
+    def test_seeded_layout_violations_fail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                "Text(\"x\").font(.system(\nsize: 16))\n"
+                ".padding(.vertical,\n8)\n"
+                ".frame(\nminHeight: 44)\n"
+                "RoundedRectangle(cornerRadius: 12)\n",
+                encoding="utf-8",
+            )
+            counts = guard.scan(root)["apps/ios/Jarvis/Feature.swift"]
+            self.assertEqual(counts["fixedSystemFont"], 1)
+            self.assertEqual(counts["numericPadding"], 1)
+            self.assertEqual(counts["numericFrame"], 1)
+            self.assertEqual(counts["numericCornerRadius"], 1)
+
+    def test_annotated_exception_is_ignored(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("Text(\"x\").glassEffect() // design-guard: allow glassEffect — shared transition\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root), {})
+
+    def test_existing_count_cannot_increase(self):
+        before = {"Feature.swift": {"ButtonStyle": 2}}
+        self.assertEqual(guard.compare({"Feature.swift": {"ButtonStyle": 1}}, before), [])
+        self.assertEqual(guard.compare({"Feature.swift": {"ButtonStyle": 3}}, before), [
+            "Feature.swift: ButtonStyle count 3 exceeds baseline 2"
+        ])
+
+
+if __name__ == "__main__":
+    unittest.main()

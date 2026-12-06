@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { RemoteMcpStatus } from './remote-mcp.js';
 import type { PiActivationType } from './situation.js';
 import type { PiProactiveEvidence } from './store.js';
+import type { OutreachHoldReason } from '../proactive/events/event-queue.js';
 
 /**
  * Per-turn authority for the PI agent.
@@ -23,6 +24,7 @@ export interface PiBrainRun {
   readonly looked: string[];
   /** Server-derived wake and fresh-state evidence the background tools may cite. */
   evidence?: PiProactiveEvidence[];
+  outreachHeld?: OutreachHoldReason;
 }
 
 /** What one call of a tool gave the model: how it ended, the exact text, and whether that text was cut short. */
