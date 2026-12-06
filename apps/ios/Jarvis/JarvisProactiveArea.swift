@@ -406,19 +406,11 @@ struct JarvisProactiveArea: View {
                 }
             }
             if let outreach = loaded?.background?.lastOutreach,
-               let date = JarvisInsightsDates.parse(outreach.at) {
-                let label: String
-                switch outreach.outcome {
-                case "sent": label = "Sent an update"
-                case "quiet": label = "Chose silence"
-                case "held": label = "Delivery held. \(outreach.reason ?? "The update could not be sent.")"
-                default: label = ""
-                }
-                if !label.isEmpty {
-                    Text("Latest proactive outreach · \(label) · \(dateTime(date))")
-                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                        .accessibilityIdentifier("proactive.lastOutreach")
-                }
+               let date = JarvisInsightsDates.parse(outreach.at),
+               let label = outreachLabel(outreach) {
+                Text("Latest proactive outreach · \(label) · \(dateTime(date))")
+                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                    .accessibilityIdentifier("proactive.lastOutreach")
             }
             if let reflection = loaded?.background?.lastReflection,
                let date = JarvisInsightsDates.parse(reflection.at) {
@@ -553,6 +545,15 @@ struct JarvisProactiveArea: View {
         case .timeCritical: ("exclamationmark.circle.fill", JarvisPalette.shared.primaryColor)
         case .normal: ("circle", JarvisPalette.shared.secondaryColor)
         case .fyi: ("info.circle", JarvisPalette.shared.secondaryColor)
+        }
+    }
+
+    private func outreachLabel(_ outreach: PiBrainStatus.OutreachStatus) -> String? {
+        switch outreach.outcome {
+        case "sent": "Sent an update"
+        case "quiet": "Chose silence"
+        case "held": "Delivery held. \(outreach.reason ?? "The update could not be sent.")"
+        default: nil
         }
     }
 
