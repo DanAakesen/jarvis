@@ -2,6 +2,7 @@ import JarvisCore
 import SwiftUI
 
 struct JarvisDeploymentsSettingsView: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let readOnly: Bool
@@ -33,7 +34,7 @@ struct JarvisDeploymentsSettingsView: View {
                     Text(copy(.noItems)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 ForEach(catalogue.deployments) { deployment in
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
+                    VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         HStack {
                             Text(deployment.name)
                                 .font(.body.weight(.medium))
@@ -61,7 +62,7 @@ struct JarvisDeploymentsSettingsView: View {
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
-                    .frame(minHeight: JarvisDesignTokens.settingsRowMinimumHeight)
+                    .frame(minHeight: JarvisSettingsMetrics.rowMinimumHeight)
                 }
                 if error != nil {
                     JarvisLabelledButton(

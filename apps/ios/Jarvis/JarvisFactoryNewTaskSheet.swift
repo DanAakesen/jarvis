@@ -78,7 +78,7 @@ struct JarvisFactoryNewTaskSheet: View {
                     TextField(copy.text(.titleField), text: $title)
                         .accessibilityLabel(copy.text(.titleField))
                     TextField(copy.text(.requestField), text: $request, axis: .vertical)
-                        .lineLimit(JarvisDesignTokens.factoryMultilineMinimumLines...JarvisDesignTokens.factoryMultilineMaximumLines)
+                        .lineLimit(JarvisFactoryMetrics.multilineMinimumLines...JarvisFactoryMetrics.multilineMaximumLines)
                         .accessibilityLabel(copy.text(.requestField))
                 }
 

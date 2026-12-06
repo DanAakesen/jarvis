@@ -566,7 +566,9 @@ struct JarvisProactiveArea: View {
                 toggle(item, actionable: actionable)
             } label: {
                 JarvisThemeHStack(alignment: .top, spacing: .listRowVertical) {
-                    Image(systemName: symbol.name)
+                    JarvisIcon(systemName: symbol.name)
+                        .font(dynamicTypeSize.isAccessibilitySize ? .system(size: theme.spacing.xLarge) : .body)
+                        .imageScale(dynamicTypeSize.isAccessibilitySize ? .small : .medium)
                         .foregroundStyle(symbol.tint)
                         .frame(width: theme.spacing.xLarge, height: theme.spacing.xLarge)
                         .accessibilityHidden(true)
@@ -575,12 +577,12 @@ struct JarvisProactiveArea: View {
                             .font(.body)
                             .foregroundStyle(JarvisTextTone.primary.style)
                             .multilineTextAlignment(.leading)
-                            .lineLimit(isExpanded ? nil : 2)
+                            .lineLimit(isExpanded || dynamicTypeSize.isAccessibilitySize ? nil : 2)
                         Text(summary)
                             .font(.caption)
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .multilineTextAlignment(.leading)
-                            .lineLimit(2)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     }
                     Spacer(minLength: 8)
                     JarvisIcon(.chevronDown)
@@ -590,7 +592,7 @@ struct JarvisProactiveArea: View {
                         .frame(height: Self.disclosureIndicatorHeight)
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -631,7 +633,7 @@ struct JarvisProactiveArea: View {
                 let busy = busyIDs.contains(item.id)
                 let useful = item.feedback == "useful"
                 let fewer = item.fewerLikeThis == true
-                let buttonSize = JarvisDesignTokens.iconButtonDiameter
+                let buttonSize = JarvisControlMetrics.iconButtonDiameter
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: buttonSize, maximum: buttonSize), spacing: 8)],
                           alignment: .leading, spacing: 8) {
                     JarvisIconButton(title: text(.proactiveUseful),

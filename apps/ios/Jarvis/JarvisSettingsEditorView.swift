@@ -36,6 +36,7 @@ enum JarvisIconTheme: String, CaseIterable {
 
 struct JarvisSettingsEditorView: View {
     private static let themeThumbnailSize: CGFloat = 48
+    private static let themeThumbnailCornerRadius: CGFloat = 11
     private static let previewOrbSize: CGFloat = 68
 
     let detail: JarvisSettingsDetail
@@ -48,6 +49,7 @@ struct JarvisSettingsEditorView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var draft: [String: String] = [:]
     @State private var editState: JarvisSettingsEditState?
     @State private var material = JarvisMaterialSettings()
@@ -193,7 +195,7 @@ struct JarvisSettingsEditorView: View {
                     VStack {
                         Image("Theme" + theme.rawValue).resizable().scaledToFit()
                             .frame(width: Self.themeThumbnailSize, height: Self.themeThumbnailSize)
-                            .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
+                            .clipShape(RoundedRectangle(cornerRadius: Self.themeThumbnailCornerRadius)).accessibilityHidden(true)
                         HStack(spacing: 2) {
                             if selected { JarvisIcon(.checkmark) }
                             Text(label)
@@ -229,7 +231,7 @@ struct JarvisSettingsEditorView: View {
     private var previewCardTone: Color {
         JarvisSurfacePalette.color(hex: draft["appearance.surface-next"])
             ?? JarvisSurfacePalette.color(hex: draft["appearance.surface-card"])
-            ?? JarvisDesignTokens.dashboardCardTone
+            ?? JarvisDashboardCardMetrics.defaultTone(colorScheme)
     }
 
     private var validDraft: Bool {
@@ -322,7 +324,7 @@ struct JarvisSettingsEditorView: View {
                         .padding().background {
                             JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous),
                                                   style: .card, tint: previewCardTone, highlight: draftMaterial.cardHighlight(palette: previewPalette),
-                                                  solid: JarvisDesignTokens.glassSolid)
+                                                  solid: (colorScheme == .dark ? theme.material.darkSolidFallback : theme.material.lightSolidFallback))
                         }
                     }
                     .accessibilityElement(children: .ignore).accessibilityLabel("Material preview")
@@ -448,7 +450,7 @@ struct JarvisSettingsEditorView: View {
             }
         } else if schema?["type"] == .array([.string("string"), .string("null")]) {
             ColorPicker(label, selection: Binding(
-                get: { JarvisSurfacePalette.color(hex: current?.stringValue) ?? JarvisDesignTokens.glassSolid },
+                get: { JarvisSurfacePalette.color(hex: current?.stringValue) ?? (colorScheme == .dark ? theme.material.darkSolidFallback : theme.material.lightSolidFallback) },
                 set: { if let hex = appearanceHex($0) { setAppearanceValue(.string(hex), key: key) } }
             ), supportsOpacity: false)
             if current?.stringValue != nil {
@@ -531,10 +533,10 @@ struct JarvisSettingsEditorView: View {
                     }
                 } label: {
                     if field.id == "appearance.theme" {
-                        HStack(spacing: JarvisDesignTokens.rowSpacing) {
+                        JarvisThemeHStack(spacing: .medium) {
                             JarvisLatticeOrbView(activity: .calm, isStatic: true, palette: previewPalette)
-                                .frame(width: JarvisDesignTokens.controlMinimumHeight,
-                                       height: JarvisDesignTokens.controlMinimumHeight)
+                                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget,
+                                       height: JarvisSwiftUITheme.baseline.size.touchTarget)
                                 .accessibilityHidden(true)
                             Text(copy(field.title))
                         }

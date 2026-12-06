@@ -100,6 +100,7 @@ struct JarvisProactiveSettingsRow: View {
 }
 
 struct JarvisRoutinesSettingsView: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let readOnly: Bool
@@ -128,7 +129,7 @@ struct JarvisRoutinesSettingsView: View {
             }
             ForEach(routines) { routine in
                 HStack {
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
+                    VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         Text(routine.title)
                             .font(.body.weight(.medium))
                         Text(routine.goal)
@@ -145,7 +146,7 @@ struct JarvisRoutinesSettingsView: View {
                     ) { Task { await delete(routine) } }
                     .accessibilityHint(readOnly ? copy(.readOnly) : "")
                 }
-                .frame(minHeight: JarvisDesignTokens.settingsRowMinimumHeight)
+                .frame(minHeight: JarvisSettingsMetrics.rowMinimumHeight)
             }
             if error != nil {
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading) { Task { await load(force: true) } }
@@ -213,6 +214,7 @@ struct JarvisRoutinesSettingsView: View {
 }
 
 struct JarvisMemorySettingsView: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let readOnly: Bool
@@ -251,7 +253,7 @@ struct JarvisMemorySettingsView: View {
                 Button {
                     selectedMemory = memory
                 } label: {
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
+                    VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         Text(memory.title)
                             .font(.body.weight(.medium))
                             .foregroundStyle(JarvisTextTone.primary.style)
@@ -264,7 +266,7 @@ struct JarvisMemorySettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .frame(minHeight: JarvisDesignTokens.settingsRowMinimumHeight)
+                .frame(minHeight: JarvisSettingsMetrics.rowMinimumHeight)
             }
             if showsCurrentResults && hasMore {
                 JarvisLabelledButton(
@@ -448,7 +450,7 @@ private struct JarvisMemoryEditorView: View {
             if let notice {
                 Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 Text(copy(.memoryText)).foregroundStyle(JarvisTextTone.primary.style)
                 TextEditor(text: $draft)
                     .frame(minHeight: Self.editorMinimumHeight)
@@ -602,6 +604,7 @@ enum JarvisTargetSettingsKind: Equatable, Sendable {
 }
 
 struct JarvisTargetsSettingsView: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let kind: JarvisTargetSettingsKind
@@ -643,7 +646,7 @@ struct JarvisTargetsSettingsView: View {
                 Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             ForEach(kind.keys, id: \.self) { key in
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
+                VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                     JarvisSettingsTextField(title: copy(kind.title(for: key)), text: Binding(
                         get: { drafts[key] ?? "" },
                         set: { drafts[key] = $0; error = nil }
@@ -979,7 +982,7 @@ struct JarvisCredentialsSettingsView: View {
                 Text(copy(.noCredentials)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             ForEach(credentials) { credential in
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack {
                         Text(credentialTitle(credential.name))
                             .font(.body.weight(.medium))
@@ -1004,7 +1007,7 @@ struct JarvisCredentialsSettingsView: View {
                     }
                 }
 
-                .frame(minHeight: JarvisDesignTokens.settingsRowMinimumHeight)
+                .frame(minHeight: JarvisSettingsMetrics.rowMinimumHeight)
             }
         }
         .listStyle(.insetGrouped)

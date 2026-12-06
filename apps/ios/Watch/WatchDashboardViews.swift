@@ -24,7 +24,7 @@ struct WatchDashboardView: View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     dashboardActions
                     if loading && connection.dashboard == nil {
                         JarvisProgressIndicator(title: Text("Loading dashboard")).font(.caption)
@@ -79,7 +79,7 @@ struct WatchDashboardView: View {
                             } else { missing(loading ? "Loading recent notes…" : "Recent notes unavailable") }
                         }.id("notes")
                     }
-                }.padding(.horizontal, 4).padding(.bottom, 22)
+                }.jarvisPadding(.horizontal, .xSmall).padding(.bottom, 22)
             }
             .coordinateSpace(name: "watch-dashboard")
             .onPreferenceChange(DashboardScrolledHeading.self) { scrolledHeading = $0 }
@@ -123,7 +123,7 @@ struct WatchDashboardView: View {
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
             NavigationLink(value: WatchRoute.chat) {
-                HStack(spacing: 4) {
+                JarvisThemeHStack(spacing: .xSmall) {
                     WatchOrb().frame(width: 22, height: 22)
                     Text(voiceActive ? "Resume" : "Chat")
                 }
@@ -136,7 +136,7 @@ struct WatchDashboardView: View {
                 .frame(width: stacked ? nil : 1, height: stacked ? 1 : 18)
                 .accessibilityHidden(true)
             NavigationLink(value: WatchRoute.menu) {
-                HStack(spacing: 4) {
+                JarvisThemeHStack(spacing: .xSmall) {
                     JarvisIcon(.squareGrid2x2).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     Text("Menu")
                 }
@@ -192,7 +192,7 @@ struct WatchDashboardView: View {
         }.buttonStyle(.plain).accessibilityHint("Opens your agenda")
     }
     private func workouts(now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             if let health = connection.snapshot, health.gym != nil || health.runs != nil {
                 if !health.isCurrent(at: now) {
                     WatchSnapshotAge(date: health.generatedAt)
@@ -247,7 +247,7 @@ struct WatchDashboardView: View {
             .accessibilityValue(count.map { "\($0)" + (goal.map { " of \($0)" } ?? "") } ?? "Unavailable")
     }
     private func bodyFat(_ points: [WatchBodyFatPoint]?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        JarvisThemeVStack(alignment: .leading, spacing: .compact) {
             if let points, let latest = points.last {
                 Text(WatchDashboardFormatting.percentage(latest.percent))
                     .font(.system(.title2, design: .rounded, weight: .semibold))
@@ -362,7 +362,7 @@ struct WatchComplicationPreviewView: View {
             let width = min(193, proxy.size.width)
             let height = width * 82 / 193
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                JarvisThemeVStack(alignment: .leading, spacing: .large) {
                     if kind == nil { Text("Synthetic data").font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                     if kind == nil || kind == "nutrition" {
                         WatchNutritionComplicationView(entry: entry).frame(width: width, height: height)
@@ -394,7 +394,7 @@ struct WatchAgendaTimeline: View {
     }
     private var end: Date { start.addingTimeInterval(3 * 3600) }
     var body: some View {
-        VStack(spacing: 4) {
+        JarvisThemeVStack(spacing: .xSmall) {
             Canvas { [accent = JarvisPalette.shared.primaryDarkColor, markerColor = JarvisPalette.shared.secondaryDarkColor] context, size in
                 let width = max(0, size.width)
                 let height = max(0, size.height)

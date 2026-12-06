@@ -3,6 +3,9 @@ import JarvisCore
 import SwiftUI
 
 private enum JarvisNotesChromeLayout {
+    static func pageBackground(theme: JarvisSwiftUITheme, colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? theme.colors.pageDark : theme.colors.pageLight
+    }
     /// Lets scrolling note rows pass beneath the dock's fading readability backdrop.
     static func dockFadeTopExtension(_ theme: JarvisSwiftUITheme) -> CGFloat {
         -56 * theme.spacing.medium / JarvisSwiftUITheme.baseline.spacing.medium
@@ -121,7 +124,7 @@ extension JarvisNotesArea {
     }
 
     var dock: some View {
-        VStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(spacing: .medium) {
             if isSearching {
                 JarvisSegmentedBar(
                     title: copy.search,
@@ -141,7 +144,7 @@ extension JarvisNotesArea {
                     selection: $selectedTab
                 )
             }
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisSearchField(
                     placeholder: copy.search, text: $searchText, identifier: "notes.search",
                     clearTitle: copy.clearSearch, accessibilityTitle: searchPlaceholderName
@@ -149,12 +152,12 @@ extension JarvisNotesArea {
                 plusMenu
             }
         }
-        .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-        .padding(.vertical, JarvisDesignTokens.notesSectionSpacing)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .medium)
         // Rows scroll under the dock; a fading backdrop keeps their text from colliding with the controls.
         .background(alignment: .bottom) {
             LinearGradient(
-                stops: [.init(color: .clear, location: 0), .init(color: JarvisDesignTokens.pageBackground.opacity(0.96), location: 0.3)],
+                stops: [.init(color: .clear, location: 0), .init(color: JarvisNotesChromeLayout.pageBackground(theme: theme, colorScheme: colorScheme).opacity(0.96), location: 0.3)],
                 startPoint: .top, endPoint: .bottom
             )
             .padding(.top, JarvisNotesChromeLayout.dockFadeTopExtension(theme))

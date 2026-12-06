@@ -9,6 +9,7 @@ private enum JarvisHealthChartMetrics {
 
 /// Show the recorded dates and preserve their relative spacing.
 struct JarvisHealthBodyChart: View {
+    @Environment(\.jarvisTheme) private var theme
     let metric: JarvisHealthMetricSeries
     let period: JarvisHealthPeriod
     let client: JarvisHealthClient?
@@ -25,7 +26,7 @@ struct JarvisHealthBodyChart: View {
     private var identifier: String { "health.body.\(metric.metricName)" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             NavigationLink {
                 JarvisHealthDetailView(client: client, capabilities: capabilities,
                     kind: .metric(metric.metricName, metric.title, period), language: language, allBodyMetric: allBodyMetric)
@@ -33,7 +34,7 @@ struct JarvisHealthBodyChart: View {
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     HStack {
                         Text(copy.text(metric.title)).font(.subheadline.weight(.semibold))
-                        Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
+                        Spacer(minLength: theme.spacing.xSmall)
                         JarvisIcon(.chevronRight).font(.caption.weight(.semibold))
                             .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
                     }
@@ -41,7 +42,7 @@ struct JarvisHealthBodyChart: View {
                         ViewThatFits(in: .horizontal) {
                             HStack(alignment: .firstTextBaseline) {
                                 value(reading)
-                                Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
+                                Spacer(minLength: theme.spacing.xSmall)
                                 dateLabel(reading)
                             }
                             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
@@ -59,7 +60,7 @@ struct JarvisHealthBodyChart: View {
                     }
                 }
                 .foregroundStyle(JarvisTextTone.primary.style)
-                .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -107,7 +108,7 @@ struct JarvisHealthBodyChart: View {
 
 struct JarvisBodyTrendPlot: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .caption) private var chartHeight = JarvisDesignTokens.healthChartHeight
+    @ScaledMetric(relativeTo: .caption) private var chartHeight = JarvisHealthMetrics.chartHeight
     let trend: JarvisBodyTrend
     let period: JarvisHealthPeriod
     let title: String

@@ -2,6 +2,7 @@ import JarvisCore
 import SwiftUI
 
 private enum JarvisFactoryTaskDetailMetrics {
+    static let separatorThickness: CGFloat = 1
     /// Stage symbols stay fixed inside their 30 pt status dots.
     static let stageSymbolSize: CGFloat = 12
     static let stageDotSize: CGFloat = 30
@@ -308,7 +309,7 @@ struct JarvisFactoryTaskDetailView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .jarvisPadding(.top, .listRowVertical)
-        .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: JarvisDesignTokens.separatorThickness) }
+        .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: JarvisFactoryTaskDetailMetrics.separatorThickness) }
         .accessibilityIdentifier("factory.progressDetail.\(stage.id)")
     }
 
@@ -701,7 +702,7 @@ struct JarvisFactoryTaskDetailView: View {
             headline: { EmptyView() },
             hero: { EmptyView() }
         ) {
-            LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+            LazyVStack(alignment: .leading, spacing: theme.spacing.small) {
                 if history?.hasMore == true {
                     incompleteHistoryNotice
                 }
@@ -991,7 +992,7 @@ private struct FactoryTimelineRow: View {
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             DisclosureGroup(isExpanded: $expanded) {
                 Text(verbatim: entry.text)
                     .textSelection(.enabled)
@@ -1032,7 +1033,7 @@ private struct FactoryTimelineRow: View {
                     .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
-        .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+        .jarvisPadding(.vertical, .small)
     }
 
     private func timestamp(_ value: String) -> String {
@@ -1051,7 +1052,7 @@ private struct FactoryUsageRow: View {
     let language: JarvisAppLanguage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             HStack {
                 Text(sourceName)
                 Spacer()
@@ -1072,7 +1073,7 @@ private struct FactoryUsageRow: View {
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
-        .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+        .jarvisPadding(.vertical, .small)
     }
 
     private var sourceName: String {
@@ -1188,7 +1189,7 @@ private struct JarvisFactorySteerSheet: View {
             JarvisForm {
                 Section {
                     TextField(copy.text(.steeringMessage), text: $message, axis: .vertical)
-                        .lineLimit(JarvisDesignTokens.factoryMultilineMinimumLines...JarvisDesignTokens.factoryMultilineMaximumLines)
+                        .lineLimit(JarvisFactoryMetrics.multilineMinimumLines...JarvisFactoryMetrics.multilineMaximumLines)
                         .accessibilityLabel(copy.text(.steeringMessage))
                 }
                 if failed {

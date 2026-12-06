@@ -220,6 +220,8 @@ private struct JarvisSwipeRow: ViewModifier {
             }
             .fixedSize(horizontal: true, vertical: false)
             .frame(width: width, alignment: side)
+            // The background cutout follows the row height even when the controls are shorter.
+            .frame(maxHeight: .infinity)
             .clipped()
             .anchorPreference(key: JarvisSwipeTrayBounds.self, value: .bounds) { [$0] }
             .allowsHitTesting(interactive)
@@ -321,7 +323,7 @@ private struct JarvisSwipePan: UIGestureRecognizerRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let window = touch.window else { return true }
             let x = touch.location(in: window).x
-            let inset = JarvisDesignTokens.sidebarEdgeGestureWidth
+            let inset = CGFloat(JarvisSidebarGesturePolicy.edgeWidth)
             return x > inset && x < window.bounds.width - inset
         }
     }

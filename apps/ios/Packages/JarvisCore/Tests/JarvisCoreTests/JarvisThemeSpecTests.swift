@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(SwiftUI)
+import SwiftUI
+#endif
 @testable import JarvisCore
 
 final class JarvisThemeSpecTests: XCTestCase {
@@ -63,4 +66,27 @@ final class JarvisThemeSpecTests: XCTestCase {
         XCTAssertEqual(decoded.radius, 24)
         XCTAssertEqual(decoded.motionScale, 2)
     }
+
+    #if canImport(SwiftUI)
+    @MainActor
+    func testEnvironmentUpdatesAndRestoresTheResolvedProfile() {
+        var environment = EnvironmentValues()
+        let defaultProfile = JarvisThemeProfile()
+        let compact = JarvisThemeProfile(density: .compact, radius: 0, motionScale: 0)
+        XCTAssertEqual(environment.jarvisThemeProfile, defaultProfile)
+        XCTAssertEqual(environment.jarvisTheme.radius.surface, 24)
+
+        environment.jarvisThemeProfile = compact
+        XCTAssertEqual(environment.jarvisThemeProfile, compact)
+        XCTAssertEqual(environment.jarvisTheme.spacing.large, 12.8, accuracy: 0.0001)
+        XCTAssertEqual(environment.jarvisTheme.radius.surface, 0)
+        XCTAssertEqual(environment.jarvisTheme.motion.scale, 0)
+        XCTAssertEqual(environment.jarvisTheme.size.touchTarget, 44)
+
+        environment.jarvisThemeProfile = defaultProfile
+        XCTAssertEqual(environment.jarvisTheme.spacing.large, 16)
+        XCTAssertEqual(environment.jarvisTheme.radius.surface, 24)
+        XCTAssertEqual(environment.jarvisTheme.motion.scale, 1)
+    }
+    #endif
 }

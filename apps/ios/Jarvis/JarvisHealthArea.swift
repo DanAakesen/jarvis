@@ -311,7 +311,7 @@ struct JarvisHealthArea: View {
                 VStack(spacing: 0) {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
+                            JarvisThemeVStack(alignment: .leading, spacing: .large) {
                                 JarvisHealthSyncIssue(state: scaleRefreshFailed ? .failed : healthSyncState, language: language)
                                 if liftWriteFailed {
                                     Text("The change could not be confirmed. Refresh lifts before trying again.")
@@ -353,8 +353,8 @@ struct JarvisHealthArea: View {
                                 }
                             }
                             .padding(.horizontal, JarvisHealthAreaMetrics.healthHorizontalInset)
-                            .padding(.top, JarvisDesignTokens.healthSectionSpacing)
-                            .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+                            .jarvisPadding(.top, .large)
+                            .jarvisPadding(.bottom, .large)
                         }
                         .scrollIndicators(.hidden)
                         .scrollEdgeEffectHidden(true, for: .bottom)
@@ -374,12 +374,12 @@ struct JarvisHealthArea: View {
 #endif
                     }
                     .jarvisPageFooter {
-                        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+                        JarvisThemeHStack(spacing: .xSmall) {
                             searchBar
                             plusMenu
                         }
                         .padding(.horizontal, JarvisHealthAreaMetrics.healthHorizontalInset)
-                        .padding(.vertical, JarvisDesignTokens.healthSectionSpacing)
+                        .jarvisPadding(.vertical, .large)
                     }
                 }
             },
@@ -599,7 +599,7 @@ struct JarvisHealthArea: View {
     }
 
     private func lastLiftContent(_ lift: [String: JSONValue]) -> some View {
-            HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisIcon(.dumbbell).foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
@@ -892,7 +892,7 @@ struct JarvisHealthArea: View {
     }
 
     private func failureRow(_ failure: JarvisHealthFailure) -> some View {
-        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+        JarvisThemeHStack(spacing: .xSmall) {
             JarvisIcon(failure == .offline ? .wifiSlash : .exclamationmarkTriangle)
                 .accessibilityHidden(true)
             Text(failure.title(language: language))
@@ -913,7 +913,7 @@ struct JarvisHealthArea: View {
     }
 
     private func freshnessLine(_ data: JarvisHealthDashboardData) -> some View {
-        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+        JarvisThemeHStack(spacing: .xSmall) {
             JarvisIcon(data.isStale ? .clockArrowCirclepath : .arrowTriangle2Circlepath)
                 .accessibilityHidden(true)
             Text(freshnessText(data))

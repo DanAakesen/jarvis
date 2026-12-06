@@ -293,7 +293,7 @@ struct JarvisRuntimeTestSheet: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .large) {
                         if model.session?.runtimeTest != nil {
                             Text(copy(.runtimeHistoryNotice)).foregroundStyle(JarvisTextTone.secondary.style)
                             transcript
@@ -318,7 +318,7 @@ struct JarvisRuntimeTestSheet: View {
                             }
                         }
                     }
-                    .padding(JarvisDesignTokens.chatHorizontalInset)
+                    .jarvisPadding(.large)
                 }
                 .safeAreaInset(edge: .bottom) {
                     if model.session != nil { composer }
@@ -356,12 +356,12 @@ struct JarvisRuntimeTestSheet: View {
     }
 
     private var selector: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             Text(copy(.runtimeTestIntro)).foregroundStyle(JarvisTextTone.secondary.style)
             if model.loading { JarvisLoadingView(title: copy(.runtimeChecking)) }
             ForEach(ChatRuntimeTest.allCases, id: \.rawValue) { runtime in
                 let option = model.availability?[runtime]
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     JarvisLabelledButton(title: label(runtime), systemImage: model.selection == runtime ? "checkmark.circle.fill" : "circle",
                                          identifier: "runtimeTest.\(runtime.rawValue)", isDisabled: model.loading || option?.available != true,
                                          isFullWidth: true, isLeading: true, isSelected: model.selection == runtime,
@@ -394,7 +394,7 @@ struct JarvisRuntimeTestSheet: View {
             Text(copy(.runtimeEmpty)).foregroundStyle(JarvisTextTone.secondary.style)
         }
         ForEach(model.messages) { message in
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                 Text(message.role == .dan ? copy(.runtimeYou) : "Jarvis").font(.headline)
                 if selectedTimestampID == message.id, let date = ChatWorkProgress.startDate(message.at) {
                     Text(date, format: .dateTime.hour().minute())
@@ -430,10 +430,10 @@ struct JarvisRuntimeTestSheet: View {
             if !model.sending { Text(copy(.turnPartial)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
         }
         if model.sending || !model.tools.isEmpty {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                 JarvisRowButton(identifier: model.sending ? "runtimeTest.progress" : "runtimeTest.tools",
                                 action: { toolsExpanded.toggle() }) {
-                    HStack(spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+                    JarvisThemeHStack(spacing: .compact) {
                         Text(copy(model.sending ? (model.isReconnecting ? .thinkingReconnecting :
                                 (model.phase == .tools ? .turnWorking : .turnThinking)) : .toolActivity))
                         if !model.tools.isEmpty { Text("\(model.tools.count)") }

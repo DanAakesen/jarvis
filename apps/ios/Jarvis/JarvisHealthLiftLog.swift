@@ -63,7 +63,7 @@ struct JarvisHealthLiftLog: View {
     }
 
     private func liftContent(_ lift: [String: JSONValue]) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Text(lift["exerciseName"]?.stringValue ?? "").font(.body.weight(.medium))
             let metrics = [
                 lift["weightKg"]?.numberValue.map { "\($0.formatted()) kg" },

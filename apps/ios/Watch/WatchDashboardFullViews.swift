@@ -106,7 +106,7 @@ struct WatchBodyFatView: View {
     @State private var readAt: Date?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 WatchReadState(loading: loading, failure: failure, empty: points.isEmpty,
                                emptyText: "No body fat measurements in the last three months") { Task { await load() } }
                 if let latest = points.last {
@@ -129,7 +129,7 @@ struct WatchBodyFatView: View {
                     }
                 }
                 WatchReadFreshness(date: readAt)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Body Fat")
             .task(id: connection.reachable) { await load() }.refreshable { await load() }
     }
@@ -227,7 +227,7 @@ struct WatchNoteReaderView: View {
     @State private var retryReset = true
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 Text(note.title).font(.system(.headline, design: .rounded))
                 if !content.isEmpty { Text(content).font(.body).fixedSize(horizontal: false, vertical: true) }
                 if needsReload {
@@ -245,7 +245,7 @@ struct WatchNoteReaderView: View {
                     Button("Read more") { Task { await load(reset: false) } }.disabled(loading)
                 }
                 WatchReadFreshness(date: readAt)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Note")
             .task(id: connection.reachable) { if revision == nil { await load(reset: true) } }
             .refreshable { await load(reset: true) }
@@ -275,7 +275,7 @@ struct WatchHomeBriefView: View {
     @State private var failure: String?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 let brief = connection.dashboard?.brief
                 let unavailable = brief?.state == "unavailable"
                 WatchReadState(loading: loading, failure: failure ?? (unavailable ? brief?.text : nil), empty: brief == nil,
@@ -288,7 +288,7 @@ struct WatchHomeBriefView: View {
                     )
                     WatchReadFreshness(date: brief.generatedAt, label: "Generated")
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Home")
             .task(id: connection.reachable) { await load() }.refreshable { await load() }
     }
@@ -310,7 +310,7 @@ struct WatchNutritionView: View {
     @State private var readAt: Date?
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            JarvisThemeVStack(alignment: .leading, spacing: .large) {
                 WatchReadState(loading: loading, failure: failure, empty: nutrition == nil,
                                emptyText: "Today's nutrition unavailable") { Task { await load() } }
                 if let nutrition {
@@ -336,12 +336,12 @@ struct WatchNutritionView: View {
                     }
                     WatchReadFreshness(date: readAt)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+            }.frame(maxWidth: .infinity, alignment: .leading).jarvisPadding(.horizontal, .xSmall)
         }.navigationTitle("Nutrition")
             .task(id: connection.reachable) { await load() }.refreshable { await load() }
     }
     private func macro(_ label: String, consumed: Double?, goal: Double?, partial: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             WatchMacroBar(label: label, consumed: consumed, goal: goal, partial: partial)
             if let goal {
                 Text("Goal \(goal.formatted(.number.precision(.fractionLength(0)))) g")

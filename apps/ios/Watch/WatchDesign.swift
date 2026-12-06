@@ -23,7 +23,7 @@ struct WatchIconButton: View {
     var action: () -> Void
     var body: some View {
         Button(action: action) {
-            JarvisIcon(systemName: systemName).font(.system(size: 17, weight: .semibold))
+            JarvisIcon(systemName: systemName).font(.system(size: theme.typography.subsection, weight: .semibold))
                 .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                 .frame(width: theme.size.touchTarget, height: theme.size.touchTarget).watchGlass(in: Circle()).contentShape(Circle())
         }.buttonStyle(.plain).accessibilityLabel(label)
@@ -40,7 +40,7 @@ struct WatchLabelledButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                JarvisIcon(systemName: systemName).font(.system(size: 16, weight: .semibold))
+                JarvisIcon(systemName: systemName).font(.system(size: theme.typography.body, weight: .semibold))
                 if !typeSize.isAccessibilitySize {
                     Text(title).font(.system(.footnote, design: .rounded, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
                 }
@@ -95,7 +95,7 @@ struct WatchGlyph: View {
             switch kind {
             case .voice: WatchOrb()
             case .dictate:
-                HStack(spacing: 2) {
+                JarvisThemeHStack(spacing: .xxSmall) {
                     WatchMiniWave()
                     JarvisIconName.micFill.image.resizable().scaledToFit().frame(width: 12)
                     WatchMiniWave()
@@ -104,7 +104,7 @@ struct WatchGlyph: View {
             case .tasks: JarvisIconName.checklist.image.resizable().scaledToFit()
             case .factory: JarvisIconName.chevronLeftForwardslashChevronRight.image.resizable().scaledToFit()
             case .logLift:
-                VStack(spacing: 2) {
+                JarvisThemeVStack(spacing: .xxSmall) {
                     JarvisIcon(.plus).font(.system(size: 12, weight: .semibold))
                     JarvisIcon(.dumbbellFill).font(.system(size: 18, weight: .semibold))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -119,7 +119,7 @@ struct JarvisWatchAction: View {
     var action: () -> Void
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 12) {
+            JarvisThemeHStack(spacing: .medium) {
                 WatchGlyph(kind: kind).frame(width: 34, height: 26)
                 Text(title).font(.system(.body, design: .rounded, weight: .semibold))
                 Spacer(minLength: 0)

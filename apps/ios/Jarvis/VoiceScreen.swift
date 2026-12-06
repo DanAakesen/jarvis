@@ -3,9 +3,14 @@ import JarvisCore
 import ReplayKit
 import SwiftUI
 
-private enum VoiceScreenMetrics {
+enum VoiceScreenMetrics {
+    static let voiceControlBottomInset: CGFloat = 24
+    static let voiceVerticalSwipeDistance: CGFloat = 32
+    static let voicePanelEdgeInset: CGFloat = 14
+    static let panelMotion: Animation = .smooth(duration: 0.55)
     static let voiceAccessibilityCaptionMaximumHeight: CGFloat = 360
     static let voiceCameraShadowOpacity: CGFloat = 0.18
+    static let voiceCameraShadowRadius: CGFloat = 12
     static let voiceCameraShadowYOffset: CGFloat = 6
     static let voiceCameraTileControlClearance: CGFloat = 108
     static let voiceCameraTileInset: CGFloat = 18
@@ -57,7 +62,7 @@ struct VoiceScreenView: View {
             ZStack {
                 JarvisNeuralStage(activity: orbActivity)
 
-                VStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
+                JarvisThemeVStack(spacing: .medium) {
                     statusAndCaptions(belowOrb: belowOrb, screenSize: geometry.size)
                     if model.showsConnectionRecovery {
                         connectionRecoveryActions
@@ -80,21 +85,21 @@ struct VoiceScreenView: View {
                         }
                     }
                 }
-                .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
+                .jarvisPadding(.horizontal, .medium)
                 .padding(.bottom,
-                         JarvisDesignTokens.voiceControlDiameter +
-                         JarvisDesignTokens.voiceControlBottomInset +
+                         JarvisSwiftUITheme.baseline.size.touchTarget +
+                         VoiceScreenMetrics.voiceControlBottomInset +
                          VoiceScreenMetrics.voiceContentSpacing +
                          screenShareReservation)
 
-                VStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
+                JarvisThemeVStack(spacing: .medium) {
                     Spacer(minLength: 0)
                     if !model.showsConnectionRecovery {
                         if model.isScreenSharing {
                             screenShareBar
                         }
                         controls
-                            .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
+                            .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
                             .disabled(fixtureMode)
                     }
                 }
@@ -104,7 +109,7 @@ struct VoiceScreenView: View {
                     cameraTile(camera, in: geometry.size)
                 }
             }
-            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: panelHeight)
+            .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: panelHeight)
         }
         .toolbar(.hidden, for: .navigationBar)
         .task {
@@ -157,9 +162,9 @@ struct VoiceScreenView: View {
     private func statusAndCaptions(belowOrb: CGFloat, screenSize: CGSize) -> some View {
         let showsCaptions = model.isCaptionsEnabled && hasCaptions && !expandedWindow && !model.showsConnectionRecovery
         let captionHeight = captionMaximumHeight(in: screenSize, alongsidePanel: visiblePanelHeight > 0)
-        let statusHeight = JarvisDesignTokens.controlMinimumHeight
+        let statusHeight = JarvisSwiftUITheme.baseline.size.touchTarget
         return GeometryReader { room in
-            let needed = statusHeight + (showsCaptions ? captionHeight + JarvisDesignTokens.voiceStatusSpacing : 0)
+            let needed = statusHeight + (showsCaptions ? captionHeight + theme.spacing.medium : 0)
             let fitsBelowOrb = belowOrb + needed <= room.size.height
             VStack(spacing: 0) {
                 statusLabel.fixedSize(horizontal: false, vertical: true)
@@ -170,7 +175,7 @@ struct VoiceScreenView: View {
             }
             .padding(.top, fitsBelowOrb ? belowOrb : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
+            .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: fitsBelowOrb)
         }
         .frame(minHeight: statusHeight)
     }
@@ -183,7 +188,7 @@ struct VoiceScreenView: View {
             .jarvisShimmer(isActive: animate, duration: speaking ? 2.1 : 3.2)
             .foregroundStyle(.primary.opacity(0.82))
             .contentTransition(.opacity)
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
             .contentShape(Rectangle())
             .gesture(minimizeGesture)
             .modifier(VoiceMinimizeAction(
@@ -237,7 +242,7 @@ struct VoiceScreenView: View {
                 }
             }
         }
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
+        .jarvisPadding(.horizontal, .medium)
     }
 
     /// The panel's height while it is on screen; a connection recovery replaces it with its own actions.
@@ -253,13 +258,13 @@ struct VoiceScreenView: View {
         let available = spaceForPanelAndCaptions(in: size)
         if expandedWindow { return available }
         let captions = model.isCaptionsEnabled && hasCaptions
-            ? captionMaximumHeight(in: size, alongsidePanel: true) + JarvisDesignTokens.voiceStatusSpacing : 0
+            ? captionMaximumHeight(in: size, alongsidePanel: true) + theme.spacing.medium : 0
         return min(max(0, available - captions), size.height * 0.5)
     }
 
     private func spaceForPanelAndCaptions(in size: CGSize) -> CGFloat {
-        max(0, size.height - JarvisDesignTokens.controlMinimumHeight - JarvisDesignTokens.voiceControlDiameter -
-            JarvisDesignTokens.voiceControlBottomInset - screenShareReservation - JarvisDesignTokens.voiceStatusSpacing * 3)
+        max(0, size.height - JarvisSwiftUITheme.baseline.size.touchTarget - JarvisSwiftUITheme.baseline.size.touchTarget -
+            VoiceScreenMetrics.voiceControlBottomInset - screenShareReservation - theme.spacing.medium * 3)
     }
 
     private func captionMaximumHeight(in size: CGSize, alongsidePanel: Bool) -> CGFloat {
@@ -268,9 +273,9 @@ struct VoiceScreenView: View {
             : VoiceScreenMetrics.voiceCaptionMaximumHeight
         let preferred = min(maximum, size.height * (dynamicTypeSize.isAccessibilitySize ? 0.42 : 0.32))
         guard alongsidePanel else { return preferred }
-        let minimumPanel = JarvisDesignTokens.controlMinimumHeight * 3
+        let minimumPanel = JarvisSwiftUITheme.baseline.size.touchTarget * 3
         let available = spaceForPanelAndCaptions(in: size) - minimumPanel - VoiceScreenMetrics.voiceContentSpacing
-        return min(preferred, max(JarvisDesignTokens.controlMinimumHeight * 1.5, available))
+        return min(preferred, max(JarvisSwiftUITheme.baseline.size.touchTarget * 1.5, available))
     }
 
     private func sentMediaLabel(_ kind: VoiceSentMedia.Kind) -> String {
@@ -288,8 +293,8 @@ struct VoiceScreenView: View {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
-                        .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.voiceStatusSpacing, style: .continuous))
+                        .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
+                        .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface / 2, style: .continuous))
                         .overlay(alignment: .bottomTrailing) {
                             if media.kind != .photo {
                                 JarvisIcon(media.kind == .video ? .videoFill : .rectangleOnRectangle)
@@ -325,7 +330,7 @@ struct VoiceScreenView: View {
                     Color.clear.frame(height: VoiceScreenMetrics.voiceCaptionFadeDepth).id("caption.latest")
                 }
                 .padding(.top, VoiceScreenMetrics.voiceCaptionFadeDepth)
-                .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
+                .jarvisPadding(.horizontal, .medium)
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -538,11 +543,11 @@ struct VoiceScreenView: View {
                 accessibilityTitle: JarvisVoiceLocalization.string(.stopSharing)
             ) { model.requestStopScreenSharing() }
         }
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
+        .jarvisPadding(.horizontal, .medium)
         .frame(maxWidth: .infinity)
         .frame(height: VoiceScreenMetrics.voiceScreenShareBarHeight)
         .jarvisGlassSurface(cornerRadius: VoiceScreenMetrics.voiceScreenShareBarHeight / 2)
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
+        .jarvisPadding(.horizontal, .medium)
         .accessibilityElement(children: .contain)
     }
 
@@ -562,20 +567,20 @@ struct VoiceScreenView: View {
                     systemImage: "xmark",
                     identifier: "voice.camera.stop"
                 ) { Task { await model.stopCamera() } }
-                .padding(JarvisDesignTokens.voiceStatusSpacing / 2)
+                .jarvisPadding(.compact)
             }
             .overlay(alignment: .bottomTrailing) {
                 if model.photoIsReady {
                     JarvisIcon(.checkmarkCircleFill)
                         .font(.title3)
                         .foregroundStyle(.white)
-                        .padding(JarvisDesignTokens.voiceStatusSpacing / 2)
+                        .jarvisPadding(.compact)
                         .accessibilityLabel(JarvisVoiceLocalization.string(.photoReady))
                 }
             }
             .shadow(
                 color: .black.opacity(VoiceScreenMetrics.voiceCameraShadowOpacity),
-                radius: JarvisDesignTokens.voiceStatusSpacing,
+                radius: VoiceScreenMetrics.voiceCameraShadowRadius,
                 y: VoiceScreenMetrics.voiceCameraShadowYOffset
             )
             .position(
@@ -584,7 +589,7 @@ struct VoiceScreenView: View {
             )
             .onTapGesture { showsCameraViewfinder = true }
             .gesture(
-                DragGesture(minimumDistance: JarvisDesignTokens.sidebarGestureMinimumDistance)
+                DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance)
                     .onChanged { value in
                         if !isDraggingCamera {
                             isDraggingCamera = true
@@ -612,10 +617,10 @@ struct VoiceScreenView: View {
     }
 
     private var minimizeGesture: some Gesture {
-        DragGesture(minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance)
+        DragGesture(minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
             .onEnded { value in
                 let direction = VoiceVerticalSwipe(
-                    translation: value.translation, minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance
+                    translation: value.translation, minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance
                 )
                 if direction == .down { minimizeVoice() }
             }
@@ -702,9 +707,9 @@ private struct VoicePhotoViewfinder: View {
                     identifier: "voice.camera.shutter",
                     action: onCapture
                 )
-                .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
+                .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
             }
-            .padding(JarvisDesignTokens.voiceStatusSpacing)
+            .jarvisPadding(.medium)
         }
     }
 }
@@ -728,7 +733,7 @@ struct VoiceMiniBar: View {
     }
 
     private var controls: some View {
-        HStack(spacing: JarvisDesignTokens.voiceStatusSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             JarvisLabelledButton(
                 title: model.statusText,
                 systemImage: "waveform",
@@ -754,8 +759,8 @@ struct VoiceMiniBar: View {
                 tint: VoiceScreenMetrics.voiceEndActionColor
             ) { Task { await model.end() } }
         }
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-        .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)
+        .jarvisPadding(.horizontal, .medium)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
+        .jarvisPadding(.horizontal, .medium)
     }
 }

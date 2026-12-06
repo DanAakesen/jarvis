@@ -418,7 +418,7 @@ struct JarvisUsageArea: View {
                     .tint(palette[index % palette.count]).accessibilityHidden(true)
             }
             .foregroundStyle(JarvisTextTone.primary.style)
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.chatMinimumTapTarget, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

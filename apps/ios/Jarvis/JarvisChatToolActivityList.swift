@@ -11,7 +11,7 @@ struct JarvisChatToolActivityList: View {
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .compact) {
             ForEach(groups) { group in
                 if group.calls.count == 1, let call = group.calls.first {
                     callRow(call, title: displayName(group.toolName))
@@ -39,13 +39,13 @@ struct JarvisChatToolActivityList: View {
             .accessibilityLabel(accessibilityLabel(title, group.status))
             .accessibilityValue(copy(isExpanded ? .menuExpanded : .menuCollapsed))
             if isExpanded {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                     ForEach(Array(group.calls.enumerated()), id: \.element.id) { index, call in
                         callRow(call, title: "\(copy(.toolCall)) \(index + 1)")
                             .accessibilityIdentifier("\(identifierPrefix).toolCall.\(call.id)")
                     }
                 }
-                .padding(.leading, JarvisDesignTokens.chatHorizontalInset)
+                .jarvisPadding(.leading, .large)
             }
         }
     }

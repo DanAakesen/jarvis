@@ -93,7 +93,7 @@ struct JarvisTaskListRow: View {
                     }
                 }
             }
-            .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+            .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
             .jarvisListRow(separator: !isLast)
         }
         .accessibilityLabel(JarvisTaskTitle.plain(task.text))
@@ -130,7 +130,7 @@ struct JarvisTaskListRow: View {
     private var scopeLabel: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(task.scope == .work ? JarvisPalette.shared.primaryColor : JarvisDesignTokens.notesFolderPersonal)
+                .fill(task.scope == .work ? JarvisPalette.shared.primaryColor : JarvisNotesFolderPalette.personal)
                 .frame(width: Self.scopeDotSize, height: Self.scopeDotSize)
                 .accessibilityHidden(true)
             Text(scope).fixedSize()

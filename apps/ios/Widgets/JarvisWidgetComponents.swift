@@ -48,7 +48,7 @@ struct JarvisWidgetMessage: View {
     let text: String
 
     var body: some View {
-        VStack(spacing: 6) {
+        JarvisThemeVStack(spacing: .compact) {
             JarvisIcon(systemName: symbol)
                 .font(.title3)
                 .foregroundStyle(JarvisWidgetPalette.secondaryText)
@@ -132,7 +132,7 @@ struct JarvisWidgetBarChart: View {
             GeometryReader { proxy in
                 let ceiling = Double(max(values.max() ?? 0, target ?? 0, 1))
                 ZStack(alignment: .bottom) {
-                    HStack(alignment: .bottom, spacing: 4) {
+                    JarvisThemeHStack(alignment: .bottom, spacing: .xSmall) {
                         ForEach(values.indices, id: \.self) { index in
                             RoundedRectangle(cornerRadius: 2)
                                 .fill(index == values.count - 1 ? JarvisPalette.shared.primaryColor : JarvisPalette.shared.primaryColor.opacity(0.4))
@@ -164,7 +164,7 @@ struct JarvisWidgetStackedChart: View {
             GeometryReader { proxy in
                 let ceiling = Double(max(weeks.map { $0.lifts + $0.runs }.max() ?? 0, target, 1))
                 ZStack(alignment: .bottom) {
-                    HStack(alignment: .bottom, spacing: 4) {
+                    JarvisThemeHStack(alignment: .bottom, spacing: .xSmall) {
                         ForEach(weeks.indices, id: \.self) { index in
                             let current = index == weeks.count - 1
                             VStack(spacing: 1) {
@@ -214,7 +214,7 @@ private struct JarvisWidgetLabels: View {
     let labels: [String]
 
     var body: some View {
-        HStack(spacing: 4) {
+        JarvisThemeHStack(spacing: .xSmall) {
             ForEach(labels.indices, id: \.self) { index in
                 Text(labels[index])
                     .font(.system(size: 9, weight: index == labels.count - 1 ? .bold : .regular))
@@ -236,7 +236,7 @@ struct JarvisWidgetWeekDots: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            HStack(spacing: 4) {
+            JarvisThemeHStack(spacing: .xSmall) {
                 ForEach(trained.indices, id: \.self) { index in
                     Circle()
                         .fill(trained[index] ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.3))

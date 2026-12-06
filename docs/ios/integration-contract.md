@@ -254,4 +254,8 @@ Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `
 
 ## Calendar
 
-Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
+Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. Summaries include the ETag and, on occurrences, `recurringEventId`. `GET /calendar/events/:id` returns `{ event, timeZone }` for the selected event or master, including its description, full `recurrence` rules and `originalStartTime` when present. Its time zone comes from the event when Google supplies it.
+
+To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. An event first made recurring in Jarvis uses its existing local time zone or the owner’s calendar time zone for legacy UTC events. Create and edit accept optional `location`, `description` and `recurrence`. Omit an optional field to retain its current value on edit. Pass an empty recurrence array to clear the repeat rule on a series. An individual occurrence uses its own ID and keeps the master repeat rule.
+
+To edit or delete, first read the selected occurrence or series. Send its ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. Schedule edits for the entire series use the master's ID and dates. A missing ETag requires a new read. A conflict requires reading the same ID and reconciling the draft before retrying.

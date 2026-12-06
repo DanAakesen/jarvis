@@ -3,6 +3,9 @@ import Charts
 import SwiftUI
 
 private enum GeneratedWorkspaceMetrics {
+    static let contentInset: CGFloat = 20
+    static let emptyStateHeight: CGFloat = 180
+    static let hairlineThickness: CGFloat = 0.5
     static let timelineMarkerTopInset: CGFloat = 7
     static let chartHeight: CGFloat = 220
     static let chartMinimumPointSpacing: CGFloat = 40
@@ -26,7 +29,7 @@ struct GeneratedWorkspaceSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .large) {
                     GeneratedViewContent(
                         view: presented.view,
                         runtime: runtime,
@@ -41,7 +44,7 @@ struct GeneratedWorkspaceSheet: View {
                             .accessibilityAddTraits(.updatesFrequently)
                     }
                 }
-                .padding(JarvisDesignTokens.contentInset)
+                .padding(GeneratedWorkspaceMetrics.contentInset)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .jarvisAmbientBackground()
@@ -104,11 +107,11 @@ struct GeneratedViewContent: View {
     let onAction: (GeneratedViewAction) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             renderer
             let actions = view.workspaceActions
             if !actions.isEmpty {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     ForEach(Array(actions.enumerated()), id: \.offset) { _, action in
                         GeneratedActionControl(
                             action: action,
@@ -174,6 +177,7 @@ struct GeneratedViewContent: View {
 }
 
 private struct TableRenderer: View {
+    @Environment(\.jarvisTheme) private var theme
     let data: GeneratedTableData
     let language: JarvisAppLanguage
     let fitsVoiceWindow: Bool
@@ -183,11 +187,11 @@ private struct TableRenderer: View {
             if fitsVoiceWindow {
                 ViewThatFits(in: .horizontal) {
                     grid.fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                         ForEach(Array(data.rows.enumerated()), id: \.offset) { index, row in
                             if index > 0 { Divider() }
                             ForEach(Array(row.enumerated()), id: \.offset) { column, value in
-                                VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                                     if data.columns.indices.contains(column) {
                                         Text(data.columns[column]).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
@@ -212,7 +216,7 @@ private struct TableRenderer: View {
     }
 
     private var grid: some View {
-        Grid(alignment: .leading, horizontalSpacing: JarvisDesignTokens.contentSpacing, verticalSpacing: JarvisDesignTokens.rowSpacing) {
+        Grid(alignment: .leading, horizontalSpacing: theme.spacing.large, verticalSpacing: theme.spacing.medium) {
             GridRow {
                 ForEach(Array(data.columns.enumerated()), id: \.offset) { _, column in
                     Text(column)
@@ -230,7 +234,7 @@ private struct TableRenderer: View {
                 }
             }
         }
-        .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
+        .jarvisPadding(.vertical, .medium)
     }
 }
 
@@ -241,9 +245,9 @@ private struct ListRenderer: View {
     let onAction: (GeneratedViewAction) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             ForEach(Array(data.items.enumerated()), id: \.offset) { index, item in
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     Text(item.title)
                         .font(.title3.weight(.semibold))
                     if let description = item.description {
@@ -263,11 +267,11 @@ private struct ListRenderer: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
+                .jarvisPadding(.vertical, .medium)
                 if index < data.items.count - 1 {
                     Rectangle()
                         .fill(Color(uiColor: .separator))
-                        .frame(height: JarvisDesignTokens.hairlineThickness)
+                        .frame(height: GeneratedWorkspaceMetrics.hairlineThickness)
                         .accessibilityHidden(true)
                 }
             }
@@ -287,9 +291,9 @@ private struct LabelValueList: View {
     let fields: [GeneratedViewLabelValue]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(field.label)
                         .font(.subheadline)
                         .foregroundStyle(JarvisTextTone.secondary.style)
@@ -323,15 +327,15 @@ private struct TimelineRenderer: View {
     let data: GeneratedTimelineData
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             ForEach(Array(data.events.enumerated()), id: \.offset) { _, event in
-                HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeHStack(alignment: .top, spacing: .medium) {
                     JarvisIcon(.circleFill)
                         .font(.system(size: GeneratedWorkspaceMetrics.timelineMarkerSize))
                         .foregroundStyle(Color.accentColor)
                         .padding(.top, GeneratedWorkspaceMetrics.timelineMarkerTopInset)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         if let at = event.at ?? event.label {
                             Text(at)
                                 .font(.subheadline)
@@ -364,7 +368,7 @@ private struct ChartRenderer: View {
                 Label(text(.noChartData), systemImage: "chart.xyaxis.line")
                     .foregroundStyle(JarvisTextTone.secondary.style)
             } else {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .large) {
                     GeometryReader { geometry in
                         let width = max(
                             geometry.size.width,
@@ -382,9 +386,9 @@ private struct ChartRenderer: View {
                     .frame(height: GeneratedWorkspaceMetrics.chartHeight)
 
                     DisclosureGroup(text(.showValues)) {
-                        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .large) {
                             ForEach(Array(data.series.enumerated()), id: \.offset) { _, series in
-                                VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                                     Text(series.name)
                                         .font(.subheadline.weight(.semibold))
                                     ForEach(Array(series.points.enumerated()), id: \.offset) { _, point in
@@ -395,7 +399,7 @@ private struct ChartRenderer: View {
                                 }
                             }
                         }
-                        .padding(.top, JarvisDesignTokens.compactSpacing)
+                        .jarvisPadding(.top, .xSmall)
                     }
                 }
             }
@@ -611,7 +615,7 @@ private struct TaskCardRenderer: View {
     let data: GeneratedTaskCardData
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             Text(data.title)
                 .font(.title2.weight(.semibold))
             Label(data.state.capitalized, systemImage: "checkmark.circle")
@@ -631,12 +635,12 @@ private struct StatusRenderer: View {
     let language: JarvisAppLanguage
 
     var body: some View {
-        HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeHStack(alignment: .top, spacing: .medium) {
             Image(systemName: symbol(for: data.state))
-                .font(.system(size: JarvisDesignTokens.iconSize))
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon))
                 .foregroundStyle(color(for: data.state))
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(data.label)
                     .font(.title3.weight(.semibold))
                 if let value = data.value {
@@ -688,13 +692,13 @@ private struct ImageRenderer: View {
     let language: JarvisAppLanguage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             ForEach(Array(data.images.enumerated()), id: \.offset) { _, image in
                 if let previewImage {
                     previewImage
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                        .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         .accessibilityLabel(image.alt)
                 } else if let url = URL(string: image.url) {
@@ -707,14 +711,14 @@ private struct ImageRenderer: View {
                         case .failure:
                             Label(text(.imageUnavailable), systemImage: "photo")
                                 .foregroundStyle(JarvisTextTone.secondary.style)
-                                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                                .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         case .empty:
                             JarvisLoadingView(title: text(.loadingImage))
-                                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                                .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         @unknown default:
                             Label(text(.imageUnavailable), systemImage: "photo")
                                 .foregroundStyle(JarvisTextTone.secondary.style)
-                                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                                .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
@@ -736,7 +740,7 @@ private struct UnsupportedRenderer: View {
     let language: JarvisAppLanguage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Label(kind, systemImage: "rectangle.slash")
                 .font(.subheadline)
             Text(text(.nativeUnavailable))
@@ -760,7 +764,7 @@ private struct KnowledgeGraphRenderer: View {
     let onOpenNotes: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Text(JarvisWorkspaceLocalization.formatted(.knowledgeGraphQuery, language: language, arguments: [data.query]))
                 .font(.body)
             Text(JarvisWorkspaceLocalization.formatted(.knowledgeGraphCount, language: language, arguments: [data.highlight.count]))
@@ -783,7 +787,7 @@ private struct CodeRenderer: View {
     let fitsVoiceWindow: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if !data.location.isEmpty {
                 Text(data.location)
                     .font(.caption)
@@ -802,7 +806,7 @@ private struct CodeRenderer: View {
     private var lines: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(data.displayLines) { line in
-                HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .medium) {
                     Text(line.isHighlighted ? "›" : " ")
                         .font(.system(.footnote, design: .monospaced).weight(.bold))
                         .foregroundStyle(JarvisTextTone.primary.style)
@@ -1032,7 +1036,7 @@ private struct GeneratedWorkspacePreviewGallery: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .large) {
                     ForEach(Array(GeneratedWorkspacePreviewSamples.views.enumerated()), id: \.offset) { _, view in
                         GeneratedViewContent(
                             view: view,
@@ -1041,14 +1045,14 @@ private struct GeneratedWorkspacePreviewGallery: View {
                             previewImage: JarvisIconName.photo.image,
                             onAction: { _ in }
                         )
-                        .padding(JarvisDesignTokens.contentInset)
+                        .padding(GeneratedWorkspaceMetrics.contentInset)
                         .background {
                             JarvisGlassSurface()
                                 .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         }
                     }
                 }
-                .padding(JarvisDesignTokens.contentInset)
+                .padding(GeneratedWorkspaceMetrics.contentInset)
             }
             .navigationTitle(JarvisWorkspaceLocalization.string(.generatedView, language: language))
         }

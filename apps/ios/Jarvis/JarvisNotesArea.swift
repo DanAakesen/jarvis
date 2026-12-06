@@ -56,6 +56,7 @@ enum JarvisNotesReadSection: CaseIterable, Hashable, Sendable {
 /// State lives here; the page views, header and dock are in the `JarvisNotesArea+…` extensions.
 struct JarvisNotesArea: View {
     @Environment(\.jarvisTheme) var theme
+    @Environment(\.colorScheme) var colorScheme
     @Environment(\.dynamicTypeSize) var libraryTypeSize
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
@@ -560,7 +561,7 @@ struct JarvisNotesArea: View {
             return
         }
         // Typing pauses briefly so each keystroke does not start two network reads.
-        try? await Task.sleep(for: .milliseconds(Int(JarvisDesignTokens.searchDebounceMilliseconds)))
+        try? await Task.sleep(for: .milliseconds(Int(JarvisNotesMetrics.searchDebounceMilliseconds)))
         guard !Task.isCancelled, searchRequest == request else { return }
         searchLoading = true
         searchError = nil

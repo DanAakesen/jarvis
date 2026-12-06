@@ -67,6 +67,8 @@ Semantic colours (**Token**, `styles.css`):
 
 **Native material ownership.** Settings → General → Appearance has one Gradient, Frost and Glass slider for all app-owned iPhone and Watch surfaces. Use the shared card and control components, backed by `JarvisMaterialSurface` and `JarvisMaterialSettings`. Card glow sets the upper-left highlight for every dashboard card, including Sleep. It follows Primary by default, or Secondary or a custom colour. A role can override its base tint. The renderer alone sets wash strength, backdrop frosting and lens strength. Reduce Transparency uses a solid surface. System-owned menus, keyboard and widget chrome follow the OS. Home Screen widgets use the shared WidgetKit surface. Start with the readings, tasks or current status. Keep the widget name in the picker and let charts and rows use the available height. Use the full widget area for content and omit refresh timestamps on iPhone and Watch. Line up labels and values across rows, and keep list dividers next to the rows they separate.
 
+Use the JarvisCore stack and padding components for shared spacing on iPhone, Watch, widgets and Live Activities. Widget layouts and independent Dynamic Island regions that read theme values load the saved Appearance profile at their roots.
+
 - **Decision (owner-approved Notes direction, 15 Nov):** every action button is **neutral dark smoked
   glass**. No yellow, orange or gold fill, no warm gradient. Primary labels (Save, Done, Retry) are **amber text**;
   secondary labels are neutral; disabled labels are muted. Orange survives only on task rings, with a label.
@@ -244,7 +246,8 @@ node positions, not a screenshot.
 - **Controls:** glass icon button (44pt, stone icon), labelled button (text, optional icon, no large fill), menu button,
   sheet confirm (check) and sheet close (X). Busy buttons keep their width, show a loader and stay disabled.
 - **Swipe rows:** use `jarvisSwipeRow` across iPhone pages. Each revealed action has a round glass icon and a separate
-  caption inside one touch target. The revealed area lets the page background show through. Red identifies destructive
+  caption inside one touch target. The revealed area shows the page background across the full row height, including the
+  space above and below the buttons. The row outline ends at the edge of the revealed actions. Red identifies destructive
   icons. A swipe reveals actions and a tap executes one.
 - **Page scaffold:** transparent top bar, bold left-aligned title, trailing glass actions level with it, then content.
   One headline per block.

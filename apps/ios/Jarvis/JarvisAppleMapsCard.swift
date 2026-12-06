@@ -3,8 +3,10 @@ import JarvisCore
 import MapKit
 import SwiftUI
 
+
 /// Displays the current phone's temporary MapKit response to a conversational lookup.
 struct JarvisAppleMapsCard: View {
+    @Environment(\.jarvisTheme) private var theme
     private static let mapPreviewHeight: CGFloat = 148
 
     let card: AppleMapsViewData
@@ -15,11 +17,11 @@ struct JarvisAppleMapsCard: View {
     @State private var handoffFailed = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let result = store.result(for: refreshedLookupId ?? card.lookupId) {
                 if !result.places.isEmpty {
                     map(for: result)
-                    VStack(spacing: JarvisDesignTokens.iconLabelSpacing) {
+                    JarvisThemeVStack(spacing: .compact) {
                         ForEach(result.places.indices, id: \.self) { index in
                             placeRow(at: index, in: result)
                         }
@@ -51,7 +53,7 @@ struct JarvisAppleMapsCard: View {
         let place = result.places[index]
         let single = result.places.count == 1
         let expanded = single || selection == index
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             if single {
                 placeSummary(place, disclosure: nil)
             } else {
@@ -78,7 +80,7 @@ struct JarvisAppleMapsCard: View {
                 ViewThatFits(in: .horizontal) {
                     HStack {
                         estimateTime(place, result)
-                        Spacer(minLength: JarvisDesignTokens.iconLabelSpacing)
+                        Spacer(minLength: theme.spacing.compact)
                         directionsButton(place, result)
                     }
                     VStack(alignment: .leading) {
@@ -88,9 +90,9 @@ struct JarvisAppleMapsCard: View {
                 }
             }
         }
-        .padding(.horizontal, JarvisDesignTokens.rowSpacing)
-        .padding(.vertical, JarvisDesignTokens.iconLabelSpacing)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceCornerRadius,
+        .jarvisPadding(.horizontal, .medium)
+        .jarvisPadding(.vertical, .compact)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.card,
                             tint: expanded ? JarvisPalette.shared.primaryColor.opacity(0.12) : nil)
     }
 
@@ -116,11 +118,11 @@ struct JarvisAppleMapsCard: View {
         let subtitle = [place.name, locality].compactMap { $0 }
             .filter { !$0.isEmpty && $0 != title }.joined(separator: " \u{00B7} ")
         let active = disclosure != false
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(.headline)
                     .foregroundStyle(active ? JarvisPalette.shared.primaryColor : Color.primary)
-                Spacer(minLength: JarvisDesignTokens.compactSpacing)
+                Spacer(minLength: theme.spacing.xSmall)
                 if let meters = place.distanceMeters, meters.isFinite, meters >= 0 {
                     let distance = meters < 1000 ? "\(meters.formatted(.number.precision(.fractionLength(0)))) m"
                         : "\((meters / 1000).formatted(.number.precision(.fractionLength(0...1)))) km"

@@ -12,10 +12,10 @@ struct WatchTextInput: View {
     @State private var editing = false
     @State private var failure: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             HStack(alignment: alignment, spacing: 6) {
                 Button { editing = true } label: {
-                    VStack(alignment: .leading, spacing: 2) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         if !text.isEmpty { Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                         Text(text.isEmpty ? title : text).font(.body).lineLimit(multiline ? nil : 2)
                             .frame(maxWidth: .infinity, minHeight: multiline ? minimumMultilineHeight : 38, alignment: .topLeading)
@@ -38,8 +38,8 @@ struct WatchTextEditor: View {
     @State private var failure: String?
     @FocusState private var focused: Bool
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
+        JarvisThemeVStack(spacing: .small) {
+            JarvisThemeHStack(spacing: .compact) {
                 TextField(title, text: $text, axis: multiline ? .vertical : .horizontal)
                     .lineLimit(multiline ? 3...8 : 1...1)
                     .font(.body).focused($focused).accessibilityLabel(title)
@@ -84,7 +84,7 @@ struct WatchCountPicker: View {
     var range: ClosedRange<Int> = 1...100
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(spacing: 8) {
+        JarvisThemeVStack(spacing: .small) {
             Picker(title, selection: $value) {
                 ForEach(range, id: \.self) { number in
                     Text(number.formatted()).font(.title2).tag(number)
@@ -102,7 +102,7 @@ struct WatchWeightEditor: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
     var body: some View {
-        VStack(spacing: 8) {
+        JarvisThemeVStack(spacing: .small) {
             TextField("Weight (kg)", value: $kilograms, format: .number)
                 .font(.body).focused($focused).accessibilityLabel("Weight in kilograms")
             Button("Done") { dismiss() }
@@ -129,11 +129,11 @@ struct WatchChoiceBar<Value: Hashable>: View {
     var body: some View {
         if compact {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) { buttons }
-                VStack(spacing: 4) { buttons }
+                JarvisThemeHStack(spacing: .xSmall) { buttons }
+                JarvisThemeVStack(spacing: .xSmall) { buttons }
             }
         } else {
-            HStack(spacing: 4) { buttons }
+            JarvisThemeHStack(spacing: .xSmall) { buttons }
         }
     }
 
@@ -141,7 +141,7 @@ struct WatchChoiceBar<Value: Hashable>: View {
         ForEach(choices.indices, id: \.self) { index in
             let (value, title) = choices[index]
             Button { selection = value } label: {
-                HStack(spacing: 4) {
+                JarvisThemeHStack(spacing: .xSmall) {
                     if compact {
                         Text(title).fixedSize(horizontal: true, vertical: false)
                     } else {
@@ -149,7 +149,7 @@ struct WatchChoiceBar<Value: Hashable>: View {
                     }
                     if let count = counts[value] {
                         Text(count).font(.caption2).monospacedDigit()
-                            .padding(.horizontal, 5).padding(.vertical, 2)
+                            .padding(.horizontal, 5).jarvisPadding(.vertical, .xxSmall)
                             .background(JarvisPalette.shared.primaryDarkColor.opacity(0.18), in: Capsule())
                     }
                 }

@@ -62,7 +62,7 @@ List Tasks by their current state, not by stale chat text. Dan can create, find,
 
 ### Calendar
 
-Browse and edit the primary Google Calendar used by Home, Chat and Voice. Schedule combines appointments with tasks and keeps their actions distinct.
+Browse and edit the primary Google Calendar used by Home, Chat and Voice. Tap a timed or all-day event on the Day or Week timeline, or an agenda row, to open the native editor. Edit its title, schedule, location, notes and repeat settings, or delete it. Recurring occurrences offer **This event** or **Entire series**. Schedule combines appointments with tasks and keeps their actions distinct.
 
 ### Appearance
 

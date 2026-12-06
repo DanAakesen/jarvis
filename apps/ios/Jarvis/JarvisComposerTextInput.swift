@@ -5,6 +5,10 @@ import UIKit
 
 private let composerSignposter = OSSignposter(subsystem: "dk.jarvis.app", category: "composer")
 
+private enum JarvisComposerTextInputMetrics {
+    static let maximumLines = 5
+}
+
 /// One native editor survives submission so clearing a draft does not dismiss the keyboard.
 /// Return submits; a Return that confirms marked text remains an input-method operation.
 struct JarvisComposerTextInput: UIViewRepresentable {
@@ -201,7 +205,7 @@ final class JarvisComposerTextView: UITextView {
     required init?(coder: NSCoder) { return nil }
 
     func updatePresentation(compact: Bool) {
-        let inset = compact ? max(0, (JarvisDesignTokens.chatMinimumTapTarget - minimumHeight) / 2) : 0
+        let inset = compact ? max(0, (JarvisSwiftUITheme.baseline.size.touchTarget - minimumHeight) / 2) : 0
         guard compact != isCompact || textContainerInset.top != inset else { return }
         isCompact = compact
         textContainer.maximumNumberOfLines = compact ? 1 : 0
@@ -251,7 +255,7 @@ final class JarvisComposerTextView: UITextView {
     }
 
     func composerSize(for width: CGFloat) -> CGSize {
-        let height = isCompact ? max(minimumHeight, JarvisDesignTokens.chatMinimumTapTarget) : editorHeight(for: naturalHeight(for: width))
+        let height = isCompact ? max(minimumHeight, JarvisSwiftUITheme.baseline.size.touchTarget) : editorHeight(for: naturalHeight(for: width))
         return CGSize(width: width, height: height)
     }
 
@@ -259,7 +263,7 @@ final class JarvisComposerTextView: UITextView {
 
     private var minimumHeight: CGFloat { ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight) }
     private var maximumHeight: CGFloat {
-        ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight * CGFloat(JarvisDesignTokens.chatComposerMaximumLines))
+        ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight * CGFloat(JarvisComposerTextInputMetrics.maximumLines))
     }
 
     private func naturalHeight(for width: CGFloat) -> CGFloat {

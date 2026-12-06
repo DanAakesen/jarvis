@@ -2,6 +2,11 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
+enum JarvisSettingsMetrics {
+    static let rowMinimumHeight: CGFloat = 52
+    static let iconSize: CGFloat = 18
+}
+
 extension JarvisSettingsResponse {
     var materialSettings: JarvisMaterialSettings {
         var values: [String: Int] = [:]
@@ -92,6 +97,7 @@ private struct JarvisSettingsGroup: Identifiable {
 
 struct JarvisSettingsArea: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     @AppStorage(JarvisOpening.enabledKey) private var openingEnabled = true
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var backgroundMotion = true
 
@@ -122,15 +128,15 @@ struct JarvisSettingsArea: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            settingsList
-            .jarvisSwipeBack()
-            .jarvisPageHeader { header }
-            .environment(\.locale, language.locale)
-            .tint(JarvisPalette.shared.primaryColor)
-            .jarvisPageFooter {
-                bottomBar
-            }
-            .jarvisPageBackground()
+            JarvisPageChromeScaffold(
+                hidesNavigationBar: false,
+                header: { header },
+                content: { settingsList.jarvisSwipeBack() },
+                decorate: { page in
+                    page.environment(\.locale, language.locale).tint(JarvisPalette.shared.primaryColor)
+                },
+                footer: { bottomBar }
+            )
             .task {
                 if response == nil { await reload() }
                 #if DEBUG
@@ -350,7 +356,7 @@ struct JarvisSettingsArea: View {
     private var bottomBar: some View {
         JarvisThemeVStack(spacing: .small) {
             sectionPicker
-            HStack(spacing: JarvisDesignTokens.settingsSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisSearchField(
                     placeholder: copy(.search), text: $search,
                     identifier: "settings.search", clearTitle: copy(.cancel)
@@ -492,12 +498,12 @@ struct JarvisSettingsArea: View {
         let stacksValue = dynamicTypeSize.isAccessibilitySize || row.disabledHint != nil
         let layout = stacksValue
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall))
-            : AnyLayout(HStackLayout(spacing: JarvisDesignTokens.settingsSectionSpacing))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.medium))
         JarvisThemeHStack(spacing: .medium) {
             Image(systemName: symbol(for: row.id))
-                .font(.system(size: JarvisDesignTokens.settingsIconSize))
+                .font(.system(size: JarvisSettingsMetrics.iconSize))
                 .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisPalette.shared.primaryColor)
-                .frame(width: JarvisDesignTokens.settingsIconSize)
+                .frame(width: JarvisSettingsMetrics.iconSize)
                 .accessibilityHidden(true)
             layout {
                 Text(copy(row.title))
@@ -505,7 +511,7 @@ struct JarvisSettingsArea: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(1)
                 if !stacksValue {
-                    Spacer(minLength: JarvisDesignTokens.settingsSectionSpacing)
+                    Spacer(minLength: theme.spacing.medium)
                 }
                 if let value = row.value, !value.isEmpty {
                     Text(value)
@@ -517,7 +523,7 @@ struct JarvisSettingsArea: View {
                 }
             }
         }
-        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight - JarvisSwiftUITheme.baseline.spacing.listRowVertical * 2)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget - JarvisSwiftUITheme.baseline.spacing.listRowVertical * 2)
         .contentShape(Rectangle())
     }
 

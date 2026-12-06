@@ -91,7 +91,7 @@ struct JarvisTodayScreen: View {
                         .accessibilityIdentifier("today.offline")
                 }
             }
-            .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
+            .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.bottom, .medium)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
@@ -219,8 +219,8 @@ struct JarvisTodayScreen: View {
             }
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 8, leading: JarvisDesignTokens.notesHorizontalInset,
-                                      bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
+            .listRowInsets(EdgeInsets(top: 8, leading: theme.spacing.large,
+                                      bottom: 0, trailing: theme.spacing.large))
         }
     }
 
@@ -261,7 +261,7 @@ struct JarvisTodayScreen: View {
     private var taskLists: JarvisTodayTaskLists? { model.taskData.value?.lists }
 
     private var agendaControls: some View {
-        HStack(spacing: JarvisDesignTokens.segmentedBarSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             Text("Schedule").font(.headline).accessibilityAddTraits(.isHeader).accessibilityIdentifier("today.section.upcoming")
             Spacer(minLength: 0)
             tabControl
@@ -431,7 +431,7 @@ struct JarvisTodayScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .jarvisSwipeAwareBackground { JarvisDashboardCardFill(shape: shape, horizontal: true) }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: JarvisDesignTokens.notesHorizontalInset, bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
+            .listRowInsets(EdgeInsets(top: 0, leading: theme.spacing.large, bottom: 0, trailing: theme.spacing.large))
     }
 
     @ViewBuilder
@@ -586,7 +586,7 @@ struct JarvisTodayScreen: View {
             JarvisLoadingView()
             Text(copy(.loading)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .accessibilityElement(children: .combine)
     }
 
@@ -605,7 +605,7 @@ struct JarvisTodayScreen: View {
                 ) { Task { await model.refresh(force: true) } }
             }
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .accessibilityElement(children: .contain)
     }
 
@@ -684,13 +684,13 @@ struct JarvisTodayScreen: View {
     /// The Chat composer itself (`JarvisComposerBar`): plus on the left, dictation and voice on the right, voice
     /// becoming send while typing.
     private var composer: some View {
-        VStack(spacing: JarvisDesignTokens.chatComposerSpacing) {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             if dictationFailed {
                 Label(chatCopy(.dictationUnavailable), systemImage: "mic.slash")
                     .font(.footnote)
                     .foregroundStyle(JarvisStatusRole.failure.color)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
+                    .jarvisPadding(.horizontal, .large)
                     .accessibilityIdentifier("today.dictation.error")
             }
             JarvisComposerBar(

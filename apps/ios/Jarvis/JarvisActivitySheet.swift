@@ -94,7 +94,7 @@ struct JarvisActivitySheet: View {
                             .accessibilityIdentifier("notifications.loading")
                     }
                 }
-                .padding(JarvisDesignTokens.chatHorizontalInset)
+                .jarvisPadding(.large)
             }
             .scrollIndicators(.visible)
             .accessibilityIdentifier("activity.list")
@@ -172,7 +172,7 @@ struct JarvisActivitySheet: View {
     private var backgroundTaskSection: some View {
         let language = appLanguage
         let tasks = model.backgroundPresentation.running
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
             JarvisSectionHeadline(JarvisFactoryLocalization.string(.backgroundTask, language: language))
             JarvisRowGroup {
                 ForEach(tasks) { task in
@@ -187,7 +187,7 @@ struct JarvisActivitySheet: View {
     }
 
     private func failedTaskSection(_ tasks: [BackgroundTaskRecord]) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             JarvisSectionHeadline(copy(.needsFailedTitle))
             JarvisRowGroup {
                 ForEach(tasks) { task in failedTaskRow(task).jarvisListRow(separator: task.id != tasks.last?.id) }
@@ -197,12 +197,12 @@ struct JarvisActivitySheet: View {
 
     private func quietFailureGroup(_ tasks: [BackgroundTaskRecord]) -> some View {
         DisclosureGroup {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 ForEach(tasks) { task in
                     failedTaskRow(task)
                 }
             }
-            .padding(.top, JarvisDesignTokens.chatMessageSpacing)
+            .jarvisPadding(.top, .small)
         } label: {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(copy(.failedChecksTitle)).font(.headline)
@@ -211,12 +211,12 @@ struct JarvisActivitySheet: View {
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
-        .padding(JarvisDesignTokens.chatGlassInset)
+        .jarvisPadding(.medium)
         .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
     }
 
     private func failedTaskRow(_ task: BackgroundTaskRecord) -> some View {
-        HStack(alignment: .center, spacing: JarvisDesignTokens.chatComposerSpacing) {
+        HStack(alignment: .center, spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(task.title).font(.body)
                 if let detail = task.detail {
@@ -242,7 +242,7 @@ struct JarvisActivitySheet: View {
     }
 
     private func runningSection(_ tasks: [NowFeedRunningTask]) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             JarvisSectionHeadline(copy(.activityRunning))
             JarvisRowGroup {
                 ForEach(tasks, id: \.id) { task in
@@ -266,7 +266,7 @@ struct JarvisActivitySheet: View {
         items: [NowFeedActivityItem]
     ) -> some View {
         let group = NowFeedActivityGrouping.groups(items).first
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
             JarvisSectionHeadline(title(for: category))
             if let group { JarvisRowGroup { groupRow(group) } }
         }
@@ -277,12 +277,12 @@ struct JarvisActivitySheet: View {
         let isGroup = group.olderCount > 0
         let dismissLabel = String(format: copy(isGroup ? .clearGroupLabel : .dismissLabel),
                                   isGroup ? title(for: group.category) : group.latest.title)
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
-            HStack(alignment: .center, spacing: JarvisDesignTokens.chatComposerSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            HStack(alignment: .center, spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
                 taskLink(group.latest.factoryTaskID, identifier: "activity.open.\(group.latest.id)") {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(group.latest.title).font(.body)
-                        HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
+                        JarvisThemeHStack(spacing: .small) {
                             Text(timeString(group.latest.at))
                             if group.olderCount > 0 {
                                 Text(String(format: copy(.groupMore), group.olderCount))
@@ -333,7 +333,7 @@ struct JarvisActivitySheet: View {
                     }
                 }
                 if expandedGroups.contains(group.id) {
-                    LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+                    LazyVStack(alignment: .leading, spacing: theme.spacing.small) {
                         ForEach(group.items.dropFirst(), id: \.id) { item in
                             HStack(alignment: .center) {
                                 taskLink(item.factoryTaskID, identifier: "activity.open.\(item.id)") {
@@ -358,7 +358,7 @@ struct JarvisActivitySheet: View {
                             ], isEnabled: !model.fixtureMode && !model.dismissingActivityIDs.contains(item.id))
                         }
                     }
-                    .padding(.top, JarvisDesignTokens.chatMessageSpacing)
+                    .jarvisPadding(.top, .small)
                 }
             }
         }

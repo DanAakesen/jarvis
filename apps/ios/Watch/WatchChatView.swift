@@ -191,7 +191,7 @@ struct WatchChatView: View {
                 HStack {
                     Spacer(minLength: 0)
                     WatchIconButton(systemName: "ellipsis.bubble", label: "Reply", action: reopenComposer)
-                }.padding(.horizontal, 6)
+                }.jarvisPadding(.horizontal, .compact)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.8, anchor: .bottomTrailing)))
             }
         }
@@ -199,12 +199,12 @@ struct WatchChatView: View {
 
     private var composer: some View {
         let hasDraft = !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return VStack(spacing: 4) {
+        return JarvisThemeVStack(spacing: .xSmall) {
             if model.startingVoice {
                 voiceStartStatus
-                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .padding(.horizontal, 10).jarvisPadding(.vertical, .xSmall)
                     .watchGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .padding(.horizontal, 4)
+                    .jarvisPadding(.horizontal, .xSmall)
             }
             HStack(alignment: .bottom, spacing: 0) {
                 // The preview sizes the glass row. The native field still handles the tap and opens the keyboard.
@@ -214,7 +214,7 @@ struct WatchChatView: View {
                     .lineLimit(model.draft.isEmpty ? 1 : 3)
                     .minimumScaleFactor(model.draft.isEmpty ? 0.8 : 1)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.vertical, 4)
+                    .jarvisPadding(.vertical, .xSmall)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .accessibilityHidden(true)
                     .overlay {
@@ -253,9 +253,9 @@ struct WatchChatView: View {
                     }
                     .disabled(composerDisabled).accessibilityLabel("Start voice")
                 }
-            }.buttonStyle(.plain).padding(.leading, 6)
+            }.buttonStyle(.plain).jarvisPadding(.leading, .compact)
                 .watchGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .padding(.horizontal, 4)
+                .jarvisPadding(.horizontal, .xSmall)
         }
     }
 
@@ -271,7 +271,7 @@ struct WatchChatView: View {
     }
 
     private var dictationControls: some View {
-        VStack(spacing: 4) {
+        JarvisThemeVStack(spacing: .xSmall) {
             switch model.dictationState {
             case .listening:
                 Text(model.repairingAudio ? "Audio changed. Reconnecting…" : "Listening…")
@@ -290,6 +290,6 @@ struct WatchChatView: View {
                 EmptyView()
             }
         }
-        .padding(.horizontal, 4)
+        .jarvisPadding(.horizontal, .xSmall)
     }
 }

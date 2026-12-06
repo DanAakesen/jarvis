@@ -1,0 +1,137 @@
+import Foundation
+import XCTest
+@testable import JarvisCore
+
+final class JarvisCalendarRecurrenceDraftTests: XCTestCase {
+    func testTimedUntilIncludesTheWholeSelectedLocalDayAcrossDST() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 3, day: 29, hour: 10)))
+        var draft = JarvisCalendarRecurrenceDraft()
+        draft.choose(.daily)
+        draft.setEnd(.onDate)
+        draft.setUntil(start, calendar: calendar)
+
+        let rules = try XCTUnwrap(draft.payload(allDay: false, calendar: calendar))
+        XCTAssertEqual(rules, ["RRULE:FREQ=DAILY;UNTIL=20260329T215959Z"])
+    }
+
+    func testSwitchingToNeverClearsBothCountAndUntil() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        var draft = JarvisCalendarRecurrenceDraft(rules: ["RRULE:FREQ=WEEKLY;COUNT=4"], anchor: anchor, calendar: calendar)
+        draft.setEnd(.never)
+
+        XCTAssertEqual(draft.payload(allDay: false, calendar: calendar), ["RRULE:FREQ=WEEKLY"])
+    }
+
+    func testSwitchingToOnDateDefaultsToTheCurrentEventDate() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 18, hour: 10)))
+        var draft = JarvisCalendarRecurrenceDraft()
+        draft.choose(.weekly)
+
+        draft.setEnd(.onDate, anchor: anchor, calendar: calendar)
+
+        XCTAssertEqual(calendar.startOfDay(for: draft.until ?? .distantPast), calendar.startOfDay(for: anchor))
+        XCTAssertTrue(draft.valid(anchor: anchor, calendar: calendar))
+        XCTAssertEqual(draft.payload(allDay: true, calendar: calendar), ["RRULE:FREQ=WEEKLY;UNTIL=20260618"])
+    }
+
+    func testUntouchedProviderRuleIsOmittedFromWrite() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        let providerRules = ["RRULE:FREQ=HOURLY;INTERVAL=3", "EXDATE:20260126T090000Z"]
+        let draft = JarvisCalendarRecurrenceDraft(rules: providerRules, anchor: anchor, calendar: calendar)
+
+        XCTAssertEqual(draft.choice, .other)
+        XCTAssertNil(draft.payload(allDay: false, calendar: calendar))
+    }
+
+    func testIntervalEditPreservesCustomClausesButFrequencyChangeDropsOldSelectors() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        var intervalEdit = JarvisCalendarRecurrenceDraft(rules: ["RRULE:FREQ=MONTHLY;BYDAY=-1MO"], anchor: anchor, calendar: calendar)
+        intervalEdit.setInterval(2)
+        XCTAssertEqual(intervalEdit.payload(allDay: false, calendar: calendar),
+                       ["RRULE:FREQ=MONTHLY;INTERVAL=2;BYDAY=-1MO"])
+
+        var frequencyEdit = JarvisCalendarRecurrenceDraft(rules: ["RRULE:FREQ=MONTHLY;BYDAY=-1MO"], anchor: anchor, calendar: calendar)
+        frequencyEdit.choose(.weekly)
+        XCTAssertEqual(frequencyEdit.payload(allDay: false, calendar: calendar),
+                       ["RRULE:FREQ=WEEKLY"])
+    }
+
+    func testWeeklyWeekdaysRemainPreservedUntilExplicitlyReplaced() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let monday = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 5)))
+        var draft = JarvisCalendarRecurrenceDraft(rules: ["RRULE:FREQ=WEEKLY;BYDAY=1MO"], anchor: monday, calendar: calendar)
+        XCTAssertTrue(draft.hasCustomWeekdayClauses)
+        XCTAssertEqual(draft.weekdays, [2])
+        XCTAssertNil(draft.payload(allDay: false, calendar: calendar))
+
+        draft.replaceCustomWeekdays()
+        XCTAssertEqual(draft.payload(allDay: false, calendar: calendar), ["RRULE:FREQ=WEEKLY;BYDAY=MO"])
+    }
+
+    func testDateOnlyUntilParsesAndReencodesInTheSeriesTimeZone() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 2, hour: 10)))
+
+        let allDayRule = JarvisCalendarRecurrenceDraft(rules: ["RRULE:FREQ=DAILY;UNTIL=20261102"], anchor: anchor, calendar: calendar)
+        XCTAssertEqual(calendar.component(.day, from: try XCTUnwrap(allDayRule.until)), 2)
+        XCTAssertEqual(allDayRule.payload(allDay: false, calendar: calendar, convertingDateKind: true),
+                       ["RRULE:FREQ=DAILY;UNTIL=20261103T075959Z"])
+
+        let timedRule = JarvisCalendarRecurrenceDraft(rules: ["RRULE:FREQ=DAILY;UNTIL=20261103T075959Z"], anchor: anchor, calendar: calendar)
+        XCTAssertEqual(timedRule.payload(allDay: true, calendar: calendar, convertingDateKind: true),
+                       ["RRULE:FREQ=DAILY;UNTIL=20261102"])
+    }
+
+    func testWeekdayEditPreservesProviderCountIntervalAndAdditionalRules() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 5)))
+        let extraRule = "RRULE:FREQ=YEARLY;BYMONTH=7;BYMONTHDAY=1"
+        let exception = "EXDATE:20260126T090000Z"
+        let primary = "RRULE:FREQ=WEEKLY;INTERVAL=120;BYDAY=MO;COUNT=1200"
+        var draft = JarvisCalendarRecurrenceDraft(rules: [primary, extraRule, exception], anchor: anchor, calendar: calendar)
+        draft.setWeekdays([2, 4])
+
+        XCTAssertEqual(draft.payload(allDay: false, calendar: calendar), [
+            "RRULE:FREQ=WEEKLY;INTERVAL=120;BYDAY=MO,WE;COUNT=1200", extraRule, exception,
+        ])
+    }
+
+    func testIntervalEditPreservesExactUntilInstant() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 5)))
+        var draft = JarvisCalendarRecurrenceDraft(
+            rules: ["RRULE:FREQ=DAILY;UNTIL=20260105T100200Z"], anchor: anchor, calendar: calendar
+        )
+        draft.setInterval(2)
+
+        XCTAssertEqual(draft.payload(allDay: false, calendar: calendar), ["RRULE:FREQ=DAILY;INTERVAL=2;UNTIL=20260105T100200Z"])
+    }
+
+    func testUnrecognizedUntilSurvivesAChangeToAnotherRepeatField() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 2)))
+        var draft = JarvisCalendarRecurrenceDraft(
+            rules: ["RRULE:FREQ=DAILY;UNTIL=20261102T090000-0800"], anchor: anchor, calendar: calendar
+        )
+        XCTAssertEqual(draft.end, .other)
+        draft.setInterval(2)
+
+        XCTAssertEqual(draft.payload(allDay: false, calendar: calendar),
+                       ["RRULE:FREQ=DAILY;INTERVAL=2;UNTIL=20261102T090000-0800"])
+    }
+}

@@ -219,7 +219,7 @@ private struct JarvisXWatchEditor: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .large) {
                     if let errorMessage {
                         JarvisInsightsCard {
                             Text(errorMessage).accessibilityIdentifier("proactive.xWatch.error")
@@ -274,7 +274,7 @@ private struct JarvisXWatchEditor: View {
                     TextField("X handle", text: $handle, prompt: Text("@handle"))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+                        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                         .accessibilityIdentifier("proactive.xWatch.handle")
                     if !handle.isEmpty, JarvisXWatch.normalizedHandle(handle) == nil {
                         Text("Use 1–15 letters, numbers or underscores.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
@@ -316,7 +316,7 @@ private struct JarvisXWatchEditor: View {
             deliveryRow("Inbox + phone notification", symbol: "bell", choice: .push)
             Divider()
             Toggle("Follow updates", isOn: $draft.enabled).tint(JarvisPalette.shared.primaryColor)
-                .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         }
     }
 

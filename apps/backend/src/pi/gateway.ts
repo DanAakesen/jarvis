@@ -1153,6 +1153,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   const contextHash = (context: string) => createHash('sha256').update(context).digest('hex');
+  const emptyContextHash = contextHash('');
 
   /** Background spend stops after a failure. Derived from the ledger, so a backend restart does not forget it. */
   async function warmPause(signal: AbortSignal): Promise<'paused_after_failures' | 'recent_failure' | undefined> {
@@ -1183,7 +1184,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (paused) return { state: 'cold', alreadyWarm: false, ms: 0, skipped: paused };
     // The context a turn sends: persona and situational state. The warm-up sends and records the same text, so a turn after it
     // repeats nothing, and a warm-up right after a turn finds the conversation warm instead of sending it all again.
-    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n');
+    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n').trim();
     const stored = await options.store.getConversation(options.owner, signal);
     const fresh = stored?.agentName === options.agentName && stored.warmedAt !== null && stored.contextHash === contextHash(context) &&
       now().getTime() - stored.warmedAt.getTime() < warmFreshMs;
@@ -1299,6 +1300,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let nativeCalls = 0;
     let memoryRecall: { count: number; status: string } | undefined;
     let contextAttachmentEvaluated = false;
+    let contextAttached = false;
     let contextResent = false;
     let conversationPrefix: string | undefined;
     try {
@@ -1331,11 +1333,12 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       });
       grant = activation.grant;
       turn = responseTurn(grant, deadlineAt, input.requestId);
-      const activationContext = [context, activation.context].filter(Boolean).join('\n\n');
+      const activationContext = [context, activation.context].filter(Boolean).join('\n\n').trim();
       const activationHash = contextHash(activationContext);
       const attachedContext = stored?.contextHash !== activationHash ? activationContext : undefined;
       contextAttachmentEvaluated = true;
-      contextResent = Boolean(attachedContext?.trim());
+      contextAttached = Boolean(attachedContext?.trim());
+      contextResent = contextAttached && Boolean(stored?.contextHash && stored.contextHash !== emptyContextHash);
       conversationPrefix = contextHash(conversationId).slice(0, 8);
       const overview = overviewFor(conversationId);
       let overviewSent = overview?.sent;
@@ -1448,7 +1451,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         estimated: usage === undefined && billed !== undefined, costDkk: billed ? piCostDkk(billed) : 0,
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
-        ...(contextAttachmentEvaluated ? { contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
+        ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
         ...(memoryRecall ? { memoryRecall } : {}),
         personalContextTools: (grant?.results ?? [])
           .filter(result => ['memory_search', 'vault_search', 'vault_read', 'conversation_search'].includes(result.tool)),

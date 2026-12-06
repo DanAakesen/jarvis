@@ -14,9 +14,13 @@
 and component gallery. The owner Appearance registry supplies Basic and Advanced fields. The iPhone app resolves
 native spacing, corners and motion, with the shared profile applied to supported Watch, widget and Live Activity
 surfaces. Simulator gallery fixtures exercise corner and density extremes, motion, light/dark, Reduce Transparency
-and accessibility text. Shared page chrome, explicit sheet detents, state layouts and native loading indicators are in use. The release PR
-records the component catalogue and 58 preserved feature-local metrics. Remaining shared token, role, list/form and
-custom loading layout migrations, the full appearance comparison, and physical iPhone and Watch acceptance stay open.
+and accessibility text. Settings uses the shared page chrome for its header, footer and background while keeping its navigation stack. Shared explicit sheet detents, state layouts and native loading indicators are in use. The release PR
+records the component catalogue and 58 preserved feature-local metrics. Shared size roles now supply the 44 pt hit target
+and 20 pt glyph size. Chat, Voice, Health, Factory, Notes, Settings and Workspaces use profile spacing in their standard
+stacks and insets. Watch, Home Screen widgets and the Live Activity also use the shared layout components for
+the corresponding spacing roles. Shared theme roles and feature-owned metrics replace the global iOS design token enum.
+The design guard has no remaining baseline allowances in its current scope. Remaining role, list/form and custom loading
+layout migrations, the full appearance comparison, and physical iPhone and Watch acceptance stay open.
 The Watch build workflow captures ten iPhone destinations with the same synthetic data at the light, compact,
 zero-radius and dark, spacious, 24 pt radius extremes. The light captures also exercise accessibility text and
 Reduce Transparency.
@@ -27,9 +31,9 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | --- | --- |
 | Model routing | Verify the subscription image result, production role settings, and retirement of the superseded deployments after cutover. |
 | TestFlight **171** | Apple confirmed internal availability on 6 December at 05:21 Copenhagen. Source `f12c6584` contains the signed iPhone build, embedded Watch companion and verified CarPlay entitlement. Device acceptance remains open. [Upload and Apple receipt](https://github.com/DanAakesen/jarvis/actions/runs/47606666955) |
-| Windows | The signed ARM64 update is installed locally. The Factory progress rail and the About me editor passed browser fixture checks. The update takes effect at next launch. Signed-in acceptance remains open. [December release](https://github.com/DanAakesen/jarvis/pull/2186) |
+| Jarvis desktop app | The signed ARM64 app update is installed locally and takes effect the next time Jarvis opens. The Factory progress rail and About me editor passed browser fixture checks. Signed-in acceptance remains open. [December release](https://github.com/DanAakesen/jarvis/pull/2186) |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian tables, themes, Watch complications, iPhone Voice Thinking and windows, and Directions. Watch Voice testing is parked. |
-| Production | The December release applied backend revision `0000802`, web and hosted agent from `f12c6584`. Deterministic readiness and the scheduled Vault Mirror check passed. The profile migration preserved saved text and Proactive is enabled with the 100 DKK monthly estimate limit. Foundry serves Chat 35 and Voice 17 with the approved companion instructions. [Deploy receipt](https://github.com/DanAakesen/jarvis/actions/runs/47604188710/artifacts/15968706989) |
+| Production | The December feedback release applied backend revision `0000806` and web at `3e19eea4`. Deterministic readiness and the scheduled Vault Mirror check passed. Foundry serves Chat 35 and Voice 17 with the companion instructions. Proactive uses the 100 DKK monthly estimate limit. The 6 December manual check verified Vault retrieval and decision logging. It sent no message, so live delivery was not exercised. [Deploy receipt](https://github.com/DanAakesen/jarvis/actions/runs/47629441700/artifacts/15979856390) |
 
 ### Next steps and blockers
 
