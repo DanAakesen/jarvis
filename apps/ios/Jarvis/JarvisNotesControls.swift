@@ -255,7 +255,7 @@ struct JarvisTaskRing: View {
             if isBusy {
                 JarvisLoadingView(size: .inline)
             } else if isDone {
-                JarvisIcon(.checkmarkCircleFill)
+                JarvisIconName.checkmarkCircleFill.image
                     .resizable().scaledToFit()
                     .foregroundStyle(JarvisDesignTokens.notesTaskRing)
             } else {

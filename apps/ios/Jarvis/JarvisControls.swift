@@ -367,7 +367,7 @@ struct JarvisIconButton: View {
     var body: some View {
         Button(action: action) {
             if isCompact {
-                systemImage.map(JarvisIcon.init) ?? JarvisIcon(.xmark)
+                systemImage.map { JarvisIcon(systemName: $0) } ?? JarvisIcon(.xmark)
                     .font(.system(size: JarvisDesignTokens.photoRemoveGlyphSize, weight: .regular))
                     .foregroundStyle(tint ?? JarvisDesignTokens.controlInk)
                     .opacity(isDisabled ? 0.4 : 1)
