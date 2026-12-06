@@ -10,7 +10,6 @@ struct VoiceContentSlot: View {
     @Binding var height: CGFloat
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.jarvisTheme) private var theme
     @Binding var isExpanded: Bool
     @State private var summaryHeight: CGFloat?
 
@@ -97,6 +96,7 @@ private struct VoiceVisualCarousel: View {
     let toggleExpanded: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var horizontalDrag: CGFloat = 0
 
     private var entries: [PresentedWorkspaceView] { runtime.voiceVisuals?.entries ?? [] }
