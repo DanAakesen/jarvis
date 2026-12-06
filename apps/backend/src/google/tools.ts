@@ -46,9 +46,18 @@ const createEventSchema = {
     subject: { type: 'string', minLength: 1, maxLength: 200 },
     startDateTime: dateTimeSchema,
     endDateTime: dateTimeSchema,
+    startDate: { type: 'string', format: 'date', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+    endDate: { type: 'string', format: 'date', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
     attendees: { type: 'array', maxItems: 10, items: { type: 'string', format: 'email', maxLength: 254 } },
+    location: { type: 'string', maxLength: 500 },
+    description: { type: 'string', maxLength: 8000 },
+    recurrence: { type: 'array', maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 500 } },
   },
-  required: ['subject', 'startDateTime', 'endDateTime'],
+  required: ['subject'],
+  anyOf: [
+    { required: ['startDateTime', 'endDateTime'], not: { anyOf: [{ required: ['startDate'] }, { required: ['endDate'] }] } },
+    { required: ['startDate', 'endDate'], not: { anyOf: [{ required: ['startDateTime'] }, { required: ['endDateTime'] }] } },
+  ],
   additionalProperties: false,
 };
 
@@ -104,8 +113,8 @@ function explainDateTimes(input: unknown, names: readonly string[], prefix = '',
     : `${prefix}${name} needs a date and time with a UTC offset (time zone), for example ${example} or 2026-11-26T13:00:00Z.`;
 }
 
-function dateTimeBody(value: Date) {
-  return { dateTime: value.toISOString(), timeZone: 'UTC' };
+function dateTimeBody(value: Date, timeZone = 'UTC') {
+  return { dateTime: value.toISOString(), timeZone };
 }
 
 function calendarLocalTime(value: Date, timeZone: string): string {
@@ -118,17 +127,51 @@ function calendarLocalTime(value: Date, timeZone: string): string {
 function createEvent(raw: unknown, timeZone: string) {
   const input = object(raw);
   const subject = string(input?.subject, 'subject', 1, 200);
-  const start = dateTime(input?.startDateTime, 'startDateTime');
-  const end = dateTime(input?.endDateTime, 'endDateTime');
-  validateWindow(start, end, 14);
+  const allDay = input?.startDate !== undefined || input?.endDate !== undefined;
+  const recurrence = input?.recurrence === undefined ? undefined : recurrenceRules(input.recurrence);
+  let start: Date | undefined;
+  let end: Date | undefined;
+  let eventStart: Record<string, unknown>;
+  let eventEnd: Record<string, unknown>;
+  if (allDay) {
+    if (typeof input?.startDate !== 'string' || typeof input.endDate !== 'string' ||
+        !validDateParts(input.startDate) || !validDateParts(input.endDate)) {
+      throw new ToolRefusal('startDate and endDate must both be valid ISO dates for an all-day event.');
+    }
+    const days = dateOrdinal(input.endDate) - dateOrdinal(input.startDate);
+    if (days < 1) throw new ToolRefusal('The all-day endDate must be after startDate (exclusive).');
+    if (days > 14) throw new ToolRefusal('The time window can be at most 14 days long.');
+    eventStart = { date: input.startDate };
+    eventEnd = { date: input.endDate };
+  } else {
+    start = dateTime(input?.startDateTime, 'startDateTime');
+    end = dateTime(input?.endDateTime, 'endDateTime');
+    validateWindow(start, end, 14);
+    eventStart = dateTimeBody(start, recurrence ? timeZone : 'UTC');
+    eventEnd = dateTimeBody(end, recurrence ? timeZone : 'UTC');
+  }
   const attendees = [...calendarAttendees(input?.attendees ?? [])];
+  const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
+  const description = input?.description === undefined ? undefined : string(input.description, 'description', 0, 8000, true);
   return {
-    summary: `Create "${subject}" from ${calendarLocalTime(start, timeZone)} to ${calendarLocalTime(end, timeZone)} (${timeZone} local time); attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
+    summary: `Create "${subject}" ${allDay ? `as an all-day event from ${input!.startDate} through ${input!.endDate} (exclusive end)` : `from ${calendarLocalTime(start!, timeZone)} to ${calendarLocalTime(end!, timeZone)} (${timeZone} local time)`}${recurrence ? '; repeating event' : ''}; attendees: ${attendees.length ? attendees.join(', ') : 'none'}.`,
     body: {
-      summary: subject, start: dateTimeBody(start), end: dateTimeBody(end),
+      summary: subject, start: eventStart, end: eventEnd,
       ...(attendees.length ? { attendees: attendees.map((email) => ({ email })) } : {}),
+      ...(location !== undefined ? { location } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(recurrence ? { recurrence } : {}),
     },
   };
+}
+
+function recurrenceRules(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 10 ||
+      value.some((line) => typeof line !== 'string' || line.length < 7 || line.length > 500 ||
+        !/^(?:RRULE|RDATE|EXRULE|EXDATE)(?:;[^:\r\n]+)?:[^\r\n]+$/u.test(line))) {
+    throw new ToolRefusal('recurrence must contain between 1 and 10 Google Calendar RRULE, RDATE, EXRULE or EXDATE lines.');
+  }
+  return value;
 }
 
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
@@ -246,6 +289,28 @@ function requiredEvent(value: unknown): Record<string, unknown> {
   return event.summary === undefined ? { ...event, summary: '(No title)' } : event;
 }
 
+async function calendarTarget(
+  google: GoogleApiClient,
+  eventId: string,
+  scope: 'instance' | 'series' | undefined,
+  signal: AbortSignal,
+): Promise<{ id: string; event: Record<string, unknown> }> {
+  const get = async (id: string) => requiredEvent(await google.request(
+    'calendar', `/calendars/primary/events/${encodeURIComponent(id)}`, { signal },
+  ));
+  const selected = await get(eventId);
+  if (scope !== 'series' || typeof selected.recurringEventId !== 'string') return { id: eventId, event: selected };
+  const masterId = selected.recurringEventId;
+  return { id: masterId, event: await get(masterId) };
+}
+
+function eventEtag(event: Record<string, unknown>): string {
+  if (typeof event.etag !== 'string' || !event.etag || event.etag.length > 200) {
+    throw new ToolRefusal('Google Calendar did not provide a current event version. Refresh and try again.');
+  }
+  return event.etag;
+}
+
 function eventSummary(event: Record<string, unknown>, timeZone: string) {
   const startValue = object(event.start);
   const endValue = object(event.end);
@@ -262,6 +327,7 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
       end: endDate,
       allDay: true,
       ...(typeof event.location === 'string' && event.location ? { location: event.location } : {}),
+      ...(typeof event.recurringEventId === 'string' ? { recurringEventId: event.recurringEventId } : {}),
     };
   }
   const start = googleDateTime(event.start, timeZone);
@@ -275,6 +341,7 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
     startLocal: calendarLocalTime(start, timeZone),
     endLocal: calendarLocalTime(end, timeZone),
     ...(typeof event.location === 'string' && event.location ? { location: event.location } : {}),
+    ...(typeof event.recurringEventId === 'string' ? { recurringEventId: event.recurringEventId } : {}),
   };
 }
 
@@ -424,7 +491,7 @@ export function calendarViewPath(
     maxResults: String(maxResults),
     singleEvents: 'true',
     orderBy: 'startTime',
-    fields: 'items(id,etag,summary,start,end,location,transparency,status,attendees(responseStatus,self)),nextPageToken',
+    fields: 'items(id,etag,summary,start,end,location,recurringEventId,transparency,status,attendees(responseStatus,self)),nextPageToken',
   });
   if (searchQuery) params.set('q', searchQuery);
   if (pageToken) params.set('pageToken', pageToken);
@@ -732,7 +799,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_create_event',
-      description: 'Create the Google Calendar event requested by Dan without another approval.',
+      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested.',
       inputSchema: createEventSchema,
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
@@ -833,7 +900,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_update_event',
-      description: 'update one of Dan’s Google Calendar events. Execute the owner request without another approval.',
+      description: 'Update a Google Calendar event or series. The eventId must identify the exact occurrence or master. For a recurring occurrence, scope defaults to that occurrence; use scope="series" to update its whole series. Pass recurrence lines to change a master series schedule; [] clears recurrence. Omitted fields and guests stay unchanged.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -844,6 +911,8 @@ export function createGoogleModule(
           location: { type: 'string', maxLength: 500 },
           attendees: { type: 'array', maxItems: 10, items: { type: 'string', format: 'email', maxLength: 254 } },
           description: { type: 'string', maxLength: 8000 },
+          recurrence: { type: 'array', maxItems: 10, items: { type: 'string', minLength: 1, maxLength: 500 } },
+          scope: { type: 'string', enum: ['instance', 'series'] },
         },
         required: ['eventId'],
         minProperties: 2,
@@ -852,8 +921,8 @@ export function createGoogleModule(
       sensitive: true,
       explainInvalidInput: (input) => {
         const given = object(input);
-        return typeof given?.eventId === 'string' && Object.keys(given).length === 1
-          ? 'Give at least one field to change besides eventId: title, startDateTime with endDateTime, location, attendees or description.'
+        return typeof given?.eventId === 'string' && Object.keys(given).every(key => key === 'eventId' || key === 'scope')
+          ? 'Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.'
           : explainDateTimes(input, ['startDateTime', 'endDateTime']);
       },
       execute: async (raw, request, signal) => {
@@ -873,26 +942,51 @@ export function createGoogleModule(
           ? undefined
           : string(input.description, 'description', 0, 8000, true);
         const attendees = input?.attendees === undefined ? undefined : calendarAttendees(input.attendees);
+        const recurrence = input?.recurrence === undefined ? undefined :
+          (Array.isArray(input.recurrence) && input.recurrence.length === 0 ? [] : recurrenceRules(input.recurrence));
+        const scope = input?.scope === undefined ? undefined : input.scope;
+        if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
+        if (title === undefined && !start && location === undefined && attendees === undefined &&
+            description === undefined && recurrence === undefined) {
+          throw new ToolRefusal('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.');
+        }
         const patch: Record<string, unknown> = {};
         if (title !== undefined) patch.summary = title;
-        if (start && end) {
-          patch.start = dateTimeBody(start);
-          patch.end = dateTimeBody(end);
-        }
         if (location !== undefined) patch.location = location;
         if (attendees !== undefined) patch.attendees = attendees.map((email) => ({ email }));
         if (description !== undefined) patch.description = description;
 
         const source = await currentDanMessage(request);
         try {
-          const path = `/calendars/primary/events/${encodeURIComponent(eventId)}`;
-          const event = requiredEvent(await google.request('calendar', path, { signal }));
+          const target = await calendarTarget(google, eventId, scope, signal);
+          const path = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
+          const event = target.event;
+          if (recurrence !== undefined && typeof event.recurringEventId === 'string') {
+            throw new ToolRefusal('Repeat settings can only be changed for the whole series.');
+          }
+          const eventZone = object(event.start)?.timeZone;
+          const hadRecurrence = Array.isArray(event.recurrence) && event.recurrence.length > 0;
+          const startingSeries = recurrence !== undefined && recurrence.length > 0 && !hadRecurrence;
+          const rebaseLegacyTimeZone = startingSeries && (typeof eventZone !== 'string' || eventZone === 'UTC');
+          const timeZoneForEdit = rebaseLegacyTimeZone ? timeZone : typeof eventZone === 'string' ? eventZone : 'UTC';
+          if (start && end) {
+            patch.start = dateTimeBody(start, timeZoneForEdit);
+            patch.end = dateTimeBody(end, timeZoneForEdit);
+          } else if (rebaseLegacyTimeZone) {
+            const existingStart = googleDateTime(event.start, timeZone);
+            const existingEnd = googleDateTime(event.end, timeZone);
+            if (!existingStart || !existingEnd) throw new ToolFailure('Google Calendar returned invalid times for this event.');
+            patch.start = dateTimeBody(existingStart, timeZone);
+            patch.end = dateTimeBody(existingEnd, timeZone);
+          }
+          if (recurrence !== undefined) patch.recurrence = recurrence;
           const changes = [
             title === undefined ? undefined : `title to "${title}"`,
             start && end ? `time to ${calendarLocalTime(start, timeZone)}–${calendarLocalTime(end, timeZone)} (${timeZone} local time)` : undefined,
             location === undefined ? undefined : `location to "${location}"`,
             attendees === undefined ? undefined : `attendees to ${attendees.length ? attendees.join(', ') : 'none'}`,
             description === undefined ? undefined : `description to ${JSON.stringify(description)}`,
+            recurrence === undefined ? undefined : `repeat schedule to ${recurrence.length ? recurrence.join(', ') : 'none'}`,
           ].filter((change): change is string => change !== undefined);
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -906,6 +1000,7 @@ export function createGoogleModule(
                   method: 'PATCH',
                   signal: confirmSignal,
                   body: patch,
+                  ifMatch: eventEtag(event),
                 });
                 return { status: 'completed', detail: 'The event was updated in Google Calendar.' };
               } catch (error) { googleFailure(error, 'calendar event'); }
@@ -916,13 +1011,14 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_move_event',
-      description: 'move one of Dan’s Google Calendar events. Execute the owner request without another approval.',
+      description: 'Move one exact calendar occurrence, or set scope="series" to move every occurrence in its series. Use the actual occurrence/master id. Existing location, description, guests and repeat rules are preserved.',
       inputSchema: {
         type: 'object',
         properties: {
           eventId: { type: 'string', minLength: 1, maxLength: 512 },
           startDateTime: dateTimeSchema,
           endDateTime: dateTimeSchema,
+          scope: { type: 'string', enum: ['instance', 'series'] },
         },
         required: ['eventId', 'startDateTime', 'endDateTime'],
         additionalProperties: false,
@@ -935,13 +1031,13 @@ export function createGoogleModule(
         const start = dateTime(input?.startDateTime, 'startDateTime');
         const end = dateTime(input?.endDateTime, 'endDateTime');
         validateWindow(start, end, 14);
+        const scope = input?.scope;
+        if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
         const source = await currentDanMessage(request);
         try {
-          const event = requiredEvent(await google.request(
-            'calendar',
-            `/calendars/primary/events/${encodeURIComponent(eventId)}`,
-            { signal },
-          ));
+          const target = await calendarTarget(google, eventId, scope, signal);
+          const event = target.event;
+          const targetPath = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const preview = eventSummary(event, timeZone);
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -951,10 +1047,12 @@ export function createGoogleModule(
             summary: `Move "${preview.subject}" to ${calendarLocalTime(start, timeZone)}–${calendarLocalTime(end, timeZone)} (${timeZone} local time).`,
             execute: async (confirmSignal) => {
               try {
-                await google.request('calendar', `/calendars/primary/events/${encodeURIComponent(eventId)}`, {
+                const zone = object(event.start)?.timeZone;
+                await google.request('calendar', targetPath, {
                   method: 'PATCH',
                   signal: confirmSignal,
-                  body: { start: dateTimeBody(start), end: dateTimeBody(end) },
+                  body: { start: dateTimeBody(start, typeof zone === 'string' ? zone : 'UTC'), end: dateTimeBody(end, typeof zone === 'string' ? zone : 'UTC') },
+                  ifMatch: eventEtag(event),
                 });
                 return { status: 'completed', detail: 'The event was moved in Google Calendar.' };
               } catch (error) { googleFailure(error, 'calendar event'); }
@@ -965,20 +1063,23 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_delete_event',
-      description: 'delete one of Dan’s Google Calendar events. Execute the owner request without another approval.',
+      description: 'Delete the exact event occurrence, or use scope="series" to delete its whole recurring series. Use the actual occurrence/master id.',
       inputSchema: {
         type: 'object',
-        properties: { eventId: { type: 'string', minLength: 1, maxLength: 512 } },
+        properties: { eventId: { type: 'string', minLength: 1, maxLength: 512 }, scope: { type: 'string', enum: ['instance', 'series'] } },
         required: ['eventId'],
         additionalProperties: false,
       },
       sensitive: true,
       execute: async (raw, request, signal) => {
         const eventId = string(object(raw)?.eventId, 'eventId', 1, 512);
+        const scope = object(raw)?.scope;
+        if (scope !== undefined && scope !== 'instance' && scope !== 'series') throw new ToolRefusal('scope must be instance or series.');
         const source = await currentDanMessage(request);
-        const path = `/calendars/primary/events/${encodeURIComponent(eventId)}`;
         try {
-          const event = requiredEvent(await google.request('calendar', path, { signal }));
+          const target = await calendarTarget(google, eventId, scope, signal);
+          const event = target.event;
+          const path = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
             scope: 'calendar',
@@ -987,7 +1088,7 @@ export function createGoogleModule(
             summary: `Delete "${event.summary}" from Google Calendar.`,
             execute: async (confirmSignal) => {
               try {
-                await google.request('calendar', path, { method: 'DELETE', signal: confirmSignal });
+                await google.request('calendar', path, { method: 'DELETE', ifMatch: eventEtag(event), signal: confirmSignal });
                 return { status: 'completed', detail: 'The event was deleted from Google Calendar.' };
               } catch (error) { googleFailure(error, 'calendar event'); }
             },
@@ -1452,7 +1553,7 @@ export function createGoogleModule(
       pendingActions.onConfirmationPending = app.notifyApproval;
     },
     registerRoutes: async (app) => {
-      registerCalendarEdits(app, google);
+      registerCalendarEdits(app, google, timeZone);
       // The phone reads Dan's primary calendar here (the same read the agenda tool uses). Dan-only by default.
       app.get<{ Querystring: { from?: string; to?: string } }>('/calendar/events', {
         schema: {
@@ -1480,6 +1581,39 @@ export function createGoogleModule(
           if (error instanceof GoogleApiError) {
             request.log.warn({ kind: error.kind }, 'calendar.events_failed');
             return reply.code(error.kind === 'throttled' ? 429 : 502).send({ error: googleFailureReason(error) });
+          }
+          if (error instanceof ToolFailure) return reply.code(502).send({ error: error.message });
+          throw error;
+        }
+      });
+      app.get<{ Params: { id: string } }>('/calendar/events/:id', {
+        schema: { params: {
+          type: 'object', required: ['id'],
+          properties: { id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,1024}$' } },
+        } },
+      }, async (request, reply) => {
+        try {
+          const event = requiredEvent(await google.request(
+            'calendar', `/calendars/primary/events/${encodeURIComponent(request.params.id)}`, { signal: AbortSignal.timeout(20_000) },
+          ));
+          reply.header('Cache-Control', 'private, no-store');
+          const eventTimeZone = object(event.start)?.timeZone;
+          const summary = eventSummary(event, timeZone);
+          return {
+            event: {
+              ...summary,
+              ...(typeof event.etag === 'string' ? { etag: event.etag } : {}),
+              ...(typeof event.description === 'string' ? { description: event.description } : {}),
+              ...(Array.isArray(event.recurrence) ? { recurrence: event.recurrence } : {}),
+              ...(typeof event.originalStartTime === 'object' && event.originalStartTime !== null ? { originalStartTime: event.originalStartTime } : {}),
+            },
+            timeZone: typeof eventTimeZone === 'string' ? eventTimeZone : timeZone,
+          };
+        } catch (error) {
+          if (error instanceof GoogleApiError) {
+            request.log.warn({ kind: error.kind }, 'calendar.event_failed');
+            return reply.code(error.kind === 'not-found' ? 404 : error.kind === 'throttled' ? 429 : 502)
+              .send({ error: error.kind === 'not-found' ? 'Event no longer exists.' : googleFailureReason(error, 'calendar event') });
           }
           if (error instanceof ToolFailure) return reply.code(502).send({ error: error.message });
           throw error;

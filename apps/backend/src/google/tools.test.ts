@@ -9,7 +9,7 @@ import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { createGoogleModule } from './tools.js';
 
 type Json = Record<string, unknown>;
-interface Call { readonly method: string; readonly path: string }
+interface Call { readonly method: string; readonly path: string; readonly ifMatch?: string; readonly body?: unknown }
 
 const now = () => new Date('2026-11-23T07:15:00Z');
 const danMessage = { id: '101', sessionId: '7', role: 'dan', text: 'Please do it.', model: null, at: new Date('2026-11-23T07:00:00Z') };
@@ -30,8 +30,8 @@ function scriptedGoogle(options: {
   const events = options.events ?? [];
   const calls: Call[] = [];
   const client: GoogleApiClient = {
-    async request(_api, path, { method = 'GET' }) {
-      const call = { method, path: path.split('?')[0]! };
+    async request(_api, path, { method = 'GET', ifMatch, body }) {
+      const call = { method, path: path.split('?')[0]!, ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) };
       calls.push(call);
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
@@ -202,6 +202,116 @@ describe('repeating a write', () => {
   });
 });
 
+describe('recurring calendar events', () => {
+  const master = event('weekly-master', 'Language class', '10:00', '11:00', {
+    etag: '"master-v7"', recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO'],
+    start: { dateTime: '2026-11-23T10:00:00+01:00', timeZone: 'Europe/Copenhagen' },
+  });
+  const occurrence = event('weekly-instance', 'Language class', '10:00', '11:00', {
+    etag: '"instance-v3"', recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' },
+  });
+
+  it('creates a date-only all-day series with the exclusive end date and RRULE', async () => {
+    const { call, calls } = tools();
+    expect(await call('calendar_create_event', {
+      subject: 'Medication', startDate: '2026-11-23', endDate: '2026-11-24', recurrence: ['RRULE:FREQ=DAILY;COUNT=7'],
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'POST')?.body).toMatchObject({
+      start: { date: '2026-11-23' }, end: { date: '2026-11-24' }, recurrence: ['RRULE:FREQ=DAILY;COUNT=7'],
+    });
+  });
+
+  it('refuses invalid all-day ranges without attempting a provider write', async () => {
+    const { call, calls } = tools();
+    expect(await call('calendar_create_event', {
+      subject: 'Medication', startDate: '2026-11-24', endDate: '2026-11-24', recurrence: ['RRULE:FREQ=DAILY'],
+    })).toMatchObject({ outcome: 'refused', result: { refused: 'The all-day endDate must be after startDate (exclusive).' } });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('resolves a requested series edit to the master and sends its ETag', async () => {
+    const { call, calls } = tools({ events: [master, occurrence] });
+    expect(await call('calendar_update_event', {
+      eventId: 'weekly-instance', scope: 'series', title: 'French class',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.filter(item => item.method === 'GET').map(item => item.path)).toEqual([
+      '/calendars/primary/events/weekly-instance', '/calendars/primary/events/weekly-master',
+    ]);
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/weekly-master', ifMatch: '"master-v7"', body: { summary: 'French class' },
+    });
+  });
+
+  it('clears a master recurrence with an empty array while preserving other fields', async () => {
+    const { call, calls } = tools({ events: [master] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', recurrence: [] }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      ifMatch: '"master-v7"', body: { recurrence: [] },
+    });
+  });
+
+  it('accepts parameterized date/time exceptions and EXRULE without rewriting their syntax', async () => {
+    const rules = [
+      'RRULE:FREQ=WEEKLY;BYDAY=MO',
+      'EXDATE;VALUE=DATE:20261225',
+      'RDATE;TZID=Europe/Copenhagen:20261227T100000',
+      'EXRULE:FREQ=DAILY;COUNT=1',
+    ];
+    const { call, calls } = tools({ events: [master] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', recurrence: rules }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')?.body).toMatchObject({ recurrence: rules });
+  });
+
+  it('moves a legacy UTC one-off onto the owner calendar zone when it first becomes a series', async () => {
+    const legacy = event('legacy-one-off', 'Dentist', '09:00', '10:00', {
+      etag: '"legacy-v1"',
+      start: { dateTime: '2026-11-23T09:00:00Z', timeZone: 'UTC' },
+      end: { dateTime: '2026-11-23T10:00:00Z', timeZone: 'UTC' },
+    });
+    const { call, calls } = tools({ events: [legacy] });
+    expect(await call('calendar_update_event', {
+      eventId: 'legacy-one-off', recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO'],
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')?.body).toMatchObject({
+      start: { dateTime: '2026-11-23T09:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+      end: { dateTime: '2026-11-23T10:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+    });
+  });
+
+  it('uses the exact occurrence ID and ETag for a one-off edit and resolves series delete to the master', async () => {
+    const { call, calls } = tools({ events: [master, occurrence] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-instance', title: 'Move one lesson' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(await call('calendar_delete_event', { eventId: 'weekly-instance', scope: 'series' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.filter(item => item.method === 'PATCH').at(-1)).toMatchObject({
+      path: '/calendars/primary/events/weekly-instance', ifMatch: '"instance-v3"',
+    });
+    expect(calls.filter(item => item.method === 'DELETE').at(-1)).toMatchObject({
+      path: '/calendars/primary/events/weekly-master', ifMatch: '"master-v7"',
+    });
+  });
+
+  it('returns recurrence metadata for an exact occurrence detail read', async () => {
+    const config = loadConfig({});
+    const google = scriptedGoogle({ events: [master, occurrence] });
+    const app = buildApp(config, pino({ level: 'silent' }), {
+      modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
+    });
+    try {
+      const response = await app.inject({ method: 'GET', url: '/calendar/events/weekly-instance', headers: { authorization: 'Bearer test.owner.fixture' } });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        timeZone: 'Europe/Copenhagen',
+        event: { id: 'weekly-instance', recurringEventId: 'weekly-master', originalStartTime: { dateTime: '2026-11-30T10:00:00+01:00' }, etag: '"instance-v3"' },
+      });
+    } finally { await app.close(); }
+  });
+});
+
 describe('refusals and failures in plain English', () => {
   const create = { subject: 'Lunch', startDateTime: '2026-11-26T12:00:00+01:00', endDateTime: '2026-11-26T13:00:00+01:00' };
 
@@ -280,19 +390,32 @@ describe('refusals of invalid arguments through the dispatcher', () => {
 
   it('asks for something to change when calendar_update_event is given only an id', async () => {
     expect(await refusal('calendar_update_event', { eventId: 'lunch' }))
-      .toMatchObject(invalid('Give at least one field to change besides eventId: title, startDateTime with endDateTime, location, attendees or description.'));
+      .toMatchObject(invalid('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.'));
+  });
+  it('does not treat a series scope by itself as a calendar change', async () => {
+    expect(await refusal('calendar_update_event', { eventId: 'lunch', scope: 'series' }))
+      .toMatchObject({ outcome: 'refused', result: {
+        refused: 'Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.',
+      } });
   });
 });
 describe('native calendar edits', () => {
   const config = loadConfig({});
   const owner = { authorization: 'Bearer test.owner.fixture' };
-  const google = scriptedGoogle({ fail: (call) => call.path.endsWith('/stale') ? new GoogleApiError('rejected', 412) : undefined });
+  const id = '12345678123412341234123456781234';
+  const google = scriptedGoogle({
+    events: [
+      { ...event(id, 'Planning', '09:00', '10:00'), etag: '"1"', recurrence: ['RRULE:FREQ=WEEKLY'], start: { dateTime: '2026-11-24T09:00:00Z', timeZone: 'Europe/Copenhagen' } },
+      { ...event('weekly-instance', 'Planning', '09:00', '10:00'), etag: '"2"', recurringEventId: id },
+      { ...event('legacy', 'Planning', '09:00', '10:00'), etag: '"3"', start: { dateTime: '2026-11-24T09:00:00Z', timeZone: 'UTC' } },
+    ],
+    fail: (call) => call.path.endsWith('/stale') ? new GoogleApiError('rejected', 412) : undefined,
+  });
   const app = buildApp(config, pino({ level: 'silent' }), {
     modules: [coreModule, createGoogleModule(google.client, { timeZone: 'Europe/Copenhagen', now })],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId }),
   });
   const payload = { subject: 'Planning', start: '2026-11-24T09:00:00Z', end: '2026-11-24T10:00:00Z', allDay: false };
-  const id = '12345678123412341234123456781234';
   afterAll(() => app.close());
   it('creates only signed-in appointments with a stable provider id and positive duration', async () => {
     const create = { method: 'POST' as const, url: '/calendar/events', payload: { ...payload, id } };
@@ -307,5 +430,36 @@ describe('native calendar edits', () => {
     expect((await app.inject({ ...change, headers })).statusCode).toBe(204);
     expect((await app.inject({ ...change, headers, url: '/calendar/events/stale' })).statusCode).toBe(409);
     expect((await app.inject({ method: 'DELETE', url: change.url, headers })).statusCode).toBe(204);
+  });
+  it('creates optional recurrence fields, preserves provider time zone, and clears recurrence explicitly', async () => {
+    const create = { method: 'POST' as const, url: '/calendar/events', headers: owner, payload: {
+      ...payload, id, location: 'Room 2', description: 'Bring notes', recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4', 'EXDATE;VALUE=DATE:20261225'],
+    } };
+    expect((await app.inject(create)).statusCode).toBe(201);
+    expect(google.calls.filter(item => item.method === 'POST').at(-1)?.body).toMatchObject({
+      recurrence: ['RRULE:FREQ=WEEKLY;COUNT=4', 'EXDATE;VALUE=DATE:20261225'], location: 'Room 2', description: 'Bring notes',
+    });
+    const update = await app.inject({
+      method: 'PATCH', url: '/calendar/events/' + id, headers: { ...owner, 'if-match': '"1"' },
+      payload: { ...payload, recurrence: [], location: '' },
+    });
+    expect(update.statusCode).toBe(204);
+    const patchCall = google.calls.filter(item => item.method === 'PATCH').at(-1);
+    expect(patchCall?.body).toMatchObject({
+      start: { timeZone: 'Europe/Copenhagen' }, end: { timeZone: 'Europe/Copenhagen' }, recurrence: [], location: '',
+    });
+    const instanceRuleEdit = await app.inject({
+      method: 'PATCH', url: '/calendar/events/weekly-instance', headers: { ...owner, 'if-match': '"2"' },
+      payload: { ...payload, recurrence: ['RRULE:FREQ=DAILY'] },
+    });
+    expect(instanceRuleEdit.statusCode).toBe(400);
+    const legacySeries = await app.inject({
+      method: 'PATCH', url: '/calendar/events/legacy', headers: { ...owner, 'if-match': '"3"' },
+      payload: { ...payload, recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=TU'] },
+    });
+    expect(legacySeries.statusCode).toBe(204);
+    expect(google.calls.filter(item => item.method === 'PATCH').at(-1)?.body).toMatchObject({
+      start: { dateTime: '2026-11-24T09:00:00Z', timeZone: 'Europe/Copenhagen' },
+    });
   });
 });
