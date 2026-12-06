@@ -838,7 +838,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .query<{ processed_at: Date | string; outcome: string }>(`SELECT TOP (1) processed_at, outcome
           FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND processed_at IS NOT NULL AND batch_id IS NOT NULL
-            AND outcome LIKE N'background_outreach:%'
+            AND outcome LIKE N'background[_]outreach:%'
           ORDER BY processed_at DESC, id DESC;`);
       const result = recordset[0];
       return result ? backgroundOutreachDecision(date(result.processed_at), result.outcome) : null;

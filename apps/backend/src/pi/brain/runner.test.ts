@@ -190,6 +190,15 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       at: held.now(), outcome: 'held', reason: 'The source evidence could not be verified.',
     });
 
+    const rejected = setup({ decide: async () => ({
+      text: 'I could not deliver the update.', tools: [{ tool: 'message_dan', outcome: 'refused' }],
+    }) });
+    await rejected.enqueue(event(103));
+    expect((await rejected.tick()).outcome).toBe('done');
+    expect(await rejected.queue.lastOutreach()).toEqual({
+      at: rejected.now(), outcome: 'held', reason: 'Jarvis could not add the update to Chat.',
+    });
+
     const quiet = setup();
     await quiet.enqueue(event(101));
     expect((await quiet.tick()).outcome).toBe('done');

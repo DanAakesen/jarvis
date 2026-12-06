@@ -25,6 +25,8 @@ Start with `pi.turn` for Chat or `voice.pi_turn` for delegated Voice. If it has 
 
 The foreground turn event records the Personal Memory lookup status and match count. It also lists the outcomes of explicit Memory, Vault and conversation lookups. Message text and recalled content stay out of these fields.
 
+In operator logs, `contextResent` indicates whether a foreground request included the assembled context block. `sessionPrefix` is the eight-character hash prefix of its Foundry conversation ID. These fields contain no context text.
+
 A Chat request can fail before `pi.turn`, for example while waiting for the shared conversation or at the allowance check. Check the terminal Chat error and `conversation.reply_failed` with `component: chat`; do not assume a matching `requestId`. In authenticated `GET /status`, `foundry.chat` is a snapshot. Check `checkedAt` and `details.source`: `brain` describes a wake, not the foreground request. `details.lastRuntimeStatus` is stale evidence, not the current check result.
 
 `partial` can mean excluded records, truncation or a partial Azure response. Check `ingestedAt` and `ingestionDelayMs` when present. `newestReturnedAt` describes the returned events, not workspace-wide freshness; even an empty `ok` result does not rule out delayed events.

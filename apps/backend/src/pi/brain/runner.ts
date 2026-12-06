@@ -195,7 +195,9 @@ export function createBrain(options: BrainOptions) {
 
   function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
     if (outcome.run.sent.length > 0 || finalMessageSent) return backgroundOutreachReceipt('sent');
-    if (outcome.run.outreachHeld) return backgroundOutreachReceipt('held', outcome.run.outreachHeld);
+    const failed = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
+    const holdReason = outcome.run.outreachHeld ?? (failed ? 'delivery_error' : undefined);
+    if (holdReason) return backgroundOutreachReceipt('held', holdReason);
     return backgroundOutreachReceipt('quiet');
   }
 

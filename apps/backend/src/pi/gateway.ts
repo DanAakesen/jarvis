@@ -1333,14 +1333,15 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       turn = responseTurn(grant, deadlineAt, input.requestId);
       const activationContext = [context, activation.context].filter(Boolean).join('\n\n');
       const activationHash = contextHash(activationContext);
+      const attachedContext = stored?.contextHash !== activationHash ? activationContext : undefined;
       contextAttachmentEvaluated = true;
-      contextResent = activationContext.trim().length > 0 && stored?.contextHash !== activationHash;
+      contextResent = Boolean(attachedContext?.trim());
       conversationPrefix = contextHash(conversationId).slice(0, 8);
       const overview = overviewFor(conversationId);
       let overviewSent = overview?.sent;
       if (overview) notes.push(overview.text);
       const text = formatTurn({
-        ...(stored?.contextHash === activationHash ? {} : { context: activationContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
+        ...(attachedContext === undefined ? {} : { context: attachedContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
       let segment = '';
       let boundaries = 0;
