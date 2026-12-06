@@ -348,6 +348,15 @@ function eventSummary(event: Record<string, unknown>, timeZone: string) {
   };
 }
 
+function masterScheduleRequired(id: string, event: Record<string, unknown>, defaultTimeZone: string): ToolRefusal {
+  const providerZone = object(event.start)?.timeZone;
+  const timeZone = typeof providerZone === 'string' ? providerZone : defaultTimeZone;
+  const preview = eventSummary(event, timeZone);
+  const start = 'startLocal' in preview ? `${preview.startLocal} (${preview.start})` : preview.start;
+  const end = 'endLocal' in preview ? `${preview.endLocal} (${preview.end})` : preview.end;
+  return new ToolRefusal(`A whole-series time change must start from its master ID ${id}. The master starts ${start} and ends ${end} in ${timeZone}. Apply the requested change to those dates with scope="series".`);
+}
+
 function calendarEvents(payload: Record<string, unknown>, limit = 50): Record<string, unknown>[] {
   if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an invalid response.');
   return payload.items.slice(0, limit).map(requiredEvent);
@@ -965,7 +974,7 @@ export function createGoogleModule(
           const path = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const event = target.event;
           if (start && end && target.selectedWasOccurrence) {
-            throw new ToolRefusal(`Changing a whole series schedule must start from its master ID ${target.id}. Read the master details or use the master dates; this occurrence’s dates would remove earlier series dates.`);
+            throw masterScheduleRequired(target.id, event, timeZone);
           }
           if (recurrence !== undefined && typeof event.recurringEventId === 'string') {
             throw new ToolRefusal('Repeat settings can only be changed for the whole series.');
@@ -1045,7 +1054,7 @@ export function createGoogleModule(
           const target = await calendarTarget(google, eventId, scope, signal);
           const event = target.event;
           if (target.selectedWasOccurrence) {
-            throw new ToolRefusal(`Moving a whole series must start from its master ID ${target.id}. Read the master details or use the master dates; this occurrence’s dates would remove earlier series dates.`);
+            throw masterScheduleRequired(target.id, event, timeZone);
           }
           const targetPath = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const preview = eventSummary(event, timeZone);

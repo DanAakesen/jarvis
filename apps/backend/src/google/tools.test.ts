@@ -334,7 +334,7 @@ describe('recurring calendar events', () => {
   ])('refuses to anchor a whole-series time change on a later occurrence (%s)', async (_label, tool, input) => {
     const { call, calls } = tools({ events: [master, occurrence] });
     expect(await call(tool, input)).toMatchObject({
-      outcome: 'refused', result: { refused: expect.stringContaining('must start from its master ID weekly-master') },
+      outcome: 'refused', result: { refused: expect.stringMatching(/master ID weekly-master.*2026-11-23T09:00:00.000Z.*Europe\/Copenhagen/) },
     });
     expect(writes(calls)).toEqual([]);
   });
