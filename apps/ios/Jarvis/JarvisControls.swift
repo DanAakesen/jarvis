@@ -125,8 +125,8 @@ extension View {
     }
 
     /// The same glass in any shape: list rows use it with their own corner pattern, so rows and buttons share one look.
-    func jarvisGlassSurface<S: Shape>(in shape: S) -> some View {
-        modifier(JarvisGlassBackground(customShape: AnyShape(shape)))
+    func jarvisGlassSurface<S: Shape>(in shape: S, tint: Color? = nil) -> some View {
+        modifier(JarvisGlassBackground(tint: tint, customShape: AnyShape(shape)))
     }
 
     /// Interactive glass in a capsule for the shared labelled buttons and tabs.

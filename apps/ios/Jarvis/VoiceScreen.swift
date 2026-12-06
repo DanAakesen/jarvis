@@ -555,7 +555,7 @@ struct VoiceScreenView: View {
         )
         return VoiceCameraPreview(session: camera.session)
             .frame(width: width, height: height)
-            .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.voiceCameraTileCornerRadius))
+            .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface))
             .overlay(alignment: .topTrailing) {
                 JarvisIconButton(
                     title: JarvisVoiceLocalization.string(.stopCamera),

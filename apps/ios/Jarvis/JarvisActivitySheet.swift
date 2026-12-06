@@ -212,7 +212,7 @@ struct JarvisActivitySheet: View {
             }
         }
         .padding(JarvisDesignTokens.chatGlassInset)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.chatBubbleRadius)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
     }
 
     private func failedTaskRow(_ task: BackgroundTaskRecord) -> some View {

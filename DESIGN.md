@@ -14,6 +14,8 @@ Use the shared swipe row for iPhone row actions. A horizontal drag slides the ro
 
 Read the owner's accent and readable on-accent text from `JarvisPalette`. Generated charts in Chat and Workspaces share the same series colours and area fill through `JarvisChartStyle`.
 
+The Chat bubble uses the resolved surface radius for its glass, outline and solid accessibility fill. Camera tiles in Chat and Voice use the same resolved radius for clipping.
+
 Sheets with default sizing share the background through `jarvisSheetChrome()`. Pass explicit detents for full, medium and fit-to-content variants and keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action.
 
 ## One living neural background

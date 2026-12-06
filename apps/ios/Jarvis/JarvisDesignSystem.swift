@@ -62,14 +62,11 @@ enum JarvisDesignTokens {
     static let photoRemoveGlyphSize: CGFloat = 10
     /// The one corner radius for floating surfaces: Now bar, composer, bubbles, panels, tiles and sheets of glass.
     static let surfaceRadius: CGFloat = 24
-    static let chatBubbleRadius: CGFloat = surfaceRadius
-    static let chatUserBubbleRadius: CGFloat = surfaceRadius
     static let chatUserBubbleBorderOpacity: Double = 0.34
     static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerIconSize: CGFloat = 20
     static let chatComposerTextInset: CGFloat = 14
-    static let chatVideoTileRadius: CGFloat = surfaceRadius
     /// How far the composer rim's pulse travels outwards before it fades.
     static let rimRippleReach: CGFloat = 7
     static let chatMinimumTapTarget: CGFloat = 44
@@ -86,12 +83,6 @@ enum JarvisDesignTokens {
     /// Floating glass buttons share the chat header button size everywhere.
     static let voiceControlDiameter: CGFloat = chatMinimumTapTarget
     static let voiceControlBottomInset: CGFloat = 24
-    static let voiceCameraTileCornerRadius: CGFloat = surfaceRadius
-    static let voiceCameraFrameInterval = VoiceScreenShareContract.frameInterval
-    static let voiceCameraMaximumFrameWidth = VoiceScreenShareContract.maximumFrameWidth
-    static let voiceCameraMaximumFrameHeight = VoiceScreenShareContract.maximumFrameHeight
-    static let voiceCameraMaximumFrameBytes = VoiceScreenShareContract.maximumFrameBytes
-    static let voiceCameraJPEGQuality = VoiceScreenShareContract.jpegQuality
     static let voiceVerticalSwipeDistance: CGFloat = 32
     /// The orb stepping back for generated content and returning: one eased, critically damped spring, never linear.
     /// It keeps its velocity when interrupted, and Reduce Motion replaces it with no animation.
@@ -152,10 +143,6 @@ enum JarvisDesignTokens {
         light: UIColor(white: 1, alpha: 0.44),
         dark: UIColor(red: 16.0 / 255, green: 22.0 / 255, blue: 30.0 / 255, alpha: 0.36)
     )
-    // The cold-start opening screen is always dark, whatever the theme.
-    static var openingTrack: Color { JarvisPalette.shared.secondaryDarkColor.opacity(0.25) }
-    static var openingAccent: Color { JarvisPalette.shared.primaryDarkColor }
-
     private static func adaptiveColor(light: UIColor, dark: UIColor) -> Color {
         Color(uiColor: UIColor { traits in
             traits.userInterfaceStyle == .dark ? dark : light

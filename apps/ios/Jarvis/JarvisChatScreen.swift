@@ -47,6 +47,7 @@ private struct JarvisChatComposerEditor<Content: View>: View {
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
@@ -626,7 +627,7 @@ struct JarvisChatScreen: View {
     ) -> some View {
         let isUser = role == .dan
         let userBubbleShape = RoundedRectangle(
-            cornerRadius: JarvisDesignTokens.chatUserBubbleRadius,
+            cornerRadius: theme.radius.surface,
             style: .continuous
         )
         let content = VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
@@ -655,7 +656,7 @@ struct JarvisChatScreen: View {
                         }
                     }
                     .jarvisGlassSurface(
-                        cornerRadius: JarvisDesignTokens.chatUserBubbleRadius,
+                        in: userBubbleShape,
                         tint: JarvisPalette.shared.primaryColor.opacity(JarvisDesignTokens.chatGlassOpacity)
                     )
                     .overlay {
@@ -916,7 +917,7 @@ struct JarvisChatScreen: View {
                 width: JarvisChatScreenMetrics.chatVideoTileWidth,
                 height: JarvisChatScreenMetrics.chatVideoTileHeight
             )
-            .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.chatVideoTileRadius, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
             .padding(.trailing, JarvisDesignTokens.chatHorizontalInset)
             .padding(.top, JarvisDesignTokens.chatMessageSpacing)
             .accessibilityElement(children: .contain)
