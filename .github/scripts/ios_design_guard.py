@@ -22,6 +22,10 @@ RULES = {
     "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
     "sheetChrome": re.compile(r"\.presentation(?:Detents|DragIndicator|Background)\s*(?:\(|\{)"),
     "unavailableState": re.compile(r"\bContentUnavailableView\s*\("),
+    "rawStatusColor": re.compile(
+        r"\.(?:foregroundStyle|foregroundColor)\s*\([^)]*?(?:\bColor\s*\.\s*)?\.(?:red|orange|yellow|green)\b",
+        re.DOTALL,
+    ),
     "rawLoadingIndicator": re.compile(r"\bProgressView\s*(?:\((?!\s*value\s*:)|\{)"),
     "nativeListForm": re.compile(r"\b(?:List|Form)\s*(?:\(|\{)"),
     "literalTextTone": re.compile(r"\.foregroundStyle\s*\(\s*\.(?:primary|secondary|tertiary)\s*\)"),

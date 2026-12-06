@@ -49,7 +49,7 @@ struct JarvisActivitySheet: View {
                             HStack {
                                 Text(error)
                                     .font(.footnote)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(JarvisStatusRole.failure.color)
                                 Spacer()
                                 JarvisIconButton(
                                     title: copy(.activityRetry),

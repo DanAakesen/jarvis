@@ -65,7 +65,7 @@ struct VoiceScreenView: View {
                         if let errorMessage = model.errorMessage {
                             Text(errorMessage)
                                 .font(.footnote)
-                                .foregroundStyle(model.isPreview ? Color.secondary : Color.red)
+                                .foregroundStyle(model.isPreview ? Color.secondary : JarvisStatusRole.failure.color)
                                 .multilineTextAlignment(.center)
                                 .accessibilityAddTraits(.updatesFrequently)
                         }

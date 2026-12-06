@@ -61,6 +61,19 @@ class DesignGuardTests(unittest.TestCase):
                 "apps/ios/Jarvis/Feature.swift: literalTextTone count 1 exceeds baseline 0"
             ])
 
+    def test_raw_status_colors_require_semantic_roles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                'Text("x").foregroundStyle(.red)\n'
+                'Text("y").foregroundStyle(isFailed ? Color.red : Color.secondary)\n'
+                'ProgressView(value: value).tint(.green)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawStatusColor"], 2)
+
     def test_sheet_and_state_recipes_block_new_private_implementations(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

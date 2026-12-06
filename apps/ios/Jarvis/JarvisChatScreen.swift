@@ -406,7 +406,7 @@ struct JarvisChatScreen: View {
                             HStack {
                                 Text(error)
                                     .font(.footnote)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(JarvisStatusRole.failure.color)
                                 Spacer()
                                 JarvisLabelledButton(
                                     title: "Retry",
@@ -696,7 +696,7 @@ struct JarvisChatScreen: View {
             if let status = screenShareStatus {
                 Label(status.text, systemImage: status.symbol)
                     .font(.footnote)
-                    .foregroundStyle(status.isError ? Color.red : Color.secondary)
+                    .foregroundStyle(status.isError ? JarvisStatusRole.failure.color : Color.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
                     .accessibilityAddTraits(.updatesFrequently)
@@ -717,7 +717,7 @@ struct JarvisChatScreen: View {
                 HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
                     Text(feedback)
                         .font(.footnote)
-                        .foregroundStyle(model.actionError == nil ? Color.secondary : Color.red)
+                        .foregroundStyle(model.actionError == nil ? Color.secondary : JarvisStatusRole.failure.color)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
                     if model.actionError != nil && model.failedTurn != nil {

@@ -307,7 +307,7 @@ struct JarvisHealthArea: View {
                         JarvisHealthSyncIssue(state: scaleRefreshFailed ? .failed : healthSyncState, language: language)
                         if liftWriteFailed {
                             Text("The change could not be confirmed. Refresh lifts before trying again.")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(JarvisStatusRole.failure.color)
                                 .accessibilityIdentifier("health.lift.writeError")
                         }
                         if let liftFailure, liftFailure != .unavailable { failureRow(liftFailure) }
