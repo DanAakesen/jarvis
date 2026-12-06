@@ -585,7 +585,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     },
 
     // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
-    async reconcileBatch(_batchId) {},
+    async reconcileBatch() { /* SQL reconciles reservations in spend.record. */ },
 
     async reserveBatch(input) {
       const transaction = new sql.Transaction(pool);
