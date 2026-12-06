@@ -61,14 +61,48 @@ export function safeReplyNotificationPreview(text: string): string {
   return !line || shouldRedact(line) ? redactedReply : clipPreview(line, 160);
 }
 
-function proactiveAlert(text: string): { title: string; body: string } {
+export function safeProactiveNotificationTitle(text: string | null | undefined): string | undefined {
+  if (text == null) return undefined;
+  const line = previewLine(text);
+  return !line || shouldRedact(line) ? undefined : clipPreview(line, 60);
+}
+
+function fallbackProactiveTitle(input: {
+  readonly notificationTitle?: string | null;
+  readonly proactiveRunId?: string | null;
+  readonly proactiveCategory?: string | null;
+  readonly morningCheckIn?: boolean;
+  readonly subscriptionSummary?: string | null;
+}): string {
+  const title = safeProactiveNotificationTitle(input.notificationTitle);
+  if (title) return title;
+  if (input.morningCheckIn) return 'Morning check-in';
+  if (input.proactiveRunId?.startsWith('azure-cost:') || input.subscriptionSummary) return 'Azure costs';
+  if (input.proactiveRunId?.startsWith('tibo-reset:')) return 'X account update';
+  const categoryTitles: Readonly<Record<string, string>> = {
+    deadline: 'Deadline approaching',
+    clash: 'Calendar conflict',
+    travel: 'Travel update',
+    todo: 'Task update',
+    prep: 'Preparation update',
+    news: 'News update',
+    weather: 'Weather update',
+    status: 'Status update',
+    suggestion: 'Personal suggestion',
+  };
+  return input.proactiveCategory && Object.hasOwn(categoryTitles, input.proactiveCategory)
+    ? categoryTitles[input.proactiveCategory]!
+    : 'Proactive update';
+}
+
+function proactiveAlert(text: string, context: Parameters<typeof fallbackProactiveTitle>[0]): { title: string; body: string } {
   const body = text
     .replace(/\r\n?/gu, '\n')
     // Keep line breaks for APNs while removing non-display control characters.
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, ' ')
     .trim();
-  return { title: 'Jarvis', body: !body || shouldRedact(body) ? redactedReply : body };
+  return { title: fallbackProactiveTitle(context), body: !body || shouldRedact(body) ? redactedReply : body };
 }
 
 function replyPayload(input: {
@@ -132,6 +166,10 @@ export function replyNotificationPayload(
     readonly text?: string;
     readonly proactiveText?: string | null;
     readonly subscriptionSummary?: string | null;
+    readonly notificationTitle?: string | null;
+    readonly proactiveRunId?: string | null;
+    readonly proactiveCategory?: string | null;
+    readonly morningCheckIn?: boolean;
   },
 ): Buffer {
   const preview = input.preview ?? safeReplyNotificationPreview(input.text ?? '');
@@ -142,12 +180,15 @@ export function replyNotificationPayload(
     return boundedProactivePayload({
       sessionId: input.sessionId,
       messageId: input.messageId,
-      alert: proactiveAlert(input.proactiveText),
+      alert: proactiveAlert(input.proactiveText, input),
     });
   }
-  const alert = input.subscriptionSummary
-    ? { title: 'Azure subscription', body: safeReplyNotificationPreview(input.subscriptionSummary) }
-    : { title: 'Jarvis', body: preview };
+  const alert = {
+    title: input.subscriptionSummary ? 'Azure costs' : 'Jarvis',
+    body: input.subscriptionSummary
+      ? safeReplyNotificationPreview(input.subscriptionSummary)
+      : preview,
+  };
   return replyPayload({ sessionId: input.sessionId, messageId: input.messageId, alert });
 }
 

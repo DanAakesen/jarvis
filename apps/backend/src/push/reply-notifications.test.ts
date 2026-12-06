@@ -16,6 +16,7 @@ import {
   replyNotificationRetryAt,
   safeReplyNotificationPreview,
   serializeReplyNotificationEvidence,
+  safeProactiveNotificationTitle,
 } from './reply-notifications.js';
 
 interface FixtureDelivery extends ClaimedReplyNotificationDelivery {
@@ -252,7 +253,9 @@ describe('reply notification contract', () => {
   });
 
   it('carries the exact session and message identity', () => {
-    const payload = JSON.parse(replyNotificationPayload(delivery()).toString('utf8'));
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), notificationTitle: 'A proactive subject',
+    }).toString('utf8'));
     expect(payload).toMatchObject({
       kind: 'reply',
       sessionID: '41',
@@ -268,13 +271,13 @@ describe('reply notification contract', () => {
     const proactiveText = 'Good morning, Dan.\n\nYou have an early meeting. Leave by 08:15.';
     const messageId = '9007199254740993';
     const payload = JSON.parse(replyNotificationPayload({
-      ...delivery(), messageId, proactiveText,
+      ...delivery(), messageId, proactiveText, notificationTitle: 'Morning check-in',
     }).toString('utf8'));
     expect(payload).toEqual({
       kind: 'reply', sessionID: '41', messageID: messageId,
       aps: {
         'thread-id': 'jarvis.reply', category: 'jarvis.reply', sound: 'default',
-        alert: { title: 'Jarvis', body: proactiveText },
+        alert: { title: 'Morning check-in', body: proactiveText },
       },
     });
   });
@@ -283,12 +286,31 @@ describe('reply notification contract', () => {
     const text = `${'Morning 🌅 '.repeat(900)}\nFinal line.`;
     const payload = JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText: text }).toString('utf8'));
     const { title, body } = payload.aps.alert;
-    expect(title).toBe('Jarvis');
+    expect(title).toBe('Proactive update');
     expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThanOrEqual(4096);
     expect(body.startsWith('Morning 🌅 Morning 🌅 ')).toBe(true);
     expect(body.endsWith('…')).toBe(true);
     expect(body).not.toContain('Final line.');
     expect(Buffer.from(body, 'utf8').toString('utf8')).toBe(body);
+  });
+
+  it.each([
+    [{ morningCheckIn: true }, 'Morning check-in'],
+    [{ proactiveRunId: 'azure-cost:2026-12-06' }, 'Azure costs'],
+    [{ proactiveRunId: 'tibo-reset:1953' }, 'X account update'],
+    [{ proactiveCategory: 'travel' }, 'Travel update'],
+    [{ proactiveCategory: 'clash' }, 'Calendar conflict'],
+  ])('derives a useful title for an older queued message from its type: %j', (context, title) => {
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), proactiveText: 'A multiline update.\nWith more context.', ...context,
+    }).toString('utf8'));
+    expect(payload.aps.alert).toEqual({ title, body: 'A multiline update.\nWith more context.' });
+  });
+
+  it('omits empty and credential-like explicit titles and bounds other titles', () => {
+    expect(safeProactiveNotificationTitle('   ')).toBeUndefined();
+    expect(safeProactiveNotificationTitle(`Token: ghp_${'x'.repeat(24)}`)).toBeUndefined();
+    expect([...(safeProactiveNotificationTitle('Calendar update '.repeat(8)) ?? '')].length).toBeLessThanOrEqual(60);
   });
 
   it('uses bounded backoff and stops after the attempt limit', () => {
@@ -532,6 +554,7 @@ describe('reply notification contract', () => {
     let timestamp = Date.parse('2026-11-20T04:00:00.000Z');
     const durable = new DurableReplyStoreFixture([delivery({
       proactiveText: 'Good morning, Dan.\nYour first meeting is at 09:00.',
+      notificationTitle: 'Morning check-in',
     })]);
     const identities: string[] = [];
     const payloads: string[] = [];
@@ -565,7 +588,7 @@ describe('reply notification contract', () => {
     expect(payloads).toHaveLength(2);
     expect(payloads[0]).toBe(payloads[1]);
     expect(JSON.parse(payloads[0]!).aps.alert).toEqual({
-      title: 'Jarvis', body: 'Good morning, Dan.\nYour first meeting is at 09:00.',
+      title: 'Morning check-in', body: 'Good morning, Dan.\nYour first meeting is at 09:00.',
     });
   });
 

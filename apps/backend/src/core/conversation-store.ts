@@ -136,6 +136,7 @@ export interface ConversationStore {
     readonly replyNotification?: {
       readonly ownerObjectId: string;
       readonly turnMessageId?: string;
+      readonly notificationTitle?: string;
       /** Bounded source/policy evidence for proactive continuity; never enters the APNs payload. */
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
@@ -155,6 +156,7 @@ export interface ConversationStore {
     readonly replyNotification?: {
       readonly ownerObjectId: string;
       readonly turnMessageId?: string;
+      readonly notificationTitle?: string;
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
     readonly at: Date;

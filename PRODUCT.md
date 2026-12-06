@@ -86,6 +86,8 @@ Say why a signal needs attention now and open the exact message with its evidenc
 
 When a proactive message is saved to Chat and sent through APNs, show its complete persisted text in the notification body within APNs's 4,096-byte payload limit. Keep the notification title short and distinct; ordinary Chat reply notifications keep their existing preview policy.
 
+Choose a title that fits the message's subject. PI can supply it in the same `message_dan` turn; deterministic senders use their known event title or type. Older queued messages derive a title from their run or evidence category.
+
 ### Memory vs Vault Knowledge
 
 | Layer | Source and contract |

@@ -327,7 +327,7 @@ describe('conversation blocks in the message store', () => {
       at: new Date('2026-11-16T10:00:00.000Z'),
       dayStart: new Date('2026-11-15T23:00:00.000Z'),
       maxMessages: 8,
-      replyNotification: { ownerObjectId: owner },
+      replyNotification: { ownerObjectId: owner, notificationTitle: 'Calendar update' },
     };
     const [first, retry] = await Promise.all([
       store.addProactiveMessage!(input),
@@ -362,6 +362,7 @@ describe('conversation blocks in the message store', () => {
     );
     expect(deliveries).toMatchObject([{
       messageId: first.message!.id, sessionId: session.id, proactiveText: input.text,
+      notificationTitle: 'Calendar update',
     }]);
 
     const piStore = createPiStore(pool);

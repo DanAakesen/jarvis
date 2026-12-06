@@ -416,7 +416,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
     { text: 'The deploy job failed on main.', declared: 'unknown' },
     { text: 'The home page deploy failed on main.', declared: 'work' },
   ])('accepts the declared scope for verified evidence when wording is ambiguous: "$text"', async ({ text, declared }) => {
-    const { tool, wake, pushes } = setup();
+    const { tool, wake, pushes, conversations } = setup();
     const grant = wake();
     await tool('find_tools', { turn: grant.turn, query: 'message dan' });
     const answer = await tool('call_tool', {
@@ -424,6 +424,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       name: 'message_dan',
       arguments: {
         text,
+        title: 'Deploy failed',
         category: 'status',
         suggestionScope: declared,
         evidenceSources: ['factory'],
@@ -436,6 +437,9 @@ describe('a brain wake over the Jarvis MCP server', () => {
     });
     expect(answer).toMatchObject({ outcome: 'ok', result: { sent: true } });
     expect(pushes).toHaveLength(1);
+    expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+      notificationTitle: 'Deploy failed',
+    });
   });
 
   it.each([
