@@ -523,6 +523,7 @@ struct JarvisNoteEditorSheet: View {
 
 /// "This note changed": the draft stays, the latest version is shown beside it, and nothing is saved until the owner picks.
 struct JarvisNoteConflictSheet: View {
+    @Environment(\.jarvisTheme) private var theme
     let copy: JarvisNotesCopy
     let draft: String
     let latest: VaultNote
