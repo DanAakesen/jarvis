@@ -20,6 +20,9 @@ private enum VoiceScreenMetrics {
     static let voiceScreenShareBarHeight: CGFloat = 58
     static let voiceScreenShareBarSpacing: CGFloat = 14
     static let voiceStatusFontSize: CGFloat = 24
+    static let voiceMinimizeSpringResponse: CGFloat = 0.38
+    static let voiceMinimizeSpringDamping: CGFloat = 0.9
+    static let voiceEndActionColor = Color.red
 }
 
 struct VoiceScreenView: View {
@@ -623,8 +626,8 @@ struct VoiceScreenView: View {
         guard model.isSessionActive, !model.showsConnectionRecovery else { return }
         if !reduceMotion {
             JarvisMotion.animate(.spring(
-                response: JarvisDesignTokens.voiceMinimizeSpringResponse,
-                dampingFraction: JarvisDesignTokens.voiceMinimizeSpringDamping
+                response: VoiceScreenMetrics.voiceMinimizeSpringResponse,
+                dampingFraction: VoiceScreenMetrics.voiceMinimizeSpringDamping
             ), profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                 model.minimize()
                 onMinimize()
@@ -668,7 +671,7 @@ private struct VoiceControlButton: View {
             text: title,
             isDisabled: disabled,
             isSelected: isSelected,
-            tint: isEnd ? JarvisDesignTokens.voiceEndActionColor : nil,
+            tint: isEnd ? VoiceScreenMetrics.voiceEndActionColor : nil,
             action: action
         )
     }
@@ -749,7 +752,7 @@ struct VoiceMiniBar: View {
                 title: JarvisVoiceLocalization.string(.end),
                 systemImage: "phone.down.fill",
                 identifier: "voice.mini.end",
-                tint: JarvisDesignTokens.voiceEndActionColor
+                tint: VoiceScreenMetrics.voiceEndActionColor
             ) { Task { await model.end() } }
         }
         .padding(.horizontal, JarvisDesignTokens.voiceStatusSpacing)

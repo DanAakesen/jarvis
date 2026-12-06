@@ -3,6 +3,22 @@ import LocalAuthentication
 import SwiftUI
 import UIKit
 
+private enum JarvisGateRootMetrics {
+    static let gateContentInset: CGFloat = 32
+    static let gateOrbCenterTop: CGFloat = 296
+    static let gateSignInTitleTop: CGFloat = 368
+    static let gateSignInTitleHeight: CGFloat = 44
+    static let gateSignInHorizontalInset: CGFloat = 24
+    static let gateSignInBottomInset: CGFloat = 34
+    static let gateControlSpacing: CGFloat = 24
+    static let gateBackgroundBlurRadius: CGFloat = 36
+    static let gateStateFadeDuration: Double = 0.3
+    static let gateFaceIDSymbolSize: CGFloat = 44
+    static let openingBackground = Color(red: 2.0 / 255, green: 7.0 / 255, blue: 15.0 / 255)
+    static let openingFadeDuration: Double = 0.3
+    static let openingReducedFadeDuration: Double = 0.15
+}
+
 private enum JarvisLockState: Equatable {
     case waiting
     case failed
@@ -319,7 +335,7 @@ private final class JarvisGateModel: ObservableObject {
         openingCap?.cancel()
         let reduceMotion = UIAccessibility.isReduceMotionEnabled
         let baseDuration = reduceMotion
-            ? JarvisDesignTokens.openingReducedFadeDuration : JarvisDesignTokens.openingFadeDuration
+            ? JarvisGateRootMetrics.openingReducedFadeDuration : JarvisGateRootMetrics.openingFadeDuration
         let scale = reduceMotion ? 1 : JarvisSharedThemeProfile.load().motionScale
         let duration = JarvisMotion.duration(baseDuration, profileScale: scale, reduceMotion: false) ?? 0
         JarvisMotion.animate(.easeOut(duration: baseDuration), profileScale: scale,
@@ -492,7 +508,7 @@ struct JarvisGateRootView: View {
     @ViewBuilder
     private var openingColourCover: some View {
         if model.openingState == .visible {
-            JarvisDesignTokens.openingBackground
+            JarvisGateRootMetrics.openingBackground
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
         }
@@ -535,7 +551,7 @@ struct JarvisGateRootView: View {
             // Backgrounds under the gate hold still: nobody can see them.
             .environment(\.jarvisBackgroundPaused, model.shouldCoverContent)
             // Gating applies to the page only; the root drawer and edge strip stay outside it.
-            .blur(radius: model.shouldCoverContent ? JarvisDesignTokens.gateBackgroundBlurRadius : 0)
+            .blur(radius: model.shouldCoverContent ? JarvisGateRootMetrics.gateBackgroundBlurRadius : 0)
             .allowsHitTesting(!model.shouldCoverContent)
             .accessibilityElement(children: .contain)
             .accessibilityHidden(model.shouldCoverContent)
@@ -599,7 +615,7 @@ private struct JarvisGateOverlayView: View {
     @ViewBuilder
     private var base: some View {
         if model.openingState == .visible {
-            JarvisDesignTokens.openingBackground
+            JarvisGateRootMetrics.openingBackground
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
         } else if model.presentation != .unlocked {
@@ -690,7 +706,7 @@ private struct JarvisGateSurface: View {
                     orb
                         .position(
                             x: geometry.size.width / 2,
-                            y: JarvisDesignTokens.gateOrbCenterTop
+                            y: JarvisGateRootMetrics.gateOrbCenterTop
                         )
 
                     Text("Jarvis")
@@ -700,43 +716,43 @@ private struct JarvisGateSurface: View {
                         .position(
                             x: geometry.size.width / 2,
                             y: geometry.safeAreaInsets.top
-                                + JarvisDesignTokens.gateSignInTitleTop
-                                + JarvisDesignTokens.gateSignInTitleHeight / 2
+                                + JarvisGateRootMetrics.gateSignInTitleTop
+                                + JarvisGateRootMetrics.gateSignInTitleHeight / 2
                         )
 
-                    VStack(spacing: JarvisDesignTokens.gateControlSpacing / 2) {
+                    VStack(spacing: JarvisGateRootMetrics.gateControlSpacing / 2) {
                         gateMessage
                         primaryActionButton
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.horizontal, JarvisDesignTokens.gateSignInHorizontalInset)
-                    .padding(.bottom, JarvisDesignTokens.gateSignInBottomInset)
+                    .padding(.horizontal, JarvisGateRootMetrics.gateSignInHorizontalInset)
+                    .padding(.bottom, JarvisGateRootMetrics.gateSignInBottomInset)
                     .frame(maxHeight: .infinity, alignment: .bottom)
                 }
                 .transition(.opacity)
             } else {
-                VStack(spacing: JarvisDesignTokens.gateControlSpacing) {
-                    Spacer(minLength: JarvisDesignTokens.gateControlSpacing)
+                VStack(spacing: JarvisGateRootMetrics.gateControlSpacing) {
+                    Spacer(minLength: JarvisGateRootMetrics.gateControlSpacing)
                     orb
 
                     if isLocked {
                         JarvisIcon(.faceID)
-                            .font(.system(size: JarvisDesignTokens.gateFaceIDSymbolSize, weight: .regular))
+                            .font(.system(size: JarvisGateRootMetrics.gateFaceIDSymbolSize, weight: .regular))
                             .foregroundStyle(JarvisTextTone.primary.style)
                             .accessibilityLabel(language.faceIDLabel)
                     }
 
                     gateMessage
-                    Spacer(minLength: JarvisDesignTokens.gateControlSpacing)
+                    Spacer(minLength: JarvisGateRootMetrics.gateControlSpacing)
                     primaryActionButton
                 }
-                .padding(.horizontal, JarvisDesignTokens.gateContentInset)
-                .padding(.bottom, JarvisDesignTokens.gateContentInset)
+                .padding(.horizontal, JarvisGateRootMetrics.gateContentInset)
+                .padding(.bottom, JarvisGateRootMetrics.gateContentInset)
                 .transition(.opacity)
             }
         }
         .ignoresSafeArea()
-        .jarvisAnimation(.easeInOut(duration: JarvisDesignTokens.gateStateFadeDuration), value: presentation)
+        .jarvisAnimation(.easeInOut(duration: JarvisGateRootMetrics.gateStateFadeDuration), value: presentation)
     }
 
     @ViewBuilder

@@ -3,6 +3,10 @@ import SwiftUI
 import UIKit
 import WebKit
 
+private enum GeneratedHTMLMetrics {
+    static let chatVisualFadeDepth: CGFloat = 14
+}
+
 struct HTMLAppRenderer: View {
     let artifactId: String
     let runtime: WorkspaceRuntime
@@ -36,10 +40,10 @@ struct HTMLAppRenderer: View {
                     .mask {
                         VStack(spacing: 0) {
                             LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                                .frame(height: GeneratedHTMLMetrics.chatVisualFadeDepth)
                             Color.black
                             LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                                .frame(height: JarvisDesignTokens.chatVisualFadeDepth)
+                                .frame(height: GeneratedHTMLMetrics.chatVisualFadeDepth)
                         }
                     }
                 } else if fullScreen {

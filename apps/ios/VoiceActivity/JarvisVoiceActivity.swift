@@ -3,6 +3,13 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
+private enum JarvisVoiceActivityMetrics {
+    static let liveActivityOrbSize: CGFloat = 46
+    static let liveActivityWaveformHeight: CGFloat = 28
+    static let liveActivityInset: CGFloat = 12
+    static let liveActivitySpacing: CGFloat = 8
+}
+
 @main
 struct JarvisVoiceActivityBundle: WidgetBundle {
     var body: some Widget {
@@ -59,7 +66,7 @@ struct JarvisVoiceActivity: Widget {
                             color: context.state.appearance.primaryDarkColor,
                             levels: context.state.waveform,
                             barCount: VoiceWaveform.sampleCount,
-                            height: JarvisDesignTokens.liveActivityWaveformHeight,
+                            height: JarvisVoiceActivityMetrics.liveActivityWaveformHeight,
                             language: context.attributes.appLanguage
                         )
                         HStack(spacing: JarvisDesignTokens.compactSpacing + 4) {
@@ -217,10 +224,10 @@ struct VoiceLockScreenView: View {
     }
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.liveActivitySpacing) {
+        VStack(spacing: JarvisVoiceActivityMetrics.liveActivitySpacing) {
             HStack(spacing: JarvisDesignTokens.rowSpacing) {
                 JarvisOrb(
-                    activity: JarvisOrbActivity(livePhase: state.phase), size: JarvisDesignTokens.liveActivityOrbSize,
+                    activity: JarvisOrbActivity(livePhase: state.phase), size: JarvisVoiceActivityMetrics.liveActivityOrbSize,
                     isStatic: true, palette: state.appearance
                 )
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
@@ -254,7 +261,7 @@ struct VoiceLockScreenView: View {
                 }
                 .frame(height: geometry.size.height)
             }
-            .frame(height: JarvisDesignTokens.liveActivityWaveformHeight)
+            .frame(height: JarvisVoiceActivityMetrics.liveActivityWaveformHeight)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text(.waveform))
 
@@ -263,7 +270,7 @@ struct VoiceLockScreenView: View {
                 VStack(spacing: JarvisDesignTokens.compactSpacing) { controls }
             }
         }
-        .padding(JarvisDesignTokens.liveActivityInset)
+        .padding(JarvisVoiceActivityMetrics.liveActivityInset)
         .font(.subheadline)
         .environment(\.locale, JarvisAppLanguage.default.locale)
     }
