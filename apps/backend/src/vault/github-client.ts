@@ -218,6 +218,14 @@ export function createGitHubVaultClient(options: {
 
     read,
 
+    async readBlob(sha: string, signal: AbortSignal): Promise<string> {
+      if (!/^[\da-f]{40}$/u.test(sha)) throw new Error('Invalid Vault blob identifier');
+      const { response, value } = await request(`/repos/${VAULT_REPOSITORY}/git/blobs/${sha}`, signal);
+      const blob = object(value);
+      if (!response.ok || blob?.sha !== sha || blob.encoding !== 'base64') throw new Error('Could not read the previous Vault revision');
+      return decodeContent(blob.content);
+    },
+
     async history(path: string, limit: number, signal: AbortSignal): Promise<VaultCommit[]> {
       const query = new URLSearchParams({ path, sha: VAULT_BRANCH, per_page: String(limit) });
       const { response, value } = await request(

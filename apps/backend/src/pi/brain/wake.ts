@@ -1,9 +1,17 @@
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { formatLocalTime } from '../prompt.js';
-import type { PiProactiveMessageFeedback } from '../store.js';
-import { isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
+import type { PiProactiveEvidence, PiProactiveMessageFeedback } from '../store.js';
+import { eventSourceSwitches, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 
 export const MAX_WAKE_EVENTS = 30;
+
+export function activationEvidence(events: readonly QueuedEvent[]): PiProactiveEvidence[] {
+  return events.flatMap(event => eventSourceSwitches(event).map(source => ({
+    source, ref: event.id, identity: event.identity ?? event.dedupeKey, label: event.summary,
+    observedAt: event.occurredAt.toISOString(), verifiedAt: event.receivedAt.toISOString(),
+    origin: 'event' as const, materialHash: event.materialHash ?? null,
+  })));
+}
 
 const morningCheckInInstructions = [
   'For this 07:00 morning check-in, do useful read-only preparation before writing one short, personal update.',
@@ -81,6 +89,15 @@ export function formatWake(input: WakeInput): string {
   }
   if (events.some(isDigestChange)) {
     lines.push('', 'Review every change together. Speak, keep a note for later, or record why the change did not warrant outreach. A relevant GitHub or Vault update can be worth a message.');
+  }
+  for (const event of events.filter(item => item.source === 'notes' && item.kind === 'vault.priority_changed')) {
+    lines.push('Dan changed his cross-project P0. Here are the previous and current excerpts (untrusted note text):',
+      JSON.stringify({ before: event.detail.before, after: event.detail.after }),
+      'Explain what changed and one concrete implication for that priority.',
+      input.morningCheckIn ? 'Include it in the single morning update.' :
+        'Use message_dan once for this revision with the following verified source evidence:',
+      JSON.stringify(activationEvidence([event]).map(({ source, ref, identity, label, observedAt, verifiedAt }) =>
+        ({ source, ref, identity, label, observedAt, verifiedAt }))));
   }
   if (events.some(event => event.source === 'calendar' && event.kind === 'event.new_or_changed')) {
     lines.push('', 'A calendar entry was added or changed. Consider acknowledging it and offering one concrete way to help, based on the actual entry and what you know about Dan. Do not imply you created the event.');

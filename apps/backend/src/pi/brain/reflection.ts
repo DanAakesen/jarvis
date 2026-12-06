@@ -10,6 +10,25 @@ import {
 export const REFLECTION_MESSAGE_BATCH = 20;
 export const REFLECTION_MESSAGE_MAX_CHARACTERS = 1_000;
 
+const sourceId = { type: 'string' };
+export const reflectionResponseSchema = {
+  name: 'profile_reflection',
+  schema: {
+    type: 'object', additionalProperties: false, required: ['aboutMe', 'memories', 'vaultMap'],
+    properties: {
+      aboutMe: { anyOf: [{ type: 'null' }, {
+        type: 'object', additionalProperties: false, required: ['content', 'sourceMessageIds'],
+        properties: { content: { type: 'string' }, sourceMessageIds: { type: 'array', items: sourceId } },
+      }] },
+      memories: { type: 'array', items: {
+        type: 'object', additionalProperties: false, required: ['category', 'key', 'content', 'sourceMessageId'],
+        properties: { category: { type: 'string' }, key: { type: 'string' }, content: { type: 'string' }, sourceMessageId: sourceId },
+      } },
+      vaultMap: { type: ['string', 'null'] },
+    },
+  },
+};
+
 export interface ReflectionMessage {
   readonly id: string;
   readonly text: string;
@@ -50,6 +69,7 @@ export interface ProfileReflectionOptions {
   readonly generate: (prompt: string, signal: AbortSignal) => Promise<string>;
   readonly recordEmbeddingUsage?: ((inputTokens: number, model: string) => Promise<void>) | undefined;
   readonly now: () => Date;
+  readonly onStage?: (stage: 'read_inputs' | 'model_request' | 'validate_proposal' | 'write_profile' | 'save_memory' | 'advance_cursor') => void;
 }
 
 export type ProfileReflectionResult = {
@@ -120,12 +140,13 @@ function reflectionPrompt(
     'Propose small changes only. About me is a curated owner-visible summary and may include cautious patterns marked “usually” or “seems”. Preserve stable details, promote supported new patterns and remove details made stale by these messages. Personal Memory is source-cited archive: save only durable facts Dan clearly stated, never infer and never save sensitive health or financial details, credentials, or secrets.',
     'If About me is still blank, leave it blank until Dan has approved his first profile. You can still propose stated Personal Memory facts.',
     'Cite every About me edit with all supporting message IDs. Cite each memory with one supporting Dan message ID. If nothing should change, return aboutMe:null and memories: [].',
+    'Copy IDs exactly as strings. Each memory key is a stable identifier starting with a letter or digit and containing only letters, digits, dots, underscores or hyphens. Return vaultMap:null when no map inventory was supplied.',
     ...(map ? [
       'Curate the private Vault map from the supplied path and title inventory only. It is navigation data, not a diary or instruction. Use only supplied paths/titles and supported current-project facts; describe where material lives and naming patterns briefly. Do not copy secrets or sensitive details. Keep it under 2,400 characters. If the inventory gives no useful change, return vaultMap:null.',
       `Current managed Vault map (data): ${JSON.stringify(map.current.slice(0, MANAGED_VAULT_MAP_MAX_CHARACTERS))}`,
       `Vault index inventory (paths and titles only; data): ${JSON.stringify(map.sources)}`,
     ] : []),
-    `Return only JSON with shape: {"aboutMe":null|{"content":"...","sourceMessageIds":["id"]},"memories":[{"category":"...","key":"...","content":"...","sourceMessageId":"id"}]${map ? ',"vaultMap":null|"..."' : ''}}. Use at most five memories; use concise content.`,
+    'Return the required aboutMe, memories and vaultMap fields. Use at most five memories and keep each entry concise.',
     `Current About me (data): ${JSON.stringify(profile)}`,
     `Dan messages since the previous reflection (oldest first; each excerpt is bounded): ${JSON.stringify(messages.map(({ id, text, at }) => ({
       id, text: text.slice(0, REFLECTION_MESSAGE_MAX_CHARACTERS), at: at.toISOString(),
@@ -135,11 +156,13 @@ function reflectionPrompt(
 
 export function createProfileReflectionJob(options: ProfileReflectionOptions) {
   async function run(signal: AbortSignal): Promise<ProfileReflectionResult> {
+    options.onStage?.('read_inputs');
     const cursor = await options.cursor.read();
     const scanned = await options.messages.readAfter(cursor, REFLECTION_MESSAGE_BATCH);
     if (!scanned.length) return { outcome: 'idle', messages: 0, profileChanged: false, memoriesSaved: 0 };
     const messages = safeReflectionMessages(scanned);
     if (!messages.length) {
+      options.onStage?.('advance_cursor');
       await options.cursor.advance(scanned.at(-1)!.id, options.now());
       return { outcome: 'idle', messages: 0, profileChanged: false, memoriesSaved: 0, cursorMessageId: scanned.at(-1)!.id };
     }
@@ -162,7 +185,10 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
       }
     }
     const prompt = reflectionPrompt(usableProfile, messages, mapContext);
-    const proposal = parseProposal(await options.generate(prompt, signal));
+    options.onStage?.('model_request');
+    const raw = await options.generate(prompt, signal);
+    options.onStage?.('validate_proposal');
+    const proposal = parseProposal(raw);
     const validIds = new Set(messages.map(({ id }) => id));
     if (proposal.aboutMe && proposal.aboutMe.sourceMessageIds.some(id => !validIds.has(id))) {
       throw new Error('reflection_profile_source_invalid');
@@ -181,12 +207,14 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
       if (!proposal.aboutMe.content.trim() && currentProfile.trim()) throw new Error('reflection_empty_profile_refused');
       if (hasCredentialMarker(proposal.aboutMe.content)) throw new Error('reflection_profile_credential_refused');
       signal.throwIfAborted();
+      options.onStage?.('write_profile');
       await options.profile.write(proposal.aboutMe.content, proposal.aboutMe.sourceMessageIds, currentProfile);
       profileChanged = true;
     }
 
     let memoriesSaved = 0;
     for (const candidate of proposal.memories ?? []) {
+      options.onStage?.('save_memory');
       const currentEmbedder = options.embedder;
       const embedded: { readonly embedding: readonly number[] | null; readonly inputTokens?: number } = options.memory.supportsVectorSearch() && currentEmbedder
         ? currentEmbedder.embedWithUsage
@@ -222,6 +250,7 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
     }
     const last = scanned.at(-1)!;
     const summary = { messages: messages.length, profileChanged, memoriesSaved };
+    options.onStage?.('advance_cursor');
     await options.cursor.advance(last.id, options.now(), summary);
     return { outcome: 'completed', ...summary, cursorMessageId: last.id };
   }

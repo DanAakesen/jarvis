@@ -23,6 +23,7 @@ export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'k
   if (event.source === 'location' && event.kind === 'observation.unavailable' &&
       event.detail?.reason === 'location_observation_stale') return 'location_expired_context_only';
   if (isDigestChange(event) && event.source !== 'weather') return undefined;
+  if (event.source === 'notes' && event.kind === 'vault.priority_changed') return undefined;
   if (isGitHubActivity(event)) return 'github_context_only';
   if (event.source === 'notes' || event.source === 'todos' || event.source === 'x') return event.source + '_context_only';
   return event.source === 'weather' ? 'weather_context_only' : undefined;
