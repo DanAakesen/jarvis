@@ -139,7 +139,7 @@ struct JarvisBodyTrendPlot: View {
             }
             if let point = trend.readings.first(where: { $0.id == selectedID }) {
                 RuleMark(x: .value(copy.text(.date), point.date))
-                    .foregroundStyle(Color.secondary.opacity(0.5))
+                    .foregroundStyle(JarvisTextTone.mutedSecondary)
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
         }

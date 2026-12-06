@@ -119,6 +119,9 @@ public struct JarvisSwiftUITheme {
 public enum JarvisTextTone {
     case primary, secondary, tertiary
 
+    /// Secondary text used for low emphasis chart markers, preserving the existing half-opacity treatment.
+    public static var mutedSecondary: Color { Color.secondary.opacity(0.5) }
+
     public var style: HierarchicalShapeStyle {
         switch self {
         case .primary: .primary

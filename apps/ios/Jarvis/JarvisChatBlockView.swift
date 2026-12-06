@@ -565,7 +565,7 @@ private struct ChatBlockChartPanelView: View {
             }
             if let selectedLabel, labels.contains(selectedLabel) {
                 RuleMark(x: .value(chart.xLabel, selectedLabel))
-                    .foregroundStyle(Color.secondary.opacity(0.5))
+                    .foregroundStyle(JarvisTextTone.mutedSecondary)
             }
         }
         .chartXScale(domain: allLabels)
