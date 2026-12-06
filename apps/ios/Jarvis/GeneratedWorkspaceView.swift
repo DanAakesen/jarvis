@@ -8,6 +8,8 @@ private enum GeneratedWorkspaceMetrics {
     static let chartMinimumPointSpacing: CGFloat = 40
     static let chartMaximumWidth: CGFloat = 1_200
     static let timelineMarkerSize: CGFloat = 8
+    static let codeLineNumberWidth: CGFloat = 36
+    static let codeLineVerticalInset: CGFloat = 1
 }
 
 struct GeneratedWorkspaceSheet: View {
@@ -808,13 +810,13 @@ private struct CodeRenderer: View {
                     Text("\(line.number)")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(JarvisTextTone.secondary.style)
-                        .frame(minWidth: 36, alignment: .trailing)
+                        .frame(minWidth: GeneratedWorkspaceMetrics.codeLineNumberWidth, alignment: .trailing)
                     Text(line.text.isEmpty ? " " : line.text)
                         .font(.system(.footnote, design: .monospaced))
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .fixedSize(horizontal: !fitsVoiceWindow, vertical: true)
                 }
-                .padding(.vertical, 1)
+                .padding(.vertical, GeneratedWorkspaceMetrics.codeLineVerticalInset)
                 .background(line.isHighlighted ? Color.primary.opacity(0.1) : .clear)
                 .accessibilityElement(children: .combine)
             }

@@ -4,6 +4,7 @@ import SwiftUI
 private enum JarvisFactoryTaskDetailMetrics {
     /// Stage symbols stay fixed inside their 30 pt status dots.
     static let stageSymbolSize: CGFloat = 12
+    static let stageRailThickness: CGFloat = 3
 }
 
 struct JarvisFactoryTaskDetailView: View {
@@ -123,7 +124,7 @@ struct JarvisFactoryTaskDetailView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
                 .accessibilityLabel("Refresh Factory progress")
                 .disabled(deliveryLoading)
             }
@@ -136,9 +137,11 @@ struct JarvisFactoryTaskDetailView: View {
             GeometryReader { geometry in
                 let count = max(stages.count, 1)
                 let usesLargerLabels = dynamicTypeSize >= .xxxLarge
-                let itemWidth = usesLargerLabels ? 64 : max(44, geometry.size.width / CGFloat(count))
+                let touchTarget = theme.size.touchTarget
+                let itemWidth = usesLargerLabels ? 64 : max(touchTarget, geometry.size.width / CGFloat(count))
                 let labelHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 78 : 30
-                let layoutHeight: CGFloat = 44 + labelHeight + 4
+                let layoutHeight = touchTarget + labelHeight + theme.spacing.xSmall
+                let railThickness = JarvisFactoryTaskDetailMetrics.stageRailThickness
                 ScrollView(.horizontal, showsIndicators: false) {
                     ZStack(alignment: .top) {
                         HStack(spacing: 0) {
@@ -147,11 +150,11 @@ struct JarvisFactoryTaskDetailView: View {
                                     .fill(stages[index + 1].state == "pending"
                                         ? Color.secondary.opacity(0.24)
                                         : JarvisPalette.shared.secondaryColor.opacity(0.75))
-                                    .frame(maxWidth: .infinity, minHeight: 3, maxHeight: 3)
+                                    .frame(height: railThickness).frame(maxWidth: .infinity)
                             }
                         }
                         .padding(.horizontal, itemWidth / 2)
-                        .padding(.top, 21)
+                        .padding(.top, ((touchTarget - railThickness) / 2).rounded())
                         HStack(spacing: 0) {
                             ForEach(stages) { stage in
                                 VStack(spacing: 3) {
@@ -168,7 +171,7 @@ struct JarvisFactoryTaskDetailView: View {
                                         }
                                     }
                                     .buttonStyle(.plain)
-                                    .frame(width: 44, height: 44)
+                                    .frame(width: touchTarget, height: touchTarget)
                                     .accessibilityLabel("\(stage.label), \(stage.state)")
                                     .accessibilityAddTraits(selected?.id == stage.id ? .isSelected : [])
                                     Text(stage.label)
@@ -187,7 +190,7 @@ struct JarvisFactoryTaskDetailView: View {
                 }
                 .scrollDisabled(itemWidth * CGFloat(count) <= geometry.size.width)
             }
-            .frame(height: 44 + (dynamicTypeSize.isAccessibilitySize ? 78 : 30) + 4)
+            .frame(height: theme.size.touchTarget + (dynamicTypeSize.isAccessibilitySize ? 78 : 30) + theme.spacing.xSmall)
             if let selected {
                 factoryProgressDetail(selected)
             }
@@ -214,7 +217,7 @@ struct JarvisFactoryTaskDetailView: View {
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
-        .padding(14)
+        .padding(theme.spacing.medium + theme.spacing.xxSmall)
         .jarvisDashboardSurface()
         .accessibilityIdentifier("factory.progressRail")
     }
@@ -242,7 +245,7 @@ struct JarvisFactoryTaskDetailView: View {
                             Label("#\(pull.number) · \(copy.text(.openPullRequest))", systemImage: "arrow.up.right.square")
                         }
                         .font(.callout.weight(.semibold))
-                        .frame(minHeight: 44)
+                        .frame(minHeight: theme.size.touchTarget)
                     }
                     JarvisLabelledButton(title: "Changes", systemImage: "doc.text.magnifyingglass") {
                         openPullRequestDetails(FactoryPRDetailSheet(view: "diff", title: "Pull request changes"))
@@ -265,7 +268,7 @@ struct JarvisFactoryTaskDetailView: View {
                                 openPullRequestDetails(FactoryPRDetailSheet(view: "log", runId: runId, title: "CI log · \(check.name)"))
                             }
                             .font(.caption.weight(.semibold))
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
                             .contentShape(Rectangle())
                             .disabled(pullRequestLoading)
                         }
@@ -273,7 +276,7 @@ struct JarvisFactoryTaskDetailView: View {
                            let sha = delivery?.pullRequest?.headSha {
                             Button("Rerun") { pendingDeliveryAction = FactoryDeliveryAction(kind: "rerun", headSha: sha, runId: runId) }
                                 .font(.caption.weight(.semibold))
-                                .frame(minWidth: 44, minHeight: 44)
+                                .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
                                 .contentShape(Rectangle())
                                 .disabled(deliveryActionBusy)
                         }
