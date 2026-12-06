@@ -307,6 +307,8 @@ struct JarvisComponentGallery: View {
             }
             Text("Actions: \(sectionActionCount)").accessibilityIdentifier("gallery.section.result")
             JarvisPageLoadingView(title: "Loading", identifier: "gallery.page.loading")
+            JarvisProgressIndicator(title: Text("Loading"), controlSize: .small)
+                .accessibilityIdentifier("gallery.nativeProgress")
         }
     }
 }

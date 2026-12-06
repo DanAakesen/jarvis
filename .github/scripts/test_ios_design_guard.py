@@ -78,10 +78,11 @@ class DesignGuardTests(unittest.TestCase):
             file = root / "apps/ios/Jarvis/Feature.swift"
             file.parent.mkdir(parents=True)
             file.write_text(
-                'ProgressView()\nProgressView("Loading")\nProgressView(value: progress)\nProgressView(\n    value: progress\n)\n',
+                'ProgressView()\nProgressView("Loading")\nProgressView { Text("Loading") }\n'
+                'ProgressView(value: progress)\nProgressView(\n    value: progress\n)\n',
                 encoding="utf-8",
             )
-            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawLoadingIndicator"], 2)
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawLoadingIndicator"], 3)
 
     def test_shared_progress_indicator_owns_native_progress_view(self):
         with tempfile.TemporaryDirectory() as temporary:

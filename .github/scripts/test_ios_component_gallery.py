@@ -9,7 +9,7 @@ GALLERY = ROOT / "apps/ios/Jarvis/JarvisComponentGallery.swift"
 # Shared controls and recipes with visible UI. Internal renderers and style helpers are deliberately excluded.
 VISIBLE_COMPONENTS = (
     "JarvisPageScaffold", "JarvisPageHeadline", "JarvisPageHeroCard", "JarvisHeroHeader",
-    "JarvisSectionHeadline", "JarvisRowGroup", "JarvisPageStatGrid", "JarvisPageLoadingView",
+    "JarvisSectionHeadline", "JarvisRowGroup", "JarvisPageStatGrid", "JarvisPageLoadingView", "JarvisProgressIndicator",
     "JarvisDashboardDisclosure", "JarvisIconButton", "JarvisCheckButton", "JarvisMenuButton",
     "JarvisLabelledButton", "JarvisRowButton", "JarvisEditableRow", "JarvisContentTileButton",
     "JarvisTileButton", "JarvisTabStrip", "JarvisSegmentedBar", "JarvisSearchField",
