@@ -588,4 +588,3 @@ private struct CalendarWeekdaySelector: View {
         .accessibilityElement(children: .contain)
     }
 }
-
