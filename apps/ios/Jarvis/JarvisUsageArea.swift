@@ -63,7 +63,7 @@ struct JarvisUsageArea: View {
                 content
             }
             .padding(.horizontal)
-            .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+            .jarvisPadding(.bottom, .large)
         }
         .refreshable { forceReload = true; reloadToken += 1 }
         .accessibilityIdentifier("usage.scroll")
@@ -85,7 +85,7 @@ struct JarvisUsageArea: View {
     }
 
     @ViewBuilder private var content: some View {
-        VStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
+        JarvisThemeVStack(spacing: .large) {
             overview(summary)
             if let summary, summary.isEmpty {
                 JarvisInsightsCard {

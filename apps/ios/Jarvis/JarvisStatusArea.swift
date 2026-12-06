@@ -23,13 +23,13 @@ struct JarvisStatusArea: View {
     }
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(spacing: .medium) {
             ScrollView {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     content
                 }
                     .padding(.horizontal)
-                    .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+                    .jarvisPadding(.bottom, .large)
             }
             .refreshable { await refresh(force: true) }
             .accessibilityIdentifier("status.scroll")
@@ -83,7 +83,7 @@ struct JarvisStatusArea: View {
     // MARK: Content
 
     @ViewBuilder private var content: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             overview
             if let snapshot = state.snapshot {
                 loaded(snapshot)
@@ -138,7 +138,7 @@ struct JarvisStatusArea: View {
         let mirror = snapshot.vaultMirror ?? JarvisVaultMirror(state: .notSetUp, readReason: "status-missing")
         let issues = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) != nil }
         let otherChecks = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) == nil }
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if state.isPartial, let failure = state.failure {
                 HStack {
                     JarvisInsightsBadge(

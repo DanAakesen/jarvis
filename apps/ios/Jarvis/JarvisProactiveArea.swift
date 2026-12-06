@@ -82,7 +82,7 @@ struct JarvisProactiveArea: View {
     }
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(spacing: .medium) {
             ScrollView {
                 JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     if let notificationItem {
@@ -96,7 +96,7 @@ struct JarvisProactiveArea: View {
                     content
                 }
                     .padding(.horizontal)
-                    .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+                    .jarvisPadding(.bottom, .large)
             }
             .accessibilityIdentifier("proactive.scroll")
         }
@@ -255,7 +255,7 @@ struct JarvisProactiveArea: View {
     // MARK: Content
 
     @ViewBuilder private var content: some View {
-        VStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
+        JarvisThemeVStack(spacing: .large) {
             itemsCard
             if (loadedStatus != nil && statusRefreshFailed) || (itemsLoaded && itemsFailure != nil) {
                 HStack {
@@ -349,7 +349,7 @@ struct JarvisProactiveArea: View {
     }
 
     private func nextCheckCard(_ loaded: JarvisProactiveStatus?) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             JarvisThemeHStack(spacing: .medium) {
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     if let loaded {
