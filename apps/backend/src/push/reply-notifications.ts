@@ -9,12 +9,10 @@ import type { ApprovalNotificationSender } from './approval-notifications.js';
 
 const replyCategory = 'jarvis.reply';
 const redactedReply = 'New reply from Jarvis';
-const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
 const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
-// Node 22 ignores the `ss` locale extension. Suppress breaks at common Danish and English abbreviations.
-const midSentenceAbbreviation = /(?:^|[^\p{L}\p{N}])(?:bl\.a|ca|dr|dvs|f\.eks|kl|mht|mr|mrs|ms|nr|prof)\.$/iu;
 const previewTail = /[ \u200d]+$/u;
 const retryBackoffMs = [1_000, 5_000, 20_000, 60_000] as const;
+const maxApnsPayloadBytes = 4_096;
 export const replyNotificationMaxAttempts = 5;
 
 export interface ReplyNotificationInput {
@@ -63,17 +61,58 @@ export function safeReplyNotificationPreview(text: string): string {
   return !line || shouldRedact(line) ? redactedReply : clipPreview(line, 160);
 }
 
-function firstPreviewSentence(line: string): string {
-  for (const { index, segment } of sentences.segment(line)) {
-    if (!midSentenceAbbreviation.test(segment.trimEnd())) return line.slice(0, index + segment.length).trimEnd();
-  }
-  return line;
+function proactiveAlert(text: string): { title: string; body: string } {
+  const body = text
+    .replace(/\r\n?/gu, '\n')
+    // Keep line breaks for APNs while removing non-display control characters.
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, ' ')
+    .trim();
+  return { title: 'Jarvis', body: !body || shouldRedact(body) ? redactedReply : body };
 }
 
-function proactiveAlert(text: string): { title: string; body: string } {
-  const line = previewLine(text);
-  const sentence = !line || shouldRedact(line) ? redactedReply : firstPreviewSentence(line);
-  return { title: clipPreview(sentence, 60), body: clipPreview(sentence, 180) };
+function replyPayload(input: {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly alert: { readonly title: string; readonly body: string };
+}): Buffer {
+  return Buffer.from(JSON.stringify({
+    aps: {
+      alert: input.alert,
+      category: replyCategory,
+      'thread-id': replyCategory,
+      sound: 'default',
+    },
+    kind: 'reply',
+    sessionID: input.sessionId,
+    messageID: input.messageId,
+  }));
+}
+
+function boundedProactivePayload(input: {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly alert: { readonly title: string; readonly body: string };
+}): Buffer {
+  const fullPayload = replyPayload(input);
+  if (fullPayload.length <= maxApnsPayloadBytes) return fullPayload;
+
+  const bodyParts = Array.from(graphemes.segment(input.alert.body), ({ segment }) => segment);
+  let low = 0;
+  let high = bodyParts.length;
+  let best = replyPayload({ ...input, alert: { ...input.alert, body: '…' } });
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const body = `${bodyParts.slice(0, middle).join('').replace(previewTail, '')}…`;
+    const candidate = replyPayload({ ...input, alert: { ...input.alert, body } });
+    if (candidate.length <= maxApnsPayloadBytes) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return best;
 }
 
 export function serializeReplyNotificationEvidence(
@@ -99,20 +138,17 @@ export function replyNotificationPayload(
   if (!validId(input.sessionId) || !validId(input.messageId) || !preview.trim() || [...preview].length > 160) {
     throw new TypeError('Invalid reply notification');
   }
+  if (input.proactiveText) {
+    return boundedProactivePayload({
+      sessionId: input.sessionId,
+      messageId: input.messageId,
+      alert: proactiveAlert(input.proactiveText),
+    });
+  }
   const alert = input.subscriptionSummary
     ? { title: 'Azure subscription', body: safeReplyNotificationPreview(input.subscriptionSummary) }
-    : input.proactiveText ? proactiveAlert(input.proactiveText) : { title: 'Jarvis', body: preview };
-  return Buffer.from(JSON.stringify({
-    aps: {
-      alert,
-      category: replyCategory,
-      'thread-id': replyCategory,
-      sound: 'default',
-    },
-    kind: 'reply',
-    sessionID: input.sessionId,
-    messageID: input.messageId,
-  }));
+    : { title: 'Jarvis', body: preview };
+  return replyPayload({ sessionId: input.sessionId, messageId: input.messageId, alert });
 }
 
 function validId(value: string): boolean {

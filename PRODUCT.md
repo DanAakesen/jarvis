@@ -84,6 +84,8 @@ Manage People and topics on X from Proactive on iPhone. Each person needs a hand
 
 Say why a signal needs attention now and open the exact message with its evidence. Vault notes, tasks, GitHub, workout and nutrition changes are collected for a bounded digest. Calendar and mail changes retain their individual triggers. X posts retain their watchlist delivery and are recorded as seen for the digest. Weather never triggers a review. Reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. On iPhone, the default-off **Proactive suggestions** switch belongs only in Settings. About me holds standing interests and what to watch. Advanced holds the review routine and Vault `p0.md` holds current focus. Show whether the latest digest sent an update, stayed quiet or could not deliver. For ordinary Background PI wakes, show whether outreach was sent, left quiet or held, with only a verified hold reason. Notes, tasks, configured X and reversible **Show me fewer like this** feedback also inform PI after wake admission. Report ran, skipped or failed.
 
+When a proactive message is saved to Chat and sent through APNs, show its complete persisted text in the notification body within APNs's 4,096-byte payload limit. Keep the notification title short and distinct; ordinary Chat reply notifications keep their existing preview policy.
+
 ### Memory vs Vault Knowledge
 
 | Layer | Source and contract |

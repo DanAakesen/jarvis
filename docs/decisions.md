@@ -4,6 +4,7 @@
 
 | Date | Decision |
 | --- | --- |
+| 2026-12-06 — proactive APNs reply text | Use `Jarvis` as the concise title and the full persisted PI message as the alert body, preserving multiline text and truncating only at the serialized 4,096-byte APNs limit. Keep ordinary Chat reply previews unchanged. Reuse the existing outbox identity and retry path. |
 | 2026-12-06 — PI wake continuation budget | Before each additional background Responses request, top up the existing SQL batch reservation with completed-round estimated cost plus one request allowance. Reuse its run ID and daily-turn slot. Stop on a cap denial or Copenhagen month rollover. The Jarvis cap governs its estimated-cost ledger; it cannot guarantee Azure's eventual bill equals that estimate. |
 | 2026-12-06 — [#2185](https://github.com/DanAakesen/jarvis/issues/2185) | The change digest supersedes the November 26–27 rule that GitHub and Vault activity only provide context. Use the existing SQL queue and budget for new digest windows. Weather still provides context. The 07:00 Copenhagen run sends one short personal Chat update through the existing notification outbox. |
 | 2026-12-06 — [#2185](https://github.com/DanAakesen/jarvis/issues/2185) | Proactive status distinguishes ordinary Background PI outreach as sent, quiet or held. Persist only bounded outcomes in existing queue/run receipts; expose a hold reason only from the fixed reason set. A saved 07:00 Chat message takes precedence over a held tool attempt. |
