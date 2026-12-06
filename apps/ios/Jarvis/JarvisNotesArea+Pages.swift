@@ -236,7 +236,7 @@ extension JarvisNotesArea {
                 Spacer(minLength: 0)
             }
             .jarvisPadding(.horizontal, .listRowVertical)
-            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical - 2)
+            .jarvisPadding(.vertical, .small)
             .frame(minHeight: 44)
         }
     }
@@ -460,7 +460,7 @@ extension JarvisNotesArea {
                                         .foregroundStyle(Color.secondary.opacity(0.7)).accessibilityHidden(true)
                                 }
                                 .jarvisPadding(.horizontal, .large)
-                                .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical - 2)
+                                .jarvisPadding(.vertical, .small)
                                 .overlay(alignment: .bottom) { rowDivider(isLast) }
                             }
                             .disabled(openingNotePaths.contains(node.path))

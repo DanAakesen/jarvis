@@ -6,6 +6,7 @@ import SwiftUI
 /// retry, refresh or a new period.
 /// HIG: Charting data, Segmented controls, Layout, Accessibility. API: Charts (BarMark, chartXSelection), Picker.
 struct JarvisUsageArea: View {
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     let client: JarvisUsageClient?
@@ -45,7 +46,7 @@ struct JarvisUsageArea: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+            LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                 if refreshFailedWithCache, summary != nil {
                     HStack {
                         Text(text(.refreshFailedShowingSaved))
@@ -387,8 +388,8 @@ struct JarvisUsageArea: View {
             selectedSliceID = selectedSliceID == slice.id ? nil : slice.id
         } label: {
             let layout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall))
-                : AnyLayout(HStackLayout(spacing: JarvisSwiftUITheme.baseline.spacing.small))
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xSmall))
+                : AnyLayout(HStackLayout(spacing: theme.spacing.small))
             VStack(alignment: .leading, spacing: 4) {
                 layout {
                     JarvisThemeHStack(spacing: .small) {

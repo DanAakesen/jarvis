@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Session totals and steps for the selected range, with details available on demand.
 struct JarvisTodayActivityCard: View {
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var model: JarvisTodayModel
@@ -64,8 +65,8 @@ struct JarvisTodayActivityCard: View {
                 }
             }
         }
-        .padding([.horizontal, .top], JarvisSwiftUITheme.baseline.spacing.large)
-        .padding(.bottom, showAll ? JarvisSwiftUITheme.baseline.spacing.large : JarvisSwiftUITheme.baseline.spacing.xSmall)
+        .jarvisPadding([.horizontal, .top], .large)
+        .padding(.bottom, showAll ? theme.spacing.large : theme.spacing.xSmall)
         .frame(maxWidth: .infinity, alignment: .leading)
         .jarvisDashboardSurface().environment(\.jarvisCardRole, "activity")
         .accessibilityElement(children: .contain)
@@ -157,7 +158,7 @@ struct JarvisTodayActivityCard: View {
                 .lineLimit(isLargeText ? nil : 1)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, isLargeText ? JarvisSwiftUITheme.baseline.spacing.small : 0)
+        .padding(.vertical, isLargeText ? theme.spacing.small : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)

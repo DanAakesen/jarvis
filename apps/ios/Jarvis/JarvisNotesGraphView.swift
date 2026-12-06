@@ -355,7 +355,7 @@ struct JarvisNotesGraphView: View {
                 taskLabel(summary)
             }
             .jarvisPadding(.horizontal, .large)
-            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical - 2)
+            .jarvisPadding(.vertical, .small)
         }
         .jarvisRowSurface(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
         .accessibilityElement(children: .combine)

@@ -4,6 +4,7 @@ import SwiftUI
 
 /// Shared task anatomy, inside a native List so swipe completion remains available.
 struct JarvisTaskListRow: View {
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 20
     @ScaledMetric(relativeTo: .subheadline) private var maximumDueWidth: CGFloat = 120
@@ -71,8 +72,8 @@ struct JarvisTaskListRow: View {
                 Image(systemName: "checklist")
                     .font(.system(size: iconSize, weight: .regular))
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                    .frame(width: iconSize + JarvisSwiftUITheme.baseline.spacing.xSmall,
-                           height: iconSize + JarvisSwiftUITheme.baseline.spacing.xSmall)
+                    .frame(width: iconSize + theme.spacing.xSmall,
+                           height: iconSize + theme.spacing.xSmall)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     title
@@ -82,7 +83,7 @@ struct JarvisTaskListRow: View {
                     } else {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             metadata
-                            Spacer(minLength: JarvisSwiftUITheme.baseline.spacing.small)
+                            Spacer(minLength: theme.spacing.small)
                             dueLabel
                                 .frame(maxWidth: maximumDueWidth, alignment: .trailing)
                                 .fixedSize(horizontal: false, vertical: true)
