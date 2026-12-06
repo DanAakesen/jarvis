@@ -220,6 +220,8 @@ private struct JarvisSwipeRow: ViewModifier {
             }
             .fixedSize(horizontal: true, vertical: false)
             .frame(width: width, alignment: side)
+            // The background cutout follows the row height even when the controls are shorter.
+            .frame(maxHeight: .infinity)
             .clipped()
             .anchorPreference(key: JarvisSwipeTrayBounds.self, value: .bounds) { [$0] }
             .allowsHitTesting(interactive)
