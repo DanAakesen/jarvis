@@ -517,27 +517,35 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     }
 }
 
-/// Shared native sheet presentation chrome. Detents remain an explicit choice at the caller so fit-to-content
-/// editors and full-screen readers keep their existing sizing; the material, grabber and selected detents do not drift.
+/// Shared native sheet presentation chrome. Apply explicit sizing only for sheets that supply detents.
 private struct JarvisSheetChrome: ViewModifier {
-    let detents: Set<PresentationDetent>
+    let detents: Set<PresentationDetent>?
     let dragIndicator: Visibility?
 
-    @ViewBuilder func body(content: Content) -> some View {
-        if let dragIndicator {
+    func body(content: Content) -> some View {
+        sized(content)
+            .presentationBackground { JarvisScreenBackground() }
+    }
+
+    @ViewBuilder private func sized(_ content: Content) -> some View {
+        if let detents, let dragIndicator {
             content
                 .presentationDetents(detents)
                 .presentationDragIndicator(dragIndicator)
-                .presentationBackground { JarvisScreenBackground() }
+        } else if let detents {
+            content.presentationDetents(detents)
         } else {
             content
-                .presentationDetents(detents)
-                .presentationBackground { JarvisScreenBackground() }
         }
     }
 }
 
 extension View {
+    /// Apply the app-owned sheet surface with the system's default presentation sizing.
+    func jarvisSheetChrome() -> some View {
+        modifier(JarvisSheetChrome(detents: nil, dragIndicator: nil))
+    }
+
     /// Apply the app-owned sheet surface and native sizing controls at the sheet root.
     func jarvisSheetChrome(detents: Set<PresentationDetent>, dragIndicator: Visibility? = nil) -> some View {
         modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator))

@@ -414,6 +414,6 @@ extension View {
             }
             .toolbarBackground(transparentNavigationBar ? .hidden : .automatic, for: .navigationBar)
             .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
-            .presentationBackground { JarvisScreenBackground() }
+            .jarvisSheetChrome()
     }
 }
