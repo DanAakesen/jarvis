@@ -8,7 +8,7 @@ import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  isQuietHour, latestSlotAtOrBefore, localSlotInstant, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -65,6 +65,12 @@ export interface BrainOptions {
   readonly readDigestLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
   readonly readDigestRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
   readonly readOwnerContext?: () => Promise<string>;
+  readonly runReflection?: (context: {
+    at: Date;
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>;
+    slots: PiBackgroundSlotService;
+    signal: AbortSignal;
+  }) => Promise<'done' | 'idle' | 'deferred' | 'failed'>;
   readonly owner: string;
   readonly timeZone: string;
   readonly now: () => Date;
@@ -118,6 +124,9 @@ export function createBrain(options: BrainOptions) {
   let lastTick: BrainTickRecord | null = null;
   let running: Promise<BrainTick> | undefined;
   let scheduledActive = false;
+  let reflectionRetryAfter = 0;
+  const reflectionDue = (at: Date) => Boolean(options.runReflection) &&
+    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00' && !isQuietHour(at);
   const slots = options.slots ?? createPiBackgroundSlotService({ queue, proactive: options.proactive, now });
   const pendingLogs: DecisionRecord[] = [];
   const notified = new Set<string>();
@@ -298,6 +307,8 @@ export function createBrain(options: BrainOptions) {
 
   async function runTick(signal: AbortSignal): Promise<RanTick> {
     const current = now();
+    const reflectionReady = reflectionDue(current);
+    if (reflectionReady) reflectionRetryAfter = current.getTime() + MIN_WAKE_GAP_MS;
     const result = (outcome: BrainTickOutcome, claimed = 0, runId?: string): RanTick => ({ outcome, claimed, runId });
     await flushLogs(signal);
     const state = await options.piStore.readBrainSwitch(options.owner, signal);
@@ -315,7 +326,12 @@ export function createBrain(options: BrainOptions) {
       }
     }
     const extraNow = extraDue !== null && extraDue <= current;
-    if (!queueDue && !extraNow) return result('empty');
+    if (!queueDue && !extraNow) {
+      if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result('empty');
+      const reflection = await options.runReflection({ at: current, settings, slots, signal });
+      if (reflection !== 'deferred') reflectionRetryAfter = nextCopenhagenDayStart(current).getTime();
+      return result(reflection === 'done' ? 'reflected' : reflection === 'failed' ? 'failed' : 'empty');
+    }
     const slotStatus = await slots.status();
     const persistedLastWakeAt = slotStatus.lastAt === null ? 0 : Date.parse(slotStatus.lastAt);
     lastWakeAt = Math.max(lastWakeAt, persistedLastWakeAt);
@@ -698,8 +714,11 @@ export function createBrain(options: BrainOptions) {
     tick(signal: AbortSignal): Promise<BrainTick> {
       if (scheduledActive) return Promise.resolve({ outcome: 'active_activation', claimed: 0 });
       if (running) return running;
-      if (nextWorkAt === null || nextWorkAt > now()) return Promise.resolve({ outcome: 'idle', claimed: 0 });
-      nextWorkAt = null;
+      const current = now();
+      if ((nextWorkAt === null || nextWorkAt > current) && !reflectionDue(current)) {
+        return Promise.resolve({ outcome: 'idle', claimed: 0 });
+      }
+      if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
       running = runTick(signal).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
         if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced'].includes(tick.outcome)) {

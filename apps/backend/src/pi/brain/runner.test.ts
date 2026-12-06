@@ -34,6 +34,7 @@ function setup(options: {
   readWakeSources?: BrainOptions['readWakeSources'];
   readDigestLooseEnds?: BrainOptions['readDigestLooseEnds'];
   readOwnerContext?: BrainOptions['readOwnerContext'];
+  runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
@@ -52,6 +53,7 @@ function setup(options: {
     queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
+    ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
     ...(options.readDigestLooseEnds ? { readDigestLooseEnds: options.readDigestLooseEnds } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
@@ -77,6 +79,39 @@ const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00
 });
 
 describe('the brain loop: exact mechanics around the model\'s decision', () => {
+  it('runs isolated evening reflection in Copenhagen time and retries only a deferral', async () => {
+    const runReflection = vi.fn<NonNullable<BrainOptions['runReflection']>>()
+      .mockResolvedValueOnce('deferred')
+      .mockResolvedValue('done');
+    const t = setup({ start: '2026-11-16T19:59:59Z', runReflection });
+    expect((await t.tick()).outcome).toBe('idle');
+    t.advance(1000);
+    expect((await t.tick()).outcome).toBe('empty');
+    expect(runReflection).toHaveBeenCalledTimes(1);
+    t.advance(MIN_WAKE_GAP_MS - 1);
+    expect((await t.tick()).outcome).toBe('idle');
+    t.advance(1);
+    expect((await t.tick()).outcome).toBe('reflected');
+    t.advance(MIN_WAKE_GAP_MS);
+    expect((await t.tick()).outcome).toBe('idle');
+    expect(runReflection).toHaveBeenCalledTimes(2);
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(t.pushes).toHaveLength(0);
+  });
+
+  it('holds reflection when background PI, its Memory source, or scheduled delivery is disabled', async () => {
+    const runReflection = vi.fn<NonNullable<BrainOptions['runReflection']>>().mockResolvedValue('done');
+    const start = '2026-11-16T20:00:00Z';
+    expect((await setup({ start, enabled: false, runReflection }).tick()).outcome).toBe('off');
+    expect((await setup({ start, paused: true, runReflection }).tick()).outcome).toBe('paused');
+    const t = setup({ start, runReflection });
+    await t.ready;
+    const { sources } = await t.proactive.settings.read();
+    await t.proactive.settings.patch({ sources: { ...sources, memory: false } });
+    expect((await t.tick()).outcome).toBe('empty');
+    expect(runReflection).not.toHaveBeenCalled();
+  });
+
   it('coalesces Vault and GitHub changes into one digest and defers overflow to the next window', async () => {
     const looseEnds = vi.fn(async () => ['Open Loose Ends: verify the delivery plan.']);
     const t = setup({ start: '2026-11-16T08:30:00Z', readDigestLooseEnds: looseEnds });
