@@ -29,9 +29,7 @@ struct WorkspacesView: View {
 
     var body: some View {
         results
-        .jarvisPageHeader { JarvisPageHeader(title: text(.title), language: language) }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
+        .jarvisPageChrome(title: text(.title), language: language) { EmptyView() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             searchField
                 .padding(.top, JarvisDesignTokens.contentSpacing / 2)

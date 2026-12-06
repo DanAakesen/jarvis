@@ -76,6 +76,21 @@ extension View {
         modifier(JarvisPageHeaderModifier(header: header()))
     }
 
+    /// The common top-level page chrome. Apply before footer insets so the screen keeps ownership of footer order.
+    func jarvisPageChrome<Actions: View>(
+        title: String?,
+        language: JarvisAppLanguage,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        jarvisPageHeader {
+            if let title {
+                JarvisPageHeader(title: title, language: language) { actions() }
+            }
+        }
+        .jarvisPageBackground()
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
     /// Floating controls inset the scroll content without clipping it at the footer boundary.
     func jarvisPageFooter<Footer: View>(@ViewBuilder _ footer: () -> Footer) -> some View {
         self.safeAreaInset(edge: .bottom, spacing: 0, content: footer)
@@ -417,13 +432,7 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
             .padding(.top, title == nil ? theme.spacing.medium : 0)
             .padding(.bottom, theme.spacing.medium)
         }
-        .jarvisPageHeader {
-            if let title {
-                JarvisPageHeader(title: title, language: language) { actions }
-            }
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
+        .jarvisPageChrome(title: title, language: language) { actions }
     }
 }
 
@@ -471,11 +480,7 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
                 scrollView
             }
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(title: title, language: language) { actions }
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
+        .jarvisPageChrome(title: title, language: language) { actions }
     }
 }
 

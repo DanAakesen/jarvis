@@ -8,7 +8,7 @@ Use Watch Up Next for depth. iPhone cards use the shared 16 pt baseline insets, 
 
 Use the shared swipe row for iPhone row actions. A horizontal drag slides the row aside and reveals individually spaced glass icon buttons with labels underneath. Tap a button to act. A reverse swipe or a tap on the exposed row closes the actions. Keep VoiceOver actions available and vertical scrolling responsive.
 
-Status, Usage and Proactive use `JarvisScrollPageScaffold` for the shared floating title, safe-area inset, page background and navigation-bar treatment. Each screen keeps its own scroll content, refresh action, selected state and navigation destinations. Preserve this division when adding pages; list and form page variants remain open U3 work.
+`JarvisPageScaffold` and `JarvisScrollPageScaffold` share `jarvisPageChrome` for the floating title, safe-area inset, page background and navigation-bar treatment. Status, Usage and Proactive use the scroll recipe; Workspaces uses the same chrome and keeps its search footer as the next safe-area inset. Each screen keeps its own content, refresh action, selected state and navigation destinations. Preserve this division when adding pages; list and form page variants remain open U3 work.
 
 Sheets with explicit detents use `jarvisSheetChrome` for the shared background, grabber and sizing modifier. Keep the detent set at the callsite for full, medium and fit-to-content variants; keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action.
 
