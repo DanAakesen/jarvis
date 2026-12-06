@@ -1298,6 +1298,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let clientItems = 0;
     let nativeCalls = 0;
     let memoryRecall: { count: number; status: string } | undefined;
+    let contextAttachmentEvaluated = false;
+    let contextResent = false;
+    let conversationPrefix: string | undefined;
     try {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
@@ -1330,6 +1333,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       turn = responseTurn(grant, deadlineAt, input.requestId);
       const activationContext = [context, activation.context].filter(Boolean).join('\n\n');
       const activationHash = contextHash(activationContext);
+      contextAttachmentEvaluated = true;
+      contextResent = activationContext.trim().length > 0 && stored?.contextHash !== activationHash;
+      conversationPrefix = contextHash(conversationId).slice(0, 8);
       const overview = overviewFor(conversationId);
       let overviewSent = overview?.sent;
       if (overview) notes.push(overview.text);
@@ -1441,6 +1447,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         estimated: usage === undefined && billed !== undefined, costDkk: billed ? piCostDkk(billed) : 0,
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
+        ...(contextAttachmentEvaluated ? { contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
         ...(memoryRecall ? { memoryRecall } : {}),
         personalContextTools: (grant?.results ?? [])
           .filter(result => ['memory_search', 'vault_search', 'vault_read', 'conversation_search'].includes(result.tool)),

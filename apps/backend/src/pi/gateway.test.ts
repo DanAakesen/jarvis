@@ -105,10 +105,11 @@ describe('PI gateway', () => {
   });
 
   it('streams one long conversation, sends the persona once, and records tokens and DKK per turn', async () => {
+    const logs: Array<[string, Record<string, unknown>]> = [];
     const { run, calls, store, usage, registry, conversations } = setup([
       () => sse(delta('Hello'), delta(' Dan'), completed(11_000, 9_000, 20)),
       () => sse(delta('Again'), completed(11_100, 11_000, 10)),
-    ]);
+    ], { log: (event, fields) => { logs.push([event, fields]); } });
     expect(await run('hi')).toEqual(['Hello', ' Dan']);
     await run('more');
     expect(conversations()).toBe(1);
@@ -121,12 +122,27 @@ describe('PI gateway', () => {
     expect(first).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]\nCONTEXT BLOCK\n\n\[For this request,[^\]]+\]\n\nhi$/u);
     expect(second).not.toContain('CONTEXT BLOCK');
     expect(second).toContain('conversation_search');
+    const turnLogs = logs.filter(([event]) => event === 'pi.turn').map(([, fields]) => fields);
+    expect(turnLogs.map(({ contextResent }) => contextResent)).toEqual([true, false]);
+    expect(turnLogs[0]!.sessionPrefix).toMatch(/^[a-f0-9]{8}$/u);
+    expect(turnLogs[1]!.sessionPrefix).toBe(turnLogs[0]!.sessionPrefix);
+    expect(JSON.stringify(turnLogs)).not.toContain('CONTEXT BLOCK');
     expect(store.turns.map(turn => [turn.kind, turn.outcome, turn.inputTokens, turn.cachedTokens, turn.outputTokens])).toEqual([
       ['chat', 'ok', 11_000, 9_000, 20], ['chat', 'ok', 11_100, 11_000, 10],
     ]);
     expect(store.turns[0]!.costDkk).toBe(0.01713);
     expect(usage[0]).toMatchObject({ model: 'gpt-6.1-terra', inputTokens: 11_000, outputTokens: 20 });
     expect(registry.size).toBe(0);
+  });
+
+  it('does not count an empty context attachment as a resend', async () => {
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    const { run } = setup([() => sse(delta('ok'), completed(1, 0, 1))], {
+      context: async () => '',
+      log: (event, fields) => { logs.push([event, fields]); },
+    });
+    await run('hi');
+    expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({ contextResent: false, sessionPrefix: expect.stringMatching(/^[a-f0-9]{8}$/u) });
   });
 
   it('charges a 95% cache hit turn at the Azure cache-read rate in the monthly ledger', async () => {
