@@ -224,8 +224,7 @@ struct JarvisFactoryArea: View {
                         refreshVersion += 1
                     }
                 )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
             }
         }
         .navigationDestination(isPresented: $taskPresented) {

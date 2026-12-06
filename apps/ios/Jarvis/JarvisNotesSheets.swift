@@ -106,8 +106,7 @@ struct JarvisFolderChooserSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
         .alert(copy.newFolderTitle, isPresented: $newFolderPresented) {
             TextField(copy.folderName, text: $newFolderName)
             Button(copy.create) { stageFolder() }
@@ -257,8 +256,7 @@ struct JarvisNewFolderSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .sheet(isPresented: $chooserPresented) {
             JarvisFolderChooserSheet(client: client, copy: copy, initial: parent, stagedFolders: $staged) {
                 parent = $0
@@ -347,8 +345,7 @@ struct JarvisReorderSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("\(identifierPrefix).sheet")
     }
 

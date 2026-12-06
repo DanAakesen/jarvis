@@ -248,13 +248,11 @@ struct JarvisChatScreen: View {
                     pendingActivityTaskID = taskID
                     presentedSheet = nil
                 }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
                     .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
             case .runtimeTest:
                 JarvisRuntimeTestSheet(client: runtimeTestClient, appLanguage: appLanguage, fixtureMode: model.fixtureMode)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
+                    .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
                     .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
             case .camera:
                 // Always built, so the shutter and lens buttons exist even without a capture device.
@@ -269,8 +267,7 @@ struct JarvisChatScreen: View {
                     onCapture: captureCameraPhoto,
                     onCancel: cancelCameraPhoto
                 )
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+                .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
                 .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
             }
         }
@@ -380,21 +377,27 @@ struct JarvisChatScreen: View {
     @ViewBuilder
     private var conversation: some View {
         if model.isLoading && model.messages.isEmpty {
-            JarvisLoadingView(title: "Loading")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            JarvisStateView(
+                title: "Loading",
+                isLoading: true,
+                loadingTitleInside: true,
+                fillsAvailableHeight: true,
+                identifier: "chat.history.loading"
+            )
         } else if let error = model.historyError, model.messages.isEmpty {
-            ContentUnavailableView {
-                Label("Chat unavailable", systemImage: "wifi.slash")
-            } description: {
-                Text(error)
-            } actions: {
-                JarvisLabelledButton(
+            JarvisStateView(
+                title: "Chat unavailable",
+                detail: error,
+                systemImage: "wifi.slash",
+                fillsAvailableHeight: true,
+                identifier: "chat.history.error",
+                action: AnyView(JarvisLabelledButton(
                     title: "Retry",
                     isDisabled: model.fixtureMode,
                     hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
                 ) { Task { await model.retryHistory() } }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                )
+            )
         } else {
             ScrollViewReader { proxy in
                 ScrollView {

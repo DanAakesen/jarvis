@@ -141,30 +141,74 @@ struct JarvisInsightsStateView: View {
         return false
     }
 
+    private var isLoading: Bool {
+        if case .loading = kind { return true }
+        return false
+    }
+
+    var body: some View {
+        JarvisStateView(
+            title: title,
+            systemImage: systemImage,
+            isLoading: isLoading,
+            identifier: identifier,
+            action: canRetry ? AnyView(JarvisIconButton(
+                title: jarvisInsightsText(.retry, language),
+                systemImage: "arrow.clockwise",
+                identifier: "\(identifier).retry",
+                action: retry ?? {}
+            )) : nil
+        )
+    }
+}
+
+/// Shared loading, empty and failure anatomy for screen and sheet content. Callers supply truthful state text and
+/// keep their own retry or navigation decisions; this view owns the common icon, label and action arrangement.
+struct JarvisStateView: View {
+    let title: String
+    var detail: String? = nil
+    var systemImage: String? = nil
+    var action: AnyView? = nil
+    var isLoading = false
+    var loadingSize: JarvisLoadingView.Size = .area
+    /// Some existing sheets place their caption inside the compact shared loader.
+    var loadingTitleInside = false
+    var fillsAvailableHeight = false
+    var identifier: String
+
     var body: some View {
         VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-            if case .loading = kind {
-                JarvisLoadingView().accessibilityHidden(true)
+            if isLoading {
+                JarvisLoadingView(title: loadingTitleInside ? title : nil, size: loadingSize)
+                    .accessibilityHidden(!loadingTitleInside)
+                if !loadingTitleInside {
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
-                Image(systemName: systemImage)
-                    .font(.title2)
-                    .foregroundStyle(JarvisDesignTokens.secondaryAccent)
-                    .accessibilityHidden(true)
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.title2)
+                        .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text(title)
-                .font(.subheadline.weight(.medium))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-            if canRetry, let retry {
-                JarvisIconButton(
-                    title: jarvisInsightsText(.retry, language),
-                    systemImage: "arrow.clockwise",
-                    identifier: "\(identifier).retry",
-                    action: retry
-                )
+            if let detail {
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            if let action { action }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: fillsAvailableHeight ? .infinity : nil)
         .padding(JarvisDesignTokens.healthSectionSpacing)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)

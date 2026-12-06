@@ -118,7 +118,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                 JarvisManualMealSheet(client: client, pending: $pendingMeal) { meal in
                     mealReceipt = meal
                     await onMealSaved()
-                }.presentationDetents([.medium, .large])
+                }.jarvisSheetChrome(detents: [.medium, .large])
             }
         }
         .fullScreenCover(isPresented: $showingCamera, onDismiss: {

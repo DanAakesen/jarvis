@@ -544,8 +544,7 @@ struct JarvisNoteConflictSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents(reviewing ? [.large] : [.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: reviewing ? [.large] : [.medium, .large], dragIndicator: .visible)
         .interactiveDismissDisabled()
         .accessibilityIdentifier("editor.conflict")
         .confirmationDialog(copy[.overwriteTitle], isPresented: $confirmOverwrite, titleVisibility: .visible) {

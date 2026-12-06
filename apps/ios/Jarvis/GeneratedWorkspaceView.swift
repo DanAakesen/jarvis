@@ -44,9 +44,7 @@ struct GeneratedWorkspaceSheet: View {
                 .sharedBackgroundVisibility(.hidden)
             }
         }
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground { JarvisScreenBackground() }
+        .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
         .environment(\.locale, language.locale)
     }
 

@@ -134,8 +134,7 @@ struct JarvisTodayGymSheet: View {
                 )
             }
         }
-        .presentationDetents([.height(formHeight > 0 ? formHeight + 66 + (statusMessage == nil ? 0 : 48) : 390), .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.height(formHeight > 0 ? formHeight + 66 + (statusMessage == nil ? 0 : 48) : 390), .large], dragIndicator: .visible)
         .accessibilityIdentifier("\(prefix).sheet")
         .interactiveDismissDisabled(status == .saving)
         .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.filterAnimationDuration), value: status)

@@ -375,8 +375,7 @@ struct JarvisConnectionsSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("connections.sheet")
     }
 }

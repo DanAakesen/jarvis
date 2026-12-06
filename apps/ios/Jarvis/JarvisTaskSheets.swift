@@ -285,8 +285,7 @@ struct JarvisTaskDetailSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .interactiveDismissDisabled(busy || dirty)
         .accessibilityIdentifier("task.detail")
         .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
@@ -525,7 +524,7 @@ struct JarvisTaskEditorSheet: View {
             ) { EmptyView() }
         }
         .jarvisAmbientBackground()
-        .presentationDetents([.large])
+        .jarvisSheetChrome(detents: [.large])
         .interactiveDismissDisabled(isDirty || saving)
         .confirmationDialog(copy.discardTitle, isPresented: $discardPresented, titleVisibility: .visible) {
             Button(copy.discard, role: .destructive) { dismiss() }
@@ -657,8 +656,7 @@ struct JarvisTaskScheduleSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
         .accessibilityIdentifier("schedule.sheet")
     }
 }
@@ -702,8 +700,7 @@ struct JarvisTaskOptionsSheet: View {
         }
         .padding(JarvisDesignTokens.notesHorizontalInset)
         .jarvisAmbientBackground()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("options.sheet")
     }
 }

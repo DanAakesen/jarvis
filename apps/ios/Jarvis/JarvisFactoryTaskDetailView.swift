@@ -57,8 +57,7 @@ struct JarvisFactoryTaskDetailView: View {
             JarvisFactorySteerSheet(copy: copy) { message in
                 await sendSteering(message)
             }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         }
         .sheet(isPresented: $historyPresented) {
             timelineHistory
@@ -1117,16 +1116,22 @@ private struct FactoryPullRequestDetailSheet: View {
         NavigationStack {
             Group {
                 if isLoading {
-                    JarvisLoadingView(title: "Loading pull request details…", size: .inline)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    JarvisStateView(
+                        title: "Loading pull request details…",
+                        isLoading: true,
+                        loadingSize: .inline,
+                        loadingTitleInside: true,
+                        fillsAvailableHeight: true,
+                        identifier: "factory.pullRequest.loading"
+                    )
                 } else if failed {
-                    ContentUnavailableView {
-                        Label("Details unavailable", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text("Check the connection and try again.")
-                    } actions: {
-                        Button("Retry", action: retry).buttonStyle(.borderedProminent)
-                    }
+                    JarvisStateView(
+                        title: "Details unavailable",
+                        detail: "Check the connection and try again.",
+                        systemImage: "exclamationmark.triangle",
+                        identifier: "factory.pullRequest.error",
+                        action: AnyView(Button("Retry", action: retry).buttonStyle(.borderedProminent))
+                    )
                 } else if let text {
                     ScrollView {
                         Text(verbatim: text)
@@ -1136,8 +1141,14 @@ private struct FactoryPullRequestDetailSheet: View {
                             .padding()
                     }
                 } else {
-                    JarvisLoadingView(title: "Loading pull request details…", size: .inline)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    JarvisStateView(
+                        title: "Loading pull request details…",
+                        isLoading: true,
+                        loadingSize: .inline,
+                        loadingTitleInside: true,
+                        fillsAvailableHeight: true,
+                        identifier: "factory.pullRequest.loading"
+                    )
                 }
             }
             .navigationTitle(title)
@@ -1148,8 +1159,7 @@ private struct FactoryPullRequestDetailSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
     }
 }
 

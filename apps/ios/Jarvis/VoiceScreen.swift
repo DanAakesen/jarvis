@@ -128,8 +128,7 @@ struct VoiceScreenView: View {
                     model.capturePhotoForNextTurn()
                     showsCameraViewfinder = false
                 }
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+                .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
             }
         }
         .background {

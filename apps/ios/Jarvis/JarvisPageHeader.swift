@@ -479,6 +479,33 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     }
 }
 
+/// Shared native sheet presentation chrome. Detents remain an explicit choice at the caller so fit-to-content
+/// editors and full-screen readers keep their existing sizing; the material, grabber and selected detents do not drift.
+private struct JarvisSheetChrome: ViewModifier {
+    let detents: Set<PresentationDetent>
+    let dragIndicator: Visibility?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let dragIndicator {
+            content
+                .presentationDetents(detents)
+                .presentationDragIndicator(dragIndicator)
+                .presentationBackground { JarvisScreenBackground() }
+        } else {
+            content
+                .presentationDetents(detents)
+                .presentationBackground { JarvisScreenBackground() }
+        }
+    }
+}
+
+extension View {
+    /// Apply the app-owned sheet surface and native sizing controls at the sheet root.
+    func jarvisSheetChrome(detents: Set<PresentationDetent>, dragIndicator: Visibility? = nil) -> some View {
+        modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator))
+    }
+}
+
 /// A legacy full-page placeholder for previews; live screens keep their static structure outside loading content.
 /// One localized announcement replaces decorative shapes for VoiceOver. The shared shimmer stops
 /// offscreen, in the background and with Reduce Motion; loading never delays real content.

@@ -320,11 +320,11 @@ struct JarvisHealthArea: View {
                             failureRow(firstFailure(in: dashboard))
                         }
                         if let capabilities = dashboard.capabilities, capabilities.availableSources.isEmpty {
-                            ContentUnavailableView(
-                                copy.text(.notAuthorised),
-                                systemImage: "heart.text.square"
+                            JarvisStateView(
+                                title: copy.text(.notAuthorised),
+                                systemImage: "heart.text.square",
+                                identifier: "health.empty"
                             )
-                            .accessibilityIdentifier("health.empty")
                         }
                         JarvisHealthCards(data: dashboard, goals: goals, language: language, client: client,
                                           dashboardLoadID: dashboardLoadID, steps: deviceSteps, night: sleepTimeline, onPhoto: onMealPhoto,

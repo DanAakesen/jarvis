@@ -31,17 +31,18 @@ struct JarvisActivitySheet: View {
                         if !presentation.quiet.isEmpty { quietFailureGroup(presentation.quiet) }
                     }
                     if let error = model.activityError, model.nowFeed == nil {
-                        ContentUnavailableView {
-                            Label(copy(.activityUnavailable), systemImage: "wifi.slash")
-                        } description: {
-                            Text(error)
-                        } actions: {
-                            JarvisIconButton(
+                        JarvisStateView(
+                            title: copy(.activityUnavailable),
+                            detail: error,
+                            systemImage: "wifi.slash",
+                            identifier: "activity.error",
+                            action: AnyView(JarvisIconButton(
                                 title: copy(.activityRetry),
                                 systemImage: "arrow.clockwise",
                                 identifier: "activity.retry"
                             ) { Task { await model.refreshActivity() } }
-                        }
+                            )
+                        )
                     } else if let feed = model.nowFeed {
                         let hasActivity = model.shouldShowNowBar
                         if let error = model.activityError {
@@ -78,7 +79,11 @@ struct JarvisActivitySheet: View {
                             quietFailureGroup(presentation.quiet)
                         }
                         if !hasActivity {
-                            ContentUnavailableView(copy(.activityEmpty), systemImage: "checkmark.circle")
+                            JarvisStateView(
+                                title: copy(.activityEmpty),
+                                systemImage: "checkmark.circle",
+                                identifier: "activity.empty"
+                            )
                         }
                     } else {
                         JarvisLoadingView(title: copy(.activityLoading))

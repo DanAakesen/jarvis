@@ -51,7 +51,7 @@ struct JarvisWidgetLayoutGallery: View {
         }
         .preferredColorScheme(appearance == "dark" ? .dark : .light)
         .environment(\.dynamicTypeSize, .large)
-        .presentationDetents([.large])
+        .jarvisSheetChrome(detents: [.large])
     }
 
     private var sample: JarvisWidgetEntry { JarvisWidgetSamples.entry(language: appLanguage) }
