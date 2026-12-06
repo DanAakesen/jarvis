@@ -122,15 +122,15 @@ struct JarvisSettingsArea: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            settingsList
-            .jarvisSwipeBack()
-            .jarvisPageHeader { header }
-            .environment(\.locale, language.locale)
-            .tint(JarvisPalette.shared.primaryColor)
-            .jarvisPageFooter {
-                bottomBar
-            }
-            .jarvisPageBackground()
+            JarvisPageChromeScaffold(
+                hidesNavigationBar: false,
+                header: { header },
+                content: { settingsList.jarvisSwipeBack() },
+                decorate: { page in
+                    page.environment(\.locale, language.locale).tint(JarvisPalette.shared.primaryColor)
+                },
+                footer: { bottomBar }
+            )
             .task {
                 if response == nil { await reload() }
                 #if DEBUG

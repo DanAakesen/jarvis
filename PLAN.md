@@ -14,7 +14,7 @@
 and component gallery. The owner Appearance registry supplies Basic and Advanced fields. The iPhone app resolves
 native spacing, corners and motion, with the shared profile applied to supported Watch, widget and Live Activity
 surfaces. Simulator gallery fixtures exercise corner and density extremes, motion, light/dark, Reduce Transparency
-and accessibility text. Shared page chrome, explicit sheet detents, state layouts and native loading indicators are in use. The release PR
+and accessibility text. Settings uses the shared page chrome for its header, footer and background while keeping its navigation stack. Shared explicit sheet detents, state layouts and native loading indicators are in use. The release PR
 records the component catalogue and 58 preserved feature-local metrics. Remaining shared token, role, list/form and
 custom loading layout migrations, the full appearance comparison, and physical iPhone and Watch acceptance stay open.
 The Watch build workflow captures ten iPhone destinations with the same synthetic data at the light, compact,
