@@ -28,7 +28,7 @@ live in `tools/package.json` and `tools/package-lock.json`.
 | Python | 3.12.14 |
 | Node | 22.23.3 |
 | Copilot CLI | 1.0.91 |
-| Codex CLI | 0.157.0 |
+| Codex CLI | 0.172.0 |
 | Codex ACP adapter | 2.12.1 (embedded Codex 0.172.0) |
 | GitHub CLI | 2.98.0 |
 | PowerShell | 7 (Microsoft Debian package) |
@@ -249,8 +249,9 @@ subscription login used by the runner. See the
 ### Codex tools (P7-14)
 
 Image generation uses the Jarvis ChatGPT subscription login and the native
-`image_gen.imagegen` tool. In the pinned Codex CLI 0.157.0 this tool requests
-`gpt-image-2`. The `model` request field selects the model that calls the tool.
+`image_gen.imagegen` tool. The `model` request field selects the model that calls
+the tool. The packaged standalone CLI must be at least 0.166.0 for the configured
+GPT-6.2 models. Runner CI checks the executable version without submitting a prompt.
 The runner isolates each invocation, disables the shell, and uploads one validated
 PNG or JPEG from the tool's private output directory. A failed sign-in, usage
 limit or missing image ends the request without a second generation attempt.
