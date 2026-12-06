@@ -106,7 +106,7 @@ export const coreModule: BackendModule = {
       },
     } } }, async (request, reply) => {
       if (!request.principal) return reply.code(401).send({ error: 'Unauthorized' });
-      reply.header('Cache-Control', 'private, max-age=30');
+      reply.header('Cache-Control', 'no-store');
       const [snapshot, vaultMirror] = await Promise.all([
         app.systemStatusReader.read(),
         app.vaultMirrorStatusReader?.readForStatus(),
@@ -143,7 +143,10 @@ export const coreModule: BackendModule = {
     });
     app.get('/health', {
       schema: { response: { 200: { type: 'object', properties: { status: { type: 'string', const: 'ok' } }, required: ['status'], additionalProperties: false } } },
-    }, async () => ({ status: 'ok' }));
+    }, async (_request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return { status: 'ok' };
+    });
     app.get('/me', {
       schema: {
         response: {

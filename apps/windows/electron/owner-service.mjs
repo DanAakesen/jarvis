@@ -55,6 +55,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, resetPan
         if(!net.isOnline())throw Error("Offline");
         const result=await fetch(new URL(path, origin), {
           method, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(stream ? 30 * 60_000 : path === "/now/workspace/maps/nearest" ? 50000 : path === "/status" ? 35000 : 25000),...(signal?[signal]:[])]),
+          ...(path === "/status" ? { cache: "no-store" } : {}),
           headers: { Authorization: "Bearer " + token, ...(body && !(body instanceof FormData) ? {"Content-Type":"application/json"} : {}), ...headers },
           ...(body ? { body: body instanceof FormData ? body : JSON.stringify(body) } : {})
         });

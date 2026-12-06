@@ -41,7 +41,7 @@ The checked-in `JARVIS_OWNER_SESSION_ENABLED` pin is **true** in [Bicep](../infr
 
 ### Backend Container Apps revision
 
-In single-revision mode, Container Apps keeps the previous revision serving until the new one is ready. A later Deploy check can fail after traffic moves. Check the serving revision, not just `/health`.
+Container Apps sends startup, readiness and liveness probes directly to the backend port. Deploy checks the public `/health` route through ingress. The route confirms the backend is listening after startup and sends `Cache-Control: no-store`. In single-revision mode, Container Apps keeps the previous revision serving until the new one is ready, so verify the serving revision. A later Deploy check can fail after traffic moves.
 
 Even if traffic never moved, the [applied migration ledger](../db/migrations/README.md) must match an unchanged prefix of the target image's migrations by name and checksum. If it does not, roll forward with a compatible image. Preserve applied migrations in the reconciliation PR.
 

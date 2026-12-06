@@ -46,16 +46,15 @@ struct JarvisStatusArea: View {
         .task { await keepClockFresh() }
     }
 
-    /// Reads through the repository: cached data first, then a quiet refresh when it is stale (or forced). A failed
-    /// refresh keeps the cached snapshot on screen and marks the page partial.
+    /// Shows the last snapshot while requesting current status. A failed refresh marks the page partial.
     private func refresh(force: Bool = false) async {
         guard let client else {
             state = JarvisStatusViewState(snapshot: state.snapshot, failure: .notConfigured, isLoading: false)
             return
         }
         state.begin()
-        let repository: JarvisRepository<JarvisStatusSnapshot> = await JarvisAppCache.repository(.status) {
-            try await client.fetchSnapshot(validator: $0)
+        let repository: JarvisRepository<JarvisStatusSnapshot> = await JarvisAppCache.repository(.status) { _ in
+            .modified(try await client.snapshot(), validator: nil)
         }
         for await update in repository.updates(force: force) {
             if Task.isCancelled { return }
