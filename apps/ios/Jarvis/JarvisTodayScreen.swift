@@ -422,7 +422,7 @@ struct JarvisTodayScreen: View {
                                            bottomTrailingRadius: last ? radius : 0, topTrailingRadius: first ? radius : 0)
         return VStack(alignment: .leading, spacing: 0) { content() }.jarvisPadding(.horizontal, .large)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background { JarvisDashboardCardFill(shape: shape, horizontal: true) }
+            .jarvisSwipeAwareBackground { JarvisDashboardCardFill(shape: shape, horizontal: true) }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 0, leading: JarvisDesignTokens.notesHorizontalInset, bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
     }

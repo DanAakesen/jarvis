@@ -228,6 +228,7 @@ jobs:
           # Recovery states: a save that finds a newer version, and a save that fails.
           capture conflict --screenshot-notes-state=reader --screenshot-notes-open-editor --screenshot-notes-edit-save --ui-test-notes-save-conflict
           capture save-failed --screenshot-notes-state=reader --screenshot-notes-open-editor --screenshot-notes-edit-save --ui-test-notes-save-failure
+          capture swipe-actions --screenshot-notes-swipe
           # Large text and light appearance on the busiest pages.
           xcrun simctl ui "$PHONE_ID" content_size accessibility-extra-large || true
           capture tasks-large-text --screenshot-notes-state=tasks

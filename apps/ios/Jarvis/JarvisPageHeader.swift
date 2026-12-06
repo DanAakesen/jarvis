@@ -311,7 +311,7 @@ private struct JarvisDashboardSurface: ViewModifier {
     @Environment(\.jarvisTheme) private var theme
 
     func body(content: Content) -> some View {
-        content.background {
+        content.jarvisSwipeAwareBackground {
             JarvisDashboardCardFill(shape: RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
         }
     }

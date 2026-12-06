@@ -176,12 +176,13 @@ struct WorkspacesView: View {
     }
 
     private var results: some View {
-        JarvisList(head: { pageHead }) {
+        JarvisList(customRowBackgrounds: true, head: { pageHead }) {
             if isInitialLoading {
                 EmptyView()
             } else if items.isEmpty {
                 Section {
                     statePanel
+                        .listRowBackground(JarvisGlassRowBackground())
                         .listRowSeparator(.hidden)
                 }
             } else {
@@ -191,6 +192,7 @@ struct WorkspacesView: View {
                             .font(.subheadline)
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
+                            .listRowBackground(JarvisGlassRowBackground())
                             .listRowSeparator(.hidden)
                     }
                 }
@@ -212,6 +214,7 @@ struct WorkspacesView: View {
                             isDisabled: loadState == .loading,
                             isFullWidth: true
                         ) { Task { await loadOlder() } }
+                        .listRowBackground(JarvisGlassRowBackground())
                         .listRowSeparator(.hidden)
                     }
                 }
@@ -331,8 +334,7 @@ struct WorkspacesView: View {
             .init(id: "workspaces.swipe.remove.\(item.id)", title: text(.remove), systemImage: "trash", isDestructive: true) {
                 Task { await remove(item) }
             },
-        ], isEnabled: !busyItems.contains(item.id))
-        .listRowInsets(EdgeInsets(
+        ], isEnabled: !busyItems.contains(item.id), nativeListInsets: EdgeInsets(
             top: 0,
             leading: JarvisSwiftUITheme.baseline.spacing.large,
             bottom: 0,

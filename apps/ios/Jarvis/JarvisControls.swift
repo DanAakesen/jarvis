@@ -131,7 +131,7 @@ struct JarvisGlassBackground: ViewModifier {
 
     func body(content: Content) -> some View {
         let tint = surfaceTint ?? JarvisSurfacePalette.shared.color("control")?.opacity(0.3) ?? JarvisDesignTokens.glassFill
-        content.background {
+        content.jarvisSwipeAwareBackground {
             JarvisMaterialSurface(in: shape, style: .control, tint: tint,
                                   solid: JarvisDesignTokens.glassSolid, interactive: isInteractive)
         }
