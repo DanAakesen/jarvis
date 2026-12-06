@@ -1,6 +1,11 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisFactoryTaskDetailMetrics {
+    /// Stage symbols stay fixed inside their 30 pt status dots.
+    static let stageSymbolSize: CGFloat = 12
+}
+
 struct JarvisFactoryTaskDetailView: View {
     let client: JarvisFactoryClient
     let taskID: String
@@ -113,7 +118,7 @@ struct JarvisFactoryTaskDetailView: View {
                         JarvisProgressIndicator(controlSize: .small)
                     } else {
                         JarvisIcon(.arrowClockwise)
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: JarvisSwiftUITheme.baseline.typography.small, weight: .semibold))
                     }
                 }
                 .buttonStyle(.plain)
@@ -157,7 +162,7 @@ struct JarvisFactoryTaskDetailView: View {
                                             Circle().strokeBorder(stageColor(stage.state).opacity(0.7), lineWidth: 1)
                                                 .frame(width: 30, height: 30)
                                             Image(systemName: stageSymbol(stage.state))
-                                                .font(.system(size: 12, weight: .bold))
+                                                .font(.system(size: JarvisFactoryTaskDetailMetrics.stageSymbolSize, weight: .bold))
                                                 .foregroundStyle(stageColor(stage.state))
                                         }
                                     }

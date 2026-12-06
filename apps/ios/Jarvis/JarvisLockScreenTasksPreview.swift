@@ -1,6 +1,11 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisLockScreenPreviewMetrics {
+    /// Simulates the native rounded lock-screen clock at its current fixed size.
+    static let clockFontSize: CGFloat = 78
+}
+
 struct JarvisLockScreenTasksPreview: View {
     let language: JarvisAppLanguage
 
@@ -35,7 +40,7 @@ struct JarvisLockScreenTasksPreview: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(JarvisTextTone.primary.style)
                 Text(Date.now, style: .time)
-                    .font(.system(size: 78, weight: .light, design: .rounded))
+                    .font(.system(size: JarvisLockScreenPreviewMetrics.clockFontSize, weight: .light, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(JarvisTextTone.primary.style)
                     .jarvisPadding(.bottom, .xLarge)

@@ -6,6 +6,8 @@ import UIKit
 private enum JarvisGateRootMetrics {
     static let gateContentInset: CGFloat = 32
     static let gateOrbCenterTop: CGFloat = 296
+    /// The sign-in wordmark keeps its existing bold size in the fixed brand slot.
+    static let signInBrandFontSize: CGFloat = 40
     static let gateSignInTitleTop: CGFloat = 368
     static let gateSignInTitleHeight: CGFloat = 44
     static let gateSignInHorizontalInset: CGFloat = 24
@@ -710,7 +712,7 @@ private struct JarvisGateSurface: View {
                         )
 
                     Text("Jarvis")
-                        .font(.system(size: 40, weight: .bold))
+                        .font(.system(size: JarvisGateRootMetrics.signInBrandFontSize, weight: .bold))
                         .tracking(-1.2)
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .position(
