@@ -15,7 +15,6 @@ struct JarvisSuccessConfirmation: Equatable {
 
 private struct JarvisSuccessFeedbackModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.jarvisTheme) private var theme
     @Binding var confirmation: JarvisSuccessConfirmation?
 
     func body(content: Content) -> some View {
@@ -36,7 +35,7 @@ private struct JarvisSuccessFeedbackModifier: ViewModifier {
                         .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: theme.motion.short), value: confirmation?.id)
+            .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisThemeSpec.baseline.motion.short), value: confirmation?.id)
             .jarvisHaptics(.success, trigger: confirmation?.id) { _, new in new != nil }
             .onDisappear { confirmation = nil }
             .task(id: confirmation?.id) {

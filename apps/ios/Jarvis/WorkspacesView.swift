@@ -105,7 +105,7 @@ struct WorkspacesView: View {
             isSelected: selected,
             usesSelectionFeedback: true
         ) {
-            JarvisMotion.animate(.snappy(duration: theme.motion.short),
+            JarvisMotion.animate(.snappy(duration: JarvisThemeSpec.baseline.motion.short),
                                  profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                 selectedKind = selected ? nil : kind
             }

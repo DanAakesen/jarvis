@@ -2,12 +2,10 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-enum JarvisSidebarMetrics {
+private enum JarvisSidebarMetrics {
     static let sidebarWidthFraction: CGFloat = 0.74
     static let sidebarMaximumWidth: CGFloat = 320
     static let sidebarGestureMinimumDistance: CGFloat = 8
-    static let sidebarEdgeGestureWidth: CGFloat = 20
-    static let sidebarPressedOpacity: CGFloat = 0.58
     static let sidebarOpenThreshold: CGFloat = 0.5
     static let sidebarCloseThreshold: CGFloat = 0.3
     static let sidebarBrandFontSize: CGFloat = 22
@@ -152,7 +150,7 @@ struct JarvisSidebarReveal<Page: View>: View {
                 let band = navigation.currentDestination == .voice ? voiceWindowBand : nil
                 let top = min(height, max(0, band?.lowerBound ?? height))
                 let bottom = min(height, max(0, band?.upperBound ?? height))
-                let width = JarvisSidebarMetrics.sidebarEdgeGestureWidth
+                let width = CGFloat(JarvisSidebarGesturePolicy.edgeWidth)
                 Color.clear
                     .frame(width: width, height: height)
                     .contentShape(Path { path in

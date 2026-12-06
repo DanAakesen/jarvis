@@ -34,9 +34,11 @@ private enum JarvisFormMetrics {
 
 /// Row button without chrome: the row dims while pressed. The only custom button style besides the glass ones.
 struct JarvisPressableRowButtonStyle: ButtonStyle {
+    private static let pressedOpacity = 0.58
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .opacity(configuration.isPressed ? JarvisSidebarMetrics.sidebarPressedOpacity : 1)
+            .opacity(configuration.isPressed ? Self.pressedOpacity : 1)
             .contentShape(Rectangle())
     }
 }

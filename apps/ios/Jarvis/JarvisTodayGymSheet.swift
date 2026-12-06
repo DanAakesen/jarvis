@@ -138,7 +138,7 @@ struct JarvisTodayGymSheet: View {
         .jarvisSheetChrome(detents: [.height(formHeight > 0 ? formHeight + 66 + (statusMessage == nil ? 0 : 48) : 390), .large], dragIndicator: .visible)
         .accessibilityIdentifier("\(prefix).sheet")
         .interactiveDismissDisabled(status == .saving)
-        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: theme.motion.short), value: status)
+        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisThemeSpec.baseline.motion.short), value: status)
         .jarvisHaptics(.success, trigger: status == .saved) { _, saved in saved }
     }
 
