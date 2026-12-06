@@ -8,6 +8,8 @@ Use Watch Up Next for depth. iPhone cards use the shared 16 pt baseline insets, 
 
 Use the shared swipe row for iPhone row actions. A horizontal drag slides the row aside and reveals individually spaced glass icon buttons with labels underneath. Tap a button to act. A reverse swipe or a tap on the exposed row closes the actions. Keep VoiceOver actions available and vertical scrolling responsive.
 
+Status, Usage and Proactive use `JarvisScrollPageScaffold` for the shared floating title, safe-area inset, page background and navigation-bar treatment. Each screen keeps its own scroll content, refresh action, selected state and navigation destinations. Preserve this division when adding pages; list and form page variants and shared sheet/state recipes remain separate U3 work.
+
 ## One living neural background
 
 Use the shared orb and network. Chat, Voice and startup can be more active; other pages stay calm. Skip orbs in forms and sheets. Startup is not listening. Pushed iPhone pages keep left-edge Back and an accessible Back control. The right edge opens the drawer outside Voice results. Keep focus, the last row and the bottom safe area clear.

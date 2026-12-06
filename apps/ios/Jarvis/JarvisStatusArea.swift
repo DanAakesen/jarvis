@@ -23,25 +23,19 @@ struct JarvisStatusArea: View {
     }
 
     var body: some View {
-        JarvisThemeVStack(spacing: .medium) {
-            ScrollView {
-                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                    content
-                }
-                    .padding(.horizontal)
-                    .jarvisPadding(.bottom, .large)
+        JarvisScrollPageScaffold(
+            title: JarvisDestination.status.localizedTitle(language: language),
+            language: language,
+            scrollIdentifier: "status.scroll",
+            refresh: { await refresh(force: true) },
+            actions: {}
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                content
             }
-            .refreshable { await refresh(force: true) }
-            .accessibilityIdentifier("status.scroll")
+                .padding(.horizontal)
+                .jarvisPadding(.bottom, .large)
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(
-                title: JarvisDestination.status.localizedTitle(language: language),
-                language: language
-            )
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
         .task(id: reloadToken) { await refresh(force: reloadToken > 0) }
         .task { await keepClockFresh() }
     }

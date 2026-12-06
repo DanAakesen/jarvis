@@ -82,32 +82,26 @@ struct JarvisProactiveArea: View {
     }
 
     var body: some View {
-        JarvisThemeVStack(spacing: .medium) {
-            ScrollView {
-                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-                    if let notificationItem {
-                        itemRow(notificationItem, actionable: notificationItem.state == .new || notificationItem.state == .seen)
-                    }
-                    if let notificationFailure {
-                        JarvisInsightsStateView(kind: .failure(notificationFailure), language: language, identifier: "proactive.notification.error") {
-                            pendingNotificationID = notificationRetryID
-                        }
-                    }
-                    content
+        JarvisScrollPageScaffold(
+            title: JarvisDestination.proactive.localizedTitle(language: language),
+            language: language,
+            scrollIdentifier: "proactive.scroll",
+            actions: {}
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                if let notificationItem {
+                    itemRow(notificationItem, actionable: notificationItem.state == .new || notificationItem.state == .seen)
                 }
-                    .padding(.horizontal)
-                    .jarvisPadding(.bottom, .large)
+                if let notificationFailure {
+                    JarvisInsightsStateView(kind: .failure(notificationFailure), language: language, identifier: "proactive.notification.error") {
+                        pendingNotificationID = notificationRetryID
+                    }
+                }
+                content
             }
-            .accessibilityIdentifier("proactive.scroll")
+                .padding(.horizontal)
+                .jarvisPadding(.bottom, .large)
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(
-                title: JarvisDestination.proactive.localizedTitle(language: language),
-                language: language
-            )
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
         .navigationDestination(isPresented: $showsXWatches) {
             JarvisXWatchView(client: settingsClient, language: language)
         }

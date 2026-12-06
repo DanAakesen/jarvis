@@ -427,6 +427,58 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
     }
 }
 
+/// Shared recipe for top-level pages whose content is a native scrolling stack. The caller keeps its existing
+/// content hierarchy and owns refresh behavior, selection and navigation; this recipe owns the common title,
+/// safe-area header, page background and navigation-bar treatment.
+struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
+    let title: String
+    let language: JarvisAppLanguage
+    let scrollIdentifier: String?
+    let actions: Actions
+    let content: Content
+    let refresh: (() async -> Void)?
+
+    init(
+        title: String,
+        language: JarvisAppLanguage,
+        scrollIdentifier: String? = nil,
+        refresh: (() async -> Void)? = nil,
+        @ViewBuilder actions: () -> Actions,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.language = language
+        self.scrollIdentifier = scrollIdentifier
+        self.refresh = refresh
+        self.actions = actions()
+        self.content = content()
+    }
+
+    @ViewBuilder private var scrollView: some View {
+        if let refresh {
+            ScrollView { content }
+                .refreshable { await refresh() }
+        } else {
+            ScrollView { content }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let scrollIdentifier {
+                scrollView.accessibilityIdentifier(scrollIdentifier)
+            } else {
+                scrollView
+            }
+        }
+        .jarvisPageHeader {
+            JarvisPageHeader(title: title, language: language) { actions }
+        }
+        .jarvisPageBackground()
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
 /// A legacy full-page placeholder for previews; live screens keep their static structure outside loading content.
 /// One localized announcement replaces decorative shapes for VoiceOver. The shared shimmer stops
 /// offscreen, in the background and with Reduce Motion; loading never delays real content.

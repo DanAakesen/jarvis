@@ -45,7 +45,13 @@ struct JarvisUsageArea: View {
     }
 
     var body: some View {
-        ScrollView {
+        JarvisScrollPageScaffold(
+            title: JarvisDestination.usage.localizedTitle(language: language),
+            language: language,
+            scrollIdentifier: "usage.scroll",
+            refresh: { forceReload = true; reloadToken += 1 },
+            actions: {}
+        ) {
             LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                 if refreshFailedWithCache, summary != nil {
                     HStack {
@@ -65,16 +71,6 @@ struct JarvisUsageArea: View {
             .padding(.horizontal)
             .jarvisPadding(.bottom, .large)
         }
-        .refreshable { forceReload = true; reloadToken += 1 }
-        .accessibilityIdentifier("usage.scroll")
-        .jarvisPageHeader {
-            JarvisPageHeader(
-                title: JarvisDestination.usage.localizedTitle(language: language),
-                language: language
-            )
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
         .task(id: LoadKey(period: period, token: reloadToken)) { await reload() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, let loadedScope, loadedScope != reportScope { reloadToken += 1 }
