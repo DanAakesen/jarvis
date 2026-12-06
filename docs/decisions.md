@@ -34,9 +34,9 @@ A digest collects exact Vault, task, GitHub, workout and nutrition changes in th
 
 Use [MAI-Transcribe-2.5](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe) on the shared iPhone and Watch transcription path in Sweden Central. The backend sends no locale or language candidates. One recording produces one editable draft update. The existing managed identity authenticates to Azure Speech.
 
-### 2026-12-06 · Recall relevant context on each Chat and Voice turn
+### 2026-12-06 · Recall personal context in Chat, Voice and digests
 
-The shared PI gateway embeds one bounded query made from the current message, the last four Dan messages and About me, then merges semantic and full-text results using reciprocal rank fusion. It returns up to four source-linked, credential-filtered memories. If embeddings are unavailable, lexical recall remains available. A fake embedder validates the path offline; no live embedding request was made for implementation checks.
+PI combines lexical and semantic Personal Memory matches for the current request, recent owner turns and About me. It gives the model source-linked results and instructions to resolve personal references with the Vault, previous conversations and live sources. Digests reuse the same retrieval over collected event summaries when the owner enables Memory. The 07:00 check-in can ask one new profile question if the owner enables it and a useful gap remains. An About me draft built from known sources stays in Chat for review before it is saved.
 
 ### 2026-12-05 · Put X monitoring in Proactive on iPhone
 

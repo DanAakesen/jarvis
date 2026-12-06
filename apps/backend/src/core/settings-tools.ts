@@ -145,20 +145,23 @@ export const updateSettingsTool: JarvisTool = {
 
 export const updateProfileTool: JarvisTool = {
   name: 'update_profile',
-  description: 'Update Jarvis Soul and/or Dan About me during an interactive Dan turn. Preserve existing meaning, use free-form text, and cite the current Dan message automatically. Never call this from a background wake.',
+  description: 'Update Jarvis Soul and/or Dan About me during an interactive Dan turn. Preserve existing meaning and cite the current Dan message. Set interview to false when Dan asks to stop morning profile questions, and true only if he asks to resume. Never call this from a background wake.',
   inputSchema: {
     type: 'object', minProperties: 1, additionalProperties: false,
     properties: {
       soul: { type: 'string', maxLength: 3_000 },
       aboutMe: { type: 'string', maxLength: 3_000 },
+      interview: { type: 'boolean', description: 'Whether morning get-to-know-you questions are allowed.' },
     },
   },
   sensitive: true,
   execution: { defaultEffect: 'action' },
   async execute(input, request) {
     if (request.jarvisPi !== 'turn' || !isObject(input) ||
-        Object.keys(input).some(key => key !== 'soul' && key !== 'aboutMe') ||
-        !Object.keys(input).length || Object.values(input).some(value => typeof value !== 'string' || value.length > 3_000)) {
+        !Object.keys(input).length || Object.entries(input).some(([key, value]) => {
+          if (key === 'interview') return typeof value !== 'boolean';
+          return (key !== 'soul' && key !== 'aboutMe') || typeof value !== 'string';
+        })) {
       throw new ToolRefusal('Update Soul or About me only in a Dan chat or voice turn, using bounded text. Nothing changed.');
     }
     const header = request.headers['x-jarvis-message-id'];
@@ -168,13 +171,22 @@ export const updateProfileTool: JarvisTool = {
     }
     const store = request.server.settingsStore;
     if (!store) throw new ToolRefusal('Settings are unavailable. Nothing changed.');
-    const patch: SettingsPatch = {
-      ...(typeof input.soul === 'string' ? { identity: { description: input.soul } } : {}),
-      ...(typeof input.aboutMe === 'string' ? { aboutMe: { text: input.aboutMe } } : {}),
+    const aboutMe = {
+      ...(typeof input.aboutMe === 'string' ? { text: input.aboutMe } : {}),
+      ...(typeof input.interview === 'boolean' ? { interview: input.interview } : {}),
     };
+    const patch = validateSettingsPatch({
+      ...(typeof input.soul === 'string' ? { identity: { description: input.soul } } : {}),
+      ...(Object.keys(aboutMe).length ? { aboutMe } : {}),
+    });
+    if (!patch) throw new ToolRefusal('Use valid profile text or set the morning questions preference. Nothing changed.');
     await store.write(patch, undefined, undefined, { changedBy: 'pi_turn', sourceMessageId });
     publishSettingsChanged(request.server);
-    const changed = [typeof input.soul === 'string' ? 'Soul' : '', typeof input.aboutMe === 'string' ? 'About me' : ''].filter(Boolean);
+    const changed = [
+      typeof input.soul === 'string' ? 'Soul' : '',
+      typeof input.aboutMe === 'string' ? 'About me' : '',
+      typeof input.interview === 'boolean' ? 'Morning questions' : '',
+    ].filter(Boolean);
     return { updated: changed, sourceMessageId };
   },
 };

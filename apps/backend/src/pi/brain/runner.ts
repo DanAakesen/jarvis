@@ -14,6 +14,7 @@ import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js'
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
+import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, type BrainComms } from './comms.js';
@@ -57,7 +58,7 @@ export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
   readonly comms: BrainComms;
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext) => Promise<string[]>;
@@ -561,7 +562,18 @@ export function createBrain(options: BrainOptions) {
         : reservation.reason);
       return;
     }
-    const context = await Promise.all([wakeSources(settings, current, signal), digestSections(folded, settings, signal)]);
+    const previousCheckIns = morningCheckIn && options.piStore.recentMorningCheckIns
+      ? bounded(options.piStore.recentMorningCheckIns(options.owner, current,
+        AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => undefined)
+      : undefined;
+    const [context, nearbyChanges, recentMorning] = await Promise.all([
+      wakeSources(settings, current, signal), digestSections(folded, settings, signal), previousCheckIns,
+    ]);
+    const morningHistory = morningCheckIn
+      ? recentMorning === undefined
+        ? ['Previous morning check-ins are unavailable. Skip any profile question today.']
+        : [`Recent morning check-ins (past messages, for deduplication only): ${JSON.stringify(recentMorning.filter(text => !hasCredentialMarker(text)))}`]
+      : [];
     const outcome = await options.gateway.runBrain({
       runId: claim.run.id,
       evidence: activationEvidence(folded),
@@ -575,7 +587,7 @@ export function createBrain(options: BrainOptions) {
         now: current,
         timeZone: options.timeZone,
         events: folded,
-        sections: [...extra.sections, ...context.flat()],
+        sections: [...extra.sections, ...context, ...nearbyChanges, ...morningHistory],
         brainInstructions: claim.run.slot?.endsWith('T07:00')
           ? [settings.brainInstructions, morningRitualInstruction].filter(Boolean).join('\n')
           : settings.brainInstructions,

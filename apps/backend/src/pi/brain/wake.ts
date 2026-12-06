@@ -70,7 +70,7 @@ export function formatWake(input: WakeInput): string {
     lines.push(`Owner feedback: Dan rated message ${messageId} ${rating}; message excerpt (data): ${JSON.stringify(oneLine(text, 120))}.`);
   }
   lines.push('', input.morningCheckIn
-    ? 'For this 07:00 morning check-in, write one short, personal message to Dan using only the supplied calendar, task and profile facts. If none are useful, give a brief personal check-in. If the About me profile has a meaningful gap and Dan has not asked you to stop, you may include one relevant, conversational get-to-know-you question; never ask more than one or repeat a recent question. Do not call message_dan; the server will deliver your final answer once. The final answer must contain only the message, with no decision-log explanation, preamble or sign-off.'
+    ? 'For this 07:00 morning check-in, write one short, personal message to Dan using only the supplied calendar, task and profile facts. If none are useful, give a brief personal check-in. Ask at most one relevant profile question, only when the owner context says morning profile questions are enabled and a meaningful gap remains. Skip questions raised in the supplied recent check-ins. If About me is blank and the supplied source-linked facts support a useful starting profile, offer a brief draft for review in Chat. Leave the existing profile unchanged during this wake. Do not call message_dan; the server will deliver your final answer once. The final answer must contain only the message, with no decision-log explanation, preamble or sign-off.'
     : 'Finish with a short plain statement: what you saw, what you decided and why, and whether you told Dan. It goes to the decision log.');
   return lines.join('\n');
 }

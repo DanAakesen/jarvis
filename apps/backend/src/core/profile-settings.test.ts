@@ -14,6 +14,8 @@ describe('shared profile settings', () => {
       write: async () => {},
     });
     expect(settings.aboutMe.text).toBe('Dan prefers a short morning summary.');
+    expect(settings.aboutMe.interview).toBe(true);
+    expect(validateSettingsPatch({ aboutMe: { interview: false } })).toEqual({ aboutMe: { interview: false } });
   });
 
   it('keeps profile edits interactive-only and rejects them through update_settings', async () => {

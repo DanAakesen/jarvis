@@ -32,7 +32,7 @@ export interface Settings {
   identity: {
     description: string;
   };
-  aboutMe: { text: string };
+  aboutMe: { text: string; interview: boolean };
   presentation: {
     showWork: boolean;
   };
@@ -126,7 +126,7 @@ export function publishSettingsChanged(app: Pick<FastifyInstance, 'nowEventHub'>
 export const defaultSettings: Settings = {
   xWatchlist: { watches: [{ ...defaultTiboResetWatch }] },
   identity: { description: '' },
-  aboutMe: { text: '' },
+  aboutMe: { text: '', interview: true },
   presentation: { showWork: true },
   homeBrief: {
     instruction: 'Give a concise, useful brief of my day. Prioritise time-sensitive commitments and helpful connections in the available data. Be specific and honest about missing or stale sources.',
@@ -204,7 +204,7 @@ export const xWatchlistStoreKey = 'x_watchlist.watches';
 const settingKeys = {
   xWatchlist: { watches: xWatchlistStoreKey },
   identity: { description: 'identity.description' },
-  aboutMe: { text: 'profile.about_me' },
+  aboutMe: { text: 'profile.about_me', interview: 'profile.interview' },
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
@@ -304,7 +304,7 @@ function validSetting(
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
 ): boolean {
   if (area === 'identity') return key === 'description' && validProfileText(value);
-  if (area === 'aboutMe') return key === 'text' && validProfileText(value);
+  if (area === 'aboutMe') return key === 'text' ? validProfileText(value) : key === 'interview' && typeof value === 'boolean';
   if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
@@ -470,7 +470,7 @@ const settingsPatchSchema = {
         },
         aboutMe: {
           type: 'object', minProperties: 1, additionalProperties: true,
-          properties: { text: { type: 'string', maxLength: 3_000 } },
+          properties: { text: { type: 'string', maxLength: 3_000 }, interview: { type: 'boolean' } },
         },
         homeBrief: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1140,8 +1140,8 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
               additionalProperties: false,
             },
             aboutMe: {
-              type: 'object', properties: { text: { type: 'string', maxLength: 3_000 } },
-              required: ['text'], additionalProperties: false,
+              type: 'object', properties: { text: { type: 'string', maxLength: 3_000 }, interview: { type: 'boolean' } },
+              required: ['text', 'interview'], additionalProperties: false,
             },
             identityContractVersion: { type: 'integer', enum: [identityContract.version] },
             compositionRevision: { type: 'string', pattern: '^[a-f0-9]{64}$' },

@@ -105,6 +105,8 @@ export const coreGroup: GroupFactory = (context) => {
     update_profile: [
       { label: 'update the owner profile', arguments: { aboutMe: 'Short project updates are useful.' },
         check: (result) => expectFields(result, { updated: ['About me'] }) },
+      { label: 'stop profile questions', arguments: { interview: false },
+        check: (result) => expectFields(result, { updated: ['Morning questions'] }) },
     ],
     update_settings: [
       { label: 'presentation', arguments: { settings: { presentation: { showWork: false } } } },
