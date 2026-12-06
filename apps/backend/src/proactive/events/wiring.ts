@@ -140,12 +140,16 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
     tick: async (signal) => {
-      const reconciled = await options.situation?.synchronizeFollowUps(signal);
-      if (reconciled?.changed) pipeline.wake();
+      try {
+        const reconciled = await options.situation?.synchronizeFollowUps(AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
+        if (reconciled?.changed) pipeline.wake();
+      } catch {
+        if (signal.aborted) return;
+        options.logger?.warn({ reason: 'follow_up_sync_failed' }, 'proactive.events');
+      }
       return pipeline.tick(signal);
     },
     async start() {
-      await options.situation?.synchronizeFollowUps(AbortSignal.timeout(30_000));
       await pipeline.start();
       timer.start();
       poller.start();
