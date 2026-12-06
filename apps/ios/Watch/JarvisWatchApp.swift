@@ -69,7 +69,7 @@ struct WatchRoot: View {
                     menu.watchCaptureReady("actions")
                 case .health:
                     let now = Date()
-                    VStack(alignment: .leading, spacing: 2) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         WatchHealthView(entry: .init(date: now, health: connection.snapshot))
                         if let health = connection.snapshot, Calendar.current.isDate(now, inSameDayAs: health.dayStart),
                            !health.stepsAreCurrent(at: now) {
@@ -212,7 +212,7 @@ struct WatchRoot: View {
 
     private var menu: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 menuGroup("Daily") {
                     menuLink("Agenda", "calendar", .agenda)
                     menuLink("Tasks", "checklist", .tasks)
@@ -253,7 +253,7 @@ struct WatchRoot: View {
                 Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(6)
+            .jarvisPadding(.compact)
             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             .modifier(WatchSurface(radius: 14))
         }.buttonStyle(.plain)

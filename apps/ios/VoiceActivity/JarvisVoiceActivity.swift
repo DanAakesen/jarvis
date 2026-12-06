@@ -37,7 +37,7 @@ struct JarvisVoiceActivity: Widget {
                     )
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         Text(VoiceLiveActivityCopy.title.text(language: context.attributes.appLanguage))
                             .font(.headline)
                             .foregroundStyle(.white)
@@ -48,6 +48,7 @@ struct JarvisVoiceActivity: Widget {
                         .foregroundStyle(context.state.appearance.secondaryDarkColor)
                         .lineLimit(1)
                     }
+                    .jarvisSharedThemeProfile()
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text(context.attributes.startedAt, style: .timer)

@@ -191,6 +191,81 @@ public extension EnvironmentValues {
     }
 }
 
+public enum JarvisSpacingRole: Sendable {
+    case xxSmall, xSmall, compact, small, medium, large, xLarge, xxLarge, xxxLarge, listRowVertical
+
+    func resolve(_ spacing: JarvisSwiftUITheme.Spacing) -> CGFloat {
+        switch self {
+        case .xxSmall: spacing.xxSmall
+        case .xSmall: spacing.xSmall
+        case .compact: spacing.compact
+        case .small: spacing.small
+        case .medium: spacing.medium
+        case .large: spacing.large
+        case .xLarge: spacing.xLarge
+        case .xxLarge: spacing.xxLarge
+        case .xxxLarge: spacing.xxxLarge
+        case .listRowVertical: spacing.listRowVertical
+        }
+    }
+}
+
+public struct JarvisThemeVStack<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
+    private let alignment: HorizontalAlignment
+    private let spacing: JarvisSpacingRole?
+    private let content: Content
+
+    public init(alignment: HorizontalAlignment = .center, spacing: JarvisSpacingRole? = nil,
+         @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: alignment, spacing: spacing.map { $0.resolve(theme.spacing) }) { content }
+    }
+}
+
+public struct JarvisThemeHStack<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
+    private let alignment: VerticalAlignment
+    private let spacing: JarvisSpacingRole?
+    private let content: Content
+
+    public init(alignment: VerticalAlignment = .center, spacing: JarvisSpacingRole? = nil,
+         @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        HStack(alignment: alignment, spacing: spacing.map { $0.resolve(theme.spacing) }) { content }
+    }
+}
+
+private struct JarvisThemePadding: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
+    let edges: Edge.Set
+    let role: JarvisSpacingRole
+
+    func body(content: Content) -> some View {
+        content.padding(edges, role.resolve(theme.spacing))
+    }
+}
+
+public extension View {
+    func jarvisPadding(_ role: JarvisSpacingRole) -> some View {
+        modifier(JarvisThemePadding(edges: .all, role: role))
+    }
+
+    func jarvisPadding(_ edges: Edge.Set, _ role: JarvisSpacingRole) -> some View {
+        modifier(JarvisThemePadding(edges: edges, role: role))
+    }
+}
+
 public extension View {
     /// Loads the latest profile from the shared App Group for extension and widget entry roots.
     func jarvisSharedThemeProfile() -> some View {

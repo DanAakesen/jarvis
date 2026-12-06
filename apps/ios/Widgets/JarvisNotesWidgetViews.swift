@@ -39,7 +39,7 @@ struct JarvisWidgetOutlinedList<Content: View>: View {
                 RoundedRectangle(cornerRadius: theme.radius.surface / 2)
                     .strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.5)
             }
-            .padding(.leading, 8)
+            .jarvisPadding(.leading, .small)
     }
 }
 

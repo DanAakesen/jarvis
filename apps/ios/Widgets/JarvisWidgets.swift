@@ -33,6 +33,7 @@ struct JarvisFactoryLiveActivityWidget: Widget {
             DynamicIsland {
                 DynamicIslandExpandedRegion(.center) {
                     LockScreenFactoryTaskActivity(context: context)
+                        .jarvisSharedThemeProfile()
                 }
             } compactLeading: {
                 Image(systemName: symbol(for: context.state.phase))
@@ -40,7 +41,7 @@ struct JarvisFactoryLiveActivityWidget: Widget {
             } compactTrailing: {
                 if let stages = context.state.flowStages, !stages.isEmpty {
                     VStack(spacing: 1) {
-                        HStack(spacing: 2) {
+                        JarvisThemeHStack(spacing: .xxSmall) {
                             ForEach(stages) { stage in
                                 Capsule()
                                     .fill(stage.state == "complete" ? JarvisPalette.shared.secondaryColor :
@@ -55,6 +56,7 @@ struct JarvisFactoryLiveActivityWidget: Widget {
                                 .monospacedDigit()
                         }
                     }
+                    .jarvisSharedThemeProfile()
                     .accessibilityLabel(stages.map { "\($0.label): \($0.state)" }.joined(separator: ", "))
                 } else {
                     Text(context.state.state)

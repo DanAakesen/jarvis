@@ -21,9 +21,9 @@ struct JarvisFactoryStatusWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
-            VStack(alignment: .leading, spacing: 6) {
+            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                 ForEach(statusOrder, id: \.self) { status in
-                    HStack(spacing: 6) {
+                    JarvisThemeHStack(spacing: .compact) {
                         Circle().fill(JarvisWidgetPalette.status(status)).frame(width: 8, height: 8)
                             .accessibilityHidden(true)
                         Text(title(status).text(language: language))
@@ -49,8 +49,8 @@ struct JarvisFactoryDoneWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .xSmall) {
                     Text("\(data.doneTotal)").font(.title.weight(.bold))
                     Text(JarvisWidgetCopy.done.text(language: language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
                 }
@@ -72,12 +72,12 @@ private struct JarvisFactoryCountCells: View {
     var compact = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        JarvisThemeHStack(spacing: .compact) {
             ForEach(statusOrder, id: \.self) { status in
                 let failed = status == .failed
                 Group {
                     if compact {
-                        HStack(spacing: 4) {
+                        JarvisThemeHStack(spacing: .xSmall) {
                             count(status, failed: failed).font(.subheadline.weight(.bold))
                             label(status).lineLimit(2)
                         }
@@ -124,7 +124,7 @@ private struct JarvisFactoryTaskRow: View {
     var compact = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        JarvisThemeHStack(spacing: .small) {
             Circle().fill(JarvisWidgetPalette.status(task.status)).frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
@@ -173,7 +173,7 @@ struct JarvisFactoryMediumWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.factory, language: language, emptyCopy: .emptyFactory) { data, _ in
-            VStack(alignment: .leading, spacing: 6) {
+            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                 JarvisFactoryCountCells(data: data, language: language, compact: true)
                 if !data.tasks.isEmpty {
                     ViewThatFits(in: .vertical) {
@@ -191,7 +191,7 @@ struct JarvisFactoryMediumWidgetView: View {
     }
 
     private func taskList(_ data: JarvisFactoryWidgetData, limit: Int) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        JarvisThemeVStack(alignment: .leading, spacing: .compact) {
             ForEach(data.tasks.prefix(limit)) { task in
                 JarvisFactoryTaskRow(task: task, language: entry.language, compact: true)
             }

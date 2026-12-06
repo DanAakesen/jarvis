@@ -67,6 +67,8 @@ Semantic colours (**Token**, `styles.css`):
 
 **Native material ownership.** Settings → General → Appearance has one Gradient, Frost and Glass slider for all app-owned iPhone and Watch surfaces. Use the shared card and control components, backed by `JarvisMaterialSurface` and `JarvisMaterialSettings`. Card glow sets the upper-left highlight for every dashboard card, including Sleep. It follows Primary by default, or Secondary or a custom colour. A role can override its base tint. The renderer alone sets wash strength, backdrop frosting and lens strength. Reduce Transparency uses a solid surface. System-owned menus, keyboard and widget chrome follow the OS. Home Screen widgets use the shared WidgetKit surface. Start with the readings, tasks or current status. Keep the widget name in the picker and let charts and rows use the available height. Use the full widget area for content and omit refresh timestamps on iPhone and Watch. Line up labels and values across rows, and keep list dividers next to the rows they separate.
 
+Use the JarvisCore stack and padding components for shared spacing on iPhone, Watch, widgets and Live Activities. Widget layouts and independent Dynamic Island regions that read theme values load the saved Appearance profile at their roots.
+
 - **Decision (owner-approved Notes direction, 15 Nov):** every action button is **neutral dark smoked
   glass**. No yellow, orange or gold fill, no warm gradient. Primary labels (Save, Done, Retry) are **amber text**;
   secondary labels are neutral; disabled labels are muted. Orange survives only on task rings, with a label.

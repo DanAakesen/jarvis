@@ -37,7 +37,7 @@ private struct JarvisHomeTile: View {
                 .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 6)
+        .jarvisPadding(.vertical, .compact)
         .overlay {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(isAccent ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.35), lineWidth: 1)
@@ -53,7 +53,7 @@ struct JarvisHomeSmallWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.home, language: language, emptyCopy: .allQuiet, skeletonRows: 2) { data, stale in
-            VStack(alignment: .leading, spacing: 4) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 JarvisWidgetOrb(size: 36)
                 Spacer(minLength: 0)
                 JarvisHomeNowPhrase(data: data, language: language, font: .title3)
@@ -72,13 +72,13 @@ struct JarvisHomeMediumWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.home, language: language, emptyCopy: .allQuiet, skeletonRows: 3) { data, stale in
-            VStack(alignment: .leading, spacing: 12) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 HStack(spacing: 10) {
                     JarvisWidgetOrb(size: 40)
                     JarvisHomeNowPhrase(data: data, language: language)
                     Spacer(minLength: 0)
                 }
-                HStack(spacing: 8) {
+                JarvisThemeHStack(spacing: .small) {
                     JarvisHomeTile(
                         value: "\(data.approvals)", title: JarvisWidgetCopy.approvals.text(language: language),
                         isAccent: data.approvals > 0
@@ -119,7 +119,7 @@ struct JarvisHomeLargeWidgetView: View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.home, language: language, emptyCopy: .allQuiet, skeletonRows: 4) { data, stale in
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
+                JarvisThemeHStack(spacing: .medium) {
                     JarvisWidgetOrb(size: 52)
                     JarvisHomeNowPhrase(data: data, language: language, font: .title3)
                     Spacer(minLength: 0)

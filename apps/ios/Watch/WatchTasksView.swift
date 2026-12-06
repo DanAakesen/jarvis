@@ -36,7 +36,7 @@ struct WatchTasksView: View {
             ).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
             if loading { JarvisProgressIndicator(title: Text("Loading tasks")).listRowBackground(Color.clear) }
             if let failure {
-                VStack(alignment: .leading, spacing: 8) {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     Text(failure).font(.footnote)
                     Button("Retry") { Task { await load() } }
                 }.listRowBackground(Color.clear)
@@ -147,8 +147,8 @@ struct WatchPersonalTaskRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             JarvisIcon(task.done ? .checkmarkSquare : .square)
-                .foregroundStyle(JarvisPalette.shared.primaryDarkColor).padding(.top, 2).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
+                .foregroundStyle(JarvisPalette.shared.primaryDarkColor).jarvisPadding(.top, .xxSmall).accessibilityHidden(true)
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(task.text).font(.system(.body, design: .rounded, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
                 Text(WatchTaskPresentation.due(task, today: today)).font(.caption).foregroundStyle(JarvisPalette.shared.secondaryDarkColor)
@@ -157,7 +157,7 @@ struct WatchPersonalTaskRow: View {
             JarvisIcon(.chevronRight).font(.caption)
                 .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
         }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.vertical, 4).contentShape(Rectangle())
+            .jarvisPadding(.vertical, .xSmall).contentShape(Rectangle())
             .accessibilityElement(children: .combine)
     }
 }
@@ -244,7 +244,7 @@ struct WatchTaskDetailView: View {
     }
 
     private func sourceField(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             Text(value).font(.footnote).fixedSize(horizontal: false, vertical: true)
         }

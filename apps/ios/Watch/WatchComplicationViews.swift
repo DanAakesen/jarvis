@@ -125,7 +125,7 @@ struct WatchBodyFatChart: View {
     private var upper: Double { min(100, max(lower + 5, ceil(((values.max() ?? 0) + 1) / 5) * 5)) }
     var body: some View {
         VStack(spacing: 3) {
-            HStack(spacing: 4) {
+            JarvisThemeHStack(spacing: .xSmall) {
                 VStack(alignment: .trailing, spacing: 0) {
                     Text(percent(upper))
                     Spacer(minLength: 0)
@@ -344,7 +344,7 @@ struct WatchHealthView: View {
     }
     private func number(_ value: Int?) -> String { value.map { $0.formatted() } ?? "—" }
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
             Text(number(health?.steps))
                 .font(.system(size: 34, weight: .bold, design: .rounded))
                 .minimumScaleFactor(0.75).lineLimit(1)

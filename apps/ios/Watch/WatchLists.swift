@@ -19,7 +19,7 @@ struct WatchHealthList: View {
             }
             if loading { JarvisProgressIndicator() }
             if let failure {
-                VStack(alignment: .leading, spacing: 8) {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     Text(failure).font(.footnote)
                     Button("Retry") { Task { await load() } }
                 }.listRowBackground(Color.clear)
@@ -115,11 +115,11 @@ struct WatchLiftEditor: View {
                 WatchWeightEditor(kilograms: $kilograms)
             } label: { LabeledContent("Weight", value: "\(kilograms.formatted()) kg") }
                 .disabled(busy || unsupportedRecord)
-            HStack(spacing: 16) {
+            JarvisThemeHStack(spacing: .large) {
                 NavigationLink {
                     WatchCountPicker(title: "Reps", value: $reps, range: 1...1000)
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         Text("Reps").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         Text(reps.formatted()).font(.title3)
                     }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
@@ -127,7 +127,7 @@ struct WatchLiftEditor: View {
                 NavigationLink {
                     WatchCountPicker(title: "Sets", value: $sets)
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         Text("Sets").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         Text(sets.formatted()).font(.title3)
                     }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
