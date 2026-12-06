@@ -4,12 +4,12 @@ import XCTest
 
 final class PiRuntimeTests: XCTestCase {
     func testSoulAndAboutMeCanBeSavedAsBoundedProfileText() throws {
-        XCTAssertNoThrow(try JarvisSettingsLogic.validateSettingsPatch(
-            JarvisSettingsPatch(area: "identity", key: "description", value: .string(String(repeating: "s", count: 3_000)))))
-        XCTAssertNoThrow(try JarvisSettingsLogic.validateSettingsPatch(
-            JarvisSettingsPatch(area: "aboutMe", key: "text", value: .string("Synthetic profile"))))
-        XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(
-            JarvisSettingsPatch(area: "aboutMe", key: "text", value: .string(String(repeating: "x", count: 3_001)))))
+        let soul = JarvisSettingsPatch(area: "identity", key: "description", value: .string(String(repeating: "s", count: 3000)))
+        let aboutMe = JarvisSettingsPatch(area: "aboutMe", key: "text", value: .string("Synthetic profile"))
+        let tooLong = JarvisSettingsPatch(area: "aboutMe", key: "text", value: .string(String(repeating: "x", count: 3001)))
+        try JarvisSettingsLogic.validateSettingsPatch(soul)
+        try JarvisSettingsLogic.validateSettingsPatch(aboutMe)
+        XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(tooLong))
     }
 
     @MainActor
