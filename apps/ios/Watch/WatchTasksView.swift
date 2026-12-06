@@ -146,7 +146,7 @@ struct WatchPersonalTaskRow: View {
     var today: String? = nil
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: task.done ? "checkmark.square" : "square")
+            JarvisIcon(task.done ? .checkmarkSquare : .square)
                 .foregroundStyle(WatchStyle.accent).padding(.top, 2).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(task.text).font(.system(.body, design: .rounded, weight: .semibold))
@@ -154,7 +154,7 @@ struct WatchPersonalTaskRow: View {
                 Text(WatchTaskPresentation.due(task, today: today)).font(.caption).foregroundStyle(WatchStyle.secondaryAccent)
             }
             Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.caption)
+            JarvisIcon(.chevronRight).font(.caption)
                 .foregroundStyle(.secondary).accessibilityHidden(true)
         }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.vertical, 4).contentShape(Rectangle())

@@ -19,11 +19,16 @@ RULES = {
     "numericPadding": re.compile(r"\.padding\s*\(\s*(?:\.[A-Za-z]+\s*,\s*)?-?\d+(?:\.\d+)?", re.DOTALL),
     "numericFrame": re.compile(r"\.frame\s*\([^)]*?\b(?:min|max)?(?:Width|Height)\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
     "numericCornerRadius": re.compile(r"\bcornerRadius\s*:\s*-?\d+(?:\.\d+)?"),
+    "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
+    "hapticCall": re.compile(r"\.sensoryFeedback\s*\("),
+    "animationModifier": re.compile(r"(?m)^\s*\.animation\s*\("),
+    "withAnimationCall": re.compile(r"\bwithAnimation\s*\("),
 }
 CENTRAL_COMPONENTS = {
     "apps/ios/Jarvis/JarvisControls.swift",
     "apps/ios/Jarvis/JarvisDesignSystem.swift",
     "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterialSurface.swift",
+    "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisSwiftUITheme.swift",
 }
 
 

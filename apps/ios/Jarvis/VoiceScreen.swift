@@ -5,6 +5,7 @@ import SwiftUI
 
 struct VoiceScreenView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisWorkspaceRuntime) private var workspaceRuntime
@@ -81,7 +82,7 @@ struct VoiceScreenView: View {
                     cameraTile(camera, in: geometry.size)
                 }
             }
-            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: panelHeight)
+            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: panelHeight)
         }
         .toolbar(.hidden, for: .navigationBar)
         .task {
@@ -148,7 +149,7 @@ struct VoiceScreenView: View {
             }
             .padding(.top, fitsBelowOrb ? belowOrb : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
+            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
         }
         .frame(minHeight: statusHeight)
     }
@@ -270,7 +271,7 @@ struct VoiceScreenView: View {
                         .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.voiceStatusSpacing, style: .continuous))
                         .overlay(alignment: .bottomTrailing) {
                             if media.kind != .photo {
-                                Image(systemName: media.kind == .video ? "video.fill" : "rectangle.on.rectangle")
+                                JarvisIcon(media.kind == .video ? .videoFill : .rectangleOnRectangle)
                                     .font(.caption2)
                                     .foregroundStyle(.white)
                                     .jarvisPadding(.xxSmall)
@@ -505,7 +506,7 @@ struct VoiceScreenView: View {
 
     private var screenShareBar: some View {
         HStack(spacing: JarvisDesignTokens.voiceScreenShareBarSpacing) {
-            Image(systemName: "record.circle")
+            JarvisIcon(.recordCircle)
                 .accessibilityHidden(true)
             Text(JarvisVoiceLocalization.string(.sharingScreen))
                 .font(.body.weight(.medium))
@@ -544,7 +545,7 @@ struct VoiceScreenView: View {
             }
             .overlay(alignment: .bottomTrailing) {
                 if model.photoIsReady {
-                    Image(systemName: "checkmark.circle.fill")
+                    JarvisIcon(.checkmarkCircleFill)
                         .font(.title3)
                         .foregroundStyle(.white)
                         .padding(JarvisDesignTokens.voiceStatusSpacing / 2)
@@ -602,10 +603,10 @@ struct VoiceScreenView: View {
     private func minimizeVoice() {
         guard model.isSessionActive, !model.showsConnectionRecovery else { return }
         if !reduceMotion {
-            withAnimation(.spring(
+            JarvisMotion.animate(.spring(
                 response: JarvisDesignTokens.voiceMinimizeSpringResponse,
                 dampingFraction: JarvisDesignTokens.voiceMinimizeSpringDamping
-            )) {
+            ), profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                 model.minimize()
                 onMinimize()
             }

@@ -131,7 +131,7 @@ struct JarvisCalendarPage: View {
                                 }
                                 Text(event.title).font(.body.weight(.semibold)).multilineTextAlignment(.leading)
                                 Spacer()
-                                Image(systemName: draft?.id == event.id ? "chevron.down" : "chevron.right").font(.caption)
+                                JarvisIcon(draft?.id == event.id ? .chevronDown : .chevronRight).font(.caption)
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         if let draft, !draft.isNew, draft.id == event.id { Divider(); editor(draft) }

@@ -280,9 +280,11 @@ struct JarvisRim: ViewModifier {
                 pulse = 1
                 return
             }
-            withAnimation(.easeInOut(duration: scaledDuration)) { pulse = 1 - Double.random(in: state.pulseDepth) }
+            JarvisMotion.animate(.easeInOut(duration: scaledDuration), profileScale: theme.motion.scale,
+                                 reduceMotion: reduceMotion) { pulse = 1 - Double.random(in: state.pulseDepth) }
             try? await Task.sleep(for: .seconds(scaledDuration))
-            withAnimation(.easeInOut(duration: scaledDuration)) { pulse = 1 }
+            JarvisMotion.animate(.easeInOut(duration: scaledDuration), profileScale: theme.motion.scale,
+                                 reduceMotion: reduceMotion) { pulse = 1 }
             try? await Task.sleep(for: .seconds(scaledDuration))
         }
     }
@@ -365,7 +367,7 @@ struct JarvisIconButton: View {
     var body: some View {
         Button(action: action) {
             if isCompact {
-                Image(systemName: systemImage ?? "xmark")
+                systemImage.map(JarvisIcon.init) ?? JarvisIcon(.xmark)
                     .font(.system(size: JarvisDesignTokens.photoRemoveGlyphSize, weight: .regular))
                     .foregroundStyle(tint ?? JarvisDesignTokens.controlInk)
                     .opacity(isDisabled ? 0.4 : 1)
@@ -410,7 +412,7 @@ struct JarvisCheckButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+            JarvisIcon(isChecked ? .checkmarkCircleFill : .circle)
                 .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize))
                 .foregroundStyle(tint)
                 .opacity(isWorking ? 0.5 : 1)
@@ -711,7 +713,7 @@ private struct JarvisSelectionPressStyle: ButtonStyle {
                 y: isEnabled && configuration.isPressed && duration != nil ? JarvisDesignTokens.selectionPressScaleY : 1
             )
             .brightness(isEnabled && configuration.isPressed ? 0.03 : 0)
-            .animation(animation, value: configuration.isPressed)
+            .jarvisAnimation(animation, value: configuration.isPressed)
     }
 }
 
@@ -781,7 +783,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                 choices.jarvisGlassCapsule()
             }
         }
-        .animation(animation, value: selection)
+        .jarvisAnimation(animation, value: selection)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
     }
@@ -874,7 +876,7 @@ struct JarvisSearchField: View {
 
     var body: some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-            Image(systemName: "magnifyingglass")
+            JarvisIcon(.magnifyingGlass)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             TextField(placeholder, text: $text)
@@ -886,7 +888,7 @@ struct JarvisSearchField: View {
             if !text.isEmpty {
                 // Part of the field, not a second glass control: a bare glyph in a 44 pt target at the trailing edge.
                 Button { text = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
+                    JarvisIcon(.xmarkCircleFill)
                         .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize))
                         .foregroundStyle(.secondary)
                         .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
@@ -1369,7 +1371,7 @@ struct JarvisWaveform: View {
             )
         }
         .frame(height: JarvisDesignTokens.chatMinimumTapTarget)
-        .animation(levelAnimation, value: levels)
+        .jarvisAnimation(levelAnimation, value: levels)
         .accessibilityHidden(true)
     }
 }

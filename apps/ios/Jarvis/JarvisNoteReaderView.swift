@@ -107,7 +107,7 @@ struct JarvisNoteBodyView: View {
                 .accessibilityAddTraits(.isHeader)
         } else if block.isChecklist {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Image(systemName: block.isChecked ? "checkmark.square.fill" : "square")
+                JarvisIcon(block.isChecked ? .checkmarkSquareFill : .square)
                     .foregroundStyle(JarvisDesignTokens.notesTaskRing)
                     .accessibilityHidden(true)
                 Text(inline(block.text))

@@ -375,7 +375,7 @@ struct JarvisHealthArea: View {
             }
         }
         .jarvisPageHeader { header }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: dashboard?.preset)
+        .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: dashboard?.preset)
         .onAppear { goals = JarvisHealthGoals.load() }
         .jarvisPageBackground()
         .tint(JarvisDesignTokens.healthAccent)
@@ -589,7 +589,7 @@ struct JarvisHealthArea: View {
 
     private func lastLiftContent(_ lift: [String: JSONValue]) -> some View {
             HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-                Image(systemName: "dumbbell").foregroundStyle(JarvisDesignTokens.healthAccent)
+                JarvisIcon(.dumbbell).foregroundStyle(JarvisDesignTokens.healthAccent)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(lift["exerciseName"]?.stringValue ?? copy.text(.workout)).font(.body)
@@ -882,7 +882,7 @@ struct JarvisHealthArea: View {
 
     private func failureRow(_ failure: JarvisHealthFailure) -> some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-            Image(systemName: failure == .offline ? "wifi.slash" : "exclamationmark.triangle")
+            JarvisIcon(failure == .offline ? .wifiSlash : .exclamationmarkTriangle)
                 .accessibilityHidden(true)
             Text(failure.title(language: language))
                 .font(.subheadline)
@@ -903,7 +903,7 @@ struct JarvisHealthArea: View {
 
     private func freshnessLine(_ data: JarvisHealthDashboardData) -> some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-            Image(systemName: data.isStale ? "clock.arrow.circlepath" : "arrow.triangle.2.circlepath")
+            JarvisIcon(data.isStale ? .clockArrowCirclepath : .arrowTriangle2Circlepath)
                 .accessibilityHidden(true)
             Text(freshnessText(data))
                 .font(.caption)

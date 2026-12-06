@@ -135,6 +135,48 @@ public extension View {
     func jarvisSharedThemeProfile() -> some View {
         environment(\.jarvisThemeProfile, JarvisSharedThemeProfile.load())
     }
+
+    func jarvisHaptics<T: Equatable>(_ feedback: SensoryFeedback, trigger: T) -> some View {
+        sensoryFeedback(feedback, trigger: trigger)
+    }
+
+    func jarvisHaptics<T: Equatable>(_ feedback: SensoryFeedback, trigger: T,
+                                     condition: @escaping (T, T) -> Bool) -> some View {
+        sensoryFeedback(feedback, trigger: trigger, condition: condition)
+    }
+
+    func jarvisAnimation<Value: Equatable>(_ animation: Animation?, value: Value) -> some View {
+        modifier(JarvisMotionAnimation(animation: animation, value: value))
+    }
+}
+
+private struct JarvisMotionAnimation<Value: Equatable>: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
+    let animation: Animation?
+    let value: Value
+
+    func body(content: Content) -> some View {
+        content.animation(JarvisMotion.resolved(animation, profileScale: theme.motion.scale,
+                                                reduceMotion: reduceMotion), value: value)
+    }
+}
+
+public enum JarvisMotion {
+    public static func resolved(_ animation: Animation?, profileScale: Double, reduceMotion: Bool) -> Animation? {
+        guard !reduceMotion, profileScale > 0 else { return nil }
+        return animation
+    }
+
+    public static func duration(_ base: TimeInterval, profileScale: Double, reduceMotion: Bool) -> TimeInterval? {
+        guard !reduceMotion, profileScale > 0 else { return nil }
+        return base * min(2, max(0, profileScale.isFinite ? profileScale : 1))
+    }
+
+    public static func animate(_ animation: Animation?, profileScale: Double, reduceMotion: Bool,
+                               changes: () -> Void) {
+        withAnimation(resolved(animation, profileScale: profileScale, reduceMotion: reduceMotion), changes)
+    }
 }
 
 public extension JarvisSwiftUITheme.Motion {

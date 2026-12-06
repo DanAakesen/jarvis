@@ -185,7 +185,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             if editor == nil { pendingValue(text(.editorFeeds)) }
             ForEach(Array(feedRows.enumerated()), id: \.offset) { index, feed in
                 HStack(spacing: 8) {
-                    Image(systemName: "dot.radiowaves.up.forward")
+                    JarvisIcon(.dotRadiowavesUpForward)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                     Text(feed)
@@ -331,12 +331,12 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         JarvisLoadingView().accessibilityHidden(true)
                         Text(text(.editorSaving))
                     case .saved:
-                        Image(systemName: "checkmark.circle.fill")
+                        JarvisIcon(.checkmarkCircleFill)
                             .foregroundStyle(JarvisDesignTokens.secondaryAccent)
                             .accessibilityHidden(true)
                         Text(text(.editorSaved))
                     case .failed(let failure):
-                        Image(systemName: "exclamationmark.triangle.fill")
+                        JarvisIcon(.exclamationmarkTriangleFill)
                             .foregroundStyle(.red)
                             .accessibilityHidden(true)
                         Text(failureText(failure))

@@ -546,7 +546,7 @@ struct JarvisProactiveArea: View {
                             .lineLimit(2)
                     }
                     Spacer(minLength: 8)
-                    Image(systemName: "chevron.down")
+                    JarvisIcon(.chevronDown)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))

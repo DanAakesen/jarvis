@@ -42,6 +42,7 @@ private struct JarvisSwipeRow: ViewModifier {
     @Environment(\.jarvisOpenSwipeRow) private var openRow
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .caption2) private var actionWidth: CGFloat = 66
     @ScaledMetric(relativeTo: .caption2) private var labelHeight: CGFloat = 14
@@ -166,7 +167,7 @@ private struct JarvisSwipeRow: ViewModifier {
     private func close() { settle(.closed) }
 
     private func settle(_ target: JarvisSwipeReveal) {
-        withAnimation(reduceMotion ? nil : .snappy) {
+        JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
             if let openRow {
                 if target != .closed {
                     openRow.wrappedValue = JarvisOpenSwipeRow(id: id, reveal: target)

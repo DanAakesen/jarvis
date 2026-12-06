@@ -685,7 +685,7 @@ struct FactoryStateMessage: View {
 
     var body: some View {
         VStack(spacing: JarvisDesignTokens.factorySectionSpacing) {
-            Image(systemName: action == nil ? "tray" : "exclamationmark.arrow.circlepath")
+            JarvisIcon(action == nil ? .tray : .exclamationmarkArrowCirclepath)
                 .font(.system(size: JarvisDesignTokens.factoryStateIconSize))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
@@ -820,7 +820,7 @@ private struct JarvisFactoryBoardRow: View {
             }
             Spacer(minLength: 0)
             if task != nil || issueURL != nil {
-                Image(systemName: task == nil ? "arrow.up.right" : "chevron.right")
+                JarvisIcon(task == nil ? .arrowUpRight : .chevronRight)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
                     .jarvisPadding(.top, .xSmall)

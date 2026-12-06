@@ -30,7 +30,7 @@ struct JarvisHealthBodyChart: View {
                     HStack {
                         Text(copy.text(metric.title)).font(.subheadline.weight(.semibold))
                         Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                        JarvisIcon(.chevronRight).font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary).accessibilityHidden(true)
                     }
                     if let reading {

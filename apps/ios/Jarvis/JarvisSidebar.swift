@@ -137,7 +137,7 @@ struct JarvisSidebarReveal<Page: View>: View {
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .trailing)
             .coordinateSpace(name: VoiceWindowBand.coordinateSpace)
             .onPreferenceChange(VoiceWindowBand.self) { voiceWindowBand = $0 }
-            .animation(animation, value: progress)
+            .jarvisAnimation(animation, value: progress)
             .onChange(of: isDraggingClosed) { _, dragging in
                 if !dragging { navigation.cancelDrag() }
             }

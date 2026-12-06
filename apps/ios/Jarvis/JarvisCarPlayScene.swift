@@ -303,7 +303,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             let item = row(note.title, previews[note.path]?.first ?? note.directory) { [weak self] in
                 self?.toggleNote(note)
             }
-            item.setAccessoryImage(UIImage(systemName: excerpt == nil ? "chevron.down" : "chevron.up"))
+            item.setAccessoryImage(excerpt == nil ? JarvisIconName.chevronDown.uiImage : JarvisIconName.chevronUp.uiImage)
             noteRows.append(item)
             if let excerpt {
                 for line in excerpt { noteRows.append(row(line)) }
@@ -346,7 +346,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             shortcutOrb = renderer.uiImage?.withRenderingMode(.alwaysOriginal)
         }
         for (tab, list) in lists {
-            let voiceButton = CPGridButton(titleVariants: ["Voice"], image: shortcutOrb ?? UIImage(systemName: "mic.fill")!) { [weak self] _ in
+            let voiceButton = CPGridButton(titleVariants: ["Voice"], image: shortcutOrb ?? JarvisIconName.micFill.uiImage!) { [weak self] _ in
                 self?.startVoice()
             }
             let options: [(String, String, Bool)]
@@ -478,7 +478,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 ("Move to tomorrow", { [weak self] in self?.write(task, complete: false) })
             ])
         }
-        item.setImage(UIImage(systemName: "circle"))
+        item.setImage(JarvisIconName.circle.uiImage)
         item.accessoryType = .disclosureIndicator
         return item
     }

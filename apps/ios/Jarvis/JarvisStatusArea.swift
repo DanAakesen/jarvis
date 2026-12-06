@@ -517,7 +517,7 @@ private struct JarvisStatusRow<Detail: View>: View {
                             .fixedSize()
                             .layoutPriority(1)
                     }
-                    Image(systemName: "chevron.down")
+                    JarvisIcon(.chevronDown)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))

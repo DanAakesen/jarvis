@@ -10,6 +10,7 @@ struct VoiceContentSlot: View {
     @Binding var height: CGFloat
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @Binding var isExpanded: Bool
     @State private var summaryHeight: CGFloat?
 
@@ -28,7 +29,7 @@ struct VoiceContentSlot: View {
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: hasVisuals)
+        .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: hasVisuals)
         .onChange(of: hasVisuals, initial: true) { _, visible in
             if !visible {
                 height = 0
@@ -135,13 +136,14 @@ private struct VoiceVisualCarousel: View {
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
             .contentShape(Rectangle())
             .clipped()
-            .animation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: selectedID)
+            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: selectedID)
             .gesture(VoiceWindowPan(
                 canPage: entries.count > 1, isExpanded: isExpanded,
                 drag: { horizontalDrag = $0 },
                 finish: { projected in
                     let next = index + (projected < 0 ? 1 : -1)
-                    withAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion) {
+                    JarvisMotion.animate(JarvisDesignTokens.voicePanelMotion, profileScale: theme.motion.scale,
+                                         reduceMotion: reduceMotion) {
                         horizontalDrag = 0
                         if abs(projected) > stride * 0.2, entries.indices.contains(next) {
                             runtime.selectVoiceVisual(entries[next].id)

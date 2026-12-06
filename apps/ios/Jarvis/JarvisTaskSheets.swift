@@ -98,7 +98,7 @@ struct JarvisTaskRowContent: View {
             }
             .jarvisPadding(.vertical, .listRowVertical)
             if isPinned {
-                Image(systemName: "pin.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                JarvisIcon(.pinFill).foregroundStyle(.secondary).accessibilityHidden(true)
             }
         }
         .jarvisPadding(.leading, .xSmall)

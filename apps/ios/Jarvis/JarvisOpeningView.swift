@@ -89,7 +89,7 @@ struct JarvisActivityBar: View {
                     Capsule()
                         .fill(JarvisDesignTokens.openingAccent)
                         .frame(width: width * fraction)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
+                        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
                 } else if reduceMotion || isPaused {
                     TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: isPaused)) { timeline in
                         let beat = 0.5 + 0.5 * sin(timeline.date.timeIntervalSinceReferenceDate * 2 * .pi / 1.6)

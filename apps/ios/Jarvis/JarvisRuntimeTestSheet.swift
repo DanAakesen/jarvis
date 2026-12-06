@@ -437,7 +437,7 @@ struct JarvisRuntimeTestSheet: View {
                         Text(copy(model.sending ? (model.isReconnecting ? .thinkingReconnecting :
                                 (model.phase == .tools ? .turnWorking : .turnThinking)) : .toolActivity))
                         if !model.tools.isEmpty { Text("\(model.tools.count)") }
-                        Image(systemName: toolsExpanded ? "chevron.down" : "chevron.right")
+                        JarvisIcon(toolsExpanded ? .chevronDown : .chevronRight)
                             .accessibilityHidden(true)
                     }
                     .font(.footnote).foregroundStyle(.secondary)

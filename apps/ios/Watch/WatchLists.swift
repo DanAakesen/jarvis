@@ -192,7 +192,7 @@ struct WatchFactoryView: View {
                     Label {
                         Text(project.name).font(.system(.headline, design: .rounded))
                     } icon: {
-                        Image(systemName: "folder").foregroundStyle(WatchStyle.accent)
+                        JarvisIcon(.folder).foregroundStyle(WatchStyle.accent)
                     }
                 }
             }

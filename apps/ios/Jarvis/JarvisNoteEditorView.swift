@@ -600,7 +600,7 @@ struct JarvisNoteConflictSheet: View {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(rows) { row in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Image(systemName: row.kind == .added ? "plus" : row.kind == .removed ? "minus" : "circle.fill")
+                            JarvisIcon(row.kind == .added ? .plus : row.kind == .removed ? .minus : .circleFill)
                                 .font(.caption2)
                                 .frame(width: 14)
                                 .foregroundStyle(row.kind == .same ? Color.secondary.opacity(0.4) : Color.primary)

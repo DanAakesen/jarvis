@@ -172,7 +172,7 @@ struct JarvisDetailRow: View {
                 Text(value).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
             }
             if action != nil {
-                Image(systemName: "chevron.right")
+                JarvisIcon(.chevronRight)
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
@@ -214,7 +214,7 @@ struct JarvisChoiceRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
                     .font(.title3)
                     .foregroundStyle(isSelected ? JarvisDesignTokens.notesTaskRing : Color.secondary)
                     .accessibilityHidden(true)
@@ -255,7 +255,7 @@ struct JarvisTaskRing: View {
             if isBusy {
                 JarvisLoadingView(size: .inline)
             } else if isDone {
-                Image(systemName: "checkmark.circle.fill")
+                JarvisIcon(.checkmarkCircleFill)
                     .resizable().scaledToFit()
                     .foregroundStyle(JarvisDesignTokens.notesTaskRing)
             } else {

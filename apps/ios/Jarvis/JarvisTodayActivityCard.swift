@@ -97,7 +97,8 @@ struct JarvisTodayActivityCard: View {
         if reduceMotion {
             change()
         } else {
-            withAnimation(.snappy(duration: 0.25), change)
+            JarvisMotion.animate(.snappy(duration: 0.25), profileScale: theme.motion.scale,
+                                 reduceMotion: reduceMotion, changes: change)
         }
     }
 

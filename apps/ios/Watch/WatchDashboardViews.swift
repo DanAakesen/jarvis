@@ -136,7 +136,7 @@ struct WatchDashboardView: View {
                 .accessibilityHidden(true)
             NavigationLink(value: WatchRoute.menu) {
                 HStack(spacing: 4) {
-                    Image(systemName: "square.grid.2x2").foregroundStyle(WatchStyle.accent)
+                    JarvisIcon(.squareGrid2x2).foregroundStyle(WatchStyle.accent)
                     Text("Menu")
                 }
                 .frame(maxWidth: .infinity, minHeight: WatchStyle.controlHeight)
@@ -156,10 +156,10 @@ struct WatchDashboardView: View {
                 let next = entries.first
                 HStack(alignment: .firstTextBaseline) {
                     Label { WatchDashboardHeading(title: "Up Next") } icon: {
-                        Image(systemName: "calendar").foregroundStyle(WatchStyle.accent)
+                        JarvisIcon(.calendar).foregroundStyle(WatchStyle.accent)
                     }
                     Spacer(minLength: 3)
-                    Image(systemName: "chevron.forward")
+                    JarvisIcon(.chevronForward)
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
@@ -333,7 +333,7 @@ struct WatchDashboardSection<Content: View>: View {
                     Image(systemName: symbol).foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
                     WatchDashboardHeading(title: title)
                     Spacer()
-                    Image(systemName: "chevron.forward")
+                    JarvisIcon(.chevronForward)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)

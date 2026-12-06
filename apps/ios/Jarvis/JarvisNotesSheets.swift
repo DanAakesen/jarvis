@@ -135,13 +135,13 @@ struct JarvisFolderChooserSheet: View {
             }
             JarvisRowButton(identifier: "folders.row.\(row.path)", action: { selection = row.path; folderError = nil }) {
                 HStack(spacing: 12) {
-                    Image(systemName: row.path.isEmpty ? "tray.full" : "folder")
+                    JarvisIcon(row.path.isEmpty ? .trayFull : .folder)
                         .foregroundStyle(JarvisDesignTokens.primaryAccent)
                         .accessibilityHidden(true)
                     Text(row.name).font(.body).foregroundStyle(.primary)
                     Spacer(minLength: 0)
                     if isSelected {
-                        Image(systemName: "checkmark").foregroundStyle(JarvisDesignTokens.primaryAccent).accessibilityHidden(true)
+                        JarvisIcon(.checkmark).foregroundStyle(JarvisDesignTokens.primaryAccent).accessibilityHidden(true)
                     }
                 }
                 .jarvisPadding(.horizontal, .small)

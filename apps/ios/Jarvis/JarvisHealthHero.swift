@@ -273,8 +273,8 @@ struct JarvisHealthBarChart: View {
             }
         }
         .frame(height: JarvisDesignTokens.healthChartHeight)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.6), value: grown)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selected)
+        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.6), value: grown)
+        .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selected)
         .accessibilityLabel(title)
         .accessibilityValue(summary)
     }

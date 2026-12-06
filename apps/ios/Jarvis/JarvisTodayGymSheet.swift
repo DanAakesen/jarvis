@@ -138,8 +138,8 @@ struct JarvisTodayGymSheet: View {
         .presentationDragIndicator(.visible)
         .accessibilityIdentifier("\(prefix).sheet")
         .interactiveDismissDisabled(status == .saving)
-        .animation(reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.filterAnimationDuration), value: status)
-        .sensoryFeedback(.success, trigger: status == .saved) { _, saved in saved }
+        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.filterAnimationDuration), value: status)
+        .jarvisHaptics(.success, trigger: status == .saved) { _, saved in saved }
     }
 
     private var liftFields: some View {
@@ -207,7 +207,7 @@ struct JarvisTodayGymSheet: View {
             resetStatus()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
                     .foregroundStyle(isSelected ? JarvisDesignTokens.primaryAccent : Color.secondary)
                     .accessibilityHidden(true)
                 Text(title).font(.subheadline).multilineTextAlignment(.leading)

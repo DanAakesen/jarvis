@@ -8,6 +8,7 @@ struct JarvisChatToolActivityList: View {
     let identifierPrefix: String
     @State private var expanded: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
@@ -28,7 +29,7 @@ struct JarvisChatToolActivityList: View {
         let title = displayName(group.toolName)
         return VStack(alignment: .leading, spacing: 0) {
             JarvisRowButton(identifier: "\(identifierPrefix).toolGroup.\(group.id)", action: {
-                withAnimation(reduceMotion ? nil : .default) {
+                JarvisMotion.animate(.default, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                     if isExpanded { expanded.remove(group.id) } else { expanded.insert(group.id) }
                 }
             }) {

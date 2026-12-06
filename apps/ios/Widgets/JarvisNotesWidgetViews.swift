@@ -88,7 +88,7 @@ struct JarvisUpcomingWidgetView: View {
                 Label {
                     Text(JarvisWidgetCopy.upToDate.text(language: entry.language)).font(.subheadline.weight(.semibold))
                 } icon: {
-                    Image(systemName: "checkmark").foregroundStyle(JarvisPalette.shared.primaryColor)
+                    JarvisIcon(.checkmark).foregroundStyle(JarvisPalette.shared.primaryColor)
                 }
             }
             if let next = data?.futureTasks?.first {
@@ -110,7 +110,7 @@ struct JarvisUpcomingWidgetView: View {
                 }
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: future ? "circle" : "circle.fill")
+                    JarvisIcon(future ? .circle : .circleFill)
                         .font(.system(size: 6)).foregroundStyle(JarvisPalette.shared.primaryColor)
                         .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
                         .accessibilityHidden(true)

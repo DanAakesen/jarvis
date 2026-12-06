@@ -319,7 +319,9 @@ private final class JarvisGateModel: ObservableObject {
         openingCap?.cancel()
         let duration = UIAccessibility.isReduceMotionEnabled
             ? JarvisDesignTokens.openingReducedFadeDuration : JarvisDesignTokens.openingFadeDuration
-        withAnimation(.easeOut(duration: duration)) { openingState = .fading }
+        JarvisMotion.animate(.easeOut(duration: duration),
+                             profileScale: JarvisSharedThemeProfile.load().motionScale,
+                             reduceMotion: false) { openingState = .fading }
         refreshOverlay()
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(duration + 0.05))
@@ -716,7 +718,7 @@ private struct JarvisGateSurface: View {
                     orb
 
                     if isLocked {
-                        Image(systemName: "faceid")
+                        JarvisIcon(.faceID)
                             .font(.system(size: JarvisDesignTokens.gateFaceIDSymbolSize, weight: .regular))
                             .foregroundStyle(.primary)
                             .accessibilityLabel(language.faceIDLabel)
@@ -732,7 +734,7 @@ private struct JarvisGateSurface: View {
             }
         }
         .ignoresSafeArea()
-        .animation(.easeInOut(duration: JarvisDesignTokens.gateStateFadeDuration), value: presentation)
+        .jarvisAnimation(.easeInOut(duration: JarvisDesignTokens.gateStateFadeDuration), value: presentation)
     }
 
     @ViewBuilder

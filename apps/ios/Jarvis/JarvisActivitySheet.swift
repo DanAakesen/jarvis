@@ -4,6 +4,7 @@ import SwiftUI
 struct JarvisActivitySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var expandedGroups = Set<String>()
     @ObservedObject var model: JarvisChatModel
     let kind: ActivitySheetKind
@@ -311,14 +312,14 @@ struct JarvisActivitySheet: View {
             ], isEnabled: !model.fixtureMode && !busy)
             if group.olderCount > 0 {
                 JarvisRowButton(identifier: "activity.older.\(group.id)") {
-                    withAnimation(reduceMotion ? nil : .snappy) {
+                    JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                         if !expandedGroups.insert(group.id).inserted { expandedGroups.remove(group.id) }
                     }
                 } content: {
                     HStack {
                         Text(String(format: copy(.groupMore), group.olderCount))
                         Spacer()
-                        Image(systemName: expandedGroups.contains(group.id) ? "chevron.up" : "chevron.down")
+                        JarvisIcon(expandedGroups.contains(group.id) ? .chevronUp : .chevronDown)
                             .accessibilityHidden(true)
                     }
                 }
@@ -364,7 +365,7 @@ struct JarvisActivitySheet: View {
                 HStack {
                     content()
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
+                    JarvisIcon(.chevronRight)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)

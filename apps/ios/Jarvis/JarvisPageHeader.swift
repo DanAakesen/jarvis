@@ -549,7 +549,7 @@ struct JarvisDashboardDisclosure: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Text(title)
-                Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
+                JarvisIcon(expanded ? .chevronUp : .chevronDown).font(.caption2)
             }
             .font(.footnote.weight(.semibold))
             .foregroundStyle(JarvisDesignTokens.primaryAccent)

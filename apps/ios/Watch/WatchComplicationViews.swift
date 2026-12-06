@@ -104,7 +104,7 @@ struct WatchTaskPreviewRows: View {
         VStack(alignment: .leading, spacing: compact ? 5 : 8) {
             ForEach(Array(titles.enumerated()), id: \.offset) { _, title in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: "square").font(.system(size: compact ? 10 : 12, weight: .medium))
+                    JarvisIcon(.square).font(.system(size: compact ? 10 : 12, weight: .medium))
                         .foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
                     Text(title).font(.system(size: compact ? 12 : 14, weight: .medium, design: .rounded))
                         .foregroundStyle(.white).lineLimit(compact ? 1 : 2)

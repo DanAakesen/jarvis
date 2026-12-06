@@ -20,11 +20,11 @@ struct CarScheduleActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) { Text(context.state.starts, style: .time) }
             } compactLeading: {
-                Image(systemName: "calendar")
+                JarvisIcon(.calendar)
             } compactTrailing: {
                 if context.isStale { Text("Ended") } else { Text(context.state.starts, style: .time) }
             } minimal: {
-                Image(systemName: "calendar")
+                JarvisIcon(.calendar)
             }
         }
         .supplementalActivityFamilies([.small])

@@ -127,7 +127,7 @@ struct JarvisAppleMapsCard: View {
                         .accessibilityLabel("Route distance \(distance)")
                 }
                 if let disclosure {
-                    Image(systemName: disclosure ? "chevron.up" : "chevron.down")
+                    JarvisIcon(disclosure ? .chevronUp : .chevronDown)
                         .font(.caption).foregroundStyle(active ? JarvisDesignTokens.primaryAccent : Color.secondary).accessibilityHidden(true)
                 }
             }

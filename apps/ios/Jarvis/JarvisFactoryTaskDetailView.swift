@@ -113,7 +113,7 @@ struct JarvisFactoryTaskDetailView: View {
                     if deliveryLoading {
                         ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: "arrow.clockwise")
+                        JarvisIcon(.arrowClockwise)
                             .font(.system(size: 14, weight: .semibold))
                     }
                 }
@@ -250,7 +250,7 @@ struct JarvisFactoryTaskDetailView: View {
             if stage.id == "checks", let runs = delivery?.pullRequest?.checkRuns, !runs.isEmpty {
                 ForEach(Array(runs.prefix(8).enumerated()), id: \.offset) { _, check in
                     HStack(spacing: 7) {
-                        Image(systemName: check.state == "passed" ? "checkmark.circle.fill" : check.state == "failed" ? "xmark.octagon.fill" : "clock")
+                        JarvisIcon(check.state == "passed" ? .checkmarkCircleFill : check.state == "failed" ? .xmarkOctagonFill : .clock)
                             .foregroundStyle(check.state == "failed" ? .red : check.state == "passed" ? JarvisDesignTokens.secondaryAccent : .secondary)
                         Text(check.name).font(.caption).lineLimit(1)
                         Spacer(minLength: 4)
@@ -1005,7 +1005,7 @@ private struct FactoryTimelineRow: View {
                     Text(verbatim: entry.text)
                         .lineLimit(3)
                 } icon: {
-                    Image(systemName: entry.needsAttention ? "exclamationmark.triangle" : "text.bubble")
+                    JarvisIcon(entry.needsAttention ? .exclamationmarkTriangle : .textBubble)
                 }
                 .font(.body)
             }

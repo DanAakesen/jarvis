@@ -14,7 +14,8 @@
 and component gallery. The owner Appearance registry supplies Basic and Advanced fields. The iPhone app resolves
 native spacing, corners and motion, with the shared profile applied to supported Watch, widget and Live Activity
 surfaces. Simulator gallery fixtures exercise corner and density extremes, motion, light/dark, Reduce Transparency
-and accessibility text. U4's remaining legacy value comparison and U7's device leaks and cleanup stay open.
+and accessibility text. U4 centralizes SF Symbols, motion and haptics, and adds a component disposition catalogue to
+the release PR. The full legacy value comparison and U7's physical device acceptance and cleanup stay open.
 
 These are priority ranks, not the historical phase IDs. Dan's daily core, in order: **1. Jarvis project** (issues, PRs, workers, releases), **2. Notes**, **3. Tasks**, **4. Workouts**, **5. Nutrition** when logging food (kcal logged and left today, protein still needed), **6. Banking** later (see F).
 

@@ -19,7 +19,7 @@ struct FactoryTaskActivitySurface: View {
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.medium) {
             HStack(spacing: theme.spacing.medium) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                JarvisIcon(.chevronLeftForwardslashChevronRight)
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(accent)
                     .frame(width: 42, height: 42)

@@ -318,7 +318,7 @@ private struct TimelineRenderer: View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
             ForEach(Array(data.events.enumerated()), id: \.offset) { _, event in
                 HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
-                    Image(systemName: "circle.fill")
+                    JarvisIcon(.circleFill)
                         .font(.system(size: JarvisDesignTokens.timelineMarkerSize))
                         .foregroundStyle(Color.accentColor)
                         .padding(.top, JarvisDesignTokens.timelineMarkerTopInset)
@@ -1027,7 +1027,7 @@ private struct GeneratedWorkspacePreviewGallery: View {
                             view: view,
                             runtime: runtime,
                             language: language,
-                            previewImage: Image(systemName: "photo"),
+                            previewImage: JarvisIconName.photo.image,
                             onAction: { _ in }
                         )
                         .padding(JarvisDesignTokens.contentInset)

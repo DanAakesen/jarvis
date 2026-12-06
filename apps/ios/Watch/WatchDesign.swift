@@ -101,16 +101,16 @@ struct WatchGlyph: View {
             case .dictate:
                 HStack(spacing: 2) {
                     WatchMiniWave()
-                    Image(systemName: "mic.fill").resizable().scaledToFit().frame(width: 12)
+                    JarvisIconName.micFill.image.resizable().scaledToFit().frame(width: 12)
                     WatchMiniWave()
                 }
-            case .chat: Image(systemName: "ellipsis.bubble").resizable().scaledToFit()
-            case .tasks: Image(systemName: "checklist").resizable().scaledToFit()
-            case .factory: Image(systemName: "chevron.left.forwardslash.chevron.right").resizable().scaledToFit()
+            case .chat: JarvisIconName.ellipsisBubble.image.resizable().scaledToFit()
+            case .tasks: JarvisIconName.checklist.image.resizable().scaledToFit()
+            case .factory: JarvisIconName.chevronLeftForwardslashChevronRight.image.resizable().scaledToFit()
             case .logLift:
                 VStack(spacing: 2) {
-                    Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    Image(systemName: "dumbbell.fill").font(.system(size: 18, weight: .semibold))
+                    JarvisIcon(.plus).font(.system(size: 12, weight: .semibold))
+                    JarvisIcon(.dumbbellFill).font(.system(size: 18, weight: .semibold))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }.foregroundStyle(WatchStyle.accent).accessibilityHidden(true)

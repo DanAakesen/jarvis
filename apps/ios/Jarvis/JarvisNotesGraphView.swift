@@ -61,7 +61,7 @@ struct JarvisNotesGraphView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
             isCheap = JarvisNeuralRendering.usesCheapPath
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: focusFeedback)
+        .jarvisHaptics(.impact(weight: .light), trigger: focusFeedback)
     }
 
     // MARK: Legend
@@ -342,7 +342,7 @@ struct JarvisNotesGraphView: View {
         let summary = JarvisGraphTaskSummary(openTaskCount: node.openTaskCount)
         return JarvisRowButton(identifier: "notes.graph.title", action: { Task { await onOpen(node) } }) {
             HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
-                Image(systemName: "doc.text")
+                JarvisIcon(.docText)
                     .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .accessibilityHidden(true)

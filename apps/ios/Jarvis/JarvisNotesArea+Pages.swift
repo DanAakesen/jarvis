@@ -148,7 +148,7 @@ extension JarvisNotesArea {
             Button {
                 Task { await setPinned(path, pinned: false) }
             } label: {
-                Image(systemName: "pin.slash")
+                JarvisIcon(.pinSlash)
                     .font(.caption)
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .frame(width: 44, height: 44)
@@ -192,7 +192,7 @@ extension JarvisNotesArea {
                         JarvisLoadingView(size: .inline)
                             .frame(width: JarvisDesignTokens.notesIconSize + 6, height: JarvisDesignTokens.notesIconSize + 6)
                     } else {
-                        Image(systemName: "doc.text")
+                        JarvisIcon(.docText)
                             .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                             .foregroundStyle(JarvisDesignTokens.primaryAccent)
                             .frame(width: JarvisDesignTokens.notesIconSize + 6)
@@ -203,7 +203,7 @@ extension JarvisNotesArea {
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
-                    Image(systemName: isPinned ? "pin.fill" : "chevron.right")
+                    JarvisIcon(isPinned ? .pinFill : .chevronRight)
                         .font(isPinned ? .body : .footnote.weight(.semibold))
                         .foregroundStyle(isPinned ? JarvisDesignTokens.primaryAccent : Color.secondary.opacity(0.7))
                         .accessibilityHidden(true)
@@ -227,7 +227,7 @@ extension JarvisNotesArea {
     private func folderRow(_ folder: VaultFolderNode) -> some View {
         JarvisRowButton(identifier: "notes.folder.\(folder.path)", action: { navigateToFolder(folder.path) }) {
             HStack(spacing: 8) {
-                Image(systemName: "folder")
+                JarvisIcon(.folder)
                     .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                     .foregroundStyle(JarvisNotesFolderPalette.color(folder.path))
                     .frame(width: JarvisDesignTokens.notesIconSize + 6)
@@ -445,7 +445,7 @@ extension JarvisNotesArea {
                             let isLast = hit.nodeId == notes.last?.nodeId
                             JarvisRowButton(identifier: "notes.search.note.\(node.path)", action: { Task { await openNote(path: node.path) } }) {
                                 HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
-                                    Image(systemName: "doc.text")
+                                    JarvisIcon(.docText)
                                         .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                                         .foregroundStyle(JarvisDesignTokens.primaryAccent)
                                         .accessibilityHidden(true)
@@ -456,7 +456,7 @@ extension JarvisNotesArea {
                                             .lineLimit(JarvisDesignTokens.notesSearchSnippetLineLimit)
                                     }
                                     Spacer(minLength: 0)
-                                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                                    JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
                                         .foregroundStyle(Color.secondary.opacity(0.7)).accessibilityHidden(true)
                                 }
                                 .jarvisPadding(.horizontal, .large)
@@ -522,9 +522,9 @@ struct JarvisPinnedNoteTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Image(systemName: opening ? "hourglass" : "doc.text")
+                JarvisIcon(opening ? .hourglass : .docText)
                 Spacer()
-                if showsPin { Image(systemName: "pin.fill").font(.caption) }
+                if showsPin { JarvisIcon(.pinFill).font(.caption) }
             }.foregroundStyle(JarvisDesignTokens.primaryAccent)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)

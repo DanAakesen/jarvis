@@ -334,7 +334,7 @@ struct JarvisChatScreen: View {
             stopVideo()
             if isScreenSharing { stopScreenSharing() }
         }
-        .animation(
+        .jarvisAnimation(
             reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.chatMessageAnimationDuration),
             value: model.messages.count
         )
@@ -588,9 +588,9 @@ struct JarvisChatScreen: View {
                 if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
             }) {
                 HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
-                    Image(systemName: "wrench.and.screwdriver")
+                    JarvisIcon(.wrenchAndScrewdriver)
                     Text(copy(.toolActivity))
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    JarvisIcon(expanded ? .chevronDown : .chevronRight)
                         .accessibilityHidden(true)
                 }
                 .font(.caption)
@@ -679,7 +679,7 @@ struct JarvisChatScreen: View {
                 Text(model.isReconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
-                Image(systemName: liveToolsExpanded ? "chevron.down" : "chevron.right")
+                JarvisIcon(liveToolsExpanded ? .chevronDown : .chevronRight)
                     .accessibilityHidden(true)
             }
             .font(.footnote)
@@ -789,7 +789,7 @@ struct JarvisChatScreen: View {
                             .accessibilityIdentifier("chat.pendingPhoto.\(attachment.id)")
                         } else {
                             HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
-                                Image(systemName: "doc")
+                                JarvisIcon(.doc)
                                     .accessibilityHidden(true)
                                 Text(attachment.name)
                                     .lineLimit(1)

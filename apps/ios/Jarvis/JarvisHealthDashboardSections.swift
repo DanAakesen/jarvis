@@ -292,7 +292,7 @@ struct JarvisHealthSessionsSection: View {
                     .foregroundStyle(.secondary)
             }
             if row["id"]?.stringValue != nil, row["device_only"]?.booleanValue != true {
-                Image(systemName: "chevron.right")
+                JarvisIcon(.chevronRight)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
@@ -433,10 +433,10 @@ struct JarvisHealthStateLine: View {
                     .controlSize(.small)
                     .accessibilityHidden(true)
             } else if state == .offline {
-                Image(systemName: "wifi.slash")
+                JarvisIcon(.wifiSlash)
                     .accessibilityHidden(true)
             } else if state == .failed {
-                Image(systemName: "exclamationmark.triangle")
+                JarvisIcon(.exclamationmarkTriangle)
                     .accessibilityHidden(true)
             }
             Text(label)

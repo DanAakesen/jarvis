@@ -38,6 +38,43 @@ class DesignGuardTests(unittest.TestCase):
             file.write_text("struct PrivateStyle: ButtonStyle {}\n", encoding="utf-8")
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["ButtonStyle"], 1)
 
+    def test_seeded_literal_icon_violation_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                'Image(systemName: "trash")\n'
+                'Image(systemName: expanded ? "chevron.down" : "chevron.right")\n'
+                'UIImage(systemName: "circle")\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["literalIcon"], 3)
+
+    def test_seeded_haptic_call_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('SomeView().sensoryFeedback(.success, trigger: saved)\n', encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["hapticCall"], 1)
+
+    def test_seeded_animation_modifier_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('Text("x")\n    .animation(.default, value: visible)\n', encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["animationModifier"], 1)
+
+    def test_seeded_with_animation_call_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('withAnimation(.default) { value.toggle() }\n', encoding="utf-8")
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["withAnimationCall"], 1)
+
     def test_retired_page_metrics_vocabulary_stays_deleted(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

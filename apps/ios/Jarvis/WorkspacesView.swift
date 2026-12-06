@@ -4,6 +4,7 @@ import SwiftUI
 struct WorkspacesView: View {
     @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var loadState: LoadState = .loading
     @State private var signInRequired = false
     @State private var items: [SavedWorkspaceItem] = []
@@ -99,7 +100,8 @@ struct WorkspacesView: View {
             isSelected: selected,
             usesSelectionFeedback: true
         ) {
-            withAnimation(reduceMotion ? nil : .snappy(duration: JarvisDesignTokens.filterAnimationDuration)) {
+            JarvisMotion.animate(.snappy(duration: JarvisDesignTokens.filterAnimationDuration),
+                                 profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                 selectedKind = selected ? nil : kind
             }
         }
@@ -107,7 +109,7 @@ struct WorkspacesView: View {
 
     private var searchField: some View {
         HStack(spacing: JarvisDesignTokens.rowSpacing) {
-            Image(systemName: "magnifyingglass")
+            JarvisIcon(.magnifyingGlass)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             TextField(text(.search), text: $query)

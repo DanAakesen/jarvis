@@ -79,7 +79,7 @@ struct JarvisXWatchView: View {
     private func watchRow(_ watch: JarvisXWatch) -> some View {
         JarvisRowButton(identifier: "proactive.xWatch.\(watch.id)", action: { selection = watch }) {
             JarvisThemeHStack(alignment: .center, spacing: .medium) {
-                Image(systemName: watch.handle == nil ? "number" : "at")
+                JarvisIcon(watch.handle == nil ? .number : .at)
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .frame(width: 24)
                     .accessibilityHidden(true)
@@ -92,7 +92,7 @@ struct JarvisXWatchView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary).accessibilityHidden(true)
             }
             .foregroundStyle(.primary)
@@ -294,7 +294,7 @@ private struct JarvisXWatchEditor: View {
                 Label(title, systemImage: symbol)
                 Spacer(minLength: 0)
                 if draft.delivery == choice {
-                    Image(systemName: "checkmark").foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    JarvisIcon(.checkmark).foregroundStyle(JarvisDesignTokens.primaryAccent)
                         .accessibilityHidden(true)
                 }
             }

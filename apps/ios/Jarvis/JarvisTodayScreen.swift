@@ -22,6 +22,7 @@ struct JarvisTodayScreen: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
@@ -261,7 +262,7 @@ struct JarvisTodayScreen: View {
             JarvisIconButton(title: "Calendar", systemImage: "calendar", identifier: "today.calendar",
                              tint: JarvisDesignTokens.primaryAccent, action: onCalendar)
         }
-        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: tab)
+        .jarvisAnimation(reduceMotion ? nil : .snappy(duration: 0.25), value: tab)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy(.agendaAndTasks))
         .accessibilityIdentifier("today.agenda")
@@ -404,7 +405,7 @@ struct JarvisTodayScreen: View {
                         Text(time(row)).font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Image(systemName: nextDetailID == row.id ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    JarvisIcon(nextDetailID == row.id ? .chevronDown : .chevronRight).font(.caption).foregroundStyle(.secondary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             if nextDetailID == row.id, case .entry(let event) = row {
@@ -617,7 +618,8 @@ struct JarvisTodayScreen: View {
         }
         flightRisen = false
         flyingText = text
-        withAnimation(.easeOut(duration: 0.45)) { flightRisen = true }
+        JarvisMotion.animate(.easeOut(duration: 0.45), profileScale: theme.motion.scale,
+                             reduceMotion: reduceMotion) { flightRisen = true }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(450))
             flyingText = nil
@@ -820,7 +822,8 @@ private struct JarvisTodayShimmer<Content: View>: View {
             }
             .onAppear {
                 guard isAnimated else { return }
-                withAnimation(.linear(duration: 6).repeatForever(autoreverses: false)) { phase = 1 }
+                JarvisMotion.animate(.linear(duration: 6 / max(theme.motion.scale, 0.01)).repeatForever(autoreverses: false),
+                                     profileScale: theme.motion.scale, reduceMotion: reduceMotion) { phase = 1 }
             }
     }
 }

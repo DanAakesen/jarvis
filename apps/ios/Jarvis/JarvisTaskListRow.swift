@@ -69,7 +69,7 @@ struct JarvisTaskListRow: View {
     var body: some View {
         JarvisRowButton(identifier: "\(accessibilityPrefix).open", action: onOpen) {
             JarvisThemeHStack(alignment: .center, spacing: .medium) {
-                Image(systemName: "checklist")
+                JarvisIcon(.checklist)
                     .font(.system(size: iconSize, weight: .regular))
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .frame(width: iconSize + theme.spacing.xSmall,
@@ -140,7 +140,7 @@ struct JarvisTaskListRow: View {
             // List's automatic Label style can hide the word and give the symbol
             // an expanded row proposal. Keep this compact metadata explicit.
             HStack(spacing: 3) {
-                Image(systemName: "flag").accessibilityHidden(true)
+                JarvisIcon(.flag).accessibilityHidden(true)
                 Text(priority)
             }
             .foregroundStyle(priorityColor)

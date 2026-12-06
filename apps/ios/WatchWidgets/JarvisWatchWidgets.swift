@@ -71,7 +71,7 @@ private struct WatchVoiceComplicationGlyph: View {
         if renderingMode == .fullColor && !isDimmed {
             WatchOrb()
         } else {
-            Image(systemName: "waveform")
+            JarvisIcon(.waveform)
                 .resizable().scaledToFit().padding(3).widgetAccentable()
         }
     }

@@ -58,7 +58,7 @@ private struct WatchDictateButton: View {
     @State private var presenting = false
     var body: some View {
         Button { beginDictation() } label: {
-            Image(systemName: "mic.fill").frame(width: 32, height: 38)
+            JarvisIcon(.micFill).frame(width: 32, height: 38)
         }.buttonStyle(.plain).foregroundStyle(WatchStyle.accent)
             .disabled(presenting).accessibilityLabel("Dictate " + title)
     }
@@ -114,7 +114,7 @@ struct WatchAddButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(action: action) { Image(systemName: "plus").font(.title3).frame(width: 44, height: 44) }
+        Button(action: action) { JarvisIcon(.plus).font(.title3).frame(width: 44, height: 44) }
             .buttonStyle(.plain).foregroundStyle(WatchStyle.accent).accessibilityLabel(title)
     }
 }

@@ -190,7 +190,7 @@ struct JarvisSettingsEditorView: View {
                         Image("Theme" + theme.rawValue).resizable().scaledToFit().frame(width: 48, height: 48)
                             .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
                         HStack(spacing: 2) {
-                            if selected { Image(systemName: "checkmark") }
+                            if selected { JarvisIcon(.checkmark) }
                             Text(label)
                         }.font(.caption)
                     }
@@ -300,7 +300,7 @@ struct JarvisSettingsEditorView: View {
                         HStack {
                             Text("Up Next").font(.headline)
                             Spacer()
-                            Image(systemName: "calendar").foregroundStyle(previewPalette.primaryColor)
+                            JarvisIcon(.calendar).foregroundStyle(previewPalette.primaryColor)
                         }
                         .padding().background {
                             JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous),
