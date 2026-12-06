@@ -126,7 +126,7 @@ struct JarvisInlineBanner<Actions: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: systemImage).foregroundStyle(.red).accessibilityHidden(true)
+                Image(systemName: systemImage).foregroundStyle(JarvisStatusRole.failure.color).accessibilityHidden(true)
                 Text(message)
                     .font(.subheadline)
                     .foregroundStyle(JarvisTextTone.primary.style)

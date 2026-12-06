@@ -201,7 +201,7 @@ struct JarvisFactoryTaskDetailView: View {
             if deliveryActionFailed {
                 Label("Action failed. Refresh status before retrying.", systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(JarvisStatusRole.failure.color)
             } else if deliveryActionCompleted {
                 Label("Action completed. Refreshing status.", systemImage: "checkmark.circle")
                     .font(.caption)
@@ -250,7 +250,7 @@ struct JarvisFactoryTaskDetailView: View {
                 ForEach(Array(runs.prefix(8).enumerated()), id: \.offset) { _, check in
                     HStack(spacing: 7) {
                         JarvisIcon(check.state == "passed" ? .checkmarkCircleFill : check.state == "failed" ? .xmarkOctagonFill : .clock)
-                            .foregroundStyle(check.state == "failed" ? .red : check.state == "passed" ? JarvisDesignTokens.secondaryAccent : .secondary)
+                            .foregroundStyle(check.state == "failed" ? JarvisStatusRole.failure.color : check.state == "passed" ? JarvisDesignTokens.secondaryAccent : .secondary)
                         Text(check.name).font(.caption).lineLimit(1)
                         Spacer(minLength: 4)
                         Text(check.conclusion ?? check.state).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
@@ -522,7 +522,7 @@ struct JarvisFactoryTaskDetailView: View {
                 }
                 if actionFailed {
                     Label(copy.text(.actionFailed), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(JarvisStatusRole.failure.color)
                 }
                 if actionCompleted {
                     Label(copy.text(.actionCompleted), systemImage: "checkmark.circle")
@@ -1182,7 +1182,7 @@ private struct JarvisFactorySteerSheet: View {
                 }
                 if failed {
                     Text(copy.text(.actionFailed))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(JarvisStatusRole.failure.color)
                 }
             }
             .navigationTitle(copy.text(.steer))

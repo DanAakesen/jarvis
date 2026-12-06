@@ -680,7 +680,7 @@ struct JarvisTodayScreen: View {
             if dictationFailed {
                 Label(chatCopy(.dictationUnavailable), systemImage: "mic.slash")
                     .font(.footnote)
-                    .foregroundStyle(Color.red)
+                    .foregroundStyle(JarvisStatusRole.failure.color)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
                     .accessibilityIdentifier("today.dictation.error")

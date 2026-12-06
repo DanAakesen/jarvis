@@ -84,7 +84,7 @@ struct JarvisFolderChooserSheet: View {
             }
             .accessibilityIdentifier("folders.list")
             if let folderError {
-                Text(folderError).font(.footnote).foregroundStyle(.red)
+                Text(folderError).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color)
             } else if stagedFolders.contains(selection) {
                 Text(copy[.folderStagedNote]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
@@ -245,7 +245,7 @@ struct JarvisNewFolderSheet: View {
                 .accessibilityIdentifier("newfolder.name")
             Text(problem ?? copy[.folderStagedNote])
                 .font(.footnote)
-                .foregroundStyle(problem == nil ? Color.secondary : Color.red)
+                .foregroundStyle(problem == nil ? Color.secondary : JarvisStatusRole.failure.color)
             Spacer(minLength: 0)
             JarvisLabelledButton(
                 title: copy[.continueToNote], identifier: "newfolder.continue",

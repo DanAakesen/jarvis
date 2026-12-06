@@ -131,7 +131,7 @@ struct JarvisFactoryNewTaskSheet: View {
                     }
                     if policySaveFailed {
                         Text(copy.text(.policySaveFailed))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
                         JarvisLabelledButton(title: copy.text(.retry), isDisabled: savingPolicy) {
                             Task { await savePolicy(policy) }
                         }
@@ -141,7 +141,7 @@ struct JarvisFactoryNewTaskSheet: View {
                 if createFailed {
                     Section {
                         Text(copy.text(.createFailed))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
                     }
                 }
             }

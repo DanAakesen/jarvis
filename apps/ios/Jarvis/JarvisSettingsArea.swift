@@ -235,7 +235,7 @@ struct JarvisSettingsArea: View {
         JarvisList {
             if let error = loadError {
                 Text(message(for: error))
-                    .foregroundStyle(error == .offline ? Color.secondary : Color.red)
+                    .foregroundStyle(error == .offline ? Color.secondary : JarvisStatusRole.failure.color)
                     .listRowBackground(Color.clear)
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading) {
                     Task { await reload(force: true) }
@@ -321,7 +321,7 @@ struct JarvisSettingsArea: View {
     private var accountActions: some View {
         if let signOutError {
             Text(signOutError)
-                .foregroundStyle(.red)
+                .foregroundStyle(JarvisStatusRole.failure.color)
         }
         if visibleAccountActions.contains("signOut") {
             Button {

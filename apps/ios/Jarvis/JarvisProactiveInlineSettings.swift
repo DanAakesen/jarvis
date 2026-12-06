@@ -318,7 +318,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
     private func issue(_ value: JarvisProactiveIssue) -> some View {
         Text(text(value.localizationKey))
             .font(.caption)
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.failure.color)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -337,7 +337,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         Text(text(.editorSaved))
                     case .failed(let failure):
                         JarvisIcon(.exclamationmarkTriangleFill)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
                             .accessibilityHidden(true)
                         Text(failureText(failure))
                             .fixedSize(horizontal: false, vertical: true)

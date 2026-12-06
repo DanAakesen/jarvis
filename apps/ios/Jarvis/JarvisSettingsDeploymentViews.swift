@@ -21,7 +21,7 @@ struct JarvisDeploymentsSettingsView: View {
     var body: some View {
         JarvisList {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if let notice {
                 Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
@@ -179,7 +179,7 @@ struct JarvisNewDeploymentView: View {
     var body: some View {
         JarvisForm {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if let notice {
                 Text(notice).foregroundStyle(JarvisTextTone.secondary.style)

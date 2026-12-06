@@ -197,7 +197,7 @@ struct JarvisNoteReaderView: View {
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("reader.location")
                 if let message {
-                    Text(message).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("reader.message")
+                    Text(message).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("reader.message")
                 }
                 JarvisNoteBodyView(
                     markdown: parts.readableBody,

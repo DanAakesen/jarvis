@@ -875,7 +875,7 @@ private struct FactoryChecksStatus: View {
 
     var body: some View {
         Label(copy.text(key), systemImage: symbol)
-            .foregroundStyle(key == .checksPassed ? .green : key == .checksFailed ? .red : .secondary)
+            .foregroundStyle(key == .checksPassed ? JarvisStatusRole.success.color : key == .checksFailed ? JarvisStatusRole.failure.color : .secondary)
             .accessibilityLabel(copy.text(.checks) + ": " + copy.text(key))
     }
 }

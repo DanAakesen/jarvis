@@ -219,7 +219,7 @@ struct JarvisTaskDetailSheet: View {
                         .accessibilityIdentifier("task.title")
                     }
                     if let error {
-                        Text(error).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("task.error")
+                        Text(error).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("task.error")
                     }
                     JarvisRowGroup {
                         JarvisDetailRow(

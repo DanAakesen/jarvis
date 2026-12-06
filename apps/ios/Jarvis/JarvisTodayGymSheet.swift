@@ -111,7 +111,7 @@ struct JarvisTodayGymSheet: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let message = statusMessage {
                     Label(message.text, systemImage: message.symbol)
-                        .foregroundStyle(message.isError ? Color.red : Color.primary)
+                        .foregroundStyle(message.isError ? JarvisStatusRole.failure.color : Color.primary)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .padding(.horizontal)
                         .accessibilityElement(children: .combine)

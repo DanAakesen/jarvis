@@ -253,7 +253,7 @@ struct JarvisSettingsEditorView: View {
         JarvisForm {
             if let error {
                 Text(error)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(JarvisStatusRole.failure.color)
             }
             if detail == .appearance {
                 Section("Basic") { themeChoices }.disabled(response == nil || readOnly || saving)

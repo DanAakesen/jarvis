@@ -42,7 +42,7 @@ struct JarvisLiftEditorSheet: View {
                 }
                 if failed {
                     Text("The change could not be confirmed. Close and refresh lifts before trying again.")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(JarvisStatusRole.failure.color)
                         .accessibilityIdentifier("health.lift.edit.error")
                 }
             }

@@ -399,7 +399,7 @@ struct JarvisProactiveArea: View {
             if let checkMessage {
                 Text(checkMessage == .started ? text(.proactiveCheckStarted) : text(.proactiveCheckFailed))
                     .font(.caption)
-                    .foregroundStyle(checkMessage == .started ? Color.secondary : Color.red)
+                    .foregroundStyle(checkMessage == .started ? Color.secondary : JarvisStatusRole.failure.color)
                     .accessibilityIdentifier("proactive.checkMessage")
             }
         }
