@@ -31,16 +31,19 @@ private struct JarvisSwipeTrayBounds: PreferenceKey {
 }
 
 private struct JarvisSwipeTrayMask: View {
+    @Environment(\.displayScale) private var displayScale
     let cutouts: (GeometryProxy) -> [CGRect]
 
     var body: some View {
         GeometryReader { proxy in
             let holes = cutouts(proxy)
+            // Clear the material stroke at the tray's top and bottom, including fractional pixel edges.
+            let edgeClearance = 2 / max(1, displayScale)
             Canvas { context, size in
                 context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
                 context.blendMode = .destinationOut
                 for hole in holes {
-                    context.fill(Path(hole), with: .color(.white))
+                    context.fill(Path(hole.insetBy(dx: 0, dy: -edgeClearance)), with: .color(.white))
                 }
             }
         }
