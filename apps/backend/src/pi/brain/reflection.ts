@@ -1,7 +1,7 @@
-import type { MemoryStore, MemoryCategory } from '../../database/memory-store.js';
+import type { MemoryStore } from '../../database/memory-store.js';
 import type { ProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import type { MemoryEmbedder } from '../../core/memory-embeddings.js';
-import { hasCredentialMarker, hasSensitiveMarker } from '../../core/memory-policy.js';
+import { hasCredentialMarker, hasSensitiveMarker, normalizeMemoryCategory, normalizeMemoryKey } from '../../core/memory-policy.js';
 
 export const REFLECTION_MESSAGE_BATCH = 20;
 export const REFLECTION_MESSAGE_MAX_CHARACTERS = 1_000;
@@ -72,15 +72,21 @@ function parseProposal(text: string): ProfileReflectionProposal {
     aboutMe = { content: value.aboutMe.content, sourceMessageIds: value.aboutMe.sourceMessageIds };
   } else throw new Error('reflection_about_me_invalid');
 
-  const memories = value.memories === undefined ? [] : value.memories;
-  if (!Array.isArray(memories) || memories.length > 5 || memories.some(item => !isObject(item) ||
-      typeof item.category !== 'string' || !/^[\p{L}\p{N}][\p{L}\p{N} _-]{0,31}$/u.test(item.category) ||
-      typeof item.key !== 'string' || !item.key.trim() || item.key.length > 100 ||
-      typeof item.content !== 'string' || !item.content.trim() || item.content.length > 2_000 ||
-      !messageId(item.sourceMessageId) || Object.keys(item).some(key => !['category', 'key', 'content', 'sourceMessageId'].includes(key)))) {
-    throw new Error('reflection_memories_invalid');
-  }
-  return { aboutMe, memories: memories as NonNullable<ProfileReflectionProposal['memories']> };
+  const rawMemories = value.memories === undefined ? [] : value.memories;
+  if (!Array.isArray(rawMemories) || rawMemories.length > 5) throw new Error('reflection_memories_invalid');
+  const memories = rawMemories.map(item => {
+    if (!isObject(item) || Object.keys(item).some(key => !['category', 'key', 'content', 'sourceMessageId'].includes(key))) {
+      throw new Error('reflection_memories_invalid');
+    }
+    const category = normalizeMemoryCategory(item.category);
+    const key = typeof item.key === 'string' ? normalizeMemoryKey(item.key) : undefined;
+    if (!category || !key || typeof item.content !== 'string' || !item.content.trim() ||
+        item.content.length > 2_000 || !messageId(item.sourceMessageId)) {
+      throw new Error('reflection_memories_invalid');
+    }
+    return { category, key, content: item.content.trim(), sourceMessageId: item.sourceMessageId };
+  });
+  return { aboutMe, memories };
 }
 
 function reflectionPrompt(profile: string, messages: readonly ReflectionMessage[]): string {
@@ -118,7 +124,8 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
       throw new Error('reflection_memory_source_invalid');
     }
 
-    if (proposal.memories?.some(({ content }) => hasCredentialMarker(content) || hasSensitiveMarker(content))) {
+    if (proposal.memories?.some(({ category, key, content }) => hasSensitiveMarker(`${category} ${key} ${content}`) ||
+      hasCredentialMarker(`${category} ${key} ${content}`))) {
       throw new Error('reflection_sensitive_memory_refused');
     }
 
@@ -143,9 +150,9 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
         await options.recordEmbeddingUsage?.(embedded.inputTokens, currentEmbedder!.model ?? options.embeddingModel).catch(() => undefined);
       }
       const saved = await options.memory.save({
-        category: candidate.category as MemoryCategory,
-        key: candidate.key.trim(),
-        content: candidate.content.trim(),
+        category: candidate.category,
+        key: candidate.key,
+        content: candidate.content,
         source: { kind: 'conversation', messageId: candidate.sourceMessageId },
         embedding: embedded.embedding,
         embeddingModel: embedded.embedding ? currentEmbedder?.model ?? options.embeddingModel : null,

@@ -21,7 +21,7 @@ describe('daily PI profile reflection', () => {
       expect(prompt).not.toContain('Calendar');
       return JSON.stringify({
         aboutMe: { content: 'Dan lives in Copenhagen and usually runs before work.', sourceMessageIds: ['3', '4'] },
-        memories: [{ category: 'preference', key: 'lake-running', content: 'Dan runs at the lake before work.', sourceMessageId: '3' }],
+        memories: [{ category: 'Exercise & routines', key: 'LAKE-Running', content: 'Dan runs at the lake before work.', sourceMessageId: '3' }],
       });
     });
     const job = createProfileReflectionJob({
@@ -41,7 +41,7 @@ describe('daily PI profile reflection', () => {
       outcome: 'completed', messages: 2, profileChanged: true, memoriesSaved: 1, cursorMessageId: '4',
     });
     expect(writes).toEqual([{ content: 'Dan lives in Copenhagen and usually runs before work.', sourceMessageIds: ['3', '4'] }]);
-    expect(saved[0]).toMatchObject({ source: { kind: 'conversation', messageId: '3' } });
+    expect(saved[0]).toMatchObject({ category: 'Exercise & routines', key: 'lake-running', source: { kind: 'conversation', messageId: '3' } });
     expect(await cursor.read()).toBe('4');
     expect(await cursor.lastReview()).toMatchObject({ messages: 2, profileChanged: true, memoriesSaved: 1 });
     expect(generate).toHaveBeenCalledOnce();
@@ -59,6 +59,24 @@ describe('daily PI profile reflection', () => {
     await expect(job.run(new AbortController().signal)).resolves.toMatchObject({ outcome: 'idle', messages: 0 });
     expect(generate).not.toHaveBeenCalled();
     expect(await cursor.read()).toBe('4');
+  });
+
+  it('keeps the first About me draft pending owner review even when the model proposes text', async () => {
+    const write = vi.fn(async () => {});
+    const cursor = createMemoryProfileReflectionCursorStore('2');
+    const job = createProfileReflectionJob({
+      messages: { async readAfter() { return [messages[0]!]; } }, cursor,
+      profile: { async read() { return ''; }, write },
+      memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
+      embeddingModel: 'fake',
+      generate: async () => JSON.stringify({ aboutMe: { content: 'New fact', sourceMessageIds: ['3'] }, memories: [] }),
+      now: () => new Date('2026-12-06T20:00:00Z'),
+    });
+    await expect(job.run(new AbortController().signal)).resolves.toMatchObject({
+      outcome: 'completed', profileChanged: false,
+    });
+    expect(write).not.toHaveBeenCalled();
+    expect(await cursor.read()).toBe('3');
   });
 
   it('rejects a proposal that cites a message outside the fetched Dan-only batch without advancing', async () => {
