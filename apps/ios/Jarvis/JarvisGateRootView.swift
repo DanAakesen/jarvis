@@ -785,6 +785,9 @@ private struct JarvisGateSurface: View {
 }
 
 private struct JarvisMicrosoftMark: View {
+    private static let markSize: CGFloat = 20
+    private static let squareSize: CGFloat = 9
+
     var body: some View {
         HStack(spacing: 2) {
             VStack(spacing: 2) {
@@ -796,13 +799,13 @@ private struct JarvisMicrosoftMark: View {
                 square(Color(red: 1, green: 185.0 / 255, blue: 0))
             }
         }
-        .frame(width: 20, height: 20)
+        .frame(width: Self.markSize, height: Self.markSize)
         .accessibilityHidden(true)
     }
 
     private func square(_ color: Color) -> some View {
         Rectangle()
             .fill(color)
-            .frame(width: 9, height: 9)
+            .frame(width: Self.squareSize, height: Self.squareSize)
     }
 }

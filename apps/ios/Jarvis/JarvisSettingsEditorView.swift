@@ -35,6 +35,9 @@ enum JarvisIconTheme: String, CaseIterable {
 }
 
 struct JarvisSettingsEditorView: View {
+    private static let themeThumbnailSize: CGFloat = 48
+    private static let previewOrbSize: CGFloat = 68
+
     let detail: JarvisSettingsDetail
     let response: JarvisSettingsResponse?
     let client: JarvisSettingsClient?
@@ -188,7 +191,8 @@ struct JarvisSettingsEditorView: View {
                     setDraft(accent, for: primary)
                 } label: {
                     VStack {
-                        Image("Theme" + theme.rawValue).resizable().scaledToFit().frame(width: 48, height: 48)
+                        Image("Theme" + theme.rawValue).resizable().scaledToFit()
+                            .frame(width: Self.themeThumbnailSize, height: Self.themeThumbnailSize)
                             .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
                         HStack(spacing: 2) {
                             if selected { JarvisIcon(.checkmark) }
@@ -309,7 +313,7 @@ struct JarvisSettingsEditorView: View {
                 Section("Surface appearance") {
                     ZStack {
                         JarvisLatticeOrbView(activity: .calm, isStatic: true, palette: previewPalette)
-                            .frame(width: 68, height: 68).accessibilityHidden(true)
+                            .frame(width: Self.previewOrbSize, height: Self.previewOrbSize).accessibilityHidden(true)
                         HStack {
                             Text("Up Next").font(.headline)
                             Spacer()

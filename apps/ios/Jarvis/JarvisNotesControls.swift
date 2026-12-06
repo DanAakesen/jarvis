@@ -144,6 +144,8 @@ struct JarvisInlineBanner<Actions: View>: View {
 
 /// A row on a quiet surface: leading symbol, title, optional detail line and value, chevron when it opens something.
 struct JarvisDetailRow: View {
+    private static let leadingSymbolWidth: CGFloat = 24
+
     let title: String
     var subtitle: String?
     var value: String?
@@ -158,7 +160,7 @@ struct JarvisDetailRow: View {
                 Image(systemName: systemImage)
                     .font(.body)
                     .foregroundStyle(JarvisPalette.shared.secondaryColor)
-                    .frame(width: 24)
+                    .frame(width: Self.leadingSymbolWidth)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -347,6 +349,6 @@ private struct JarvisOptionalAccessibilityAction: ViewModifier {
 /// A horizontal hairline for row separators drawn in an overlay, where `Divider` would pick the wrong axis.
 struct JarvisHairline: View {
     var body: some View {
-        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 0.5).accessibilityHidden(true)
+        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: JarvisDesignTokens.hairlineThickness).accessibilityHidden(true)
     }
 }

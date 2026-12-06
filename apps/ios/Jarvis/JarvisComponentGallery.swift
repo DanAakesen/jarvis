@@ -92,7 +92,7 @@ struct JarvisComponentGallery: View {
         #endif
         .overlay(alignment: .topLeading) {
             Color.clear
-                .frame(width: 1, height: 1)
+                .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible gallery accessibility marker
                 .accessibilityElement()
                 .accessibilityIdentifier("screen.componentGallery")
         }

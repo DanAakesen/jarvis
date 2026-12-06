@@ -5,6 +5,8 @@ import SwiftUI
 
 /// Displays the current phone's temporary MapKit response to a conversational lookup.
 struct JarvisAppleMapsCard: View {
+    private static let mapPreviewHeight: CGFloat = 148
+
     let card: AppleMapsViewData
     @ObservedObject private var store = JarvisAppleMapsStore.shared
     @State private var refreshedLookupId: String?
@@ -158,7 +160,7 @@ struct JarvisAppleMapsCard: View {
             }
         }
         .mapStyle(.standard)
-        .frame(height: 148)
+        .frame(height: Self.mapPreviewHeight)
         .accessibilityLabel("Map showing \(result.places.map(\.name).joined(separator: ", "))")
     }
 

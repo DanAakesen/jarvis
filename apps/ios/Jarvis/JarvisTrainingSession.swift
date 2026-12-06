@@ -18,6 +18,8 @@ struct JarvisTrainingTotals: View {
 }
 
 struct JarvisTrainingSession: View {
+    private static let heartRateChartHeight: CGFloat = 110
+
     let rows: [[String: JSONValue]]
     let name: ([String: JSONValue]) -> String
     let language: JarvisAppLanguage
@@ -81,7 +83,7 @@ struct JarvisTrainingSession: View {
                         .foregroundStyle(JarvisPalette.shared.secondaryColor)
                         .chartYScale(domain: .automatic(includesZero: false))
                         .chartXAxis { AxisMarks(values: .automatic(desiredCount: 3)) { AxisValueLabel(format: .dateTime.hour().minute()) } }
-                        .frame(height: 110)
+                        .frame(height: Self.heartRateChartHeight)
                         .accessibilityLabel("Workout heart rate in beats per minute")
                     } else if failed {
                         JarvisLabelledButton(title: "Retry heart rate", systemImage: "arrow.clockwise", isCompact: true) { attempt += 1 }

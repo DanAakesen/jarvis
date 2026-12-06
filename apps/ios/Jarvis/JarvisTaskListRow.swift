@@ -4,6 +4,8 @@ import SwiftUI
 
 /// Shared task anatomy, inside a native List so swipe completion remains available.
 struct JarvisTaskListRow: View {
+    private static let scopeDotSize: CGFloat = 7
+
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 20
@@ -129,7 +131,7 @@ struct JarvisTaskListRow: View {
         HStack(spacing: 6) {
             Circle()
                 .fill(task.scope == .work ? JarvisPalette.shared.primaryColor : JarvisDesignTokens.notesFolderPersonal)
-                .frame(width: 7, height: 7)
+                .frame(width: Self.scopeDotSize, height: Self.scopeDotSize)
                 .accessibilityHidden(true)
             Text(scope).fixedSize()
         }

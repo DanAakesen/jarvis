@@ -393,6 +393,8 @@ struct JarvisMemorySettingsView: View {
 }
 
 private struct JarvisMemoryEditorView: View {
+    private static let editorMinimumHeight: CGFloat = 180
+
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let readOnly: Bool
@@ -449,7 +451,7 @@ private struct JarvisMemoryEditorView: View {
             VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
                 Text(copy(.memoryText)).foregroundStyle(JarvisTextTone.primary.style)
                 TextEditor(text: $draft)
-                    .frame(minHeight: 180)
+                    .frame(minHeight: Self.editorMinimumHeight)
                     .accessibilityLabel(copy(.memoryText))
                     .disabled(!loaded || readOnly || saving || deleting)
                     .accessibilityHint(!loaded ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))

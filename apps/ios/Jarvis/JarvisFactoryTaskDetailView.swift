@@ -4,6 +4,7 @@ import SwiftUI
 private enum JarvisFactoryTaskDetailMetrics {
     /// Stage symbols stay fixed inside their 30 pt status dots.
     static let stageSymbolSize: CGFloat = 12
+    static let stageDotSize: CGFloat = 30
     static let stageRailThickness: CGFloat = 3
 }
 
@@ -162,9 +163,10 @@ struct JarvisFactoryTaskDetailView: View {
                                         selectedStageID = stage.id
                                     } label: {
                                         ZStack {
-                                            Circle().fill(stageFill(stage.state)).frame(width: 30, height: 30)
+                                            Circle().fill(stageFill(stage.state))
+                                                .frame(width: JarvisFactoryTaskDetailMetrics.stageDotSize, height: JarvisFactoryTaskDetailMetrics.stageDotSize)
                                             Circle().strokeBorder(stageColor(stage.state).opacity(0.7), lineWidth: 1)
-                                                .frame(width: 30, height: 30)
+                                                .frame(width: JarvisFactoryTaskDetailMetrics.stageDotSize, height: JarvisFactoryTaskDetailMetrics.stageDotSize)
                                             Image(systemName: stageSymbol(stage.state))
                                                 .font(.system(size: JarvisFactoryTaskDetailMetrics.stageSymbolSize, weight: .bold))
                                                 .foregroundStyle(stageColor(stage.state))
@@ -306,7 +308,7 @@ struct JarvisFactoryTaskDetailView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .jarvisPadding(.top, .listRowVertical)
-        .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: 1) }
+        .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: JarvisDesignTokens.separatorThickness) }
         .accessibilityIdentifier("factory.progressDetail.\(stage.id)")
     }
 

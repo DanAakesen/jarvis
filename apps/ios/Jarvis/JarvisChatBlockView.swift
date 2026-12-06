@@ -17,6 +17,8 @@ extension EnvironmentValues {
 /// One generated block inside an assistant message. It scrolls with the thread, has no handle, close button or
 /// dimming, and draws only from the stored block, so it never changes after the reply was written.
 struct JarvisChatBlockView<Lead: View>: View {
+    private var maximumReadingWidth: CGFloat { 560 }
+
     let block: ChatBlock
     let language: JarvisAppLanguage
     @Binding var showsData: Bool
@@ -70,7 +72,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
-        .frame(maxWidth: 560, alignment: .leading)
+        .frame(maxWidth: maximumReadingWidth, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.block.\(block.id)")

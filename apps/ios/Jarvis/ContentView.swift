@@ -806,7 +806,7 @@ private struct JarvisDestinationHost<Content: View>: View {
         content(current)
             .overlay(alignment: .topLeading) {
                 Color.clear
-                    .frame(width: 1, height: 1)
+                    .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible screen accessibility marker
                     .accessibilityElement()
                     .accessibilityIdentifier("screen.\(current.rawValue)")
             }

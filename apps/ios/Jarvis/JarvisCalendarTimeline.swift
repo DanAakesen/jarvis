@@ -7,6 +7,7 @@ private enum JarvisCalendarTimelineLayout {
         5 * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface
     }
     static let initialScrollHourCount: CGFloat = 10
+    static let hoursInDay = 24
     static let viewportTrailingClearance: CGFloat = 61
     static let dayGridTopInset: CGFloat = 6
     static let hourLabelHeight: CGFloat = 12
@@ -79,18 +80,18 @@ struct JarvisCalendarTimeline: View {
                                 for column in 1..<days.count {
                                     let x = gutter + CGFloat(column) * width
                                     path.move(to: CGPoint(x: x, y: JarvisCalendarTimelineLayout.dayGridTopInset))
-                                    path.addLine(to: CGPoint(x: x, y: JarvisCalendarTimelineLayout.dayGridTopInset + 24 * hour))
+                                    path.addLine(to: CGPoint(x: x, y: JarvisCalendarTimelineLayout.dayGridTopInset + CGFloat(JarvisCalendarTimelineLayout.hoursInDay) * hour))
                                 }
                             }
                             .stroke(.secondary.opacity(0.22), lineWidth: JarvisCalendarTimelineLayout.columnRuleWidth)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                         }
-                        ForEach(0..<25) { index in
+                        ForEach(0...JarvisCalendarTimelineLayout.hoursInDay, id: \.self) { index in
                             HStack(spacing: 3) {
                                 Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
                                     .foregroundStyle(JarvisTextTone.secondary.style).frame(width: gutter - 3, alignment: .leading)
-                                Rectangle().fill(.secondary.opacity(0.22)).frame(height: 0.5)
+                                Rectangle().fill(.secondary.opacity(0.22)).frame(height: JarvisDesignTokens.hairlineThickness)
                             }
                             .frame(height: JarvisCalendarTimelineLayout.hourLabelHeight).offset(y: CGFloat(index) * hour)
                         }
@@ -128,7 +129,7 @@ struct JarvisCalendarTimeline: View {
                             }
                         }
                     }
-                }.frame(height: 24 * hour + JarvisCalendarTimelineLayout.timelineTrailingClearance)
+                }.frame(height: CGFloat(JarvisCalendarTimelineLayout.hoursInDay) * hour + JarvisCalendarTimelineLayout.timelineTrailingClearance)
             }
             .frame(height: JarvisCalendarTimelineLayout.initialScrollHourCount * hour + JarvisCalendarTimelineLayout.timelineTrailingClearance)
             // A 10-hour window centred in the 24-hour sheet starts at 07.00.

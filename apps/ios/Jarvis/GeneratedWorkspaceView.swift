@@ -267,7 +267,7 @@ private struct ListRenderer: View {
                 if index < data.items.count - 1 {
                     Rectangle()
                         .fill(Color(uiColor: .separator))
-                        .frame(height: 0.5)
+                        .frame(height: JarvisDesignTokens.hairlineThickness)
                         .accessibilityHidden(true)
                 }
             }

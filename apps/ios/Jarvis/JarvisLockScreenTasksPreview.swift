@@ -4,6 +4,7 @@ import SwiftUI
 private enum JarvisLockScreenPreviewMetrics {
     /// Simulates the native rounded lock-screen clock at its current fixed size.
     static let clockFontSize: CGFloat = 78
+    static let orbSize: CGFloat = 38
 }
 
 struct JarvisLockScreenTasksPreview: View {
@@ -72,8 +73,8 @@ struct JarvisLockScreenTasksPreview: View {
     private var approvalNotification: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                JarvisOrb(activity: .calm, size: 38)
-                    .frame(width: 38, height: 38)
+                JarvisOrb(activity: .calm, size: JarvisLockScreenPreviewMetrics.orbSize)
+                    .frame(width: JarvisLockScreenPreviewMetrics.orbSize, height: JarvisLockScreenPreviewMetrics.orbSize)
                     .accessibilityHidden(true)
                 Text("Jarvis")
                     .font(.headline)
@@ -100,7 +101,7 @@ struct JarvisLockScreenTasksPreview: View {
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(.primary.opacity(0.12))
-                    .frame(height: 1)
+                    .frame(height: JarvisDesignTokens.separatorThickness)
             }
         }
         .jarvisPadding(.large)

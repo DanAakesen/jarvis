@@ -136,7 +136,7 @@ struct VoiceScreenView: View {
                 accessibilityLabel: JarvisVoiceLocalization.string(.broadcastPicker),
                 presentationToken: screenSharePickerToken
             )
-            .frame(width: 1, height: 1)
+            .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

@@ -19,6 +19,8 @@ struct JarvisSidebarMenuButton: View {
 }
 
 enum JarvisDesignTokens {
+    static let hairlineThickness: CGFloat = 0.5
+    static let separatorThickness: CGFloat = 1
     static let pageBackground = adaptiveColor(
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
         dark: UIColor(red: 7.0 / 255, green: 9.0 / 255, blue: 15.0 / 255, alpha: 1)
