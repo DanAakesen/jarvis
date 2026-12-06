@@ -1,0 +1,86 @@
+import { createHash } from 'node:crypto';
+import type { VaultGraphFile, VaultSearchHit } from '../database/memory-store.js';
+import { hasCredentialMarker, hasSensitiveMarker } from '../core/memory-policy.js';
+
+export const MANAGED_VAULT_MAP_PATH = 'PI/Notes/Vault map.md';
+export const MANAGED_VAULT_MAP_MAX_CHARACTERS = 2_400;
+
+const startMarker = '<!-- jarvis-managed-vault-map:start -->';
+const endMarker = '<!-- jarvis-managed-vault-map:end -->';
+const maxSources = 80;
+const maxSourceCharacters = 8_000;
+
+export interface VaultMapSource {
+  readonly path: string;
+  readonly title: string;
+}
+
+export function vaultMapSources(files: readonly VaultGraphFile[]): VaultMapSource[] {
+  const selected = files.filter(({ path, title }) => path && !path.startsWith('PI/') && !path.startsWith('.') &&
+    !/(?:^|\/)\.(?:github|obsidian|codex|vscode)(?:\/|$)/iu.test(path) &&
+    !hasCredentialMarker(path) && !hasCredentialMarker(title ?? ''))
+    .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || a.path.localeCompare(b.path))
+    .slice(0, maxSources)
+    .map(({ path, title }) => ({ path: path.slice(0, 180), title: (title ?? path).slice(0, 200) }));
+
+  let remaining = maxSourceCharacters;
+  return selected.filter(source => {
+    const size = source.path.length + source.title.length + 16;
+    if (size > remaining) return false;
+    remaining -= size;
+    return true;
+  });
+}
+
+export function vaultMapSourceHash(sources: readonly VaultMapSource[]): string {
+  return createHash('sha256').update(JSON.stringify(sources)).digest('hex');
+}
+
+export function parseManagedVaultMap(content: string): string | undefined {
+  const starts = content.split(startMarker).length - 1;
+  const ends = content.split(endMarker).length - 1;
+  if (starts === 0 && ends === 0) return undefined;
+  if (starts !== 1 || ends !== 1) return undefined;
+  const start = content.indexOf(startMarker) + startMarker.length;
+  const end = content.indexOf(endMarker);
+  if (end < start) return undefined;
+  return content.slice(start, end).trim().replace(/^<!-- source-index-sha256:[0-9a-f]{64} -->\s*/u, '');
+}
+
+export function indexedManagedVaultMap(hits: readonly VaultSearchHit[]): string {
+  const chunks = hits.filter(hit => hit.path === MANAGED_VAULT_MAP_PATH);
+  if (!chunks.length) return '';
+  // searchByPath returns chunks in chunk_index order. Reinsert headings because chunkMarkdown stores
+  // section titles separately and a managed marker pair may cross heading or size chunks.
+  const content = chunks.map(({ heading, content }) => {
+    const leafHeading = heading.split(' > ').at(-1);
+    return `${leafHeading && leafHeading !== 'Introduction' ? `\n## ${leafHeading}\n` : ''}${content}`;
+  }).join('\n');
+  const map = parseManagedVaultMap(content);
+  return map !== undefined && !hasCredentialMarker(map) ? map.slice(0, MANAGED_VAULT_MAP_MAX_CHARACTERS) : '';
+}
+
+/** Preserves unmarked owner prose and refuses to replace a managed section edited since it was read. */
+export function updateManagedVaultMap(
+  current: string | null,
+  expectedManaged: string,
+  expectedNoteExists: boolean,
+  sourceHash: string,
+  next: string,
+): string | null {
+  const clean = next.trim();
+  if (!clean || clean.length > MANAGED_VAULT_MAP_MAX_CHARACTERS || hasCredentialMarker(clean) || hasSensitiveMarker(clean) ||
+      clean.includes(startMarker) || clean.includes(endMarker) || /<!--\s*source-index-sha256:/iu.test(clean)) return null;
+  const section = `${startMarker}\n<!-- source-index-sha256:${sourceHash} -->\n${clean}\n${endMarker}`;
+  if (current === null) return expectedNoteExists ? null : `# Vault map\n\n## Curated map\n\n${section}\n`;
+
+  const existing = parseManagedVaultMap(current);
+  const starts = current.split(startMarker).length - 1;
+  const ends = current.split(endMarker).length - 1;
+  if (starts !== ends || starts > 1 || (starts === 1 && existing === undefined)) return null;
+  if (existing === undefined) return expectedManaged ? null : `${current.trimEnd()}\n\n## Curated map\n\n${section}\n`;
+  if (existing !== expectedManaged) return null;
+  const start = current.indexOf(startMarker);
+  const end = current.indexOf(endMarker) + endMarker.length;
+  return `${current.slice(0, start)}${section}${current.slice(end)}`;
+}

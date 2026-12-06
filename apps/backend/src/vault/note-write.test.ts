@@ -52,18 +52,35 @@ async function fixture(seed?: (vault: ReturnType<typeof createMemoryVault>) => v
   const index = createVaultIndexFake();
   const replaceFile = vi.spyOn(index, 'replaceFile');
   const onPreferenceChange = vi.fn(async () => {});
+  const onIndexChange = vi.fn(async () => {});
   const module = createVaultModule({
     onPreferenceChange,
+    onIndexChange,
     client: vault, indexStore: index,
     memoryStore: { getSourceMessage: async (messageId) => ({ messageId, text: 'Save a note about the pergola.' }) },
   });
   await module.synchronize(signal);
   const call = (name: string, args: Record<string, unknown>) =>
     callTool(module, name, args);
-  return { index, replaceFile, vault, write, module, call, releaseReindex, onPreferenceChange, ownerApp: () => ownerApp(module) };
+  onIndexChange.mockClear();
+  return { index, replaceFile, vault, write, module, call, releaseReindex, onPreferenceChange, onIndexChange, ownerApp: () => ownerApp(module) };
 }
 
 describe('vault_search straight after vault_write', () => {
+
+  it('indexes the managed PI map lexically without embedding or a notes.changed event', async () => {
+    const { module, index, replaceFile, onIndexChange } = await fixture();
+    await module.indexManagedPiNote(
+      '# Vault map\n\n## Curated map\n\n<!-- jarvis-managed-vault-map:start -->\nProjects/Jarvis.md\n<!-- jarvis-managed-vault-map:end -->',
+      signal,
+    );
+
+    const indexed = replaceFile.mock.calls.find(([path]) => path === 'PI/Notes/Vault map.md');
+    expect(indexed).toBeDefined();
+    expect(indexed![3].every(({ embedding }) => embedding === null)).toBe(true);
+    expect(indexed![3].map(({ content }) => content).join('\n')).toContain('Projects/Jarvis.md');
+    expect(onIndexChange).not.toHaveBeenCalled();
+  });
 
   it('finds the note Jarvis just saved while the re-index it started is still running', async () => {
     const { replaceFile, module, call, releaseReindex } = await fixture();
