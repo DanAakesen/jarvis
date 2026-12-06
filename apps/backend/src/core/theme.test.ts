@@ -47,6 +47,13 @@ describe('set_theme glow and radius', () => {
     expect(written).toEqual([]);
   });
 
+  it('writes material, surface and density settings together using the appearance registry', async () => {
+    const tokens = { appearance: 'system', frost: 42, density: 'compact', 'surface-sleep': '#122334' };
+    const result = await callTool(tokens);
+    expect(result).toMatchObject({ outcome: 'ok', result: { updated: true, tokens } });
+    expect(written).toEqual([{ appearance: { theme: 'system', frost: 42, density: 'compact', 'surface-sleep': '#122334' } }]);
+  });
+
   it('leaves odd bodies to the schema instead of throwing', () => {
     for (const body of [null, 'text', [], {}, { tokens: 'dark' }, { tokens: [null] }, { tokens: { accent: null } }]) {
       expect(setThemeTool.validateInput?.(body)).toBe(true);

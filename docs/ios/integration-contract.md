@@ -174,6 +174,7 @@ Use the authenticated owner's API base and existing Settings credentials. `GET /
 | `effective` | Values to render, including primary and secondary colours, finish percentages, Card glow, icon, opening screen and background motion. A null surface tint uses the native material. Individual cards inherit the shared card tint unless overridden. |
 | `options.orbPresets` | Each preset’s ID, display label and primary hex colour. Use the ID to select the platform artwork. |
 | `options.fields` | Supported keys, allowed values and numeric bounds for editors. |
+| `options.registry` | Field definitions with Basic or Advanced grouping, editor labels, defaults and schemas. The same registry supplies backend validation and `set_theme` input constraints. |
 
 `PATCH /settings` writes only changed appearance keys. Save icon and accent together for a preset; set an optional override to `null` to clear it. Read on launch, foreground and after save. Revalidate while active with the last ETag in `If-None-Match`; 304 keeps the cache. `initializeAppearance` seeds missing local choices on iPhone upgrade.
 

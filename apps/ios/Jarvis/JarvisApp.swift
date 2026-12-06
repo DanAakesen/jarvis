@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 
 @main
@@ -40,5 +41,6 @@ struct JarvisApp: App {
             #endif
         }
         .tint(JarvisDesignTokens.primaryAccent)
+        .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
     }
 }

@@ -7,12 +7,13 @@ import { capabilityInstructions, CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS } from 
 import { capabilityIndex } from './capability-index.js';
 import { builtInModeInstructions } from './presence-instructions.js';
 import {
-  appearanceDefaults, appearanceOrbPresets, appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
+  appearanceClearableKeys, appearanceDefaults, appearanceFieldRegistry, appearanceFieldSchemas, appearanceOrbPresets,
+  appearanceSurfaceKeys as mobileSurfaceKeys, homeLocationSettingsSchema, isAppearanceFieldValue, isModelCatalogue, modelRoles, reasoningEfforts, researchDepths, researchSettingsBounds,
   memorySettingsBounds, memorySettingsSchema, researchSettingsSchema,
   timeoutSettingsBounds, timeoutSettingsSchema,
 } from '@jarvis/contracts';
 import type {
-  AppearancePreferences, AppearanceSurfaceKey, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
+  AppearancePreferences, HomeLocationSettings, MemorySettings, ModelCatalogue, ModelRole, ReasoningEffort, ResearchSettings, TimeoutSettings,
 } from '@jarvis/contracts';
 import {
   defaultRoleModels, fallbackModelCatalogue, isRoleModelSupported, modelsForRole, reasoningForModel,
@@ -25,7 +26,6 @@ export interface RoleModelSettings {
   reasoningEffort: ReasoningEffort;
 }
 
-const materialControls = ['gradient', 'frost', 'glass'] as const;
 
 export interface Settings {
   xWatchlist: XWatchlist;
@@ -102,7 +102,7 @@ export type SettingsPatch = {
 };
 
 // A null patch value removes the override so the theme's own colour applies.
-const clearableAppearanceKeys = ['accent', 'accent-secondary', 'surface-tint', 'card-glow-color', ...mobileSurfaceKeys] as const;
+const clearableAppearanceKeys = appearanceClearableKeys;
 type ClearableAppearanceKey = typeof clearableAppearanceKeys[number];
 
 export type LegacyAppearance = Pick<Settings['appearance'], 'app-icon' | 'opening-screen' | 'background-motion'>;
@@ -127,7 +127,7 @@ export const defaultSettings: Settings = {
     maxVisibleLines: 3,
   },
   decisions: { provider: defaultDecisionProvider },
-  appearance: { theme: 'light' },
+  appearance: { theme: appearanceDefaults.theme },
   jarvis: { model: defaultRoleModels.chat, reasoning: 'none' },
   personality: {
     tone: 'british_butler',
@@ -177,10 +177,10 @@ export const defaultSettings: Settings = {
 
 export const settingsOptions = {
   decisionProviders,
-  themes: ['light', 'dark', 'system'],
-  backgrounds: ['living-aurora', 'daylight-studio'],
-  themeMotions: ['full', 'calm', 'reduced'],
-  themeDensities: ['compact', 'comfortable'],
+  themes: appearanceFieldSchemas.theme.enum!,
+  backgrounds: appearanceFieldSchemas.background.enum!,
+  themeMotions: appearanceFieldSchemas.motion.enum!,
+  themeDensities: appearanceFieldSchemas.density.enum!,
   reasoningEfforts,
   personalityTones: ['british_butler', 'warm', 'direct', 'playful'],
   personalityResponseStyles: ['concise', 'balanced', 'detailed'],
@@ -201,24 +201,8 @@ const settingKeys = {
   presentation: { showWork: 'presentation.show_work' },
   homeBrief: { instruction: 'homeBrief.instruction', maxVisibleLines: 'homeBrief.maxVisibleLines' },
   decisions: { provider: 'decisions.provider' },
-  appearance: {
-    ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, `appearance.${key}`])) as Record<AppearanceSurfaceKey, string>,
-    ...Object.fromEntries(materialControls.map(key => [key, 'appearance.' + key])) as Record<typeof materialControls[number], string>,
-    theme: 'appearance.theme',
-    'app-icon': 'appearance.app-icon',
-    'opening-screen': 'appearance.opening-screen',
-    'background-motion': 'appearance.background-motion',
-    accent: 'appearance.accent',
-    'accent-secondary': 'appearance.accent-secondary',
-    'card-glow': 'appearance.card-glow',
-    'card-glow-color': 'appearance.card-glow-color',
-    'surface-tint': 'appearance.surface-tint',
-    background: 'appearance.background',
-    glow: 'appearance.glow',
-    motion: 'appearance.motion',
-    radius: 'appearance.radius',
-    density: 'appearance.density',
-  },
+  appearance: Object.fromEntries(Object.keys(appearanceFieldRegistry).map(key =>
+    [key, `appearance.${key}`])) as Record<keyof AppearancePreferences, string>,
   jarvis: { model: 'jarvis.model', reasoning: 'jarvis.reasoning_effort' },
   personality: {
     tone: 'personality.tone',
@@ -312,27 +296,7 @@ function validSetting(
   }
   if (area === 'presentation') return key === 'showWork' && typeof value === 'boolean';
   if (area === 'decisions') return key === 'provider' && isOption(value, settingsOptions.decisionProviders);
-  if (area === 'appearance') {
-    if (key === 'app-icon') return appearanceOrbPresets.some(preset => preset.id === value);
-    if (key === 'opening-screen' || key === 'background-motion') return typeof value === 'boolean';
-    if (key === 'card-glow') return isOption(value, ['primary', 'secondary', 'custom']);
-    if (key === 'theme') return isOption(value, settingsOptions.themes);
-    if ((clearableAppearanceKeys as readonly string[]).includes(key)) {
-      return typeof value === 'string' && /^#[\da-f]{6}$/i.test(value);
-    }
-    if (key === 'background') return isOption(value, settingsOptions.backgrounds);
-    if ((materialControls as readonly string[]).includes(key)) {
-      return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100;
-    }
-    if (key === 'glow') {
-      return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
-    }
-    if (key === 'motion') return isOption(value, settingsOptions.themeMotions);
-    if (key === 'radius') {
-      return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 24;
-    }
-    if (key === 'density') return isOption(value, settingsOptions.themeDensities);
-  }
+  if (area === 'appearance') return isAppearanceFieldValue(key, value);
   if (area === 'jarvis') {
     if (key === 'model') return typeof value === 'string' && modelsForRole(catalogue, 'chat').includes(value);
     if (key === 'reasoning') return isOption(value, settingsOptions.reasoningEfforts);
@@ -464,9 +428,9 @@ const rolesSchema = {
   }])),
 };
 const legacyAppearanceFields = {
-  'app-icon': selectSchema(appearanceOrbPresets.map(preset => preset.id)),
-  'opening-screen': { type: 'boolean' },
-  'background-motion': { type: 'boolean' },
+  'app-icon': appearanceFieldSchemas['app-icon'],
+  'opening-screen': appearanceFieldSchemas['opening-screen'],
+  'background-motion': appearanceFieldSchemas['background-motion'],
 } as const;
 const settingsPatchSchema = {
   type: 'object',
@@ -505,22 +469,7 @@ const settingsPatchSchema = {
         },
         appearance: {
           type: 'object', minProperties: 1, additionalProperties: true,
-          properties: {
-            ...legacyAppearanceFields,
-            theme: selectSchema(settingsOptions.themes),
-            accent: { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            'accent-secondary': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            ...Object.fromEntries(mobileSurfaceKeys.map(key => [key, { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 }])),
-            'card-glow': selectSchema(['primary', 'secondary', 'custom']),
-            'card-glow-color': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            'surface-tint': { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 },
-            background: selectSchema(settingsOptions.backgrounds),
-            ...Object.fromEntries(materialControls.map(key => [key, { type: 'integer', minimum: 0, maximum: 100 }])),
-            glow: { type: 'number', minimum: 0, maximum: 1 },
-            motion: selectSchema(settingsOptions.themeMotions),
-            radius: { type: 'number', minimum: 0, maximum: 24 },
-            density: selectSchema(settingsOptions.themeDensities),
-          },
+          properties: appearanceFieldSchemas,
         },
         jarvis: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1114,7 +1063,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
     return {
       appearance,
       effective: { ...inheritedTints, ...appearanceDefaults, ...appearance },
-      options: { orbPresets: appearanceOrbPresets, fields: settingsFieldSchemas.appearance!.properties },
+      options: { orbPresets: appearanceOrbPresets, fields: appearanceFieldSchemas, registry: appearanceFieldRegistry },
     };
   });
 

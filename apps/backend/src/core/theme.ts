@@ -1,55 +1,31 @@
+import { appearanceFieldSchemas } from '@jarvis/contracts';
 import type { JarvisTool } from './tool-registry.js';
-import { settingsOptions, type SettingsPatch } from './settings.js';
+import type { SettingsPatch } from './settings.js';
 import { applySettingsPatch } from './settings-tools.js';
 
-const hexColor = { type: ['string', 'null'], pattern: '^#[0-9a-fA-F]{6}$', maxLength: 7 };
-const enumSchema = (values: readonly string[]) => ({ type: 'string', enum: [...values] });
-const numberSchema = (minimum: number, maximum: number) => ({ type: 'number', minimum, maximum });
+const { theme, ...sharedTokens } = appearanceFieldSchemas;
+const tokenFields = {
+  ...sharedTokens,
+  appearance: theme,
+  reset: { type: 'boolean', const: true },
+} as const;
 
-// Fastify's validator coerces a null number to 0, so a null glow or radius must be refused before validation runs.
-const nullNumberTokens = (input: unknown) => {
+// Reject null number fields before Fastify has a chance to coerce them into zero.
+function nullNumberTokens(input: unknown): string[] {
   const tokens = (input as { tokens?: unknown } | null | undefined)?.tokens;
-  return typeof tokens === 'object' && tokens !== null
-    ? (['glow', 'radius'] as const).filter((key) => (tokens as Record<string, unknown>)[key] === null) : [];
-};
+  if (typeof tokens !== 'object' || tokens === null) return [];
+  return Object.entries(tokenFields)
+    .filter(([key, field]) => (field.type === 'number' || field.type === 'integer') &&
+      (tokens as Record<string, unknown>)[key] === null)
+    .map(([key]) => key);
+}
 
 const inputSchema = {
   type: 'object',
-  properties: {
-    tokens: {
-      type: 'object',
-      minProperties: 1,
-      additionalProperties: false,
-      properties: {
-        appearance: enumSchema(settingsOptions.themes),
-        accent: hexColor,
-        'accent-secondary': hexColor,
-        'surface-tint': hexColor,
-        reset: { type: 'boolean', const: true },
-        background: enumSchema(settingsOptions.backgrounds),
-        glow: numberSchema(0, 1),
-        motion: enumSchema(settingsOptions.themeMotions),
-        radius: numberSchema(0, 24),
-        density: enumSchema(settingsOptions.themeDensities),
-      },
-    },
-  },
+  properties: { tokens: { type: 'object', minProperties: 1, additionalProperties: false, properties: tokenFields } },
   required: ['tokens'],
   additionalProperties: false,
 } as const;
-
-type ThemeTokenPatch = {
-  appearance?: typeof settingsOptions.themes[number];
-  accent?: string | null;
-  'accent-secondary'?: string | null;
-  'surface-tint'?: string | null;
-  reset?: true;
-  background?: typeof settingsOptions.backgrounds[number];
-  glow?: number;
-  motion?: typeof settingsOptions.themeMotions[number];
-  radius?: number;
-  density?: typeof settingsOptions.themeDensities[number];
-};
 
 function settingsPatch(value: unknown): SettingsPatch {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return { appearance: {} };
@@ -66,7 +42,7 @@ function settingsPatch(value: unknown): SettingsPatch {
 
 export const setThemeTool: JarvisTool = {
   name: 'set_theme',
-  description: 'Set allowlisted Jarvis appearance tokens. Set a colour to null to remove its override and use the theme default, or use reset: true to remove all three colour overrides.',
+  description: 'Set shared Jarvis Appearance settings. Set a colour to null to remove its override and use the theme default, or use reset: true to remove all three colour overrides.',
   inputSchema,
   validateInput: (input) => nullNumberTokens(input).length === 0,
   explainInvalidInput(input) {
@@ -80,8 +56,8 @@ export const setThemeTool: JarvisTool = {
       : undefined;
     const patch = settingsPatch(tokens);
     await applySettingsPatch(request, patch, signal);
-    const normalizedTokens = typeof tokens === 'object' && tokens !== null && !Array.isArray(tokens) && (tokens as ThemeTokenPatch).reset
-      ? { ...(tokens as ThemeTokenPatch), accent: null, 'accent-secondary': null, 'surface-tint': null }
+    const normalizedTokens = typeof tokens === 'object' && tokens !== null && !Array.isArray(tokens) && (tokens as { reset?: true }).reset
+      ? { ...tokens, accent: null, 'accent-secondary': null, 'surface-tint': null }
       : tokens;
     return { updated: true, tokens: normalizedTokens };
   },

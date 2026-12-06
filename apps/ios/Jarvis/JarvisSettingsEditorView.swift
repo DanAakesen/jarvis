@@ -198,6 +198,21 @@ struct JarvisSettingsEditorView: View {
         }
     }
 
+    private var appearanceRegistry: JarvisSettingsValue? {
+        response?.options["appearanceRegistry"]
+    }
+
+    private var advancedAppearanceKeys: [String] {
+        guard case .object(let fields)? = appearanceRegistry else { return [] }
+        return fields.keys.sorted().filter { key in
+            fields[key]?["group"]?.stringValue == "advanced" && fields[key]?["nativeEditor"]?.booleanValue == true
+        }
+    }
+
+    private func appearanceLabel(_ key: String, fallback: String) -> String {
+        appearanceRegistry?[key]?["label"]?[language.rawValue]?.stringValue ?? fallback
+    }
+
     private var draftMaterial: JarvisMaterialSettings {
         JarvisMaterialSettings(material.percentages,
             glow: JarvisCardGlow(rawValue: draft["appearance.card-glow"] ?? "") ?? .primary,
@@ -239,7 +254,7 @@ struct JarvisSettingsEditorView: View {
                     .foregroundStyle(.red)
             }
             if detail == .appearance {
-                Section("Orb theme") { themeChoices }.disabled(response == nil || readOnly || saving)
+                Section("Basic") { themeChoices }.disabled(response == nil || readOnly || saving)
             }
             ForEach(fields.filter { !$0.id.contains(".surface-") && !$0.id.hasPrefix("appearance.card-glow") }) { field in
                 fieldRow(field)
@@ -269,7 +284,7 @@ struct JarvisSettingsEditorView: View {
                     }
                     ForEach(JarvisMaterialControl.allCases, id: \.self) { control in
                         let percent = material.percentages[control.rawValue] ?? control.defaultPercent
-                        let label = control.rawValue.capitalized
+                        let label = appearanceLabel(control.rawValue, fallback: control.rawValue.capitalized)
                         VStack(alignment: .leading) {
                             HStack {
                                 Text(label)
@@ -288,7 +303,12 @@ struct JarvisSettingsEditorView: View {
                         for control in JarvisMaterialControl.allCases { setMaterial(control.defaultPercent, for: control) }
                     }.disabled(material.percentages == JarvisMaterialSettings().percentages)
                 }.disabled(response == nil || readOnly || saving)
-                Section("Background colors") {
+                Section("Advanced") {
+                    ForEach(advancedAppearanceKeys, id: \.self) { key in
+                        if let field = appearanceRegistry?[key] {
+                            advancedAppearanceRow(key, field: field)
+                        }
+                    }
                     ForEach(fields.filter { field in JarvisSurfaceSettings.roles.contains(surfaceRole(field)) }) { field in
                         fieldRow(field)
                     }
@@ -340,6 +360,44 @@ struct JarvisSettingsEditorView: View {
         .onChange(of: readOnly) { _, isReadOnly in
             if isReadOnly { error = copy(.readOnly) }
         }
+    }
+
+    @ViewBuilder
+    private func advancedAppearanceRow(_ key: String, field: JarvisSettingsValue) -> some View {
+        let label = appearanceLabel(key, fallback: key.capitalized)
+        let current = editState?.value["appearance"]?[key] ?? field["default"]
+        if let options = field["schema"]?["enum"]?.arrayValues, let selected = current?.stringValue {
+            Picker(label, selection: Binding(
+                get: { selected },
+                set: { setAppearanceValue(.string($0), key: key) }
+            )) {
+                ForEach(options, id: \.self) { value in Text(value.capitalized).tag(value) }
+            }
+        } else if let minimum = field["schema"]?["minimum"]?.integerValue,
+                  let maximum = field["schema"]?["maximum"]?.integerValue, minimum < maximum {
+            let value: Double = switch current {
+            case .number(let number): number
+            case .integer(let number): Double(number)
+            default: Double(minimum)
+            }
+            VStack(alignment: .leading) {
+                LabeledContent(label) {
+                    Text(value, format: .number.precision(.fractionLength(0...1))).monospacedDigit()
+                }
+                .accessibilityHidden(true)
+                Slider(value: Binding(get: { min(max(value, Double(minimum)), Double(maximum)) },
+                                      set: { setAppearanceValue(.number($0), key: key) }),
+                       in: Double(minimum)...Double(maximum), step: 1)
+                    .accessibilityLabel(label)
+            }
+        }
+    }
+
+    private func setAppearanceValue(_ value: JarvisSettingsValue, key: String) {
+        guard var state = editState else { return }
+        state.set(value, area: "appearance", key: key)
+        editState = state
+        error = nil
     }
 
     private func setMaterial(_ percent: Int, for control: JarvisMaterialControl) {

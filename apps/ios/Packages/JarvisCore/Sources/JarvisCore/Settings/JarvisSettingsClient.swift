@@ -812,6 +812,12 @@ public enum JarvisSettingsLogic {
                     valid = value.booleanValue != nil
                 case ("appearance", "card-glow"):
                     valid = value.stringValue.flatMap(JarvisCardGlow.init(rawValue:)) != nil
+                case ("appearance", "radius"):
+                    valid = validSettingsFieldValue(value, numericBounds: 0...24)
+                case ("appearance", "density"):
+                    valid = validSettingsFieldValue(value, options: ["comfortable", "compact"], allowEmpty: false)
+                case ("appearance", "motion"):
+                    valid = validSettingsFieldValue(value, options: ["full", "calm", "reduced"], allowEmpty: false)
                 case ("appearance", "theme"):
                     valid = validSettingsFieldValue(value, options: ["light", "dark", "system"])
                 case ("appearance", _) where (["accent", "accent-secondary", "card-glow-color"] + JarvisSurfaceSettings.keys).contains(key):
