@@ -278,6 +278,9 @@ jobs:
           polish proactive-x-list "${X_WATCH[@]}"
           polish proactive-x-interest "${X_WATCH[@]}" --screenshot-x-watch-editor
           polish proactive-x-interest-expanded "${X_WATCH[@]}" --screenshot-x-watch-editor --screenshot-x-interest-expanded
+          CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week --screenshot-calendar-event-editor)
+          polish calendar-week-event "${CALENDAR_EDITOR[@]}"
+          polish calendar-week-series "${CALENDAR_EDITOR[@]}" --screenshot-calendar-series-editor
           polish chat-keyboard --screenshot-chat-fixture --screenshot-chat-keyboard
           polish chat-blocks --screenshot-chat-fixture --ui-test-chat-blocks
           VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)

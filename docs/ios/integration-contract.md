@@ -254,4 +254,8 @@ Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `
 
 ## Calendar
 
-Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. To edit or delete, send the event’s ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. On conflict, refresh before editing again.
+Home and Calendar read the owner’s primary Google Calendar through `GET /calendar/events`. `GET /calendar/events/:id` returns `{event, timeZone}` using the same event shape as the list. An occurrence may provide `recurringEventId`; look up that ID to load its series and the series ETag. The master carries `recurrence` lines in Google's Calendar event format.
+
+To create an appointment, `POST /calendar/events` with a stable 32-character lowercase hex ID, subject, start, end and allDay. All-day ends are exclusive. Create and edit accept optional `location`, `description` and `recurrence`. Omit a field to retain its current value on edit. Pass an empty recurrence array to clear the repeat rule on a series. A single occurrence uses its own ID and cannot change the recurrence rule.
+
+To edit or delete, send the selected occurrence or series ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. A conflict needs a fresh read of that same ID before editing again.
