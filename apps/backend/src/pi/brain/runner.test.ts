@@ -317,8 +317,12 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const t = setup({
       readWakeSources: async () => ['Calendar sample (source data): event tomorrow', 'Tasks sample (source data): prepare the slides'],
       readOwnerContext: async () => 'Trusted owner profile: Soul=warm; About me="Dan likes concise morning notes." Response length=concise.',
-      decide: async () => ({ text: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.' }),
+      decide: async () => ({ text: JSON.stringify({
+        title: 'Calendar prep',
+        message: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.',
+      }) }),
     });
+    const send = vi.spyOn(t.comms, 'send');
     await t.ready;
     await t.proactive.settings.patch({ guidance: 'Prefer short operational updates.', brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
     const claim = await t.proactive.runs.claim({
@@ -334,8 +338,14 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]!.body).toContain('Response length=concise');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
     expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');
-    expect(t.gateway.wakes[0]!.body).toContain('final answer must contain only the message');
+    expect(t.gateway.wakes[0]!.body).toContain('Check times, recorded addresses and tight gaps between appointments');
+    expect(t.gateway.wakes[0]!.body).toContain('without asking permission to do the check or promising to do it later');
+    expect(t.gateway.wakes[0]!.body).toContain('Write a short notification title that fits what you actually found');
     expect(t.conversations.messages.at(-1)?.text).toBe('Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.');
+    expect(send.mock.calls.map(([message]) => message)).toEqual([{
+      text: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.',
+      notificationTitle: 'Calendar prep',
+    }]);
     expect(t.pushes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toContain('# Brain: acting on a wake');
     expect(t.gateway.wakes[0]!.body).toContain('type=scheduled');

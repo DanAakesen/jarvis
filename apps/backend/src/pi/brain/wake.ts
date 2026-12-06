@@ -5,6 +5,29 @@ import { isDigestChange, type QueuedEvent } from '../../proactive/events/types.j
 
 export const MAX_WAKE_EVENTS = 30;
 
+const morningCheckInInstructions = [
+  'For this 07:00 morning check-in, do useful read-only preparation before writing one short, personal update.',
+  'Use the supplied calendar, task and profile facts. Check times, recorded addresses and tight gaps between appointments when relevant. If a location matters and the sample is incomplete, look up the event. When two places are verified and the route tool is available, check travel time once and report the result. Flag a missing address or an unverified travel estimate plainly.',
+  'Carry out routine checks during this wake. The message should say what you checked or found, without asking permission to do the check or promising to do it later. If nothing needs preparation, give a brief personal check-in.',
+  'An enabled profile question can follow a useful finding only when an important preference is still unknown. If About me is blank and the supplied sources support a useful first draft, include the draft for review in Chat. Skip questions and drafts already raised in recent check-ins. Keep the existing profile unchanged.',
+  'The server delivers your final answer once. Leave message_dan unused for this slot. Answer with a JSON object with two string fields: title and message. Write a short notification title that fits what you actually found, and put the complete Chat text in message. Use urgency only for a time-sensitive finding.',
+].join(' ');
+
+export function parseMorningCheckIn(text: string): { text: string; notificationTitle?: string } {
+  const trimmed = text.trim();
+  const json = /^```(?:json)?\s*([\s\S]*?)\s*```$/iu.exec(trimmed)?.[1] ?? trimmed;
+  if (!json.startsWith('{')) return { text: trimmed };
+
+  try {
+    const result = JSON.parse(json) as { title?: unknown; message?: unknown };
+    if (typeof result.message !== 'string') return { text: trimmed };
+    const notificationTitle = typeof result.title === 'string' ? result.title.trim() : '';
+    return { text: result.message.trim(), ...(notificationTitle ? { notificationTitle } : {}) };
+  } catch {
+    return { text: trimmed };
+  }
+}
+
 const oneLine = (value: string, max: number) => Array.from(value.replace(/\s+/gu, ' ').trim()).slice(0, max).join('');
 
 function age(event: Pick<QueuedEvent, 'occurredAt'>, now: Date): string {
@@ -70,7 +93,7 @@ export function formatWake(input: WakeInput): string {
     lines.push(`Owner feedback: Dan rated message ${messageId} ${rating}; message excerpt (data): ${JSON.stringify(oneLine(text, 120))}.`);
   }
   lines.push('', input.morningCheckIn
-    ? 'For this 07:00 morning check-in, write one short, personal message to Dan using only the supplied calendar, task and profile facts. If none are useful, give a brief personal check-in. Ask at most one relevant profile question, only when the owner context says morning profile questions are enabled and a meaningful gap remains. Skip questions raised in the supplied recent check-ins. If About me is blank and the supplied source-linked facts support a useful starting profile, offer a brief draft for review in Chat. Skip a new draft when the previous check-ins already offered one. Leave the existing profile unchanged during this wake. Do not call message_dan; the server will deliver your final answer once. The final answer must contain only the message, with no decision-log explanation, preamble or sign-off.'
+    ? morningCheckInInstructions
     : 'Finish with a short plain statement: what you saw, what you decided and why, and whether you told Dan. It goes to the decision log.');
   return lines.join('\n');
 }

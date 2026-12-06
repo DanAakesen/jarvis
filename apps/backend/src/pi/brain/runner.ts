@@ -23,7 +23,7 @@ import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, type BrainComms } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
-import { MAX_WAKE_EVENTS, formatWake } from './wake.js';
+import { MAX_WAKE_EVENTS, formatWake, parseMorningCheckIn } from './wake.js';
 import {
   DEFAULT_BACKGROUND_TURNS_PER_DAY,
   MIN_WAKE_GAP_MS,
@@ -43,7 +43,7 @@ const defaultMaxAgeMs = 24 * HOUR_MS;
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
-const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied current calendar, task and About me context; do not invent facts. If there is no useful commitment to mention, give a useful personal check-in rather than status noise.';
+const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
 
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -677,9 +677,12 @@ export function createBrain(options: BrainOptions) {
     } else if (morningCheckIn && outcome.run.sent.length > 1) {
       morningFailure = 'morning_delivery_failed';
     } else if (morningCheckIn && outcome.ok) {
-      if (outcome.text.trim()) {
-        try { await options.comms.send({ text: outcome.text }, outcome.run, signal); morningMessageSent = true; }
-        catch { morningFailure = 'morning_delivery_failed'; }
+      const message = parseMorningCheckIn(outcome.text);
+      if (message.text) {
+        try {
+          await options.comms.send(message, outcome.run, signal);
+          morningMessageSent = true;
+        } catch { morningFailure = 'morning_delivery_failed'; }
       } else morningFailure = 'morning_message_missing';
     } else if (morningCheckIn) {
       morningFailure = outcome.text.trim() ? 'morning_delivery_failed' : 'morning_message_missing';
