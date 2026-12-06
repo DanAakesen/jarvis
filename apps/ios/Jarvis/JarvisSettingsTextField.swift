@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 
 /// Settings keep their names visible after values are entered. Larger text and long
@@ -36,7 +37,7 @@ struct JarvisSettingsTextField: View {
 
     private var label: some View {
         Text(title)
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("\(identifier).label")
     }

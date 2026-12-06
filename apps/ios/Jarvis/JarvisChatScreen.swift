@@ -504,7 +504,7 @@ struct JarvisChatScreen: View {
             if selectedTimestampID == row.id {
                 Text(timeString(row.message.at))
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
                     .accessibilityLabel("Message time, \(timeString(row.message.at))")
                     .accessibilityIdentifier("chat.timestamp.\(row.id)")
@@ -594,7 +594,7 @@ struct JarvisChatScreen: View {
                         .accessibilityHidden(true)
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             }
             .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
             if expanded {
@@ -621,14 +621,14 @@ struct JarvisChatScreen: View {
             HStack(alignment: .center, spacing: JarvisDesignTokens.chatMessageSpacing) {
                 messageText(text, role: role, messageID: messageID, onTap: onTap)
                     .font(.body)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .textSelection(.enabled)
                     .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
             }
             if let note {
                 Text(note)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         return Group {
@@ -683,7 +683,7 @@ struct JarvisChatScreen: View {
                     .accessibilityHidden(true)
             }
             .font(.footnote)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityValue(copy(liveToolsExpanded ? .menuExpanded : .menuCollapsed))
     }
@@ -701,7 +701,7 @@ struct JarvisChatScreen: View {
             if let shared = model.sharedDraft, let other = shared.conflict {
                 VStack(alignment: .leading) {
                     Text(other.text.isEmpty ? "The draft was cleared on another device." : "Draft on your other device")
-                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(.secondary) }
+                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(JarvisTextTone.secondary.style) }
                     HStack {
                         JarvisLabelledButton(title: "Keep mine", isCompact: true) { shared.choose(useLocal: true) }
                         JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }

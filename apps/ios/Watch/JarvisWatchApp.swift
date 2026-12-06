@@ -11,7 +11,7 @@ struct JarvisWatchApp: App {
     var body: some Scene {
         WindowGroup {
             WatchRoot().environmentObject(model).environmentObject(model.connection)
-                .tint(WatchStyle.accent)
+                .tint(JarvisPalette.shared.primaryDarkColor)
         }
     }
 }
@@ -249,7 +249,7 @@ struct WatchRoot: View {
         NavigationLink(value: route) {
             VStack(alignment: .leading, spacing: 5) {
                 Image(systemName: symbol)
-                    .foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
+                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
                 Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -81,7 +81,7 @@ struct JarvisTodayScreen: View {
                 if model.isShowingOfflineCopy {
                     Label(copy(.offline), systemImage: "wifi.slash")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityIdentifier("today.offline")
                 }
             }
@@ -201,7 +201,7 @@ struct JarvisTodayScreen: View {
                         .accessibilityIdentifier("today.pin." + path)
                     }
                 }
-                if let pinError { Text(pinError).font(.footnote).foregroundStyle(.secondary) }
+                if let pinError { Text(pinError).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
             }
             .confirmationDialog(strings[.deleteNoteTitle], isPresented: Binding(
                 get: { pendingPinDeletion != nil }, set: { if !$0 { pendingPinDeletion = nil } }
@@ -402,15 +402,15 @@ struct JarvisTodayScreen: View {
                         .background(JarvisDesignTokens.primaryAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title(row)).font(.headline)
-                        Text(time(row)).font(.subheadline).foregroundStyle(.secondary)
+                        Text(time(row)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     Spacer()
-                    JarvisIcon(nextDetailID == row.id ? .chevronDown : .chevronRight).font(.caption).foregroundStyle(.secondary)
+                    JarvisIcon(nextDetailID == row.id ? .chevronDown : .chevronRight).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             if nextDetailID == row.id, case .entry(let event) = row {
                 Text([event.start.formatted(.dateTime.weekday(.wide).day().month(.wide)), event.location].compactMap { $0 }.joined(separator: " · "))
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -464,15 +464,15 @@ struct JarvisTodayScreen: View {
                             Text(title(row)).font(.body.weight(.semibold))
                             switch row {
                             case .entry(let event):
-                                Text(event.location ?? copy(.calendarEvent)).font(.caption).foregroundStyle(.secondary)
+                                Text(event.location ?? copy(.calendarEvent)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                 ForEach(model.correlatedNotes(for: event)) { note in
-                                    Label(note.title, systemImage: "note.text").font(.caption).foregroundStyle(.secondary)
+                                    Label(note.title, systemImage: "note.text").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                 }
                             case .task(let task):
                                 let strings = JarvisNotesCopy(language: language)
                                 let scope = task.scope == .work ? strings.work : strings.personal
                                 let priority = task.priority == .high ? strings.priorityHigh : task.priority == .medium ? strings.priorityMedium : nil
-                                Text([scope, priority].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                                Text([scope, priority].compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             }
                         }
                         Spacer(minLength: 0)
@@ -576,7 +576,7 @@ struct JarvisTodayScreen: View {
     private var loadingRow: some View {
         HStack(spacing: 8) {
             JarvisLoadingView()
-            Text(copy(.loading)).font(.footnote).foregroundStyle(.secondary)
+            Text(copy(.loading)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
         .accessibilityElement(children: .combine)
@@ -587,7 +587,7 @@ struct JarvisTodayScreen: View {
             Image(systemName: systemImage)
                 .foregroundStyle(JarvisDesignTokens.secondaryAccent)
                 .accessibilityHidden(true)
-            Text(text).font(.subheadline).foregroundStyle(.secondary)
+            Text(text).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             Spacer(minLength: 0)
             if retry {
                 JarvisIconButton(

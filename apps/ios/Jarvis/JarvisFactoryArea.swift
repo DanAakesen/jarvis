@@ -387,18 +387,18 @@ struct JarvisFactoryArea: View {
                         let filtering = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedState.isEmpty || !selectedAgent.isEmpty
                         if filtering {
                             JarvisInsightsCard(title: jarvisInsightsText(.searchResults, language)) {
-                                if filteredCards.isEmpty { Text(copy.text(.noSearchResults)).foregroundStyle(.secondary) }
+                                if filteredCards.isEmpty { Text(copy.text(.noSearchResults)).foregroundStyle(JarvisTextTone.secondary.style) }
                                 boardRows(filteredCards.map(\.card))
                             }
                         } else {
                             let needs = filteredCards.filter { $0.column == .needsDan }.map(\.card)
                             JarvisInsightsCard(title: jarvisInsightsText(.needsYou, language)) {
                                 if needs.isEmpty {
-                                    Text(jarvisInsightsText(.noReview, language)).foregroundStyle(.secondary)
+                                    Text(jarvisInsightsText(.noReview, language)).foregroundStyle(JarvisTextTone.secondary.style)
                                 } else {
                                     HStack(alignment: .firstTextBaseline) {
                                         Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent)
-                                        Text(jarvisInsightsText(.awaitingReview, language)).font(.subheadline).foregroundStyle(.secondary)
+                                        Text(jarvisInsightsText(.awaitingReview, language)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                     boardRows(needs)
                                 }
@@ -451,7 +451,7 @@ struct JarvisFactoryArea: View {
             HStack {
                 Text(copy.column(id)).font(.headline)
                 Spacer()
-                Text("\(cards.count)").foregroundStyle(.secondary)
+                Text("\(cards.count)").foregroundStyle(JarvisTextTone.secondary.style)
             }
             .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
             .accessibilityIdentifier("factory.column.\(id.rawValue)")
@@ -671,7 +671,7 @@ private struct FactoryStatusLine: View {
     var body: some View {
         Label(text, systemImage: symbol)
             .font(.subheadline)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
             .accessibilityElement(children: .combine)
@@ -687,11 +687,11 @@ struct FactoryStateMessage: View {
         VStack(spacing: JarvisDesignTokens.factorySectionSpacing) {
             JarvisIcon(action == nil ? .tray : .exclamationmarkArrowCirclepath)
                 .font(.system(size: JarvisDesignTokens.factoryStateIconSize))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             Text(title)
                 .font(.body)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .multilineTextAlignment(.center)
             if let actionTitle, let action {
                 JarvisLabelledButton(title: actionTitle, identifier: "factory.retry", action: action)
@@ -756,7 +756,7 @@ private struct JarvisFactoryBoardRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityLabel("\(copy.text(.openInGitHub)) #\(card.issue.number)")
                 .accessibilityIdentifier("factory.row.github.\(card.issue.number)")
             }
@@ -783,12 +783,12 @@ private struct JarvisFactoryBoardRow: View {
             VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
                 Text(card.issue.title)
                     .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: JarvisDesignTokens.factoryRowSpacing) {
                     Text("#\(card.issue.number)")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                     if let task {
                         Label(copy.agent(task.agent), systemImage: task.agent == .codex ? "terminal" : "sparkles")
                         Label(copy.state(task.state), systemImage: symbol(for: task.state))
@@ -801,7 +801,7 @@ private struct JarvisFactoryBoardRow: View {
                     }
                 }
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(1)
                 HStack(spacing: JarvisDesignTokens.factorySectionSpacing) {
                     if let cardPR = card.pr {
@@ -816,13 +816,13 @@ private struct JarvisFactoryBoardRow: View {
                     }
                 }
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Spacer(minLength: 0)
             if task != nil || issueURL != nil {
                 JarvisIcon(task == nil ? .arrowUpRight : .chevronRight)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(JarvisTextTone.tertiary.style)
                     .jarvisPadding(.top, .xSmall)
                     .accessibilityHidden(true)
             }

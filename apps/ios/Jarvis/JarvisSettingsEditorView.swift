@@ -266,7 +266,7 @@ struct JarvisSettingsEditorView: View {
             if detail == .instructions {
                 Section(copy(.profileHistory)) {
                     if let historyError {
-                        Text(historyError).foregroundStyle(.secondary)
+                        Text(historyError).foregroundStyle(JarvisTextTone.secondary.style)
                         JarvisLabelledButton(title: copy(.retry), systemImage: "arrow.clockwise", isDisabled: restoringProfile) {
                             Task { await loadProfileHistory() }
                         }
@@ -275,16 +275,16 @@ struct JarvisSettingsEditorView: View {
                         let currentAboutMe = response?.string(area: "aboutMe", key: "text") ?? ""
                         let previous = profileHistory.filter { $0.content != ($0.field == "soul" ? currentSoul : currentAboutMe) }
                         if previous.isEmpty {
-                            Text(copy(.profileHistoryEmpty)).foregroundStyle(.secondary)
+                            Text(copy(.profileHistoryEmpty)).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                         ForEach(previous) { entry in
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("\(entry.field == "soul" ? copy(.soul) : copy(.aboutMe)) · \(copy(.revision)) \(entry.revision)")
-                                    Text(entry.changedAt).font(.caption).foregroundStyle(.secondary)
+                                    Text(entry.changedAt).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                     if let sourceIds = entry.sourceMessageIds, !sourceIds.isEmpty {
                                         Text("\(copy(.profileSources)): \(sourceIds.joined(separator: ", "))")
-                                            .font(.caption).foregroundStyle(.secondary)
+                                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                 }
                                 Spacer(minLength: 8)
@@ -324,7 +324,7 @@ struct JarvisSettingsEditorView: View {
                             HStack {
                                 Text(label)
                                 Spacer()
-                                Text(Double(percent) / 100, format: .percent).monospacedDigit().foregroundStyle(.secondary)
+                                Text(Double(percent) / 100, format: .percent).monospacedDigit().foregroundStyle(JarvisTextTone.secondary.style)
                             }.accessibilityHidden(true)
                             Slider(value: Binding(get: { Double(percent) },
                                                   set: { setMaterial(Int($0.rounded()), for: control) }),

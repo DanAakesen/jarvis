@@ -145,7 +145,7 @@ struct JarvisToolActivityRow: View {
             if let isExpanded {
                 JarvisIcon(isExpanded ? .chevronDown : .chevronRight)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)

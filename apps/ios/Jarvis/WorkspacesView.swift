@@ -110,7 +110,7 @@ struct WorkspacesView: View {
     private var searchField: some View {
         HStack(spacing: JarvisDesignTokens.rowSpacing) {
             JarvisIcon(.magnifyingGlass)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             TextField(text(.search), text: $query)
                 .textInputAutocapitalization(.never)
@@ -167,7 +167,7 @@ struct WorkspacesView: View {
                     .accessibilityIdentifier("workspaces.refreshing")
             }
             if let notice {
-                Text(notice).font(.footnote).foregroundStyle(.secondary)
+                Text(notice).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
             if loadState == .stale {
@@ -191,7 +191,7 @@ struct WorkspacesView: View {
                     Section {
                         Label(text(.offlineSaved), systemImage: "wifi.slash")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
                             .listRowSeparator(.hidden)
                     }
@@ -263,34 +263,34 @@ struct WorkspacesView: View {
                 HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
                     Image(systemName: symbol(for: item.kind))
                         .font(.system(size: JarvisDesignTokens.iconSize))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(width: JarvisDesignTokens.iconSize, height: JarvisDesignTokens.iconSize)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.title)
                                 .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(JarvisTextTone.primary.style)
                                 .multilineTextAlignment(.leading)
                                 .lineLimit(2)
                             Spacer(minLength: 4)
                             if openedItemID == item.id {
                                 Label(text(.opened), systemImage: "checkmark")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                             }
                             Text(formatWhen(item.createdAt))
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(1)
                         }
                         Text(kindLabel(item.kind))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         if !item.promptSummary.isEmpty {
                             Text(item.promptSummary)
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }

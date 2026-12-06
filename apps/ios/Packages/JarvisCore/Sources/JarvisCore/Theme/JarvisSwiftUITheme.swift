@@ -14,6 +14,7 @@ public struct JarvisSwiftUITheme {
         public let xxLarge: CGFloat
         public let xxxLarge: CGFloat
         public let listRowVertical: CGFloat
+        public let watchCardInset: CGFloat
     }
 
     public struct Radius {
@@ -55,6 +56,7 @@ public struct JarvisSwiftUITheme {
         public let lightFillOpacity: Double
         public let darkSolidFallback: Color
         public let lightSolidFallback: Color
+        public let watchSolidFallback: Color
     }
 
     public struct Colors {
@@ -85,7 +87,8 @@ public struct JarvisSwiftUITheme {
             xSmall: CGFloat(spec.spacing.xSmall), xxSmall: CGFloat(spec.spacing.xxSmall), compact: CGFloat(spec.spacing.compact),
             small: CGFloat(spec.spacing.small), medium: CGFloat(spec.spacing.medium),
             large: CGFloat(spec.spacing.large), xLarge: CGFloat(spec.spacing.xLarge), xxLarge: CGFloat(spec.spacing.xxLarge),
-            xxxLarge: CGFloat(spec.spacing.xxxLarge), listRowVertical: CGFloat(spec.spacing.listRowVertical)
+            xxxLarge: CGFloat(spec.spacing.xxxLarge), listRowVertical: CGFloat(spec.spacing.listRowVertical),
+            watchCardInset: CGFloat(spec.spacing.watchCardInset)
         )
         radius = .init(tiny: CGFloat(spec.radius.tiny), control: CGFloat(spec.radius.control), card: CGFloat(spec.radius.card),
                        surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill))
@@ -103,11 +106,39 @@ public struct JarvisSwiftUITheme {
         material = .init(darkFillOpacity: spec.material.darkFillOpacity,
                          lightFillOpacity: spec.material.lightFillOpacity,
                          darkSolidFallback: spec.material.darkSolidFallback.color,
-                         lightSolidFallback: spec.material.lightSolidFallback.color)
+                         lightSolidFallback: spec.material.lightSolidFallback.color,
+                         watchSolidFallback: spec.material.watchSolidFallback.color)
         colors = .init(pageDark: spec.colors.pageDark.color, pageLight: spec.colors.pageLight.color,
                        primaryAccentDark: spec.colors.primaryAccentDark.color,
                        secondaryAccentDark: spec.colors.secondaryAccentDark.color,
                        textDark: spec.colors.textDark.color, textLight: spec.colors.textLight.color)
+    }
+}
+
+/// The native text hierarchy applied consistently over Jarvis surfaces.
+public enum JarvisTextTone {
+    case primary, secondary, tertiary
+
+    public var style: HierarchicalShapeStyle {
+        switch self {
+        case .primary: .primary
+        case .secondary: .secondary
+        case .tertiary: .tertiary
+        }
+    }
+}
+
+/// Native semantic status treatments across Apple surfaces.
+public enum JarvisStatusRole {
+    case running, attention, success, failure
+
+    public var color: Color {
+        switch self {
+        case .running: .orange
+        case .attention: .yellow
+        case .success: .green
+        case .failure: .red
+        }
     }
 }
 

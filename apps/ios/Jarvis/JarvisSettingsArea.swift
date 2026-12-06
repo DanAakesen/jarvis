@@ -310,7 +310,7 @@ struct JarvisSettingsArea: View {
         .overlay {
             if !hasVisibleContent {
                 Text(copy(search.isEmpty ? .noItems : .noResults))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
@@ -509,7 +509,7 @@ struct JarvisSettingsArea: View {
                 }
                 if let value = row.value, !value.isEmpty {
                     Text(value)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .lineLimit(stacksValue ? nil : 1)
                         .truncationMode(.middle)
                 } else if response == nil && loading && ["appearance", "voice", "research", "jarvis", "decisions", "credentials"].contains(row.id) {

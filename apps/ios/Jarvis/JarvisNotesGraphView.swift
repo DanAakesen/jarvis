@@ -77,7 +77,7 @@ struct JarvisNotesGraphView: View {
                                 .frame(width: JarvisDesignTokens.notesChipSpacing, height: JarvisDesignTokens.notesChipSpacing)
                             Text(name(of: cluster))
                         }
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityElement(children: .combine)
                     }
                 }
@@ -347,9 +347,9 @@ struct JarvisNotesGraphView: View {
                     .foregroundStyle(JarvisDesignTokens.primaryAccent)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                    Text(node.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(2)
+                    Text(node.title).font(.subheadline.weight(.semibold)).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(location.isEmpty ? copy.vaultRoot : location).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(location.isEmpty ? copy.vaultRoot : location).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
                 }
                 Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
                 taskLabel(summary)
@@ -372,7 +372,7 @@ struct JarvisNotesGraphView: View {
                     .frame(width: JarvisDesignTokens.notesChipSpacing * 2, height: JarvisDesignTokens.notesChipSpacing * 2)
                     .accessibilityHidden(true)
             }
-            Text(copy.graphTasks(summary)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(copy.graphTasks(summary)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
         }
     }
 }

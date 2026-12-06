@@ -68,7 +68,7 @@ struct JarvisFolderChooserSheet: View {
                 JarvisLoadingView(title: copy.loading, size: .inline)
             } else if failed {
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
-                    Text(copy.unavailable).foregroundStyle(.secondary)
+                    Text(copy.unavailable).foregroundStyle(JarvisTextTone.secondary.style)
                     JarvisLabelledButton(title: copy.retry, identifier: "folders.retry", isEmphasised: true) {
                         Task { await load() }
                     }
@@ -78,7 +78,7 @@ struct JarvisFolderChooserSheet: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(rows) { row in folderRow(row) }
                     if !loading, !failed, rows.isEmpty {
-                        Text(copy[.noFolders]).foregroundStyle(.secondary).padding()
+                        Text(copy[.noFolders]).foregroundStyle(JarvisTextTone.secondary.style).padding()
                     }
                 }
             }
@@ -86,7 +86,7 @@ struct JarvisFolderChooserSheet: View {
             if let folderError {
                 Text(folderError).font(.footnote).foregroundStyle(.red)
             } else if stagedFolders.contains(selection) {
-                Text(copy[.folderStagedNote]).font(.footnote).foregroundStyle(.secondary)
+                Text(copy[.folderStagedNote]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
             HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
                 if allowsNewFolder {
@@ -138,7 +138,7 @@ struct JarvisFolderChooserSheet: View {
                     JarvisIcon(row.path.isEmpty ? .trayFull : .folder)
                         .foregroundStyle(JarvisDesignTokens.primaryAccent)
                         .accessibilityHidden(true)
-                    Text(row.name).font(.body).foregroundStyle(.primary)
+                    Text(row.name).font(.body).foregroundStyle(JarvisTextTone.primary.style)
                     Spacer(minLength: 0)
                     if isSelected {
                         JarvisIcon(.checkmark).foregroundStyle(JarvisDesignTokens.primaryAccent).accessibilityHidden(true)
@@ -321,7 +321,7 @@ struct JarvisReorderSheet: View {
                     if let item = item(path) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title).font(.headline)
-                            if !item.location.isEmpty { Text(item.location).font(.caption).foregroundStyle(.secondary) }
+                            if !item.location.isEmpty { Text(item.location).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                         }
                         .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
                         .listRowBackground(JarvisGlassRowBackground())

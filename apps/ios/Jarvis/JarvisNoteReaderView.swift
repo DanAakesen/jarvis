@@ -96,7 +96,7 @@ struct JarvisNoteBodyView: View {
             } else {
                 Text(block.text.isEmpty ? " " : block.text)
                     .font(.callout.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         } else if block.prefix.isEmpty && trimmed.isEmpty {
             Color.clear.frame(height: 6).accessibilityHidden(true)
@@ -119,14 +119,14 @@ struct JarvisNoteBodyView: View {
         } else if block.isBullet {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(block.prefix.trimmingCharacters(in: .whitespaces).first.map { $0.isNumber ? block.prefix.trimmingCharacters(in: .whitespaces) : "•" } ?? "•")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
                 Text(inline(block.text))
             }
         } else if block.prefix.trimmingCharacters(in: .whitespaces) == ">" {
             Text(inline(block.text))
                 .italic()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .jarvisPadding(.leading, .medium)
         } else {
             Text(inline(block.text)).font(.body)
@@ -194,7 +194,7 @@ struct JarvisNoteReaderView: View {
                     .accessibilityIdentifier("reader.title")
                 Label(location, systemImage: "folder")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("reader.location")
                 if let message {
                     Text(message).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("reader.message")
@@ -352,7 +352,7 @@ struct JarvisConnectionsSheet: View {
                 LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
                     if sections.isEmpty || showsEmptyForAll {
                         VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
-                            Text(emptyText).foregroundStyle(.secondary)
+                            Text(emptyText).foregroundStyle(JarvisTextTone.secondary.style)
                             if let onRetry {
                                 JarvisLabelledButton(title: copy.retry, identifier: "connections.retry", isEmphasised: true, action: onRetry)
                             }

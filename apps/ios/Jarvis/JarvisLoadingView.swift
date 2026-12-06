@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 
 /// The one loading animation, used by every page, sheet and list: three pulsing accent dots with an optional
@@ -27,7 +28,7 @@ struct JarvisLoadingView: View {
             if let title {
                 Text(title)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .frame(maxWidth: size == .area ? .infinity : nil)

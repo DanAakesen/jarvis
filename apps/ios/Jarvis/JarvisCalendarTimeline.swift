@@ -76,7 +76,7 @@ struct JarvisCalendarTimeline: View {
                         ForEach(0..<25) { index in
                             HStack(spacing: 3) {
                                 Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary).frame(width: gutter - 3, alignment: .leading)
+                                    .foregroundStyle(JarvisTextTone.secondary.style).frame(width: gutter - 3, alignment: .leading)
                                 Rectangle().fill(.secondary.opacity(0.22)).frame(height: 0.5)
                             }
                             .frame(height: 12).offset(y: CGFloat(index) * hour)

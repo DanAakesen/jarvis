@@ -67,9 +67,9 @@ struct WatchChatView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     if !connection.reachable {
-                        Text("iPhone unavailable. Voice and sending need a connection.").font(.caption).foregroundStyle(.secondary)
+                        Text("iPhone unavailable. Voice and sending need a connection.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     } else if let error = model.historyError {
-                        Text(error).font(.caption).foregroundStyle(.secondary)
+                        Text(error).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             .accessibilityIdentifier("watch.history.error")
                     }
                     ForEach(model.messages) { message in
@@ -79,8 +79,8 @@ struct WatchChatView: View {
                                 .padding(message.user ? 7 : 0)
                                 .background {
                                     if message.user {
-                                        RoundedRectangle(cornerRadius: 15).fill(WatchStyle.accent.opacity(0.12))
-                                            .overlay { RoundedRectangle(cornerRadius: 15).stroke(WatchStyle.accent.opacity(0.34), lineWidth: 0.5) }
+                                        RoundedRectangle(cornerRadius: 15).fill(JarvisPalette.shared.primaryDarkColor.opacity(0.12))
+                                            .overlay { RoundedRectangle(cornerRadius: 15).stroke(JarvisPalette.shared.primaryDarkColor.opacity(0.34), lineWidth: 0.5) }
                                     }
                                 }
                                 .accessibilityLabel("\(message.user ? "You" : "Jarvis"): \(message.text)")
@@ -235,7 +235,7 @@ struct WatchChatView: View {
                             .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
-                    .foregroundStyle(WatchStyle.accent)
+                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     .disabled(composerDisabled)
                     .accessibilityLabel("Send message")
                 } else {
@@ -244,7 +244,7 @@ struct WatchChatView: View {
                             .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
-                    .foregroundStyle(WatchStyle.accent)
+                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     .disabled(composerDisabled).accessibilityLabel("Dictate")
                     Button { Task { await model.startVoice() } } label: {
                         WatchOrb().frame(width: 26, height: 26)
@@ -262,7 +262,7 @@ struct WatchChatView: View {
     private var voiceStartStatus: some View {
         HStack {
             Text(model.waitingForVoiceConnection ? "Connecting to iPhone…" : "Starting voice…")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             Spacer()
             Button("Cancel") { Task { await model.cancelVoiceStart() } }
                 .frame(minHeight: 32)

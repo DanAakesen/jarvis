@@ -183,7 +183,7 @@ struct JarvisStatusArea: View {
                     )
                 )
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityIdentifier("status.checked")
             }
             if stale {
@@ -222,18 +222,18 @@ struct JarvisStatusArea: View {
                 if reason != nil, let checked {
                     Text(checked)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let evidence {
                     Text(text(.statusEvidence) + ": " + evidence)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Text(text(tone.localizationKey))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("status.reason.\(entry.id)")
             }
         }
@@ -274,49 +274,49 @@ struct JarvisStatusArea: View {
                     if line != summary {
                         Text(line)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 if let outcome = mirror.outcome {
                     Text(text(.statusMirrorLastOutcome) + ": " + JarvisStatusLogic.readable(outcome))
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let reasons = mirror.guardReasons, !reasons.isEmpty {
                     Text(reasons.map(mirrorGuardReasonText).joined(separator: " "))
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let changedOnGitHub = mirror.changedOnGitHub {
                     Text(text(.statusMirrorChangedGitHub) + ": \(changedOnGitHub)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let changedOnObsidian = mirror.changedOnObsidian {
                     Text(text(.statusMirrorChangedObsidian) + ": \(changedOnObsidian)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deletedOnGitHub = mirror.deletedOnGitHub {
                     Text(text(.statusMirrorDeletedGitHub) + ": \(deletedOnGitHub)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deletedOnObsidian = mirror.deletedOnObsidian {
                     Text(text(.statusMirrorDeletedObsidian) + ": \(deletedOnObsidian)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deferredOnGitHub = mirror.deferredOnGitHub {
                     Text(text(.statusMirrorDeferredGitHub) + ": \(deferredOnGitHub)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deferredOnObsidian = mirror.deferredOnObsidian {
                     Text(text(.statusMirrorDeferredObsidian) + ": \(deferredOnObsidian)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let writeBack = mirror.writeBack {
                     Text(
@@ -324,7 +324,7 @@ struct JarvisStatusArea: View {
                             + (writeBack == "dry-run" ? text(.statusMirrorWriteBackDryRun) : text(.statusMirrorWriteBackOn))
                     )
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let reason = mirror.reason {
                     Text(JarvisStatusLogic.readable(reason))
@@ -344,7 +344,7 @@ struct JarvisStatusArea: View {
                                     .monospacedDigit()
                                 Text(text(row.0))
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                                     .lineLimit(2)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -360,7 +360,7 @@ struct JarvisStatusArea: View {
                         ForEach(paths, id: \.self) { path in
                             Text(path)
                                 .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                                 .truncationMode(.middle)
                         }
@@ -449,7 +449,7 @@ struct JarvisStatusArea: View {
                     ForEach(smoke.entries) { entry in
                         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                             Text(JarvisStatusLogic.readable(entry.id) + " · " + text(entry.status.localizationKey))
-                            if let reason = entry.reason { Text(JarvisStatusLogic.readable(reason)).foregroundStyle(.secondary) }
+                            if let reason = entry.reason { Text(JarvisStatusLogic.readable(reason)).foregroundStyle(JarvisTextTone.secondary.style) }
                         }.font(.subheadline)
                     }
                 }
@@ -502,8 +502,8 @@ private struct JarvisStatusRow<Detail: View>: View {
                         .frame(width: 24)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
-                        Text(title).font(.body).foregroundStyle(.primary).lineLimit(2)
-                        if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                        Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
+                        if let subtitle { Text(subtitle).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(2) }
                         if dynamicTypeSize.isAccessibilitySize {
                             Text(toneTitle).font(.caption.weight(.semibold)).foregroundStyle(tint)
                         }
@@ -519,7 +519,7 @@ private struct JarvisStatusRow<Detail: View>: View {
                     }
                     JarvisIcon(.chevronDown)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))
                         .accessibilityHidden(true)
                 }

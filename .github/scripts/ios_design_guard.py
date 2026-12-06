@@ -20,6 +20,7 @@ RULES = {
     "numericFrame": re.compile(r"\.frame\s*\([^)]*?\b(?:min|max)?(?:Width|Height)\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
     "numericCornerRadius": re.compile(r"\bcornerRadius\s*:\s*-?\d+(?:\.\d+)?"),
     "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
+    "literalTextTone": re.compile(r"\.foregroundStyle\s*\(\s*\.(?:primary|secondary|tertiary)\s*\)"),
     "hapticCall": re.compile(r"\.sensoryFeedback\s*\("),
     "animationModifier": re.compile(r"(?m)^\s*\.animation\s*\("),
     "withAnimationCall": re.compile(r"\bwithAnimation\s*\("),
@@ -37,6 +38,7 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
     platform_root = root / "apps/ios"
     sources = sorted(platform_root.rglob("*.swift"))
     iphone_screens = root / "apps/ios/Jarvis"
+    application_targets = {"Jarvis", "Watch", "Widgets", "WatchWidgets", "Shared", "VoiceActivity"}
     for path in sources:
         relative = path.relative_to(root).as_posix()
         if relative in CENTRAL_COMPONENTS or "/Tests/" in relative:
@@ -45,6 +47,8 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
         lines = content.splitlines()
         file_counts = {}
         for rule, pattern in RULES.items():
+            if rule == "literalTextTone" and path.relative_to(platform_root).parts[0] not in application_targets:
+                continue
             if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):
                 continue
             # Scan the full file so multiline Swift call formatting cannot bypass the ratchet.

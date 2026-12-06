@@ -52,7 +52,7 @@ struct HTMLAppRenderer: View {
             if failedArtifactID == artifactId {
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
                     Text(text(.htmlAppLoadFailed))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                     JarvisLabelledButton(title: text(.retry)) { attempt += 1 }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

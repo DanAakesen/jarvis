@@ -23,7 +23,7 @@ struct JarvisAppleMapsCard: View {
                         }
                     }
                 }
-                if let reason = result.reason { Text(reason).font(.footnote).foregroundStyle(.secondary) }
+                if let reason = result.reason { Text(reason).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                 if result.places.isEmpty, let request = card.request {
                     refreshButton(title: "Search again", request: request)
                 }
@@ -34,7 +34,7 @@ struct JarvisAppleMapsCard: View {
                 Text("This place selection expired. Ask for a fresh search.")
             }
             if handoffFailed {
-                Text("Apple Maps couldn't open directions.").font(.footnote).foregroundStyle(.secondary)
+                Text("Apple Maps couldn't open directions.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .privacySensitive()
@@ -69,7 +69,7 @@ struct JarvisAppleMapsCard: View {
                         let leave = arrival.addingTimeInterval(-seconds - Double(result.bufferMinutes ?? 0) * 60)
                         Text("Leave by \(leave.formatted(date: .abbreviated, time: .shortened))")
                         if let buffer = result.bufferMinutes, buffer > 0 {
-                            Text("Includes a \(buffer) min buffer").font(.footnote).foregroundStyle(.secondary)
+                            Text("Includes a \(buffer) min buffer").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
                 }
@@ -95,7 +95,7 @@ struct JarvisAppleMapsCard: View {
     @ViewBuilder private func estimateTime(_ place: AppleMapsPlace, _ result: AppleMapsResult) -> some View {
         if place.travelMinutes != nil, let observed = AppleMapsResult.date(result.observedAt) {
             Text("Estimated at \(observed.formatted(date: .omitted, time: .shortened))")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         }
     }
 
@@ -131,10 +131,10 @@ struct JarvisAppleMapsCard: View {
                         .font(.caption).foregroundStyle(active ? JarvisDesignTokens.primaryAccent : Color.secondary).accessibilityHidden(true)
                 }
             }
-            if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
+            if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style) }
             if place.distanceMeters.map({ $0.isFinite && $0 >= 0 }) != true,
                let direct = place.straightLineDistanceText {
-                Text(direct).font(.footnote).foregroundStyle(.secondary)
+                Text(direct).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .accessibilityElement(children: .combine)

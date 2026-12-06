@@ -90,7 +90,7 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
             JarvisThemeVStack(spacing: .xSmall) {
                 Text(workoutTotal.map { formatNumber($0, language: language) } ?? "—").font(.title.weight(.semibold))
                 Text(totalTarget.map { String(format: copy.text(.totalTarget), formatNumber($0, language: language)) }
-                    ?? (data.trainingTargets == nil ? "—" : copy.text(.noTarget))).font(.caption2).foregroundStyle(.secondary)
+                    ?? (data.trainingTargets == nil ? "—" : copy.text(.noTarget))).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -113,7 +113,7 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
     private func trainingStat(_ value: String, title: JarvisHealthLocalizationKey) -> some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(value).font(.title2.weight(.semibold))
-            Text(copy.text(title)).font(.caption).foregroundStyle(.secondary)
+            Text(copy.text(title)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -222,7 +222,7 @@ struct JarvisHealthSessionsSection: View {
                     if sessions.isEmpty {
                         Text(copy.text(.noSessions))
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .jarvisListRow(separator: false)
                     } else {
                         VStack(spacing: 0) {
@@ -280,21 +280,21 @@ struct JarvisHealthSessionsSection: View {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(title)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                 Text(JarvisHealthLocalization.formattedDate(date, language: language))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Spacer(minLength: 0)
             if let duration = row["duration_seconds"]?.numberValue, duration >= 0 {
                 Text(formatDuration(duration, language: language))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             if row["id"]?.stringValue != nil, row["device_only"]?.booleanValue != true {
                 JarvisIcon(.chevronRight)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(JarvisTextTone.tertiary.style)
                     .accessibilityHidden(true)
             }
         }
@@ -371,7 +371,7 @@ struct JarvisHealthBodySection: View {
                 }
                 metricRow(selected).id(selected.metricName)
             } else {
-                Text(copy.text(searchText.isEmpty ? .empty : .noResults)).font(.subheadline).foregroundStyle(.secondary)
+                Text(copy.text(searchText.isEmpty ? .empty : .noResults)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .task(id: "\(all)-\(dashboardLoadID?.uuidString ?? "")-\(retry)") {
@@ -441,7 +441,7 @@ struct JarvisHealthStateLine: View {
             }
             Text(label)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityElement(children: .combine)
     }

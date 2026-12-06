@@ -33,11 +33,11 @@ struct JarvisLockScreenTasksPreview: View {
                     )
                 )
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                 Text(Date.now, style: .time)
                     .font(.system(size: 78, weight: .light, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .jarvisPadding(.bottom, .xLarge)
 
                 Spacer(minLength: 0)
@@ -75,14 +75,14 @@ struct JarvisLockScreenTasksPreview: View {
                 Spacer()
                 Text(JarvisApprovalLocalization.string(.notificationNow, language: language))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Text(approvalText)
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
             Text(expirationText)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
 
             HStack {
                 Text(JarvisApprovalLocalization.string(.approve, language: language))

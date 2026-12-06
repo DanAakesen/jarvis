@@ -120,7 +120,7 @@ struct JarvisHealthHeroStat: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(value).font(.title.weight(.bold)).foregroundStyle(tint).minimumScaleFactor(0.7).lineLimit(1)
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -189,7 +189,7 @@ struct JarvisHealthBarChart: View {
             } else {
                 Text(copy.text(.empty))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.healthChartHeight)
                     .accessibilityIdentifier("\(identifier).empty")
             }

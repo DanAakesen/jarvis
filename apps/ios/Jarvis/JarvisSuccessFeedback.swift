@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 import UIKit
 
@@ -17,7 +18,7 @@ private struct JarvisSuccessFeedbackModifier: ViewModifier {
                 if let confirmation {
                     Label(confirmation.message, systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(JarvisTextTone.primary.style)
                         .padding(.horizontal, JarvisDesignTokens.contentInset)
                         .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
                         .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceCornerRadius)

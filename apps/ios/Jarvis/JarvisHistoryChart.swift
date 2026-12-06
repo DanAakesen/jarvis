@@ -41,7 +41,7 @@ struct JarvisHistoryChart: View {
                         Text(first.month)
                         Spacer()
                         if last.id != first.id { Text(last.month) }
-                    }.font(.caption).foregroundStyle(.secondary)
+                    }.font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 } else { Text("No recorded history").font(.footnote) }
             } else if failed {
                 Text("History unavailable").font(.footnote)
@@ -66,9 +66,9 @@ struct JarvisHistoryChart: View {
         JarvisTrainingTotals(count: formatted(count), calories: calories.isEmpty && count > 0 ? "—" :
             (Double(measured) < count ? "≥ " : "") + formatted(calories.reduce(0, +)))
         if months.isEmpty {
-            Text("No recorded workouts").font(.footnote).foregroundStyle(.secondary)
+            Text("No recorded workouts").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         } else if calories.isEmpty {
-            Text("Workout calories unavailable").font(.footnote).foregroundStyle(.secondary)
+            Text("Workout calories unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         } else {
             Text(caption).font(.subheadline.weight(.semibold))
             Chart(months) { item in

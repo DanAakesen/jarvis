@@ -198,9 +198,9 @@ extension JarvisNotesArea {
                             .frame(width: JarvisDesignTokens.notesIconSize + 6)
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(note.title).font(.headline).lineLimit(2).foregroundStyle(.primary)
+                        Text(note.title).font(.headline).lineLimit(2).foregroundStyle(JarvisTextTone.primary.style)
                         Text(location.isEmpty ? copy.vaultRoot : location)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                     JarvisIcon(isPinned ? .pinFill : .chevronRight)
@@ -232,7 +232,7 @@ extension JarvisNotesArea {
                     .foregroundStyle(JarvisNotesFolderPalette.color(folder.path))
                     .frame(width: JarvisDesignTokens.notesIconSize + 6)
                     .accessibilityHidden(true)
-                Text(folder.name).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2).layoutPriority(1)
+                Text(folder.name).font(.body.weight(.semibold)).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2).layoutPriority(1)
                 Spacer(minLength: 0)
             }
             .jarvisPadding(.horizontal, .listRowVertical)
@@ -367,9 +367,9 @@ extension JarvisNotesArea {
         if searchLoading {
             JarvisLoadingView(title: copy.loading, size: .inline)
         } else if let searchError {
-            Text(searchError).font(.caption).foregroundStyle(.secondary)
+            Text(searchError).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         } else if graphSearch?.hits.isEmpty == true {
-            Text(copy.noResults).font(.caption).foregroundStyle(.secondary)
+            Text(copy.noResults).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
     }
 
@@ -429,7 +429,7 @@ extension JarvisNotesArea {
                     VStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
                         Text(String(format: copy[.noResultsFor], trimmedSearch, scopeName))
                             .font(.body)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .multilineTextAlignment(.center)
                         JarvisLabelledButton(title: copy.clearSearch, identifier: "notes.search.clearResults") { searchText = "" }
                     }
@@ -450,9 +450,9 @@ extension JarvisNotesArea {
                                         .foregroundStyle(JarvisDesignTokens.primaryAccent)
                                         .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(node.title).font(.headline).foregroundStyle(.primary)
+                                        Text(node.title).font(.headline).foregroundStyle(JarvisTextTone.primary.style)
                                         Text(hit.snippet.isEmpty ? JarvisNoteTitle.location(path: node.path) : hit.snippet)
-                                            .font(.caption).foregroundStyle(.secondary)
+                                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                                             .lineLimit(JarvisDesignTokens.notesSearchSnippetLineLimit)
                                     }
                                     Spacer(minLength: 0)
@@ -497,11 +497,11 @@ extension JarvisNotesArea {
         VStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
             Image(systemName: icon)
                 .font(.system(size: JarvisDesignTokens.notesEmptyIconSize))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             Text(title)
                 .font(.body)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .multilineTextAlignment(.center)
             if let retry {
                 JarvisLabelledButton(title: copy.retry, identifier: "notes.retry", isEmphasised: true, action: retry)
@@ -532,7 +532,7 @@ struct JarvisPinnedNoteTile: View {
                     .lineLimit(2, reservesSpace: true)
                     .truncationMode(.tail)
                 Text(location)
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
             }
         }.jarvisPadding(.medium).frame(maxWidth: .infinity, minHeight: 85, alignment: .topLeading)
     }

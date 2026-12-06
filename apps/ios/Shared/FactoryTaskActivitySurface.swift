@@ -35,11 +35,11 @@ struct FactoryTaskActivitySurface: View {
                     }
                     Text(state)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                     if let activity {
                         Text(activity)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(1)
                     }
                 }
@@ -56,7 +56,7 @@ struct FactoryTaskActivitySurface: View {
             if isStale {
                 Text(JarvisFactoryLocalization.string(.liveActivityLocalOnly, language: language))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             if let flowStages, !flowStages.isEmpty {
                 FactoryActivityProgressRail(stages: flowStages, accent: accent)

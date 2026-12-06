@@ -77,7 +77,7 @@ struct JarvisTaskRowContent: View {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(JarvisTaskTitle.formatted(task.text))
                     .font(.body)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
                 if dynamicTypeSize.isAccessibilitySize {
@@ -98,7 +98,7 @@ struct JarvisTaskRowContent: View {
             }
             .jarvisPadding(.vertical, .listRowVertical)
             if isPinned {
-                JarvisIcon(.pinFill).foregroundStyle(.secondary).accessibilityHidden(true)
+                JarvisIcon(.pinFill).foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
             }
         }
         .jarvisPadding(.leading, .xSmall)
@@ -110,7 +110,7 @@ struct JarvisTaskRowContent: View {
     private var source: some View {
         Label(JarvisTaskFormat.sourceName(task), systemImage: "doc.text")
             .font(.footnote)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
             .lineLimit(1)
     }
 
@@ -323,7 +323,7 @@ struct JarvisTaskDetailSheet: View {
                     DatePicker(copy.dueTime, selection: Binding(
                         get: { JarvisTaskFormat.time(time) ?? Date() }, set: { time = JarvisTaskFormat.timeString($0) }
                     ), displayedComponents: .hourAndMinute)
-                    if priority == .high { Text(copy[.reminderAutoHint]).font(.footnote).foregroundStyle(.secondary) }
+                    if priority == .high { Text(copy[.reminderAutoHint]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
             }
         }
@@ -511,7 +511,7 @@ struct JarvisTaskEditorSheet: View {
                 ) { titleFocused = false; optionsOpen = true }
             }
             if let blockedReason {
-                Text(blockedReason).font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("taskeditor.blocked")
+                Text(blockedReason).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).accessibilityIdentifier("taskeditor.blocked")
             }
             if let problem { banner(problem) }
             Spacer(minLength: 0)

@@ -143,14 +143,14 @@ struct JarvisHealthDetailView: View {
                         heartRateFailure.title(language: language),
                         systemImage: heartRateFailure == .offline ? "wifi.slash" : "exclamationmark.triangle"
                     )
-                    if !heartRate.isEmpty { Text(copy.text(.stale)).foregroundStyle(.secondary) }
+                    if !heartRate.isEmpty { Text(copy.text(.stale)).foregroundStyle(JarvisTextTone.secondary.style) }
                     JarvisLabelledButton(title: copy.text(.retry), isDisabled: loading) { retryVersion += 1 }
                 }
                 if heartRate.isEmpty && (dataContext != kind.contextID || (heartRateLoading && currentData?.heartRateLoaded != true)) {
                     JarvisHealthStateLine(state: .loading, language: language)
                 } else if heartRateUnavailable || (heartRate.isEmpty && heartRateFailure == nil) {
                     Text(copy.text(heartRateUnavailable ? .unavailable : .empty))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else if !heartRate.isEmpty {
                     Chart(heartRatePoints(heartRate)) { point in
                         LineMark(
@@ -231,7 +231,7 @@ struct JarvisHealthDetailView: View {
                     JarvisBodyTrendPlot(trend: trend, period: period, title: copy.text(title),
                                         language: language, selectedID: $selectedMetricReading)
                     if trend.excludesOtherUnits {
-                        Text(copy.text(.partial)).foregroundStyle(.secondary)
+                        Text(copy.text(.partial)).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 } else {
                     healthValue(copy.text(title), "—")
@@ -270,14 +270,14 @@ struct JarvisHealthDetailView: View {
             JarvisHealthStateLine(state: .loading, language: language)
         } else if let failure {
             Label(failure.title(language: language), systemImage: failure == .offline ? "wifi.slash" : "exclamationmark.triangle")
-            if currentData?.itemsLoaded == true { Text(copy.text(.stale)).foregroundStyle(.secondary) }
+            if currentData?.itemsLoaded == true { Text(copy.text(.stale)).foregroundStyle(JarvisTextTone.secondary.style) }
             JarvisLabelledButton(title: copy.text(.retry), isDisabled: loading) { retryVersion += 1 }
         } else if unavailable {
-            Text(copy.text(.unavailable)).foregroundStyle(.secondary)
+            Text(copy.text(.unavailable)).foregroundStyle(JarvisTextTone.secondary.style)
         } else if currentData == nil || (loading && currentData?.itemsLoaded != true) {
             JarvisHealthStateLine(state: .loading, language: language)
         } else if currentData?.items.isEmpty == true && !isWorkout {
-            Text(copy.text(.empty)).foregroundStyle(.secondary)
+            Text(copy.text(.empty)).foregroundStyle(JarvisTextTone.secondary.style)
         }
     }
 

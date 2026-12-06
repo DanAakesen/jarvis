@@ -189,7 +189,7 @@ struct JarvisTodayGymSheet: View {
 
     private func numberField(_ title: String, text: Binding<String>, keyboard: UIKeyboardType, id: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.subheadline).foregroundStyle(.secondary)
+            Text(title).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             TextField("—", text: text)
                 .textFieldStyle(.roundedBorder)
                 .keyboardType(keyboard)

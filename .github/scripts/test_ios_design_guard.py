@@ -51,6 +51,16 @@ class DesignGuardTests(unittest.TestCase):
             )
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["literalIcon"], 3)
 
+    def test_raw_text_tone_requires_a_named_role(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('Text("x").foregroundStyle( .secondary )', encoding="utf-8")
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: literalTextTone count 1 exceeds baseline 0"
+            ])
+
     def test_seeded_haptic_call_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

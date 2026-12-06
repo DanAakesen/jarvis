@@ -32,7 +32,7 @@ struct JarvisPageHeader<Actions: View>: View {
             } else {
                 Text(title)
                     .font(.system(size: titleSize, weight: .bold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
@@ -133,7 +133,7 @@ struct JarvisSectionHeadline<Accessory: View>: View {
             if let count {
                 Text(count, format: .number)
                     .font(.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Spacer(minLength: 0)
             accessory
@@ -366,7 +366,7 @@ struct JarvisPageStatGrid: View {
                     }
                     Text(stat.label)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

@@ -45,7 +45,7 @@ struct JarvisAccessoryToolMenu<Content: View>: View {
         } label: {
             Image(systemName: systemImage)
                 .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
                 .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
                 .contentShape(Rectangle())
         }
@@ -129,7 +129,7 @@ struct JarvisInlineBanner<Actions: View>: View {
                 Image(systemName: systemImage).foregroundStyle(.red).accessibilityHidden(true)
                 Text(message)
                     .font(.subheadline)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) { actions() }
@@ -162,19 +162,19 @@ struct JarvisDetailRow: View {
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).fixedSize(horizontal: false, vertical: true)
                 if let subtitle {
-                    Text(subtitle).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 8)
             if let value {
-                Text(value).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                Text(value).font(.body).foregroundStyle(JarvisTextTone.secondary.style).multilineTextAlignment(.trailing)
             }
             if action != nil {
                 JarvisIcon(.chevronRight)
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(JarvisTextTone.tertiary.style)
                     .accessibilityHidden(true)
             }
         }
@@ -222,8 +222,8 @@ struct JarvisChoiceRow: View {
                     Image(systemName: systemImage).foregroundStyle(JarvisDesignTokens.secondaryAccent).accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body).foregroundStyle(.primary)
-                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(.secondary) }
+                    Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style)
+                    if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
                 Spacer(minLength: 0)
             }

@@ -13,12 +13,14 @@ public struct JarvisThemeSpec: Sendable, Equatable {
         public let xxLarge: Double
         public let xxxLarge: Double
         public let listRowVertical: Double
+        public let watchCardInset: Double
 
-        public init(xSmall: Double, xxSmall: Double = 2, compact: Double = 6, small: Double, medium: Double, large: Double, xLarge: Double, xxLarge: Double, xxxLarge: Double, listRowVertical: Double = 10) {
+        public init(xSmall: Double, xxSmall: Double = 2, compact: Double = 6, small: Double, medium: Double, large: Double, xLarge: Double, xxLarge: Double, xxxLarge: Double, listRowVertical: Double = 10, watchCardInset: Double = 9) {
             self.xSmall = xSmall; self.small = small; self.medium = medium; self.large = large
             self.xxSmall = xxSmall; self.compact = compact
             self.xLarge = xLarge; self.xxLarge = xxLarge; self.xxxLarge = xxxLarge
             self.listRowVertical = listRowVertical
+            self.watchCardInset = watchCardInset
         }
     }
 
@@ -111,10 +113,13 @@ public struct JarvisThemeSpec: Sendable, Equatable {
         public let lightFillOpacity: Double
         public let darkSolidFallback: RGB
         public let lightSolidFallback: RGB
+        public let watchSolidFallback: RGB
 
-        public init(darkFillOpacity: Double, lightFillOpacity: Double, darkSolidFallback: RGB, lightSolidFallback: RGB) {
+        public init(darkFillOpacity: Double, lightFillOpacity: Double, darkSolidFallback: RGB, lightSolidFallback: RGB,
+                    watchSolidFallback: RGB = .init(red: 0.10, green: 0.10, blue: 0.10)) {
             self.darkFillOpacity = darkFillOpacity; self.lightFillOpacity = lightFillOpacity
             self.darkSolidFallback = darkSolidFallback; self.lightSolidFallback = lightSolidFallback
+            self.watchSolidFallback = watchSolidFallback
         }
     }
 
@@ -245,7 +250,8 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
             compact: spec.spacing.compact * density, small: spec.spacing.small * density,
             medium: spec.spacing.medium * density, large: spec.spacing.large * density,
             xLarge: spec.spacing.xLarge * density, xxLarge: spec.spacing.xxLarge * density,
-            xxxLarge: spec.spacing.xxxLarge * density, listRowVertical: spec.spacing.listRowVertical * density
+            xxxLarge: spec.spacing.xxxLarge * density, listRowVertical: spec.spacing.listRowVertical * density,
+            watchCardInset: spec.spacing.watchCardInset * density
         )
         if let radius = profile.radius {
             let radiusScale = spec.radius.surface > 0 ? radius / spec.radius.surface : 0
@@ -256,7 +262,9 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
         } else {
             self.radius = spec.radius
         }
-        size = .init(touchTarget: max(44, spec.size.touchTarget), icon: spec.size.icon)
+        size = .init(touchTarget: max(44, spec.size.touchTarget), icon: spec.size.icon,
+                     statMinimumWidth: spec.size.statMinimumWidth, skeletonLineHeight: spec.size.skeletonLineHeight,
+                     skeletonHeroHeight: spec.size.skeletonHeroHeight, compactChartHeight: spec.size.compactChartHeight)
         typography = spec.typography
         let motion = profile.motionScale
         self.motion = .init(short: spec.motion.short * motion, standard: spec.motion.standard * motion,

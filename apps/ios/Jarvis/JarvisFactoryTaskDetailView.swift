@@ -125,7 +125,7 @@ struct JarvisFactoryTaskDetailView: View {
             if let explanation = delivery?.explanation, !explanation.isEmpty {
                 Text(explanation)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .fixedSize(horizontal: false, vertical: true)
             }
             GeometryReader { geometry in
@@ -189,12 +189,12 @@ struct JarvisFactoryTaskDetailView: View {
             if deliveryLoading {
                 Text("Checking pull request status…")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             } else if deliveryFailed {
                 HStack(spacing: 8) {
                     Text("Live delivery status is unavailable. Showing task progress.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                     Button("Retry") { Task { await refreshDeliveryStatus(taskID: task.id, task: task) } }
                         .font(.caption.weight(.semibold))
                 }
@@ -206,7 +206,7 @@ struct JarvisFactoryTaskDetailView: View {
             } else if deliveryActionCompleted {
                 Label("Action completed. Refreshing status.", systemImage: "checkmark.circle")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .padding(14)
@@ -220,7 +220,7 @@ struct JarvisFactoryTaskDetailView: View {
             Text(stage.label)
                 .font(.subheadline.weight(.semibold))
             if let detail = stage.detail, !detail.isEmpty {
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+                Text(detail).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if stage.id != "pull_request", let url = stage.url, let githubURL = safeGitHubURL(url) {
                 Link("Open related GitHub item", destination: githubURL)
@@ -254,7 +254,7 @@ struct JarvisFactoryTaskDetailView: View {
                             .foregroundStyle(check.state == "failed" ? .red : check.state == "passed" ? JarvisDesignTokens.secondaryAccent : .secondary)
                         Text(check.name).font(.caption).lineLimit(1)
                         Spacer(minLength: 4)
-                        Text(check.conclusion ?? check.state).font(.caption2).foregroundStyle(.secondary)
+                        Text(check.conclusion ?? check.state).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                         if check.state == "failed", let runId = check.runId {
                             Button("Log") {
                                 openPullRequestDetails(FactoryPRDetailSheet(view: "log", runId: runId, title: "CI log · \(check.name)"))
@@ -289,11 +289,11 @@ struct JarvisFactoryTaskDetailView: View {
             if delivery?.rulesVerified == true {
                 Label("Repository rules verified", systemImage: "checkmark.shield")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             } else if delivery?.rulesVerified == false {
                 Label("Repository rules could not be verified", systemImage: "exclamationmark.shield")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -500,10 +500,10 @@ struct JarvisFactoryTaskDetailView: View {
                 ).isEmpty {
                     if task.state == .pauseRequested {
                         Text(copy.state(task.state))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     } else {
                         Text(copy.state(task.state))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 } else {
                     ForEach(
@@ -527,7 +527,7 @@ struct JarvisFactoryTaskDetailView: View {
                 }
                 if actionCompleted {
                     Label(copy.text(.actionCompleted), systemImage: "checkmark.circle")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if liveUpdatesEnabled && taskConnection != .connected {
                     Label(
@@ -535,7 +535,7 @@ struct JarvisFactoryTaskDetailView: View {
                             taskConnection == .catchingUp ? .eventCatchingUp : .eventReconnecting),
                         systemImage: taskConnection == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath"
                     )
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 } else {
                     detailPlaceholder
@@ -606,11 +606,11 @@ struct JarvisFactoryTaskDetailView: View {
                     detailPlaceholder
                 } else if events.isEmpty {
                     Text(copy.text(.noEvents))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else {
                     Text(String(format: copy.text(.timelineCount), locale: language.locale, events.count, timeline.count))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                     if timeline.contains(where: \.needsAttention) {
                         Label(
                             String(
@@ -639,7 +639,7 @@ struct JarvisFactoryTaskDetailView: View {
                     detailPlaceholder
                 } else if usage.isEmpty {
                     Text(copy.text(.noUsage))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else {
                     ForEach(usage, id: \.stableID) { item in
                         FactoryUsageRow(item: item, copy: copy, language: language)
@@ -652,7 +652,7 @@ struct JarvisFactoryTaskDetailView: View {
                     detailPlaceholder
                 } else if artifactEvents.isEmpty {
                     Text(copy.text(.noArtifacts))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else {
                     ForEach(artifactEvents) { event in
                         Label(event.summary ?? copy.text(.artifacts), systemImage: "doc")
@@ -667,7 +667,7 @@ struct JarvisFactoryTaskDetailView: View {
     @ViewBuilder
     private var detailPlaceholder: some View {
         if loadFailed {
-            Text(copy.text(.actionFailed)).foregroundStyle(.secondary)
+            Text(copy.text(.actionFailed)).foregroundStyle(JarvisTextTone.secondary.style)
         } else {
             JarvisLoadingView(title: copy.text(.loadingTasks), size: .inline)
         }
@@ -710,7 +710,7 @@ struct JarvisFactoryTaskDetailView: View {
                         isFullWidth: true
                     ) { Task { await loadMoreEvents() } }
                 } else if history?.hasMore == true {
-                    Text(copy.text(.historyTruncated)).foregroundStyle(.secondary)
+                    Text(copy.text(.historyTruncated)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
         }
@@ -1012,14 +1012,14 @@ private struct FactoryTimelineRow: View {
             .accessibilityIdentifier("factory.timeline.entry.\(entry.id)")
             Text(timestamp(entry.events.first?.at ?? ""))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             if let last = entry.events.last, last.at != entry.events.first?.at {
                 Text("– \(timestamp(last.at))")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if entry.events.count > 1 {
                 Text(String(format: copy.text(.eventCount), locale: copy.language.locale, entry.events.count))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
@@ -1055,11 +1055,11 @@ private struct FactoryUsageRow: View {
                 }
             }
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
             if item.estimated {
                 Text(copy.text(.estimated))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)

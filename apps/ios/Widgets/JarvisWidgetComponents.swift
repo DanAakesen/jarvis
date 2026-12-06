@@ -11,12 +11,13 @@ enum JarvisWidgetPalette {
     static let secondaryText = JarvisWidgetSecondaryTextStyle()
 
     static func status(_ status: JarvisFactoryWidgetData.Status) -> Color {
-        switch status {
-        case .running: .orange
-        case .awaiting: .yellow
-        case .review: .green
-        case .failed: .red
+        let role: JarvisStatusRole = switch status {
+        case .running: .running
+        case .awaiting: .attention
+        case .review: .success
+        case .failed: .failure
         }
+        return role.color
     }
 }
 
@@ -48,7 +49,7 @@ struct JarvisWidgetMessage: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            Image(systemName: symbol)
+            JarvisIcon(systemName: symbol)
                 .font(.title3)
                 .foregroundStyle(JarvisWidgetPalette.secondaryText)
                 .accessibilityHidden(true)

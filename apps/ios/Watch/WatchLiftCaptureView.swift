@@ -117,7 +117,7 @@ struct WatchLiftCaptureView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if case .saved(let entry, _) = capture.draft.result, capture.draft.phase == .saved {
                     Label("Saved", systemImage: "checkmark.circle.fill")
-                        .font(.headline).foregroundStyle(WatchStyle.accent)
+                        .font(.headline).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     Text(entry.exerciseName).font(.body)
                     Text("\(entry.weightKg.formatted()) kg · \(entry.reps) reps × \(entry.sets) sets")
                         .font(.body).accessibilityLabel("\(entry.weightKg.formatted()) kilograms, \(entry.reps) repetitions, \(entry.sets) sets")
@@ -126,7 +126,7 @@ struct WatchLiftCaptureView: View {
                 } else if capture.draft.phase == .deleted {
                     Label("Lift deleted", systemImage: "trash").font(.headline)
                     Text("This lift was deleted. Check history before starting a new lift.").font(.body)
-                    Text(capture.draft.text).font(.caption).foregroundStyle(.secondary)
+                    Text(capture.draft.text).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     WatchPrimaryAction(title: "Log another lift", action: capture.startAnother)
                         .disabled(!capture.storageAvailable)
                 } else {
@@ -137,19 +137,19 @@ struct WatchLiftCaptureView: View {
                     .padding(10).modifier(WatchSurface())
                     .disabled(!capture.draft.canEdit || !capture.storageAvailable)
                     if capture.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Enter exercise, weight and reps. Sets are optional.").font(.caption).foregroundStyle(.secondary)
+                        Text("Enter exercise, weight and reps. Sets are optional.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     } else if capture.draft.text.utf16.count > JarvisLiftCaptureRequest.maximumTextUTF16Count ||
                                 capture.draft.text.utf8.count > JarvisLiftCaptureRequest.maximumTextBytes {
-                        Text("Use up to 2,000 characters.").font(.caption).foregroundStyle(.secondary)
+                        Text("Use up to 2,000 characters.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     } else if JarvisLiftCaptureRequest.containsUnsupportedCharacters(in: capture.draft.text) {
-                        Text("Remove unsupported invisible characters.").font(.caption).foregroundStyle(.secondary)
+                        Text("Remove unsupported invisible characters.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     if case .needsDetails(let question) = capture.draft.result {
                         Text(question).font(.caption)
                     }
                     if capture.draft.phase == .uncertain {
                         Text("Save not confirmed. Retry checks the same lift; details stay locked to prevent duplicates.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     WatchPrimaryAction(title: saveTitle) {
                         Task { await capture.save(connection: connection) }
@@ -161,15 +161,15 @@ struct WatchLiftCaptureView: View {
                         HStack { ProgressView(); Text("Saving…").font(.caption) }
                     }
                     if model.voiceID != nil {
-                        Text("End voice before saving a typed lift.").font(.caption).foregroundStyle(.secondary)
+                        Text("End voice before saving a typed lift.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 if let error = capture.error {
-                    Text(error).font(.caption).foregroundStyle(.secondary)
+                    Text(error).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if !connection.reachable {
                     Text("Open Jarvis on your iPhone to connect. Nothing is sent offline.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
         }.navigationTitle("Log lift")
@@ -184,6 +184,6 @@ struct WatchLogLiftShortcut: View {
     var body: some View {
         NavigationLink(value: WatchRoute.logLift) {
             Label("Log lift", systemImage: "plus").frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-        }.buttonStyle(.plain).foregroundStyle(WatchStyle.accent).accessibilityIdentifier("watch.logLift")
+        }.buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityIdentifier("watch.logLift")
     }
 }

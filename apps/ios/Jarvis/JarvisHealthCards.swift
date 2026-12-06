@@ -176,9 +176,9 @@ struct JarvisHealthCards<Lifts: View>: View {
                 HStack {
                     Text("Workout types").font(.headline)
                     Spacer()
-                    if recentOnly { Text("Last 30 days").font(.footnote).foregroundStyle(.secondary) }
+                    if recentOnly { Text("Last 30 days").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                 }
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
             }
             .tint(.secondary)
             .accessibilityIdentifier("health.training.workoutTypes")
@@ -209,7 +209,7 @@ struct JarvisHealthCards<Lifts: View>: View {
             if readable {
                 if rows.isEmpty {
                     Text(partial ? "Workout history is incomplete" : "No workouts recorded")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 } else if training == .today {
                     workoutInspector(rows)
                 } else {
@@ -245,9 +245,9 @@ struct JarvisHealthCards<Lifts: View>: View {
                     SpatialTapGesture().onEnded { event in proxy.selectXValue(at: event.location.x) }
                 }
                 .frame(height: 124)
-            } else { Text("Workout calories unavailable").font(.footnote).foregroundStyle(.secondary) }
+            } else { Text("Workout calories unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
             if let selectedDay {
-                Text(JarvisHealthLocalization.formattedDate(selectedDay, language: language)).font(.caption).foregroundStyle(.secondary)
+                Text(JarvisHealthLocalization.formattedDate(selectedDay, language: language)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 if let sessions = grouped[selectedDay] { workoutInspector(sessions).id(selectedDay) }
                 else { Text("No workouts recorded").font(.footnote) }
             }
@@ -285,9 +285,9 @@ struct JarvisHealthCards<Lifts: View>: View {
                         }
                     }.chartXScale(domain: 0...24).frame(height: 92)
                     if let usual = steps.typicalCumulative {
-                        Text("Usually \(number(usual[hour])) by the end of this hour").font(.caption).foregroundStyle(.secondary)
+                        Text("Usually \(number(usual[hour])) by the end of this hour").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
-                } else { Text("Hourly steps unavailable").font(.footnote).foregroundStyle(.secondary) }
+                } else { Text("Hourly steps unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
             } else {
                 let series = JarvisHealthChartValues(values: values, endingOn: window.endDate,
                     count: window.dayCount, target: data.trainingTargets?.targets.dailySteps)
@@ -313,24 +313,24 @@ struct JarvisHealthCards<Lifts: View>: View {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading) {
                     Text(duration(average.total)).font(.title.bold()).foregroundStyle(accent)
-                    Text(sleep == .today ? "Asleep last night" : "Average sleep").font(.caption).foregroundStyle(.secondary)
+                    Text(sleep == .today ? "Asleep last night" : "Average sleep").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Spacer()
                 Text("\(duration(goals.sleepHours)) goal").font(.footnote)
             }
             if sleep == .today {
-                if measured.stagedHours == 0 { Text("Sleep stage timeline unavailable").font(.footnote).foregroundStyle(.secondary) }
+                if measured.stagedHours == 0 { Text("Sleep stage timeline unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                 else {
                     JarvisNightChart(timeline: measured)
                     if let total = average.total, total - measured.stagedHours >= 1.0 / 60 {
-                        Text("Stages recorded for \(duration(measured.stagedHours)) of sleep").font(.caption).foregroundStyle(.secondary)
+                        Text("Stages recorded for \(duration(measured.stagedHours)) of sleep").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 Divider()
                 HStack {
                     ForEach(Array(zip(["Awake", "REM", "Core", "Deep"], [average.awake, average.rem, average.light, average.deep])), id: \.0) { label, hours in
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(label).font(.caption).foregroundStyle(.secondary)
+                            Text(label).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             Text(duration(hours)).font(.footnote.bold())
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -340,7 +340,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                 JarvisHealthBarChart(values: .init(values: values, endingOn: window.endDate, count: window.dayCount, target: goals.sleepHours),
                     unit: "", title: "Sleep by night", identifier: "health.chart.sleep", language: language, state: data.sleep.state,
                     showSummary: false, barColor: secondary, format: { duration($0) })
-                Text("\(average.nightCount) of \(window.dayCount) nights recorded").font(.caption).foregroundStyle(.secondary)
+                Text("\(average.nightCount) of \(window.dayCount) nights recorded").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -372,7 +372,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                     }
                     Spacer()
                     Text("Intake target \(number(budget?.allowanceKcal)) kcal")
-                }.font(.caption).foregroundStyle(.secondary)
+                }.font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .top))
                 layout {
                     budgetValue("Resting target", budget?.restingKcal)
@@ -392,7 +392,7 @@ struct JarvisHealthCards<Lifts: View>: View {
 
     private func budgetValue(_ title: String, _ kcal: Double?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             Text(kcal.map { number($0) + " kcal" } ?? "—").font(.footnote.weight(.semibold))
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -452,7 +452,7 @@ private struct JarvisNightChart: View {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(stages, id: \.self) { Text($0).font(.caption2).frame(height: 20) }
-                }.foregroundStyle(.secondary)
+                }.foregroundStyle(JarvisTextTone.secondary.style)
                 VStack(spacing: 4) {
                     Canvas { context, size in
                         for index in stages.indices {
@@ -486,7 +486,7 @@ private struct JarvisNightChart: View {
                         Text(first.start, style: .time)
                         Spacer()
                         Text(last.end, style: .time)
-                    }.font(.caption2).foregroundStyle(.secondary)
+                    }.font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }.accessibilityElement(children: .combine)
             .accessibilityLabel("Sleep stages from \(first.start.formatted(date: .omitted, time: .shortened)) to \(last.end.formatted(date: .omitted, time: .shortened))")

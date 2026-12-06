@@ -259,7 +259,7 @@ struct JarvisProactiveArea: View {
             itemsCard
             if (loadedStatus != nil && statusRefreshFailed) || (itemsLoaded && itemsFailure != nil) {
                 HStack {
-                    Text(text(.refreshFailedShowingSaved)).font(.footnote).foregroundStyle(.secondary)
+                    Text(text(.refreshFailedShowingSaved)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "proactive.refresh.retry") {
                         reloadToken += 1
                     }
@@ -359,7 +359,7 @@ struct JarvisProactiveArea: View {
                             .accessibilityIdentifier("proactive.sentence")
                         Text(lastCheckLine(loaded))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("proactive.lastCheck")
                     } else { statusDataState("proactive") }
@@ -381,13 +381,13 @@ struct JarvisProactiveArea: View {
                 switch digest.outcome {
                 case "digest sent outreach":
                     Text("Digest sent an update · \(dateTime(date))")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 case "digest chose silence":
                     Text("Digest reviewed changes and stayed quiet · \(dateTime(date))")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 case "digest outreach held":
                     Text("Digest reviewed changes. \(digest.reason ?? "Delivery was held.") · \(dateTime(date))")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 default: EmptyView()
                 }
             }
@@ -395,7 +395,7 @@ struct JarvisProactiveArea: View {
                let date = JarvisInsightsDates.parse(reflection.at) {
                 Text(String(format: text(reflection.profileChanged ? .lastReflectionChanged : .lastReflection), dateTime(date)))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("proactive.lastReflection")
             }
             if let loaded, case .quietHours = JarvisProactiveLogic.statusLine(loaded) {
@@ -543,19 +543,19 @@ struct JarvisProactiveArea: View {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(item.title)
                             .font(.body)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(JarvisTextTone.primary.style)
                             .multilineTextAlignment(.leading)
                             .lineLimit(isExpanded ? nil : 2)
                         Text(summary)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .multilineTextAlignment(.leading)
                             .lineLimit(2)
                     }
                     Spacer(minLength: 8)
                     JarvisIcon(.chevronDown)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))
                         .frame(height: 24)
                         .accessibilityHidden(true)
@@ -587,13 +587,13 @@ struct JarvisProactiveArea: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(item.body)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("proactive.body.\(item.id)")
             ForEach(Array(item.evidence.prefix(3).enumerated()), id: \.offset) { _, evidence in
                 Text(evidence.label)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .lineLimit(2)
             }
             if actionable {
@@ -748,7 +748,7 @@ struct JarvisProactiveArea: View {
             } else if runsLoaded && runs.isEmpty {
                 Text(text(.proactiveNoRuns))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             } else {
                 VStack(spacing: 0) {
                     ForEach(runs.prefix(5)) { run in
@@ -760,11 +760,11 @@ struct JarvisProactiveArea: View {
                                 Spacer(minLength: 8)
                                 Text(text(run.status.localizationKey))
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                             }
                             Text(runDetail(run))
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                         }
                         .padding(.vertical, 6)

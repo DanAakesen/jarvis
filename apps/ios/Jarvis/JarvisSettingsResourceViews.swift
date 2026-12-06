@@ -39,7 +39,7 @@ struct JarvisProactiveSettingsRow: View {
             } else if saving {
                 JarvisLoadingView(title: copy(.saving))
             } else if loadFailed || status?.available == false {
-                Text(copy(.unavailable)).foregroundStyle(.secondary)
+                Text(copy(.unavailable)).foregroundStyle(JarvisTextTone.secondary.style)
                 JarvisLabelledButton(title: copy(.retry), isDisabled: client == nil) {
                     Task { await load() }
                 }
@@ -50,7 +50,7 @@ struct JarvisProactiveSettingsRow: View {
                 }
             }
             if readOnly {
-                Text(copy(.readOnly)).foregroundStyle(.secondary)
+                Text(copy(.readOnly)).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .task { await load() }
@@ -124,7 +124,7 @@ struct JarvisRoutinesSettingsView: View {
             if loading && !hasLoaded {
                 JarvisLoadingView(title: copy(.loading))
             } else if hasLoaded && routines.isEmpty {
-                Text(copy(.noRoutines)).foregroundStyle(.secondary)
+                Text(copy(.noRoutines)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             ForEach(routines) { routine in
                 HStack {
@@ -133,7 +133,7 @@ struct JarvisRoutinesSettingsView: View {
                             .font(.body.weight(.medium))
                         Text(routine.goal)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     Spacer()
                     JarvisIconButton(
@@ -245,7 +245,7 @@ struct JarvisMemorySettingsView: View {
             if loading && !showsCurrentResults {
                 JarvisLoadingView(title: copy(.loading))
             } else if showsCurrentResults && memories.isEmpty {
-                Text(copy(.noMemories)).foregroundStyle(.secondary)
+                Text(copy(.noMemories)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             ForEach(showsCurrentResults ? memories : []) { memory in
                 Button {
@@ -254,10 +254,10 @@ struct JarvisMemorySettingsView: View {
                     VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
                         Text(memory.title)
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(JarvisTextTone.primary.style)
                         Text(memory.text)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -445,10 +445,10 @@ private struct JarvisMemoryEditorView: View {
                 Text(error).foregroundStyle(.red)
             }
             if let notice {
-                Text(notice).foregroundStyle(.secondary)
+                Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
             VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
-                Text(copy(.memoryText)).foregroundStyle(.primary)
+                Text(copy(.memoryText)).foregroundStyle(JarvisTextTone.primary.style)
                 TextEditor(text: $draft)
                     .frame(minHeight: 180)
                     .accessibilityLabel(copy(.memoryText))
@@ -652,7 +652,7 @@ struct JarvisTargetsSettingsView: View {
                     if let bound = targets?.bounds[key] {
                             Text("\(bound.min)–\(bound.max) \(localizedUnit(bound.unit))")
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                     } else if loading {
                         JarvisLoadingView(title: copy(.loading))
                     }
@@ -809,18 +809,18 @@ struct JarvisHealthCredentialView: View {
                 } else if loading {
                     JarvisLoadingView(title: copy(.loading))
                 } else {
-                    Text(copy(.statusUnknown)).foregroundStyle(.secondary)
+                    Text(copy(.statusUnknown)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             LabeledContent(copy(.credentialExpiry)) {
                 if let expiresAt = credential?.expiresAt {
                     Text(formattedDate(expiresAt))
                 } else if credential != nil {
-                    Text(copy(.none)).foregroundStyle(.secondary)
+                    Text(copy(.none)).foregroundStyle(JarvisTextTone.secondary.style)
                 } else if loading {
                     JarvisLoadingView(title: copy(.loading))
                 } else {
-                    Text(copy(.statusUnknown)).foregroundStyle(.secondary)
+                    Text(copy(.statusUnknown)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             if error != nil {
@@ -909,7 +909,7 @@ struct JarvisOwnerSettingsView: View {
                 } else if loading {
                     JarvisLoadingView(title: copy(.loading))
                 } else {
-                    Text(copy(.statusUnknown)).foregroundStyle(.secondary)
+                    Text(copy(.statusUnknown)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             if error != nil {
@@ -975,7 +975,7 @@ struct JarvisCredentialsSettingsView: View {
                 Text(error).foregroundStyle(.red)
             }
             if credentials.isEmpty {
-                Text(copy(.noCredentials)).foregroundStyle(.secondary)
+                Text(copy(.noCredentials)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             ForEach(credentials) { credential in
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing) {
@@ -984,7 +984,7 @@ struct JarvisCredentialsSettingsView: View {
                             .font(.body.weight(.medium))
                         Spacer()
                         Text(statusTitle(credential.status))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                     if let expiry = credential.expiresAt {
                         LabeledContent(copy(.credentialExpiry), value: formattedDate(expiry))

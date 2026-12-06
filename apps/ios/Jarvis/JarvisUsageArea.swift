@@ -51,7 +51,7 @@ struct JarvisUsageArea: View {
                     HStack {
                         Text(text(.refreshFailedShowingSaved))
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "usage.refreshFailed.retry") {
                             forceReload = true
                             reloadToken += 1
@@ -226,7 +226,7 @@ struct JarvisUsageArea: View {
                 let stamp = JarvisInsightsDates.format(cutoff, language: language, dateStyle: .medium, timeStyle: .short)
                 let asOf = JarvisInsightsLocalization.format(.usageAsOf, language: language, stamp)
                 Text([summary.hasEstimates ? text(.usageIncludesEstimates) : nil, asOf].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("usage.estimates")
             }
             if summary.truncated {
@@ -291,7 +291,7 @@ struct JarvisUsageArea: View {
                     Text(label(for: last) + " UTC")
                 }
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(1)
                 .accessibilityHidden(true)
             }
@@ -341,7 +341,7 @@ struct JarvisUsageArea: View {
                 .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.7)
             Text(title)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -407,7 +407,7 @@ struct JarvisUsageArea: View {
                     JarvisThemeHStack(spacing: .medium) {
                         Text((total > 0 ? slice.value / total : 0).formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale)))
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .monospacedDigit()
                         Text(valueText(slice.value, summary: summary))
                             .font(.subheadline.weight(.semibold))
@@ -418,7 +418,7 @@ struct JarvisUsageArea: View {
                 ProgressView(value: total > 0 ? min(1, max(0, slice.value / total)) : 0)
                     .tint(palette[index % palette.count]).accessibilityHidden(true)
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
             .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.chatMinimumTapTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
@@ -471,7 +471,7 @@ struct JarvisUsageArea: View {
                                 Spacer(minLength: 8)
                                 Text(valueText(rank.value, summary: summary))
                                     .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.7)
                             }
@@ -518,7 +518,7 @@ struct JarvisUsageArea: View {
                     if summary.toolCalls.isEmpty {
                         Text(text(!summary.toolCallsAvailable ? .usageToolsUnavailable : summary.toolCallsAreDaily ? .usageNoToolCalls : .usageNoToolCallsPeriod))
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     } else {
                         ForEach(summary.toolCalls.prefix(8), id: \.tool) { call in
                             HStack(spacing: 8) {
@@ -541,7 +541,7 @@ struct JarvisUsageArea: View {
                         } ?? text(.usageCodexResearchUnavailable)
                     )
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 .accessibilityIdentifier("usage.toolCalls")
             } else {

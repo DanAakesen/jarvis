@@ -46,11 +46,11 @@ struct JarvisXWatchView: View {
                 selection = JarvisXWatch()
             }
             if watches.count >= 50 {
-                Text("Remove an entry to add another. The limit is 50.").font(.footnote).foregroundStyle(.secondary)
+                Text("Remove an entry to add another. The limit is 50.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if watches.isEmpty {
                 JarvisInsightsCard {
-                    Text("People and topics you add will appear here.").foregroundStyle(.secondary)
+                    Text("People and topics you add will appear here.").foregroundStyle(JarvisTextTone.secondary.style)
                 }
             } else {
                 JarvisRowGroup {
@@ -88,14 +88,14 @@ struct JarvisXWatchView: View {
                     if watch.handle != nil { Text(watch.interest).font(.subheadline) }
                     Label(watch.enabled ? (watch.delivery == .push ? "Inbox + phone notification" : "Inbox only") : "Paused",
                         systemImage: watch.enabled ? (watch.delivery == .push ? "bell" : "tray") : "pause.circle")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                    .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
             .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.vertical, .listRowVertical)
         }
@@ -103,7 +103,7 @@ struct JarvisXWatchView: View {
 
     @ViewBuilder private func usageDetails(_ watches: [JarvisXWatch]) -> some View {
         if let usage {
-            Text(usage.month).font(.footnote).foregroundStyle(.secondary)
+            Text(usage.month).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             ForEach(watches) { watch in
                 let entry = usage.watches.first { $0.id == watch.id }
                 let reads = entry?.postReads ?? 0
@@ -112,13 +112,13 @@ struct JarvisXWatchView: View {
                     Text(watch.handle.map { "@\($0) · \(watch.interest)" } ?? watch.interest)
                         .font(.subheadline)
                     Text(reads == 1 ? "1 post read · \(cost) estimated" : "\(reads) post reads · \(cost) estimated")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
         }
         if usageFailed {
             Text(usage == nil ? "Monthly usage is unavailable." : "Couldn't refresh monthly usage.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             JarvisLabelledButton(title: "Retry usage", systemImage: "arrow.clockwise") {
                 usageFailed = false
                 Task { await loadUsage() }
@@ -253,7 +253,7 @@ private struct JarvisXWatchEditor: View {
                         .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
                         .accessibilityIdentifier("proactive.xWatch.handle")
                     if !handle.isEmpty, JarvisXWatch.normalizedHandle(handle) == nil {
-                        Text("Use 1–15 letters, numbers or underscores.").font(.footnote).foregroundStyle(.secondary)
+                        Text("Use 1–15 letters, numbers or underscores.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 Divider()
@@ -267,12 +267,12 @@ private struct JarvisXWatchEditor: View {
                     .accessibilityIdentifier("proactive.xWatch.interest")
                 if !draft.interest.isEmpty && JarvisXWatch.normalizedInterest(draft.interest) == nil {
                     Text("Describe the updates you want Jarvis to find.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             if !person {
                 Text("Specific topics limit how many posts X charges you to read.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -298,7 +298,7 @@ private struct JarvisXWatchEditor: View {
                         .accessibilityHidden(true)
                 }
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
         }
         .accessibilityAddTraits(draft.delivery == choice ? .isSelected : [])
     }

@@ -169,7 +169,7 @@ struct JarvisSidebar: View {
             HStack {
                 Text("Jarvis")
                     .font(.system(size: JarvisDesignTokens.sidebarBrandFontSize, weight: .bold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                 Spacer()
                 Button {
                     onNavigate(.settings)
@@ -246,7 +246,7 @@ struct JarvisSidebar: View {
                 if !destination.isNavigable {
                     Text(JarvisNotesLocalization.string(.later, language: language))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.sidebarRowHeight)

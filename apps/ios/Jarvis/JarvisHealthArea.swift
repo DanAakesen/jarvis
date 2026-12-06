@@ -519,14 +519,14 @@ struct JarvisHealthArea: View {
                 if ((liftsLoading && !liftsLoaded) || (vaultLiftsLoading && !vaultLiftsLoaded)) && combinedLiftRows.isEmpty {
                     JarvisHealthStateLine(state: .loading, language: language).jarvisListRow(separator: false)
                 } else if let liftFailure, combinedLiftRows.isEmpty, vaultLiftsFailed || gymModel?.notesClient == nil {
-                    Text(liftFailure.title(language: language)).foregroundStyle(.secondary)
+                    Text(liftFailure.title(language: language)).foregroundStyle(JarvisTextTone.secondary.style)
                         .jarvisListRow(separator: false)
                 } else if combinedLiftRows.isEmpty {
-                    Text(copy.text(vaultLiftsPartial || vaultNextOffset != nil || vaultLiftsFailed ? .partial : .noLifts)).foregroundStyle(.secondary).jarvisListRow(separator: false)
+                    Text(copy.text(vaultLiftsPartial || vaultNextOffset != nil || vaultLiftsFailed ? .partial : .noLifts)).foregroundStyle(JarvisTextTone.secondary.style).jarvisListRow(separator: false)
                 } else {
                     let recent = maximumLifts
                     if liftCursor != nil || vaultLiftsPartial || vaultNextOffset != nil || vaultLiftsFailed || (liftFailure != nil && liftFailure != .unavailable) {
-                        Text(copy.text(.partial)).font(.caption).foregroundStyle(.secondary)
+                        Text(copy.text(.partial)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             .jarvisListRow(separator: false)
                     }
                     ForEach(recent.indices, id: \.self) { index in
@@ -571,8 +571,8 @@ struct JarvisHealthArea: View {
             HStack {
                 Text("Saved max lifts").font(.headline)
                 Spacer()
-                Text("All time").font(.footnote).foregroundStyle(.secondary)
-            }.foregroundStyle(.primary)
+                Text("All time").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
+            }.foregroundStyle(JarvisTextTone.primary.style)
         }
         .tint(.secondary)
         .accessibilityElement(children: .contain)
@@ -599,12 +599,12 @@ struct JarvisHealthArea: View {
                         lift["sets"]?.numberValue.map { "\(formatNumber($0, language: language)) \(copy.text(.sets))" }
                     ].compactMap { $0 }
                     Text(metrics.joined(separator: " · "))
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Spacer(minLength: 0)
                 if let date = lift["performedAt"]?.stringValue {
                     Text(JarvisHealthLocalization.formattedDateTime(date, language: language))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             .accessibilityElement(children: .combine)
@@ -907,7 +907,7 @@ struct JarvisHealthArea: View {
                 .accessibilityHidden(true)
             Text(freshnessText(data))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(1)
         }
         .accessibilityElement(children: .combine)

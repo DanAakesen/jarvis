@@ -104,7 +104,7 @@ struct JarvisTaskListRow: View {
     private var title: some View {
         Text(JarvisTaskTitle.formatted(task.text))
             .font(.body)
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -122,7 +122,7 @@ struct JarvisTaskListRow: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .font(.footnote)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(JarvisTextTone.secondary.style)
     }
 
     private var scopeLabel: some View {

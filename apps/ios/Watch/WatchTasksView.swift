@@ -43,7 +43,7 @@ struct WatchTasksView: View {
             }
             if !loading && failure == nil && visible.isEmpty && !hasMore && (tab == .today || undated.isEmpty) {
                 Text(tab == .today ? "No open tasks due today" : "No upcoming tasks")
-                    .foregroundStyle(.secondary).listRowBackground(Color.clear)
+                    .foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
             }
             ForEach(visible) { task in
                 taskRow(task)
@@ -58,7 +58,7 @@ struct WatchTasksView: View {
             if hasMore {
                 if visible.isEmpty {
                     Text("More tasks are available. Load more to continue.")
-                        .font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
                 }
                 Button("Load more tasks") { Task { await load(more: true) } }.disabled(loading)
             }
@@ -147,15 +147,15 @@ struct WatchPersonalTaskRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             JarvisIcon(task.done ? .checkmarkSquare : .square)
-                .foregroundStyle(WatchStyle.accent).padding(.top, 2).accessibilityHidden(true)
+                .foregroundStyle(JarvisPalette.shared.primaryDarkColor).padding(.top, 2).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(task.text).font(.system(.body, design: .rounded, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
-                Text(WatchTaskPresentation.due(task, today: today)).font(.caption).foregroundStyle(WatchStyle.secondaryAccent)
+                Text(WatchTaskPresentation.due(task, today: today)).font(.caption).foregroundStyle(JarvisPalette.shared.secondaryDarkColor)
             }
             Spacer(minLength: 0)
             JarvisIcon(.chevronRight).font(.caption)
-                .foregroundStyle(.secondary).accessibilityHidden(true)
+                .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
         }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .padding(.vertical, 4).contentShape(Rectangle())
             .accessibilityElement(children: .combine)
@@ -178,7 +178,7 @@ struct WatchTaskDetailView: View {
             HStack {
                 Spacer(minLength: 0)
                 Button("Edit") { showEdit = true }
-                    .buttonStyle(.plain).foregroundStyle(WatchStyle.accent)
+                    .buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     .frame(minHeight: 40).disabled(busy || needsRefresh)
             }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
             Text(task.text).font(.system(.title3, design: .rounded, weight: .semibold))
@@ -220,7 +220,7 @@ struct WatchTaskDetailView: View {
             Button { Task { await complete() } } label: {
                 Label(busy ? "Saving…" : task.done ? "Completed" : "Mark complete",
                       systemImage: task.done ? "checkmark.square" : "square")
-            }.foregroundStyle(WatchStyle.accent)
+            }.foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                 .disabled(busy || task.done || needsRefresh || !connection.reachable)
                 .listRowBackground(Color.clear)
         }.navigationTitle("Task")
@@ -245,7 +245,7 @@ struct WatchTaskDetailView: View {
 
     private func sourceField(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             Text(value).font(.footnote).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -339,7 +339,7 @@ struct WatchPersonalTaskEditor: View {
         Form {
             if let savedResult {
                 Label(task == nil ? "Task saved" : "Changes saved", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(WatchStyle.accent)
+                    .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                 Text(savedResult.text).fixedSize(horizontal: false, vertical: true)
                 Button(task == nil ? "Create another task" : "Done") {
                     if task == nil { startAnother() }
@@ -356,7 +356,7 @@ struct WatchPersonalTaskEditor: View {
                     WatchTextInput(title: "Describe your task…", text: inputBinding, multiline: true)
                         .disabled(locked)
                     Text("English or Danish. Missing due date/time defaults to one hour after Save; priority defaults to Low.")
-                        .font(.caption).foregroundStyle(.secondary).listRowBackground(Color.clear)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
                 } else {
                     manualFields
                 }
@@ -391,13 +391,13 @@ struct WatchPersonalTaskEditor: View {
                 }
                 if submissions.request != nil && !submissions.canRevise {
                     Text("Retry keeps the original task, submission time and time zone. Check Tasks before starting another task.")
-                        .font(.caption).foregroundStyle(.secondary).listRowBackground(Color.clear)
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style).listRowBackground(Color.clear)
                 }
                 Button(busy ? "Saving…" : reapplying ? "Save my edits" :
                         submissions.request != nil || update != nil ? "Retry save" : "Save") {
                     Task { await save() }
                 }
-                .tint(WatchStyle.accent)
+                .tint(JarvisPalette.shared.primaryDarkColor)
                 .disabled(busy || !storageAvailable || requiresRefresh ||
                           !connection.reachable || validationMessage != nil)
                 if requiresRefresh {
@@ -428,7 +428,7 @@ struct WatchPersonalTaskEditor: View {
                 Toggle("Include time", isOn: includeTimeBinding).disabled(locked)
             }
         } else if task == nil {
-            Text("No due date").font(.caption).foregroundStyle(.secondary)
+            Text("No due date").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
         Picker("Priority", selection: priorityBinding) {
             Text("Low").tag(VaultTask.Priority.normal)
@@ -442,7 +442,7 @@ struct WatchPersonalTaskEditor: View {
             }.disabled(locked)
         } else {
             LabeledContent("List", value: draft.fields.scope == .personal ? "Personal" : "Work")
-            Text("Edits stay in the existing vault source.").font(.caption).foregroundStyle(.secondary)
+            Text("Edits stay in the existing vault source.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
         if task != nil {
             Toggle("Remind at due time", isOn: remindAtDueBinding).disabled(locked)

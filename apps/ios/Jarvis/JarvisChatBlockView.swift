@@ -58,7 +58,7 @@ struct JarvisChatBlockView<Lead: View>: View {
             if block.source.isPartial {
                 Label(block.source.reason ?? text(.blockPartial), systemImage: "exclamationmark.triangle")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             if showsData, let table = dataTable {
                 ChatBlockDataTable(table: table, language: language)
@@ -66,7 +66,7 @@ struct JarvisChatBlockView<Lead: View>: View {
             if let notice {
                 Text(notice)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
@@ -165,10 +165,10 @@ struct JarvisChatBlockView<Lead: View>: View {
         VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
             Text(block.summary)
                 .font(.body)
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
             Label(text(.blockUnsupported), systemImage: "exclamationmark.circle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityElement(children: .combine)
     }
@@ -299,7 +299,7 @@ private struct ChatBlockForecastView: View {
             Image(systemName: ChatBlockFormatting.symbolName(for: forecast.symbol))
                 .font(.largeTitle)
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
                 if forecast.hasTemperature {
@@ -308,7 +308,7 @@ private struct ChatBlockForecastView: View {
                 } else {
                     Text(text(.blockNotAvailable))
                         .font(.title3)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Text(forecast.conditions)
                     .font(.body)
@@ -318,7 +318,7 @@ private struct ChatBlockForecastView: View {
                         ChatBlockFormatting.value(chance, unit: "%", locale: locale)
                     ))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             Spacer(minLength: 0)
@@ -347,7 +347,7 @@ private struct ChatBlockDataTable: View {
                     ForEach(Array(table.header.enumerated()), id: \.offset) { _, title in
                         Text(title)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
@@ -466,7 +466,7 @@ private struct ChatBlockChartPanelView: View {
             } else {
                 Label(JarvisChatLocalization.string(.blockNoValues, language: language), systemImage: "chart.xyaxis.line")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }

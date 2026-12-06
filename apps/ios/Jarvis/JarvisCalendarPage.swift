@@ -116,7 +116,7 @@ struct JarvisCalendarPage: View {
                     .id(draft.id)
                 }
                 if listed.isEmpty && !loading && error == nil {
-                    Text(search.isEmpty ? "No appointments" : "No matching appointments").foregroundStyle(.secondary)
+                    Text(search.isEmpty ? "No appointments" : "No matching appointments").foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 ForEach(listed) { event in
                     VStack(alignment: .leading, spacing: 8) {
@@ -181,7 +181,7 @@ struct JarvisCalendarPage: View {
             if let current = conflict, current.id == value.id {
                 Text("Google Calendar has a newer version.").font(.subheadline.bold())
                 Text(current.title + " · " + label(current.start, .dateTime.day().month().year().hour().minute()) + " – " + label(current.end, .dateTime.day().month().year().hour().minute()))
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 Button("Use calendar version") { draft = CalendarDraft(current); conflict = nil }
                 Button("Keep my changes") {
                     var updated = CalendarDraft(current)

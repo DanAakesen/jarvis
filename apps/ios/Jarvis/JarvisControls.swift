@@ -513,7 +513,7 @@ private struct JarvisLabelledContent: View {
             if let subtitle {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(subtitle).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
                 }
             } else {
                 Text(title).font(isCompact ? .footnote.weight(.semibold) : .body.weight(.semibold)).lineLimit(1)
@@ -632,7 +632,7 @@ struct JarvisContentTileButton<Content: View>: View {
                 .frame(width: width, alignment: .leading)
                 .padding(JarvisDesignTokens.labelledHorizontalPadding)
                 .jarvisGlassSurface(cornerRadius: theme.radius.surface)
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)
@@ -668,7 +668,7 @@ struct JarvisTileButton: View {
                     if let subtitle {
                         Text(subtitle)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -876,7 +876,7 @@ struct JarvisSearchField: View {
     var body: some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
             JarvisIcon(.magnifyingGlass)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             TextField(placeholder, text: $text)
                 .textInputAutocapitalization(.never)
@@ -889,7 +889,7 @@ struct JarvisSearchField: View {
                 Button { text = "" } label: {
                     JarvisIcon(.xmarkCircleFill)
                         .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
                         .contentShape(Rectangle())
                 }

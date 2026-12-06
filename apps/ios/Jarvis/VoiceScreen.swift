@@ -367,10 +367,10 @@ struct VoiceScreenView: View {
         VStack(spacing: JarvisDesignTokens.voiceCaptionSpeakerSpacing) {
             Text(label)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             Text(text)
                 .font(.body.weight(.medium))
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
                 .multilineTextAlignment(.center)
                 .lineSpacing(JarvisDesignTokens.voiceCaptionLineSpacing)
                 .fixedSize(horizontal: false, vertical: true)

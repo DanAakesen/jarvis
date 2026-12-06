@@ -369,7 +369,7 @@ private struct VoiceVisualPage: View {
                 Text(title)
                     .padding(.trailing, JarvisDesignTokens.controlMinimumHeight)
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .accessibilityAddTraits(.isHeader)
             }
             sourceNote
@@ -384,7 +384,7 @@ private struct VoiceVisualPage: View {
             if let notice {
                 Text(notice)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
@@ -415,11 +415,11 @@ private struct VoiceVisualPage: View {
         case .partial:
             Label(source?.reason ?? text(.voicePanelPartial), systemImage: "exclamationmark.triangle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         case .unavailable:
             Label(source?.reason ?? text(.voicePanelUnavailable), systemImage: "exclamationmark.circle")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         default:
             EmptyView()
         }

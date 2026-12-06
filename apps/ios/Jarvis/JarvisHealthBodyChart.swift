@@ -31,7 +31,7 @@ struct JarvisHealthBodyChart: View {
                         Text(copy.text(metric.title)).font(.subheadline.weight(.semibold))
                         Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
                         JarvisIcon(.chevronRight).font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary).accessibilityHidden(true)
+                            .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
                     }
                     if let reading {
                         ViewThatFits(in: .horizontal) {
@@ -50,11 +50,11 @@ struct JarvisHealthBodyChart: View {
                             let change = reading.value - previous.value
                             let unit = reading.unit == "%" ? "pp" : reading.unit
                             Text("\(change > 0 ? "+" : "")\(formatBodyMeasurement(change, language: language)) \(unit) since \(JarvisHealthLocalization.formattedDate(previous.day, language: language))")
-                                .font(.footnote).foregroundStyle(.secondary)
+                                .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
                 }
-                .foregroundStyle(.primary)
+                .foregroundStyle(JarvisTextTone.primary.style)
                 .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
                 .contentShape(Rectangle())
             }
@@ -77,7 +77,7 @@ struct JarvisHealthBodyChart: View {
                     if metric.read.hasMore || trend.excludesOtherUnits { Text(copy.text(.partial)) }
                     if metric.read.isStale { Text(copy.text(.stale)) }
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .onChange(of: period) { selectedID = nil }
@@ -96,7 +96,7 @@ struct JarvisHealthBodyChart: View {
 
     private func dateLabel(_ reading: JarvisBodyTrend.Reading) -> some View {
         Text(JarvisHealthLocalization.formattedDate(reading.day, language: language))
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             .fixedSize(horizontal: true, vertical: false)
     }
 }

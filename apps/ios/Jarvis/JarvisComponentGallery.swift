@@ -99,7 +99,7 @@ struct JarvisComponentGallery: View {
                 ForEach(states, id: \.0) { name, activity in
                     VStack(spacing: 6) {
                         JarvisOrb(activity: activity, size: 96)
-                        Text(name).font(.caption).foregroundStyle(.secondary)
+                        Text(name).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
             }
@@ -214,7 +214,7 @@ struct JarvisComponentGallery: View {
                     JarvisThemeVStack(alignment: .leading, spacing: .small) {
                         Text("Sample surface").font(.headline)
                         Text("Spacing, surface radius and optional motion follow the selected profile.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         JarvisStatusPill(title: "Profile preview", systemImage: "slider.horizontal.3",
                                          identifier: "gallery.themeProfile.status")
                     }
@@ -298,7 +298,7 @@ struct JarvisComponentGallery: View {
                 ForEach(0..<2, id: \.self) { index in
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text("Row \(index + 1)").accessibilityIdentifier("gallery.row.\(index).title")
-                        Text("Supporting line").font(.caption).foregroundStyle(.secondary)
+                        Text("Supporting line").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             .accessibilityIdentifier("gallery.row.\(index).detail")
                     }
                     .jarvisListRow(separator: index == 0)

@@ -1,21 +1,14 @@
 import JarvisCore
 import SwiftUI
 
-/// Watch-specific equivalents of the iOS shared controls; UIKit-backed controls cannot link into watchOS.
-enum WatchStyle {
-    static var accent: Color { JarvisPalette.shared.primaryDarkColor }
-    static var secondaryAccent: Color { JarvisPalette.shared.secondaryDarkColor }
-    static let cardRadius: CGFloat = 16
-    static let cardInset: CGFloat = 9
-    static let controlHeight: CGFloat = 44
-    static let surface = Color(white: 0.10)
-}
 /// Neutral dark smoked glass for floating Watch controls. Reduce Transparency swaps the blur for a solid fill.
 struct WatchGlass<S: Shape>: ViewModifier {
     var shape: S
+    @Environment(\.jarvisTheme) private var theme
+
     func body(content: Content) -> some View {
         content.background {
-            JarvisMaterialSurface(in: shape, style: .control, tint: .black.opacity(0.40), solid: WatchStyle.surface)
+            JarvisMaterialSurface(in: shape, style: .control, tint: .black.opacity(0.40), solid: theme.material.watchSolidFallback)
         }
     }
 }
@@ -29,9 +22,9 @@ struct WatchIconButton: View {
     var action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemName).font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(WatchStyle.accent)
-                .frame(width: WatchStyle.controlHeight, height: WatchStyle.controlHeight).watchGlass(in: Circle()).contentShape(Circle())
+            JarvisIcon(systemName: systemName).font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget).watchGlass(in: Circle()).contentShape(Circle())
         }.buttonStyle(.plain).accessibilityLabel(label)
     }
 }
@@ -45,13 +38,13 @@ struct WatchLabelledButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                Image(systemName: systemName).font(.system(size: 16, weight: .semibold))
+                JarvisIcon(systemName: systemName).font(.system(size: 16, weight: .semibold))
                 if !typeSize.isAccessibilitySize {
                     Text(title).font(.system(.footnote, design: .rounded, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            .foregroundStyle(tint ?? WatchStyle.accent)
-            .frame(maxWidth: .infinity, minHeight: WatchStyle.controlHeight).watchGlass(in: Capsule()).contentShape(Capsule())
+            .foregroundStyle(tint ?? JarvisPalette.shared.primaryDarkColor)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget).watchGlass(in: Capsule()).contentShape(Capsule())
         }.buttonStyle(.plain).accessibilityLabel(title)
     }
 }
@@ -67,13 +60,14 @@ struct WatchEdgeFade: View {
 }
 struct WatchSurface: ViewModifier {
     @Environment(\.jarvisTheme) private var theme
-    var radius: CGFloat = WatchStyle.cardRadius
+    var radius: CGFloat? = nil
     func body(content: Content) -> some View {
         content.background {
-            let scaledRadius = radius * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface
+            let scaledRadius = radius.map { $0 * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface }
+                ?? theme.radius.card
             JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: scaledRadius, style: .continuous),
-                                  style: .card, tint: WatchStyle.surface,
-                                  solid: WatchStyle.surface)
+                                  style: .card, tint: theme.material.watchSolidFallback,
+                                  solid: theme.material.watchSolidFallback)
         }
     }
 }
@@ -113,7 +107,7 @@ struct WatchGlyph: View {
                     JarvisIcon(.dumbbellFill).font(.system(size: 18, weight: .semibold))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }.foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
+        }.foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
     }
 }
 struct JarvisWatchAction: View {
@@ -126,7 +120,7 @@ struct JarvisWatchAction: View {
                 WatchGlyph(kind: kind).frame(width: 34, height: 26)
                 Text(title).font(.system(.body, design: .rounded, weight: .semibold))
                 Spacer(minLength: 0)
-            }.padding(.horizontal, 14).frame(minHeight: WatchStyle.controlHeight).modifier(WatchSurface())
+            }.padding(.horizontal, 14).frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget).modifier(WatchSurface())
         }.buttonStyle(.plain).accessibilityLabel(title)
     }
 }
@@ -145,8 +139,8 @@ struct WatchPrimaryAction: View {
     var body: some View {
         Button(action: action) {
             Text(title).font(.system(.body, design: .rounded, weight: .semibold))
-                .frame(maxWidth: .infinity, minHeight: WatchStyle.controlHeight)
-        }.buttonStyle(.borderedProminent).tint(WatchStyle.accent).foregroundStyle(.black)
+                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+        }.buttonStyle(.borderedProminent).tint(JarvisPalette.shared.primaryDarkColor).foregroundStyle(.black)
     }
 }
 
