@@ -79,6 +79,7 @@ function fallbackProactiveTitle(input: {
   if (input.morningCheckIn) return 'Morning check-in';
   if (input.proactiveRunId?.startsWith('azure-cost:') || input.subscriptionSummary) return 'Azure costs';
   if (input.proactiveRunId?.startsWith('tibo-reset:')) return 'X account update';
+  if (input.proactiveRunId === 'budget') return 'Proactive budget';
   const categoryTitles: Readonly<Record<string, string>> = {
     deadline: 'Deadline approaching',
     clash: 'Calendar conflict',

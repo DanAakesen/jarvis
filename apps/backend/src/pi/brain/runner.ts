@@ -283,6 +283,7 @@ export function createBrain(options: BrainOptions) {
       : `I've used my ${limit.toFixed(0)} DKK proactive budget for this month, so I've stopped looking on my own. Chat still works. You can raise the budget in the proactive settings, or I'll start again next month.`;
     try { await options.comms.send({
       text,
+      notificationTitle: state === 'warn' ? 'Proactive budget nearing its limit' : 'Proactive budget used for this month',
       evidence: [{
         source: 'proactive-budget',
         ref: `budget:${monthKey(now())}`,
