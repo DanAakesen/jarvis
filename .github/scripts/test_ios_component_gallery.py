@@ -17,6 +17,7 @@ VISIBLE_COMPONENTS = (
     "JarvisLabelledMenu", "JarvisPanelGrabber", "JarvisSettingsSwitch", "JarvisShutterButton",
     "JarvisSheetConfirmButton", "JarvisSheetCloseButton", "JarvisOrb", "JarvisOrbButton",
     "JarvisComposerIconButton", "JarvisComposerMenuButton", "JarvisWaveform",
+    "JarvisList", "JarvisForm", "JarvisScrollPageScaffold", "JarvisStateView",
 )
 
 

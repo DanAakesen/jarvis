@@ -7,6 +7,13 @@ import SwiftUI
 /// It has no user-facing entry: it opens only in debug and UI-test builds, with `--component-gallery`, so reviewers
 /// can compare the screenshot against the design board. Release builds do not compile it.
 struct JarvisComponentGallery: View {
+    private enum ContainerPreview: String, Identifiable {
+        case list, form, scroll
+
+        var id: String { rawValue }
+        var title: String { rawValue.capitalized }
+    }
+
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
     @Environment(\.dynamicTypeSize) private var systemDynamicTypeSize
@@ -18,6 +25,7 @@ struct JarvisComponentGallery: View {
     @State private var galleryShowsAll = false
     @State private var gallerySetting = true
     @State private var galleryDisclosureExpanded = false
+    @State private var containerPreview: ContainerPreview?
     @State private var themeProfile = JarvisComponentGallery.launchThemeProfile
     @State private var previewColorScheme: ColorScheme? = JarvisComponentGallery.launchColorScheme
     @State private var previewReduceTransparency: Bool? = JarvisComponentGallery.launchReduceTransparency
@@ -76,6 +84,9 @@ struct JarvisComponentGallery: View {
         .environment(\.dynamicTypeSize, previewDynamicTypeSize ?? systemDynamicTypeSize)
         .environment(\.jarvisThemeProfile, themeProfile)
         .environmentObject(JarvisNavigationModel())
+        .sheet(item: $containerPreview) { preview in
+            previewContainer(preview).jarvisSheetChrome()
+        }
         #if targetEnvironment(simulator)
         .sheet(isPresented: $showingWidgets) { JarvisWidgetLayoutGallery() }
         #endif
@@ -197,6 +208,25 @@ struct JarvisComponentGallery: View {
                                      systemImage: "bolt", identifier: "gallery.tile") {}
                 }
             }
+            JarvisPageHeroCard(title: "Containers") {
+                VStack {
+                    JarvisLabelledButton(title: "List", identifier: "gallery.container.list") { containerPreview = .list }
+                    JarvisLabelledButton(title: "Form", identifier: "gallery.container.form") { containerPreview = .form }
+                    JarvisLabelledButton(title: "Scroll page", identifier: "gallery.container.scroll") { containerPreview = .scroll }
+                }
+            }
+            JarvisPageHeroCard(title: "Content states") {
+                JarvisThemeVStack(spacing: .small) {
+                    JarvisStateView(title: "Loading", isLoading: true, loadingSize: .inline, identifier: "gallery.state.loading")
+                    JarvisStateView(title: "No saved items", systemImage: "tray", identifier: "gallery.state.empty")
+                    JarvisStateView(
+                        title: "Couldn't load items", systemImage: "arrow.clockwise", identifier: "gallery.state.failure",
+                        action: AnyView(JarvisLabelledButton(title: "Retry", identifier: "gallery.state.retry") {
+                            sectionActionCount += 1
+                        })
+                    )
+                }
+            }
             JarvisPageHeroCard(title: "Theme profile extremes") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -309,6 +339,39 @@ struct JarvisComponentGallery: View {
             JarvisPageLoadingView(title: "Loading", identifier: "gallery.page.loading")
             JarvisProgressIndicator(title: Text("Loading"), controlSize: .small)
                 .accessibilityIdentifier("gallery.nativeProgress")
+        }
+    }
+
+    @ViewBuilder private func previewContainer(_ preview: ContainerPreview) -> some View {
+        if preview == .scroll {
+            JarvisScrollPageScaffold(title: "Scroll page", language: .en, actions: {
+                JarvisSheetCloseButton(title: "Close") { containerPreview = nil }
+            }) {
+                JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(.body) }
+                    .jarvisPadding(.horizontal, .large)
+            }
+        } else {
+            NavigationStack {
+                Group {
+                    if preview == .list {
+                        JarvisList {
+                            JarvisRowButton(identifier: "gallery.container.list.open", action: { sectionActionCount += 1 }) {
+                                Label("Saved note", systemImage: "note.text")
+                            }
+                        }
+                    } else {
+                        JarvisForm {
+                            JarvisSettingsSwitch(title: "Example setting", isOn: $gallerySetting)
+                        }
+                    }
+                }
+                .navigationTitle(preview.title)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        JarvisSheetCloseButton(title: "Close") { containerPreview = nil }
+                    }
+                }
+            }
         }
     }
 }
