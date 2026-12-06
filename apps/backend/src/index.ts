@@ -133,7 +133,8 @@ import { createPiSituationService } from './pi/situation.js';
 import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js';
-import { createProfileReflectionJob } from './pi/brain/reflection.js';
+import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
+import { reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { MANAGED_VAULT_MAP_PATH, updateManagedVaultMap } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
@@ -1823,12 +1824,14 @@ try {
       let deferred = false;
       let spendMonth = monthKey(at);
       const noAdmission = new Error('Reflection did not receive a background slot');
+      let reflectionStage = 'read_inputs';
       const recordUsage = async (item: FoundryModelUsage) => {
         usage.push(item);
         await recordReflectionUsage(item);
       };
       try {
         const job = createProfileReflectionJob({
+          onStage: stage => { reflectionStage = stage; },
           messages: { readAfter: readReflectionMessages },
           cursor: reflectionCursor,
           profile: {
@@ -1875,6 +1878,7 @@ try {
             admitted = true;
             spendMonth = monthKey(reservation.reservedAt);
             const complete = createFoundryJsonCompletion({
+              responseSchema: reflectionResponseSchema,
               endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
               getToken: async (scope, abortSignal) => {
                 const token = await credential.getToken(scope, { abortSignal });
@@ -1900,7 +1904,8 @@ try {
         return 'done';
       } catch (error) {
         if (error === noAdmission) return deferred ? 'deferred' : 'idle';
-        logger.warn({ outcome: 'failed' }, 'pi.reflection');
+        const reason = error instanceof Error && reflectionFailureReasons.has(error.message) ? error.message : reflectionStage;
+        logger.warn({ outcome: 'failed', reason }, 'pi.reflection');
         return 'failed';
       } finally {
         if (admitted) {

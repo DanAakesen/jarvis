@@ -19,11 +19,11 @@ import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
-import type { PiProactiveEvidence, PiStore } from '../store.js';
+import type { PiStore } from '../store.js';
 import { BrainCommsRefusal, type BrainComms } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
-import { MAX_WAKE_EVENTS, formatWake, parseMorningCheckIn } from './wake.js';
+import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
 import {
   DEFAULT_BACKGROUND_TURNS_PER_DAY,
   MIN_WAKE_GAP_MS,
@@ -139,17 +139,6 @@ export function createBrain(options: BrainOptions) {
   const notified = new Set<string>();
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
-  const activationEvidence = (events: readonly QueuedEvent[]): PiProactiveEvidence[] =>
-    events.flatMap((event) => eventSourceSwitches(event).map((source) => ({
-      source,
-      ref: event.id,
-      identity: event.identity ?? event.dedupeKey,
-      label: event.summary,
-      observedAt: event.occurredAt.toISOString(),
-      verifiedAt: event.receivedAt.toISOString(),
-      origin: 'event',
-      materialHash: event.materialHash ?? null,
-    })));
   async function wakeSources(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, current: Date, signal: AbortSignal) {
     const ownerContext = options.readOwnerContext
       ? await bounded(options.readOwnerContext(), diagnosticReadMs).catch(() => '')

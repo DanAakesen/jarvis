@@ -6,7 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes } from './pi/brain/outcomes.js';
+import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -678,6 +678,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (amount(input.spendMonthDkk, 1_000_000)) fields.spendMonthDkk = input.spendMonthDkk;
     } else if (input.msg === 'pi.reflection') {
       if (['completed', 'held', 'failed'].includes(String(input.outcome))) fields.outcome = input.outcome;
+      if (input.outcome === 'failed' && reflectionFailureReasons.has(String(input.reason))) fields.reason = input.reason;
       if (['paused', 'quiet_hours', 'spaced', 'daily_cap', 'policy_changed', 'budget_exhausted',
         'spend_record_failed'].includes(String(input.reason))) fields.reason = input.reason;
       if (count(input.messages, 20)) fields.messages = input.messages;

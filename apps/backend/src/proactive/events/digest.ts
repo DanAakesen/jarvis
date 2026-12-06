@@ -43,6 +43,15 @@ export function digestFact(source: SourceId, fact: SourceFact, now: Date, baseli
 
 export function vaultDigestChange(change: VaultIndexChange, now: Date): ProactiveEventInput {
   const identity = createHash('sha256').update(change.path).digest('hex');
+  if (change.path === 'p0.md' && change.kind === 'changed' && change.priorityEdit && !change.jarvisMade && !change.baseline) {
+    return {
+      source: 'notes', kind: 'vault.priority_changed', identity: `vault:${identity}`,
+      dedupeKey: `vault:${identity}:priority:${change.blob}`,
+      summary: 'The owner updated their cross-project priorities in p0.md',
+      detail: { ref: change.path, blob: change.blob, ...change.priorityEdit },
+      material: change.blob, occurredAt: now,
+    };
+  }
   return digestChange({
     source: 'notes', kind: `vault.${change.kind}`,
     dedupeKey: `vault:${identity}:${change.kind}:${change.triggerCommit ?? change.blob}`,

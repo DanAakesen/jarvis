@@ -20,3 +20,10 @@ export const brainLogReasons = [
   'morning_message_missing', 'morning_delivery_failed',
 ] as const;
 export type BrainLogReason = (typeof brainLogReasons)[number];
+
+export const reflectionFailureReasons = new Set([
+  'read_inputs', 'model_request', 'validate_proposal', 'write_profile', 'save_memory', 'advance_cursor',
+  'reflection_json_invalid', 'reflection_shape_invalid', 'reflection_about_me_invalid', 'reflection_memories_invalid',
+  'reflection_profile_source_invalid', 'reflection_memory_source_invalid', 'reflection_sensitive_memory_refused',
+  'reflection_empty_profile_refused', 'reflection_profile_credential_refused',
+]);

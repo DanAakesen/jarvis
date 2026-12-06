@@ -518,6 +518,7 @@ describe('structured log export', () => {
     ['pi.brain_state', { reason: 'unreadable' }],
     ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],
     ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
+    ['pi.reflection', { outcome: 'failed', reason: 'reflection_memories_invalid' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
     ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
     ['pi.brain_run', {

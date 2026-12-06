@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import type { MemoryStore } from '../../database/memory-store.js';
-import { createProfileReflectionJob } from './reflection.js';
+import { createFoundryJsonCompletion } from '../../core/approval-interpreter-foundry.js';
+import { createProfileReflectionJob, reflectionResponseSchema } from './reflection.js';
 
 const messages = [
   { id: '3', text: 'I started running at the lake before work.', at: new Date('2026-12-05T07:00:00Z') },
@@ -9,10 +10,29 @@ const messages = [
 ];
 
 describe('daily PI profile reflection', () => {
+  it('requests a strict reflection schema and accepts a tool-free response with an empty tool list', async () => {
+    const content = JSON.stringify({ aboutMe: null, memories: [], vaultMap: null });
+    const complete = createFoundryJsonCompletion({
+      endpoint: new URL('https://fixture.invalid/openai/v1/chat/completions'), scope: 'fixture',
+      getToken: async () => 'fixture', recordUsage: async () => {},
+      selectModel: async () => ({ model: 'fixture', reasoningEffort: 'low', maxCompletionTokens: 3072 }),
+      responseSchema: reflectionResponseSchema,
+      fetcher: async (_url, init) => {
+        expect(JSON.parse(String(init?.body)).response_format).toEqual({
+          type: 'json_schema', json_schema: { ...reflectionResponseSchema, strict: true },
+        });
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content, tool_calls: [] } }],
+          usage: { prompt_tokens: 10, completion_tokens: 5 } });
+      },
+    });
+    await expect(complete({ system: 'Return JSON.', user: 'Review.' }, new AbortController().signal)).resolves.toBe(content);
+  });
+
   it('uses only new Dan messages, preserves every About me source and stores archive facts with provenance', async () => {
     let profile = 'Dan lives in Copenhagen.';
     const writes: Array<{ content: string; sourceMessageIds: readonly string[] }> = [];
     const saved: unknown[] = [];
+    const stages: string[] = [];
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const generate = vi.fn(async (prompt: string) => {
       expect(prompt).toContain('Current About me (data):');
@@ -25,6 +45,7 @@ describe('daily PI profile reflection', () => {
       });
     });
     const job = createProfileReflectionJob({
+      onStage: stage => stages.push(stage),
       messages: { async readAfter(after, limit) { return messages.filter(row => BigInt(row.id) > BigInt(after)).slice(0, limit); } },
       cursor,
       profile: {
@@ -45,6 +66,7 @@ describe('daily PI profile reflection', () => {
     expect(await cursor.read()).toBe('4');
     expect(await cursor.lastReview()).toMatchObject({ messages: 2, profileChanged: true, memoriesSaved: 1 });
     expect(generate).toHaveBeenCalledOnce();
+    expect(stages).toEqual(['read_inputs', 'model_request', 'validate_proposal', 'write_profile', 'save_memory', 'advance_cursor']);
   });
 
   it('does not call the model or move the cursor when no new owner messages exist', async () => {

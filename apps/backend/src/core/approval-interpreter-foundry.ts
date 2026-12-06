@@ -24,6 +24,7 @@ export interface FoundryApprovalModelOptions {
   readonly recordUsage: (usage: FoundryModelUsage) => Promise<void>;
   readonly fetcher?: typeof fetch;
   readonly maxContentBytes?: number;
+  readonly responseSchema?: { readonly name: string; readonly schema: Record<string, unknown> };
 }
 
 /**
@@ -91,7 +92,9 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     const body = JSON.stringify({
       model: selected.model,
       reasoning_effort: selected.reasoningEffort,
-      response_format: { type: 'json_object' },
+      response_format: options.responseSchema
+        ? { type: 'json_schema', json_schema: { ...options.responseSchema, strict: true } }
+        : { type: 'json_object' },
       max_completion_tokens: selected.maxCompletionTokens,
       messages: [
         { role: 'system', content: prompt.system },
@@ -130,7 +133,9 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     if (!Array.isArray(result.choices) || result.choices.length !== 1) return undefined;
     const choice = record(result.choices[0]);
     const message = record(choice.message);
-    if (choice.finish_reason !== 'stop' || message.refusal || message.tool_calls || message.function_call ||
+    const toolCalls = message.tool_calls;
+    if (choice.finish_reason !== 'stop' || message.refusal ||
+        (toolCalls != null && (!Array.isArray(toolCalls) || toolCalls.length > 0)) || message.function_call ||
         typeof message.content !== 'string' || Buffer.byteLength(message.content, 'utf8') > maxContentBytes) {
       return undefined;
     }

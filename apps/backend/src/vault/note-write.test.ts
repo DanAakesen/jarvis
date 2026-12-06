@@ -534,7 +534,7 @@ describe('legacy vault title backfill', () => {
     const app = ownerApp(module, webhook);
     const push = (id: string) => {
       const payload = JSON.stringify({
-        repository: { full_name: VAULT_REPOSITORY, pushed_at: '2026-11-22T10:00:00Z' },
+        repository: { full_name: VAULT_REPOSITORY, pushed_at: Date.parse('2026-11-22T10:00:00Z') / 1_000 },
         ref: `refs/heads/${VAULT_BRANCH}`, after: id.repeat(40),
       });
       return app.inject({

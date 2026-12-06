@@ -37,7 +37,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 ### Next steps and blockers
 
-The proactive digest reuses a nearby scheduled wake or reserves one owner turn at 10:00, 14:00 or 20:00 Copenhagen. Its status records the latest review and delivery outcome; ordinary Background PI outreach also reports sent, quiet or a bounded hold reason. Device acceptance includes a Vault edit, a calendar change, an X alert without duplicate outreach and a personal morning update. Confirm that Proactive shows the digest result, outreach outcome and delivery holds. Daily reflection runs at 21:00 Copenhagen under the same proactive cap and turn allowance. Compare About me history and the latest review time after a regular run.
+The proactive digest reuses a nearby scheduled wake or reserves one owner turn at 10:00, 14:00 or 20:00 Copenhagen. Its status records the latest review and delivery outcome; ordinary Background PI outreach also reports sent, quiet or a bounded hold reason. For a material P0 edit, match its Git blob to the queued event, Chat message and APNs receipt. Device acceptance includes a Vault edit, a calendar change, an X alert without duplicate outreach and a personal morning update. Confirm that Proactive shows the digest result, outreach outcome and delivery holds. Daily reflection runs at 21:00 Copenhagen under the same proactive cap and turn allowance. Compare About me history and the latest review time after a regular run.
 
 Dan confirmed the iPhone transcript follows a CarPlay call live. The revised controls and inline visuals still need an in-car check.
 

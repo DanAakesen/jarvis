@@ -2,10 +2,58 @@ import { describe, expect, it, vi } from 'vitest';
 import type { VaultIndexStore } from '../database/memory-store.js';
 import { MAX_VAULT_FILE_BYTES } from './github-client.js';
 import { createVaultModule } from './index.js';
+import { mapGithubWebhook } from '../github/webhook-mapping.js';
+import { vaultDigestChange } from '../proactive/events/digest.js';
+import { contextOnlyReason } from '../proactive/events/types.js';
+import { formatWake } from '../pi/brain/wake.js';
+import type { VaultIndexChange } from './index.js';
 
 const sha = (digit: string) => digit.repeat(40);
 
 describe('vault index synchronization', () => {
+  it('wakes on a mirrored owner edit using the previous Git blob, even during startup catch-up', async () => {
+    const now = new Date('2026-12-06T16:20:00Z');
+    const commit = sha('e');
+    const repository = { full_name: 'DanAakesen/vault', pushed_at: now.getTime() / 1000 };
+    const mapping = mapGithubWebhook('push', { repository, ref: 'refs/heads/master', after: commit,
+      sender: { type: 'Bot', login: 'jarvis-software-factory[bot]' },
+      head_commit: { id: commit, message: 'Update vault mirror', modified: ['p0.md'] } });
+    expect(mapping).toMatchObject({ kind: 'push', at: now.toISOString() });
+    expect(mapping).not.toHaveProperty('jarvisPaths');
+    const previous = '# P0\n' + 'Existing priority. '.repeat(60) + 'Compare commute options.';
+    const current = previous + ' Prefer a direct train.';
+    const client = {
+      tree: async () => [{ path: 'p0.md', sha: sha('b') }],
+      read: async () => ({ path: 'p0.md', sha: sha('b'), content: current }),
+      readBlob: vi.fn(async () => previous),
+    };
+    let indexed = sha('a');
+    const index = {
+      files: async () => [{ path: 'p0.md', blobSha: indexed }],
+      replaceFile: async (_path: string, blob: string) => { indexed = blob; },
+      deleteFiles: async () => {}, supportsVectorSearch: () => false,
+    };
+    const changes: VaultIndexChange[] = [];
+    const module = createVaultModule({ client: client as never, indexStore: index as unknown as VaultIndexStore,
+      memoryStore: { getSourceMessage: vi.fn() }, onIndexChange: async change => { changes.push(change); } });
+    await module.synchronize(AbortSignal.timeout(5_000));
+    await module.queueSynchronization({ commit });
+    expect(changes).toHaveLength(1);
+    expect(client.readBlob).toHaveBeenCalledWith(sha('a'), expect.any(AbortSignal));
+    const event = vaultDigestChange(changes[0]!, now);
+    expect(event.detail?.after).toContain('Prefer a direct train.');
+    expect(event.detail?.before).not.toContain('direct train');
+    expect(event).toMatchObject({ source: 'notes', kind: 'vault.priority_changed' });
+    expect(event.notBeforeAt).toBeUndefined();
+    expect(contextOnlyReason(event)).toBeUndefined();
+    const queued = { ...event, detail: event.detail!, id: 'priority-event', receivedAt: now, attempts: 0 };
+    const wake = { runId: 'fixture', now, timeZone: 'Europe/Copenhagen', events: [queued] };
+    const prompt = formatWake(wake);
+    expect(prompt).toContain(JSON.stringify({ source: 'notes', ref: queued.id, identity: event.identity,
+      label: event.summary, observedAt: now.toISOString(), verifiedAt: now.toISOString() }));
+    expect(prompt).toContain('Prefer a direct train.');
+    expect(formatWake({ ...wake, morningCheckIn: true })).toContain('Include it in the single morning update.');
+  });
   it('records each changed note and verifies the Jarvis write against its signed push commit', async () => {
     const first = 'Projects/Example.md';
     const own = 'Projects/Jarvis draft.md';
