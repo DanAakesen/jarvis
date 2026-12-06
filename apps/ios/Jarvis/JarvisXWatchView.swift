@@ -14,21 +14,22 @@ struct JarvisXWatchView: View {
     @State private var refreshID = 0
 
     var body: some View {
-        ScrollView {
+        JarvisScrollPageScaffold(
+            title: "People and topics on X",
+            language: language,
+            leading: AnyView(JarvisIconButton(
+                title: "Back to Proactive",
+                systemImage: "chevron.left",
+                identifier: "proactive.xWatch.back"
+            ) { dismiss() }),
+            actions: {}
+        ) {
             VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
                 content
             }
             .jarvisPadding(.horizontal, .large)
             .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(title: "People and topics on X", language: language, leading: AnyView(
-                JarvisIconButton(title: "Back to Proactive", systemImage: "chevron.left",
-                    identifier: "proactive.xWatch.back") { dismiss() }
-            )) {}
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
         .task(id: refreshID) { await load() }
         .sheet(item: $selection) { selected in
             if let client, let watches {

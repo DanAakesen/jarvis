@@ -109,11 +109,12 @@ extension View {
     func jarvisPageChrome<Actions: View>(
         title: String?,
         language: JarvisAppLanguage,
+        leading: AnyView? = nil,
         @ViewBuilder actions: () -> Actions
     ) -> some View {
         jarvisPageHeader {
             if let title {
-                JarvisPageHeader(title: title, language: language) { actions() }
+                JarvisPageHeader(title: title, language: language, leading: leading) { actions() }
             }
         }
         .jarvisPageBackground()
@@ -471,6 +472,7 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
 struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     let title: String
     let language: JarvisAppLanguage
+    let leading: AnyView?
     let scrollIdentifier: String?
     let actions: Actions
     let content: Content
@@ -479,6 +481,7 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     init(
         title: String,
         language: JarvisAppLanguage,
+        leading: AnyView? = nil,
         scrollIdentifier: String? = nil,
         refresh: (() async -> Void)? = nil,
         @ViewBuilder actions: () -> Actions,
@@ -486,6 +489,7 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     ) {
         self.title = title
         self.language = language
+        self.leading = leading
         self.scrollIdentifier = scrollIdentifier
         self.refresh = refresh
         self.actions = actions()
@@ -509,7 +513,7 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
                 scrollView
             }
         }
-        .jarvisPageChrome(title: title, language: language) { actions }
+        .jarvisPageChrome(title: title, language: language, leading: leading) { actions }
     }
 }
 
