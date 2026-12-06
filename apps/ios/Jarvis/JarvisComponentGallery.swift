@@ -72,7 +72,7 @@ struct JarvisComponentGallery: View {
             )
         }
         .environment(\.colorScheme, previewColorScheme ?? systemColorScheme)
-        .environment(\.accessibilityReduceTransparency, previewReduceTransparency ?? systemReduceTransparency)
+        .environment(\.jarvisReduceTransparencyPreview, previewReduceTransparency ?? false)
         .environment(\.dynamicTypeSize, previewDynamicTypeSize ?? systemDynamicTypeSize)
         .environment(\.jarvisThemeProfile, themeProfile)
         .environmentObject(JarvisNavigationModel())
@@ -226,9 +226,10 @@ struct JarvisComponentGallery: View {
                         Button("System") { previewColorScheme = nil }
                     }
                     Toggle("Reduce transparency preview", isOn: Binding(
-                        get: { previewReduceTransparency ?? systemReduceTransparency },
+                        get: { systemReduceTransparency || (previewReduceTransparency ?? false) },
                         set: { previewReduceTransparency = $0 }
                     ))
+                    .disabled(systemReduceTransparency)
                     .accessibilityIdentifier("gallery.accessibility.reduceTransparency")
                     Toggle("Accessibility text preview", isOn: Binding(
                         get: { (previewDynamicTypeSize ?? systemDynamicTypeSize).isAccessibilitySize },
