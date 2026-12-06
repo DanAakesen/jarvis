@@ -552,7 +552,7 @@ describe('PI MCP server', () => {
     const wakeOnly = [...new Set([...brainTools.map(({ name }) => name), 'watch_look', ...brainOnlyTools])].sort();
     // A fresh precise location is available to an interactive turn. All passive Proactive sources are enabled here.
     expect({ 'only in a wake': missingFrom(inWake, inChat), 'only in chat': missingFrom(inChat, inWake) })
-      .toEqual({ 'only in a wake': wakeOnly, 'only in chat': ['get_current_location'] });
+      .toEqual({ 'only in a wake': wakeOnly, 'only in chat': ['get_current_location', 'update_profile'] });
     // The catalogue is real: chat finds ordinary, situation and remote tools.
     expect(inChat).toEqual(expect.arrayContaining(['get_settings', 'probe_echo', 'situation_read', 'gh_issue_write', 'az_group_list']));
   });
