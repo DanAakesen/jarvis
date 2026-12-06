@@ -128,7 +128,7 @@ enum JarvisFixtureScenario {
               "aboutMe": {"text": "Synthetic About me"},
               "presentation": {"showWork": true},
               "xWatchlist": {"watches": [
-                {"id": "sample-person", "handle": "fixture_lab", "interest": "Battery recall notices", "delivery": "push", "enabled": true},
+                {"id": "sample-person", "handle": "fixture_lab", "interest": "Battery recall notices for home storage systems, including newly affected models and replacement instructions.\n\nAlso watch for firmware updates that resolve charging faults or change maintenance requirements.", "delivery": "push", "enabled": true},
                 {"id": "sample-topic", "handle": null, "interest": "Local rail service closures", "delivery": "inbox", "enabled": false}
               ]},
               "voice": {"minimizeWindowsOnVoiceStart": false},

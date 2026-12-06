@@ -53,8 +53,8 @@ Keep one Voice screen without provider or speech settings. Show the real connect
 
 ## Proactive and notification opening
 
-- On iPhone, open **People and topics on X** from Proactive, directly below Findings. Put Add above the list. A row shows the handle or topic, what to look for, and delivery or pause state. Group post reads and estimated spend under **Monthly X usage**. The editor groups the Person or Topic match in one card and **Inbox only**, **Inbox + phone notification** and the follow switch in another.
-- In People and topics on X, label delivery by what happens: **Add to Jarvis inbox** or **Add to inbox and notify me**. Show monthly estimated X spend beside each saved entry.
+- On iPhone, the **People and topics on X** card below Findings opens **X updates**. Add from the header. Each row previews the handle or topic and its delivery or pause state. Long matching instructions open in the editor. **Monthly X usage** shows post reads and estimated spend for each entry.
+- The editor groups the Person or Topic match in one card and **Inbox only**, **Inbox + phone notification**, and the follow switch in another. **What matters** starts at ten lines and grows with the text. Expand gives it at least twenty lines.
 - Findings precede Reviews, which show the next check, last outcome and expandable history. Swipe left to reveal Dismiss. Tap Dismiss or × to move a finding to Earlier. Show three initially and up to five more per tap. Accent-filled thumbs mark saved feedback: Useful or fewer similar findings; tap the latter again to undo. Web uses Useful/Wrong. Edit My preferences inline and keep the routine under collapsed Advanced. Preserve drafts on conflict; reload saved values and offer Retry.
 - **A reply push opens existing Chat.** Show one useful preview, not an approval summary. In Chat open the exact committed message without animating away from the target; allow Jump to latest. Watch waits until an active turn, dictation or Voice is idle and keeps the pending target across refresh. Proactive items and approval actions have distinct routes. If the target cannot load, show Chat's retry state, not another message.
 

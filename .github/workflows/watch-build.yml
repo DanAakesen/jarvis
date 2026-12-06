@@ -274,6 +274,10 @@ jobs:
           polish health --screenshot-health-fixture
           polish sleep --screenshot-health-fixture --screenshot-health-card=sleep
           polish nutrition --screenshot-health-fixture --screenshot-health-card=nutrition
+          X_WATCH=(--ui-test-navigation --screenshot-screen=proactive --screenshot-x-watches)
+          polish proactive-x-list "${X_WATCH[@]}"
+          polish proactive-x-interest "${X_WATCH[@]}" --screenshot-x-watch-editor
+          polish proactive-x-interest-expanded "${X_WATCH[@]}" --screenshot-x-watch-editor --screenshot-x-interest-expanded
           polish chat-keyboard --screenshot-chat-fixture --screenshot-chat-keyboard
           polish chat-blocks --screenshot-chat-fixture --ui-test-chat-blocks
           VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)

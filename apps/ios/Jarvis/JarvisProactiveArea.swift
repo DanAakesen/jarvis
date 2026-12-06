@@ -105,6 +105,14 @@ struct JarvisProactiveArea: View {
         .navigationDestination(isPresented: $showsXWatches) {
             JarvisXWatchView(client: settingsClient, language: language)
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .task {
+            let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-x-watches") {
+                showsXWatches = true
+            }
+        }
+        #endif
         .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) { await poll() }
         .task(id: tab) { await loadEarlierIfNeeded() }
         .task(id: pendingNotificationID) { await openNotification() }
@@ -259,11 +267,20 @@ struct JarvisProactiveArea: View {
                     }
                 }
             }
-            JarvisLabelledButton(title: "People and topics on X", systemImage: "at",
-                trailingSystemImage: "chevron.right", identifier: "proactive.xWatch.open",
-                isFullWidth: true, isLeading: true) {
+            JarvisRowButton(identifier: "proactive.xWatch.open", action: {
                 showsXWatches = true
+            }) {
+                JarvisThemeHStack(spacing: .medium) {
+                    JarvisIcon(.at).foregroundStyle(JarvisPalette.shared.primaryColor).accessibilityHidden(true)
+                    Text("People and topics on X").font(.headline)
+                    Spacer(minLength: 0)
+                    JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
+                        .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
+                }
+                .jarvisPadding(.horizontal, .large)
+                .jarvisPadding(.vertical, .listRowVertical)
             }
+            .jarvisDashboardSurface()
             JarvisProactiveInlineSettings(client: client, language: language, status: loadedStatus,
                 sourceLine: sourceLine, onSaved: { Task { await settingsSaved() } }) {
                 nextCheckCard(loadedStatus)
