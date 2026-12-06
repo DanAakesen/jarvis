@@ -156,10 +156,14 @@ function BackgroundStatus({ status, now }: { status: ProactiveStatus; now: numbe
   if (!background) return <p role="status">Background PI status is unavailable.</p>;
   const stateTime = background.situation.asOf;
   const digest = background.lastDigest;
+  const outreach = background.lastOutreach;
   const reflection = background.lastReflection;
   const digestLabel = digest?.outcome === 'digest sent outreach' ? 'Sent an update'
     : digest?.outcome === 'digest chose silence' ? 'Reviewed changes and stayed quiet'
     : digest?.outcome === 'digest outreach held' ? `Reviewed changes. ${digest.reason ?? 'Delivery was held.'}` : null;
+  const outreachLabel = outreach?.outcome === 'sent' ? 'Sent an update'
+    : outreach?.outcome === 'quiet' ? 'Chose silence'
+    : outreach?.outcome === 'held' ? `Delivery held. ${outreach.reason ?? 'The update could not be sent.'}` : null;
   return <div className="proactive-background-status">
     <p><strong>{background.enabled ? 'On' : 'Off'}</strong> — {background.today.usedTurns} of {background.today.allowedTurns} combined background turns used today.</p>
     <dl>
@@ -177,6 +181,7 @@ function BackgroundStatus({ status, now }: { status: ProactiveStatus; now: numbe
       </div>
     </dl>
     {digest && digestLabel && <p>Last digest · {digestLabel} · {timeAgo(digest.at, now)}</p>}
+    {outreach && outreachLabel && <p>Latest proactive outreach · {outreachLabel} · {timeAgo(outreach.at, now)}</p>}
     {reflection && <p>{reflection.profileChanged ? 'About me updated' : 'Profile reviewed'} · {timeAgo(reflection.at, now)}</p>}
     {background.situation.staleSources.length > 0 &&
       <p className="proactive-status-warning">Stale sources: {background.situation.staleSources.map((id) => sourceLabels[id]).join(', ')}.</p>}

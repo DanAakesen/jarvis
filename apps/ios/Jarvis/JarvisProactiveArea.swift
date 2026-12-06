@@ -405,6 +405,21 @@ struct JarvisProactiveArea: View {
                 default: EmptyView()
                 }
             }
+            if let outreach = loaded?.background?.lastOutreach,
+               let date = JarvisInsightsDates.parse(outreach.at) {
+                let label: String
+                switch outreach.outcome {
+                case "sent": label = "Sent an update"
+                case "quiet": label = "Chose silence"
+                case "held": label = "Delivery held. \(outreach.reason ?? "The update could not be sent.")"
+                default: label = ""
+                }
+                if !label.isEmpty {
+                    Text("Latest proactive outreach · \(label) · \(dateTime(date))")
+                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                        .accessibilityIdentifier("proactive.lastOutreach")
+                }
+            }
             if let reflection = loaded?.background?.lastReflection,
                let date = JarvisInsightsDates.parse(reflection.at) {
                 Text(String(format: text(reflection.profileChanged ? .lastReflectionChanged : .lastReflection), dateTime(date)))

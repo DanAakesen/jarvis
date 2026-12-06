@@ -3,7 +3,10 @@ import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
 } from '../../proactive/budget.js';
 import { digestWindow, nextDigestAt } from '../../proactive/events/digest.js';
-import type { EventQueueStore } from '../../proactive/events/event-queue.js';
+import {
+  backgroundOutreachDecision, backgroundOutreachReceipt,
+  type BackgroundOutreachDecision, type EventQueueStore,
+} from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
@@ -184,10 +187,16 @@ export function createBrain(options: BrainOptions) {
     return [...looseEnds, ...recall];
   }
 
-  function digestResult(outcome: PiBrainRunResult): string {
-    if (outcome.run.sent.length) return 'digest sent outreach';
+  function digestResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
+    if (outcome.run.sent.length || finalMessageSent) return 'digest sent outreach';
     const attempted = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
     return attempted ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
+  }
+
+  function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
+    if (outcome.run.sent.length > 0 || finalMessageSent) return backgroundOutreachReceipt('sent');
+    if (outcome.run.outreachHeld) return backgroundOutreachReceipt('held', outcome.run.outreachHeld);
+    return backgroundOutreachReceipt('quiet');
   }
 
   type ContinuationBudgetInput = Omit<Parameters<PiBackgroundSlotService['reserve']>[0],
@@ -513,8 +522,9 @@ export function createBrain(options: BrainOptions) {
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
       const decision = digestResult(outcome);
+      const outreach = survivors.some(isDigestChange) ? null : outreachResult(outcome);
       await queue.settle(survivors.map(event => ({
-        id: event.id, outcome: isDigestChange(event) ? decision : `brain wake ${runId.slice(0, 8)}`, batchId: runId,
+        id: event.id, outcome: isDigestChange(event) ? decision : outreach ?? `brain wake ${runId.slice(0, 8)}`, batchId: runId,
       })), at);
     } else {
       const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
@@ -659,13 +669,14 @@ export function createBrain(options: BrainOptions) {
     }, signal);
     const at = now();
     let morningFailure: BrainLogReason | undefined;
+    let morningMessageSent = false;
     if (morningCheckIn && outcome.run.sent.length === 1) {
       // message_dan is refused for the 07:00 slot; keep this guard to prevent accidental double delivery if that changes.
     } else if (morningCheckIn && outcome.run.sent.length > 1) {
       morningFailure = 'morning_delivery_failed';
     } else if (morningCheckIn && outcome.ok) {
       if (outcome.text.trim()) {
-        try { await options.comms.send({ text: outcome.text }, outcome.run, signal); }
+        try { await options.comms.send({ text: outcome.text }, outcome.run, signal); morningMessageSent = true; }
         catch { morningFailure = 'morning_delivery_failed'; }
       } else morningFailure = 'morning_message_missing';
     } else if (morningCheckIn) {
@@ -675,7 +686,7 @@ export function createBrain(options: BrainOptions) {
     const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     if (folded.length) {
       if (outcome.ok) {
-        const decision = digestResult(outcome);
+        const decision = digestResult(outcome, morningMessageSent);
         await queue.settle(folded.map(({ id }) => ({ id, outcome: decision, batchId: claim.run.id })), at);
       } else {
         const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
@@ -706,7 +717,9 @@ export function createBrain(options: BrainOptions) {
       });
     }
     await flushLogs(signal);
-    const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed', succeeded ? null : failedReason, 0, now());
+    const storedOutreach = succeeded && folded.length === 0 ? outreachResult(outcome, morningMessageSent) : null;
+    const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
+      succeeded ? storedOutreach : failedReason, 0, now());
     if (finished && succeeded) await reviewInbox(claim, signal);
     log(succeeded ? 'info' : 'warn', {
       reason: succeeded ? 'scheduled_done' : failedReason,
@@ -785,6 +798,12 @@ export function createBrain(options: BrainOptions) {
     /** The last pass that read the queue since this backend started, or null. */
     get lastTick(): BrainTickRecord | null { return lastTick; },
     lastDigest: () => queue.lastDigest(),
+    async lastOutreach(): Promise<BackgroundOutreachDecision | null> {
+      const [event, run] = await Promise.all([queue.lastOutreach(), options.proactive.runs.latest()]);
+      const scheduled = run?.status === 'done' && run.finishedAt
+        ? backgroundOutreachDecision(new Date(run.finishedAt), run.reason) : null;
+      return !scheduled || event && event.at > scheduled.at ? event : scheduled;
+    },
     /** When the brain looks again, or null when nothing is scheduled. */
     get nextDueAt(): Date | null { return nextWorkAt; },
   };

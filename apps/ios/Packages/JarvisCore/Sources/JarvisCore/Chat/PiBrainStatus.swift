@@ -36,6 +36,12 @@ public struct PiBrainStatus: Codable, Equatable, Sendable {
         public let reason: String?
     }
 
+    public struct OutreachStatus: Codable, Equatable, Sendable {
+        public let at: String
+        public let outcome: String
+        public let reason: String?
+    }
+
     public struct ProfileReflection: Codable, Equatable, Sendable {
         public let at: String
         public let messages: Int
@@ -88,6 +94,7 @@ public struct PiBrainStatus: Codable, Equatable, Sendable {
     public let today: Today
     public let lastWake: LastWake?
     public let lastDigest: DigestDecision?
+    public let lastOutreach: OutreachStatus?
     public let lastReflection: ProfileReflection?
     /// Next queued event or watch check reported by the brain.
     public let nextDueAt: String?
