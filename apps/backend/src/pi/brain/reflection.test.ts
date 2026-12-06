@@ -37,14 +37,13 @@ describe('daily PI profile reflection', () => {
       } as Pick<MemoryStore, 'supportsVectorSearch' | 'save'>,
       embeddingModel: 'fake', generate, now: () => new Date('2026-12-06T21:00:00Z'),
     });
-    expect(await job.pending()).toBe(true);
     await expect(job.run(new AbortController().signal)).resolves.toMatchObject({
       outcome: 'completed', messages: 2, profileChanged: true, memoriesSaved: 1, cursorMessageId: '4',
     });
     expect(writes).toEqual([{ content: 'Dan lives in Copenhagen and usually runs before work.', sourceMessageIds: ['3', '4'] }]);
     expect(saved[0]).toMatchObject({ source: { kind: 'conversation', messageId: '3' } });
     expect(await cursor.read()).toBe('4');
-    expect(await job.pending()).toBe(false);
+    expect(await cursor.lastReview()).toMatchObject({ messages: 2, profileChanged: true, memoriesSaved: 1 });
     expect(generate).toHaveBeenCalledOnce();
   });
 

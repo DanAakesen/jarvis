@@ -2,6 +2,10 @@ CREATE TABLE dbo.profile_reflection_cursor (
   owner_object_id uniqueidentifier NOT NULL CONSTRAINT PK_profile_reflection_cursor PRIMARY KEY,
   last_message_id bigint NOT NULL CONSTRAINT DF_profile_reflection_cursor_message DEFAULT 0,
   updated_at datetime2(7) NOT NULL CONSTRAINT DF_profile_reflection_cursor_updated DEFAULT SYSUTCDATETIME(),
+  reviewed_at datetime2(7) NULL,
+  reviewed_messages int NOT NULL CONSTRAINT DF_profile_reflection_reviewed_messages DEFAULT 0,
+  profile_changed bit NOT NULL CONSTRAINT DF_profile_reflection_profile_changed DEFAULT 0,
+  memories_saved int NOT NULL CONSTRAINT DF_profile_reflection_memories_saved DEFAULT 0,
   CONSTRAINT CK_profile_reflection_cursor_message CHECK (last_message_id >= 0)
 );
 

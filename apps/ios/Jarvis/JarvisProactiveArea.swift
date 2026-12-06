@@ -391,6 +391,13 @@ struct JarvisProactiveArea: View {
                 default: EmptyView()
                 }
             }
+            if let reflection = loaded?.background?.lastReflection,
+               let date = JarvisInsightsDates.parse(reflection.at) {
+                Text(String(format: text(reflection.profileChanged ? .lastReflectionChanged : .lastReflection), dateTime(date)))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("proactive.lastReflection")
+            }
             if let loaded, case .quietHours = JarvisProactiveLogic.statusLine(loaded) {
                 JarvisInsightsBadge(title: text(.proactiveQuietBanner), systemImage: "moon.zzz")
                     .accessibilityIdentifier("proactive.quiet")

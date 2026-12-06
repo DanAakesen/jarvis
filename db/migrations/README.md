@@ -181,4 +181,4 @@ Roll back the dependent backend before running it.
 
 `0122_freeform_memory_categories.sql` widens Personal Memory category labels from the original four values to bounded free-form text. It preserves current and historical rows. Its down batch refuses to revert while any free-form category remains.
 
-`0123_profile_reflection.sql` stores the durable last-processed Dan message ID for daily profile reflection and links each profile revision to all contributing Dan messages. The reverse migration refuses to discard an advanced cursor or populated source links.
+`0123_profile_reflection.sql` stores the durable last-processed Dan message ID and latest completed review for daily profile reflection. It links each profile revision to all contributing Dan messages. The reverse migration refuses to discard an advanced cursor or populated source links.

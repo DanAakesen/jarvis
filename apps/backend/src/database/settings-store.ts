@@ -78,6 +78,9 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
               .query<{ value: string }>(`SELECT value FROM dbo.settings WITH (UPDLOCK,HOLDLOCK) WHERE scope=@scope AND [key]=@key;`);
             const before = existing.recordset[0] ? JSON.parse(existing.recordset[0].value) as string : '';
             const after = JSON.parse(value) as string;
+            if (profileChange.expectedText !== undefined && before !== profileChange.expectedText) {
+              throw new Error('The profile changed while reflection was running');
+            }
             if (before !== after) {
               const next = await transaction.request().input('field', sql.NVarChar(24), profileField)
                 .query<{ revision: number }>(`SELECT ISNULL(MAX(revision),0)+1 AS revision FROM dbo.profile_history WITH (UPDLOCK,HOLDLOCK) WHERE field=@field;`);

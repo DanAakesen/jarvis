@@ -27,7 +27,7 @@ export interface ProfileReflectionOptions {
   readonly cursor: ProfileReflectionCursorStore;
   readonly profile: {
     read(): Promise<string>;
-    write(content: string, sourceMessageIds: readonly string[]): Promise<void>;
+    write(content: string, sourceMessageIds: readonly string[], previousContent: string): Promise<void>;
   };
   readonly memory: Pick<MemoryStore, 'supportsVectorSearch' | 'save'>;
   readonly embedder?: MemoryEmbedder | undefined;
@@ -97,11 +97,6 @@ function reflectionPrompt(profile: string, messages: readonly ReflectionMessage[
 }
 
 export function createProfileReflectionJob(options: ProfileReflectionOptions) {
-  async function pending(): Promise<boolean> {
-    const cursor = await options.cursor.read();
-    return safeReflectionMessages(await options.messages.readAfter(cursor, REFLECTION_MESSAGE_BATCH)).length > 0;
-  }
-
   async function run(signal: AbortSignal): Promise<ProfileReflectionResult> {
     const cursor = await options.cursor.read();
     const scanned = await options.messages.readAfter(cursor, REFLECTION_MESSAGE_BATCH);
@@ -122,19 +117,21 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
       throw new Error('reflection_memory_source_invalid');
     }
 
+    if (proposal.memories?.some(({ content }) => hasCredentialMarker(content) || hasSensitiveMarker(content))) {
+      throw new Error('reflection_sensitive_memory_refused');
+    }
+
     let profileChanged = false;
     if (proposal.aboutMe && proposal.aboutMe.content !== currentProfile) {
       if (!proposal.aboutMe.content.trim() && currentProfile.trim()) throw new Error('reflection_empty_profile_refused');
       if (hasCredentialMarker(proposal.aboutMe.content)) throw new Error('reflection_profile_credential_refused');
-      await options.profile.write(proposal.aboutMe.content, proposal.aboutMe.sourceMessageIds);
+      signal.throwIfAborted();
+      await options.profile.write(proposal.aboutMe.content, proposal.aboutMe.sourceMessageIds, currentProfile);
       profileChanged = true;
     }
 
     let memoriesSaved = 0;
     for (const candidate of proposal.memories ?? []) {
-      if (hasCredentialMarker(candidate.content) || hasSensitiveMarker(candidate.content)) {
-        throw new Error('reflection_sensitive_memory_refused');
-      }
       const currentEmbedder = options.embedder;
       const embedded: { readonly embedding: readonly number[] | null; readonly inputTokens?: number } = options.memory.supportsVectorSearch() && currentEmbedder
         ? currentEmbedder.embedWithUsage
@@ -144,7 +141,7 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
       if (embedded.inputTokens !== undefined) {
         await options.recordEmbeddingUsage?.(embedded.inputTokens, currentEmbedder!.model ?? options.embeddingModel).catch(() => undefined);
       }
-      await options.memory.save({
+      const saved = await options.memory.save({
         category: candidate.category as MemoryCategory,
         key: candidate.key.trim(),
         content: candidate.content.trim(),
@@ -152,14 +149,13 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
         embedding: embedded.embedding,
         embeddingModel: embedded.embedding ? currentEmbedder?.model ?? options.embeddingModel : null,
       }, signal);
-      memoriesSaved += 1;
+      if (saved.changed) memoriesSaved += 1;
     }
     const last = scanned.at(-1)!;
-    await options.cursor.advance(last.id, options.now());
-    return {
-      outcome: 'completed', messages: messages.length, profileChanged, memoriesSaved, cursorMessageId: last.id,
-    };
+    const summary = { messages: messages.length, profileChanged, memoriesSaved };
+    await options.cursor.advance(last.id, options.now(), summary);
+    return { outcome: 'completed', ...summary, cursorMessageId: last.id };
   }
 
-  return { pending, run };
+  return { run };
 }

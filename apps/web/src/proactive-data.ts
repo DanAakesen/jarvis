@@ -84,6 +84,7 @@ export interface PiBackgroundStatus {
     costDkk: number; outcome: string;
   };
   lastDigest?: { at: string; outcome: string; reason?: string } | null;
+  lastReflection?: { at: string; messages: number; profileChanged: boolean; memoriesSaved: number } | null;
   logPending: number;
   slots: {
     used: number; allowed: number; remaining: number; lastAt: string | null; nextAllowedAt: string | null; quiet: boolean;
@@ -197,6 +198,9 @@ export function isBackgroundStatus(value: unknown): value is PiBackgroundStatus 
     Number.isSafeInteger(value.today.messages) && Number.isSafeInteger(value.today.usedTurns) &&
     Number.isSafeInteger(value.today.allowedTurns) &&
     (value.lastWake === null || isRecord(value.lastWake) && isDate(value.lastWake.at)) &&
+    (value.lastReflection == null || isRecord(value.lastReflection) && isDate(value.lastReflection.at) &&
+      typeof value.lastReflection.profileChanged === 'boolean' &&
+      Number.isSafeInteger(value.lastReflection.messages) && Number.isSafeInteger(value.lastReflection.memoriesSaved)) &&
     Number.isSafeInteger(value.logPending) &&
     Number.isSafeInteger(slots.used) && Number.isSafeInteger(slots.allowed) &&
     Number.isSafeInteger(slots.remaining) && (slots.lastAt === null || isDate(slots.lastAt)) &&

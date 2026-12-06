@@ -1,3 +1,4 @@
+import type { ProfileReflectionStatus } from '../../database/profile-reflection-store.js';
 import { budgetState, effectiveProactiveBudget, type BudgetState } from '../../proactive/budget.js';
 import type { DigestDecision, DigestOutcome } from '../../proactive/events/event-queue.js';
 import type { ProactiveStore } from '../../proactive/store.js';
@@ -27,6 +28,7 @@ export interface BrainStatus {
    */
   readonly lastTick: null | { readonly at: string; readonly outcome: BrainTickOutcome };
   readonly lastDigest: null | { readonly at: string; readonly outcome: DigestOutcome; readonly reason?: string };
+  readonly lastReflection: null | (Omit<ProfileReflectionStatus, 'at'> & { readonly at: string });
   readonly nextDueAt: string | null;
   /** Decision-log entries not yet in the vault; retried on every tick. */
   readonly logPending: number;
@@ -62,6 +64,7 @@ export function createBrainControl(options: {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'>;
   readonly now: () => Date;
   readonly situation: PiSituationService;
+  readonly lastReflection?: () => Promise<ProfileReflectionStatus | null>;
   /** Present once the brain is wired; its wake is called when the owner turns the switch on. */
   readonly brain: () => {
     wake(): void;
@@ -76,7 +79,7 @@ export function createBrainControl(options: {
     const now = options.now();
     const brain = options.brain();
     const dayStart = copenhagenDayStart(now);
-    const [state, settings, spent, month, ledgerToday, last, today, situation, slots, digest] = await Promise.all([
+    const [state, settings, spent, month, ledgerToday, last, today, situation, slots, digest, reflection] = await Promise.all([
       options.store.readBrainSwitch(options.owner, signal),
       options.proactive.settings.read(),
       options.proactive.spend.monthTotal(monthKey(now)),
@@ -91,6 +94,7 @@ export function createBrainControl(options: {
         queue: { pending: 0, leased: 0, retrying: 0 },
       } as const),
       brain?.lastDigest?.() ?? Promise.resolve(null),
+      options.lastReflection?.().catch(() => null) ?? Promise.resolve(null),
     ]);
     return {
       available: brain !== undefined, enabled: state.enabled, updatedAt: state.updatedAt?.toISOString() ?? null, paused: settings.paused,
@@ -110,6 +114,7 @@ export function createBrainControl(options: {
       } : null,
       lastTick: brain?.lastTick ? { at: brain.lastTick.at.toISOString(), outcome: brain.lastTick.outcome } : null,
       lastDigest: digest ? { ...digest, at: digest.at.toISOString() } : null,
+      lastReflection: reflection ? { ...reflection, at: reflection.at.toISOString() } : null,
       nextDueAt: brain?.nextDueAt?.toISOString() ?? null,
       logPending: brain?.pendingLogs ?? 0,
       slots,

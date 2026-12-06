@@ -15,6 +15,7 @@ import { loadDatabaseConfig } from './database/config.js';
 import { createDatabase, registerDatabase } from './database/lifecycle.js';
 import { createToolCallStore } from './database/tool-call-store.js';
 import { createSettingsStore } from './database/settings-store.js';
+import { createProfileReflectionCursorStore } from './database/profile-reflection-store.js';
 import { createProjectStore } from './database/project-store.js';
 import { createReleaseViewStore } from './database/release-view-store.js';
 import { createConversationStore } from './database/conversation-store.js';
@@ -110,7 +111,7 @@ import { createMemoryModule } from './core/memory.js';
 import { createFoundryMemoryEmbedder, MEMORY_EMBEDDING_DIMENSIONS } from './core/memory-embeddings.js';
 import type { MemoryEmbedder } from './core/memory-embeddings.js';
 import { checkAgentContract } from './core/agent-contract.js';
-import { buildAgentSettingsPayload, readSettings } from './core/settings.js';
+import { buildAgentSettingsPayload, publishSettingsChanged, readSettings } from './core/settings.js';
 import { createGitHubVaultClient, VAULT_REPOSITORY } from './vault/github-client.js';
 import { createVaultModule } from './vault/index.js';
 import { createInboxModule } from './inbox/module.js';
@@ -129,7 +130,9 @@ import { createPiActivationService } from './pi/activation.js';
 import { createPiSituationService } from './pi/situation.js';
 import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
-import { createBrain, type Brain } from './pi/brain/runner.js';
+import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js';
+import { createProfileReflectionJob } from './pi/brain/reflection.js';
+import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
 import { createXPostStore } from './database/x-post-store.js';
@@ -148,7 +151,8 @@ import { createMissedCaptureAudit } from './inbox/audit.js';
 import { NUDGE_STYLE_KEY } from './inbox/ops.js';
 import { createInboxOpsStore } from './database/inbox-ops-store.js';
 import { estimateCost } from './proactive/budget.js';
-import { dayKey } from './proactive/time.js';
+import { dayKey, monthKey } from './proactive/time.js';
+import { proactiveSettingsRevision } from './proactive/preferences.js';
 import { createInboxCapture } from './inbox/capture.js';
 import type { FoundryModelUsage } from './core/usage.js';
 import { createInboxNudgePass } from './inbox/nudge.js';
@@ -307,6 +311,7 @@ try {
   const usageStore = database ? createUsageStore(database.pool) : undefined;
   const memoryStore = database ? createMemoryStore(database.pool) : undefined;
   const settingsStore = database ? createSettingsStore(database.pool) : undefined;
+  const reflectionCursor = database ? createProfileReflectionCursorStore(database.pool, config.auth.ownerObjectId) : undefined;
   const htmlArtifactStore = database ? new HtmlArtifactStore(database.pool) : undefined;
   const workspaceHtmlArtifactStore = database ? new WorkspaceHtmlArtifactStore(database.pool) : undefined;
   const workspaceItemsStore = database ? new WorkspaceItemsStore(database.pool) : undefined;
@@ -1262,6 +1267,7 @@ try {
       store: piStore,
       proactive: proactiveStore,
       situation: piSituationService,
+      ...(reflectionCursor ? { lastReflection: reflectionCursor.lastReview } : {}),
       now: () => new Date(),
       brain: () => brainHandle,
     })
@@ -1794,6 +1800,95 @@ try {
       });
     })()
     : undefined;
+  const readReflectionMessages = conversationStore?.readDanMessagesAfter;
+  const recordReflectionUsage = usageStore?.recordFoundryUsage;
+  const runReflection: BrainOptions['runReflection'] = config.proactiveEnabled && database && proactiveStore &&
+    settingsStore && memoryStore && reflectionCursor && approvalEndpoint && credential && readReflectionMessages && recordReflectionUsage
+    ? async ({ at, settings, slots, signal }) => {
+      const jobSignal = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+      const runId = randomUUID();
+      const usage: FoundryModelUsage[] = [];
+      let admitted = false;
+      let attempted = false;
+      let deferred = false;
+      const noAdmission = new Error('Reflection did not receive a background slot');
+      const recordUsage = async (item: FoundryModelUsage) => {
+        usage.push(item);
+        await recordReflectionUsage(item);
+      };
+      try {
+        const job = createProfileReflectionJob({
+          messages: { readAfter: readReflectionMessages },
+          cursor: reflectionCursor,
+          profile: {
+            read: async () => (await readSettings(settingsStore)).aboutMe.text,
+            write: async (content, sourceMessageIds, previousContent) => {
+              await settingsStore.write({ aboutMe: { text: content } }, undefined, undefined, {
+                changedBy: 'reflection', sourceMessageIds, expectedText: previousContent,
+              });
+              publishSettingsChanged(app);
+            },
+          },
+          memory: memoryStore,
+          embedder: await getMemoryEmbedder(),
+          embeddingModel: config.foundryMemoryEmbeddingDeploymentName ?? 'text-embedding-3-small',
+          recordEmbeddingUsage: (inputTokens, model) => recordUsage({
+            role: 'embeddings', inputTokens, outputTokens: 0, model, eventId: randomUUID(),
+          }),
+          now: () => new Date(),
+          generate: async (prompt, requestSignal) => {
+            const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
+            if (!selected) throw new Error('The reflection model is unavailable');
+            const reservation = await slots.reserve({
+              runId, eventCount: 0, activationType: 'scheduled', satisfiedSlot: null,
+              // The same SQL-backed activation-window dedupe keeps this job once daily across restarts.
+              digestWindow: dayKey(at) + 'T21:00',
+              policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+            });
+            if (!reservation.allowed) {
+              deferred = reservation.reason === 'spaced' || reservation.reason === 'policy_changed';
+              if (reservation.reason !== 'digest_reserved') logger.info({ reason: reservation.reason }, 'pi.reflection.held');
+              throw noAdmission;
+            }
+            admitted = true;
+            const complete = createFoundryJsonCompletion({
+              endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
+              getToken: async (scope, abortSignal) => {
+                const token = await credential.getToken(scope, { abortSignal });
+                if (!token) throw new Error('Reflection identity unavailable');
+                return token.token;
+              },
+              selectModel: async () => ({ ...selected, maxCompletionTokens: 3072 }),
+              recordUsage,
+              fetcher: (input, init) => { attempted = true; return fetch(input, init); },
+            });
+            const result = await complete({ system: 'Return the requested reflection JSON. No tools are available.', user: prompt }, requestSignal);
+            if (!result) throw new Error('Reflection returned no usable proposal');
+            return result;
+          },
+        });
+        const result = await job.run(jobSignal);
+        if (result.outcome === 'idle') return 'idle';
+        logger.info({ messages: result.messages, profileChanged: result.profileChanged,
+          memoriesSaved: result.memoriesSaved }, 'pi.reflection.completed');
+        return 'done';
+      } catch (error) {
+        if (error === noAdmission) return deferred ? 'deferred' : 'idle';
+        logger.warn({ reason: 'reflection_failed' }, 'pi.reflection.failed');
+        return 'failed';
+      } finally {
+        if (admitted) {
+          const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
+            usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens).estimatedDkk, 0);
+          await proactiveStore.spend.record({
+            runId, month: monthKey(at), inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
+            outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
+            estimatedDkk, createdAt: new Date(),
+          }).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));
+        }
+      }
+    }
+    : undefined;
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
   if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && database) {
     const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
@@ -1887,6 +1982,7 @@ try {
       brain: (queue, afterScheduledWake) => {
         brainHandle = createBrain({
           afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
+          ...(runReflection ? { runReflection } : {}),
           readWakeSources: (context) => readWakeSources(piSources, context, vaultClient),
           ...(config.inboxEnabled && inboxIndex ? { readDigestLooseEnds: signal => readDigestLooseEnds(inboxIndex, signal) } : {}),
           ...(piRecall ? { readDigestRecall: async (events, signal) => {
