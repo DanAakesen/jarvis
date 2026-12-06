@@ -15,6 +15,7 @@ struct JarvisComponentGallery: View {
     @State private var galleryShowsAll = false
     @State private var gallerySetting = true
     @State private var galleryDisclosureExpanded = false
+    @State private var themeProfile = JarvisThemeProfile()
     #if targetEnvironment(simulator)
     @State private var showingWidgets = false
     #endif
@@ -41,6 +42,7 @@ struct JarvisComponentGallery: View {
                 sections: { sections }
             )
         }
+        .environment(\.jarvisThemeProfile, themeProfile)
         .environmentObject(JarvisNavigationModel())
         #if targetEnvironment(simulator)
         .sheet(isPresented: $showingWidgets) { JarvisWidgetLayoutGallery() }
@@ -161,6 +163,31 @@ struct JarvisComponentGallery: View {
                     }
                     JarvisTileButton(title: "Quick action", subtitle: "Supporting detail",
                                      systemImage: "bolt", identifier: "gallery.tile") {}
+                }
+            }
+            JarvisPageHeroCard(title: "Theme profile extremes") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Button("Compact · square · still") {
+                            themeProfile = .init(density: .compact, radius: 0, motionScale: 0)
+                        }
+                        .accessibilityIdentifier("gallery.themeProfile.compact")
+                        Button("Spacious · round · full motion") {
+                            themeProfile = .init(density: .spacious, radius: 24, motionScale: 2)
+                        }
+                        .accessibilityIdentifier("gallery.themeProfile.spacious")
+                    }
+                    Button("Reset profile") { themeProfile = .init() }
+                        .accessibilityIdentifier("gallery.themeProfile.reset")
+                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
+                        Text("Sample surface").font(.headline)
+                        Text("Spacing, surface radius and optional motion follow the selected profile.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        JarvisStatusPill(title: "Profile preview", systemImage: "slider.horizontal.3",
+                                         identifier: "gallery.themeProfile.status")
+                    }
+                    .jarvisPadding(.all, .medium)
+                    .jarvisDashboardSurface()
                 }
             }
             JarvisPageHeroCard(title: "Menus, settings and disclosure") {

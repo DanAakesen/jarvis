@@ -15,11 +15,13 @@ seeded tests, visible-component gallery inventory and baseline captures implemen
 `JarvisDesignTokens` and 17 `JarvisPageHeaderMetrics` expressions. U0 awaits exact-head CI and macOS app compilation.
 U1's pure-data theme vocabulary, SwiftUI adapter, profile resolver and baseline tests are implemented locally. Fifty-four
 dead token declarations are removed; 23 iPhone files use shared page/header metrics. U2 spacing roles now cover common
-padding and stack gaps across the app, with profile density consumed by migrated call sites. U3 profile radius and
-motion are consumed by shared surface, control, loading and selection components; OS Reduce Motion takes precedence.
-App-root profile injection is owned separately and remains pending. U0 awaits exact-head CI and macOS app compilation.
-U4's full legacy inventory and golden comparison, U5's platform-specific surfaces, and U6/U7 are not complete; keep
-related controls hidden until their consumers are wired and device/leak checks are available.
+padding and stack gaps across the app, with profile density consumed by migrated call sites and Home Screen widget
+insets/list rows. U3 profile radius and motion reach shared surface, control, loading and selection components; OS
+Reduce Motion takes precedence. U5 now has an App Group profile provider, WidgetKit/Watch profile relay and limited
+native consumer support: Watch cards/orb, Live Activity internals and widget density. The owner Appearance editor/root
+wiring is owned separately. U0 awaits exact-head CI and macOS app compilation. U4's full legacy inventory and golden
+comparison, broad remaining screen migration, and U6/U7 are not complete; keep unrelated settings hidden until their
+consumers are wired and device/leak checks are available.
 
 These are priority ranks, not the historical phase IDs. Dan's daily core, in order: **1. Jarvis project** (issues, PRs, workers, releases), **2. Notes**, **3. Tasks**, **4. Workouts**, **5. Nutrition** when logging food (kcal logged and left today, protein still needed), **6. Banking** later (see F).
 

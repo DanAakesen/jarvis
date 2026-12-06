@@ -618,6 +618,7 @@ struct JarvisEditableRow<Content: View>: View {
 
 /// A horizontally browsable action tile. Surface and geometry belong to the control layer.
 struct JarvisContentTileButton<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     let identifier: String
     let width: CGFloat
     let action: () -> Void
@@ -628,7 +629,7 @@ struct JarvisContentTileButton<Content: View>: View {
             content()
                 .frame(width: width, alignment: .leading)
                 .padding(JarvisDesignTokens.labelledHorizontalPadding)
-                .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+                .jarvisGlassSurface(cornerRadius: theme.radius.surface)
                 .foregroundStyle(.primary)
         }
         .buttonStyle(.plain)
@@ -676,10 +677,10 @@ struct JarvisTileButton: View {
             .padding(.leading, theme.spacing.listRowVertical)
             .padding(.trailing, theme.spacing.medium)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
         }
         .buttonStyle(.plain)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+        .jarvisGlassSurface(cornerRadius: theme.radius.surface)
         .accessibilityLabel(subtitle.map { "\(title). \($0)" } ?? title)
         .accessibilityIdentifier(identifier)
     }

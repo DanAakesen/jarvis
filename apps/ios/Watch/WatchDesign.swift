@@ -66,10 +66,12 @@ struct WatchEdgeFade: View {
     }
 }
 struct WatchSurface: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
     var radius: CGFloat = WatchStyle.cardRadius
     func body(content: Content) -> some View {
         content.background {
-            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: radius, style: .continuous),
+            let scaledRadius = radius * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface
+            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: scaledRadius, style: .continuous),
                                   style: .card, tint: WatchStyle.surface,
                                   solid: WatchStyle.surface)
         }
@@ -80,9 +82,10 @@ struct WatchSurface: ViewModifier {
 struct WatchOrb: View {
     var activity: JarvisOrbActivity = .calm
     var isAnimated = false
+    @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        JarvisLatticeOrbView(activity: activity, isStatic: !isAnimated)
+        JarvisLatticeOrbView(activity: activity, isStatic: !isAnimated || theme.motion.scale == 0)
             .aspectRatio(1, contentMode: .fit)
             .clipShape(Circle())
             .accessibilityHidden(true)

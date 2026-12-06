@@ -357,7 +357,7 @@ struct JarvisNotesGraphView: View {
             .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.vertical, .small)
         }
-        .jarvisRowSurface(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius))
+        .jarvisRoundedRowSurface()
         .accessibilityElement(children: .combine)
         .accessibilityHint(copy.openNote)
         .accessibilityIdentifier("notes.graph.selection")

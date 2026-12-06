@@ -26,6 +26,16 @@ class ComponentGalleryTests(unittest.TestCase):
         missing = [name for name in VISIBLE_COMPONENTS if name not in source]
         self.assertEqual(missing, [], f"Missing from JarvisComponentGallery: {', '.join(missing)}")
 
+    def test_gallery_exposes_profile_extremes_and_reset(self):
+        source = GALLERY.read_text(encoding="utf-8")
+        for identifier in (
+            "gallery.themeProfile.compact",
+            "gallery.themeProfile.spacious",
+            "gallery.themeProfile.reset",
+        ):
+            with self.subTest(identifier=identifier):
+                self.assertIn(identifier, source)
+
 
 if __name__ == "__main__":
     unittest.main()

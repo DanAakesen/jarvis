@@ -2,6 +2,7 @@ import JarvisCore
 import SwiftUI
 
 struct FactoryTaskActivitySurface: View {
+    @Environment(\.jarvisTheme) private var theme
     let factoryTitle: String
     let state: String
     let activity: String?
@@ -16,13 +17,13 @@ struct FactoryTaskActivitySurface: View {
     private var isRunning: Bool { phase == nil || phase == "running" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            HStack(spacing: theme.spacing.medium) {
                 Image(systemName: "chevron.left.forwardslash.chevron.right")
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(accent)
                     .frame(width: 42, height: 42)
-                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                    .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: theme.radius.surface / 2))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(factoryTitle)
@@ -42,7 +43,7 @@ struct FactoryTaskActivitySurface: View {
                             .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: theme.spacing.xSmall)
                 if isRunning, let startedAt {
                     Text(startedAt, style: .timer)
                         .font(.system(.title3, design: .rounded, weight: .semibold))
@@ -68,7 +69,7 @@ struct FactoryTaskActivitySurface: View {
                         )
             }
         }
-        .padding(16)
+        .padding(theme.spacing.large)
     }
 }
 

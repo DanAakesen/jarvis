@@ -179,6 +179,19 @@ extension View {
     func jarvisRowSurface<S: Shape>(_ shape: S) -> some View {
         clipShape(shape).jarvisGlassSurface(in: shape)
     }
+
+    func jarvisRoundedRowSurface() -> some View {
+        modifier(JarvisRoundedRowSurface())
+    }
+}
+
+private struct JarvisRoundedRowSurface: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous)
+        content.clipShape(shape).jarvisGlassSurface(in: shape)
+    }
 }
 
 struct JarvisRowGroup<Content: View>: View {
