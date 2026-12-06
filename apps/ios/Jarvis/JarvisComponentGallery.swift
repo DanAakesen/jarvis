@@ -7,6 +7,9 @@ import SwiftUI
 /// It has no user-facing entry: it opens only in debug and UI-test builds, with `--component-gallery`, so reviewers
 /// can compare the screenshot against the design board. Release builds do not compile it.
 struct JarvisComponentGallery: View {
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.dynamicTypeSize) private var systemDynamicTypeSize
     @State private var galleryTab = "Notes"
     @State private var sectionActionCount = 0
     @State private var searchText = "notes"
@@ -16,6 +19,9 @@ struct JarvisComponentGallery: View {
     @State private var gallerySetting = true
     @State private var galleryDisclosureExpanded = false
     @State private var themeProfile = JarvisComponentGallery.launchThemeProfile
+    @State private var previewColorScheme: ColorScheme? = JarvisComponentGallery.launchColorScheme
+    @State private var previewReduceTransparency: Bool? = JarvisComponentGallery.launchReduceTransparency
+    @State private var previewDynamicTypeSize: DynamicTypeSize? = JarvisComponentGallery.launchDynamicTypeSize
     #if targetEnvironment(simulator)
     @State private var showingWidgets = false
     #endif
@@ -26,6 +32,21 @@ struct JarvisComponentGallery: View {
         case "--theme-profile=spacious": .init(density: .spacious, radius: 24, motionScale: 2)
         default: .init()
         }
+    }
+
+    private static var launchColorScheme: ColorScheme? {
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--gallery-appearance=light") { return .light }
+        if arguments.contains("--gallery-appearance=dark") { return .dark }
+        return nil
+    }
+
+    private static var launchReduceTransparency: Bool? {
+        ProcessInfo.processInfo.arguments.contains("--gallery-reduce-transparency") ? true : nil
+    }
+
+    private static var launchDynamicTypeSize: DynamicTypeSize? {
+        ProcessInfo.processInfo.arguments.contains("--gallery-accessibility-size") ? .accessibility2 : nil
     }
 
     var body: some View {
@@ -50,6 +71,9 @@ struct JarvisComponentGallery: View {
                 sections: { sections }
             )
         }
+        .environment(\.colorScheme, previewColorScheme ?? systemColorScheme)
+        .environment(\.accessibilityReduceTransparency, previewReduceTransparency ?? systemReduceTransparency)
+        .environment(\.dynamicTypeSize, previewDynamicTypeSize ?? systemDynamicTypeSize)
         .environment(\.jarvisThemeProfile, themeProfile)
         .environmentObject(JarvisNavigationModel())
         #if targetEnvironment(simulator)
@@ -196,6 +220,21 @@ struct JarvisComponentGallery: View {
                     }
                     .jarvisPadding(.all, .medium)
                     .jarvisDashboardSurface()
+                    HStack {
+                        Button("Light preview") { previewColorScheme = .light }
+                        Button("Dark preview") { previewColorScheme = .dark }
+                        Button("System") { previewColorScheme = nil }
+                    }
+                    Toggle("Reduce transparency preview", isOn: Binding(
+                        get: { previewReduceTransparency ?? systemReduceTransparency },
+                        set: { previewReduceTransparency = $0 }
+                    ))
+                    .accessibilityIdentifier("gallery.accessibility.reduceTransparency")
+                    Toggle("Accessibility text preview", isOn: Binding(
+                        get: { (previewDynamicTypeSize ?? systemDynamicTypeSize).isAccessibilitySize },
+                        set: { previewDynamicTypeSize = $0 ? .accessibility2 : .large }
+                    ))
+                    .accessibilityIdentifier("gallery.accessibility.largeText")
                 }
             }
             JarvisPageHeroCard(title: "Menus, settings and disclosure") {

@@ -169,6 +169,13 @@ jobs:
           xcrun simctl launch --terminate-running-process "$PHONE_ID" \
             com.danaakesen.jarvis --component-gallery --theme-profile=spacious
           sleep 3; shot orb-gallery-spacious
+          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
+            com.danaakesen.jarvis --component-gallery --gallery-appearance=light \
+            --gallery-reduce-transparency --gallery-accessibility-size
+          sleep 3; shot orb-gallery-light-reduce-transparency-accessibility
+          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
+            com.danaakesen.jarvis --component-gallery --gallery-appearance=dark
+          sleep 3; shot orb-gallery-dark
 
       - name: Capture Home widget layouts
         if: ${{ !cancelled() }}

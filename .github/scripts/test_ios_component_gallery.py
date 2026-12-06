@@ -37,6 +37,10 @@ class ComponentGalleryTests(unittest.TestCase):
                 self.assertIn(identifier, source)
         self.assertIn("--theme-profile=compact", source)
         self.assertIn("--theme-profile=spacious", source)
+        self.assertIn("--gallery-appearance=light", source)
+        self.assertIn("--gallery-appearance=dark", source)
+        self.assertIn("--gallery-reduce-transparency", source)
+        self.assertIn("--gallery-accessibility-size", source)
 
 
 if __name__ == "__main__":
