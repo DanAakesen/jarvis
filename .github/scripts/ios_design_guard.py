@@ -22,7 +22,7 @@ RULES = {
     "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
     "sheetChrome": re.compile(r"\.presentation(?:Detents|DragIndicator|Background)\s*(?:\(|\{)"),
     "unavailableState": re.compile(r"\bContentUnavailableView\s*\("),
-    "rawLoadingIndicator": re.compile(r"\bProgressView\s*\(\s*(?!value\s*:)"),
+    "rawLoadingIndicator": re.compile(r"\bProgressView\s*\((?!\s*value\s*:)"),
     "literalTextTone": re.compile(r"\.foregroundStyle\s*\(\s*\.(?:primary|secondary|tertiary)\s*\)"),
     "hapticCall": re.compile(r"\.sensoryFeedback\s*\("),
     "animationModifier": re.compile(r"(?m)^\s*\.animation\s*\("),
