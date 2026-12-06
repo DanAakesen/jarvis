@@ -722,7 +722,8 @@ describe('real SQL Server migration contract', () => {
         const continuedBatch = await pool.request()
           .input('owner', sql.UniqueIdentifier, continuationOwner)
           .query<{ id: string; reserved_dkk: number; actual_dkk: number | null }>(`
-            SELECT id, reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+            SELECT LOWER(CONVERT(char(36), id)) AS id, reserved_dkk, actual_dkk
+            FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
         expect(continuedBatch.recordset).toMatchObject([{ id: continuationRun, reserved_dkk: 1, actual_dkk: null }]);
         continuationAt = new Date(continuationAt.getTime() + 1_000);
         await expect(continuationSlots.reserve({
