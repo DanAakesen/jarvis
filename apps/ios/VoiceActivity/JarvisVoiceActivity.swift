@@ -20,6 +20,7 @@ struct JarvisVoiceActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: VoiceActivityAttributes.self) { context in
             VoiceActivityPresentation(attributes: context.attributes, state: context.state)
+                .jarvisSharedThemeProfile()
                 .activityBackgroundTint(Color.black.opacity(0.86))
                 .activitySystemActionForegroundColor(context.state.appearance.primaryDarkColor)
         } dynamicIsland: { context in
@@ -118,7 +119,6 @@ private struct VoiceActivityPresentation: View {
         } else {
             VoiceLockScreenView(attributes: attributes, state: state)
         }
-        .jarvisSharedThemeProfile()
     }
 }
 
