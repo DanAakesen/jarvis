@@ -991,7 +991,7 @@ private struct FactoryTimelineRow: View {
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             DisclosureGroup(isExpanded: $expanded) {
                 Text(verbatim: entry.text)
                     .textSelection(.enabled)
@@ -1032,7 +1032,7 @@ private struct FactoryTimelineRow: View {
                     .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
-        .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+        .jarvisPadding(.vertical, .small)
     }
 
     private func timestamp(_ value: String) -> String {
@@ -1051,7 +1051,7 @@ private struct FactoryUsageRow: View {
     let language: JarvisAppLanguage
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .small) {
             HStack {
                 Text(sourceName)
                 Spacer()
@@ -1072,7 +1072,7 @@ private struct FactoryUsageRow: View {
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
-        .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+        .jarvisPadding(.vertical, .small)
     }
 
     private var sourceName: String {

@@ -33,10 +33,10 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
 
     var body: some View {
         JarvisPageHeroCard(title: copy.text(.training), accessory: { accessory }) {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
-                HStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .large) {
+                JarvisThemeHStack(spacing: .large) {
                     workoutDonut
-                    VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+                    JarvisThemeVStack(spacing: .medium) {
                         workoutLegend(.gym, title: .gym, tint: JarvisPalette.shared.primaryColor)
                         workoutLegend(.run, title: .run, tint: JarvisPalette.shared.secondaryColor)
                     }
@@ -216,7 +216,7 @@ struct JarvisHealthSessionsSection: View {
     private var copy: JarvisHealthCopy { JarvisHealthCopy(language: language) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             JarvisSectionHeadline(copy.text(.recentSessions))
             JarvisRowGroup {
                 if read.state == .loading {
@@ -278,10 +278,10 @@ struct JarvisHealthSessionsSection: View {
     }
 
     private func sessionLabel(title: String, date: String, row: [String: JSONValue]) -> some View {
-        HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             Image(systemName: sessionSymbol(row["workout_type"]?.stringValue))
                 .foregroundStyle(JarvisPalette.shared.primaryColor)
-                .frame(width: JarvisDesignTokens.healthControlHeight)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .accessibilityHidden(true)
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(title)
@@ -304,7 +304,7 @@ struct JarvisHealthSessionsSection: View {
                     .accessibilityHidden(true)
             }
         }
-        .frame(minHeight: JarvisDesignTokens.healthControlHeight)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -414,9 +414,9 @@ struct JarvisHealthPanel<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             JarvisSectionHeadline(title)
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 content
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -433,7 +433,7 @@ struct JarvisHealthStateLine: View {
     private var copy: JarvisHealthCopy { JarvisHealthCopy(language: language) }
 
     var body: some View {
-        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+        JarvisThemeHStack(spacing: .xSmall) {
             if state == .loading {
                 JarvisLoadingView()
                     .controlSize(.small)

@@ -39,7 +39,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     }
 
     private var inlineWindow: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if hasLead {
                 HStack(alignment: .top) {
                     lead().frame(maxWidth: .infinity, alignment: .leading)
@@ -164,7 +164,7 @@ struct JarvisChatBlockView<Lead: View>: View {
     }
 
     private var unsupported: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(block.summary)
                 .font(.body)
                 .foregroundStyle(JarvisTextTone.primary.style)
@@ -297,13 +297,13 @@ private struct ChatBlockForecastView: View {
     private var locale: Locale { language.locale }
 
     var body: some View {
-        HStack(alignment: .center, spacing: JarvisDesignTokens.contentSpacing) {
+        JarvisThemeHStack(alignment: .center, spacing: .large) {
             Image(systemName: ChatBlockFormatting.symbolName(for: forecast.symbol))
                 .font(.largeTitle)
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 if forecast.hasTemperature {
                     Text(forecast.highLowText(locale: locale))
                         .font(.title.weight(.semibold))
@@ -386,8 +386,8 @@ private struct ChatBlockChartView: View {
     private var locale: Locale { language.locale }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 ForEach(Array(chart.panels.enumerated()), id: \.offset) { index, panel in
                     ChatBlockChartPanelView(
                         panel: panel,
@@ -457,7 +457,7 @@ private struct ChatBlockChartPanelView: View {
     private static let legendSymbols = ["circle.fill", "square.fill", "triangle.fill", "diamond.fill"]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text("\(panel.title) (\(panel.unit))")
                 .font(.subheadline.weight(.semibold))
             if panel.series.count > 1 || panel.series.first?.name != panel.title {
@@ -474,7 +474,7 @@ private struct ChatBlockChartPanelView: View {
     }
 
     private var legend: some View {
-        HStack(spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             ForEach(Array(panel.series.enumerated()), id: \.offset) { index, series in
                 Label(series.name, systemImage: Self.legendSymbols[index % Self.legendSymbols.count])
                     .font(.caption)

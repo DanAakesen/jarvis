@@ -21,9 +21,9 @@ struct JarvisAccessoryToolButton: View {
                 if let glyph { Text(glyph).fontWeight(.semibold) }
                 else { Image(systemName: systemImage) }
             }
-                .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular))
                 .foregroundStyle(Color.primary.opacity(isDisabled ? 0.4 : 1))
-                .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -44,9 +44,9 @@ struct JarvisAccessoryToolMenu<Content: View>: View {
             content()
         } label: {
             Image(systemName: systemImage)
-                .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular))
                 .foregroundStyle(JarvisTextTone.primary.style)
-                .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
         .tint(Color.primary)
@@ -76,7 +76,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                     .foregroundStyle(Color.primary.opacity(isCancelDisabled ? 0.4 : 1))
                     .lineLimit(1)
                     .jarvisPadding(.horizontal, .medium)
-                    .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                    .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -99,7 +99,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                     }
                 }
                 .jarvisPadding(.horizontal, .medium)
-                .frame(minWidth: JarvisDesignTokens.chatMinimumTapTarget, minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -109,8 +109,8 @@ struct JarvisEditorAccessory<Tools: View>: View {
             .accessibilityIdentifier("editor.save")
         }
         .jarvisPadding(.horizontal, .small)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-        .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
+        .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.vertical, .compact)
     }
 }
@@ -134,9 +134,9 @@ struct JarvisInlineBanner<Actions: View>: View {
             }
             HStack(spacing: 8) { actions() }
         }
-        .padding(JarvisDesignTokens.notesSectionSpacing)
+        .jarvisPadding(.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
     }
@@ -272,7 +272,7 @@ struct JarvisTaskRing: View {
         if let action {
             Button(action: action) {
                 glyph
-                    .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                    .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

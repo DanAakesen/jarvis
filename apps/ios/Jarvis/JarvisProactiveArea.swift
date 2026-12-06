@@ -592,7 +592,7 @@ struct JarvisProactiveArea: View {
                         .frame(height: Self.disclosureIndicatorHeight)
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

@@ -121,7 +121,7 @@ extension JarvisNotesArea {
     }
 
     var dock: some View {
-        VStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(spacing: .medium) {
             if isSearching {
                 JarvisSegmentedBar(
                     title: copy.search,
@@ -141,7 +141,7 @@ extension JarvisNotesArea {
                     selection: $selectedTab
                 )
             }
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisSearchField(
                     placeholder: copy.search, text: $searchText, identifier: "notes.search",
                     clearTitle: copy.clearSearch, accessibilityTitle: searchPlaceholderName
@@ -149,8 +149,8 @@ extension JarvisNotesArea {
                 plusMenu
             }
         }
-        .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-        .padding(.vertical, JarvisDesignTokens.notesSectionSpacing)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .medium)
         // Rows scroll under the dock; a fading backdrop keeps their text from colliding with the controls.
         .background(alignment: .bottom) {
             LinearGradient(

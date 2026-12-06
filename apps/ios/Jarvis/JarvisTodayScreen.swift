@@ -91,7 +91,7 @@ struct JarvisTodayScreen: View {
                         .accessibilityIdentifier("today.offline")
                 }
             }
-            .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
+            .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.bottom, .medium)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
@@ -261,7 +261,7 @@ struct JarvisTodayScreen: View {
     private var taskLists: JarvisTodayTaskLists? { model.taskData.value?.lists }
 
     private var agendaControls: some View {
-        HStack(spacing: JarvisDesignTokens.segmentedBarSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             Text("Schedule").font(.headline).accessibilityAddTraits(.isHeader).accessibilityIdentifier("today.section.upcoming")
             Spacer(minLength: 0)
             tabControl
@@ -586,7 +586,7 @@ struct JarvisTodayScreen: View {
             JarvisLoadingView()
             Text(copy(.loading)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .accessibilityElement(children: .combine)
     }
 
@@ -605,7 +605,7 @@ struct JarvisTodayScreen: View {
                 ) { Task { await model.refresh(force: true) } }
             }
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .accessibilityElement(children: .contain)
     }
 
@@ -690,7 +690,7 @@ struct JarvisTodayScreen: View {
                     .font(.footnote)
                     .foregroundStyle(JarvisStatusRole.failure.color)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
+                    .jarvisPadding(.horizontal, .large)
                     .accessibilityIdentifier("today.dictation.error")
             }
             JarvisComposerBar(

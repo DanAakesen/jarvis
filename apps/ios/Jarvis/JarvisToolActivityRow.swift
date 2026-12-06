@@ -139,7 +139,7 @@ struct JarvisToolActivityRow: View {
     var isExpanded: Bool?
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.iconLabelSpacing) {
+        JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .compact) {
             JarvisToolActivityIcon(kind: kind, status: status)
             JarvisToolActivityLabel(title: title, status: status, statusText: statusText)
             if let isExpanded {

@@ -27,7 +27,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
     private var isSaving: Bool { editor?.state == .saving }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             JarvisInsightsCard(title: text(.reviewsTitle)) {
                 JarvisProactiveSettingsRow(client: client, language: language, readOnly: false, onFailure: { _ in })
                 review()
@@ -126,7 +126,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                             }
                         }
                     }
-                        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .accessibilityIdentifier("proactive.edit.source.\(id.rawValue)")
                 } else { pendingValue(text(id.localizationKey)) }
             }
@@ -143,7 +143,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Slider(value: budgetSlider, in: Double(JarvisProactiveLimits.budgetRange.lowerBound)...Double(JarvisProactiveLimits.budgetRange.upperBound), step: 10)
-                    .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                    .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .accessibilityLabel(text(.editorBudget))
                     .accessibilityValue("\(budgetValue)")
                     .accessibilityIdentifier("proactive.edit.budget")
@@ -167,7 +167,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     in: Double(JarvisProactiveLimits.backgroundTurnsRange.lowerBound)...Double(JarvisProactiveLimits.backgroundTurnsRange.upperBound),
                     step: 1
                 )
-                    .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                    .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .accessibilityLabel(text(.editorBackgroundTurns))
                     .accessibilityIdentifier("proactive.edit.backgroundTurns")
             } else { pendingValue(text(.editorBackgroundTurns)) }
@@ -198,7 +198,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     JarvisIconButton(title: text(.editorRemoveFeed), systemImage: "minus.circle",
                         identifier: "proactive.edit.removeFeed.\(index)") { removeFeed(at: index) }
                 }
-                .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .accessibilityElement(children: .combine)
                 .accessibilityAction(named: text(.editorRemoveFeed)) { removeFeed(at: index) }
                 .accessibilityIdentifier("proactive.edit.feed.\(index)")
@@ -229,7 +229,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             ForEach(JarvisProactiveCategory.allCases) { id in
                 if editor != nil {
                     Toggle(text(id.localizationKey), isOn: categoryBinding(id))
-                        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .accessibilityIdentifier("proactive.edit.category.\(id.rawValue)")
                 } else { pendingValue(text(id.localizationKey)) }
             }
@@ -279,7 +279,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             if case .loading = load { JarvisLoadingView().accessibilityHidden(true) }
             else { Text("—").foregroundStyle(JarvisTextTone.secondary.style) }
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .accessibilityElement(children: .combine)
         .accessibilityValue(pendingText)
     }

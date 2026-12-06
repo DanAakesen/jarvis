@@ -29,7 +29,7 @@ struct JarvisInsightsCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if title != nil || accessory != nil {
                 JarvisSectionHeadline(title ?? "") {
                     if let accessory { accessory }
@@ -51,7 +51,7 @@ struct JarvisInsightsDisclosure<Content: View>: View {
     var body: some View {
         JarvisInsightsCard {
             DisclosureGroup {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     content()
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -76,7 +76,7 @@ struct JarvisInsightsHeader<Actions: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             Text(title)
                 .font(.title2.weight(.semibold))
                 .lineLimit(1)

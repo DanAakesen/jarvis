@@ -531,10 +531,10 @@ struct JarvisSettingsEditorView: View {
                     }
                 } label: {
                     if field.id == "appearance.theme" {
-                        HStack(spacing: JarvisDesignTokens.rowSpacing) {
+                        JarvisThemeHStack(spacing: .medium) {
                             JarvisLatticeOrbView(activity: .calm, isStatic: true, palette: previewPalette)
-                                .frame(width: JarvisDesignTokens.controlMinimumHeight,
-                                       height: JarvisDesignTokens.controlMinimumHeight)
+                                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget,
+                                       height: JarvisSwiftUITheme.baseline.size.touchTarget)
                                 .accessibilityHidden(true)
                             Text(copy(field.title))
                         }

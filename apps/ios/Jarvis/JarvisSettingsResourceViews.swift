@@ -448,7 +448,7 @@ private struct JarvisMemoryEditorView: View {
             if let notice {
                 Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 Text(copy(.memoryText)).foregroundStyle(JarvisTextTone.primary.style)
                 TextEditor(text: $draft)
                     .frame(minHeight: Self.editorMinimumHeight)
@@ -979,7 +979,7 @@ struct JarvisCredentialsSettingsView: View {
                 Text(copy(.noCredentials)).foregroundStyle(JarvisTextTone.secondary.style)
             }
             ForEach(credentials) { credential in
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack {
                         Text(credentialTitle(credential.name))
                             .font(.body.weight(.medium))

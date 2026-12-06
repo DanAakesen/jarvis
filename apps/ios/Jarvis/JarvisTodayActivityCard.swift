@@ -283,6 +283,6 @@ struct JarvisTodayActivityCard: View {
                 ) { Task { await model.refresh(force: true) } }
             }
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
     }
 }

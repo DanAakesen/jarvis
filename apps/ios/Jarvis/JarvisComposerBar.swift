@@ -61,8 +61,8 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
             if compact { compactAccessory }
         }
         .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
-        .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
-        .padding(.bottom, JarvisDesignTokens.chatVerticalInset)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.bottom, .medium)
     }
 
     private func composer(compact: Bool) -> some View {

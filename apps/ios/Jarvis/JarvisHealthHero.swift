@@ -158,7 +158,7 @@ struct JarvisHealthBarChart: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesInlineSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             if showSummary || selected != nil {
                 HStack(alignment: .top) {
                     (

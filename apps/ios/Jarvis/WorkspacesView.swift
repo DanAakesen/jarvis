@@ -72,13 +72,13 @@ struct WorkspacesView: View {
             .font(.footnote)
                 .foregroundStyle(runtime.connectionStatus == .connected ? Color.secondary : JarvisStatusRole.disconnected.color)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, JarvisDesignTokens.contentSpacing)
+            .jarvisPadding(.top, .large)
             .accessibilityLabel(formatted(.connectionLabel, runtime.connectionStatus.title(language: language)))
     }
 
     private var kindFilters: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: JarvisDesignTokens.rowSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 kindFilterButton(title: text(.allKinds), kind: nil)
                 ForEach(SavedWorkspaceKind.allCases, id: \.self) { kind in
                     kindFilterButton(title: kindLabel(kind), kind: kind)
@@ -106,7 +106,7 @@ struct WorkspacesView: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             JarvisIcon(.magnifyingGlass)
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
@@ -126,7 +126,7 @@ struct WorkspacesView: View {
         }
         .padding(.leading, JarvisDesignTokens.contentInset)
         .padding(.trailing, query.isEmpty ? JarvisDesignTokens.contentInset : 4)
-        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .jarvisGlassSurface()
         .padding(.horizontal, JarvisDesignTokens.contentInset)
         .padding(.bottom, JarvisDesignTokens.contentSpacing / 2)
@@ -191,7 +191,7 @@ struct WorkspacesView: View {
                         Label(text(.offlineSaved), systemImage: "wifi.slash")
                             .font(.subheadline)
                             .foregroundStyle(JarvisTextTone.secondary.style)
-                            .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
+                            .jarvisPadding(.vertical, .medium)
                             .listRowBackground(JarvisGlassRowBackground())
                             .listRowSeparator(.hidden)
                     }
@@ -231,7 +231,7 @@ struct WorkspacesView: View {
         case .loading:
             JarvisLoadingView(title: text(.loading), size: .inline)
         case .ready where !normalizedQuery(query).isEmpty || selectedKind != nil:
-            VStack(spacing: JarvisDesignTokens.contentSpacing) {
+            JarvisThemeVStack(spacing: .large) {
                 Label(text(.noMatching), systemImage: "magnifyingglass")
                     .font(.headline)
                 JarvisLabelledButton(title: text(.clearFilters)) {
@@ -245,7 +245,7 @@ struct WorkspacesView: View {
                 .font(.headline)
                 .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
         case .error, .stale:
-            VStack(spacing: JarvisDesignTokens.contentSpacing) {
+            JarvisThemeVStack(spacing: .large) {
                 Label(errorTitle, systemImage: "exclamationmark.triangle")
                     .font(.headline)
                 if runtime.workspacesClient != nil && !signInRequired {
@@ -257,15 +257,15 @@ struct WorkspacesView: View {
     }
 
     private func workspaceRow(_ item: SavedWorkspaceItem) -> some View {
-        HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeHStack(alignment: .top, spacing: .medium) {
             Button {
                 Task { await open(item) }
             } label: {
-                HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeHStack(alignment: .top, spacing: .medium) {
                     Image(systemName: symbol(for: item.kind))
-                        .font(.system(size: JarvisDesignTokens.iconSize))
+                        .font(.system(size: JarvisSwiftUITheme.baseline.size.icon))
                         .foregroundStyle(JarvisTextTone.secondary.style)
-                        .frame(width: JarvisDesignTokens.iconSize, height: JarvisDesignTokens.iconSize)
+                        .frame(width: JarvisSwiftUITheme.baseline.size.icon, height: JarvisSwiftUITheme.baseline.size.icon)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -298,7 +298,7 @@ struct WorkspacesView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

@@ -25,7 +25,7 @@ struct HTMLAppRenderer: View {
     @State private var attempt = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let artifact, artifact.id.caseInsensitiveCompare(artifactId) == .orderedSame {
                 let app = SandboxedHTMLApp(
                     artifact: artifact,
@@ -50,12 +50,12 @@ struct HTMLAppRenderer: View {
                 } else if fullScreen {
                     app.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisDesignTokens.controlMinimumHeight,
+                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisSwiftUITheme.baseline.size.touchTarget,
                               maxHeight: voiceHeight ?? 560)
                 }
             }
             if failedArtifactID == artifactId {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     Text(text(.htmlAppLoadFailed))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                     JarvisLabelledButton(title: text(.retry)) { attempt += 1 }

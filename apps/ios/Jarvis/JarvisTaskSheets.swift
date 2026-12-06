@@ -179,7 +179,7 @@ struct JarvisTaskDetailSheet: View {
     private var validTitle: Bool { (1...400).contains(title.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(copy[.taskTitle]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -198,7 +198,7 @@ struct JarvisTaskDetailSheet: View {
                 }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     HStack(alignment: .top, spacing: 4) {
                         JarvisTaskRing(
                             title: task.done ? copy[.reopen] : copy.complete, isDone: task.done, isBusy: completing,
@@ -274,16 +274,16 @@ struct JarvisTaskDetailSheet: View {
                     if let notes = task.notes, !notes.isEmpty {
                         Text(notes)
                             .font(.body)
-                            .padding(JarvisDesignTokens.notesSectionSpacing)
+                            .jarvisPadding(.medium)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+                            .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
                             .accessibilityIdentifier("task.notes")
                     }
                 }
             }
 
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .interactiveDismissDisabled(busy || dirty)
@@ -306,7 +306,7 @@ struct JarvisTaskDetailSheet: View {
     }
 
     private var scheduleFields: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Toggle(copy.dueDate, isOn: Binding(get: { due != nil }, set: { enabled in
                 due = enabled ? (due ?? todayDate) : nil
                 if !enabled { time = nil }
@@ -327,7 +327,7 @@ struct JarvisTaskDetailSheet: View {
             }
         }
         .jarvisPadding(.horizontal, .large)
-        .padding(.bottom, JarvisDesignTokens.rowSpacing)
+        .jarvisPadding(.bottom, .medium)
     }
 
     private var todayDate: String { today.isEmpty ? JarvisTaskFormat.dateString(Date()) : today }
@@ -478,7 +478,7 @@ struct JarvisTaskEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(copy.newTask).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -490,8 +490,8 @@ struct JarvisTaskEditorSheet: View {
                 .focused($titleFocused)
                 .submitLabel(.done)
                 .disabled(saving)
-                .padding(JarvisDesignTokens.notesSectionSpacing)
-                .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+                .jarvisPadding(.medium)
+                .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
                 .accessibilityIdentifier("taskeditor.title")
             JarvisRowGroup {
                 JarvisDetailRow(
@@ -499,7 +499,7 @@ struct JarvisTaskEditorSheet: View {
                     identifier: "taskeditor.scope", isDisabled: saving, action: { optionsOpen = true }
                 )
             }
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisLabelledButton(
                     title: dateChip, systemImage: "calendar", trailingSystemImage: "chevron.right",
                     identifier: "taskeditor.date", isDisabled: saving, isEmphasised: dueDateEnabled
@@ -515,7 +515,7 @@ struct JarvisTaskEditorSheet: View {
             if let problem { banner(problem) }
             Spacer(minLength: 0)
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             JarvisEditorAccessory(
                 cancelTitle: copy.cancel, saveTitle: copy.save, isSaveDisabled: blockedReason != nil, isSaving: saving,
@@ -611,14 +611,14 @@ struct JarvisTaskScheduleSheet: View {
     let onDone: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(copy[.dateAndTime]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onDone)
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     DatePicker(copy.dueDate, selection: Binding(get: { date }, set: { date = $0; dateEnabled = true }), displayedComponents: .date)
                         .datePickerStyle(.graphical)
                         .accessibilityIdentifier("schedule.date")
@@ -640,7 +640,7 @@ struct JarvisTaskScheduleSheet: View {
                     }
                 }
             }
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisLabelledButton(
                     title: copy[.removeDate], identifier: "schedule.remove", isDisabled: !dateEnabled, isFullWidth: true
                 ) {
@@ -654,7 +654,7 @@ struct JarvisTaskScheduleSheet: View {
                 }
             }
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
         .accessibilityIdentifier("schedule.sheet")
@@ -669,7 +669,7 @@ struct JarvisTaskOptionsSheet: View {
     let onDone: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(copy[.taskOptions]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -698,7 +698,7 @@ struct JarvisTaskOptionsSheet: View {
             Spacer(minLength: 0)
             JarvisLabelledButton(title: copy.done, identifier: "options.done", isFullWidth: true, isEmphasised: true, action: onDone)
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("options.sheet")

@@ -25,7 +25,7 @@ struct JarvisHealthBodyChart: View {
     private var identifier: String { "health.body.\(metric.metricName)" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             NavigationLink {
                 JarvisHealthDetailView(client: client, capabilities: capabilities,
                     kind: .metric(metric.metricName, metric.title, period), language: language, allBodyMetric: allBodyMetric)
@@ -59,7 +59,7 @@ struct JarvisHealthBodyChart: View {
                     }
                 }
                 .foregroundStyle(JarvisTextTone.primary.style)
-                .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

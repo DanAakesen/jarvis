@@ -21,7 +21,7 @@ struct JarvisChatPhotoPreview: View {
                     .accessibilityAddTraits(.isImage)
                     .accessibilityIdentifier("chat.photo.loaded")
             } else if failed {
-                VStack(spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+                JarvisThemeVStack(spacing: .compact) {
                     if localData != nil {
                         JarvisIcon(.photoBadgeExclamationmark)
                             .accessibilityLabel("\(copy(.photoUnavailable)), \(name)")

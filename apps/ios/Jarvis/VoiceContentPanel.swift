@@ -101,13 +101,13 @@ private struct VoiceVisualCarousel: View {
 
     private var entries: [PresentedWorkspaceView] { runtime.voiceVisuals?.entries ?? [] }
     private var selectedID: String? { runtime.voiceVisuals?.selectedID }
-    private var inset: CGFloat { JarvisDesignTokens.rowSpacing + JarvisDesignTokens.compactSpacing }
+    private var inset: CGFloat { theme.spacing.large }
 
     var body: some View {
         GeometryReader { geometry in
             let peek = entries.count > 1 ? min(geometry.size.width * 0.09, 38) : 0
             let width = max(1, geometry.size.width - 2 * peek)
-            let stride = width + JarvisDesignTokens.compactSpacing
+            let stride = width + theme.spacing.xSmall
             let index = entries.firstIndex { $0.id == selectedID } ?? 0
             let frame = geometry.frame(in: .named(VoiceWindowBand.coordinateSpace))
             let drag = max(index == entries.count - 1 ? 0 : -stride,
@@ -120,7 +120,7 @@ private struct VoiceVisualCarousel: View {
                         let fraction = reduceMotion ? 0 : min(1, abs(distance))
                         page(visual, selected: position == index)
                             .frame(width: width, height: geometry.size.height)
-                            .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+                            .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
                             // A material over the card softens its contents without rasterizing WebKit.
                             .overlay {
                                 RoundedRectangle(cornerRadius: theme.radius.surface)
@@ -189,7 +189,7 @@ private struct VoiceVisualCarousel: View {
 
     private var resizeControl: some View {
         JarvisPanelGrabber(title: text(isExpanded ? .voicePanelCollapse : .voicePanelExpand), action: toggleExpanded)
-            .frame(width: JarvisDesignTokens.controlMinimumHeight * 1.5)
+            .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget * 1.5)
             .offset(y: -JarvisDesignTokens.voicePanelEdgeInset)
             .onTapGesture(perform: toggleExpanded)
 
@@ -352,7 +352,7 @@ private struct VoiceVisualPage: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let height = max(JarvisDesignTokens.controlMinimumHeight, geometry.size.height)
+            let height = max(JarvisSwiftUITheme.baseline.size.touchTarget, geometry.size.height)
             if usesWebScrolling {
                 content(htmlHeight: height)
             } else {
@@ -364,10 +364,10 @@ private struct VoiceVisualPage: View {
     }
 
     private func content(htmlHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.rowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let title, !title.isEmpty {
                 Text(title)
-                    .padding(.trailing, JarvisDesignTokens.controlMinimumHeight)
+                    .padding(.trailing, JarvisSwiftUITheme.baseline.size.touchTarget)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(JarvisTextTone.primary.style)
                     .accessibilityAddTraits(.isHeader)

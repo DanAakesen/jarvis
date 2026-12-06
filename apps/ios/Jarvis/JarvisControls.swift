@@ -10,7 +10,7 @@ private enum JarvisControlMetrics {
     static let labelledVerticalPadding: CGFloat = 10
     static let periodSelectorHorizontalInset: CGFloat = 10
     static let periodLensVerticalMargin: CGFloat = 6
-    static let periodLensMinimumHeight = JarvisDesignTokens.controlMinimumHeight - 2 * periodLensVerticalMargin
+    static let periodLensMinimumHeight = JarvisSwiftUITheme.baseline.size.touchTarget - 2 * periodLensVerticalMargin
     static let segmentedSelectionInset: CGFloat = 3
     static let segmentedSelectionOpacity: Double = 0.08
     static let selectionPressScaleX: CGFloat = 0.97
@@ -172,7 +172,7 @@ struct JarvisPanelGrabber: View {
         Capsule()
             .fill(.secondary)
             .frame(width: 36, height: 5)
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
             .contentShape(Rectangle())
             .accessibilityElement()
             .accessibilityLabel(Text(title))
@@ -187,7 +187,7 @@ struct JarvisSettingsSwitch: View {
 
     var body: some View {
         Toggle(title, isOn: $isOn)
-            .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
+            .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
     }
 }
 
@@ -386,8 +386,8 @@ struct JarvisIconButton: View {
                     .jarvisGlassCircle()
                     .padding(theme.spacing.xxSmall)
                     .frame(
-                        width: JarvisDesignTokens.chatMinimumTapTarget,
-                        height: JarvisDesignTokens.chatMinimumTapTarget,
+                        width: JarvisSwiftUITheme.baseline.size.touchTarget,
+                        height: JarvisSwiftUITheme.baseline.size.touchTarget,
                         alignment: .topTrailing
                     )
                     .contentShape(Rectangle())
@@ -424,10 +424,10 @@ struct JarvisCheckButton: View {
     var body: some View {
         Button(action: action) {
             JarvisIcon(isChecked ? .checkmarkCircleFill : .circle)
-                .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize))
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon))
                 .foregroundStyle(tint)
                 .opacity(isWorking ? 0.5 : 1)
-                .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -541,7 +541,7 @@ private struct JarvisLabelledContent: View {
         .padding(.vertical, isCompact ? 4 : JarvisControlMetrics.labelledVerticalPadding)
         .frame(
             maxWidth: isFullWidth ? .infinity : nil,
-            minHeight: isCompact ? 28 : JarvisDesignTokens.chatMinimumTapTarget,
+            minHeight: isCompact ? 28 : JarvisSwiftUITheme.baseline.size.touchTarget,
             alignment: isLeading ? .leading : .center
         )
         .contentShape(Capsule())
@@ -601,7 +601,7 @@ struct JarvisRowButton<Content: View>: View {
     var body: some View {
         Button(action: action) {
             content()
-                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -812,9 +812,9 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                                    : JarvisControlMetrics.labelledHorizontalPadding)
                         .padding(.vertical, layout == .period ? JarvisControlMetrics.segmentedSelectionInset : JarvisControlMetrics.labelledVerticalPadding)
                         .frame(
-                            minWidth: JarvisDesignTokens.controlMinimumHeight,
+                            minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
                             maxWidth: layout == .segments ? .infinity : nil,
-                            minHeight: layout == .period ? JarvisControlMetrics.periodLensMinimumHeight : JarvisDesignTokens.controlMinimumHeight
+                            minHeight: layout == .period ? JarvisControlMetrics.periodLensMinimumHeight : JarvisSwiftUITheme.baseline.size.touchTarget
                         )
                         .modifier(JarvisSelectionLens(namespace: namespace,
                                                       isSelected: selection == item.tag,
@@ -885,7 +885,7 @@ struct JarvisSearchField: View {
     var accessibilityTitle: String?
 
     var body: some View {
-        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+        JarvisThemeHStack(spacing: .xSmall) {
             JarvisIcon(.magnifyingGlass)
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
@@ -899,9 +899,9 @@ struct JarvisSearchField: View {
                 // Part of the field, not a second glass control: a bare glyph in a 44 pt target at the trailing edge.
                 Button { text = "" } label: {
                     JarvisIcon(.xmarkCircleFill)
-                        .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize))
+                        .font(.system(size: JarvisSwiftUITheme.baseline.size.icon))
                         .foregroundStyle(JarvisTextTone.secondary.style)
-                        .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                        .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -970,7 +970,7 @@ struct JarvisTextButton: View {
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(JarvisPalette.shared.primaryColor)
-                .frame(minWidth: JarvisDesignTokens.controlMinimumHeight, minHeight: JarvisDesignTokens.controlMinimumHeight)
+                .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1055,12 +1055,12 @@ struct JarvisShutterButton: View {
         Button(action: action) {
             if isBusy {
                 JarvisLoadingView(size: .inline)
-                    .frame(width: JarvisDesignTokens.voiceControlDiameter, height: JarvisDesignTokens.voiceControlDiameter)
+                    .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
             } else {
                 Circle()
                     .stroke(.white, lineWidth: JarvisControlMetrics.voiceOrbStrokeWidth * 2)
-                    .frame(width: JarvisDesignTokens.voiceControlDiameter, height: JarvisDesignTokens.voiceControlDiameter)
-                    .overlay(Circle().fill(.white).padding(JarvisDesignTokens.voiceStatusSpacing / 2))
+                    .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
+                    .overlay(Circle().fill(.white).jarvisPadding(.compact))
             }
         }
         .buttonStyle(.plain)
@@ -1097,7 +1097,7 @@ private struct JarvisControlGlyph: View {
             } else if let systemImage {
                 Image(systemName: systemImage)
                     .symbolVariant(badge > 0 ? .fill : .none)
-                    .font(.system(size: JarvisDesignTokens.iconButtonGlyphSize, weight: .regular))
+                    .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular))
                     .foregroundStyle(color)
             }
         }
@@ -1232,8 +1232,8 @@ struct JarvisOrbButton: View {
         Button(action: action) {
             JarvisOrb(activity: activity, size: size, isStatic: isStatic)
                 .frame(
-                    width: JarvisDesignTokens.chatMinimumTapTarget,
-                    height: JarvisDesignTokens.chatMinimumTapTarget
+                    width: JarvisSwiftUITheme.baseline.size.touchTarget,
+                    height: JarvisSwiftUITheme.baseline.size.touchTarget
                 )
                 .contentShape(Rectangle())
         }
@@ -1270,7 +1270,7 @@ struct JarvisComposerIconButton: View {
     var hint = ""
     var isDisabled = false
     var isBusy = false
-    var iconSize = JarvisDesignTokens.chatComposerIconSize
+    var iconSize = JarvisSwiftUITheme.baseline.size.icon
     let action: () -> Void
 
     var body: some View {
@@ -1315,7 +1315,7 @@ struct JarvisComposerMenuButton<Content: View>: View {
             content
         } label: {
             JarvisComposerGlyph(
-                systemImage: systemImage, isBusy: false, iconSize: JarvisDesignTokens.chatComposerIconSize
+                systemImage: systemImage, isBusy: false, iconSize: JarvisSwiftUITheme.baseline.size.icon
             )
         }
         .menuStyle(.button)
@@ -1345,8 +1345,8 @@ private struct JarvisComposerGlyph: View {
             }
         }
         .frame(
-            width: JarvisDesignTokens.chatMinimumTapTarget,
-            height: JarvisDesignTokens.chatMinimumTapTarget
+            width: JarvisSwiftUITheme.baseline.size.touchTarget,
+            height: JarvisSwiftUITheme.baseline.size.touchTarget
         )
         .contentShape(Rectangle())
     }
@@ -1374,7 +1374,7 @@ struct JarvisWaveform: View {
                 style: StrokeStyle(lineWidth: max(1.5, step * 0.5), lineCap: .round)
             )
         }
-        .frame(height: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(height: JarvisSwiftUITheme.baseline.size.touchTarget)
         .jarvisAnimation(.linear(duration: 0.05), value: levels)
         .accessibilityHidden(true)
     }

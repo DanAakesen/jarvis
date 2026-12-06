@@ -15,7 +15,9 @@ and component gallery. The owner Appearance registry supplies Basic and Advanced
 native spacing, corners and motion, with the shared profile applied to supported Watch, widget and Live Activity
 surfaces. Simulator gallery fixtures exercise corner and density extremes, motion, light/dark, Reduce Transparency
 and accessibility text. Settings uses the shared page chrome for its header, footer and background while keeping its navigation stack. Shared explicit sheet detents, state layouts and native loading indicators are in use. The release PR
-records the component catalogue and 58 preserved feature-local metrics. Remaining shared token, role, list/form and
+records the component catalogue and 58 preserved feature-local metrics. Shared size roles now supply the 44 pt hit target
+and 20 pt glyph size. Chat, Voice, Health, Factory, Notes, Settings and Workspaces use profile spacing in their standard
+stacks and insets. Remaining shared token, role, list/form and
 custom loading layout migrations, the full appearance comparison, and physical iPhone and Watch acceptance stay open.
 The Watch build workflow captures ten iPhone destinations with the same synthetic data at the light, compact,
 zero-radius and dark, spacious, 24 pt radius extremes. The light captures also exercise accessibility text and

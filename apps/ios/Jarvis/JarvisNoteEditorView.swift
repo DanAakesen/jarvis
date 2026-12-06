@@ -133,7 +133,7 @@ struct JarvisNoteEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(isCreating ? copy.newNote : copy.title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -171,15 +171,15 @@ struct JarvisNoteEditorSheet: View {
             if let blockedReason, !draftTitle.isEmpty { Text(blockedReason).font(.footnote) }
             if let failure { banner(failure) }
         }
-        .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-        .padding(.top, JarvisDesignTokens.notesSectionSpacing)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.top, .medium)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 6) {
                 if !isCreating { linkedNotes }
                 HStack(spacing: 0) { tools }
                     .frame(maxWidth: .infinity)
                     .jarvisGlassSurface()
-            }.padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
+            }.jarvisPadding(.horizontal, .large)
         }
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden()
@@ -540,7 +540,7 @@ struct JarvisNoteConflictSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(reviewing ? copy[.reviewChanges] : copy[.noteChangedTitle])
                     .font(.title2.weight(.bold))
@@ -550,7 +550,7 @@ struct JarvisNoteConflictSheet: View {
             }
             if reviewing { review } else { summary }
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: reviewing ? [.large] : [.medium, .large], dragIndicator: .visible)
         .interactiveDismissDisabled()
@@ -570,12 +570,12 @@ struct JarvisNoteConflictSheet: View {
     }
 
     private var summary: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Text(copy[.noteChangedBody]).font(.body).foregroundStyle(JarvisTextTone.secondary.style)
             card(copy[.yourDraft], excerpt(draft))
             card(copy.latestVersion, excerpt(latest.content))
             Spacer(minLength: 0)
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisLabelledButton(title: copy[.keepEditing], identifier: "editor.conflict.keep", isFullWidth: true, action: onKeepEditing)
                 JarvisLabelledButton(title: copy[.reviewChanges], identifier: "editor.conflict.review", isFullWidth: true, isEmphasised: true) {
                     reviewing = true
@@ -592,9 +592,9 @@ struct JarvisNoteConflictSheet: View {
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(5)
         }
-        .padding(JarvisDesignTokens.notesSectionSpacing)
+        .jarvisPadding(.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
         .accessibilityElement(children: .combine)
     }
 
@@ -630,7 +630,7 @@ struct JarvisNoteConflictSheet: View {
             .accessibilityIdentifier("editor.conflict.diff")
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     card(copy[.yourDraft], draft)
                     card(copy.latestVersion, latest.content)
                 }
@@ -639,7 +639,7 @@ struct JarvisNoteConflictSheet: View {
         Text("− \(copy[.onlyInLatest])    + \(copy[.onlyInDraft])")
             .font(.caption)
             .foregroundStyle(JarvisTextTone.secondary.style)
-        HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             JarvisLabelledButton(title: copy[.useLatest], identifier: "editor.conflict.useLatest", isFullWidth: true) {
                 confirmUseLatest = true
             }

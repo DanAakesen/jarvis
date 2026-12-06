@@ -93,7 +93,7 @@ struct JarvisTaskListRow: View {
                     }
                 }
             }
-            .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+            .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
             .jarvisListRow(separator: !isLast)
         }
         .accessibilityLabel(JarvisTaskTitle.plain(task.text))

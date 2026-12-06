@@ -493,7 +493,7 @@ private struct JarvisStatusRow<Detail: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onToggle) {
-                HStack(spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeHStack(spacing: .medium) {
                     Image(systemName: symbol)
                         .foregroundStyle(tint)
                         .frame(width: theme.spacing.xLarge)
@@ -520,7 +520,7 @@ private struct JarvisStatusRow<Detail: View>: View {
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

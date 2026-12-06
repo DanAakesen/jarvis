@@ -153,7 +153,7 @@ struct JarvisTodayGymSheet: View {
             let suggestions = memory.suggestions(matching: liftName, language: language)
             if !suggestions.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack(spacing: JarvisDesignTokens.notesChipSpacing) {
+                    JarvisThemeHStack(spacing: .small) {
                         ForEach(suggestions) { suggestion in
                             JarvisLabelledButton(title: suggestion.name, identifier: "today.lift.suggestion.\(suggestion.id)", isCompact: true) {
                                 liftName = suggestion.name
@@ -213,7 +213,7 @@ struct JarvisTodayGymSheet: View {
                 Text(title).font(.subheadline).multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.chatMinimumTapTarget, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

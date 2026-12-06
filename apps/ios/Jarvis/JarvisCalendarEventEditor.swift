@@ -186,7 +186,7 @@ struct CalendarEventEditor: View {
                                     .foregroundStyle(JarvisTextTone.secondary.style)
                                 CalendarWeekdaySelector(selection: repeatWeekdaysBinding)
                                 if repeatRule.hasCustomWeekdayClauses && !repeatRule.weekdaysEdited {
-                                    VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+                                    JarvisThemeVStack(alignment: .leading, spacing: .small) {
                                         Text("The current Google weekday pattern is custom and will stay unchanged unless you replace it.")
                                             .font(.footnote)
                                             .foregroundStyle(JarvisTextTone.secondary.style)

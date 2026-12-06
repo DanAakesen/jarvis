@@ -350,7 +350,7 @@ struct JarvisSettingsArea: View {
     private var bottomBar: some View {
         JarvisThemeVStack(spacing: .small) {
             sectionPicker
-            HStack(spacing: JarvisDesignTokens.settingsSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisSearchField(
                     placeholder: copy(.search), text: $search,
                     identifier: "settings.search", clearTitle: copy(.cancel)
@@ -517,7 +517,7 @@ struct JarvisSettingsArea: View {
                 }
             }
         }
-        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight - JarvisSwiftUITheme.baseline.spacing.listRowVertical * 2)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget - JarvisSwiftUITheme.baseline.spacing.listRowVertical * 2)
         .contentShape(Rectangle())
     }
 

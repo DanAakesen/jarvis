@@ -31,7 +31,7 @@ struct JarvisCachedSection<Value: Codable & Sendable & Equatable, Content: View>
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             switch loadedScope == scope && loadedKind == kind ? state : .loading {
             case .loading:
                 JarvisInsightsStateView(kind: .loading, language: language, identifier: "\(identifier).loading")

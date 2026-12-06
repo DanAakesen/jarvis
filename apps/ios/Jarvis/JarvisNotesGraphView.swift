@@ -44,7 +44,7 @@ struct JarvisNotesGraphView: View {
     }
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(spacing: .medium) {
             legend
             // The preview floats over the bottom of the scene, so showing it never resizes the scene or moves a note.
             scene.overlay(alignment: .bottom) {
@@ -72,7 +72,7 @@ struct JarvisNotesGraphView: View {
             ScrollView(.horizontal) {
                 JarvisThemeHStack(spacing: .medium) {
                     ForEach(legendClusters(layout), id: \.key) { cluster in
-                        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+                        JarvisThemeHStack(spacing: .xSmall) {
                             Circle().fill(JarvisNotesGraphPalette.color(cluster.scope))
                                 .frame(width: JarvisDesignTokens.notesChipSpacing, height: JarvisDesignTokens.notesChipSpacing)
                             Text(name(of: cluster))
@@ -164,7 +164,7 @@ struct JarvisNotesGraphView: View {
                     .foregroundStyle(style.accent)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                    .padding(.horizontal, JarvisDesignTokens.notesSectionSpacing)
+                    .jarvisPadding(.horizontal, .medium)
                     .padding(.vertical, JarvisDesignTokens.notesChipSpacing - 2)
                     .background(RoundedRectangle(cornerRadius: JarvisGraphPillMetrics.cornerRadius).fill(Color.black.opacity(0.55)))
                     .overlay(
@@ -341,7 +341,7 @@ struct JarvisNotesGraphView: View {
         let location = JarvisNoteTitle.location(path: node.path)
         let summary = JarvisGraphTaskSummary(openTaskCount: node.openTaskCount)
         return JarvisRowButton(identifier: "notes.graph.title", action: { Task { await onOpen(node) } }) {
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisIcon(.docText)
                     .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
                     .foregroundStyle(JarvisPalette.shared.primaryColor)

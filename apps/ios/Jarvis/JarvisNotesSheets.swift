@@ -62,7 +62,7 @@ struct JarvisFolderChooserSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(copy[.chooseFolder]).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -74,7 +74,7 @@ struct JarvisFolderChooserSheet: View {
             if loading {
                 JarvisLoadingView(title: copy.loading, size: .inline)
             } else if failed {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     Text(copy.unavailable).foregroundStyle(JarvisTextTone.secondary.style)
                     JarvisLabelledButton(title: copy.retry, identifier: "folders.retry", isEmphasised: true) {
                         Task { await load() }
@@ -95,7 +95,7 @@ struct JarvisFolderChooserSheet: View {
             } else if stagedFolders.contains(selection) {
                 Text(copy[.folderStagedNote]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 if allowsNewFolder {
                     JarvisLabelledButton(
                         title: copy.newFolderTitle, systemImage: "plus",
@@ -111,7 +111,7 @@ struct JarvisFolderChooserSheet: View {
                 ) { onChoose(selection) }
             }
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
         .alert(copy.newFolderTitle, isPresented: $newFolderPresented) {
@@ -135,9 +135,9 @@ struct JarvisFolderChooserSheet: View {
                     if expanded.contains(row.path) { expanded.remove(row.path) } else { expanded.insert(row.path) }
                 }
                 .scaleEffect(0.8)
-                .frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
             } else {
-                Color.clear.frame(width: JarvisDesignTokens.chatMinimumTapTarget, height: JarvisDesignTokens.chatMinimumTapTarget)
+                Color.clear.frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
             }
             JarvisRowButton(identifier: "folders.row.\(row.path)", action: { selection = row.path; folderError = nil }) {
                 HStack(spacing: 12) {
@@ -230,7 +230,7 @@ struct JarvisNewFolderSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(copy.newFolderTitle).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -247,8 +247,8 @@ struct JarvisNewFolderSheet: View {
                 .focused($nameFocused)
                 .autocorrectionDisabled()
                 .submitLabel(.continue)
-                .padding(JarvisDesignTokens.notesSectionSpacing)
-                .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+                .jarvisPadding(.medium)
+                .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
                 .accessibilityIdentifier("newfolder.name")
             Text(problem ?? copy[.folderStagedNote])
                 .font(.footnote)
@@ -261,7 +261,7 @@ struct JarvisNewFolderSheet: View {
                 if let path { onContinue(path) }
             }
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .sheet(isPresented: $chooserPresented) {
@@ -315,7 +315,7 @@ struct JarvisReorderSheet: View {
     private func item(_ path: String) -> JarvisReorderItem? { items.first { $0.path == path } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -328,7 +328,7 @@ struct JarvisReorderSheet: View {
                             Text(item.title).font(.headline)
                             if !item.location.isEmpty { Text(item.location).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                         }
-                        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+                        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                         .listRowBackground(JarvisGlassRowBackground())
                         .accessibilityElement(children: .combine)
                         .accessibilityValue(position(of: path))
@@ -349,7 +349,7 @@ struct JarvisReorderSheet: View {
                 title: copy.done, identifier: "\(identifierPrefix).done", isFullWidth: true, isEmphasised: true, action: onClose
             )
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("\(identifierPrefix).sheet")

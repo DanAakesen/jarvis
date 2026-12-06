@@ -188,7 +188,7 @@ struct JarvisNoteReaderView: View {
         let titles = Dictionary((graph?.nodes ?? []).map { ($0.path, $0.title) }, uniquingKeysWith: { first, _ in first })
         let paths = Set(titles.keys)
         ScrollView {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 Text(title)
                     .font(.largeTitle.bold())
                     .fixedSize(horizontal: false, vertical: true)
@@ -215,10 +215,10 @@ struct JarvisNoteReaderView: View {
                         action: { connectionsPresented = true }
                     )
                 }
-                .padding(.top, JarvisDesignTokens.notesSectionSpacing)
+                .jarvisPadding(.top, .medium)
             }
-            .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-            .padding(.bottom, JarvisDesignTokens.notesSectionSpacing)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.bottom, .medium)
         }
         .jarvisPageHeader {
             JarvisPageHeader(
@@ -239,15 +239,15 @@ struct JarvisNoteReaderView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisLabelledButton(title: copy[.close], identifier: "reader.close", isDisabled: deleting, isFullWidth: true, action: onClose)
                 JarvisLabelledButton(
                     title: copy.edit, identifier: "reader.edit", isBusy: deleting, isDisabled: client == nil,
                     isFullWidth: true, isEmphasised: true
                 ) { editing = true }
             }
-            .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-            .padding(.vertical, JarvisDesignTokens.notesSectionSpacing)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .medium)
         }
         .jarvisPageBackground()
         .toolbar(.hidden, for: .navigationBar)
@@ -344,7 +344,7 @@ struct JarvisConnectionsSheet: View {
     let onClose: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             HStack {
                 Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -353,7 +353,7 @@ struct JarvisConnectionsSheet: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
                     if sections.isEmpty || showsEmptyForAll {
-                        VStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                             Text(emptyText).foregroundStyle(JarvisTextTone.secondary.style)
                             if let onRetry {
                                 JarvisLabelledButton(title: copy.retry, identifier: "connections.retry", isEmphasised: true, action: onRetry)
@@ -375,7 +375,7 @@ struct JarvisConnectionsSheet: View {
             }
             JarvisLabelledButton(title: copy.done, identifier: "connections.done", isFullWidth: true, isEmphasised: true, action: onClose)
         }
-        .padding(JarvisDesignTokens.notesHorizontalInset)
+        .jarvisPadding(.large)
         .jarvisAmbientBackground()
         .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
         .accessibilityIdentifier("connections.sheet")
