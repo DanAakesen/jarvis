@@ -134,6 +134,7 @@ import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js';
 import { createProfileReflectionJob } from './pi/brain/reflection.js';
+import { MANAGED_VAULT_MAP_PATH, updateManagedVaultMap } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
@@ -1840,6 +1841,17 @@ try {
             },
           },
           memory: memoryStore,
+          ...(settings.sources.notes && vaultModule && vaultIndexStore?.mapFiles && piArea ? {
+            vaultMap: {
+              readSources: (mapSignal: AbortSignal) => vaultIndexStore.mapFiles!(80, mapSignal),
+              readCurrent: async (mapSignal: AbortSignal) =>
+                (await piArea.read(MANAGED_VAULT_MAP_PATH, mapSignal))?.content ?? null,
+              update: async (expectedManaged: string, expectedNoteExists: boolean, sourceHash: string, next: string, mapSignal: AbortSignal) =>
+                piArea.transform(MANAGED_VAULT_MAP_PATH, mapSignal, 'PI: curate Vault map', current =>
+                  updateManagedVaultMap(current, expectedManaged, expectedNoteExists, sourceHash, next)),
+              indexWritten: (content: string, mapSignal: AbortSignal) => vaultModule.indexManagedPiNote(content, mapSignal),
+            },
+          } : {}),
           embedder: await getMemoryEmbedder(),
           embeddingModel: config.foundryMemoryEmbeddingDeploymentName ?? 'text-embedding-3-small',
           recordEmbeddingUsage: (inputTokens, model) => recordUsage({

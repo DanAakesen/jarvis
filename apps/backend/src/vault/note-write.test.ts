@@ -8,6 +8,7 @@ import { MEMORY_EMBEDDING_DIMENSIONS } from '../core/memory-embeddings.js';
 import { isVaultDefaultBranchPush } from '../github/webhook-mapping.js';
 import { createGithubWebhookModule } from '../github/webhook.js';
 import type { BackendModule } from '../modules.js';
+import type { MemoryEmbedder } from '../core/memory-embeddings.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY } from './github-client.js';
 import { createVaultModule, type VaultModule } from './index.js';
@@ -28,7 +29,10 @@ const ownerApp = (...modules: BackendModule[]) => buildApp(config, undefined, {
 });
 
 /** Hold the first tree read after a write so the test can browse before the background sync finishes. */
-async function fixture(seed?: (vault: ReturnType<typeof createMemoryVault>) => void) {
+async function fixture(
+  seed?: (vault: ReturnType<typeof createMemoryVault>) => void,
+  embedder?: MemoryEmbedder,
+) {
   const vault = createMemoryVault();
   vault.seed('Personal/Garden plan.md', gardenPlan);
   seed?.(vault);
@@ -52,18 +56,70 @@ async function fixture(seed?: (vault: ReturnType<typeof createMemoryVault>) => v
   const index = createVaultIndexFake();
   const replaceFile = vi.spyOn(index, 'replaceFile');
   const onPreferenceChange = vi.fn(async () => {});
+  const onIndexChange = vi.fn(async () => {});
   const module = createVaultModule({
     onPreferenceChange,
+    onIndexChange,
     client: vault, indexStore: index,
+    ...(embedder ? { embedder } : {}),
     memoryStore: { getSourceMessage: async (messageId) => ({ messageId, text: 'Save a note about the pergola.' }) },
   });
   await module.synchronize(signal);
   const call = (name: string, args: Record<string, unknown>) =>
     callTool(module, name, args);
-  return { index, replaceFile, vault, write, module, call, releaseReindex, onPreferenceChange, ownerApp: () => ownerApp(module) };
+  onIndexChange.mockClear();
+  return { index, replaceFile, vault, write, module, call, releaseReindex, onPreferenceChange, onIndexChange, ownerApp: () => ownerApp(module) };
 }
 
 describe('vault_search straight after vault_write', () => {
+
+  it('indexes the managed PI map lexically without embedding or a notes.changed event', async () => {
+    const { module, replaceFile, onIndexChange } = await fixture();
+    const ownerSections = Array.from({ length: 25 }, (_, index) => `## Manual section ${index + 1}\nOwner prose ${index + 1}.`).join('\n\n');
+    const content = `# Vault map\n\n${ownerSections}\n\n## Curated map\n\n<!-- jarvis-managed-vault-map:start -->\n## Repositories\nProjects/Jarvis.md\n<!-- jarvis-managed-vault-map:end -->`;
+    await module.indexManagedPiNote(content, signal);
+
+    const indexed = replaceFile.mock.calls.find(([path]) => path === 'PI/Notes/Vault map.md');
+    expect(indexed).toBeDefined();
+    expect(indexed![3].every(({ embedding }) => embedding === null)).toBe(true);
+    expect(indexed![3][0]?.content).toContain('Projects/Jarvis.md');
+    expect(indexed![3][0]?.content).toContain('## Repositories');
+    expect(indexed![3].slice(1).map(({ content }) => content).join('\n')).toContain('Owner prose 25.');
+    expect(onIndexChange).not.toHaveBeenCalled();
+  });
+
+  it('promotes the managed block during regular Vault synchronization too', async () => {
+    const ownerSections = Array.from({ length: 25 }, (_, index) => `## Manual section ${index + 1}\nOwner prose ${index + 1}.`).join('\n\n');
+    const content = `# Vault map\n\n${ownerSections}\n\n## Curated map\n\n<!-- jarvis-managed-vault-map:start -->\n## Repositories\nProjects/Jarvis.md\n<!-- jarvis-managed-vault-map:end -->`;
+    const { replaceFile } = await fixture(vault => vault.seed('PI/Notes/Vault map.md', content));
+    const indexed = replaceFile.mock.calls.find(([path]) => path === 'PI/Notes/Vault map.md');
+    expect(indexed?.[3][0]?.content).toContain('Projects/Jarvis.md');
+    expect(indexed?.[3].slice(1).map(({ content: chunk }) => chunk).join('\n')).toContain('Owner prose 25.');
+    expect(indexed?.[3].every(({ embedding }) => embedding === null)).toBe(true);
+  });
+
+  it('leaves an existing owner-only map note alone during later synchronization', async () => {
+    const { module, replaceFile } = await fixture(vault => vault.seed('PI/Notes/Vault map.md', '# Vault map\n\nOwner-authored note.'));
+    replaceFile.mockClear();
+    await module.synchronize(signal);
+    expect(replaceFile).not.toHaveBeenCalled();
+  });
+
+  it('does not embed a manual write to the fixed managed-map path', async () => {
+    const embed = vi.fn(async () => Array.from({ length: MEMORY_EMBEDDING_DIMENSIONS }, () => 0.1));
+    const { replaceFile, call } = await fixture(
+      vault => vault.seed('PI/Notes/Vault map.md', '# Vault map\n\nOwner prose.'),
+      { model: 'fake-embedding-model', embed },
+    );
+    embed.mockClear();
+    await call('vault_write', {
+      path: 'PI/Notes/Vault map.md', append: 'Manual update.', reason: 'Dan requested an edit', automaticCapture: false,
+    });
+
+    const indexed = replaceFile.mock.calls.filter(([path]) => path === 'PI/Notes/Vault map.md').at(-1);
+    expect(indexed?.[3].every(({ embedding }) => embedding === null)).toBe(true);
+    expect(embed).not.toHaveBeenCalled();
+  });
 
   it('finds the note Jarvis just saved while the re-index it started is still running', async () => {
     const { replaceFile, module, call, releaseReindex } = await fixture();
