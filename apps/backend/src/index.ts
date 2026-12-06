@@ -1820,6 +1820,7 @@ try {
       let admitted = false;
       let attempted = false;
       let deferred = false;
+      let spendMonth = monthKey(at);
       const noAdmission = new Error('Reflection did not receive a background slot');
       const recordUsage = async (item: FoundryModelUsage) => {
         usage.push(item);
@@ -1860,6 +1861,7 @@ try {
               throw noAdmission;
             }
             admitted = true;
+            spendMonth = monthKey(reservation.reservedAt);
             const complete = createFoundryJsonCompletion({
               endpoint: approvalEndpoint, scope: FOUNDRY_SCOPE, maxContentBytes: 16 * 1024,
               getToken: async (scope, abortSignal) => {
@@ -1893,10 +1895,10 @@ try {
           const estimatedDkk = attempted && !usage.length ? PI_WAKE_PREFLIGHT_DKK :
             usage.reduce((sum, item) => sum + estimateCost(item.model, item.inputTokens, item.outputTokens).estimatedDkk, 0);
           await proactiveStore.spend.record({
-            runId, month: monthKey(at), inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
+            runId, month: spendMonth, inputTokens: usage.reduce((sum, item) => sum + item.inputTokens, 0),
             outputTokens: usage.reduce((sum, item) => sum + item.outputTokens, 0),
             estimatedDkk, createdAt: new Date(),
-          }).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));
+          }).then(() => slots.reconcile(runId)).catch(() => logger.warn({ reason: 'spend_record_failed' }, 'pi.reflection'));
         }
       }
     }

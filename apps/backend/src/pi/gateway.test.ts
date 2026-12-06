@@ -1598,6 +1598,43 @@ describe('PI gateway', () => {
       expect(registry.size).toBe(0);
     });
 
+    it('authorizes a background continuation before the next provider response and bills the stopped response', async () => {
+      const { gateway, calls, store } = setup([
+        () => sse(created('resp_1'), ...functionCall('lookup', 'call_budget_1', '{}'), completed(10_000, 2_000, 50)),
+        () => sse(created('resp_2'), ...message('This response must not be sent.'), completed(11_000, 0, 30)),
+      ]);
+      const authorizeContinuation = vi.fn(async () => false);
+
+      const result = await gateway.runBrain({
+        runId: 'run-budget-denied', body: 'WAKE', authorizeContinuation,
+      }, new AbortController().signal);
+
+      expect(authorizeContinuation).toHaveBeenCalledOnce();
+      expect(authorizeContinuation).toHaveBeenCalledWith({ inputTokens: 10_000, cachedTokens: 2_000, outputTokens: 50 });
+      expect(responsesOf(calls)).toHaveLength(1);
+      expect(result).toMatchObject({ ok: false, outcome: 'failed', error: { code: 'pi_budget_exhausted' } });
+      expect(result.usage).toEqual({ inputTokens: 10_000, cachedTokens: 2_000, outputTokens: 50 });
+      expect(store.turns).toMatchObject([{ kind: 'brain', outcome: 'failed', inputTokens: 10_000, outputTokens: 50 }]);
+    });
+
+    it('keeps allowed background continuations in one wake and passes cumulative usage', async () => {
+      const { gateway, calls } = setup([
+        () => sse(created('resp_1'), ...functionCall('lookup', 'call_budget_2', '{}'), completed(10_000, 2_000, 50)),
+        () => sse(created('resp_2'), ...message('Done.'), completed(11_000, 10_000, 30)),
+      ]);
+      const authorizeContinuation = vi.fn(async () => true);
+
+      const result = await gateway.runBrain({
+        runId: 'run-budget-allowed', body: 'WAKE', authorizeContinuation,
+      }, new AbortController().signal);
+
+      expect(authorizeContinuation).toHaveBeenCalledOnce();
+      expect(authorizeContinuation).toHaveBeenCalledWith({ inputTokens: 10_000, cachedTokens: 2_000, outputTokens: 50 });
+      expect(responsesOf(calls)).toHaveLength(2);
+      expect(result).toMatchObject({ ok: true, outcome: 'ok' });
+      expect(result.usage).toEqual({ inputTokens: 21_000, cachedTokens: 12_000, outputTokens: 80 });
+    });
+
     it('ends at once when the turn is cancelled during a follow-up, charging the finished round', async () => {
       const controller = new AbortController();
       const { run, calls, store, registry } = setup([

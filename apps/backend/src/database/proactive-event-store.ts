@@ -584,6 +584,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           ) VALUES (@id, @owner, @now, @count, @activationType, @satisfiedSlot);`);
     },
 
+    // The SQL spend store updates actual_dkk and releases this reservation in its write transaction.
+    async reconcileBatch(_batchId) {},
+
     async reserveBatch(input) {
       const transaction = new sql.Transaction(pool);
       try {
@@ -633,6 +636,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
+          .input('continuation', sql.Bit, input.continuationObservedDkk !== undefined)
+          .input('observedDkk', sql.Decimal(9, 4), input.continuationObservedDkk ?? 0)
           .query<{
             allowed: boolean;
             reason: EventBatchReserveResult['reason'] | null;
@@ -665,21 +670,46 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             );
             DECLARE @existingPolicy char(64);
             DECLARE @existingBatch bit = 0;
+            DECLARE @currentReserved decimal(9,4) = 0;
+            DECLARE @currentActual decimal(9,4) = NULL;
+            DECLARE @currentMonthKey char(7) = NULL;
             SELECT @existingPolicy = policy_revision FROM dbo.proactive_event_batches
               WHERE owner_object_id = @owner AND id = @id;
-            SELECT @existingBatch = 1 FROM dbo.proactive_event_batches
+            SELECT @existingBatch = 1, @currentReserved = reserved_dkk, @currentActual = actual_dkk,
+                @currentMonthKey = month_key
+              FROM dbo.proactive_event_batches
               WHERE owner_object_id = @owner AND id = @id;
             DECLARE @reason varchar(16);
+            DECLARE @targetReserved decimal(9,4) = @currentReserved;
+            IF @observedDkk + @worstCase > @targetReserved
+              SET @targetReserved = @observedDkk + @worstCase;
 
             IF @policyMatches = 0 OR @existingBatch = 1
                 AND (@existingPolicy IS NULL OR @existingPolicy <> @policyRevision)
               SET @reason = 'policy_changed';
-            ELSE IF EXISTS (SELECT 1 FROM dbo.proactive_event_batches
-                WHERE owner_object_id = @owner AND id = @id)
+            ELSE IF @existingBatch = 1 AND @continuation = 0
               SET @reason = NULL;
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND @currentActual IS NOT NULL
+              SET @reason = 'budget_exhausted';
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND
+                (@currentMonthKey IS NULL OR @currentMonthKey <> @monthKey)
+              SET @reason = 'budget_exhausted';
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND @paused = 1
+              SET @reason = 'paused';
+            ELSE IF @existingBatch = 1 AND @continuation = 1 AND
+                @spent + (@reserved - @currentReserved) + @targetReserved > @budgetLimit
+              SET @reason = 'budget_exhausted';
+            ELSE IF @existingBatch = 1 AND @continuation = 1
+            BEGIN
+              UPDATE dbo.proactive_event_batches SET reserved_dkk = @targetReserved
+                WHERE owner_object_id = @owner AND id = @id AND actual_dkk IS NULL;
+              SET @reason = NULL;
+            END
             ELSE IF @digestWindow IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_event_batches
                 WHERE owner_object_id = @owner AND digest_window = @digestWindow)
               SET @reason = 'digest_reserved';
+            ELSE IF @continuation = 1
+              SET @reason = 'policy_changed';
             ELSE IF @paused = 1
               SET @reason = 'paused';
             ELSE IF @quiet = 1 AND @allowQuiet = 0

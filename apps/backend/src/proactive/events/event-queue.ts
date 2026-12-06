@@ -3,6 +3,7 @@ import {
   EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
+import { monthKey } from '../time.js';
 
 export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
 export type DigestOutcome = (typeof digestOutcomes)[number];
@@ -64,6 +65,12 @@ export interface EventBatchReserveInput {
   readonly digestWindow?: string;
   /** Memory-store fallback; SQL reads the owner setting inside the reservation transaction. */
   readonly fallbackAllowed: number;
+  /** Existing batch only: actual cumulative cost observed so far before another PI response. */
+  readonly continuationObservedDkk?: number;
+  /** Memory-store fallback for the same admission check; SQL reads both values in its transaction. */
+  readonly fallbackBudgetDkk?: number;
+  readonly fallbackSpentDkk?: number;
+  readonly fallbackSpentDkkForMonth?: (month: string) => Promise<number>;
 }
 
 export interface EventBatchReserveResult {
@@ -102,6 +109,8 @@ export interface EventQueueStore {
   ): Promise<void>;
   /** Atomically checks the owner allowance and persists the model batch. */
   reserveBatch(input: EventBatchReserveInput): Promise<EventBatchReserveResult>;
+  /** Memory-store reservation cleanup after the spend ledger has committed; SQL reconciles in spend.record. */
+  reconcileBatch(batchId: string): Promise<void>;
   modelBatchesSince(since: Date): Promise<number>;
   lastBatch(): Promise<EventBatchReservation | null>;
   recovery(now: Date): Promise<{
@@ -205,6 +214,8 @@ export function createMemoryEventQueueStore(): EventQueueStore {
   const batches: EventBatchReservation[] = [];
   const batchIds = new Map<string, EventBatchReservation>();
   const digestWindows = new Set<string>();
+  const reservedDkk = new Map<string, { amount: number; month: string }>();
+  let continuationReservationInFlight = false;
   const view = (row: MemoryRow): QueuedEvent => ({
     id: row.id, source: row.source, kind: row.kind, dedupeKey: row.dedupeKey, summary: row.summary,
     detail: structuredClone(row.detail), occurredAt: row.occurredAt, receivedAt: row.receivedAt, attempts: row.attempts,
@@ -340,23 +351,49 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       batches.push(reservation);
       batchIds.set(batchId, reservation);
     },
+    async reconcileBatch(batchId) { reservedDkk.delete(batchId); },
     async reserveBatch(input) {
       const existing = batchIds.get(input.batchId);
       const last = batches.at(-1) ?? null;
       const sampled = input.sampleTime();
       const { at, dayStart, quiet, satisfiedSlot } = sampled;
       const used = batches.filter(({ at: createdAt }) => createdAt >= dayStart).length;
-      if (existing) {
-        return {
-          allowed: true,
-          status: { used, allowed: input.fallbackAllowed, last },
-        };
-      }
       const denied = (reason: NonNullable<EventBatchReserveResult['reason']>): EventBatchReserveResult => ({
         allowed: false,
         reason,
         status: { used, allowed: input.fallbackAllowed, last },
       });
+      if (existing) {
+        if (input.continuationObservedDkk !== undefined) {
+          if (continuationReservationInFlight) return denied('budget_exhausted');
+          continuationReservationInFlight = true;
+          try {
+            const currentMonth = monthKey(at);
+            const currentReserved = reservedDkk.get(input.batchId);
+            if (!currentReserved || currentReserved.month !== currentMonth) return denied('budget_exhausted');
+            const target = Math.max(currentReserved.amount, input.continuationObservedDkk + input.worstCaseDkk);
+            const fallbackSpent = input.fallbackSpentDkkForMonth
+              ? await input.fallbackSpentDkkForMonth(currentMonth)
+              : input.fallbackSpentDkk ?? 0;
+            const otherReserved = [...reservedDkk.entries()]
+              .filter(([id, reservation]) => id !== input.batchId && reservation.month === currentMonth)
+              .reduce((sum, [, reservation]) => sum + reservation.amount, 0);
+            // Memory mode tracks only unreconciled batches; SQL uses its owner lock and spend rows for production admission.
+            if (input.fallbackBudgetDkk !== undefined &&
+                fallbackSpent + otherReserved + target > input.fallbackBudgetDkk + 1e-9) {
+              return denied('budget_exhausted');
+            }
+            reservedDkk.set(input.batchId, { amount: target, month: currentMonth });
+          } finally {
+            continuationReservationInFlight = false;
+          }
+        }
+        return {
+          allowed: true,
+          status: { used, allowed: input.fallbackAllowed, last },
+        };
+      }
+      if (input.continuationObservedDkk !== undefined) return denied('budget_exhausted');
       if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
@@ -368,6 +405,7 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       } as const;
       batches.push(reservation);
       batchIds.set(input.batchId, reservation);
+      reservedDkk.set(input.batchId, { amount: input.worstCaseDkk, month: monthKey(at) });
       if (input.digestWindow) digestWindows.add(input.digestWindow);
       return {
         allowed: true,

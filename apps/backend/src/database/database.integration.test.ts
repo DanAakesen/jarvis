@@ -699,6 +699,69 @@ describe('real SQL Server migration contract', () => {
           policyRevision: budgetPolicy,
           worstCaseDkk: 0.85,
         })).resolves.toMatchObject({ allowed: true });
+        const continuationOwner = randomUUID();
+        const continuationStore = createProactiveStore(pool, continuationOwner);
+        await continuationStore.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+        let continuationAt = new Date('2026-11-15T10:00:00.000Z');
+        const continuationQueue = createProactiveEventStore(pool, continuationOwner);
+        const continuationSlots = createPiBackgroundSlotService({
+          queue: continuationQueue,
+          proactive: continuationStore,
+          now: () => continuationAt,
+        });
+        const continuationPolicy = proactiveSettingsRevision(await continuationStore.settings.read());
+        const continuationRun = randomUUID();
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.4,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        const continuedBatch = await pool.request()
+          .input('owner', sql.UniqueIdentifier, continuationOwner)
+          .query<{ id: string; reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT id, reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(continuedBatch.recordset).toMatchObject([{ id: continuationRun, reserved_dkk: 1, actual_dkk: null }]);
+        continuationAt = new Date(continuationAt.getTime() + 1_000);
+        await expect(continuationSlots.reserve({
+          runId: continuationRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: continuationPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.5,
+        })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted', status: { used: 1 } });
+        expect(await continuationSlots.status()).toMatchObject({ used: 1, allowed: 1 });
+        const rejectedTopUp = await pool.request()
+          .input('owner', sql.UniqueIdentifier, continuationOwner)
+          .query<{ reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(rejectedTopUp.recordset).toMatchObject([{ reserved_dkk: 1, actual_dkk: null }]);
+
+        const rolloverOwner = randomUUID();
+        const rolloverStore = createProactiveStore(pool, rolloverOwner);
+        await rolloverStore.settings.patch({ monthlyBudgetDkk: 1, backgroundTurnsPerDay: 1 });
+        let rolloverAt = new Date('2026-11-30T22:59:00.000Z');
+        const rolloverQueue = createProactiveEventStore(pool, rolloverOwner);
+        const rolloverSlots = createPiBackgroundSlotService({
+          queue: rolloverQueue,
+          proactive: rolloverStore,
+          now: () => rolloverAt,
+        });
+        const rolloverPolicy = proactiveSettingsRevision(await rolloverStore.settings.read());
+        const rolloverRun = randomUUID();
+        await expect(rolloverSlots.reserve({
+          runId: rolloverRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: rolloverPolicy, worstCaseDkk: 0.6,
+        })).resolves.toMatchObject({ allowed: true });
+        rolloverAt = new Date('2026-11-30T23:01:00.000Z');
+        await expect(rolloverSlots.reserve({
+          runId: rolloverRun, eventCount: 1, activationType: 'event', allowQuiet: true,
+          policyRevision: rolloverPolicy, worstCaseDkk: 0.6, continuationObservedDkk: 0.2,
+        })).resolves.toMatchObject({ allowed: false, reason: 'budget_exhausted' });
+        const rolloverBatch = await pool.request()
+          .input('owner', sql.UniqueIdentifier, rolloverOwner)
+          .query<{ month_key: string; reserved_dkk: number; actual_dkk: number | null }>(`
+            SELECT month_key, reserved_dkk, actual_dkk FROM dbo.proactive_event_batches WHERE owner_object_id = @owner;`);
+        expect(rolloverBatch.recordset).toMatchObject([{ month_key: '2026-11', reserved_dkk: 0.6, actual_dkk: null }]);
         const stalePolicy = budgetPolicy;
         await budgetStore.settings.patch({ sources: { x: true } });
         budgetAt = new Date(budgetAt.getTime() + 11 * 60_000);

@@ -12,7 +12,7 @@ import {
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
-import { PI_WAKE_PREFLIGHT_DKK } from '../pricing.js';
+import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
@@ -188,6 +188,25 @@ export function createBrain(options: BrainOptions) {
     if (outcome.run.sent.length) return 'digest sent outreach';
     const attempted = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
     return attempted ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
+  }
+
+  type ContinuationBudgetInput = Omit<Parameters<PiBackgroundSlotService['reserve']>[0],
+    'continuationObservedDkk' | 'worstCaseDkk' | 'policyRevision'>;
+  function authorizeContinuation(input: ContinuationBudgetInput,
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
+    return async (observed: PiUsage): Promise<boolean> => {
+      const topUp = await slots.reserve({
+        ...input,
+        policyRevision: proactiveSettingsRevision(settings),
+        worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+        continuationObservedDkk: piCostDkk(observed),
+      });
+      if (!topUp.allowed) {
+        log('info', { reason: topUp.reason ?? 'continuation_budget_exhausted', continuation: true });
+        return false;
+      }
+      return true;
+    };
   }
 
   async function claimSweepDigest(
@@ -458,6 +477,7 @@ export function createBrain(options: BrainOptions) {
       return result(reservation.reason, claimed.length);
     }
     lastWakeAt = current.getTime();
+    const reservationMonth = monthKey(reservation.reservedAt);
     const sections = await Promise.all([
       wakeSources(settings, current, signal),
       digest ? digestSections(survivors, settings, signal) : [],
@@ -474,13 +494,21 @@ export function createBrain(options: BrainOptions) {
         brainInstructions: settings.brainInstructions,
         policyNote: policyNote(settings), budgetNote, feedback: await feedbackForWake(signal),
       }),
+      authorizeContinuation: authorizeContinuation({
+        runId,
+        eventCount: survivors.length,
+        activationType,
+        satisfiedSlot: slotKey,
+        allowQuiet: activationType === 'event' && !digestOnly,
+        ...(digest ? { digestWindow: digest } : {}),
+      }, settings),
     }, signal);
     const at = now();
     // Reconcile the provisional worst case even when the provider returned zero tokens.
     await proactive.spend.record({
-      runId, month: monthKey(at), inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
+      runId, month: reservationMonth, inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
       estimatedDkk: outcome.costDkk, createdAt: at,
-    }).catch(() => log('warn', { reason: 'spend_record_failed' }));
+    }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
@@ -582,6 +610,7 @@ export function createBrain(options: BrainOptions) {
         : reservation.reason);
       return;
     }
+    const reservationMonth = monthKey(reservation.reservedAt);
     const previousCheckIns = morningCheckIn && options.piStore.recentMorningCheckIns
       ? bounded(options.piStore.recentMorningCheckIns(options.owner, current,
         AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => undefined)
@@ -620,6 +649,13 @@ export function createBrain(options: BrainOptions) {
         budgetNote,
         morningCheckIn,
       }),
+      authorizeContinuation: authorizeContinuation({
+        runId: claim.run.id,
+        eventCount: folded.length,
+        activationType: 'scheduled',
+        satisfiedSlot: claim.run.slot,
+        allowQuiet: claim.run.trigger === 'manual',
+      }, settings),
     }, signal);
     const at = now();
     let morningFailure: BrainLogReason | undefined;
@@ -650,12 +686,12 @@ export function createBrain(options: BrainOptions) {
     // As on the tick path: a ledger write that fails is logged, it does not turn a wake that happened into a failed run.
     await options.proactive.spend.record({
       runId: claim.run.id,
-      month: monthKey(at),
+      month: reservationMonth,
       inputTokens: outcome.usage.inputTokens,
       outputTokens: outcome.usage.outputTokens,
       estimatedDkk: outcome.costDkk,
       createdAt: at,
-    }).catch(() => log('warn', { reason: 'spend_record_failed' }));
+    }).then(() => slots.reconcile(claim.run.id)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({
       runId: claim.run.id, costDkk: outcome.costDkk, events: folded.length, run: outcome.run, due: extra.due,
     }, signal).catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));

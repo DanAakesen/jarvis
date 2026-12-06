@@ -171,6 +171,8 @@ export interface PiGateway extends ConversationAgent {
     readonly activationSource?: string | null;
     readonly slotKey?: string | null;
     readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+    /** Background-only admission for another model response, based on completed response usage. */
+    readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
   }, signal: AbortSignal): Promise<PiBrainRunResult>;
   /** Never spends when over the cap or after failures: it then returns `skipped` instead of calling the model. */
   warm(signal: AbortSignal): Promise<PiWarmResult>;
@@ -1050,12 +1052,21 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each
    * response's own usage for a turn that fails part-way.
    */
-  async function* respond(conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn): AsyncGenerator<PiEvent> {
+  async function* respond(
+    conversationId: string,
+    input: string,
+    signal: AbortSignal,
+    turn?: ResponseTurn,
+    authorizeContinuation?: (observed: PiUsage) => Promise<boolean>,
+  ): AsyncGenerator<PiEvent> {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
     const resolved = new Set<string>();
     const total = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
     for (let round = 1; ; round += 1) {
+      if (round > 1 && authorizeContinuation && !await authorizeContinuation({ ...total })) {
+        throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+      }
       // Delegation also closes the provider response if the consumer stops between chunks.
       const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn);
       total.inputTokens += usage.inputTokens;
@@ -1456,6 +1467,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     readonly activationSource?: string | null;
     readonly slotKey?: string | null;
     readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+    /** Background-only admission for another model response, based on completed response usage. */
+    readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
   }, signal: AbortSignal): Promise<PiBrainRunResult> {
     const started = performance.now();
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
@@ -1497,7 +1510,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.body,
         ...(overview ? { notes: [overview.text] } : {}),
       });
-      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs))) {
+      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs), input.authorizeContinuation)) {
         spend.note(event);
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
