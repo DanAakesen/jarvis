@@ -14,7 +14,7 @@ import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js'
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
 import { PI_WAKE_PREFLIGHT_DKK } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
-import type { PiGateway } from '../gateway.js';
+import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, type BrainComms } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
@@ -62,6 +62,7 @@ export interface BrainOptions {
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext) => Promise<string[]>;
   readonly readDigestLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
+  readonly readDigestRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
   readonly owner: string;
   readonly timeZone: string;
   readonly now: () => Date;
@@ -145,6 +146,50 @@ export function createBrain(options: BrainOptions) {
       return [...preference, 'Additional source context unavailable for this turn.'];
     }
   }
+  async function digestSections(
+    events: readonly QueuedEvent[],
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+    signal: AbortSignal,
+  ): Promise<string[]> {
+    const changes = events.filter(isDigestChange);
+    if (!changes.length) return [];
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)]);
+    const [looseEnds, recall] = await Promise.all([
+      settings.sources.notes && options.readDigestLooseEnds
+        ? bounded(options.readDigestLooseEnds(timeout), diagnosticReadMs).catch(() => ['Loose Ends context is unavailable.'])
+        : [],
+      options.readDigestRecall
+        ? bounded(options.readDigestRecall(changes, timeout), diagnosticReadMs).catch(() => ['Relevant memory context is unavailable.'])
+        : [],
+    ]);
+    return [...looseEnds, ...recall];
+  }
+
+  function digestResult(outcome: PiBrainRunResult): string {
+    if (outcome.run.sent.length) return 'digest sent outreach';
+    const attempted = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
+    return attempted ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
+  }
+
+  async function claimSweepDigest(
+    at: Date,
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+  ): Promise<QueuedEvent[]> {
+    const entries = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    const survivors: QueuedEvent[] = [];
+    const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
+    for (const entry of entries) {
+      if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
+      else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
+        rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
+      } else if (at.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
+        rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
+      } else survivors.push(entry);
+    }
+    if (rejected.length) await queue.settle(rejected, at);
+    return survivors;
+  }
+
   const policyNote = (settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>): string => {
     const enabledCategories = Object.entries(settings.categories)
       .filter(([, enabled]) => enabled).map(([category]) => category);
@@ -389,10 +434,7 @@ export function createBrain(options: BrainOptions) {
     lastWakeAt = current.getTime();
     const sections = await Promise.all([
       wakeSources(settings, current, signal),
-      digest && settings.sources.notes && options.readDigestLooseEnds
-        ? bounded(options.readDigestLooseEnds(AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs)
-          .catch(() => ['Loose Ends context is unavailable.'])
-        : [],
+      digest ? digestSections(survivors, settings, signal) : [],
     ]);
     const outcome = await options.gateway.runBrain({
       runId,
@@ -416,11 +458,9 @@ export function createBrain(options: BrainOptions) {
     await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
-      const attemptedOutreach = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
-      const digestResult = outcome.run.sent.length ? 'digest sent outreach'
-        : attemptedOutreach ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
+      const decision = digestResult(outcome);
       await queue.settle(survivors.map(event => ({
-        id: event.id, outcome: isDigestChange(event) ? digestResult : `brain wake ${runId.slice(0, 8)}`, batchId: runId,
+        id: event.id, outcome: isDigestChange(event) ? decision : `brain wake ${runId.slice(0, 8)}`, batchId: runId,
       })), at);
     } else {
       const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
@@ -498,9 +538,10 @@ export function createBrain(options: BrainOptions) {
         return;
       }
     }
+    const folded = claim.run.slot && claim.run.trigger !== 'manual' ? await claimSweepDigest(current, settings) : [];
     const reservation = await slots.reserve({
       runId: claim.run.id,
-      eventCount: 0,
+      eventCount: folded.length,
       activationType: 'scheduled',
       satisfiedSlot: claim.run.slot,
       allowQuiet: claim.run.trigger === 'manual',
@@ -508,13 +549,16 @@ export function createBrain(options: BrainOptions) {
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
     });
     if (!reservation.allowed) {
+      if (folded.length) await queue.retryLater(folded.map(({ id }) => id), current);
       await finishWithoutWake(claim, 'skipped', reservation.reason === 'spaced'
         ? 'satisfied_by_recent_activation'
         : reservation.reason);
       return;
     }
+    const context = await Promise.all([wakeSources(settings, current, signal), digestSections(folded, settings, signal)]);
     const outcome = await options.gateway.runBrain({
       runId: claim.run.id,
+      evidence: activationEvidence(folded),
       activationType: 'scheduled',
       activationSource: claim.run.trigger === 'manual' ? 'manual' : 'timer',
       slotKey: claim.run.slot,
@@ -524,8 +568,8 @@ export function createBrain(options: BrainOptions) {
         activationSource: claim.run.trigger === 'manual' ? 'manual' : 'timer',
         now: current,
         timeZone: options.timeZone,
-        events: [],
-        sections: [...extra.sections, ...await wakeSources(settings, current, signal)],
+        events: folded,
+        sections: [...extra.sections, ...context.flat()],
         brainInstructions: claim.run.slot?.endsWith('T07:00')
           ? [settings.brainInstructions, morningRitualInstruction].filter(Boolean).join('\n')
           : settings.brainInstructions,
@@ -535,6 +579,16 @@ export function createBrain(options: BrainOptions) {
       }),
     }, signal);
     const at = now();
+    if (folded.length) {
+      if (outcome.ok) {
+        const decision = digestResult(outcome);
+        await queue.settle(folded.map(({ id }) => ({ id, outcome: decision, batchId: claim.run.id })), at);
+      } else {
+        const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
+        await queue.retryLater(folded.map(({ id }) => id), retryAt);
+        wake(retryAt);
+      }
+    }
     // As on the tick path: a ledger write that fails is logged, it does not turn a wake that happened into a failed run.
     await options.proactive.spend.record({
       runId: claim.run.id,
@@ -545,13 +599,13 @@ export function createBrain(options: BrainOptions) {
       createdAt: at,
     }).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({
-      runId: claim.run.id, costDkk: outcome.costDkk, events: 0, run: outcome.run, due: extra.due,
+      runId: claim.run.id, costDkk: outcome.costDkk, events: folded.length, run: outcome.run, due: extra.due,
     }, signal).catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (pendingLogs.length < maxPendingLogs) {
       pendingLogs.push({
         runId: claim.run.id,
         at,
-        events: [],
+        events: folded,
         extra: extra.lines,
         result: outcome,
         errorMessage: outcome.error?.code,
@@ -564,7 +618,7 @@ export function createBrain(options: BrainOptions) {
     log(outcome.ok ? 'info' : 'warn', {
       reason: outcome.ok ? 'scheduled_done' : failedReason,
       trigger: claim.run.trigger,
-      events: 0,
+      events: folded.length,
       sent: outcome.run.sent.length,
       tools: outcome.toolResults.length,
       costDkk: Number(outcome.costDkk.toFixed(4)),

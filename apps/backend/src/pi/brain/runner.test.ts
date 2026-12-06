@@ -112,6 +112,22 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes).toHaveLength(2);
   });
 
+  it('reviews pending changes during the existing evening sweep and avoids a second digest wake', async () => {
+    const t = setup({ start: '2026-11-16T17:00:00Z' });
+    await t.ready;
+    await t.enqueue(digestChange(event(43, 'github', t.now().toISOString()), t.now()));
+    expect(await t.queue.hasWork(t.now())).toBe(false);
+    const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+    await t.brain.runScheduled(claim!, signal());
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]?.run.evidence).toContainEqual(expect.objectContaining({ source: 'factory' }));
+    expect(await t.queue.lastDigest()).toEqual({ at: t.now(), outcome: 'digest chose silence' });
+
+    t.clock.t = nextDigestAt(t.now());
+    expect((await t.tick()).outcome).toBe('empty');
+    expect(t.gateway.wakes).toHaveLength(1);
+  });
+
   it('shows when a digest tried to message with unverified evidence', async () => {
     const t = setup({ start: '2026-11-16T08:30:00Z', decide: async ({ run }) => {
       run.outreachHeld = 'missing_evidence';

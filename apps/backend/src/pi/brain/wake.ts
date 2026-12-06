@@ -1,7 +1,7 @@
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { formatLocalTime } from '../prompt.js';
 import type { PiProactiveMessageFeedback } from '../store.js';
-import type { QueuedEvent } from '../../proactive/events/types.js';
+import { isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 
 export const MAX_WAKE_EVENTS = 30;
 
@@ -54,7 +54,7 @@ export function formatWake(input: WakeInput): string {
       lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${detail}`);
     }
   }
-  if (input.activationSource === 'digest') {
+  if (events.some(isDigestChange)) {
     lines.push('', 'Review every change together. Speak, keep a note for later, or record why the change did not warrant outreach. A relevant GitHub or Vault update can be worth a message.');
   }
   if (events.some(event => event.source === 'calendar' && event.kind === 'event.new_or_changed')) {
