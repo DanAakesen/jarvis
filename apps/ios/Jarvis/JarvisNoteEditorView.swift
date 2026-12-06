@@ -2,8 +2,15 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisNoteEditorLayout {
+    static func scaledSpacing(_ value: CGFloat, _ theme: JarvisSwiftUITheme) -> CGFloat {
+        value * theme.spacing.medium / JarvisSwiftUITheme.baseline.spacing.medium
+    }
+}
+
 /// Edits the title and body together. Failed writes and conflicts preserve the local draft.
 struct JarvisNoteEditorSheet: View {
+    @Environment(\.jarvisTheme) private var theme
     enum Mode: Equatable {
         case create(folder: String, staged: [String])
         case edit(VaultNote)
@@ -268,7 +275,7 @@ struct JarvisNoteEditorSheet: View {
                         }
                     }
                 }
-            }.frame(maxHeight: 120)
+            }.frame(maxHeight: JarvisNoteEditorLayout.scaledSpacing(120, theme))
         } label: { Label(copy[.linkedNotes] + "  " + String(unique.count), systemImage: "link").foregroundStyle(JarvisTextTone.primary.style) }
             .padding(.horizontal).jarvisPadding(.vertical, .listRowVertical).jarvisDashboardSurface()
     }
@@ -601,7 +608,7 @@ struct JarvisNoteConflictSheet: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             JarvisIcon(row.kind == .added ? .plus : row.kind == .removed ? .minus : .circleFill)
                                 .font(.caption2)
-                                .frame(width: 14)
+                                .frame(width: JarvisNoteEditorLayout.scaledSpacing(14, theme))
                                 .foregroundStyle(row.kind == .same ? Color.secondary.opacity(0.4) : Color.primary)
                                 .accessibilityHidden(true)
                             Text(row.text.isEmpty ? " " : row.text)

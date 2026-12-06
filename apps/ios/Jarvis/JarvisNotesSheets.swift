@@ -2,10 +2,17 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisNotesSheetLayout {
+    static func selectedFolderCornerRadius(_ theme: JarvisSwiftUITheme) -> CGFloat {
+        12 * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface
+    }
+}
+
 /// Choose folder: the vault root and every normal folder, nested ones included. Expanding a folder and choosing it
 /// are separate targets, and the chosen one carries a check mark. A folder inventory error offers Retry; no tree
 /// is ever invented. New folders are only staged: the vault stores a folder when its first note is saved.
 struct JarvisFolderChooserSheet: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
     let initial: String
@@ -144,7 +151,7 @@ struct JarvisFolderChooserSheet: View {
                     }
                 }
                 .jarvisPadding(.horizontal, .small)
-                .background(isSelected ? Color.primary.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+                .background(isSelected ? Color.primary.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: JarvisNotesSheetLayout.selectedFolderCornerRadius(theme)))
             }
             .accessibilityValue(isSelected ? copy[.selected] : "")
             .accessibilityAddTraits(isSelected ? .isSelected : [])

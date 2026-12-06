@@ -2,6 +2,13 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisNotesChromeLayout {
+    /// Lets scrolling note rows pass beneath the dock's fading readability backdrop.
+    static func dockFadeTopExtension(_ theme: JarvisSwiftUITheme) -> CGFloat {
+        -56 * theme.spacing.medium / JarvisSwiftUITheme.baseline.spacing.medium
+    }
+}
+
 /// The page header with its menu, the fixed dock (mode switch or search scopes, Search and a separate plus) and the
 /// sheets that belong to them.
 extension JarvisNotesArea {
@@ -150,7 +157,7 @@ extension JarvisNotesArea {
                 stops: [.init(color: .clear, location: 0), .init(color: JarvisDesignTokens.pageBackground.opacity(0.96), location: 0.3)],
                 startPoint: .top, endPoint: .bottom
             )
-            .padding(.top, -56)
+            .padding(.top, JarvisNotesChromeLayout.dockFadeTopExtension(theme))
             .ignoresSafeArea(edges: .bottom)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
