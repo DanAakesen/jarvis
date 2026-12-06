@@ -51,6 +51,9 @@ struct JarvisSettingsEditorView: View {
     @State private var saving = false
     @State private var selectedCard = "next"
     @State private var error: String?
+    @State private var profileHistory: [JarvisProfileHistoryEntry] = []
+    @State private var historyError: String?
+    @State private var restoringProfile = false
 
     private var fields: [JarvisSettingsField] {
         switch detail {
@@ -64,10 +67,9 @@ struct JarvisSettingsEditorView: View {
             ] + JarvisSurfaceSettings.keys.map { colour("appearance." + $0, .primaryColour) }
         case .instructions, .personality, .identity:
             return [
-                multiline("identity.description", .identityDescription, maximumLength: 2_000),
-                choice("personality.tone", .tone, response?.options["personalityTones"]?.arrayValues ?? []),
+                multiline("identity.description", .soul, maximumLength: 3_000),
+                multiline("aboutMe.text", .aboutMe, maximumLength: 3_000),
                 choice("personality.responseStyle", .responseStyle, response?.options["personalityResponseStyles"]?.arrayValues ?? []),
-                multiline("personality.customInstructions", .generalInstructions, maximumLength: 2_000),
                 multiline("personality.modeInstructions.present", .presentInstructions, maximumLength: 2_000),
                 multiline("personality.modeInstructions.away", .awayInstructions, maximumLength: 2_000),
                 multiline("personality.modeInstructions.on_the_move", .onTheMoveInstructions, maximumLength: 2_000),
@@ -261,6 +263,35 @@ struct JarvisSettingsEditorView: View {
                     .disabled(response == nil || readOnly || saving)
                     .accessibilityHint(response == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
             }
+            if detail == .instructions {
+                Section(copy(.profileHistory)) {
+                    if let historyError {
+                        Text(historyError).foregroundStyle(.secondary)
+                        JarvisLabelledButton(title: copy(.retry), systemImage: "arrow.clockwise", isDisabled: restoringProfile) {
+                            Task { await loadProfileHistory() }
+                        }
+                    } else {
+                        let currentSoul = response?.string(area: "identity", key: "description") ?? ""
+                        let currentAboutMe = response?.string(area: "aboutMe", key: "text") ?? ""
+                        let previous = profileHistory.filter { $0.content != ($0.field == "soul" ? currentSoul : currentAboutMe) }
+                        if previous.isEmpty {
+                            Text(copy(.profileHistoryEmpty)).foregroundStyle(.secondary)
+                        }
+                        ForEach(previous) { entry in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(entry.field == "soul" ? copy(.soul) : copy(.aboutMe)) · \(copy(.revision)) \(entry.revision)")
+                                    Text(entry.changedAt).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                JarvisLabelledButton(title: copy(.restore), isBusy: restoringProfile, isDisabled: readOnly) {
+                                    Task { await restoreProfile(entry) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if detail == .appearance {
                 Section("Surface appearance") {
                     ZStack {
@@ -349,7 +380,10 @@ struct JarvisSettingsEditorView: View {
             }
             .sharedBackgroundVisibility(.hidden)
         }
-        .task { initializeDraft() }
+        .task {
+            initializeDraft()
+            if detail == .instructions { await loadProfileHistory() }
+        }
         .onChange(of: response) { _, _ in
             if detail == .appearance, !hasChanges {
                 editState = nil
@@ -610,6 +644,32 @@ struct JarvisSettingsEditorView: View {
         case "codex": .roleCodex
         case "copilot": .roleCopilot
         default: .model
+        }
+    }
+
+    private func loadProfileHistory() async {
+        guard let client else { historyError = copy(.unavailable); return }
+        do {
+            profileHistory = try await client.loadProfileHistory()
+            historyError = nil
+        } catch {
+            historyError = copy(.loadFailed)
+        }
+    }
+
+    private func restoreProfile(_ entry: JarvisProfileHistoryEntry) async {
+        guard let client, !readOnly, !restoringProfile else { return }
+        restoringProfile = true
+        defer { restoringProfile = false }
+        let area = entry.field == "soul" ? "identity" : "aboutMe"
+        let key = entry.field == "soul" ? "description" : "text"
+        do {
+            let saved = try await client.saveSettings(.init(areas: [area: [key: .string(entry.content)]]))
+            onSaved(saved)
+            dismiss()
+        } catch {
+            historyError = copy(.saveFailed)
+            onFailure(error)
         }
     }
 

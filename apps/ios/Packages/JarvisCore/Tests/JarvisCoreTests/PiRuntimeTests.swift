@@ -3,6 +3,15 @@ import XCTest
 @testable import JarvisCore
 
 final class PiRuntimeTests: XCTestCase {
+    func testSoulAndAboutMeCanBeSavedAsBoundedProfileText() throws {
+        XCTAssertNoThrow(try JarvisSettingsLogic.validateSettingsPatch(
+            JarvisSettingsPatch(area: "identity", key: "description", value: .string(String(repeating: "s", count: 3_000)))))
+        XCTAssertNoThrow(try JarvisSettingsLogic.validateSettingsPatch(
+            JarvisSettingsPatch(area: "aboutMe", key: "text", value: .string("Synthetic profile"))))
+        XCTAssertThrowsError(try JarvisSettingsLogic.validateSettingsPatch(
+            JarvisSettingsPatch(area: "aboutMe", key: "text", value: .string(String(repeating: "x", count: 3_001)))))
+    }
+
     @MainActor
     func testSharedMaterialDefaultsValidationAndPersistence() throws {
         let suite = "material-tests-" + UUID().uuidString

@@ -332,6 +332,16 @@ public struct JarvisOwnerProfile: Codable, Equatable, Sendable {
     public let name: String
 }
 
+public struct JarvisProfileHistoryEntry: Decodable, Equatable, Sendable, Identifiable {
+    public let field: String
+    public let revision: Int
+    public let content: String
+    public let changedBy: String
+    public let sourceMessageId: String?
+    public let changedAt: String
+    public var id: String { "\(field)-\(revision)" }
+}
+
 public enum JarvisSettingsClientError: Error, Equatable, Sendable {
     case signInRequired
     case notOwner
@@ -356,6 +366,12 @@ public struct JarvisSettingsClient: Sendable {
 
     public func loadSettings() async throws -> JarvisSettingsResponse {
         try await send(.get, path: ["settings"], idempotent: true)
+    }
+
+    public func loadProfileHistory() async throws -> [JarvisProfileHistoryEntry] {
+        struct Response: Decodable { let entries: [JarvisProfileHistoryEntry] }
+        let response: Response = try await send(.get, path: ["settings", "profile-history"], idempotent: true)
+        return response.entries
     }
 
     /// Conditional read for the repository layer.
@@ -828,8 +844,10 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value, options: ["british_butler", "warm", "direct", "playful"])
                 case ("personality", "responseStyle"):
                     valid = validSettingsFieldValue(value, options: ["concise", "balanced", "detailed"])
-                case ("personality", "customInstructions"), ("identity", "description"), ("homeBrief", "instruction"):
+                case ("personality", "customInstructions"), ("homeBrief", "instruction"):
                     valid = validSettingsFieldValue(value, maximumLength: 2_000)
+                case ("identity", "description"), ("aboutMe", "text"):
+                    valid = validSettingsFieldValue(value, maximumLength: 3_000)
                 case ("personality", "modeInstructions"):
                     if case .object(let modes) = value {
                         valid = !modes.isEmpty && modes.allSatisfy { mode, text in

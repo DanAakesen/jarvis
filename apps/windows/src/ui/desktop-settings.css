@@ -41,4 +41,9 @@
 .settings-fields input[type=checkbox] { width:18px; height:18px; accent-color:var(--amber); }
 .settings-save { justify-content:flex-end; padding:12px 0; position:sticky; bottom:0; background:var(--page); }
 .settings-save span { color:var(--muted); margin-right:auto; font-size:13px; }
+.profile-history { margin-top:18px; }
+.profile-history h3 { margin:0 0 8px; font-size:16px; font-weight:550; }
+.profile-history-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid var(--control-line); }
+.profile-history-row span { display:grid; gap:4px; }
+.profile-history-row small { color:var(--muted); }
 @media(max-width:720px) { .settings-layout { grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr); gap:8px; }.settings-layout nav { flex-direction:row;overflow-x:auto; }.settings-layout nav button { white-space:nowrap; } }

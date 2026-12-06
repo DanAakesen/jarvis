@@ -1,7 +1,7 @@
 import sql from 'mssql';
 import { defaultTiboResetWatch, normalizeXWatches } from '@jarvis/contracts';
 import { databaseReadRequest } from './wake-retry.js';
-import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type ProfileChange, type ProfileHistoryEntry, type SettingsPatch, type SettingsStore } from '../core/settings.js';
+import { appearanceStoreKeys, flattenSettings, settingsStoreKeys, xWatchlistStoreKey, XWatchlistConflict, type ProfileChange, type SettingsPatch, type SettingsStore } from '../core/settings.js';
 
 export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
   return {
@@ -33,8 +33,14 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
       const result = await databaseReadRequest(pool).query<{
         field: 'soul' | 'about_me'; revision: number; content: string; changed_by: string;
         source_message_id: string | null; changed_at: Date;
-      }>(`SELECT field, revision, content, changed_by, CONVERT(varchar(30), source_message_id) AS source_message_id, changed_at
-          FROM dbo.profile_history ORDER BY field, revision DESC;`);
+      }>(`WITH ranked AS (
+            SELECT field, revision, content, changed_by,
+              CONVERT(varchar(30), source_message_id) AS source_message_id, changed_at,
+              ROW_NUMBER() OVER (PARTITION BY field ORDER BY revision DESC) AS position
+            FROM dbo.profile_history
+          )
+          SELECT field, revision, content, changed_by, source_message_id, changed_at
+          FROM ranked WHERE position <= 20 ORDER BY field, revision DESC;`);
       return result.recordset.map(row => ({ field: row.field, revision: row.revision, content: row.content,
         changedBy: row.changed_by, sourceMessageId: row.source_message_id, changedAt: row.changed_at.toISOString() }));
     },
