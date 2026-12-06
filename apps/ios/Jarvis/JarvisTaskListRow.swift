@@ -153,7 +153,7 @@ struct JarvisTaskListRow: View {
             Text(due)
                 .font(.subheadline)
                 .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
-                .foregroundStyle(overdue ? Color.red : Color.secondary)
+        .foregroundStyle(overdue ? JarvisStatusRole.overdue.color : Color.secondary)
         }
     }
 }

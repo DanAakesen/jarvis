@@ -93,7 +93,7 @@ struct JarvisTaskRowContent: View {
                 if task.priority != .normal {
                     Label(JarvisTaskFormat.priority(task.priority, copy: copy), systemImage: "flag")
                         .font(.footnote)
-                        .foregroundStyle(task.priority == .high ? Color.red : JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(task.priority == .high ? JarvisStatusRole.highPriority.color : JarvisDesignTokens.primaryAccent)
                 }
             }
             .jarvisPadding(.vertical, .listRowVertical)
@@ -119,7 +119,7 @@ struct JarvisTaskRowContent: View {
         if let due {
             Text(due)
                 .font(.footnote)
-                .foregroundStyle(overdue ? Color.red : Color.secondary)
+                        .foregroundStyle(overdue ? JarvisStatusRole.overdue.color : Color.secondary)
         }
     }
 }

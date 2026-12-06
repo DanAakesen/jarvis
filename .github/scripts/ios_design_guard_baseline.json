@@ -52,7 +52,7 @@
     "numericPadding": 2,
     "numericFrame": 0,
     "numericCornerRadius": 0,
-    "rawStatusColor": 3
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisFactoryArea.swift": {
     "glassEffect": 0,
@@ -62,7 +62,7 @@
     "numericPadding": 1,
     "numericFrame": 0,
     "numericCornerRadius": 0,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisFactoryTaskDetailView.swift": {
     "glassEffect": 0,
@@ -72,7 +72,7 @@
     "numericPadding": 3,
     "numericFrame": 5,
     "numericCornerRadius": 0,
-    "rawStatusColor": 4
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisGateRootView.swift": {
     "glassEffect": 0,
@@ -145,7 +145,7 @@
     "numericPadding": 4,
     "numericFrame": 0,
     "numericCornerRadius": 0,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisNotesArea+Chrome.swift": {
     "glassEffect": 0,
@@ -173,7 +173,7 @@
     "numericPadding": 4,
     "numericFrame": 0,
     "numericCornerRadius": 0,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisNotesSheets.swift": {
     "glassEffect": 0,
@@ -183,7 +183,7 @@
     "numericPadding": 1,
     "numericFrame": 0,
     "numericCornerRadius": 1,
-    "rawStatusColor": 2
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisNoteTableGrid.swift": {
     "glassEffect": 0,
@@ -211,7 +211,7 @@
     "numericPadding": 3,
     "numericFrame": 0,
     "numericCornerRadius": 0,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisProactiveInlineSettings.swift": {
     "glassEffect": 0,
@@ -221,7 +221,7 @@
     "numericPadding": 0,
     "numericFrame": 2,
     "numericCornerRadius": 0,
-    "rawStatusColor": 2
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisSettingsEditorView.swift": {
     "glassEffect": 0,
@@ -231,7 +231,7 @@
     "numericPadding": 0,
     "numericFrame": 0,
     "numericCornerRadius": 1,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisSettingsResourceViews.swift": {
     "glassEffect": 0,
@@ -241,7 +241,7 @@
     "numericPadding": 0,
     "numericFrame": 1,
     "numericCornerRadius": 0,
-    "rawStatusColor": 8
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisStatusArea.swift": {
     "glassEffect": 0,
@@ -260,7 +260,7 @@
     "numericPadding": 3,
     "numericFrame": 0,
     "numericCornerRadius": 0,
-    "rawStatusColor": 3
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisTodayActivityCard.swift": {
     "glassEffect": 0,
@@ -279,7 +279,7 @@
     "numericPadding": 2,
     "numericFrame": 1,
     "numericCornerRadius": 0,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisTodayScreen.swift": {
     "glassEffect": 0,
@@ -289,7 +289,7 @@
     "numericPadding": 6,
     "numericFrame": 3,
     "numericCornerRadius": 1,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisUsageArea.swift": {
     "glassEffect": 0,
@@ -317,33 +317,33 @@
     "numericPadding": 1,
     "numericFrame": 0,
     "numericCornerRadius": 0,
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisActivitySheet.swift": {
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisFactoryNewTaskSheet.swift": {
-    "rawStatusColor": 2
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisHealthArea.swift": {
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisLiftEditorSheet.swift": {
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisSettingsArea.swift": {
-    "rawStatusColor": 4
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisSettingsDeploymentViews.swift": {
-    "rawStatusColor": 2
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisSwipeRow.swift": {
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisTaskListRow.swift": {
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   },
   "apps/ios/Jarvis/WorkspacesView.swift": {
-    "rawStatusColor": 1
+    "rawStatusColor": 0
   }
 }

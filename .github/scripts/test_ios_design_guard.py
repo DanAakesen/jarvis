@@ -74,6 +74,10 @@ class DesignGuardTests(unittest.TestCase):
             )
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawStatusColor"], 2)
 
+    def test_status_color_guard_is_zero_in_the_repository(self):
+        counts = guard.scan(guard.ROOT)
+        self.assertEqual(sum(rules.get("rawStatusColor", 0) for rules in counts.values()), 0)
+
     def test_sheet_and_state_recipes_block_new_private_implementations(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -70,7 +70,7 @@ struct WorkspacesView: View {
     private var connectionStatus: some View {
         Label(runtime.connectionStatus.title(language: language), systemImage: runtime.connectionStatus.symbolName)
             .font(.footnote)
-            .foregroundStyle(runtime.connectionStatus == .connected ? Color.secondary : Color.orange)
+                .foregroundStyle(runtime.connectionStatus == .connected ? Color.secondary : JarvisStatusRole.disconnected.color)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, JarvisDesignTokens.contentSpacing)
             .accessibilityLabel(formatted(.connectionLabel, runtime.connectionStatus.title(language: language)))

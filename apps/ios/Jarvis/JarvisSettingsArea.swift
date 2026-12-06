@@ -331,7 +331,7 @@ struct JarvisSettingsArea: View {
             }
             .disabled(signingOut || client == nil)
             .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.destructive.color)
             .accessibilityIdentifier("settings.signOut")
         }
         if visibleAccountActions.contains("signOutAll") {
@@ -342,7 +342,7 @@ struct JarvisSettingsArea: View {
             }
             .disabled(signingOut || client == nil)
             .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.destructive.color)
             .accessibilityIdentifier("settings.signOutAll")
         }
     }

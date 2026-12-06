@@ -131,6 +131,7 @@ public enum JarvisTextTone {
 /// Native semantic status treatments across Apple surfaces.
 public enum JarvisStatusRole {
     case running, attention, success, failure
+    case destructive, overdue, highPriority, disconnected
 
     public var color: Color {
         switch self {
@@ -138,6 +139,8 @@ public enum JarvisStatusRole {
         case .attention: .yellow
         case .success: .green
         case .failure: .red
+        case .destructive, .overdue, .highPriority: .red
+        case .disconnected: .orange
         }
     }
 }
