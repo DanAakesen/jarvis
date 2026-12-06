@@ -82,7 +82,7 @@ interface CredentialStatus {
 }
 
 interface SettingsResponse { settings: Settings; options: SettingsOptions; credentials: CredentialStatus[] }
-interface ProfileHistoryEntry { field: 'soul' | 'about_me'; revision: number; content: string; changedBy: string; sourceMessageId: string | null; changedAt: string }
+interface ProfileHistoryEntry { field: 'soul' | 'about_me'; revision: number; content: string; changedBy: string; sourceMessageId: string | null; sourceMessageIds: string[]; changedAt: string }
 type LoadState = 'loading' | 'ready' | 'error';
 
 const optionLabels: Record<string, string> = {
@@ -129,8 +129,8 @@ function ProfileHistory({
     {error ? <p role="status" className="settings-feedback">{error} <button className="secondary-button" type="button" onClick={onRetry}>Retry</button></p>
       : previous.length === 0 ? <p className="settings-explanation">Changes to Soul and About me will appear here.</p>
         : <ul className="settings-list">
-          {previous.map(entry => <li key={`${entry.field}-${entry.revision}`}>
-            <span>{entry.field === 'soul' ? 'Soul' : 'About me'} · revision {entry.revision}<small>{new Date(entry.changedAt).toLocaleString()} · {entry.changedBy.replace('_', ' ')}</small></span>
+      {previous.map(entry => <li key={`${entry.field}-${entry.revision}`}>
+            <span>{entry.field === 'soul' ? 'Soul' : 'About me'} · revision {entry.revision}<small>{new Date(entry.changedAt).toLocaleString()} · {entry.changedBy.replace('_', ' ')}{entry.sourceMessageIds.length ? ` · Dan messages ${entry.sourceMessageIds.join(', ')}` : ''}</small></span>
             <button className="secondary-button" type="button" disabled={busy}
               aria-label={`Restore ${entry.field === 'soul' ? 'Soul' : 'About me'} revision ${entry.revision}`}
               onClick={() => onRestore(entry)}>Restore</button>
@@ -385,7 +385,9 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
       if (!Array.isArray(value.entries) || !value.entries.every(item => isObject(item) &&
           (item.field === 'soul' || item.field === 'about_me') && Number.isInteger(item.revision) &&
           typeof item.content === 'string' && typeof item.changedBy === 'string' &&
-          (item.sourceMessageId === null || typeof item.sourceMessageId === 'string') && typeof item.changedAt === 'string')) {
+          (item.sourceMessageId === null || typeof item.sourceMessageId === 'string') &&
+          Array.isArray(item.sourceMessageIds) && item.sourceMessageIds.every(id => typeof id === 'string') &&
+          typeof item.changedAt === 'string')) {
         throw new Error('Profile history response was invalid.');
       }
       setProfileHistory(value.entries as ProfileHistoryEntry[]);

@@ -282,6 +282,10 @@ struct JarvisSettingsEditorView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("\(entry.field == "soul" ? copy(.soul) : copy(.aboutMe)) · \(copy(.revision)) \(entry.revision)")
                                     Text(entry.changedAt).font(.caption).foregroundStyle(.secondary)
+                                    if let sourceIds = entry.sourceMessageIds, !sourceIds.isEmpty {
+                                        Text("\(copy(.profileSources)): \(sourceIds.joined(separator: ", "))")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer(minLength: 8)
                                 JarvisLabelledButton(title: copy(.restore), isBusy: restoringProfile, isDisabled: readOnly) {

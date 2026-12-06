@@ -88,6 +88,7 @@
 "settings.aboutMe" = "About me";
 "settings.profileHistory" = "History and undo";
 "settings.profileHistoryEmpty" = "Profile changes will appear here.";
+"settings.profileSources" = "Dan messages";
 "settings.restore" = "Restore";
 "settings.revision" = "revision";
 "settings.showWork" = "Show work";

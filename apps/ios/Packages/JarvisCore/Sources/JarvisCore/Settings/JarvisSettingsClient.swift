@@ -338,6 +338,7 @@ public struct JarvisProfileHistoryEntry: Decodable, Equatable, Sendable, Identif
     public let content: String
     public let changedBy: String
     public let sourceMessageId: String?
+    public let sourceMessageIds: [String]?
     public let changedAt: String
     public var id: String { "\(field)-\(revision)" }
 }
