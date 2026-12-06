@@ -134,6 +134,7 @@ import UIKit
         iconTask?.cancel()
         validator = nil
         state = JarvisAppearanceState()
+        JarvisSharedThemeProfile.clear()
         UserDefaults.standard.removeObject(forKey: Self.stateKey)
     }
 
@@ -157,8 +158,11 @@ import UIKit
         if let enabled = values["opening-screen"]?.booleanValue { defaults.set(enabled, forKey: JarvisOpening.enabledKey) }
         if let enabled = values["background-motion"]?.booleanValue { defaults.set(enabled, forKey: JarvisNeuralEffects.motionEnabledKey) }
         if state.server != nil {
+            let profile = themeProfile
+            let profileChanged = JarvisSharedThemeProfile.load() != profile
+            if profileChanged { JarvisSharedThemeProfile.save(profile) }
             JarvisSettingsResponse(settings: .object(["appearance": .object(values)]), options: .object([:]),
-                                   credentials: []).applyNativePalette()
+                                   credentials: []).applyNativePalette(profileChanged: profileChanged)
         }
         applyIconIfNeeded()
     }

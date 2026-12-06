@@ -15,7 +15,7 @@ extension JarvisSettingsResponse {
     }
 
     @MainActor
-    func applyNativePalette() {
+    func applyNativePalette(profileChanged: Bool) {
         guard case .object? = settings["appearance"] else { return }
         let primary = string(area: "appearance", key: "accent") ?? JarvisPalette.defaultPrimaryHex
         let secondary = string(area: "appearance", key: "accent-secondary") ?? JarvisPalette.defaultSecondaryHex
@@ -26,7 +26,7 @@ extension JarvisSettingsResponse {
         let palette = JarvisPalette.shared
         let previous = (palette.primaryHex, palette.secondaryHex)
         palette.set(primaryHex: primary, secondaryHex: secondary)
-        guard previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
+        guard profileChanged || previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
         WidgetCenter.shared.reloadAllTimelines()
         JarvisWatchBridge.shared.syncPalette()
     }

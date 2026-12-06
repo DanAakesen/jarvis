@@ -399,7 +399,8 @@ struct JarvisSettingsEditorView: View {
     @ViewBuilder
     private func advancedAppearanceRow(_ key: String, field: JarvisSettingsValue) -> some View {
         let label = appearanceLabel(key, fallback: key.capitalized)
-        let current = editState?.value["appearance"]?[key] ?? field["default"]
+        let initial = key == "radius" ? JarvisSettingsValue.number(JarvisThemeSpec.baseline.radius.surface) : field["default"]
+        let current = editState?.value["appearance"]?[key] ?? initial
         if let options = field["schema"]?["enum"]?.arrayValues, let selected = current?.stringValue {
             Picker(label, selection: Binding(
                 get: { selected },
