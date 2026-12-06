@@ -20,7 +20,7 @@ public extension EnvironmentValues {
 
 /// Paints only the background. Content, touch targets and text stay fully opaque.
 public struct JarvisMaterialSurface<S: Shape>: View {
-    public enum Style { case card, control, joinedRow }
+    public enum Style { case card, control, joinedRow, composer }
     private let shape: S
     private let style: Style
     private let tint: Color
@@ -48,15 +48,18 @@ public struct JarvisMaterialSurface<S: Shape>: View {
     public var body: some View {
         let finish = preview ?? JarvisMaterialPreferences.shared.current
         let gradient = finish[.gradient], frost = finish[.frost], glass = finish[.glass]
-        let card = style != .control
+        let composer = style == .composer
+        let card = style == .card || style == .joinedRow
         let horizontal = style == .joinedRow
         let accent = highlight ?? (card ? finish.cardHighlight(palette: JarvisPalette.shared.selection) : nil)
+        // The composer uses one tinted material fill. Its animated accent owns the perimeter.
+        let backdrop = composer ? frost + glass * (1 - frost) : frost
         if usesSolidSurface {
             shape.fill(solid)
         } else {
             ZStack {
-                if frost > 0 { shape.fill(.regularMaterial).opacity(frost) }
-                if glass > 0 && !horizontal {
+                if backdrop > 0 { shape.fill(.regularMaterial).opacity(backdrop) }
+                if glass > 0 && !horizontal && !composer {
                     Color.clear.glassEffect(.clear.interactive(interactive && !reduceMotion), in: shape)
                         .opacity(glass * (card ? 0.22 : 1))
                 }
@@ -70,7 +73,7 @@ public struct JarvisMaterialSurface<S: Shape>: View {
                     shape.fill(EllipticalGradient(colors: [wash.opacity(gradient), .clear],
                                                   center: .topLeading, startRadiusFraction: 0, endRadiusFraction: 0.82))
                 }
-                if glass > 0 {
+                if glass > 0 && !composer {
                     if horizontal {
                         // Keep adjacent list slices continuous without a rim around each row.
                         shape.fill(LinearGradient(colors: [.white.opacity(0.08 * glass), .clear],

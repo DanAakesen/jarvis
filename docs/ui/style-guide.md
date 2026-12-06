@@ -237,6 +237,7 @@ node positions, not a screenshot.
 - **Rules:** every transition survives interruption and repeated input without jumps or queued animation. Essential content
   works if animation never runs. Honour reduced motion. Stop nonessential motion off-screen or when hidden.
 - Composer rim (**Token**, `JarvisRim`): one lap of light every 16s idle, 8s typing, 5s listening, 4s thinking; 15 fps.
+  Chat and Home pair one orange perimeter with a tinted material fill that uses the same resolved corner radius.
 
 ## 7. Components and patterns worth copying
 

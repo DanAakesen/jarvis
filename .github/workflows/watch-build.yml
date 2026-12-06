@@ -310,6 +310,8 @@ jobs:
             audit "$mode" settings --screenshot-settings-fixture --screenshot-surface-appearance || exit 1
           done
           xcrun simctl ui "$PHONE_ID" appearance dark
+          audit dark-composer-radius composer-chat --screenshot-chat-fixture || exit 1
+          audit dark-composer-radius composer-home --ui-test-today || exit 1
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
       - name: Upload build logs
         if: always()

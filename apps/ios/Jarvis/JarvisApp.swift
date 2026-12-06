@@ -62,6 +62,7 @@ struct JarvisApp: App {
 private enum JarvisAppearanceAudit: String {
     case lightCompact = "light-compact"
     case darkSpacious = "dark-spacious"
+    case darkComposer = "dark-composer-radius"
 
     static var launchArgument: Self? {
         let arguments = ProcessInfo.processInfo.arguments
@@ -75,6 +76,7 @@ private enum JarvisAppearanceAudit: String {
         switch self {
         case .lightCompact: .init(density: .compact, radius: 0, motionScale: 0)
         case .darkSpacious: .init(density: .spacious, radius: 24, motionScale: 0)
+        case .darkComposer: .init(radius: 8, motionScale: 0)
         }
     }
 

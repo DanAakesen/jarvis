@@ -5,8 +5,6 @@ private enum JarvisControlMetrics {
     static let controlInk = Color.primary.opacity(0.82)
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
-    /// How far the composer rim's pulse travels outwards before it fades.
-    static let rimRippleReach: CGFloat = 7
     static let voiceOrbStrokeWidth: CGFloat = 1.5
     static let labelledHorizontalPadding: CGFloat = 16
     static let labelledVerticalPadding: CGFloat = 10
@@ -107,6 +105,7 @@ struct JarvisGlassBackground: ViewModifier {
     var tint: Color?
     var isCircle = false
     var isInteractive = false
+    var isComposer = false
     @Environment(\.jarvisCardRole) private var cardRole
     @Environment(\.jarvisTheme) private var theme
     var customShape: AnyShape?
@@ -132,7 +131,7 @@ struct JarvisGlassBackground: ViewModifier {
     func body(content: Content) -> some View {
         let tint = surfaceTint ?? JarvisSurfacePalette.shared.color("control")?.opacity(0.3) ?? JarvisDesignTokens.glassFill
         content.jarvisSwipeAwareBackground {
-            JarvisMaterialSurface(in: shape, style: .control, tint: tint,
+            JarvisMaterialSurface(in: shape, style: isComposer ? .composer : .control, tint: tint,
                                   solid: JarvisDesignTokens.glassSolid, interactive: isInteractive)
         }
     }
@@ -143,6 +142,10 @@ extension View {
     /// accent surfaces such as the user bubble.
     func jarvisGlassSurface(cornerRadius: CGFloat? = nil, tint: Color? = nil) -> some View {
         modifier(JarvisGlassBackground(cornerRadius: cornerRadius, tint: tint))
+    }
+
+    func jarvisComposerGlassSurface() -> some View {
+        modifier(JarvisGlassBackground(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface, isComposer: true))
     }
 
     /// The same glass in any shape: list rows use it with their own corner pattern, so rows and buttons share one look.
@@ -246,10 +249,7 @@ struct JarvisRim: ViewModifier {
                     rim(angle: 0)
                 } else {
                     TimelineView(.animation(minimumInterval: 1.0 / 15)) { timeline in
-                        ZStack {
-                            rim(angle: clock.advance(to: timeline.date, lap: state.lap / theme.motion.scale))
-                            ripple(at: timeline.date)
-                        }
+                        rim(angle: clock.advance(to: timeline.date, lap: state.lap / theme.motion.scale))
                     }
                 }
             }
@@ -278,16 +278,6 @@ struct JarvisRim: ViewModifier {
             )
         }
         .opacity(state.opacity * pulse)
-    }
-
-    /// A faint copy of the border that radiates outwards and fades, once every few seconds.
-    private func ripple(at date: Date) -> some View {
-        let period = state == .thinking ? 2.4 : 3.6
-        let phase = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
-        return shape
-            .inset(by: -JarvisControlMetrics.rimRippleReach * phase)
-            .stroke(JarvisPalette.shared.primaryColor, lineWidth: 1)
-            .opacity((1 - phase) * 0.3 * state.opacity)
     }
 
     /// Dips the rim at random intervals and depths, so it never ticks like a metronome.

@@ -108,7 +108,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         .padding(.bottom, JarvisDesignTokens.chatComposerSpacing / 2)
         .background {
             Color.clear
-                .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
+                .jarvisComposerGlassSurface()
                 .jarvisRim(state: rimState, isAnimated: isRimAnimated)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
