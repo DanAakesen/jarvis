@@ -119,7 +119,7 @@ import { createInboxMcpRoutes } from './inbox/mcp.js';
 import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
-import { buildPiContext, buildPiEnvironment, readPiMemoryContext } from './pi/context.js';
+import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
 import { createPiRoutes } from './pi/routes.js';
 import { azureToolPrefix, createRemoteMcpBridge, githubToolPrefix } from './pi/remote-mcp.js';
@@ -628,6 +628,21 @@ try {
     ? createPiActivationService({ registry: piRegistry, situation: piSituationService })
     : undefined;
   const piEnvironment = buildPiEnvironment(process.env);
+  const piRecall = memoryStore && settingsStore
+    ? async (text: string, signal: AbortSignal, includeRecentTurns = true) => {
+        const [settings, recentTurns, embedder] = await Promise.all([
+          readSettings(settingsStore),
+          includeRecentTurns ? conversationStore?.readRecentUserMessages(4) ?? [] : [],
+          getMemoryEmbedder(),
+        ]);
+        return readFusedRecallContext(memoryStore, settings.aboutMe.text, text, signal, {
+          recentTurns,
+          ...(embedder ? { embedder } : {}),
+          ...(usageStore?.recordFoundryUsage ? { recordUsage: (inputTokens: number, model: string) =>
+            usageStore.recordFoundryUsage!({ role: 'embeddings', model, inputTokens, outputTokens: 0, eventId: randomUUID() }) } : {}),
+        });
+      }
+    : undefined;
   const piGateway = config.pi && config.foundryProjectEndpoint && credential && piStore && settingsStore && piActivations
     ? createPiGateway({
       environment: piEnvironment,
@@ -644,7 +659,7 @@ try {
         await awayModeStore?.read() ?? defaultAwayModeState,
         piEnvironment,
       ),
-      ...(memoryStore ? { memoryContext: (text, signal) => readPiMemoryContext(memoryStore, text, signal) } : {}),
+      ...(piRecall ? { memoryContext: piRecall } : {}),
       recordUsage: usageStore?.recordFoundryUsage
         ? (usage) => usageStore.recordFoundryUsage!({ role: 'chat', ...usage }) : undefined,
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
@@ -1874,6 +1889,14 @@ try {
           afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           readWakeSources: (context) => readWakeSources(piSources, context, vaultClient),
           ...(config.inboxEnabled && inboxIndex ? { readDigestLooseEnds: signal => readDigestLooseEnds(inboxIndex, signal) } : {}),
+          ...(piRecall ? { readDigestRecall: async (events, signal) => {
+            const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
+            const result = await piRecall(text, signal, false);
+            return result.count ? [result.context] : [];
+          } } : {}),
+          readOwnerContext: async () => settingsStore
+            ? buildPiOwnerContext(await readSettings(settingsStore), await awayModeStore?.read() ?? defaultAwayModeState)
+            : '',
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
         });

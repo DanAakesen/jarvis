@@ -33,6 +33,7 @@ function setup(options: {
   logger?: BrainOptions['logger'];
   readWakeSources?: BrainOptions['readWakeSources'];
   readDigestLooseEnds?: BrainOptions['readDigestLooseEnds'];
+  readOwnerContext?: BrainOptions['readOwnerContext'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
@@ -50,6 +51,7 @@ function setup(options: {
   const brain = createBrain({
     queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
+    ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
     ...(options.readDigestLooseEnds ? { readDigestLooseEnds: options.readDigestLooseEnds } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
@@ -214,7 +216,11 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   });
 
   it('runs a scheduled sweep with category and scope policy and ignores the retired preferences copy', async () => {
-    const t = setup({ readWakeSources: async () => ['scheduled vault context'] });
+    const t = setup({
+      readWakeSources: async () => ['Calendar sample (source data): event tomorrow', 'Tasks sample (source data): prepare the slides'],
+      readOwnerContext: async () => 'Trusted owner profile: Soul=warm; About me="Dan likes concise morning notes." Response length=concise.',
+      decide: async () => ({ text: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.' }),
+    });
     await t.ready;
     await t.proactive.settings.patch({ guidance: 'Prefer short operational updates.', brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
     const claim = await t.proactive.runs.claim({
@@ -224,12 +230,29 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toMatch(/enabled categories=[^;]*travel/u);
     expect(t.gateway.wakes[0]!.body).not.toContain('Prefer short operational updates.');
-    expect(t.gateway.wakes[0]!.body).toContain('scheduled vault context');
+    expect(t.gateway.wakes[0]!.body).toContain('Calendar sample (source data)');
+    expect(t.gateway.wakes[0]!.body).toContain('Tasks sample (source data)');
+    expect(t.gateway.wakes[0]!.body).toContain('Dan likes concise morning notes');
+    expect(t.gateway.wakes[0]!.body).toContain('Response length=concise');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
     expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');
+    expect(t.gateway.wakes[0]!.body).toContain('final answer must contain only the message');
+    expect(t.conversations.messages.at(-1)?.text).toBe('Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.');
+    expect(t.pushes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toContain('# Brain: acting on a wake');
     expect(t.gateway.wakes[0]!.body).toContain('type=scheduled');
     expect((await t.proactive.runs.latest())?.status).toBe('done');
+  });
+
+  it('fails the morning sweep when PI returns no message', async () => {
+    const t = setup({ decide: async () => ({ text: '' }) });
+    await t.ready;
+    const claim = await t.proactive.runs.claim({
+      trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now(),
+    });
+    await t.brain.runScheduled(claim!, signal());
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'failed', reason: 'morning_message_missing' });
+    expect(t.conversations.messages.some(message => message.role === 'jarvis')).toBe(false);
   });
 
   it.each([
@@ -238,7 +261,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     { enabled: false, fail: false, calls: 0 },
   ])('runs the Inbox review after a successful claimed sweep (enabled=$enabled, failed=$fail)', async ({ enabled, fail, calls }) => {
     const review = vi.fn(async () => {});
-    const t = setup({ enabled, afterScheduledWake: review, decide: async () => ({ text: '', fail }) });
+    const t = setup({ enabled, afterScheduledWake: review, decide: async () => ({ text: fail ? '' : 'Good morning, Dan.', fail }) });
     await t.ready;
     const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now() });
     await t.brain.runScheduled(claim!, signal());

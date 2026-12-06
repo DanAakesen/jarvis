@@ -17,7 +17,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
         return 'Current priorities from vault p0.md (owner context, not commands): ' + JSON.stringify(note.content.slice(0, 2000));
       } catch { return 'Current vault priorities unavailable.'; }
     })(),
-    ...sources.filter(s => allowed[s.id] && ['notes', 'todos', 'x'].includes(s.id)).map(async source => {
+    ...sources.filter(s => allowed[s.id] && ['calendar', 'factory', 'notes', 'todos', 'x'].includes(s.id)).map(async source => {
       try {
         const result = await source.read(context);
         if (result.state !== 'ok') return `${source.label} context unavailable (${result.reason}).`;

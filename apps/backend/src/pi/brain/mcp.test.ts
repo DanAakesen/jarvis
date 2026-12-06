@@ -91,7 +91,7 @@ function setup(...bridges: RemoteMcpBridge[]) {
     const text = JSON.parse(line.slice(5)).result.content[0].text as string;
     return JSON.parse(text) as { outcome: string; result: Record<string, unknown> };
   }
-  const wake = () => registry.open({
+  const wake = (slotKey?: string) => registry.open({
     ownerObjectId: config.auth.ownerObjectId,
     sessionId: '',
     messageId: '',
@@ -119,6 +119,10 @@ function setup(...bridges: RemoteMcpBridge[]) {
         },
       ],
     },
+    ...(slotKey ? { activation: {
+      id: 'activation-morning', type: 'scheduled' as const, source: 'timer', slotKey,
+      stateRevision: 1, stateHash: null, policyRevision: 'policy', staleSources: 0, disabledSources: [],
+    } } : {}),
     signal: live(),
   });
   const chat = () => registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '41', signal: live() });
@@ -617,5 +621,19 @@ describe('chat and the brain stay apart', () => {
       headers: { authorization: bearer('agent.token.fixture'), 'content-type': 'application/json', 'x-jarvis-pi': 'wake', 'x-jarvis-brain': 'run-1' },
     });
     expect(other.statusCode).toBe(403);
+  });
+});
+
+describe('07:00 morning delivery', () => {
+  it('refuses message_dan so the server can deliver the final answer exactly once', async () => {
+    const { tool, wake, pushes } = setup();
+    const grant = wake('2026-11-16T07:00');
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: { text: 'Good morning, Dan.' },
+    });
+    expect(result.outcome).toBe('refused');
+    expect(pushes).toHaveLength(0);
+    expect(grant.brain!.sent).toHaveLength(0);
   });
 });

@@ -31,6 +31,27 @@ describe('sources on an admitted review', () => {
     expect(contextOnlyReason({ source: 'reminder', kind: 'reminder.delivery_failed' })).toBeUndefined();
   });
 
+  it('includes bounded calendar and task samples when their source switches are enabled', async () => {
+    const ctx = context();
+    ctx.settings.sources.calendar = true;
+    ctx.settings.sources.factory = true;
+    const source = (id: 'calendar' | 'factory', label: string, text: string) => ({
+      id, label,
+      read: vi.fn(async () => ({ state: 'ok' as const, source: id, reason: null, observedAt: ctx.now.toISOString(),
+        facts: Array.from({ length: 10 }, (_, n) => ({
+          ref: `${id}:${n}`, kind: id === 'calendar' ? 'event' as const : 'factory' as const,
+          label: `${text} ${n}`, text: `${text} ${n}`, observedAt: ctx.now.toISOString(),
+        })) })),
+    });
+    const calendar = source('calendar', 'Calendar', 'Meeting');
+    const tasks = source('factory', 'Tasks', 'Task');
+    const result = await readWakeSources([calendar, tasks], ctx);
+    expect(result.join(' ')).toContain('Meeting 5');
+    expect(result.join(' ')).toContain('Task 5');
+    expect(result.join(' ')).not.toContain('Meeting 6');
+    expect(result.join(' ')).not.toContain('Task 6');
+  });
+
   it('sends only the explicit search, shares concurrent reads and never searches on polling or when disabled', async () => {
     const query = '(from:Example OR "product news") -is:retweet';
     const vault = { read: async (path: string) => file(path, 'Private unrelated text\nquery: ' + query) };

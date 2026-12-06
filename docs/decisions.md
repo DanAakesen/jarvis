@@ -34,9 +34,9 @@ A digest collects exact Vault, task, GitHub, workout and nutrition changes in th
 
 Use [MAI-Transcribe-2.5](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe) on the shared iPhone and Watch transcription path in Sweden Central. The backend sends no locale or language candidates. One recording produces one editable draft update. The existing managed identity authenticates to Azure Speech.
 
-### 2026-12-05 · Recall relevant context on each Chat and Voice turn
+### 2026-12-06 · Recall relevant context on each Chat and Voice turn
 
-The shared PI gateway retrieves matching Personal Memory for the current request and instructs the agent to use the Vault, previous conversations and live sources when needed. This runs on the backend and follows the owner’s existing memory and tool permissions.
+The shared PI gateway embeds one bounded query made from the current message, the last four Dan messages and About me, then merges semantic and full-text results using reciprocal rank fusion. It returns up to four source-linked, credential-filtered memories. If embeddings are unavailable, lexical recall remains available. A fake embedder validates the path offline; no live embedding request was made for implementation checks.
 
 ### 2026-12-05 · Put X monitoring in Proactive on iPhone
 

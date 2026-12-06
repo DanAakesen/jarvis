@@ -29,6 +29,8 @@ export interface WakeInput {
   readonly brainInstructions?: string | undefined;
   readonly policyNote?: string | undefined;
   readonly feedback?: PiProactiveMessageFeedback | undefined;
+  /** This scheduled 07:00 response is delivered once by the server as the personal morning check-in. */
+  readonly morningCheckIn?: boolean | undefined;
 }
 
 /** Supply the current owner procedure before the independently labelled event evidence. */
@@ -67,6 +69,8 @@ export function formatWake(input: WakeInput): string {
     const { messageId, rating, text } = input.feedback;
     lines.push(`Owner feedback: Dan rated message ${messageId} ${rating}; message excerpt (data): ${JSON.stringify(oneLine(text, 120))}.`);
   }
-  lines.push('', 'Finish with a short plain statement: what you saw, what you decided and why, and whether you told Dan. It goes to the decision log.');
+  lines.push('', input.morningCheckIn
+    ? 'For this 07:00 morning check-in, write one short, personal message to Dan using only the supplied calendar, task and profile facts. If none are useful, give a brief personal check-in. If the About me profile has a meaningful gap and Dan has not asked you to stop, you may include one relevant, conversational get-to-know-you question; never ask more than one or repeat a recent question. Do not call message_dan; the server will deliver your final answer once. The final answer must contain only the message, with no decision-log explanation, preamble or sign-off.'
+    : 'Finish with a short plain statement: what you saw, what you decided and why, and whether you told Dan. It goes to the decision log.');
   return lines.join('\n');
 }

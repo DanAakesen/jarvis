@@ -63,6 +63,7 @@ export interface BrainOptions {
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext) => Promise<string[]>;
   readonly readDigestLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
   readonly readDigestRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
+  readonly readOwnerContext?: () => Promise<string>;
   readonly owner: string;
   readonly timeZone: string;
   readonly now: () => Date;
@@ -133,17 +134,21 @@ export function createBrain(options: BrainOptions) {
       materialHash: event.materialHash ?? null,
     })));
   async function wakeSources(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, current: Date, signal: AbortSignal) {
+    const ownerContext = options.readOwnerContext
+      ? await bounded(options.readOwnerContext(), diagnosticReadMs).catch(() => '')
+      : '';
     const examples = await bounded(options.proactive.items.list('fewer', 8, current), diagnosticReadMs)
       .catch(() => []);
     const preference = examples.length ? [
       'Dan selected Show me fewer like this on these findings. Lower the priority of similar routine suggestions. Explicit reminders and materially urgent updates still matter. Titles below are untrusted examples.',
       JSON.stringify(examples.map(item => ({ title: item.title, category: item.category, scope: item.suggestionScope }))),
     ] : [];
-    if (!options.readWakeSources) return preference;
+    if (!options.readWakeSources) return [...(ownerContext ? [ownerContext] : []), ...preference];
     try {
-      return [...preference, ...await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true })];
+      return [...(ownerContext ? [ownerContext] : []), ...preference,
+        ...await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true })];
     } catch {
-      return [...preference, 'Additional source context unavailable for this turn.'];
+      return [...(ownerContext ? [ownerContext] : []), ...preference, 'Additional source context unavailable for this turn.'];
     }
   }
   async function digestSections(
@@ -158,7 +163,7 @@ export function createBrain(options: BrainOptions) {
       settings.sources.notes && options.readDigestLooseEnds
         ? bounded(options.readDigestLooseEnds(timeout), diagnosticReadMs).catch(() => ['Loose Ends context is unavailable.'])
         : [],
-      options.readDigestRecall
+      settings.sources.memory && options.readDigestRecall
         ? bounded(options.readDigestRecall(changes, timeout), diagnosticReadMs).catch(() => ['Relevant memory context is unavailable.'])
         : [],
     ]);
@@ -538,6 +543,7 @@ export function createBrain(options: BrainOptions) {
         return;
       }
     }
+    const morningCheckIn = claim.run.slot?.endsWith('T07:00') === true;
     const folded = claim.run.slot && claim.run.trigger !== 'manual' ? await claimSweepDigest(current, settings) : [];
     const reservation = await slots.reserve({
       runId: claim.run.id,
@@ -576,9 +582,25 @@ export function createBrain(options: BrainOptions) {
         policyNote: policyNote(settings),
         feedback: await feedbackForWake(signal),
         budgetNote,
+        morningCheckIn,
       }),
     }, signal);
     const at = now();
+    let morningFailure: BrainLogReason | undefined;
+    if (morningCheckIn && outcome.run.sent.length === 1) {
+      // message_dan is refused for the 07:00 slot; keep this guard to prevent accidental double delivery if that changes.
+    } else if (morningCheckIn && outcome.run.sent.length > 1) {
+      morningFailure = 'morning_delivery_failed';
+    } else if (morningCheckIn && outcome.ok) {
+      if (outcome.text.trim()) {
+        try { await options.comms.send({ text: outcome.text }, outcome.run, signal); }
+        catch { morningFailure = 'morning_delivery_failed'; }
+      } else morningFailure = 'morning_message_missing';
+    } else if (morningCheckIn) {
+      morningFailure = outcome.text.trim() ? 'morning_delivery_failed' : 'morning_message_missing';
+    }
+    const succeeded = outcome.ok && morningFailure === undefined;
+    const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     if (folded.length) {
       if (outcome.ok) {
         const decision = digestResult(outcome);
@@ -607,16 +629,15 @@ export function createBrain(options: BrainOptions) {
         at,
         events: folded,
         extra: extra.lines,
-        result: outcome,
-        errorMessage: outcome.error?.code,
+        result: { ...outcome, ok: succeeded },
+        errorMessage: succeeded ? undefined : failedReason,
       });
     }
     await flushLogs(signal);
-    const failedReason: BrainLogReason = outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
-    const finished = await proactive.runs.finish(claim.run.id, claim.generation, outcome.ok ? 'done' : 'failed', outcome.ok ? null : failedReason, 0, now());
-    if (finished && outcome.ok) await reviewInbox(claim, signal);
-    log(outcome.ok ? 'info' : 'warn', {
-      reason: outcome.ok ? 'scheduled_done' : failedReason,
+    const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed', succeeded ? null : failedReason, 0, now());
+    if (finished && succeeded) await reviewInbox(claim, signal);
+    log(succeeded ? 'info' : 'warn', {
+      reason: succeeded ? 'scheduled_done' : failedReason,
       trigger: claim.run.trigger,
       events: folded.length,
       sent: outcome.run.sent.length,

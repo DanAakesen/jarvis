@@ -130,7 +130,11 @@ export function createBrainTools(options: {
       additionalProperties: false,
     },
     execute: async (input, request, signal) => {
-      const brain = wake(registry, request).brain!;
+      const grant = wake(registry, request);
+      if (grant.activation?.slotKey?.endsWith('T07:00')) {
+        throw new ToolRefusal('The 07:00 morning check-in is delivered from your final answer; do not call message_dan for this slot.');
+      }
+      const brain = grant.brain!;
       const refuse = (reason: OutreachHoldReason, message: string): never => {
         brain.outreachHeld = reason;
         throw new ToolRefusal(message);
