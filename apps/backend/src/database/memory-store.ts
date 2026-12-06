@@ -1264,12 +1264,14 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
         throw new RangeError('Vault path search bounds are invalid');
       }
       const request = databaseReadRequest(pool)
-        .input('path', sql.NVarChar(1024), path)
+        .input('pathHash', sql.Binary(32), pathHash(path))
         .input('take', sql.Int, limit);
       const result = await execute(request, signal, () => request.query<{
         path: string; heading: string; content: string;
-      }>(`SELECT TOP (@take) path, heading, content
-        FROM dbo.vault_chunks WHERE path=@path ORDER BY chunk_index;`));
+      }>(`SELECT TOP (@take) chunks.path, chunks.heading, chunks.content
+        FROM dbo.vault_notes AS notes JOIN dbo.vault_chunks AS chunks
+          ON chunks.path_hash=notes.path_hash AND chunks.blob_sha=notes.blob_sha
+        WHERE notes.path_hash=@pathHash ORDER BY chunks.chunk_index;`));
       return result.recordset;
     },
   };

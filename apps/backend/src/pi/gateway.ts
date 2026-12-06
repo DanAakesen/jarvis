@@ -114,6 +114,7 @@ export interface PiGatewayOptions {
   readonly memoryContext?: (text: string, signal: AbortSignal) => Promise<{
     readonly count: number; readonly context: string; readonly status: string;
   }>;
+  readonly vaultContext?: (signal: AbortSignal) => Promise<string>;
   /** The environment note (Azure subscription and resource group, GitHub defaults); the smoke sends it on the turn that needs it. */
   readonly environment?: string | undefined;
   readonly recordUsage?: ((usage: { model: string; inputTokens: number; outputTokens: number; eventId: string }) => Promise<void>) | undefined;
@@ -1290,13 +1291,17 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
       const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
-      const [context, recall] = await Promise.all([
+      const [context, recall, vaultContext] = await Promise.all([
         untilAborted(() => options.context(deadline), deadline),
         readMemory
           ? untilAborted(() => readMemory(input.text, memoryDeadline), memoryDeadline)
             .catch(() => ({ count: 0, context: '', status: 'unavailable' }))
           : undefined,
+        options.vaultContext
+          ? untilAborted(() => options.vaultContext!(memoryDeadline), memoryDeadline).catch(() => '')
+          : '',
       ]);
+      if (vaultContext) notes.push(vaultContext);
       if (recall) {
         memoryRecall = { count: recall.count, status: recall.status };
         if (recall.context) notes.push(recall.context);

@@ -6,7 +6,7 @@ const at = new Date('2026-12-06T12:00:00Z');
 
 describe('shared PI Vault context', () => {
   it('uses exact indexed p0.md chunks and a bounded map refreshed from metadata only', async () => {
-    const graphFiles = vi.fn(async () => [
+    const mapFiles = vi.fn(async () => [
       { path: 'Projects/Jarvis.md', blobSha: 'a', title: 'Jarvis', updatedAt: at },
       { path: 'p0.md', blobSha: 'b', title: 'P0', updatedAt: at },
       { path: '.obsidian/plugins/secrets.md', blobSha: 'c', title: 'Hidden', updatedAt: at },
@@ -16,14 +16,13 @@ describe('shared PI Vault context', () => {
       { path, heading: 'P0', content: 'Prioritize Jarvis and personal context.' },
       { path: 'Other/p0.md', heading: 'Wrong path', content: 'Must not appear.' },
     ] satisfies VaultSearchHit[]);
-    const context = createVaultPiContext({ graphFiles, searchByPath });
+    const context = createVaultPiContext({ mapFiles, searchByPath });
     const signal = new AbortController().signal;
 
-    expect(await context.read(signal)).toContain('Prioritize Jarvis and personal context.');
-    expect(await context.read(signal)).not.toContain('Projects/Jarvis.md');
-    await expect(context.refreshMap(signal)).resolves.toMatchObject({ files: 2 });
+    await expect(context.refreshMap(signal)).resolves.toBeUndefined();
     const rendered = await context.read(signal);
-    expect(graphFiles).toHaveBeenCalledOnce();
+    expect(mapFiles).toHaveBeenCalledOnce();
+    expect(mapFiles).toHaveBeenLastCalledWith(80, signal);
     expect(searchByPath).toHaveBeenCalledWith('p0.md', 4, signal);
     expect(rendered).toContain('Prioritize Jarvis and personal context.');
     expect(rendered).toContain('Projects/Jarvis.md');
@@ -37,7 +36,7 @@ describe('shared PI Vault context', () => {
     const searchByPath = vi.fn(async (path: string) => [{
       path, heading: 'Credentials', content: 'My password is hunter2 and must not enter the prompt.',
     }]);
-    const context = createVaultPiContext({ graphFiles: vi.fn(async () => []), searchByPath });
+    const context = createVaultPiContext({ mapFiles: vi.fn(async () => []), searchByPath });
     expect(await context.read(new AbortController().signal)).toBe('');
   });
 });

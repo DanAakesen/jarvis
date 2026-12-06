@@ -120,6 +120,7 @@ import { createInboxMcpRoutes } from './inbox/mcp.js';
 import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
+import { createVaultPiContext } from './pi/vault-context.js';
 import { buildPiContext, buildPiEnvironment, buildPiOwnerContext, readFusedRecallContext } from './pi/context.js';
 import { createPiGateway } from './pi/gateway.js';
 import { createPiRoutes } from './pi/routes.js';
@@ -317,6 +318,9 @@ try {
   const workspaceItemsStore = database ? new WorkspaceItemsStore(database.pool) : undefined;
   const workspacePinStore = database ? new WorkspacePinStore(database.pool) : undefined;
   const vaultIndexStore = database ? createVaultIndexStore(database.pool) : undefined;
+  const vaultPiContext = vaultIndexStore?.searchByPath && vaultIndexStore.mapFiles
+    ? createVaultPiContext({ searchByPath: vaultIndexStore.searchByPath, mapFiles: vaultIndexStore.mapFiles })
+    : undefined;
   const phoneSessionStore = database
     ? createPhoneSessionStore(database.pool)
     : undefined;
@@ -665,6 +669,7 @@ try {
         piEnvironment,
       ),
       ...(piRecall ? { memoryContext: piRecall } : {}),
+      ...(vaultPiContext ? { vaultContext: vaultPiContext.read } : {}),
       recordUsage: usageStore?.recordFoundryUsage
         ? (usage) => usageStore.recordFoundryUsage!({ role: 'chat', ...usage }) : undefined,
       log: (event, fields) => logger.info({ msg: event, ...fields }, event),
@@ -1868,6 +1873,9 @@ try {
           },
         });
         const result = await job.run(jobSignal);
+        if (result.outcome === 'completed') {
+          void vaultPiContext?.refreshMap(AbortSignal.timeout(3_000)).catch(() => undefined);
+        }
         if (result.outcome === 'idle') return 'idle';
         logger.info({ messages: result.messages, profileChanged: result.profileChanged,
           memoriesSaved: result.memoriesSaved }, 'pi.reflection.completed');
