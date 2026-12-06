@@ -13,9 +13,7 @@ describe('shared PI Vault context', () => {
       { path: 'PI/Log/current.md', blobSha: 'd', title: 'Decision log', updatedAt: at },
     ] satisfies VaultGraphFile[]);
     const searchByPath = vi.fn(async (path: string) => path === 'PI/Notes/Vault map.md' ? [
-      { path, heading: 'Vault map', content: 'Owner-authored note stays separate.' },
-      { path, heading: 'Vault map > Curated map', content: '<!-- jarvis-managed-vault-map:start -->\nProjects/Jarvis.md is the active project.' },
-      { path, heading: 'Vault map > Curated map > Repositories', content: '## Jarvis\nProjects/Jarvis.md\n<!-- jarvis-managed-vault-map:end -->' },
+      { path, heading: 'Vault map > Curated map', content: '<!-- jarvis-managed-vault-map:start -->\n## Repositories\nProjects/Jarvis.md is the active project.\n<!-- jarvis-managed-vault-map:end -->' },
     ] satisfies VaultSearchHit[] : [
       { path, heading: 'P0', content: 'Prioritize Jarvis and personal context.' },
       { path: 'Other/p0.md', heading: 'Wrong path', content: 'Must not appear.' },
@@ -28,7 +26,7 @@ describe('shared PI Vault context', () => {
     expect(mapFiles).toHaveBeenCalledOnce();
     expect(mapFiles).toHaveBeenLastCalledWith(80, signal);
     expect(searchByPath).toHaveBeenCalledWith('p0.md', 4, signal);
-    expect(searchByPath).toHaveBeenCalledWith('PI/Notes/Vault map.md', 20, expect.any(AbortSignal));
+    expect(searchByPath).toHaveBeenCalledWith('PI/Notes/Vault map.md', 1, expect.any(AbortSignal));
     expect(rendered.indexOf('Projects/Jarvis.md')).toBeLessThan(rendered.indexOf('Prioritize Jarvis'));
     expect(rendered).toContain('Repositories');
     expect(rendered).toContain('Prioritize Jarvis and personal context.');

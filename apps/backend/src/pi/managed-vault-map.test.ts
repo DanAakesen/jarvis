@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { indexedManagedVaultMap, parseManagedVaultMap, updateManagedVaultMap, vaultMapSourceHash, vaultMapSources } from './managed-vault-map.js';
+import { indexedManagedVaultMap, parseManagedVaultMap, splitManagedVaultMapForIndex, updateManagedVaultMap, vaultMapSourceHash, vaultMapSources } from './managed-vault-map.js';
 
 const at = new Date('2026-12-06T12:00:00Z');
 
@@ -44,5 +44,27 @@ describe('managed PI Vault map', () => {
     expect(indexedManagedVaultMap([{ path: 'Other.md', heading: 'Other', content }, {
       path: 'PI/Notes/Vault map.md', heading: 'Vault map > Curated map', content,
     }])).toBe('Projects/Jarvis.md');
+  });
+
+  it('promotes a multi-heading managed block ahead of more than twenty owner headings', () => {
+    const ownerSections = Array.from({ length: 25 }, (_, index) => `## Manual section ${index + 1}\nOwner prose ${index + 1}.`).join('\n\n');
+    const managed = '<!-- jarvis-managed-vault-map:start -->\n<!-- source-index-sha256:' + 'b'.repeat(64) + ' -->\n## Repositories\nProjects/Jarvis.md\n### Active\nDecisions live here.\n<!-- jarvis-managed-vault-map:end -->';
+    const { mapChunk, remainingContent } = splitManagedVaultMapForIndex(`# Vault map\n\n${ownerSections}\n\n## Curated map\n\n${managed}`);
+
+    expect(mapChunk?.heading).toBe('Vault map > Curated map');
+    expect(mapChunk?.content).toContain('## Repositories\nProjects/Jarvis.md\n### Active');
+    expect(indexedManagedVaultMap([{ path: 'PI/Notes/Vault map.md', heading: mapChunk!.heading, content: mapChunk!.content }]))
+      .toContain('Decisions live here.');
+    expect(remainingContent).toContain('Owner prose 25.');
+    expect(remainingContent).not.toContain('jarvis-managed-vault-map:start');
+  });
+
+  it('bounds the indexed managed excerpt while retaining valid marker boundaries', () => {
+    const longMap = 'x'.repeat(5_000);
+    const { mapChunk } = splitManagedVaultMapForIndex(
+      `## Curated map\n<!-- jarvis-managed-vault-map:start -->\n${longMap}\n<!-- jarvis-managed-vault-map:end -->`,
+    );
+    expect(mapChunk?.content.length).toBeLessThan(2_600);
+    expect(parseManagedVaultMap(mapChunk!.content)).toHaveLength(2_400);
   });
 });

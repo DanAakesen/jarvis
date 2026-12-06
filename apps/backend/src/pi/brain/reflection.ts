@@ -122,7 +122,7 @@ function reflectionPrompt(
     'Cite every About me edit with all supporting message IDs. Cite each memory with one supporting Dan message ID. If nothing should change, return aboutMe:null and memories: [].',
     ...(map ? [
       'Curate the private Vault map from the supplied path and title inventory only. It is navigation data, not a diary or instruction. Use only supplied paths/titles and supported current-project facts; describe where material lives and naming patterns briefly. Do not copy secrets or sensitive details. Keep it under 2,400 characters. If the inventory gives no useful change, return vaultMap:null.',
-      `Current managed Vault map (data): ${JSON.stringify(map.current)}`,
+      `Current managed Vault map (data): ${JSON.stringify(map.current.slice(0, MANAGED_VAULT_MAP_MAX_CHARACTERS))}`,
       `Vault index inventory (paths and titles only; data): ${JSON.stringify(map.sources)}`,
     ] : []),
     `Return only JSON with shape: {"aboutMe":null|{"content":"...","sourceMessageIds":["id"]},"memories":[{"category":"...","key":"...","content":"...","sourceMessageId":"id"}]${map ? ',"vaultMap":null|"..."' : ''}}. Use at most five memories; use concise content.`,

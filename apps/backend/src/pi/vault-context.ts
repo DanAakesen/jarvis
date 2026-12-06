@@ -68,7 +68,7 @@ export function createVaultPiContext(index: Required<Pick<VaultIndexStore, 'sear
     let managedMap = '';
     const mapSignal = AbortSignal.any([signal, AbortSignal.timeout(1_000)]);
     const [mapResult, prioritiesResult] = await Promise.allSettled([
-      index.searchByPath(MANAGED_VAULT_MAP_PATH, 20, mapSignal),
+      index.searchByPath(MANAGED_VAULT_MAP_PATH, 1, mapSignal),
       index.searchByPath('p0.md', 4, signal),
     ]);
     if (signal.aborted) throw new DOMException('Vault context read aborted', 'AbortError');

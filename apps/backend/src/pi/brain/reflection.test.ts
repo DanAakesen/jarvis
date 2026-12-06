@@ -63,6 +63,8 @@ describe('daily PI profile reflection', () => {
 
   it('curates and indexes the fixed Vault map in the same budgeted reflection completion', async () => {
     const cursor = createMemoryProfileReflectionCursorStore('2');
+    const currentManaged = `Previous map ${'x'.repeat(5_000)}`;
+    const currentNote = `# Vault map\n\n## Curated map\n\n<!-- jarvis-managed-vault-map:start -->\n<!-- source-index-sha256:${'c'.repeat(64)} -->\n${currentManaged}\n<!-- jarvis-managed-vault-map:end -->\n`;
     const update = vi.fn(async (_expected: string, _expectedExists: boolean, _sourceHash: string, next: string) => ({
       changed: true,
       content: `# Vault map\n\n## Curated map\n\n<!-- jarvis-managed-vault-map:start -->\n<!-- source-index-sha256:${'a'.repeat(64)} -->\n${next}\n<!-- jarvis-managed-vault-map:end -->\n`,
@@ -71,6 +73,7 @@ describe('daily PI profile reflection', () => {
     const generate = vi.fn(async (prompt: string) => {
       expect(prompt).toContain('Projects/Jarvis.md');
       expect(prompt).toContain('Current managed Vault map');
+      expect(prompt).not.toContain('x'.repeat(3_000));
       return JSON.stringify({
         aboutMe: null,
         memories: [],
@@ -83,15 +86,15 @@ describe('daily PI profile reflection', () => {
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
       vaultMap: {
         async readSources() { return [{ path: 'Projects/Jarvis.md', blobSha: 'b', title: 'Jarvis', updatedAt: new Date('2026-12-06T12:00:00Z') }]; },
-        async readCurrent() { return null; }, update, indexWritten,
+        async readCurrent() { return currentNote; }, update, indexWritten,
       },
       embeddingModel: 'fake', generate, now: () => new Date('2026-12-06T21:00:00Z'),
     });
     await expect(job.run(new AbortController().signal)).resolves.toMatchObject({ outcome: 'completed', profileChanged: false });
     expect(generate).toHaveBeenCalledOnce();
     expect(update).toHaveBeenCalledOnce();
-    expect(update.mock.calls[0]![0]).toBe('');
-    expect(update.mock.calls[0]![1]).toBe(false);
+    expect(update.mock.calls[0]![0]).toBe(currentManaged);
+    expect(update.mock.calls[0]![1]).toBe(true);
     expect(update.mock.calls[0]![2]).toMatch(/^[a-f0-9]{64}$/u);
     expect(indexWritten).toHaveBeenCalledOnce();
     expect(await cursor.read()).toBe('3');

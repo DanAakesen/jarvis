@@ -36,6 +36,39 @@ export function vaultMapSourceHash(sources: readonly VaultMapSource[]): string {
   return createHash('sha256').update(JSON.stringify(sources)).digest('hex');
 }
 
+/** Promote the bounded managed block to the first lexical chunk, away from arbitrary owner headings. */
+export function splitManagedVaultMapForIndex(content: string): {
+  readonly mapChunk: { readonly heading: string; readonly content: string } | undefined;
+  readonly remainingContent: string;
+} {
+  const starts = content.split(startMarker).length - 1;
+  const ends = content.split(endMarker).length - 1;
+  if (starts !== 1 || ends !== 1) return { mapChunk: undefined, remainingContent: content };
+  const start = content.indexOf(startMarker);
+  const end = content.indexOf(endMarker);
+  if (end < start) return { mapChunk: undefined, remainingContent: content };
+
+  const prefix = content.slice(0, start);
+  const headingStack: Array<{ level: number; title: string }> = [];
+  for (const line of prefix.split(/\r?\n/u)) {
+    const match = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line);
+    if (!match) continue;
+    const level = match[1]!.length;
+    while (headingStack.length && headingStack.at(-1)!.level >= level) headingStack.pop();
+    headingStack.push({ level, title: match[2]!.trim() });
+  }
+  const between = content.slice(start + startMarker.length, end);
+  const sourceHash = /^\s*<!--\s*source-index-sha256:([0-9a-f]{64})\s*-->/u.exec(between)?.[1];
+  const body = between.replace(/^\s*<!--\s*source-index-sha256:[0-9a-f]{64}\s*-->\s*/u, '').trim();
+  if (!body) return { mapChunk: undefined, remainingContent: content };
+  const bounded = body.slice(0, MANAGED_VAULT_MAP_MAX_CHARACTERS);
+  const chunkContent = `${startMarker}\n${sourceHash ? `<!-- source-index-sha256:${sourceHash} -->\n` : ''}${bounded}\n${endMarker}`;
+  return {
+    mapChunk: { heading: headingStack.map(({ title }) => title).join(' > ') || 'Vault map', content: chunkContent },
+    remainingContent: `${prefix}${content.slice(end + endMarker.length)}`,
+  };
+}
+
 export function parseManagedVaultMap(content: string): string | undefined {
   const starts = content.split(startMarker).length - 1;
   const ends = content.split(endMarker).length - 1;
@@ -48,14 +81,8 @@ export function parseManagedVaultMap(content: string): string | undefined {
 }
 
 export function indexedManagedVaultMap(hits: readonly VaultSearchHit[]): string {
-  const chunks = hits.filter(hit => hit.path === MANAGED_VAULT_MAP_PATH);
-  if (!chunks.length) return '';
-  // searchByPath returns chunks in chunk_index order. Reinsert headings because chunkMarkdown stores
-  // section titles separately and a managed marker pair may cross heading or size chunks.
-  const content = chunks.map(({ heading, content }) => {
-    const leafHeading = heading.split(' > ').at(-1);
-    return `${leafHeading && leafHeading !== 'Introduction' ? `\n## ${leafHeading}\n` : ''}${content}`;
-  }).join('\n');
+  const content = hits.find(hit => hit.path === MANAGED_VAULT_MAP_PATH)?.content;
+  if (!content) return '';
   const map = parseManagedVaultMap(content);
   return map !== undefined && !hasCredentialMarker(map) ? map.slice(0, MANAGED_VAULT_MAP_MAX_CHARACTERS) : '';
 }

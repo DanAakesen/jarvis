@@ -53,7 +53,7 @@ import { isTodoFileWritable } from '../proactive/todo-lines.js';
 import { parseTodosWithContext, sanitizeFactText, taskLineVersion, taskMetadata } from '../proactive/todo-file.js';
 import { encodeTaskMetadata, inheritedTaskScope, setTaskScopeMetadata, type TaskScope, taskLocalInstant, taskMetadataComment } from './task-metadata.js';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
-import { MANAGED_VAULT_MAP_PATH } from '../pi/managed-vault-map.js';
+import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
@@ -312,6 +312,12 @@ function eligibleMarkdown(path: string): boolean {
 
 function isManagedPiMap(path: string): boolean {
   return path === MANAGED_VAULT_MAP_PATH;
+}
+
+function indexSections(path: string, content: string): Array<{ heading: string; content: string }> {
+  if (!isManagedPiMap(path)) return chunkMarkdown(content);
+  const { mapChunk, remainingContent } = splitManagedVaultMapForIndex(content);
+  return [...(mapChunk ? [mapChunk] : []), ...chunkMarkdown(remainingContent)];
 }
 
 function visibleDirectorySegment(segment: string): boolean {
@@ -1110,9 +1116,9 @@ export function createVaultModule(options: {
         continue;
       }
       const sameContent = previous?.blobSha === note.sha;
-      if (sameContent && (previous.titleMissing || !(embedder && previous.embeddingMissing))) continue;
+      if (sameContent && (previous.titleMissing || !(embedder && !isManagedPiMap(file.path) && previous.embeddingMissing))) continue;
       const title = noteTitle(note.path, note.content);
-      const sections = chunkMarkdown(note.content);
+      const sections = indexSections(note.path, note.content);
       if (sameContent && !isManagedPiMap(note.path) && sections.length > remainingBackfillEmbeddings) continue;
       if (sameContent && !isManagedPiMap(note.path)) remainingBackfillEmbeddings -= sections.length;
       const chunks = await makeChunks(sections, signal, isManagedPiMap(note.path) ? undefined : embedder, embeddingModel);
@@ -1146,8 +1152,8 @@ export function createVaultModule(options: {
         .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || a.path.localeCompare(b.path))
         .slice(0, maxTitleBackfillReadsPerSync),
       async repairEmbeddings(note: VaultFile, title: string, batchSignal: AbortSignal) {
-        if (!embedder || !oldByPath.get(note.path)?.embeddingMissing || remainingBackfillEmbeddings === 0) return;
-        const sections = chunkMarkdown(note.content);
+        if (!embedder || isManagedPiMap(note.path) || !oldByPath.get(note.path)?.embeddingMissing || remainingBackfillEmbeddings === 0) return;
+        const sections = indexSections(note.path, note.content);
         if (sections.length > remainingBackfillEmbeddings) return;
         remainingBackfillEmbeddings -= sections.length;
         const chunks = await makeChunks(sections, batchSignal, embedder, embeddingModel);
@@ -1550,9 +1556,9 @@ export function createVaultModule(options: {
   /** A committed note is browseable before the background sync. Tool writes also try to make it searchable by vector. */
   async function indexWrittenNote(path: string, content: string, signal: AbortSignal, embed = false): Promise<void> {
     try {
-      const sections = chunkMarkdown(content);
+      const sections = indexSections(path, content);
       let chunks: VaultIndexedChunk[] | undefined;
-      if (embed && sections.length > 0) {
+      if (embed && !isManagedPiMap(path) && sections.length > 0) {
         const bounded = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
         const startedAt = performance.now();
         try {
