@@ -164,8 +164,10 @@ private struct JarvisMotionAnimation<Value: Equatable>: ViewModifier {
 
 public enum JarvisMotion {
     public static func resolved(_ animation: Animation?, profileScale: Double, reduceMotion: Bool) -> Animation? {
-        guard !reduceMotion, profileScale > 0 else { return nil }
-        return animation
+        guard let animation, let scale = duration(1, profileScale: profileScale, reduceMotion: reduceMotion) else {
+            return nil
+        }
+        return scale == 1 ? animation : animation.speed(1 / scale)
     }
 
     public static func duration(_ base: TimeInterval, profileScale: Double, reduceMotion: Bool) -> TimeInterval? {

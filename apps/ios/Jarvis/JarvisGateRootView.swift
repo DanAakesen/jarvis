@@ -317,10 +317,12 @@ private final class JarvisGateModel: ObservableObject {
     /// Reduce Motion shortens the fade. It only ever moves forward, so repeated lifecycle events cannot restart it.
     private func finishOpening() {
         openingCap?.cancel()
-        let duration = UIAccessibility.isReduceMotionEnabled
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let baseDuration = reduceMotion
             ? JarvisDesignTokens.openingReducedFadeDuration : JarvisDesignTokens.openingFadeDuration
-        JarvisMotion.animate(.easeOut(duration: duration),
-                             profileScale: JarvisSharedThemeProfile.load().motionScale,
+        let scale = reduceMotion ? 1 : JarvisSharedThemeProfile.load().motionScale
+        let duration = JarvisMotion.duration(baseDuration, profileScale: scale, reduceMotion: false) ?? 0
+        JarvisMotion.animate(.easeOut(duration: baseDuration), profileScale: scale,
                              reduceMotion: false) { openingState = .fading }
         refreshOverlay()
         Task { [weak self] in

@@ -618,10 +618,11 @@ struct JarvisTodayScreen: View {
         }
         flightRisen = false
         flyingText = text
+        let duration = theme.motion.duration(0.45, reduceMotion: reduceMotion) ?? 0
         JarvisMotion.animate(.easeOut(duration: 0.45), profileScale: theme.motion.scale,
                              reduceMotion: reduceMotion) { flightRisen = true }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(450))
+            try? await Task.sleep(for: .seconds(duration))
             flyingText = nil
             onChat(JarvisChatHandoff(text: text))
         }
@@ -795,7 +796,11 @@ struct JarvisTodayScreen: View {
 private struct JarvisTodayShimmer<Content: View>: View {
     let isAnimated: Bool
     let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @State private var phase: CGFloat = 0
+
+    private var animates: Bool { isAnimated && !reduceMotion && theme.motion.scale > 0 }
 
     init(isAnimated: Bool, @ViewBuilder content: () -> Content) {
         self.isAnimated = isAnimated
@@ -805,7 +810,7 @@ private struct JarvisTodayShimmer<Content: View>: View {
     var body: some View {
         content
             .overlay {
-                if isAnimated {
+                if animates {
                     GeometryReader { geometry in
                         LinearGradient(
                             colors: [.clear, Color.white.opacity(0.45), .clear],
@@ -821,9 +826,9 @@ private struct JarvisTodayShimmer<Content: View>: View {
                 }
             }
             .onAppear {
-                guard isAnimated else { return }
-                JarvisMotion.animate(.linear(duration: 6 / max(theme.motion.scale, 0.01)).repeatForever(autoreverses: false),
-                                     profileScale: theme.motion.scale, reduceMotion: reduceMotion) { phase = 1 }
+                guard animates else { return }
+                JarvisMotion.animate(.linear(duration: 6).repeatForever(autoreverses: false),
+                                     profileScale: 1 / theme.motion.scale, reduceMotion: false) { phase = 1 }
             }
     }
 }

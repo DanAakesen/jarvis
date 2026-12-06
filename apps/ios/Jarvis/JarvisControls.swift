@@ -280,10 +280,10 @@ struct JarvisRim: ViewModifier {
                 pulse = 1
                 return
             }
-            JarvisMotion.animate(.easeInOut(duration: scaledDuration), profileScale: theme.motion.scale,
+            JarvisMotion.animate(.easeInOut(duration: duration), profileScale: theme.motion.scale,
                                  reduceMotion: reduceMotion) { pulse = 1 - Double.random(in: state.pulseDepth) }
             try? await Task.sleep(for: .seconds(scaledDuration))
-            JarvisMotion.animate(.easeInOut(duration: scaledDuration), profileScale: theme.motion.scale,
+            JarvisMotion.animate(.easeInOut(duration: duration), profileScale: theme.motion.scale,
                                  reduceMotion: reduceMotion) { pulse = 1 }
             try? await Task.sleep(for: .seconds(scaledDuration))
         }
@@ -706,7 +706,8 @@ private struct JarvisSelectionPressStyle: ButtonStyle {
         let duration = isEnabled
             ? theme.motion.duration(JarvisDesignTokens.selectionResponseDuration, reduceMotion: reduceMotion)
             : nil
-        let animation = duration.map { Animation.spring(duration: $0, bounce: JarvisDesignTokens.selectionBounce) }
+        let animation: Animation? = isEnabled ? .spring(duration: JarvisDesignTokens.selectionResponseDuration,
+                                                        bounce: JarvisDesignTokens.selectionBounce) : nil
         configuration.label
             .scaleEffect(
                 x: isEnabled && configuration.isPressed && duration != nil ? JarvisDesignTokens.selectionPressScaleX : 1,
@@ -748,8 +749,6 @@ private struct JarvisSelectionLens: ViewModifier {
 /// Shared anatomy and motion for equal-width segments, compact ranges and scrolling tabs.
 private struct JarvisSelectionRow<Tag: Hashable>: View {
     enum Layout { case segments, period, scrolling }
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.jarvisTheme) private var theme
     @Namespace private var namespace
     let title: String
     let identifierPrefix: String
@@ -766,8 +765,8 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
     }
 
     var body: some View {
-        let animation = theme.motion.duration(JarvisDesignTokens.selectionResponseDuration, reduceMotion: reduceMotion)
-            .map { Animation.spring(duration: $0, bounce: JarvisDesignTokens.selectionBounce) }
+        let animation = Animation.spring(duration: JarvisDesignTokens.selectionResponseDuration,
+                                         bounce: JarvisDesignTokens.selectionBounce)
         // A glass container composites detached lenses above its children and can
         // refract their labels. Keep the material behind the entire button row.
         Group {
@@ -1346,12 +1345,6 @@ private struct JarvisComposerGlyph: View {
 /// One Canvas, no per-frame work beyond the level updates it is given.
 struct JarvisWaveform: View {
     let levels: [Float]
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.jarvisTheme) private var theme
-
-    private var levelAnimation: Animation? {
-        theme.motion.duration(0.05, reduceMotion: reduceMotion).map { .linear(duration: $0) }
-    }
 
     var body: some View {
         Canvas { context, size in
@@ -1371,7 +1364,7 @@ struct JarvisWaveform: View {
             )
         }
         .frame(height: JarvisDesignTokens.chatMinimumTapTarget)
-        .jarvisAnimation(levelAnimation, value: levels)
+        .jarvisAnimation(.linear(duration: 0.05), value: levels)
         .accessibilityHidden(true)
     }
 }
