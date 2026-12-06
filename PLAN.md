@@ -6,8 +6,8 @@
 
 | Priority | Outcome |
 | --- | --- |
-| **P0** | Every tool, whether a harness built-in or a Jarvis tool, works the same in Chat and Voice, without errors. Start with [the daily-core acceptance issue #2012](https://github.com/DanAakesen/jarvis/issues/2012). |
-| **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2011](https://github.com/DanAakesen/jarvis/issues/2011). |
+| **P0** | Every tool, whether a harness built-in or a Jarvis tool, works the same in Chat and Voice, without errors. Use the daily-core device checks below. |
+| **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2182](https://github.com/DanAakesen/jarvis/issues/2182). |
 | **P2** | Polish and everything else. |
 
 [#2181](https://github.com/DanAakesen/jarvis/issues/2181) adds the iOS style guard, theme spec, shared UI consumers
@@ -23,10 +23,10 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 | Delivery | State |
 | --- | --- |
 | Model routing | Verify the subscription image result, production role settings, and retirement of the superseded deployments after cutover. |
-| TestFlight **167** | Apple confirmed internal availability for the signed iPhone build with the embedded Watch companion. Device acceptance remains open. [Apple receipt](https://github.com/DanAakesen/jarvis/actions/runs/47564780872) |
-| Windows Factory progress | The signed ARM64 app was built and installed locally. The progress rail and linked evidence passed browser fixture checks. Signed-in acceptance remains open. [Factory release](https://github.com/DanAakesen/jarvis/pull/2176) |
+| TestFlight **171** | Apple confirmed internal availability on 6 December at 05:21 Copenhagen. Source `f12c6584` contains the signed iPhone build, embedded Watch companion and verified CarPlay entitlement. Device acceptance remains open. [Upload and Apple receipt](https://github.com/DanAakesen/jarvis/actions/runs/47606666955) |
+| Windows | The signed ARM64 update is installed locally. The Factory progress rail and the About me editor passed browser fixture checks. The update takes effect at next launch. Signed-in acceptance remains open. [December release](https://github.com/DanAakesen/jarvis/pull/2186) |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian tables, themes, Watch complications, iPhone Voice Thinking and windows, and Directions. Watch Voice testing is parked. |
-| Production | The Factory release applied backend revision `0000796` from `70879e6`, passed deterministic readiness, and produced an accepted receipt before the reporting job timed out. Live model acceptance was skipped. [Deploy receipt](https://github.com/DanAakesen/jarvis/actions/runs/47237564895/artifacts/15791127638) |
+| Production | The December release applied backend revision `0000802`, web and hosted agent from `f12c6584`. Deterministic readiness and the scheduled Vault Mirror check passed. The profile migration preserved saved text and Proactive is enabled with the 100 DKK monthly estimate limit. Foundry serves Chat 35 and Voice 17 with the approved companion instructions. [Deploy receipt](https://github.com/DanAakesen/jarvis/actions/runs/47604188710/artifacts/15968706989) |
 
 ### Next steps and blockers
 
@@ -63,10 +63,10 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 | Generated windows in iPhone Chat | Dan confirmed window swiping and sliders work. Create two distinct windows in typed Chat, reopen both previews, dismiss and revisit the conversation. Check the same flow from Voice. Dan selected one native window style: compact in Chat, full screen on Expand, Close returns to the same conversation. Jarvis designs the contents. |
 | Task scope | Dan confirmed the other inline task edits in build 150. Verify switching a task between Personal and Work, then reopening and filtering for it. |
 
-1. **Daily core, Chat and Voice:** Check project status and the approved issue-to-worker flow; save a note, find it without refreshing and edit its title without changing its path; create a task, verify its reminder, then complete it; read workouts and lifts in Danish and English. On the bundle, check Training's session heart rate, daily calorie drill-down and All totals against workout energy. When logging food, save one meal and count it once. Check that foreground sync supplies active energy, then compare Nutrition Today with both channels: logged and remaining kcal, resting target, active kcal, deficit and protein still needed. Track parity in [#2012](https://github.com/DanAakesen/jarvis/issues/2012).
+1. **Daily core, Chat and Voice:** Check project status and the approved issue-to-worker flow; save a note, find it without refreshing and edit its title without changing its path; create a task, verify its reminder, then complete it; read workouts and lifts in Danish and English. On the bundle, check Training's session heart rate, daily calorie drill-down and All totals against workout energy. When logging food, save one meal and count it once. Check that foreground sync supplies active energy, then compare Nutrition Today with both channels: logged and remaining kcal, resting target, active kcal, deficit and protein still needed. Record the device results for both channels.
 2. **Voice and Watch:** Dan confirmed iPhone Voice works on build 148. Dan approved the Voice caption layout on build 150. Dan confirmed Watch transcription and sending on build 148. Dan confirmed direct keyboard entry in build 155 and reported an oversized grey composer. Verify Stop returns the transcription to the compact composer and only Send submits the draft. Watch Voice remains parked; the scrolling Watch Home heading is unconfirmed.
 3. **Maps:** On iPhone, ask for the nearest named shop and check that its inline map, expanded place row and Directions appear. Reopen the conversation after the lookup expires and repeat it from the card. Check that a locally available branch takes precedence over distant results. Test with Precise Location on and off. Also check the frameless Chat presentation and borderless actions menu. In Voice, drag an HTML slider and then swipe the surrounding content to switch windows.
-4. **Proactive:** Verify an [ordinary Inbox follow-up](docs/inbox-loop/acceptance.md) and its device delivery separately. Save and reopen About me and the Advanced review routine; Advanced is **not accepted on device**. On the bundle, check **Show me fewer like this**/Undo and location freshness from Home. Check that both feedback icons show their saved state after reopening a finding. Check the morning Chat breakdown and the shorter subscription banner after the backend update. Verify no weather-only wakes, at most one forecast reservation per Copenhagen day and no reuse after changing the trip's start or destination.
+4. **Proactive:** Verify an [ordinary Inbox follow-up](docs/inbox-loop/acceptance.md) and its device delivery separately. Save and reopen About me and the Advanced review routine; Advanced is **not accepted on device**. On the bundle, check **Show me fewer like this**/Undo and location freshness from Home. Check that both feedback icons show their saved state after reopening a finding. Check the daily Azure cost breakdown in Chat and the shorter subscription banner after the backend update. Verify no weather-only wakes, at most one forecast reservation per Copenhagen day and no reuse after changing the trip's start or destination.
 5. **CarPlay and widgets:** The three tabs, Voice orb, filters and rows are visible on the head unit. Check plain-text titles and excerpts, readable deadlines, pin updates, note expansion and task completion. Test smaller controls in both mute states, reconnect, End returning to the same tab, and an expandable result inline with the phone transcript still visible. Check Upcoming order and rollover, Gym charts (including the medium layout) and missing-data states. Verify sign-out and a launch without a usable session clear widget data, including during an in-flight refresh.
 
 **Unverified in Foundry:** a usable `_meta` call ID for replay and the live provider rate-limit cause.
@@ -84,23 +84,12 @@ Dan confirmed the iPhone transcript follows a CarPlay call live. The revised con
 
 ## Active issue backlog
 
-Issues stay open until the owner accepts the result, even when the implementation PR is merged. These are existing GitHub issues, not generated phase tasks. Do not create new issues for this table.
+This table tracks open GitHub issues. Device checks for previously closed issues are listed above.
 
 | Issue | What remains |
 | --- | --- |
-| [#2012](https://github.com/DanAakesen/jarvis/issues/2012), [#1967](https://github.com/DanAakesen/jarvis/issues/1967) — daily core and tools | Verify Today’s resting target, active kcal and deficit against the shared budget. Full Chat/Voice parity still needs device checks. |
-| [#1988](https://github.com/DanAakesen/jarvis/issues/1988) — GPT-Live sounds and behaves like Jarvis | Whole spoken turn, relay and state fixes merged. Physical and provider acceptance open. |
-| [#2011](https://github.com/DanAakesen/jarvis/issues/2011) — proactive companion | Verify a suggestion from an eligible review, its linked evidence and delivery to the device. |
-| [#2005](https://github.com/DanAakesen/jarvis/issues/2005) — Notes titles | Verify an edited title in Notes, Pinned and the reader; the path and existing links stay unchanged. **Not accepted on device.** |
-| [#2010](https://github.com/DanAakesen/jarvis/issues/2010) — truthful Chat status | In ordinary PI Chat, a working reply must not show Failed; check failure, cancellation and supersession separately. Verify **Test a reply** reports its selected runtime's outcome. Both are **not accepted on device**. |
-| [#2111](https://github.com/DanAakesen/jarvis/issues/2111) — iPhone sidebar swipe | Check the right-edge drawer swipe and left-edge Back on iPhone. In Voice, swipe within results to page and from above to open the drawer. **Not accepted on device.** |
-| [#2026](https://github.com/DanAakesen/jarvis/issues/2026) — iPhone Chat typing | Check rapid typing in a conversation with 100+ messages, focus, keyboard dismissal and draft retention. |
-| [#2007](https://github.com/DanAakesen/jarvis/issues/2007) — Proactive switch | Settings and Proactive still show the same switch. Keep it only in Settings, then verify persistence and wake behaviour on iPhone. |
-| [#2008](https://github.com/DanAakesen/jarvis/issues/2008) — iPhone Voice controls | Thinking and windows are confirmed; Dan approved the caption layout in build 150. Reconnect and long-caption scrolling still need device checks. |
-| [#2006](https://github.com/DanAakesen/jarvis/issues/2006) — Watch reliability | Transcription after Stop passed on device. Opening the draft editor and correcting text still need device verification. Call startup, playback and recovery are **not accepted on device**; call testing is parked. |
-| [#1971](https://github.com/DanAakesen/jarvis/issues/1971) — incremental refresh, search and delivery | `repo_read` reads GitHub's default branch without waiting for MCP discovery. Chat counts streamed bytes incrementally. Gmail refreshes unread membership and reuses headers; Calendar pagination keeps the original query. Neither uses a cursor across polls. |
-| [#2009](https://github.com/DanAakesen/jarvis/issues/2009) — Foundry administration | Ask “show my Foundry agents”, then read the serving version and its model. Verify a version change on a test agent when authorized. |
-| [#1972](https://github.com/DanAakesen/jarvis/issues/1972), [#1973](https://github.com/DanAakesen/jarvis/issues/1973) — verified dead code | Open. No broad deletion until the replacement and relevant contracts are qualified. |
+| [#2181](https://github.com/DanAakesen/jarvis/issues/2181) — shared iOS theme and components | Complete the remaining token, role, list/form and loading migrations. Compare Appearance extremes across screens and verify on iPhone and Watch. |
+| [#2182](https://github.com/DanAakesen/jarvis/issues/2182) — personal and proactive Jarvis | Run owner acceptance in Chat and Voice and verify routine delivery. The synced path index is live. The curated Vault map with naming and active-project guidance remains open, along with the post-acceptance legacy cleanup. The related issues cover [Soul](https://github.com/DanAakesen/jarvis/issues/2183), [About me and recall](https://github.com/DanAakesen/jarvis/issues/2184), and [proactive delivery](https://github.com/DanAakesen/jarvis/issues/2185). |
 
 ## Phase task tracking
 
