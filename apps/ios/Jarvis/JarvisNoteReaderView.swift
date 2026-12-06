@@ -138,7 +138,6 @@ struct JarvisNoteBodyView: View {
 
 /// The reader: title, compact folder provenance and rendered Markdown, with a reachable Close / Edit row.
 struct JarvisNoteReaderView: View {
-    @Environment(\.jarvisTheme) private var theme
     let client: JarvisNotesClient?
     let copy: JarvisNotesCopy
     let language: JarvisAppLanguage
@@ -335,6 +334,8 @@ struct JarvisConnectionsSection: Identifiable {
 
 /// The accessible list of linked notes, also used by the graph's List command. Each row shows its real path.
 struct JarvisConnectionsSheet: View {
+    @Environment(\.jarvisTheme) private var theme
+
     let copy: JarvisNotesCopy
     let title: String
     let sections: [JarvisConnectionsSection]
