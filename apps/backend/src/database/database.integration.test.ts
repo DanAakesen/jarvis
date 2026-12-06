@@ -490,6 +490,8 @@ describe('real SQL Server migration contract', () => {
       const generationDown = await readFile(new URL('../../../../db/migrations/down/0100_pi_observation_generations.sql', import.meta.url), 'utf8');
       const pendingAuthoritySchema = await readFile(new URL('../../../../db/migrations/0101_pi_pending_lookup_authority.sql', import.meta.url), 'utf8');
       const pendingAuthorityDown = await readFile(new URL('../../../../db/migrations/down/0101_pi_pending_lookup_authority.sql', import.meta.url), 'utf8');
+      const digestSchema = await readFile(new URL('../../../../db/migrations/0120_proactive_digest_windows.sql', import.meta.url), 'utf8');
+      const digestDown = await readFile(new URL('../../../../db/migrations/down/0120_proactive_digest_windows.sql', import.meta.url), 'utf8');
       await pool.request().batch(proactiveSchema);
       await pool.request().batch(foundationSchema);
       await pool.request().batch(preferencesSchema);
@@ -505,6 +507,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(pendingAuthoritySchema);
       const instructionsMigration = '0105_proactive_brain_instructions.sql';
       await pool.request().batch(await readFile(new URL(`../../../../db/migrations/${instructionsMigration}`, import.meta.url), 'utf8'));
+      await pool.request().batch(digestSchema);
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -600,6 +603,19 @@ describe('real SQL Server migration contract', () => {
         await expect(otherSlots.reserve({
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true });
+
+        const digestOwner = randomUUID();
+        const digestSlots = createPiBackgroundSlotService({
+          queue: createProactiveEventStore(pool, digestOwner),
+          proactive: createProactiveStore(pool, digestOwner),
+          now: () => new Date('2026-11-15T20:00:00.000Z'),
+        });
+        const reserveReflection = () => digestSlots.reserve({
+          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', digestWindow: '2026-11-15T21:00',
+        });
+        const digestReservations = await Promise.all([reserveReflection(), reserveReflection()]);
+        expect(digestReservations.filter(({ allowed }) => allowed)).toHaveLength(1);
+        expect(digestReservations.find(({ allowed }) => !allowed)).toMatchObject({ reason: 'digest_reserved' });
 
         const budgetOwner = randomUUID();
         const budgetStore = createProactiveStore(pool, budgetOwner);
@@ -1374,6 +1390,7 @@ describe('real SQL Server migration contract', () => {
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0120', digestDown);
         await rollback('0105', await readFile(new URL(`../../../../db/migrations/down/${instructionsMigration}`, import.meta.url), 'utf8'));
         await rollback('0101', pendingAuthorityDown);
         await rollback('0100', generationDown);

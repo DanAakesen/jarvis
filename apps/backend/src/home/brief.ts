@@ -138,8 +138,10 @@ export class HomeBriefService {
       const at = instant ? Date.parse(instant) : NaN;
       return Number.isFinite(at) ? at <= clock ? 'past' : 'future' : null;
     };
+    const persona = homePersona(settings);
+    const aboutMe = hasCredentialMarker(settings.aboutMe.text) ? '' : settings.aboutMe.text;
     const key = createHash('sha256').update(JSON.stringify({
-      day, homeBrief: settings.homeBrief, model: settings.roles.chat,
+      day, homeBrief: settings.homeBrief, model: settings.roles.chat, persona, aboutMe,
       timeState: facts.map(fact => [fact.ref, phase(fact.dueHasTime ? fact.dueAt : undefined),
         phase(fact.allDay ? undefined : fact.startsAt), phase(fact.allDay ? undefined : fact.endsAt)]),
       // Read timestamps change on every lookup. Meaningful data/availability changes invalidate the model result.
@@ -165,11 +167,11 @@ export class HomeBriefService {
           sourceRefs.set(ref, fact.ref);
           return { ...fact, ref, identity: undefined };
         });
-        const raw = await bounded(this.options.model!({ system: `${system}\n\n${homePersona(settings)}`, user: JSON.stringify({
+        const raw = await bounded(this.options.model!({ system: `${system}\n\n${persona}`, user: JSON.stringify({
           day, now: new Date(clock).toISOString(), timeZone: 'Europe/Copenhagen',
           maxVisibleLines: settings.homeBrief.maxVisibleLines,
           instruction: settings.homeBrief.instruction, unavailableSources: missing, facts: promptFacts,
-          aboutMe: hasCredentialMarker(settings.aboutMe.text) ? '' : settings.aboutMe.text,
+          aboutMe,
         }) }, signal), signal);
         if (!raw) return unavailable('model');
         const value: unknown = JSON.parse(raw);

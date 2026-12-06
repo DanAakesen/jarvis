@@ -293,6 +293,9 @@ async function requestSettings(
   if (!response.ok) throw new Error(`Jarvis could not ${method === 'GET' ? 'load' : 'save'} settings (HTTP ${response.status}).`);
   let result: unknown;
   try { result = await response.json(); } catch { throw new Error('Jarvis returned invalid settings. Try again.'); }
+  if (isObject(result) && isObject(result.settings) && result.settings.aboutMe === undefined) {
+    result = { ...result, settings: { ...result.settings, aboutMe: { text: '' } } };
+  }
   if (!isSettingsResponse(result)) throw new Error('Jarvis returned invalid settings. Try again.');
   return result;
 }
