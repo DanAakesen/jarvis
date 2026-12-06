@@ -10,6 +10,8 @@ Use the shared swipe row for iPhone row actions. A horizontal drag slides the ro
 
 `JarvisPageScaffold` and `JarvisScrollPageScaffold` share `jarvisPageChrome` for the floating title, safe-area inset, page background and navigation-bar treatment. Status, Usage and Proactive use the scroll recipe; Workspaces uses the same chrome and keeps its search footer as the next safe-area inset. Each screen keeps its own content, refresh action, selected state and navigation destinations. Preserve this division when adding pages; list and form page variants remain open U3 work.
 
+`JarvisList` and `JarvisForm` own native iPhone list and form containers. Apply list style and editing behaviour at the call site. The note link picker keeps the system scroll background. The note reorder sheet keeps individual glass rows and its existing move actions.
+
 Sheets with explicit detents use `jarvisSheetChrome` for the shared background, grabber and sizing modifier. Keep the detent set at the callsite for full, medium and fit-to-content variants; keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action.
 
 ## One living neural background

@@ -275,7 +275,7 @@ struct JarvisNoteEditorSheet: View {
 
     private var linkPicker: some View {
         NavigationStack {
-            List {
+            JarvisList(customRowBackgrounds: true, scrollBackground: .automatic) {
                 if graph == nil { Text(copy[.graphUnavailable]) }
                 ForEach((graph?.nodes ?? []).filter { linkSearch.isEmpty || $0.path.localizedCaseInsensitiveContains(linkSearch) || $0.title.localizedCaseInsensitiveContains(linkSearch) }) { node in
                     Button(node.title) {

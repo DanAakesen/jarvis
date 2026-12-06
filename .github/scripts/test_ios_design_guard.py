@@ -92,6 +92,20 @@ class DesignGuardTests(unittest.TestCase):
             file.write_text("ProgressView()\n", encoding="utf-8")
             self.assertEqual(guard.scan(root), {})
 
+    def test_native_list_and_form_belong_to_shared_recipes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            screens = root / "apps/ios/Jarvis"
+            screens.mkdir(parents=True)
+            (screens / "JarvisDesignSystem.swift").write_text("List {}\nForm {}", encoding="utf-8")
+            (screens / "Feature.swift").write_text(
+                "List\n{ Text(\"one\") }\nForm() {}\nJarvisList {}\nJarvisForm {}",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: nativeListForm count 2 exceeds baseline 0"
+            ])
+
     def test_seeded_haptic_call_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

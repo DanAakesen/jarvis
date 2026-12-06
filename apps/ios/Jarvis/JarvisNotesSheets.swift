@@ -314,7 +314,7 @@ struct JarvisReorderSheet: View {
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onClose)
             }
-            List {
+            JarvisList(customRowBackgrounds: true) {
                 ForEach(order, id: \.self) { path in
                     if let item = item(path) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -337,7 +337,6 @@ struct JarvisReorderSheet: View {
                 }
             }
             .listStyle(.plain)
-            .scrollContentBackground(.hidden)
             .environment(\.editMode, .constant(.active))
             JarvisLabelledButton(
                 title: copy.done, identifier: "\(identifierPrefix).done", isFullWidth: true, isEmphasised: true, action: onClose

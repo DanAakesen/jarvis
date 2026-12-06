@@ -364,12 +364,19 @@ struct JarvisForm<Content: View>: View {
 
 struct JarvisList<Head: View, Content: View>: View {
     private let customRowBackgrounds: Bool
+    private let scrollBackground: Visibility
     private let head: Head
     private let content: Content
 
     /// `head` is the page's headline and hero: the first row, with no glass behind it.
-    init(customRowBackgrounds: Bool = false, @ViewBuilder head: () -> Head, @ViewBuilder content: () -> Content) {
+    init(
+        customRowBackgrounds: Bool = false,
+        scrollBackground: Visibility = .hidden,
+        @ViewBuilder head: () -> Head,
+        @ViewBuilder content: () -> Content
+    ) {
         self.customRowBackgrounds = customRowBackgrounds
+        self.scrollBackground = scrollBackground
         self.head = head()
         self.content = content()
     }
@@ -386,13 +393,22 @@ struct JarvisList<Head: View, Content: View>: View {
                 content.listRowBackground(JarvisGlassRowBackground())
             }
         }
-        .scrollContentBackground(.hidden)
+        .scrollContentBackground(scrollBackground)
     }
 }
 
 extension JarvisList where Head == EmptyView {
-    init(customRowBackgrounds: Bool = false, @ViewBuilder content: () -> Content) {
-        self.init(customRowBackgrounds: customRowBackgrounds, head: { EmptyView() }, content: content)
+    init(
+        customRowBackgrounds: Bool = false,
+        scrollBackground: Visibility = .hidden,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            customRowBackgrounds: customRowBackgrounds,
+            scrollBackground: scrollBackground,
+            head: { EmptyView() },
+            content: content
+        )
     }
 }
 
