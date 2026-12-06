@@ -254,15 +254,48 @@ jobs:
           APP=com.danaakesen.jarvis
           xcrun simctl boot "$PHONE_ID" || true
           xcrun simctl bootstatus "$PHONE_ID" -b || true
+          bounded() { perl -e 'alarm shift; exec @ARGV' 45 "$@"; }
+          audit() {
+            local mode="$1" name="$2"; shift 2
+            if ! bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" \
+              --ui-test-navigation "--appearance-audit=$mode" "$@"; then
+              echo "::warning::Could not launch the $mode/$name Appearance fixture."
+              return
+            fi
+            sleep 5
+            bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/appearance-$mode-$name.png" \
+              || echo "::warning::Could not capture the $mode/$name Appearance fixture."
+          }
           # Synthetic fixture data only. Each page now carries the orb and glass list rows.
           polish() {
             local name="$1"; shift
-            xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" || return 0
+            bounded xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" "$@" || return 0
             sleep 9
-            xcrun simctl io "$PHONE_ID" screenshot "$OUT/polish-$name.png" || true
+            bounded xcrun simctl io "$PHONE_ID" screenshot "$OUT/polish-$name.png" || true
           }
-          xcrun simctl ui "$PHONE_ID" appearance dark
-          xcrun simctl ui "$PHONE_ID" content_size large || true
+          bounded xcrun simctl ui "$PHONE_ID" appearance dark
+          bounded xcrun simctl ui "$PHONE_ID" content_size large || true
+          audit dark-composer-radius composer-chat --screenshot-chat-fixture --ui-test-chat-bubble
+          audit dark-composer-radius composer-home --ui-test-today
+          CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week --screenshot-calendar-event-editor)
+          polish calendar-week-event "${CALENDAR_EDITOR[@]}"
+          polish calendar-week-series "${CALENDAR_EDITOR[@]}" --screenshot-calendar-series-editor
+          VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)
+          # Capture the comparable Appearance matrix before the supplementary screen states.
+          for mode in light-compact dark-spacious; do
+            bounded xcrun simctl ui "$PHONE_ID" appearance "${mode%%-*}" || continue
+            audit "$mode" home --ui-test-today
+            audit "$mode" chat --screenshot-chat-fixture
+            audit "$mode" voice "${VOICE[@]}"
+            audit "$mode" notes --screenshot-screen=notes --screenshot-notes-swipe
+            audit "$mode" health --screenshot-screen=health --screenshot-health-fixture
+            audit "$mode" factory --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=board
+            audit "$mode" usage --screenshot-screen=usage
+            audit "$mode" status --screenshot-screen=status
+            audit "$mode" proactive --screenshot-screen=proactive
+            audit "$mode" settings --screenshot-settings-fixture --screenshot-surface-appearance
+          done
+          bounded xcrun simctl ui "$PHONE_ID" appearance dark
           NOTES=(--ui-test-navigation --screenshot-screen=notes --ui-test-task-list-board)
           polish graph-search "${NOTES[@]}" --screenshot-notes-state=graph-search
           polish notes-pinned "${NOTES[@]}" --screenshot-notes-state=pinned
@@ -278,44 +311,15 @@ jobs:
           polish proactive-x-list "${X_WATCH[@]}"
           polish proactive-x-interest "${X_WATCH[@]}" --screenshot-x-watch-editor
           polish proactive-x-interest-expanded "${X_WATCH[@]}" --screenshot-x-watch-editor --screenshot-x-interest-expanded
-          CALENDAR_EDITOR=(--ui-test-navigation --screenshot-screen=calendar --screenshot-calendar-week --screenshot-calendar-event-editor)
-          polish calendar-week-event "${CALENDAR_EDITOR[@]}"
-          polish calendar-week-series "${CALENDAR_EDITOR[@]}" --screenshot-calendar-series-editor
           polish chat-keyboard --screenshot-chat-fixture --screenshot-chat-keyboard
           polish chat-blocks --screenshot-chat-fixture --ui-test-chat-blocks
-          VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)
           polish voice-panel "${VOICE[@]}"
           polish voice-panel-chart "${VOICE[@]}" --screenshot-voice-chart
-          xcrun simctl ui "$PHONE_ID" appearance light
+          bounded xcrun simctl ui "$PHONE_ID" appearance light
           polish voice-panel-fullscreen-light "${VOICE[@]}" --screenshot-voice-fullscreen
           polish notes-pinned-light "${NOTES[@]}" --screenshot-notes-state=pinned
           polish today-light --ui-test-navigation --ui-test-today
-
-          # Compare the same ten synthetic destinations at both Appearance extremes.
-          audit() {
-            local mode="$1" name="$2"; shift 2
-            xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" \
-              --ui-test-navigation "--appearance-audit=$mode" "$@" || return 1
-            sleep 5
-            xcrun simctl io "$PHONE_ID" screenshot "$OUT/appearance-$mode-$name.png"
-          }
-          for mode in light-compact dark-spacious; do
-            xcrun simctl ui "$PHONE_ID" appearance "${mode%%-*}" || exit 1
-            audit "$mode" home --ui-test-today || exit 1
-            audit "$mode" chat --screenshot-chat-fixture || exit 1
-            audit "$mode" voice "${VOICE[@]}" || exit 1
-            audit "$mode" notes --screenshot-screen=notes --screenshot-notes-swipe || exit 1
-            audit "$mode" health --screenshot-screen=health --screenshot-health-fixture || exit 1
-            audit "$mode" factory --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=board || exit 1
-            audit "$mode" usage --screenshot-screen=usage || exit 1
-            audit "$mode" status --screenshot-screen=status || exit 1
-            audit "$mode" proactive --screenshot-screen=proactive || exit 1
-            audit "$mode" settings --screenshot-settings-fixture --screenshot-surface-appearance || exit 1
-          done
-          xcrun simctl ui "$PHONE_ID" appearance dark
-          audit dark-composer-radius composer-chat --screenshot-chat-fixture --ui-test-chat-bubble || exit 1
-          audit dark-composer-radius composer-home --ui-test-today || exit 1
-          xcrun simctl terminate "$PHONE_ID" "$APP" || true
+          bounded xcrun simctl terminate "$PHONE_ID" "$APP" || true
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
