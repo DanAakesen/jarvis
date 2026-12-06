@@ -1796,7 +1796,10 @@ try {
           model: review,
           delivery: createProactiveNudgeDelivery(proactiveStore, context, () => new Date()),
           reactions: createProactiveReactions(proactiveStore),
-          guidance: async () => settingsStore ? (await readSettings(settingsStore)).aboutMe.text : '',
+          guidance: async () => {
+            const aboutMe = settingsStore ? (await readSettings(settingsStore)).aboutMe.text : '';
+            return hasCredentialMarker(aboutMe) ? '' : aboutMe;
+          },
           ...(inboxOps ? {
             nudgeStyle: async () => (await inboxOps.getState(NUDGE_STYLE_KEY, AbortSignal.timeout(5_000))) ?? '',
             saveNudgeStyle: (style: string, signal: AbortSignal) => inboxOps.setState(NUDGE_STYLE_KEY, style, signal),

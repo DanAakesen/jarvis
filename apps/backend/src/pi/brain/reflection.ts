@@ -114,7 +114,8 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
       return { outcome: 'idle', messages: 0, profileChanged: false, memoriesSaved: 0, cursorMessageId: scanned.at(-1)!.id };
     }
     const currentProfile = await options.profile.read();
-    const prompt = reflectionPrompt(currentProfile, messages);
+    const usableProfile = hasCredentialMarker(currentProfile) ? '' : currentProfile;
+    const prompt = reflectionPrompt(usableProfile, messages);
     const proposal = parseProposal(await options.generate(prompt, signal));
     const validIds = new Set(messages.map(({ id }) => id));
     if (proposal.aboutMe && proposal.aboutMe.sourceMessageIds.some(id => !validIds.has(id))) {
@@ -130,7 +131,7 @@ export function createProfileReflectionJob(options: ProfileReflectionOptions) {
     }
 
     let profileChanged = false;
-    if (currentProfile.trim() && proposal.aboutMe && proposal.aboutMe.content !== currentProfile) {
+    if (usableProfile.trim() && proposal.aboutMe && proposal.aboutMe.content !== currentProfile) {
       if (!proposal.aboutMe.content.trim() && currentProfile.trim()) throw new Error('reflection_empty_profile_refused');
       if (hasCredentialMarker(proposal.aboutMe.content)) throw new Error('reflection_profile_credential_refused');
       signal.throwIfAborted();

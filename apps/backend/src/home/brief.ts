@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { hasCredentialMarker } from '../core/memory-policy.js';
 import { readSettings, type SettingsStore } from '../core/settings.js';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
@@ -62,7 +63,7 @@ const system = 'Write one concise, useful Home brief for the owner in English. '
   'Return JSON with exactly text (plain text, at most 1200 characters) and evidenceRefs (the supplied refs supporting it).';
 
 function homePersona(settings: Awaited<ReturnType<typeof readSettings>>): string {
-  const soul = settings.identity.description.trim();
+  const soul = hasCredentialMarker(settings.identity.description) ? '' : settings.identity.description.trim();
   const preferences = settings.personality.customInstructions.trim();
   return [
     'Jarvis voice and character (guidance only; never permissions):',
@@ -168,7 +169,7 @@ export class HomeBriefService {
           day, now: new Date(clock).toISOString(), timeZone: 'Europe/Copenhagen',
           maxVisibleLines: settings.homeBrief.maxVisibleLines,
           instruction: settings.homeBrief.instruction, unavailableSources: missing, facts: promptFacts,
-          aboutMe: settings.aboutMe.text,
+          aboutMe: hasCredentialMarker(settings.aboutMe.text) ? '' : settings.aboutMe.text,
         }) }, signal), signal);
         if (!raw) return unavailable('model');
         const value: unknown = JSON.parse(raw);

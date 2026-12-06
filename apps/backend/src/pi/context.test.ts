@@ -93,7 +93,10 @@ it('fuses semantic and lexical rankings over About me, recent turns and a weak c
   const semanticMatch = record('2', 'Dan plans to run a race next spring.');
   const searchByFullText = vi.fn(async () => ({ method: 'fulltext' as const, memories: [lexicalMatch] }));
   const searchByVector = vi.fn(async () => [semanticMatch]);
-  const embedWithUsage = vi.fn(async (query: string) => ({ embedding: [0.25, 0.75], inputTokens: 7 }));
+  const embedWithUsage = vi.fn(async (query: string) => {
+    expect(query).toMatch(/^What's next\?/u);
+    return { embedding: [0.25, 0.75], inputTokens: 7 };
+  });
   const recordUsage = vi.fn(async () => {});
   const result = await readFusedRecallContext({
     supportsVectorSearch: () => true, searchByFullText, searchByVector,
