@@ -73,14 +73,27 @@ public enum JarvisIconName: String, Sendable, CaseIterable {
 }
 
 public struct JarvisIcon: View {
-    public let name: JarvisIconName
+    private let systemName: String
 
     public init(_ name: JarvisIconName) {
-        self.name = name
+        systemName = name.rawValue
+    }
+
+    /// Escape hatch for a domain symbol selected from runtime data. Static symbols should use `JarvisIconName`.
+    public init(systemName: String) {
+        self.systemName = systemName
     }
 
     public var body: some View {
-        name.image
+        Image(systemName: systemName)
     }
+
+    #if canImport(UIKit)
+    public var uiImage: UIImage? { UIImage(systemName: systemName) }
+
+    public func uiImage(withConfiguration configuration: UIImage.SymbolConfiguration?) -> UIImage? {
+        UIImage(systemName: systemName, withConfiguration: configuration)
+    }
+    #endif
 }
 #endif
