@@ -17,6 +17,9 @@ surfaces. Simulator gallery fixtures exercise corner and density extremes, motio
 and accessibility text. Shared page chrome, explicit sheet detents, state layouts and native loading indicators are in use. The release PR
 records the component catalogue and 58 preserved feature-local metrics. Remaining shared token, role, list/form and
 custom loading layout migrations, the full appearance comparison, and physical iPhone and Watch acceptance stay open.
+The Watch build workflow captures ten iPhone destinations with the same synthetic data at the light, compact,
+zero-radius and dark, spacious, 24 pt radius extremes. The light captures also exercise accessibility text and
+Reduce Transparency.
 
 These are priority ranks, not the historical phase IDs. Dan's daily core, in order: **1. Jarvis project** (issues, PRs, workers, releases), **2. Notes**, **3. Tasks**, **4. Workouts**, **5. Nutrition** when logging food (kcal logged and left today, protein still needed), **6. Banking** later (see F).
 
