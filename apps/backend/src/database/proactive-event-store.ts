@@ -3,7 +3,7 @@ import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import {
   normalizeEvent,
-  type DigestOutcome,
+  digestDecision,
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
@@ -786,13 +786,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     async lastDigest() {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
-        .query<{ processed_at: Date | string; outcome: DigestOutcome }>(`SELECT TOP (1) processed_at, outcome
+        .query<{ processed_at: Date | string; outcome: string }>(`SELECT TOP (1) processed_at, outcome
           FROM dbo.proactive_events
           WHERE owner_object_id = @owner AND processed_at IS NOT NULL AND batch_id IS NOT NULL
-            AND outcome IN (N'digest sent outreach', N'digest chose silence', N'digest outreach held')
+            AND (outcome IN (N'digest sent outreach', N'digest chose silence', N'digest outreach held')
+              OR outcome LIKE N'digest outreach held:%')
           ORDER BY processed_at DESC, id DESC;`);
       const result = recordset[0];
-      return result ? { at: date(result.processed_at), outcome: result.outcome } : null;
+      return result ? digestDecision(date(result.processed_at), result.outcome) : null;
     },
 
     async purge(olderThan) {

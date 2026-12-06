@@ -83,7 +83,9 @@ it('observes weather as calendar context without enqueuing an event, even when t
   });
   await poller.poll();
   expect(weather).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ calendarFacts: [] }));
-  expect(sink.enqueue).not.toHaveBeenCalled();
+  expect(sink.enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    source: 'calendar', kind: 'observation.baseline', baseline: true,
+  }));
   settings.sources.calendar = false;
   await poller.poll();
   expect(weather).toHaveBeenCalledTimes(1);
@@ -179,6 +181,23 @@ describe('mail and calendar change poller', () => {
     expect(sink.enqueue.mock.calls[0]![0]).toMatchObject({ source: 'mail', kind: 'message.new' });
     expect(sink.enqueue.mock.calls[0]![0].baseline).not.toBe(true);
     expect(await queue.hasWork(NOW)).toBe(true);
+  });
+
+  it('queues the first new calendar event after a restart from an empty calendar', async () => {
+    const queue = createMemoryEventQueueStore();
+    const sink = { enqueue: vi.fn(async (event: ProactiveEventInput) => { await queue.enqueue(event, NOW); }) };
+    let facts: SourceFact[] = [];
+    const start = () => createSourceChangePoller({
+      sources: [source('calendar', () => facts)], sink, queue, now: () => NOW,
+      settings: async () => defaultProactiveSettings(),
+    });
+    await start().poll();
+    expect(await queue.hasWork(NOW)).toBe(false);
+    facts = [fact('Planning', { kind: 'event', label: 'Calendar' })];
+    await start().poll();
+    expect(await queue.claim(NOW, 10, 1000)).toEqual([
+      expect.objectContaining({ source: 'calendar', kind: 'event.new_or_changed', summary: 'Calendar: Planning' }),
+    ]);
   });
 
   it('treats a moved calendar entry as a new event and does not baseline a known source', async () => {

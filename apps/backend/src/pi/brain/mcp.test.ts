@@ -220,6 +220,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       },
     });
     expect(refused).toMatchObject({ outcome: 'refused' });
+    expect(grant.brain?.outreachHeld).toBe('source_policy');
     expect(pushes).toEqual([]);
   });
 
@@ -408,13 +409,13 @@ describe('a brain wake over the Jarvis MCP server', () => {
   });
 
   it.each([
-    { text: 'The deploy job failed on main.', declared: 'unknown', reads: 'work', word: 'job' },
-    { text: 'The home page deploy failed on main.', declared: 'work', reads: 'personal', word: 'home' },
-  ])('names the scope it read and the word behind it when the declared scope differs: "$word"', async ({ text, declared, reads, word }) => {
+    { text: 'The deploy job failed on main.', declared: 'unknown' },
+    { text: 'The home page deploy failed on main.', declared: 'work' },
+  ])('accepts the declared scope for verified evidence when wording is ambiguous: "$text"', async ({ text, declared }) => {
     const { tool, wake, pushes } = setup();
     const grant = wake();
     await tool('find_tools', { turn: grant.turn, query: 'message dan' });
-    const refused = await tool('call_tool', {
+    const answer = await tool('call_tool', {
       turn: grant.turn,
       name: 'message_dan',
       arguments: {
@@ -429,13 +430,8 @@ describe('a brain wake over the Jarvis MCP server', () => {
         }],
       },
     });
-    expect(refused).toMatchObject({
-      outcome: 'refused',
-      result: {
-        refused: `The message reads as ${reads} because it says "${word}", but its scope was declared ${declared}. Declare ${reads} or reword the message. Nothing was sent.`,
-      },
-    });
-    expect(pushes).toEqual([]);
+    expect(answer).toMatchObject({ outcome: 'ok', result: { sent: true } });
+    expect(pushes).toHaveLength(1);
   });
 
   it.each([

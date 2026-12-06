@@ -6,6 +6,12 @@ import { copenhagenDayStart, isQuietHour, nextSlotAfter } from '../proactive/tim
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
 export const DEFAULT_BACKGROUND_TURNS_PER_DAY = 12;
 
+export function nextEventSatisfiedSlot(now: Date): string | null {
+  const next = nextSlotAfter(now).key;
+  // The morning check-in is due even when a different event was handled overnight.
+  return next.endsWith('T07:00') ? null : next;
+}
+
 export interface PiBackgroundSlotStatus {
   readonly used: number;
   readonly allowed: number;
@@ -98,7 +104,7 @@ export function createPiBackgroundSlotService(options: {
             dayStart: copenhagenDayStart(sampledAt),
             quiet: isQuietHour(sampledAt),
             satisfiedSlot: input.activationType === 'event'
-              ? input.digestWindow ? null : nextSlotAfter(sampledAt).key
+              ? input.digestWindow ? null : nextEventSatisfiedSlot(sampledAt)
               : input.satisfiedSlot ?? null,
           };
         },

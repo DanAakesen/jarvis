@@ -107,6 +107,20 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes).toHaveLength(2);
   });
 
+  it('shows when a digest tried to message with unverified evidence', async () => {
+    const t = setup({ start: '2026-11-16T08:30:00Z', decide: async ({ run }) => {
+      run.outreachHeld = 'missing_evidence';
+      return { text: 'I reviewed the note.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    await t.enqueue(digestChange(event(43, 'github', t.now().toISOString()), t.now()));
+    t.clock.t = nextDigestAt(t.now());
+    expect((await t.tick()).outcome).toBe('done');
+    expect(await t.queue.lastDigest()).toEqual({
+      at: t.now(), outcome: 'digest outreach held', reason: 'The source evidence could not be verified.',
+    });
+    expect(t.pushes).toEqual([]);
+  });
+
   it('does nothing while the owner\'s test switch is off: no claim, no model call, no spend', async () => {
     const t = setup({ enabled: false });
     await t.enqueue(failedReminder);
@@ -243,7 +257,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(review).toHaveBeenCalledWith(expect.objectContaining({ runId: evening!.run.id, trigger: 'scheduled' }));
   });
 
-  it('reviews the slot covered by the last allowed event and keeps the next uncovered slot capped', async () => {
+  it('keeps scheduled wakes capped after an overnight event uses the single allowed background turn', async () => {
     const review = vi.fn(async () => {});
     const t = setup({ start: '2026-11-16T05:30:00Z', afterScheduledWake: review });
     await t.ready;
@@ -252,7 +266,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.tick()).outcome).toBe('done');
 
     for (const [slot, at, reason] of [
-      ['2026-11-16T07:00', '2026-11-16T06:00:00Z', 'satisfied_by_event'],
+      ['2026-11-16T07:00', '2026-11-16T06:00:00Z', 'daily_cap'],
       ['2026-11-16T18:00', '2026-11-16T17:00:00Z', 'daily_cap'],
     ] as const) {
       t.clock.t = new Date(at);
@@ -260,7 +274,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       await t.brain.runScheduled(claim!, signal());
       expect((await t.proactive.runs.latest())?.reason).toBe(reason);
     }
-    expect(review).toHaveBeenCalledTimes(1);
+    expect(review).not.toHaveBeenCalled();
     expect(t.gateway.wakes).toHaveLength(1);
     expect((await t.brain.status()).remaining).toBe(0);
   });

@@ -26,7 +26,7 @@ export interface BrainStatus {
    * tell a brain that is switched off from one that is on and has nothing to do; `nextDueAt` is when it looks again (null: nothing scheduled).
    */
   readonly lastTick: null | { readonly at: string; readonly outcome: BrainTickOutcome };
-  readonly lastDigest: null | { readonly at: string; readonly outcome: DigestOutcome };
+  readonly lastDigest: null | { readonly at: string; readonly outcome: DigestOutcome; readonly reason?: string };
   readonly nextDueAt: string | null;
   /** Decision-log entries not yet in the vault; retried on every tick. */
   readonly logPending: number;
@@ -109,7 +109,7 @@ export function createBrainControl(options: {
         outputTokens: last.outputTokens, costDkk: last.costDkk, outcome: last.outcome,
       } : null,
       lastTick: brain?.lastTick ? { at: brain.lastTick.at.toISOString(), outcome: brain.lastTick.outcome } : null,
-      lastDigest: digest ? { at: digest.at.toISOString(), outcome: digest.outcome } : null,
+      lastDigest: digest ? { ...digest, at: digest.at.toISOString() } : null,
       nextDueAt: brain?.nextDueAt?.toISOString() ?? null,
       logPending: brain?.pendingLogs ?? 0,
       slots,

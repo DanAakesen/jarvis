@@ -11,7 +11,7 @@ type Preferences = {
 type Status = {
   paused:boolean; quietNow:boolean; nextSlotAt:string|null;
   budget:{estimatedSpendDkk:number;monthlyLimitDkk:number};
-  background?: {lastDigest?: {at:string;outcome:string}|null}|null;
+  background?: {lastDigest?: {at:string;outcome:string;reason?:string}|null}|null;
 };
 const switches=(names:string)=>names.split(" ").map(id=>({id,enabled:true}));
 let sample:Preferences={
@@ -80,7 +80,7 @@ export function ProactiveSettings({account}:{account:string|null}) {
   const digest=live?.background?.lastDigest;
   const digestLabel=digest?.outcome==="digest sent outreach"?"Sent an update"
     :digest?.outcome==="digest chose silence"?"Reviewed changes and stayed quiet"
-    :digest?.outcome==="digest outreach held"?"Reviewed changes. Delivery was held":null;
+    :digest?.outcome==="digest outreach held"?`Reviewed changes. ${digest.reason??"Delivery was held."}`:null;
   const change=(patch:Partial<Preferences>)=>setChanges(previous=>({...previous,...patch}));
   const dirty=Object.keys(changes).length>0;
   async function save(event:FormEvent){

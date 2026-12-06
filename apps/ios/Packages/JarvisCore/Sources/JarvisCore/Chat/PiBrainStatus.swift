@@ -33,6 +33,7 @@ public struct PiBrainStatus: Codable, Equatable, Sendable {
     public struct DigestDecision: Codable, Equatable, Sendable {
         public let at: String
         public let outcome: String
+        public let reason: String?
     }
 
     public struct Queue: Codable, Equatable, Sendable {

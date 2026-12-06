@@ -158,7 +158,7 @@ function BackgroundStatus({ status, now }: { status: ProactiveStatus; now: numbe
   const digest = background.lastDigest;
   const digestLabel = digest?.outcome === 'digest sent outreach' ? 'Sent an update'
     : digest?.outcome === 'digest chose silence' ? 'Reviewed changes and stayed quiet'
-    : digest?.outcome === 'digest outreach held' ? 'Reviewed changes. Delivery was held' : null;
+    : digest?.outcome === 'digest outreach held' ? `Reviewed changes. ${digest.reason ?? 'Delivery was held.'}` : null;
   return <div className="proactive-background-status">
     <p><strong>{background.enabled ? 'On' : 'Off'}</strong> — {background.today.usedTurns} of {background.today.allowedTurns} combined background turns used today.</p>
     <dl>

@@ -386,7 +386,7 @@ struct JarvisProactiveArea: View {
                     Text("Digest reviewed changes and stayed quiet · \(dateTime(date))")
                         .font(.caption).foregroundStyle(.secondary)
                 case "digest outreach held":
-                    Text("Digest reviewed changes. Delivery was held · \(dateTime(date))")
+                    Text("Digest reviewed changes. \(digest.reason ?? "Delivery was held.") · \(dateTime(date))")
                         .font(.caption).foregroundStyle(.secondary)
                 default: EmptyView()
                 }

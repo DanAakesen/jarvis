@@ -54,6 +54,12 @@ export function formatWake(input: WakeInput): string {
       lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${detail}`);
     }
   }
+  if (input.activationSource === 'digest') {
+    lines.push('', 'Review every change together. Speak, keep a note for later, or record why the change did not warrant outreach. A relevant GitHub or Vault update can be worth a message.');
+  }
+  if (events.some(event => event.source === 'calendar' && event.kind === 'event.new_or_changed')) {
+    lines.push('', 'A calendar entry was added or changed. Consider acknowledging it and offering one concrete way to help, based on the actual entry and what you know about Dan. Do not imply you created the event.');
+  }
   for (const section of input.sections ?? []) lines.push('', section);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);

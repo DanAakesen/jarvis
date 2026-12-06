@@ -24,6 +24,7 @@ import {
   DEFAULT_BACKGROUND_TURNS_PER_DAY,
   MIN_WAKE_GAP_MS,
   createPiBackgroundSlotService,
+  nextEventSatisfiedSlot,
   type PiBackgroundSlotService,
 } from '../activation-slots.js';
 
@@ -356,7 +357,7 @@ export function createBrain(options: BrainOptions) {
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const slotKey = activationType === 'event' && !digest ? nextSlotAfter(current).key : null;
+    const slotKey = activationType === 'event' && !digest ? nextEventSatisfiedSlot(current) : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
@@ -409,7 +410,7 @@ export function createBrain(options: BrainOptions) {
     if (outcome.ok) {
       const attemptedOutreach = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
       const digestResult = outcome.run.sent.length ? 'digest sent outreach'
-        : attemptedOutreach ? 'digest outreach held' : 'digest chose silence';
+        : attemptedOutreach ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
       await queue.settle(survivors.map(event => ({
         id: event.id, outcome: isDigestChange(event) ? digestResult : `brain wake ${runId.slice(0, 8)}`, batchId: runId,
       })), at);

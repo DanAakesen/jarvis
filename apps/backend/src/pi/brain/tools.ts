@@ -14,14 +14,13 @@ import {
   type SuggestionScope,
 } from '../../proactive/types.js';
 import {
-  classifySuggestionScope,
   findingAllowed,
   hasTravelEvidence,
   proactiveEvidenceSourcesAllowed,
-  suggestionScopeWord,
 } from '../../proactive/policy.js';
 import { supportsWeatherMessage } from '../../proactive/sources/daily-weather.js';
 import type { ProactiveStore } from '../../proactive/store.js';
+import type { OutreachHoldReason } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
@@ -131,7 +130,11 @@ export function createBrainTools(options: {
       additionalProperties: false,
     },
     execute: async (input, request, signal) => {
-      const grant = wake(registry, request);
+      const brain = wake(registry, request).brain!;
+      const refuse = (reason: OutreachHoldReason, message: string): never => {
+        brain.outreachHeld = reason;
+        throw new ToolRefusal(message);
+      };
       const text = isRecord(input) && typeof input.text === 'string' ? input.text : '';
       const category = isRecord(input) && typeof input.category === 'string' ? input.category as FindingCategory : null;
       const suggestionScope = isRecord(input) && typeof input.suggestionScope === 'string'
@@ -159,19 +162,19 @@ export function createBrainTools(options: {
               !Number.isFinite(Date.parse(value.observedAt)))) ||
             typeof value.verifiedAt !== 'string' ||
             !Number.isFinite(Date.parse(value.verifiedAt))) {
-          throw new ToolRefusal('The source evidence is invalid. Nothing was sent.');
+          return refuse('missing_evidence', 'The source evidence is invalid. Nothing was sent.');
         }
         if (shouldRedact(JSON.stringify(value))) {
-          throw new ToolRefusal('Source evidence cannot contain secrets or credentials. Nothing was sent.');
+          return refuse('missing_evidence', 'Source evidence cannot contain secrets or credentials. Nothing was sent.');
         }
         if (Date.parse(value.verifiedAt) > options.now().getTime() + 5 * 60_000) {
-          throw new ToolRefusal('The source evidence claims a future observation. Nothing was sent.');
+          return refuse('missing_evidence', 'The source evidence claims a future observation. Nothing was sent.');
         }
         const maxAge = value.source === 'location'
           ? 6 * 60 * 60_000
           : 24 * 60 * 60_000;
         if (options.now().getTime() - Date.parse(value.verifiedAt) > maxAge) {
-          throw new ToolRefusal('The source evidence is too old to use proactively. Nothing was sent.');
+          return refuse('missing_evidence', 'The source evidence is too old to use proactively. Nothing was sent.');
         }
         evidence.push({
           source: value.source,
@@ -189,14 +192,7 @@ export function createBrainTools(options: {
           !['personal', 'work', 'unknown'].includes(suggestionScope) ||
           evidenceSources.length === 0 || relatedCategories.length > 4 ||
           submittedEvidence.length > 8 || followUpIds.length > 8) {
-        throw new ToolRefusal('The delivery policy metadata is invalid. Nothing was sent.');
-      }
-      const inferredScope = classifySuggestionScope(text, [{ text }]);
-      if (inferredScope !== 'unknown' && inferredScope !== suggestionScope) {
-        const word = suggestionScopeWord(text, inferredScope);
-        throw new ToolRefusal(
-          `The message reads as ${inferredScope}${word ? ` because it says "${word}"` : ''}, but its scope was declared ${suggestionScope}. Declare ${inferredScope} or reword the message. Nothing was sent.`,
-        );
+        return refuse('invalid_message', 'The delivery policy metadata is invalid. Nothing was sent.');
       }
       if (hasTravelEvidence(text, []) && !relatedCategories.includes('travel')) relatedCategories.push('travel');
       try {
@@ -206,20 +202,20 @@ export function createBrainTools(options: {
         ]);
         if (!proactiveEvidenceSourcesAllowed(settings, evidenceSources) ||
             !findingAllowed(settings, category, suggestionScope, relatedCategories)) {
-          throw new ToolRefusal('The current Proactive source, category or scope policy does not allow this message. Nothing was sent.');
+          return refuse('source_policy', 'The current Proactive source, category or scope policy does not allow this message. Nothing was sent.');
         }
         if (evidence.length > 0) {
           const represented = new Set(evidence.map(({ source }) => source));
           if (evidenceSources.some((source) => !represented.has(source)) ||
               [...represented].some((source) => !evidenceSources.includes(source as SourceId))) {
-            throw new ToolRefusal('The exact evidence and declared evidence sources do not match. Nothing was sent.');
+            return refuse('missing_evidence', 'The exact evidence and declared evidence sources do not match. Nothing was sent.');
           }
           if (evidence.some((entry) =>
             (entry.ref === null && entry.identity === null) || entry.observedAt === null)) {
-            throw new ToolRefusal('Exact source evidence needs an identity and observation time. Nothing was sent.');
+            return refuse('missing_evidence', 'Exact source evidence needs an identity and observation time. Nothing was sent.');
           }
         } else {
-          throw new ToolRefusal('Exact source evidence is required for a proactive message. Nothing was sent.');
+          return refuse('missing_evidence', 'Exact source evidence is required for a proactive message. Nothing was sent.');
         }
         const needsSituation = followUpIds.length > 0 || evidence.length > 0;
         const view = needsSituation
@@ -228,11 +224,11 @@ export function createBrainTools(options: {
             : undefined
           : undefined;
         if (followUpIds.length > 0 && !view) {
-          throw new ToolRefusal('The pending follow-ups could not be verified. Nothing was sent.');
+          return refuse('missing_evidence', 'The pending follow-ups could not be verified. Nothing was sent.');
         }
         const statusBySource = new Map(sourceStatuses.map((status) => [status.id, status]));
         const offeredEvidence: PiProactiveEvidence[] = [
-          ...(grant.brain!.evidence ?? []),
+          ...(brain.evidence ?? []),
           ...(view?.state?.refs.map((ref) => ({
             source: ref.source,
             ref: ref.id,
@@ -261,7 +257,7 @@ export function createBrainTools(options: {
           const known = findEvidence(authoritativeEvidence, claimed);
           if (!known) {
             // Evidence the server did offer, but verified before its source was switched off, is not a made-up tuple.
-            throw new ToolRefusal(findEvidence(offeredEvidence, claimed)
+            return refuse('missing_evidence', findEvidence(offeredEvidence, claimed)
               ? `The ${claimed.source} evidence was verified before that source was last switched off in Proactive settings, so it can no longer be cited; only a newer observation can. Nothing was sent.`
               : 'The evidence source, identity or observation does not match this wake or the current situation. Nothing was sent.');
           }
@@ -270,13 +266,13 @@ export function createBrainTools(options: {
         if (category === 'weather' || relatedCategories.includes('weather') || evidenceSources.includes('weather')) {
           const forecast = await options.weather?.read({ now: options.now(), settings, signal });
           if (!forecast || !supportsWeatherMessage(forecast.facts, canonicalEvidence)) {
-            throw new ToolRefusal('Weather outreach needs the upcoming calendar activity and its stored adverse forecast. Nothing was sent.');
+            return refuse('missing_evidence', 'Weather outreach needs the upcoming calendar activity and its stored adverse forecast. Nothing was sent.');
           }
         }
         if (followUpIds.length > 0 && view) {
           const available = new Set(view.state?.followUps.map(({ id }) => id) ?? []);
           if (followUpIds.some((id) => !available.has(id))) {
-            throw new ToolRefusal('A pending follow-up is stale, disabled or no longer current. Nothing was sent.');
+            return refuse('missing_evidence', 'A pending follow-up is stale, disabled or no longer current. Nothing was sent.');
           }
         }
         const sent = await comms.send({
@@ -289,9 +285,17 @@ export function createBrainTools(options: {
             relatedCategories,
             evidenceSources,
           },
-        }, grant.brain!, signal);
+        }, brain, signal);
         return { sent: true, messageId: sent.messageId };
-      } catch (error) { return translate(error); }
+      } catch (error) {
+        if (error instanceof BrainCommsRefusal) {
+          brain.outreachHeld = error.reason === 'daily_limit' ? 'message_limit'
+            : error.reason === 'duplicate' ? 'repeat' : 'delivery_error';
+        } else {
+          brain.outreachHeld ??= 'delivery_error';
+        }
+        return translate(error);
+      }
     },
   }];
 

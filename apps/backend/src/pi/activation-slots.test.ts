@@ -44,7 +44,7 @@ describe('combined PI background slots', () => {
     })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
   });
 
-  it('lets an event consume an early slot at night but keeps scheduled work in quiet hours off', async () => {
+  it('allows overnight events without marking the morning check-in as fulfilled', async () => {
     const now = new Date('2026-11-19T00:30:00.000Z');
     const queue = createMemoryEventQueueStore();
     const proactive = createMemoryProactiveStore(owner);
@@ -58,7 +58,7 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000008', eventCount: 1,
       activationType: 'event', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
     })).resolves.toMatchObject({ allowed: true });
-    await expect(slots.status()).resolves.toMatchObject({ used: 1, allowed: 1, remaining: 0 });
+    await expect(slots.status()).resolves.toMatchObject({ used: 1, allowed: 1, remaining: 0, lastSatisfiedSlot: null });
   });
 
   it('keeps persisted spacing across Copenhagen midnight after restart', async () => {

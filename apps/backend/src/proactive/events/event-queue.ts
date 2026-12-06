@@ -6,7 +6,29 @@ import {
 
 export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
 export type DigestOutcome = (typeof digestOutcomes)[number];
-export interface DigestDecision { readonly at: Date; readonly outcome: DigestOutcome }
+const outreachHoldLabels = {
+  missing_evidence: 'The source evidence could not be verified.',
+  source_policy: 'The source, category or scope is turned off.',
+  repeat: 'This update was already sent.',
+  message_limit: 'The daily notification limit was reached.',
+  invalid_message: 'The message or delivery details were incomplete.',
+  delivery_error: 'Jarvis could not add the update to Chat.',
+} as const;
+export type OutreachHoldReason = keyof typeof outreachHoldLabels;
+export interface DigestDecision {
+  readonly at: Date;
+  readonly outcome: DigestOutcome;
+  readonly reason?: string;
+}
+
+export function digestDecision(at: Date, stored: string | null): DigestDecision | null {
+  const [status, reason] = stored?.split(':', 2) ?? [];
+  const outcome = digestOutcomes.find(value => value === status);
+  if (!outcome) return null;
+  const label = reason && Object.hasOwn(outreachHoldLabels, reason)
+    ? outreachHoldLabels[reason as OutreachHoldReason] : undefined;
+  return { at, outcome, ...(label ? { reason: label } : {}) };
+}
 
 export interface EventSettlement {
   id: string;
@@ -376,8 +398,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
     async lastDigest() {
       let last: DigestDecision | null = null;
       for (const row of rows.values()) {
-        const outcome = digestOutcomes.find(value => value === row.outcome);
-        if (row.processedAt && outcome && (!last || row.processedAt > last.at)) last = { at: row.processedAt, outcome };
+        if (row.processedAt && (!last || row.processedAt > last.at)) {
+          last = digestDecision(row.processedAt, row.outcome) ?? last;
+        }
       }
       return last;
     },

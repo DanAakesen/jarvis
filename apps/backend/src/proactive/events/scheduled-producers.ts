@@ -161,7 +161,6 @@ export function createSourceChangePoller(options: {
     if (digestObservationSources.has(source.id)) {
       if (result.state !== 'ok' || !observation) return;
       const baseline = !digestBaselined.has(source.id) && !await options.queue.hasSource(source.id);
-      if (!baseline && !observation.changed && source.id !== 'nutrition') return;
       const today = dayKey(now);
       const facts = source.id === 'health' ? result.facts.filter(fact => fact.ref === `training:workouts:${today}`)
         : source.id === 'nutrition' ? result.facts.filter(fact => fact.ref === `nutrition:day:${today}`)
@@ -228,22 +227,20 @@ export function createSourceChangePoller(options: {
       // Overlapping calendar entries are found in the facts just read; there is no second read.
       ...(id === 'calendar' ? clashEvents(result.facts, now) : []),
     ];
-    if (!baselined.has(source.id)) {
-      baselined.add(source.id);
-      // A source with earlier events is not new: only a source never seen before is baselined.
-      const baseline = !await options.queue.hasSource(source.id);
-      for (const event of events) {
-        seen.add(event.dedupeKey);
-        await options.sink.enqueue({ ...event, baseline });
-      }
-      return;
+    const baseline = !baselined.has(id) && !await options.queue.hasSource(id);
+    if (baseline && events.length === 0) {
+      await options.sink.enqueue({
+        source: id, kind: 'observation.baseline', dedupeKey: `${id}:source-baseline`,
+        summary: `${source.label} change tracking initialised.`, occurredAt: now, baseline: true,
+      });
     }
     for (const event of events) {
       if (seen.has(event.dedupeKey)) continue;
-      await options.sink.enqueue(event);
+      await options.sink.enqueue({ ...event, baseline });
       seen.add(event.dedupeKey);
       if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value as string);
     }
+    baselined.add(id);
   }
 
   async function poll() {
