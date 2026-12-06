@@ -168,13 +168,13 @@ struct JarvisStateView: View {
     let title: String
     var detail: String? = nil
     var systemImage: String? = nil
-    var action: AnyView? = nil
     var isLoading = false
     var loadingSize: JarvisLoadingView.Size = .area
     /// Some existing sheets place their caption inside the compact shared loader.
     var loadingTitleInside = false
     var fillsAvailableHeight = false
     var identifier: String
+    var action: AnyView? = nil
 
     var body: some View {
         VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
@@ -189,7 +189,7 @@ struct JarvisStateView: View {
                 }
             } else {
                 if let systemImage {
-                    Image(systemName: systemImage)
+                    JarvisIcon(systemName: systemImage)
                         .font(.title2)
                         .foregroundStyle(JarvisDesignTokens.secondaryAccent)
                         .accessibilityHidden(true)
@@ -202,7 +202,7 @@ struct JarvisStateView: View {
             if let detail {
                 Text(detail)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -217,7 +217,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `update_html_view` | workspace | chat and voice | action | ok | "Edit a saved HTML visual after reading it with read_html_view" (derived, #2) | ok | 149 |  |
 | `update_profile` | core | chat and voice | action | ok | "Update Jarvis Soul and/or Dan About me during an interactive Dan turn" (derived, #1) | ok (2 calls) | 67 |  |
 | `update_project` | factory | chat and voice | action | ok | "Update the name, description, or defaults of an active Software Facto…" (derived, #1) | ok (2 calls) | 270 |  |
-| `update_settings` | core | chat and voice | action | ok | "change my settings" (en, #1) | ok (4 calls) | 33 |  |
+| `update_settings` | core | chat and voice | action | ok | "change my settings" (en, #2) | ok (4 calls) | 33 |  |
 | `vault_delete` | notes | chat and voice | action | ok | "delete my old shopping note" (en, #1) | ok | 34 |  |
 | `vault_read` | notes | chat and voice | unclassified | ok | "read my garden plan note" (en, #1) | ok | 34 |  |
 | `vault_search` | notes | chat and voice | unclassified | ok | "what tasks are due today" (en, #2) | ok (5 calls) | 87 |  |

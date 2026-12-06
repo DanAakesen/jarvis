@@ -20,6 +20,8 @@ RULES = {
     "numericFrame": re.compile(r"\.frame\s*\([^)]*?\b(?:min|max)?(?:Width|Height)\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
     "numericCornerRadius": re.compile(r"\bcornerRadius\s*:\s*-?\d+(?:\.\d+)?"),
     "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
+    "sheetChrome": re.compile(r"\.presentation(?:Detents|DragIndicator|Background)\s*(?:\(|\{)"),
+    "unavailableState": re.compile(r"\bContentUnavailableView\s*\("),
     "literalTextTone": re.compile(r"\.foregroundStyle\s*\(\s*\.(?:primary|secondary|tertiary)\s*\)"),
     "hapticCall": re.compile(r"\.sensoryFeedback\s*\("),
     "animationModifier": re.compile(r"(?m)^\s*\.animation\s*\("),
@@ -47,6 +49,10 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
         lines = content.splitlines()
         file_counts = {}
         for rule, pattern in RULES.items():
+            if rule in {"sheetChrome", "unavailableState"} and (
+                not path.is_relative_to(iphone_screens) or relative == "apps/ios/Jarvis/JarvisPageHeader.swift"
+            ):
+                continue
             if rule == "literalTextTone" and path.relative_to(platform_root).parts[0] not in application_targets:
                 continue
             if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):

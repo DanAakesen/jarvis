@@ -61,6 +61,17 @@ class DesignGuardTests(unittest.TestCase):
                 "apps/ios/Jarvis/Feature.swift: literalTextTone count 1 exceeds baseline 0"
             ])
 
+    def test_sheet_and_state_recipes_block_new_private_implementations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text('ContentUnavailableView("Empty").presentationDetents([.medium])', encoding="utf-8")
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: sheetChrome count 1 exceeds baseline 0",
+                "apps/ios/Jarvis/Feature.swift: unavailableState count 1 exceeds baseline 0",
+            ])
+
     def test_seeded_haptic_call_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
