@@ -123,7 +123,7 @@ describe('PI gateway', () => {
     expect(second).not.toContain('CONTEXT BLOCK');
     expect(second).toContain('conversation_search');
     const turnLogs = logs.filter(([event]) => event === 'pi.turn').map(([, fields]) => fields);
-    expect(turnLogs.map(({ contextResent }) => contextResent)).toEqual([true, false]);
+    expect(turnLogs.map(({ contextAttached, contextResent }) => [contextAttached, contextResent])).toEqual([[true, false], [false, false]]);
     expect(turnLogs[0]!.sessionPrefix).toMatch(/^[a-f0-9]{8}$/u);
     expect(turnLogs[1]!.sessionPrefix).toBe(turnLogs[0]!.sessionPrefix);
     expect(JSON.stringify(turnLogs)).not.toContain('CONTEXT BLOCK');
@@ -142,7 +142,23 @@ describe('PI gateway', () => {
       log: (event, fields) => { logs.push([event, fields]); },
     });
     await run('hi');
-    expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({ contextResent: false, sessionPrefix: expect.stringMatching(/^[a-f0-9]{8}$/u) });
+    expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({ contextAttached: false, contextResent: false, sessionPrefix: expect.stringMatching(/^[a-f0-9]{8}$/u) });
+  });
+
+  it.each([['First owner context', true], [' ', false]] as const)('counts a changed attachment after %j only when prior context was sent', async (firstContext, resent) => {
+    let context: string = firstContext;
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    const { run } = setup([
+      () => sse(delta('ok'), completed(1, 0, 1)),
+      () => sse(delta('ok'), completed(1, 0, 1)),
+    ], { context: async () => context, log: (event, fields) => { logs.push([event, fields]); } });
+    await run('First turn');
+    context = 'Updated owner context';
+    await run('Next turn');
+
+    const turns = logs.filter(([event]) => event === 'pi.turn').map(([, fields]) => fields);
+    expect(turns.map(({ contextAttached, contextResent }) => [contextAttached, contextResent])).toEqual([[resent, false], [true, resent]]);
+    expect(turns[1]!.sessionPrefix).toBe(turns[0]!.sessionPrefix);
   });
 
   it('charges a 95% cache hit turn at the Azure cache-read rate in the monthly ledger', async () => {

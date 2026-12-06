@@ -387,19 +387,19 @@ describe('structured log export', () => {
     expect(JSON.parse(records[5]!)).toMatchObject({ reason: 'client_tool_round_limit' });
   });
 
-  it('exports only the context resend bit and an opaque conversation prefix on pi.turn', () => {
+  it('exports only the context attachment and resend bits and an opaque conversation prefix on pi.turn', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
     logger.info({
-      channel: 'chat', outcome: 'ok', contextResent: true, sessionPrefix: 'a1b2c3d4',
+      channel: 'chat', outcome: 'ok', contextAttached: true, contextResent: false, sessionPrefix: 'a1b2c3d4',
       context: 'private owner context', text: 'private user text', invalidPrefix: 'private-id',
     }, 'pi.turn');
     expect(JSON.parse(records[0]!)).toEqual({
       level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
-      channel: 'chat', outcome: 'ok', contextResent: true, sessionPrefix: 'a1b2c3d4',
+      channel: 'chat', outcome: 'ok', contextAttached: true, contextResent: false, sessionPrefix: 'a1b2c3d4',
     });
-    logger.info({ channel: 'chat', outcome: 'ok', contextResent: 'yes', sessionPrefix: 'not-safe' }, 'pi.turn');
+    logger.info({ channel: 'chat', outcome: 'ok', contextAttached: 'yes', contextResent: 'yes', sessionPrefix: 'not-safe' }, 'pi.turn');
     expect(JSON.parse(records[1]!)).toEqual({
       level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok',
     });

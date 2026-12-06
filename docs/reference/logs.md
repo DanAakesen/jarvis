@@ -25,7 +25,7 @@ Start with `pi.turn` for Chat or `voice.pi_turn` for delegated Voice. If it has 
 
 The foreground turn event records the Personal Memory lookup status and match count. It also lists the outcomes of explicit Memory, Vault and conversation lookups. Message text and recalled content stay out of these fields.
 
-In operator logs, `contextResent` indicates whether a foreground request included the assembled context block. `sessionPrefix` is the eight-character hash prefix of its Foundry conversation ID. These fields contain no context text.
+In operator logs, `contextAttached` marks a foreground request that included the assembled context block. `contextResent` marks an attachment to a conversation that already received context. A cold first attachment counts only as attached. `sessionPrefix` is the eight-character hash prefix of the Foundry conversation ID. These fields contain no context text.
 
 A Chat request can fail before `pi.turn`, for example while waiting for the shared conversation or at the allowance check. Check the terminal Chat error and `conversation.reply_failed` with `component: chat`; do not assume a matching `requestId`. In authenticated `GET /status`, `foundry.chat` is a snapshot. Check `checkedAt` and `details.source`: `brain` describes a wake, not the foreground request. `details.lastRuntimeStatus` is stale evidence, not the current check result.
 
