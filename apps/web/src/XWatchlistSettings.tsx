@@ -82,9 +82,8 @@ export function XWatchlistSettings({ watches, backendUrl, getAccessToken, disabl
     if (!draft) return;
     const handle = draft.handle === null ? null : normalizeXWatchHandle(draft.handle);
     if (draft.handle !== null && !handle) { setError('Enter an X handle with 1–15 letters, numbers or underscores.'); return; }
-    const interest = draft.interest.trim().replace(/\s+/gu, ' ');
+    const interest = draft.interest.trim();
     if (!interest) { setError('Describe what Jarvis should look for.'); return; }
-    if (Array.from(interest).length > 240) { setError('Use up to 240 characters for the interest.'); return; }
     const entry = normalizeXWatches([{ ...draft, handle, interest }])?.[0];
     if (!entry) { setError('Use at least one letter or number in the interest.'); return; }
     const previous = watches.find(watch => watch.id === entry.id);
@@ -136,7 +135,7 @@ export function XWatchlistSettings({ watches, backendUrl, getAccessToken, disabl
         <input id="x-watch-handle" value={draft.handle} placeholder="@handle" autoCapitalize="none" autoComplete="off" spellCheck={false}
           required disabled={disabled} onChange={event => setDraft({ ...draft, handle: event.target.value })} /></>}
       <label htmlFor="x-watch-interest">What should Jarvis look for?</label>
-      <input id="x-watch-interest" type="text" required disabled={disabled} value={draft.interest}
+      <textarea id="x-watch-interest" rows={3} required disabled={disabled} value={draft.interest}
         onChange={event => setDraft({ ...draft, interest: event.target.value })} />
       <label htmlFor="x-watch-delivery">How should Jarvis tell me?</label>
       <select id="x-watch-delivery" value={draft.delivery} disabled={disabled}

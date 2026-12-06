@@ -266,7 +266,7 @@ private struct JarvisXWatchEditor: View {
                     .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
                     .accessibilityIdentifier("proactive.xWatch.interest")
                 if !draft.interest.isEmpty && JarvisXWatch.normalizedInterest(draft.interest) == nil {
-                    Text("Use one phrase with a letter or number, up to 240 characters.")
+                    Text("Describe the updates you want Jarvis to find.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }

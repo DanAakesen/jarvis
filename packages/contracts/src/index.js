@@ -2029,12 +2029,11 @@ export function normalizeXWatches(value) {
         Object.keys(entry).some(key => !['id', 'handle', 'interest', 'delivery', 'enabled'].includes(key)) ||
         typeof entry.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(entry.id) ||
         typeof entry.enabled !== 'boolean' || !['inbox', 'push'].includes(entry.delivery) ||
-        typeof entry.interest !== 'string' || /\p{Cc}/u.test(entry.interest)) return null;
+        typeof entry.interest !== 'string' || /\p{Cc}/u.test(entry.interest.replace(/[\t\r\n]/gu, ''))) return null;
     const id = entry.id.toLowerCase();
     const handle = entry.handle === null ? null : normalizeXWatchHandle(entry.handle);
-    const interest = entry.interest.trim().replace(/\s+/gu, ' ');
-    if (ids.has(id) || (entry.handle !== null && !handle) ||
-        !/[\p{L}\p{N}]/u.test(interest) || Array.from(interest).length > 240) return null;
+    const interest = entry.interest.replace(/\r\n?/gu, '\n').trim().replace(/[^\S\n]+/gu, ' ');
+    if (ids.has(id) || (entry.handle !== null && !handle) || !/[\p{L}\p{N}]/u.test(interest)) return null;
     ids.add(id);
     watches.push({ id, handle, interest, delivery: entry.delivery, enabled: entry.enabled });
   }

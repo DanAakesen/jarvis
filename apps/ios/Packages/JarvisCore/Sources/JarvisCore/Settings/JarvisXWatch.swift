@@ -39,10 +39,13 @@ public struct JarvisXWatch: Codable, Equatable, Identifiable, Sendable {
     }
 
     public static func normalizedInterest(_ input: String) -> String? {
-        guard !input.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
-        let interest = input.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard (1...240).contains(interest.unicodeScalars.count),
-              interest.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+        guard !input.unicodeScalars.contains(where: { scalar in
+            scalar.properties.generalCategory == .control && ![9, 10, 13].contains(scalar.value)
+        }) else { return nil }
+        let interest = input.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"[^\S\n]+"#, with: " ", options: .regularExpression)
+        guard interest.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
         return interest
     }
 
