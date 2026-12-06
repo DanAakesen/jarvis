@@ -1,7 +1,7 @@
 CREATE TABLE dbo.profile_history (
   field nvarchar(24) COLLATE Latin1_General_100_BIN2 NOT NULL,
   revision int NOT NULL,
-  content nvarchar(3000) NOT NULL,
+  content nvarchar(max) NOT NULL,
   changed_by nvarchar(24) COLLATE Latin1_General_100_BIN2 NOT NULL,
   source_message_id bigint NULL CONSTRAINT FK_profile_history_message REFERENCES dbo.messages (id),
   changed_at datetime2(7) NOT NULL CONSTRAINT DF_profile_history_changed_at DEFAULT SYSUTCDATETIME(),
@@ -11,14 +11,13 @@ CREATE TABLE dbo.profile_history (
   CONSTRAINT CK_profile_history_changed_by CHECK (changed_by IN (N'owner', N'pi_turn', N'reflection'))
 );
 
+-- These settings are JSON strings. Wrap the scalar for SQL Server and retain
+-- the complete Unicode string in the initial history entry.
 INSERT dbo.profile_history (field, revision, content, changed_by)
-SELECT N'soul', 1, COALESCE(JSON_VALUE(value, '$'), N''), N'owner'
-FROM dbo.settings WHERE scope=N'global' AND [key]=N'identity.description'
-UNION ALL SELECT N'soul', 1, N'', N'owner'
-WHERE NOT EXISTS (SELECT 1 FROM dbo.settings WHERE scope=N'global' AND [key]=N'identity.description');
-
-INSERT dbo.profile_history (field, revision, content, changed_by)
-SELECT N'about_me', 1, COALESCE(JSON_VALUE(value, '$'), N''), N'owner'
-FROM dbo.settings WHERE scope=N'global' AND [key]=N'profile.about_me'
-UNION ALL SELECT N'about_me', 1, N'', N'owner'
-WHERE NOT EXISTS (SELECT 1 FROM dbo.settings WHERE scope=N'global' AND [key]=N'profile.about_me');
+SELECT fields.field, 1, COALESCE(decoded.[value], N''), N'owner'
+FROM (VALUES (N'soul', N'identity.description'), (N'about_me', N'profile.about_me')) AS fields(field, setting_key)
+LEFT JOIN dbo.settings AS setting ON setting.scope=N'global' AND setting.[key]=fields.setting_key
+OUTER APPLY (
+  SELECT item.[value] FROM OPENJSON(N'[' + setting.value + N']') AS item
+  WHERE item.[key]=N'0' AND item.[type]=1
+) AS decoded;

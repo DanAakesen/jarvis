@@ -6,8 +6,10 @@ WHERE LEN(LTRIM(RTRIM(guidance))) > 0
 ORDER BY updated_at DESC, owner_object_id;
 
 IF @guidance IS NOT NULL AND NOT EXISTS (
-  SELECT 1 FROM dbo.settings WHERE scope = N'global' AND [key] = N'profile.about_me'
-    AND LEN(COALESCE(JSON_VALUE(value, '$'), N'')) > 0
+  SELECT 1 FROM dbo.settings AS setting
+  CROSS APPLY OPENJSON(N'[' + setting.value + N']') AS item
+  WHERE setting.scope=N'global' AND setting.[key]=N'profile.about_me'
+    AND item.[key]=N'0' AND item.[type]=1 AND LEN(item.[value]) > 0
 )
 BEGIN
   DECLARE @profileJson nvarchar(max) = N'"' + STRING_ESCAPE(@guidance, 'json') + N'"';
