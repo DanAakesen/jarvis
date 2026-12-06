@@ -122,7 +122,6 @@ export function ProactiveSettings({account}:{account:string|null}) {
       </SelectField>
       <label>Monthly budget (DKK)<input className="ui-field" type="number" min={0} max={100} required value={Number.isFinite(values.monthlyBudgetDkk)?values.monthlyBudgetDkk:""} onChange={e=>change({monthlyBudgetDkk:e.target.valueAsNumber})}/></label>
       <label>Background turns per day<input className="ui-field" type="number" min={1} max={12} required value={Number.isFinite(values.backgroundTurnsPerDay)?values.backgroundTurnsPerDay:""} onChange={e=>change({backgroundTurnsPerDay:e.target.valueAsNumber})}/></label>
-      <label>Guidance<textarea className="ui-field" rows={3} maxLength={1000} value={values.guidance} onChange={e=>change({guidance:e.target.value})}/></label>
       {(["sources","categories"] as const).map(key=><details key={key} className="settings-disclosure">
         <summary>{label(key)}<small>{values[key].filter(x=>x.enabled).length} enabled</small></summary>
         <div className="settings-fields">{values[key].map(item=><label className="settings-toggle" key={item.id}>{label(item.id)}

@@ -113,22 +113,6 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
     }
 
     @ViewBuilder private var sections: some View {
-        JarvisInsightsDisclosure(title: text(.editorGuidance)) {
-            Text(text(.editorPreferencesHint)).font(.footnote).foregroundStyle(.secondary)
-            if editor != nil {
-                TextEditor(text: draft(\.guidance, fallback: ""))
-                    .scrollContentBackground(.hidden)
-                    .frame(minHeight: 120)
-                    .accessibilityLabel(text(.editorGuidance))
-                    .accessibilityIdentifier("proactive.edit.guidance")
-                guidanceCounter
-                if (editor?.draft.guidance.count ?? 0) > JarvisProactiveLimits.guidanceLength {
-                    issue(.guidanceTooLong)
-                }
-            } else { pendingValue(text(.editorGuidance)) }
-
-            saveControl(.editorGuidance)
-        }.disabled(isSaving)
         JarvisInsightsDisclosure(title: text(.editorSources)) {
             ForEach(JarvisProactiveSourceID.allCases) { id in
                 if editor != nil {
@@ -329,19 +313,6 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
 
     private var feedIssues: [JarvisProactiveIssue] {
         (editor?.draft.issues ?? []).filter { $0 == .invalidFeed || $0 == .tooManyFeeds }
-    }
-
-    private var guidanceCounter: some View {
-        let count = editor?.draft.guidance.count ?? 0
-        return Text(
-            JarvisInsightsLocalization.format(
-                .editorGuidanceCount, language: language, count, JarvisProactiveLimits.guidanceLength
-            )
-        )
-        .font(.caption)
-        .monospacedDigit()
-        .foregroundStyle(count > JarvisProactiveLimits.guidanceLength ? Color.red : Color.secondary)
-        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private func issue(_ value: JarvisProactiveIssue) -> some View {

@@ -153,7 +153,6 @@ export function createBrain(options: BrainOptions) {
       `enabled sources=${enabledSources.join(',') || 'none'}`,
       `enabled categories=${enabledCategories.join(',') || 'none'}`,
       `suggestion scope=${settings.suggestionScope}`,
-      `guidance=${JSON.stringify(settings.guidance)}`,
       'Weather is stored calendar-trip context. Read its situation reference; only reach out for adverse conditions affecting that trip, with both sources as evidence.',
       'message_dan must carry category, Personal/Work/unknown scope and every evidence source.',
     ].join('; ');

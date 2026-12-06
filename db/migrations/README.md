@@ -176,3 +176,5 @@ Roll back the dependent backend before running it.
 `0119_profile_history.sql` stores dated Soul and About me snapshots for review and restore. Profile writes append a revision in the same SQL transaction as the settings update; optional message provenance links PI edits to the owner's source message. The down batch drops the history table and therefore loses undo history.
 
 `0120_proactive_digest_windows.sql` adds a durable owner-scoped reservation for each proactive digest window.
+
+`0121_proactive_guidance_profile.sql` copies saved Proactive preferences into an empty About me profile and records a revision. It retains the previous column and preserves the profile on rollback.
