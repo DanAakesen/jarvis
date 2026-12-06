@@ -3,8 +3,10 @@ import JarvisCore
 import MapKit
 import SwiftUI
 
+
 /// Displays the current phone's temporary MapKit response to a conversational lookup.
 struct JarvisAppleMapsCard: View {
+    @Environment(\.jarvisTheme) private var theme
     private static let mapPreviewHeight: CGFloat = 148
 
     let card: AppleMapsViewData
@@ -78,7 +80,7 @@ struct JarvisAppleMapsCard: View {
                 ViewThatFits(in: .horizontal) {
                     HStack {
                         estimateTime(place, result)
-                        Spacer(minLength: JarvisDesignTokens.iconLabelSpacing)
+                        Spacer(minLength: theme.spacing.compact)
                         directionsButton(place, result)
                     }
                     VStack(alignment: .leading) {
@@ -120,7 +122,7 @@ struct JarvisAppleMapsCard: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(.headline)
                     .foregroundStyle(active ? JarvisPalette.shared.primaryColor : Color.primary)
-                Spacer(minLength: JarvisDesignTokens.compactSpacing)
+                Spacer(minLength: theme.spacing.xSmall)
                 if let meters = place.distanceMeters, meters.isFinite, meters >= 0 {
                     let distance = meters < 1000 ? "\(meters.formatted(.number.precision(.fractionLength(0)))) m"
                         : "\((meters / 1000).formatted(.number.precision(.fractionLength(0...1)))) km"

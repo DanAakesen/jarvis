@@ -3,7 +3,11 @@ import JarvisCore
 import ReplayKit
 import SwiftUI
 
-private enum VoiceScreenMetrics {
+enum VoiceScreenMetrics {
+    static let voiceControlBottomInset: CGFloat = 24
+    static let voiceVerticalSwipeDistance: CGFloat = 32
+    static let voicePanelEdgeInset: CGFloat = 14
+    static let panelMotion: Animation = .smooth(duration: 0.55)
     static let voiceAccessibilityCaptionMaximumHeight: CGFloat = 360
     static let voiceCameraShadowOpacity: CGFloat = 0.18
     static let voiceCameraShadowRadius: CGFloat = 12
@@ -84,7 +88,7 @@ struct VoiceScreenView: View {
                 .jarvisPadding(.horizontal, .medium)
                 .padding(.bottom,
                          JarvisSwiftUITheme.baseline.size.touchTarget +
-                         JarvisDesignTokens.voiceControlBottomInset +
+                         VoiceScreenMetrics.voiceControlBottomInset +
                          VoiceScreenMetrics.voiceContentSpacing +
                          screenShareReservation)
 
@@ -95,7 +99,7 @@ struct VoiceScreenView: View {
                             screenShareBar
                         }
                         controls
-                            .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
+                            .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
                             .disabled(fixtureMode)
                     }
                 }
@@ -105,7 +109,7 @@ struct VoiceScreenView: View {
                     cameraTile(camera, in: geometry.size)
                 }
             }
-            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: panelHeight)
+            .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: panelHeight)
         }
         .toolbar(.hidden, for: .navigationBar)
         .task {
@@ -171,7 +175,7 @@ struct VoiceScreenView: View {
             }
             .padding(.top, fitsBelowOrb ? belowOrb : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: fitsBelowOrb)
+            .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: fitsBelowOrb)
         }
         .frame(minHeight: statusHeight)
     }
@@ -260,7 +264,7 @@ struct VoiceScreenView: View {
 
     private func spaceForPanelAndCaptions(in size: CGSize) -> CGFloat {
         max(0, size.height - JarvisSwiftUITheme.baseline.size.touchTarget - JarvisSwiftUITheme.baseline.size.touchTarget -
-            JarvisDesignTokens.voiceControlBottomInset - screenShareReservation - theme.spacing.medium * 3)
+            VoiceScreenMetrics.voiceControlBottomInset - screenShareReservation - theme.spacing.medium * 3)
     }
 
     private func captionMaximumHeight(in size: CGSize, alongsidePanel: Bool) -> CGFloat {
@@ -585,7 +589,7 @@ struct VoiceScreenView: View {
             )
             .onTapGesture { showsCameraViewfinder = true }
             .gesture(
-                DragGesture(minimumDistance: JarvisDesignTokens.sidebarGestureMinimumDistance)
+                DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance)
                     .onChanged { value in
                         if !isDraggingCamera {
                             isDraggingCamera = true
@@ -613,10 +617,10 @@ struct VoiceScreenView: View {
     }
 
     private var minimizeGesture: some Gesture {
-        DragGesture(minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance)
+        DragGesture(minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
             .onEnded { value in
                 let direction = VoiceVerticalSwipe(
-                    translation: value.translation, minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance
+                    translation: value.translation, minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance
                 )
                 if direction == .down { minimizeVoice() }
             }
@@ -703,7 +707,7 @@ private struct VoicePhotoViewfinder: View {
                     identifier: "voice.camera.shutter",
                     action: onCapture
                 )
-                .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
+                .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
             }
             .jarvisPadding(.medium)
         }

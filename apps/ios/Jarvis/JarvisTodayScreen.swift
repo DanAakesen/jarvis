@@ -219,8 +219,8 @@ struct JarvisTodayScreen: View {
             }
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 8, leading: JarvisDesignTokens.notesHorizontalInset,
-                                      bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
+            .listRowInsets(EdgeInsets(top: 8, leading: theme.spacing.large,
+                                      bottom: 0, trailing: theme.spacing.large))
         }
     }
 
@@ -431,7 +431,7 @@ struct JarvisTodayScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .jarvisSwipeAwareBackground { JarvisDashboardCardFill(shape: shape, horizontal: true) }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: JarvisDesignTokens.notesHorizontalInset, bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
+            .listRowInsets(EdgeInsets(top: 0, leading: theme.spacing.large, bottom: 0, trailing: theme.spacing.large))
     }
 
     @ViewBuilder
@@ -684,7 +684,7 @@ struct JarvisTodayScreen: View {
     /// The Chat composer itself (`JarvisComposerBar`): plus on the left, dictation and voice on the right, voice
     /// becoming send while typing.
     private var composer: some View {
-        VStack(spacing: JarvisDesignTokens.chatComposerSpacing) {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             if dictationFailed {
                 Label(chatCopy(.dictationUnavailable), systemImage: "mic.slash")
                     .font(.footnote)

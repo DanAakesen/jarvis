@@ -190,12 +190,12 @@ struct JarvisHealthBarChart: View {
                 chart
             } else if state != .available && state != .empty {
                 JarvisHealthStateLine(state: state, language: language)
-                    .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.healthChartHeight)
+                    .frame(maxWidth: .infinity, minHeight: JarvisHealthMetrics.chartHeight)
             } else {
                 Text(copy.text(.empty))
                     .font(.subheadline)
                     .foregroundStyle(JarvisTextTone.secondary.style)
-                    .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.healthChartHeight)
+                    .frame(maxWidth: .infinity, minHeight: JarvisHealthMetrics.chartHeight)
                     .accessibilityIdentifier("\(identifier).empty")
             }
         }
@@ -241,8 +241,8 @@ struct JarvisHealthBarChart: View {
             if let target = values.target {
                 RuleMark(y: .value(copy.text(.targetLabel), target))
                     .lineStyle(StrokeStyle(
-                        lineWidth: JarvisDesignTokens.healthTargetLineWidth,
-                        dash: JarvisDesignTokens.healthTargetLineDash
+                        lineWidth: JarvisHealthMetrics.targetLineWidth,
+                        dash: JarvisHealthMetrics.targetLineDash
                     ))
                     .foregroundStyle(JarvisPalette.shared.primaryColor)
             }
@@ -277,7 +277,7 @@ struct JarvisHealthBarChart: View {
                     }
             }
         }
-        .frame(height: JarvisDesignTokens.healthChartHeight)
+        .frame(height: JarvisHealthMetrics.chartHeight)
         .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.6), value: grown)
         .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selected)
         .accessibilityLabel(title)

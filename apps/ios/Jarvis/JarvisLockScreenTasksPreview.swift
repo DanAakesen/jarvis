@@ -2,6 +2,7 @@ import JarvisCore
 import SwiftUI
 
 private enum JarvisLockScreenPreviewMetrics {
+    static let separatorThickness: CGFloat = 1
     /// Simulates the native rounded lock-screen clock at its current fixed size.
     static let clockFontSize: CGFloat = 78
     static let orbSize: CGFloat = 38
@@ -104,7 +105,7 @@ struct JarvisLockScreenTasksPreview: View {
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(.primary.opacity(0.12))
-                    .frame(height: JarvisDesignTokens.separatorThickness)
+                    .frame(height: JarvisLockScreenPreviewMetrics.separatorThickness)
             }
         }
         .jarvisPadding(.large)

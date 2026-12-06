@@ -9,8 +9,15 @@ private enum JarvisHealthDashboardMetrics {
     static let healthHeroRingSize: CGFloat = 96
 }
 
+enum JarvisHealthMetrics {
+    static let chartHeight: CGFloat = 100
+    static let targetLineWidth: CGFloat = 1
+    static let targetLineDash: [CGFloat] = [4, 3]
+}
+
 struct JarvisHealthRingsSection<Accessory: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     let data: JarvisHealthDashboardData
     let period: JarvisHealthPeriod
     let language: JarvisAppLanguage
@@ -43,8 +50,8 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
                 }
                 Divider()
                 let layout = dynamicTypeSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing))
-                    : AnyLayout(HStackLayout(alignment: .top, spacing: JarvisDesignTokens.healthSectionSpacing))
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.medium))
+                    : AnyLayout(HStackLayout(alignment: .top, spacing: theme.spacing.large))
                 layout {
                     trainingStat(stepCount.map { formatNumber($0, language: language) } ?? "—", title: .steps)
                     trainingStat(activityValue(exerciseTotal), title: .activeTime)

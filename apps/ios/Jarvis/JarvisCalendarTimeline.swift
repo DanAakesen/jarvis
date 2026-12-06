@@ -92,7 +92,7 @@ struct JarvisCalendarTimeline: View {
                             HStack(spacing: 3) {
                                 Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
                                     .foregroundStyle(JarvisTextTone.secondary.style).frame(width: gutter - 3, alignment: .leading)
-                                Rectangle().fill(.secondary.opacity(0.22)).frame(height: JarvisDesignTokens.hairlineThickness)
+                                Rectangle().fill(.secondary.opacity(0.22)).frame(height: JarvisCalendarTimelineLayout.columnRuleWidth)
                             }
                             .frame(height: JarvisCalendarTimelineLayout.hourLabelHeight).offset(y: CGFloat(index) * hour)
                         }

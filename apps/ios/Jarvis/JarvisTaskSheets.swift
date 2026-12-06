@@ -103,7 +103,7 @@ struct JarvisTaskRowContent: View {
         }
         .jarvisPadding(.leading, .xSmall)
         .jarvisPadding(.trailing, .large)
-        .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: JarvisNotesMetrics.rowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
 

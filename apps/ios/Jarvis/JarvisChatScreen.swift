@@ -6,7 +6,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
-private enum JarvisChatScreenMetrics {
+enum JarvisChatScreenMetrics {
+    static let chatMessageMaximumWidth: CGFloat = 360
+    static let chatComposerSpacing: CGFloat = 10
+    static let chatComposerTextInset: CGFloat = 14
     static let chatUserBubbleBorderOpacity: Double = 0.34
     static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatSheetCornerRadius: CGFloat = 28
@@ -669,10 +672,10 @@ struct JarvisChatScreen: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("You: \(text)")
                     .accessibilityIdentifier("chat.message.user")
-                    .frame(maxWidth: JarvisDesignTokens.chatMessageMaximumWidth, alignment: .trailing)
+                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .trailing)
             } else {
                 content
-                    .frame(maxWidth: JarvisDesignTokens.chatMessageMaximumWidth, alignment: .leading)
+                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
                     .accessibilityElement(children: .contain)
             }
         }
@@ -701,7 +704,7 @@ struct JarvisChatScreen: View {
     }
 
     private var composer: some View {
-        VStack(spacing: JarvisDesignTokens.chatComposerSpacing) {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             if let status = screenShareStatus {
                 Label(status.text, systemImage: status.symbol)
                     .font(.footnote)
@@ -813,8 +816,8 @@ struct JarvisChatScreen: View {
                         }
                     }
                 }
-                .padding(.horizontal, JarvisDesignTokens.chatComposerTextInset)
-                .padding(.top, JarvisDesignTokens.chatComposerSpacing / 2)
+                .padding(.horizontal, JarvisChatScreenMetrics.chatComposerTextInset)
+                .padding(.top, JarvisChatScreenMetrics.chatComposerSpacing / 2)
             }
             .scrollIndicators(.hidden)
         }
@@ -1518,7 +1521,7 @@ private struct JarvisChatCameraSheet: View {
                     )
                 }
             }
-            .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
+            .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
         }
         .jarvisPadding(.medium)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

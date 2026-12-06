@@ -2,6 +2,7 @@ import JarvisCore
 import SwiftUI
 
 struct JarvisFactoryReleaseListView: View {
+    @Environment(\.jarvisTheme) private var theme
     let releaseView: FactoryReleaseView
     let language: JarvisAppLanguage
     let searchText: String
@@ -29,7 +30,7 @@ struct JarvisFactoryReleaseListView: View {
                         .font(.body)
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, JarvisDesignTokens.factorySectionSpacing * 2)
+                        .padding(.vertical, theme.spacing.medium * 2)
                 } else {
                     ForEach(releases) { release in
                         Button {

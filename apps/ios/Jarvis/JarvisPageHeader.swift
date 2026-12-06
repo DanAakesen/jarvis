@@ -1,6 +1,15 @@
 import JarvisCore
 import SwiftUI
 
+enum JarvisDashboardCardMetrics {
+    /// Fallback tint for cards when Appearance has no role override.
+    static func defaultTone(_ colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.11, green: 0.16, blue: 0.20)
+            : Color(red: 0.93, green: 0.95, blue: 0.97)
+    }
+}
+
 /// The shared page header for every page except Chat, Settings, Voice and Home: a bold title level with the
 /// glass action buttons, then one data headline, then one hero card. Pages place `JarvisPageHeader` above the
 /// scroller and `JarvisPageHeadline` plus `JarvisPageHeroCard` as the first scrolling content.
@@ -391,7 +400,7 @@ struct JarvisDashboardCardFill<S: Shape>: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let tone = JarvisSurfacePalette.shared.color(role, inherit: "card") ?? JarvisDesignTokens.dashboardCardTone
+        let tone = JarvisSurfacePalette.shared.color(role, inherit: "card") ?? JarvisDashboardCardMetrics.defaultTone(colorScheme)
         JarvisMaterialSurface(in: shape, style: horizontal ? .joinedRow : .card, tint: tone,
                               solid: colorScheme == .dark ? theme.material.darkSolidFallback : theme.material.lightSolidFallback)
     }

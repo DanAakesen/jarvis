@@ -633,7 +633,7 @@ struct JarvisProactiveArea: View {
                 let busy = busyIDs.contains(item.id)
                 let useful = item.feedback == "useful"
                 let fewer = item.fewerLikeThis == true
-                let buttonSize = JarvisDesignTokens.iconButtonDiameter
+                let buttonSize = JarvisControlMetrics.iconButtonDiameter
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: buttonSize, maximum: buttonSize), spacing: 8)],
                           alignment: .leading, spacing: 8) {
                     JarvisIconButton(title: text(.proactiveUseful),

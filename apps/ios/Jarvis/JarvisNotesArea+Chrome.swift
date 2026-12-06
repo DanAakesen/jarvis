@@ -3,6 +3,9 @@ import JarvisCore
 import SwiftUI
 
 private enum JarvisNotesChromeLayout {
+    static func pageBackground(theme: JarvisSwiftUITheme, colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? theme.colors.pageDark : theme.colors.pageLight
+    }
     /// Lets scrolling note rows pass beneath the dock's fading readability backdrop.
     static func dockFadeTopExtension(_ theme: JarvisSwiftUITheme) -> CGFloat {
         -56 * theme.spacing.medium / JarvisSwiftUITheme.baseline.spacing.medium
@@ -154,7 +157,7 @@ extension JarvisNotesArea {
         // Rows scroll under the dock; a fading backdrop keeps their text from colliding with the controls.
         .background(alignment: .bottom) {
             LinearGradient(
-                stops: [.init(color: .clear, location: 0), .init(color: JarvisDesignTokens.pageBackground.opacity(0.96), location: 0.3)],
+                stops: [.init(color: .clear, location: 0), .init(color: JarvisNotesChromeLayout.pageBackground(theme: theme, colorScheme: colorScheme).opacity(0.96), location: 0.3)],
                 startPoint: .top, endPoint: .bottom
             )
             .padding(.top, JarvisNotesChromeLayout.dockFadeTopExtension(theme))

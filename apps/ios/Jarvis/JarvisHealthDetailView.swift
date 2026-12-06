@@ -159,7 +159,7 @@ struct JarvisHealthDetailView: View {
                         )
                         .foregroundStyle(JarvisPalette.shared.secondaryColor)
                     }
-                    .frame(height: JarvisDesignTokens.healthChartHeight)
+                    .frame(height: JarvisHealthMetrics.chartHeight)
                     .accessibilityLabel(copy.text(.heartRate))
                     .accessibilityValue(heartRate.map { formatNumber($0["avg_value"]?.numberValue ?? 0, language: language) }.joined(separator: ", "))
                 }

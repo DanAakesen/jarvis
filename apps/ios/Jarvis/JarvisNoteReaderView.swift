@@ -36,7 +36,7 @@ struct JarvisNoteBodyView: View {
         let delimiter = Character(marker)
         for index in value.characters.indices where value.characters[index] == delimiter {
             var segment = AttributedString(value[start..<index])
-            if highlighted { segment.backgroundColor = JarvisDesignTokens.notesHighlight }
+            if highlighted { segment.backgroundColor = JarvisNotesMetrics.highlight }
             result += segment
             highlighted.toggle()
             start = value.characters.index(after: index)
@@ -138,6 +138,7 @@ struct JarvisNoteBodyView: View {
 
 /// The reader: title, compact folder provenance and rendered Markdown, with a reachable Close / Edit row.
 struct JarvisNoteReaderView: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisNotesClient?
     let copy: JarvisNotesCopy
     let language: JarvisAppLanguage
@@ -351,7 +352,7 @@ struct JarvisConnectionsSheet: View {
                 JarvisSheetCloseButton(title: copy[.close], action: onClose)
             }
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.notesSectionSpacing) {
+                LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                     if sections.isEmpty || showsEmptyForAll {
                         JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                             Text(emptyText).foregroundStyle(JarvisTextTone.secondary.style)

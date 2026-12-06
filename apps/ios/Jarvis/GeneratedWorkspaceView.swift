@@ -3,6 +3,9 @@ import Charts
 import SwiftUI
 
 private enum GeneratedWorkspaceMetrics {
+    static let contentInset: CGFloat = 20
+    static let emptyStateHeight: CGFloat = 180
+    static let hairlineThickness: CGFloat = 0.5
     static let timelineMarkerTopInset: CGFloat = 7
     static let chartHeight: CGFloat = 220
     static let chartMinimumPointSpacing: CGFloat = 40
@@ -41,7 +44,7 @@ struct GeneratedWorkspaceSheet: View {
                             .accessibilityAddTraits(.updatesFrequently)
                     }
                 }
-                .padding(JarvisDesignTokens.contentInset)
+                .padding(GeneratedWorkspaceMetrics.contentInset)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .jarvisAmbientBackground()
@@ -174,6 +177,7 @@ struct GeneratedViewContent: View {
 }
 
 private struct TableRenderer: View {
+    @Environment(\.jarvisTheme) private var theme
     let data: GeneratedTableData
     let language: JarvisAppLanguage
     let fitsVoiceWindow: Bool
@@ -212,7 +216,7 @@ private struct TableRenderer: View {
     }
 
     private var grid: some View {
-        Grid(alignment: .leading, horizontalSpacing: JarvisDesignTokens.contentSpacing, verticalSpacing: JarvisDesignTokens.rowSpacing) {
+        Grid(alignment: .leading, horizontalSpacing: theme.spacing.large, verticalSpacing: theme.spacing.medium) {
             GridRow {
                 ForEach(Array(data.columns.enumerated()), id: \.offset) { _, column in
                     Text(column)
@@ -267,7 +271,7 @@ private struct ListRenderer: View {
                 if index < data.items.count - 1 {
                     Rectangle()
                         .fill(Color(uiColor: .separator))
-                        .frame(height: JarvisDesignTokens.hairlineThickness)
+                        .frame(height: GeneratedWorkspaceMetrics.hairlineThickness)
                         .accessibilityHidden(true)
                 }
             }
@@ -694,7 +698,7 @@ private struct ImageRenderer: View {
                     previewImage
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                        .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         .accessibilityLabel(image.alt)
                 } else if let url = URL(string: image.url) {
@@ -707,14 +711,14 @@ private struct ImageRenderer: View {
                         case .failure:
                             Label(text(.imageUnavailable), systemImage: "photo")
                                 .foregroundStyle(JarvisTextTone.secondary.style)
-                                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                                .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         case .empty:
                             JarvisLoadingView(title: text(.loadingImage))
-                                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                                .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         @unknown default:
                             Label(text(.imageUnavailable), systemImage: "photo")
                                 .foregroundStyle(JarvisTextTone.secondary.style)
-                                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                                .frame(maxWidth: .infinity, minHeight: GeneratedWorkspaceMetrics.emptyStateHeight)
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
@@ -1041,14 +1045,14 @@ private struct GeneratedWorkspacePreviewGallery: View {
                             previewImage: JarvisIconName.photo.image,
                             onAction: { _ in }
                         )
-                        .padding(JarvisDesignTokens.contentInset)
+                        .padding(GeneratedWorkspaceMetrics.contentInset)
                         .background {
                             JarvisGlassSurface()
                                 .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         }
                     }
                 }
-                .padding(JarvisDesignTokens.contentInset)
+                .padding(GeneratedWorkspaceMetrics.contentInset)
             }
             .navigationTitle(JarvisWorkspaceLocalization.string(.generatedView, language: language))
         }

@@ -5,6 +5,10 @@ import UIKit
 
 private let composerSignposter = OSSignposter(subsystem: "dk.jarvis.app", category: "composer")
 
+private enum JarvisComposerTextInputMetrics {
+    static let maximumLines = 5
+}
+
 /// One native editor survives submission so clearing a draft does not dismiss the keyboard.
 /// Return submits; a Return that confirms marked text remains an input-method operation.
 struct JarvisComposerTextInput: UIViewRepresentable {
@@ -259,7 +263,7 @@ final class JarvisComposerTextView: UITextView {
 
     private var minimumHeight: CGFloat { ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight) }
     private var maximumHeight: CGFloat {
-        ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight * CGFloat(JarvisDesignTokens.chatComposerMaximumLines))
+        ceil((font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight * CGFloat(JarvisComposerTextInputMetrics.maximumLines))
     }
 
     private func naturalHeight(for width: CGFloat) -> CGFloat {

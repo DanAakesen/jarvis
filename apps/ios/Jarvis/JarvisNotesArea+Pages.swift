@@ -1,6 +1,15 @@
 import Foundation
 import JarvisCore
 import SwiftUI
+import UIKit
+
+enum JarvisNotesMetrics {
+    static let hairlineThickness: CGFloat = 0.5
+    static let rowMinimumHeight: CGFloat = 52
+    static let iconSize: CGFloat = 18
+    static let searchDebounceMilliseconds: Int64 = 250
+    static let highlight = Color(uiColor: .systemYellow).opacity(0.32)
+}
 
 private enum JarvisNotesPageLayout {
     private static let densityReference = JarvisSwiftUITheme.baseline.spacing.medium
@@ -115,7 +124,7 @@ extension JarvisNotesArea {
                     }
                     .padding()
                     .jarvisDashboardSurface()
-                    .padding(.top, pinned.isEmpty ? 0 : JarvisDesignTokens.notesSectionSpacing)
+                    .padding(.top, pinned.isEmpty ? 0 : theme.spacing.medium)
                 }
                 if !folders.isEmpty {
                     sectionHeader(copy[.folders])
@@ -209,12 +218,12 @@ extension JarvisNotesArea {
                 JarvisThemeHStack(spacing: .medium) {
                     if openingNotePaths.contains(note.path) {
                         JarvisLoadingView(size: .inline)
-                            .frame(width: JarvisDesignTokens.notesIconSize + 6, height: JarvisDesignTokens.notesIconSize + 6)
+                            .frame(width: JarvisNotesMetrics.iconSize + 6, height: JarvisNotesMetrics.iconSize + 6)
                     } else {
                         JarvisIcon(.docText)
-                            .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
+                            .font(.system(size: JarvisNotesMetrics.iconSize + 4))
                             .foregroundStyle(JarvisPalette.shared.primaryColor)
-                            .frame(width: JarvisDesignTokens.notesIconSize + 6)
+                            .frame(width: JarvisNotesMetrics.iconSize + 6)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(note.title).font(.headline).lineLimit(2).foregroundStyle(JarvisTextTone.primary.style)
@@ -227,7 +236,7 @@ extension JarvisNotesArea {
                         .foregroundStyle(isPinned ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.7))
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: JarvisDesignTokens.notesRowMinimumHeight - 20)
+                .frame(minHeight: JarvisNotesMetrics.rowMinimumHeight - 20)
                 .jarvisPadding(.horizontal, .large)
                 .jarvisPadding(.vertical, .listRowVertical)
                 .overlay(alignment: .bottom) { rowDivider(last) }
@@ -247,9 +256,9 @@ extension JarvisNotesArea {
         JarvisRowButton(identifier: "notes.folder.\(folder.path)", action: { navigateToFolder(folder.path) }) {
             HStack(spacing: 8) {
                 JarvisIcon(.folder)
-                    .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
+                    .font(.system(size: JarvisNotesMetrics.iconSize + 4))
                     .foregroundStyle(JarvisNotesFolderPalette.color(folder.path))
-                    .frame(width: JarvisDesignTokens.notesIconSize + 6)
+                    .frame(width: JarvisNotesMetrics.iconSize + 6)
                     .accessibilityHidden(true)
                 Text(folder.name).font(.body.weight(.semibold)).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2).layoutPriority(1)
                 Spacer(minLength: 0)
@@ -465,7 +474,7 @@ extension JarvisNotesArea {
                             JarvisRowButton(identifier: "notes.search.note.\(node.path)", action: { Task { await openNote(path: node.path) } }) {
                                 JarvisThemeHStack(spacing: .medium) {
                                     JarvisIcon(.docText)
-                                        .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
+                                        .font(.system(size: JarvisNotesMetrics.iconSize + 4))
                                         .foregroundStyle(JarvisPalette.shared.primaryColor)
                                         .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 2) {
@@ -521,8 +530,8 @@ extension JarvisNotesArea {
             action: retry.map {
                 AnyView(JarvisLabelledButton(title: copy.retry, identifier: "notes.retry", isEmphasised: true, action: $0))
             },
-            spacing: JarvisDesignTokens.notesSectionSpacing,
-            contentPadding: JarvisDesignTokens.notesHorizontalInset,
+            spacing: theme.spacing.medium,
+            contentPadding: theme.spacing.large,
             titleFont: .body,
             titleColor: .secondary,
             systemImageFont: .system(size: JarvisNotesPageMetrics.notesEmptyIconSize),

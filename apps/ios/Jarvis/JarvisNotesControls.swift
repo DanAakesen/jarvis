@@ -182,7 +182,7 @@ struct JarvisDetailRow: View {
         }
         .jarvisPadding(.horizontal, .large)
         .jarvisPadding(.vertical, .listRowVertical)
-        .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: JarvisNotesMetrics.rowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
 
@@ -231,7 +231,7 @@ struct JarvisChoiceRow: View {
             }
             .jarvisPadding(.horizontal, .large)
             .jarvisPadding(.vertical, .listRowVertical)
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: JarvisNotesMetrics.rowMinimumHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -349,6 +349,6 @@ private struct JarvisOptionalAccessibilityAction: ViewModifier {
 /// A horizontal hairline for row separators drawn in an overlay, where `Divider` would pick the wrong axis.
 struct JarvisHairline: View {
     var body: some View {
-        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: JarvisDesignTokens.hairlineThickness).accessibilityHidden(true)
+        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: JarvisNotesMetrics.hairlineThickness).accessibilityHidden(true)
     }
 }

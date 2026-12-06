@@ -28,7 +28,7 @@ struct VoiceContentSlot: View {
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: hasVisuals)
+        .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: hasVisuals)
         .onChange(of: hasVisuals, initial: true) { _, visible in
             if !visible {
                 height = 0
@@ -136,13 +136,13 @@ private struct VoiceVisualCarousel: View {
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
             .contentShape(Rectangle())
             .clipped()
-            .jarvisAnimation(reduceMotion ? nil : JarvisDesignTokens.voicePanelMotion, value: selectedID)
+            .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: selectedID)
             .gesture(VoiceWindowPan(
                 canPage: entries.count > 1, isExpanded: isExpanded,
                 drag: { horizontalDrag = $0 },
                 finish: { projected in
                     let next = index + (projected < 0 ? 1 : -1)
-                    JarvisMotion.animate(JarvisDesignTokens.voicePanelMotion, profileScale: theme.motion.scale,
+                    JarvisMotion.animate(VoiceScreenMetrics.panelMotion, profileScale: theme.motion.scale,
                                          reduceMotion: reduceMotion) {
                         horizontalDrag = 0
                         if abs(projected) > stride * 0.2, entries.indices.contains(next) {
@@ -190,7 +190,7 @@ private struct VoiceVisualCarousel: View {
     private var resizeControl: some View {
         JarvisPanelGrabber(title: text(isExpanded ? .voicePanelCollapse : .voicePanelExpand), action: toggleExpanded)
             .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget * 1.5)
-            .offset(y: -JarvisDesignTokens.voicePanelEdgeInset)
+            .offset(y: -VoiceScreenMetrics.voicePanelEdgeInset)
             .onTapGesture(perform: toggleExpanded)
 
     }
@@ -232,7 +232,7 @@ private struct VoiceWindowPan: UIGestureRecognizerRepresentable {
             coordinator.whenWindowOwnsDrag { finish(projected) }
         case .ended where !coordinator.horizontal:
             let direction = VoiceVerticalSwipe(translation: CGSize(width: delta.x, height: delta.y),
-                                               minimumDistance: JarvisDesignTokens.voiceVerticalSwipeDistance)
+                                               minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
             if (!isExpanded && direction == .up) || (isExpanded && coordinator.startedAtTop && direction == .down) {
                 coordinator.whenWindowOwnsDrag { resize() }
             }
@@ -390,7 +390,7 @@ private struct VoiceVisualPage: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, inset)
-        .padding(.vertical, usesWebScrolling ? 0 : JarvisDesignTokens.voicePanelEdgeInset)
+        .padding(.vertical, usesWebScrolling ? 0 : VoiceScreenMetrics.voicePanelEdgeInset)
         .background {
             if fitsSummary {
                 GeometryReader { proxy in

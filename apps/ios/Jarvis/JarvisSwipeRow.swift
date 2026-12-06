@@ -323,7 +323,7 @@ private struct JarvisSwipePan: UIGestureRecognizerRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let window = touch.window else { return true }
             let x = touch.location(in: window).x
-            let inset = JarvisDesignTokens.sidebarEdgeGestureWidth
+            let inset = JarvisSidebarMetrics.sidebarEdgeGestureWidth
             return x > inset && x < window.bounds.width - inset
         }
     }

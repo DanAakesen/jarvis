@@ -6,6 +6,11 @@ private enum JarvisFactoryViewMetrics {
     static let factoryStateIconSize: CGFloat = 28
 }
 
+enum JarvisFactoryMetrics {
+    static let multilineMinimumLines = 4
+    static let multilineMaximumLines = 10
+}
+
 struct JarvisFactoryCopy {
     let language: JarvisAppLanguage
 
@@ -76,6 +81,7 @@ enum JarvisFactoryPreviewState: String {
 }
 
 struct JarvisFactoryArea: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisFactoryClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -371,7 +377,7 @@ struct JarvisFactoryArea: View {
         } else if let board {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.factorySectionSpacing) {
+                    LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                         if board.stale {
                             FactoryStatusLine(symbol: "tray.full", text: copy.text(.cached))
                         }

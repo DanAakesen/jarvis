@@ -216,7 +216,7 @@ struct JarvisActivitySheet: View {
     }
 
     private func failedTaskRow(_ task: BackgroundTaskRecord) -> some View {
-        HStack(alignment: .center, spacing: JarvisDesignTokens.chatComposerSpacing) {
+        HStack(alignment: .center, spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(task.title).font(.body)
                 if let detail = task.detail {
@@ -278,7 +278,7 @@ struct JarvisActivitySheet: View {
         let dismissLabel = String(format: copy(isGroup ? .clearGroupLabel : .dismissLabel),
                                   isGroup ? title(for: group.category) : group.latest.title)
         return JarvisThemeVStack(alignment: .leading, spacing: .small) {
-            HStack(alignment: .center, spacing: JarvisDesignTokens.chatComposerSpacing) {
+            HStack(alignment: .center, spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
                 taskLink(group.latest.factoryTaskID, identifier: "activity.open.\(group.latest.id)") {
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(group.latest.title).font(.body)
@@ -333,7 +333,7 @@ struct JarvisActivitySheet: View {
                     }
                 }
                 if expandedGroups.contains(group.id) {
-                    LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+                    LazyVStack(alignment: .leading, spacing: theme.spacing.small) {
                         ForEach(group.items.dropFirst(), id: \.id) { item in
                             HStack(alignment: .center) {
                                 taskLink(item.factoryTaskID, identifier: "activity.open.\(item.id)") {

@@ -49,6 +49,7 @@ struct JarvisSettingsEditorView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     @State private var draft: [String: String] = [:]
     @State private var editState: JarvisSettingsEditState?
     @State private var material = JarvisMaterialSettings()
@@ -230,7 +231,7 @@ struct JarvisSettingsEditorView: View {
     private var previewCardTone: Color {
         JarvisSurfacePalette.color(hex: draft["appearance.surface-next"])
             ?? JarvisSurfacePalette.color(hex: draft["appearance.surface-card"])
-            ?? JarvisDesignTokens.dashboardCardTone
+            ?? JarvisDashboardCardMetrics.defaultTone(colorScheme)
     }
 
     private var validDraft: Bool {
@@ -323,7 +324,7 @@ struct JarvisSettingsEditorView: View {
                         .padding().background {
                             JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous),
                                                   style: .card, tint: previewCardTone, highlight: draftMaterial.cardHighlight(palette: previewPalette),
-                                                  solid: JarvisDesignTokens.glassSolid)
+                                                  solid: (colorScheme == .dark ? theme.material.darkSolidFallback : theme.material.lightSolidFallback))
                         }
                     }
                     .accessibilityElement(children: .ignore).accessibilityLabel("Material preview")
@@ -449,7 +450,7 @@ struct JarvisSettingsEditorView: View {
             }
         } else if schema?["type"] == .array([.string("string"), .string("null")]) {
             ColorPicker(label, selection: Binding(
-                get: { JarvisSurfacePalette.color(hex: current?.stringValue) ?? JarvisDesignTokens.glassSolid },
+                get: { JarvisSurfacePalette.color(hex: current?.stringValue) ?? (colorScheme == .dark ? theme.material.darkSolidFallback : theme.material.lightSolidFallback) },
                 set: { if let hex = appearanceHex($0) { setAppearanceValue(.string(hex), key: key) } }
             ), supportsOpacity: false)
             if current?.stringValue != nil {

@@ -165,6 +165,7 @@ struct JarvisInsightsStateView: View {
 /// Shared loading, empty and failure anatomy for screen and sheet content. Callers supply truthful state text and
 /// keep their own retry or navigation decisions; this view owns the common icon, label and action arrangement.
 struct JarvisStateView: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var detail: String? = nil
     var systemImage: String? = nil
@@ -175,15 +176,15 @@ struct JarvisStateView: View {
     var fillsAvailableHeight = false
     var identifier: String
     var action: AnyView? = nil
-    var spacing: CGFloat = JarvisDesignTokens.healthRowSpacing
-    var contentPadding: CGFloat = JarvisDesignTokens.healthSectionSpacing
+    var spacing: CGFloat?
+    var contentPadding: CGFloat?
     var titleFont: Font = .subheadline.weight(.medium)
     var titleColor: Color? = nil
     var systemImageFont: Font = .title2
     var systemImageColor: Color? = nil
 
     var body: some View {
-        VStack(spacing: spacing) {
+        VStack(spacing: spacing ?? theme.spacing.medium) {
             if isLoading {
                 JarvisLoadingView(title: loadingTitleInside ? title : nil, size: loadingSize)
                     .accessibilityHidden(!loadingTitleInside)
@@ -209,7 +210,7 @@ struct JarvisStateView: View {
             if let action { action }
         }
         .frame(maxWidth: .infinity, maxHeight: fillsAvailableHeight ? .infinity : nil)
-        .padding(contentPadding)
+        .padding(contentPadding ?? theme.spacing.large)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
     }

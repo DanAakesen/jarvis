@@ -2,6 +2,12 @@ import Charts
 import JarvisCore
 import SwiftUI
 
+private enum JarvisChatBlockMetrics {
+    static let contentInset: CGFloat = 20
+    static let emptyStateHeight: CGFloat = 180
+    static let chatVisualPreviewMaxHeight: CGFloat = 280
+}
+
 private struct JarvisWorkspaceRuntimeKey: EnvironmentKey {
     static let defaultValue: WorkspaceRuntime? = nil
 }
@@ -17,6 +23,7 @@ extension EnvironmentValues {
 /// One generated block inside an assistant message. It scrolls with the thread, has no handle, close button or
 /// dimming, and draws only from the stored block, so it never changes after the reply was written.
 struct JarvisChatBlockView<Lead: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     private var maximumReadingWidth: CGFloat { 560 }
 
     let block: ChatBlock
@@ -87,7 +94,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 JarvisSheetCloseButton(title: text(.close), action: toggleWindow)
                     .accessibilityIdentifier("chat.block.close.\(block.id)")
             }
-            .padding(.horizontal, JarvisDesignTokens.contentInset)
+            .padding(.horizontal, JarvisChatBlockMetrics.contentInset)
             if case .view(.htmlApp) = block.content {
                 content(fullScreen: true)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -95,7 +102,7 @@ struct JarvisChatBlockView<Lead: View>: View {
                 ScrollView {
                     content(fullScreen: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(JarvisDesignTokens.contentInset)
+                        .padding(JarvisChatBlockMetrics.contentInset)
                 }
             }
         }
@@ -128,7 +135,7 @@ struct JarvisChatBlockView<Lead: View>: View {
         default:
             content(fullScreen: false)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxHeight: JarvisDesignTokens.chatVisualPreviewMaxHeight, alignment: .top)
+                .frame(maxHeight: JarvisChatBlockMetrics.chatVisualPreviewMaxHeight, alignment: .top)
                 .clipped()
         }
     }
@@ -278,7 +285,7 @@ private struct ChatImageArtifact: View {
 
     private var loading: some View {
         JarvisLoadingView(title: JarvisWorkspaceLocalization.string(.loadingImage, language: language))
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+            .frame(maxWidth: .infinity, minHeight: JarvisChatBlockMetrics.emptyStateHeight)
     }
 
     private var retryButton: some View {
@@ -335,6 +342,7 @@ private struct ChatBlockForecastView: View {
 }
 
 private struct ChatBlockDataTable: View {
+    @Environment(\.jarvisTheme) private var theme
     let table: ChatBlockChart.Table
     let language: JarvisAppLanguage
 
@@ -342,8 +350,8 @@ private struct ChatBlockDataTable: View {
         ScrollView(.horizontal) {
             Grid(
                 alignment: .leading,
-                horizontalSpacing: JarvisDesignTokens.contentSpacing,
-                verticalSpacing: JarvisDesignTokens.compactSpacing
+                horizontalSpacing: theme.spacing.large,
+                verticalSpacing: theme.spacing.xSmall
             ) {
                 GridRow {
                     ForEach(Array(table.header.enumerated()), id: \.offset) { _, title in

@@ -2,7 +2,12 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-private enum JarvisSidebarMetrics {
+enum JarvisSidebarMetrics {
+    static let sidebarWidthFraction: CGFloat = 0.74
+    static let sidebarMaximumWidth: CGFloat = 320
+    static let sidebarGestureMinimumDistance: CGFloat = 8
+    static let sidebarEdgeGestureWidth: CGFloat = 20
+    static let sidebarPressedOpacity: CGFloat = 0.58
     static let sidebarOpenThreshold: CGFloat = 0.5
     static let sidebarCloseThreshold: CGFloat = 0.3
     static let sidebarBrandFontSize: CGFloat = 22
@@ -57,7 +62,7 @@ struct JarvisSidebarReveal<Page: View>: View {
     // Translation is read in the global space: the views these gestures sit on move with the page,
     // so a local space would feed the page offset back into the drag and make it jump.
     private func closeSwipe(drawerWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: JarvisDesignTokens.sidebarGestureMinimumDistance, coordinateSpace: .global)
+        DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance, coordinateSpace: .global)
             .updating($isDraggingClosed) { _, state, _ in state = true }
             .onChanged { value in
                 guard abs(value.translation.width) >= abs(value.translation.height) || navigation.dragProgress != nil
@@ -80,7 +85,7 @@ struct JarvisSidebarReveal<Page: View>: View {
     }
 
     private func openSwipe(drawerWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: JarvisDesignTokens.sidebarGestureMinimumDistance, coordinateSpace: .global)
+        DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance, coordinateSpace: .global)
             .updating($isDraggingOpen) { _, state, _ in state = true }
             .onChanged { value in
                 guard scenePhase == .active, !navigation.isSidebarOpen,
@@ -107,8 +112,8 @@ struct JarvisSidebarReveal<Page: View>: View {
     var body: some View {
         GeometryReader { geometry in
             let drawerWidth = min(
-                geometry.size.width * JarvisDesignTokens.sidebarWidthFraction,
-                JarvisDesignTokens.sidebarMaximumWidth
+                geometry.size.width * JarvisSidebarMetrics.sidebarWidthFraction,
+                JarvisSidebarMetrics.sidebarMaximumWidth
             )
             let progress = isEnabled ? CGFloat(navigation.revealProgress) : 0
             ZStack(alignment: .trailing) {
@@ -147,7 +152,7 @@ struct JarvisSidebarReveal<Page: View>: View {
                 let band = navigation.currentDestination == .voice ? voiceWindowBand : nil
                 let top = min(height, max(0, band?.lowerBound ?? height))
                 let bottom = min(height, max(0, band?.upperBound ?? height))
-                let width = JarvisDesignTokens.sidebarEdgeGestureWidth
+                let width = JarvisSidebarMetrics.sidebarEdgeGestureWidth
                 Color.clear
                     .frame(width: width, height: height)
                     .contentShape(Path { path in

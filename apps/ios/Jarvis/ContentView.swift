@@ -217,8 +217,8 @@ struct ContentView: View {
         safeAreaInsets: EdgeInsets
     ) -> some View {
             let drawerWidth = min(
-                size.width * JarvisDesignTokens.sidebarWidthFraction,
-                JarvisDesignTokens.sidebarMaximumWidth
+                size.width * JarvisSidebarMetrics.sidebarWidthFraction,
+                JarvisSidebarMetrics.sidebarMaximumWidth
             )
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
@@ -305,7 +305,7 @@ struct ContentView: View {
                         navigate(to: .voice)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + JarvisDesignTokens.voiceControlBottomInset)
+                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset)
                     .accessibilityHidden(navigation.isSidebarOpen)
                 }
             }

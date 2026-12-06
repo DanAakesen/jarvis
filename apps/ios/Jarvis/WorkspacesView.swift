@@ -1,6 +1,13 @@
 import JarvisCore
 import SwiftUI
 
+private enum WorkspacesMetrics {
+    static let contentInset: CGFloat = 20
+    static let emptyStateHeight: CGFloat = 180
+    static let searchDebounceMilliseconds: Int64 = 250
+    static let openedFeedbackMilliseconds: Int64 = 1_600
+}
+
 struct WorkspacesView: View {
     @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -32,8 +39,8 @@ struct WorkspacesView: View {
         .jarvisPageChrome(title: text(.title), language: language) { EmptyView() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             searchField
-                .padding(.top, JarvisDesignTokens.contentSpacing / 2)
-                .padding(.bottom, JarvisDesignTokens.contentSpacing / 2)
+                .padding(.top, theme.spacing.large / 2)
+                .padding(.bottom, theme.spacing.large / 2)
         }
         .task(id: "\(query)|\(selectedKind?.rawValue ?? "")|\(reloadID)") {
             do {
@@ -45,7 +52,7 @@ struct WorkspacesView: View {
                     hasMore = false
                     loadState = .loading
                 }
-                try await Task.sleep(for: .milliseconds(JarvisDesignTokens.searchDebounceMilliseconds))
+                try await Task.sleep(for: .milliseconds(WorkspacesMetrics.searchDebounceMilliseconds))
                 await load(force: reloadID > 0)
             } catch {
                 return
@@ -98,7 +105,7 @@ struct WorkspacesView: View {
             isSelected: selected,
             usesSelectionFeedback: true
         ) {
-            JarvisMotion.animate(.snappy(duration: JarvisDesignTokens.filterAnimationDuration),
+            JarvisMotion.animate(.snappy(duration: theme.motion.short),
                                  profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
                 selectedKind = selected ? nil : kind
             }
@@ -124,12 +131,12 @@ struct WorkspacesView: View {
                 ) { query = "" }
             }
         }
-        .padding(.leading, JarvisDesignTokens.contentInset)
-        .padding(.trailing, query.isEmpty ? JarvisDesignTokens.contentInset : 4)
+        .padding(.leading, WorkspacesMetrics.contentInset)
+        .padding(.trailing, query.isEmpty ? WorkspacesMetrics.contentInset : 4)
         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .jarvisGlassSurface()
-        .padding(.horizontal, JarvisDesignTokens.contentInset)
-        .padding(.bottom, JarvisDesignTokens.contentSpacing / 2)
+        .padding(.horizontal, WorkspacesMetrics.contentInset)
+        .padding(.bottom, theme.spacing.large / 2)
     }
 
     private var filterKey: String { "\(query)|\(selectedKind?.rawValue ?? "")" }
@@ -239,11 +246,11 @@ struct WorkspacesView: View {
                     selectedKind = nil
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+            .frame(maxWidth: .infinity, minHeight: WorkspacesMetrics.emptyStateHeight)
         case .ready:
             Label(text(.noSavedItems), systemImage: "square.stack.3d.up")
                 .font(.headline)
-                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+                .frame(maxWidth: .infinity, minHeight: WorkspacesMetrics.emptyStateHeight)
         case .error, .stale:
             JarvisThemeVStack(spacing: .large) {
                 Label(errorTitle, systemImage: "exclamationmark.triangle")
@@ -252,7 +259,7 @@ struct WorkspacesView: View {
                     JarvisLabelledButton(title: text(.retry), action: refresh)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
+            .frame(maxWidth: .infinity, minHeight: WorkspacesMetrics.emptyStateHeight)
         }
     }
 
@@ -547,7 +554,7 @@ struct WorkspacesView: View {
         openedItemID = id
         openedFeedbackTask = Task { @MainActor in
             do {
-                try await Task.sleep(for: .milliseconds(JarvisDesignTokens.openedFeedbackMilliseconds))
+                try await Task.sleep(for: .milliseconds(WorkspacesMetrics.openedFeedbackMilliseconds))
                 guard !Task.isCancelled, openedItemID == id else { return }
                 openedItemID = nil
             } catch {}

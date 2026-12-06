@@ -1,7 +1,15 @@
 import JarvisCore
 import SwiftUI
+import UIKit
 
-private enum JarvisControlMetrics {
+enum JarvisControlMetrics {
+    /// The standard icon/menu diameter; compact photo removal keeps its smaller visible chrome.
+    static let iconButtonDiameter: CGFloat = 48
+    static let fallbackGlassTint = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 16.0 / 255, green: 22.0 / 255, blue: 30.0 / 255, alpha: 0.36)
+            : UIColor(white: 1, alpha: 0.44)
+    })
     static let controlInk = Color.primary.opacity(0.82)
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
@@ -33,11 +41,12 @@ struct JarvisGlassBackground: ViewModifier {
     var hasAccentOutline = false
     @Environment(\.jarvisCardRole) private var cardRole
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
     var customShape: AnyShape?
     private var surfaceTint: Color? {
         if let tint { return tint }
         if customShape != nil {
-            return JarvisSurfacePalette.shared.color(cardRole, inherit: "card")?.opacity(0.3) ?? JarvisDesignTokens.glassFill
+            return JarvisSurfacePalette.shared.color(cardRole, inherit: "card")?.opacity(0.3) ?? JarvisControlMetrics.fallbackGlassTint
         }
         return nil
     }
@@ -54,10 +63,10 @@ struct JarvisGlassBackground: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let tint = surfaceTint ?? JarvisSurfacePalette.shared.color("control")?.opacity(0.3) ?? JarvisDesignTokens.glassFill
+        let tint = surfaceTint ?? JarvisSurfacePalette.shared.color("control")?.opacity(0.3) ?? JarvisControlMetrics.fallbackGlassTint
         content.jarvisSwipeAwareBackground {
             JarvisMaterialSurface(in: shape, style: hasAccentOutline ? .accentedControl : .control, tint: tint,
-                                  solid: JarvisDesignTokens.glassSolid, interactive: isInteractive)
+                                  solid: (colorScheme == .dark ? theme.material.darkSolidFallback : theme.material.lightSolidFallback), interactive: isInteractive)
         }
     }
 }
@@ -836,7 +845,7 @@ struct JarvisSearchField: View {
         }
         .padding(.leading, JarvisControlMetrics.labelledHorizontalPadding)
         .padding(.trailing, text.isEmpty ? JarvisControlMetrics.labelledHorizontalPadding : 0)
-        .frame(minHeight: JarvisDesignTokens.iconButtonDiameter)
+        .frame(minHeight: JarvisControlMetrics.iconButtonDiameter)
         .frame(maxWidth: .infinity)
         .jarvisGlassSurface(tint: JarvisSurfacePalette.shared.color("field")?.opacity(0.35))
     }
@@ -1026,7 +1035,7 @@ private struct JarvisControlGlyph: View {
                     .foregroundStyle(color)
             }
         }
-        .frame(width: JarvisDesignTokens.iconButtonDiameter, height: JarvisDesignTokens.iconButtonDiameter)
+        .frame(width: JarvisControlMetrics.iconButtonDiameter, height: JarvisControlMetrics.iconButtonDiameter)
         .overlay(alignment: .topTrailing) {
             if badge > 0 {
                 Text(badge > 99 ? "99+" : "\(badge)")
@@ -1054,7 +1063,7 @@ private extension View {
             buttonStyle(.plain)
         } else {
             buttonStyle(.plain)
-                .frame(width: JarvisDesignTokens.iconButtonDiameter, height: JarvisDesignTokens.iconButtonDiameter)
+                .frame(width: JarvisControlMetrics.iconButtonDiameter, height: JarvisControlMetrics.iconButtonDiameter)
                 .jarvisGlassCircle()
         }
     }

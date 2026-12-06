@@ -4,8 +4,16 @@ import UIKit
 import WebKit
 
 private enum GeneratedHTMLMetrics {
+    static let chatVisualPreviewMaxHeight: CGFloat = 280
+    static let voicePanelEdgeInset: CGFloat = 14
     static let chatVisualFadeDepth: CGFloat = 14
     static let failureMinimumHeight: CGFloat = 160
+
+    static func solidBackground(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255)
+            : Color(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255)
+    }
 }
 
 struct HTMLAppRenderer: View {
@@ -36,7 +44,7 @@ struct HTMLAppRenderer: View {
                 )
                 if isInlineChat {
                     app.containerRelativeFrame(.vertical) { height, _ in
-                        min(height * 0.42, JarvisDesignTokens.chatVisualPreviewMaxHeight)
+                        min(height * 0.42, GeneratedHTMLMetrics.chatVisualPreviewMaxHeight)
                     }
                     .mask {
                         VStack(spacing: 0) {
@@ -110,7 +118,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
         webView.scrollView.backgroundColor = .clear
         if isVoicePanel {
             webView.scrollView.contentInsetAdjustmentBehavior = .never
-            let inset = JarvisDesignTokens.voicePanelEdgeInset
+            let inset = GeneratedHTMLMetrics.voicePanelEdgeInset
             webView.scrollView.contentInset = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
             webView.scrollView.verticalScrollIndicatorInsets = webView.scrollView.contentInset
             webView.scrollView.setContentOffset(CGPoint(x: 0, y: -inset), animated: false)
@@ -178,7 +186,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
             color-scheme: \(scheme == .dark ? "dark" : "light") !important;
             --jarvis-text: \(color(.label));
             --jarvis-muted: \(color(.secondaryLabel));
-            --jarvis-background: \(color(UIColor(JarvisDesignTokens.glassSolid)));
+            --jarvis-background: \(color(UIColor(GeneratedHTMLMetrics.solidBackground(colorScheme))));
             --jarvis-accent: \(color(UIColor(palette.primaryColor)));
             --jarvis-accent-warm: var(--jarvis-accent);
             --jarvis-accent-secondary: \(color(UIColor(palette.secondaryColor)));

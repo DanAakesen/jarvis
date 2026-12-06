@@ -226,8 +226,8 @@ struct JarvisTodayActivityCard: View {
                 .stroke(
                     JarvisPalette.shared.secondaryColor,
                     style: StrokeStyle(
-                        lineWidth: JarvisDesignTokens.healthTargetLineWidth,
-                        dash: JarvisDesignTokens.healthTargetLineDash
+                        lineWidth: JarvisHealthMetrics.targetLineWidth,
+                        dash: JarvisHealthMetrics.targetLineDash
                     )
                 )
                 .allowsHitTesting(false)
