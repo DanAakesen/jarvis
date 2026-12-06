@@ -2,6 +2,8 @@
 public struct JarvisThemeSpec: Sendable, Equatable {
     public struct Spacing: Sendable, Equatable {
         public let xSmall: Double
+        public let xxSmall: Double
+        public let compact: Double
         public let small: Double
         public let medium: Double
         public let large: Double
@@ -10,21 +12,23 @@ public struct JarvisThemeSpec: Sendable, Equatable {
         public let xxxLarge: Double
         public let listRowVertical: Double
 
-        public init(xSmall: Double, small: Double, medium: Double, large: Double, xLarge: Double, xxLarge: Double, xxxLarge: Double, listRowVertical: Double = 10) {
+        public init(xSmall: Double, xxSmall: Double = 2, compact: Double = 6, small: Double, medium: Double, large: Double, xLarge: Double, xxLarge: Double, xxxLarge: Double, listRowVertical: Double = 10) {
             self.xSmall = xSmall; self.small = small; self.medium = medium; self.large = large
+            self.xxSmall = xxSmall; self.compact = compact
             self.xLarge = xLarge; self.xxLarge = xxLarge; self.xxxLarge = xxxLarge
             self.listRowVertical = listRowVertical
         }
     }
 
     public struct Radius: Sendable, Equatable {
+        public let tiny: Double
         public let control: Double
         public let card: Double
         public let surface: Double
         public let pill: Double
 
-        public init(control: Double, card: Double, surface: Double, pill: Double) {
-            self.control = control; self.card = card; self.surface = surface; self.pill = pill
+        public init(tiny: Double = 4, control: Double, card: Double, surface: Double, pill: Double) {
+            self.tiny = tiny; self.control = control; self.card = card; self.surface = surface; self.pill = pill
         }
     }
 
@@ -122,8 +126,8 @@ public struct JarvisThemeSpec: Sendable, Equatable {
 
     /// Values match the current Jarvis iPhone type ramp, common geometry and web/iPhone colour decisions.
     public static let baseline = JarvisThemeSpec(
-        spacing: Spacing(xSmall: 4, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48, listRowVertical: 10),
-        radius: Radius(control: 10, card: 16, surface: 24, pill: 999),
+        spacing: Spacing(xSmall: 4, xxSmall: 2, compact: 6, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48, listRowVertical: 10),
+        radius: Radius(tiny: 4, control: 10, card: 16, surface: 24, pill: 999),
         size: Size(touchTarget: 44, icon: 20, statMinimumWidth: 72, skeletonLineHeight: 18, skeletonHeroHeight: 156, compactChartHeight: 96),
         typography: Typography(caption: 13, small: 14, body: 16, subsection: 17, lead: 18, subheading: 22, title: 32),
         motion: Motion(short: 0.18, standard: 0.3, long: 0.55),
@@ -192,13 +196,18 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
     public init(spec: JarvisThemeSpec = .baseline, profile: JarvisThemeProfile = .init()) {
         let density = profile.density.scale
         spacing = .init(
-            xSmall: spec.spacing.xSmall * density, small: spec.spacing.small * density,
+            xSmall: spec.spacing.xSmall * density, xxSmall: spec.spacing.xxSmall * density,
+            compact: spec.spacing.compact * density, small: spec.spacing.small * density,
             medium: spec.spacing.medium * density, large: spec.spacing.large * density,
             xLarge: spec.spacing.xLarge * density, xxLarge: spec.spacing.xxLarge * density,
             xxxLarge: spec.spacing.xxxLarge * density, listRowVertical: spec.spacing.listRowVertical * density
         )
         if let radius = profile.radius {
-            self.radius = .init(control: radius, card: radius, surface: radius, pill: spec.radius.pill)
+            let radiusScale = spec.radius.surface > 0 ? radius / spec.radius.surface : 0
+            self.radius = .init(tiny: spec.radius.tiny * radiusScale,
+                                control: spec.radius.control * radiusScale,
+                                card: spec.radius.card * radiusScale,
+                                surface: radius, pill: spec.radius.pill)
         } else {
             self.radius = spec.radius
         }

@@ -12,6 +12,7 @@ struct JarvisGlassBackground: ViewModifier {
     var isCircle = false
     var isInteractive = false
     @Environment(\.jarvisCardRole) private var cardRole
+    @Environment(\.jarvisTheme) private var theme
     var customShape: AnyShape?
     private var surfaceTint: Color? {
         if let tint { return tint }
@@ -22,7 +23,13 @@ struct JarvisGlassBackground: ViewModifier {
     }
 
     private var shape: AnyShape {
-        if let customShape { customShape } else if isCircle { AnyShape(Circle()) } else if let cornerRadius { AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)) } else { AnyShape(Capsule()) }
+        if let customShape { customShape }
+        else if isCircle { AnyShape(Circle()) }
+        else if let cornerRadius {
+            let baseline = JarvisSwiftUITheme.baseline.radius.surface
+            let scale = baseline > 0 ? theme.radius.surface / baseline : 1
+            AnyShape(RoundedRectangle(cornerRadius: cornerRadius * scale, style: .continuous))
+        } else { AnyShape(Capsule()) }
     }
 
     func body(content: Content) -> some View {
@@ -259,6 +266,7 @@ extension View {
 /// Optional busy state, count badge, selected state, tint, short text glyph and compact photo-removal chrome.
 /// HIG: Buttons, Toolbars, Materials. API: ButtonStyle.glass, ButtonBorderShape.circle.
 struct JarvisIconButton: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var systemImage: String?
     var identifier: String
@@ -282,7 +290,7 @@ struct JarvisIconButton: View {
                     .opacity(isDisabled ? 0.4 : 1)
                     .frame(width: JarvisDesignTokens.photoRemoveDiameter, height: JarvisDesignTokens.photoRemoveDiameter)
                     .jarvisGlassCircle()
-                    .padding(2)
+                    .padding(theme.spacing.xxSmall)
                     .frame(
                         width: JarvisDesignTokens.chatMinimumTapTarget,
                         height: JarvisDesignTokens.chatMinimumTapTarget,
@@ -551,6 +559,7 @@ struct JarvisContentTileButton<Content: View>: View {
 /// share the row equally.
 struct JarvisTileButton: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var subtitle: String?
     let systemImage: String
@@ -582,9 +591,9 @@ struct JarvisTileButton: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.vertical, 8)
-            .padding(.leading, 10)
-            .padding(.trailing, 12)
+            .padding(.vertical, theme.spacing.small)
+            .padding(.leading, theme.spacing.listRowVertical)
+            .padding(.trailing, theme.spacing.medium)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
             .contentShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous))
         }
@@ -729,6 +738,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
 
 /// Scrolling alternatives use the same glass lens and press behavior as equal-width segments.
 struct JarvisTabStrip<Tag: Hashable>: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     let identifierPrefix: String
     let items: [JarvisTabItem<Tag>]
@@ -738,7 +748,7 @@ struct JarvisTabStrip<Tag: Hashable>: View {
         ScrollView(.horizontal) {
             JarvisSelectionRow(title: title, identifierPrefix: identifierPrefix,
                                items: items, selection: $selection, layout: .scrolling)
-                .padding(.vertical, 2)
+                .padding(.vertical, theme.spacing.xxSmall)
         }
         .scrollIndicators(.hidden)
         .scrollClipDisabled()
@@ -875,6 +885,7 @@ struct JarvisTextButton: View {
 /// A small non-interactive status pill: an icon and text on glass, for state the owner must always see, such as
 /// the test chat engine in the Chat header. Meaning comes from the icon and the text, never from colour alone.
 struct JarvisStatusPill: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     let systemImage: String
     var accessibilityTitle: String?
@@ -885,7 +896,7 @@ struct JarvisStatusPill: View {
             .font(.caption.weight(.semibold))
             .foregroundStyle(JarvisDesignTokens.secondaryAccent)
             .lineLimit(1)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, theme.spacing.listRowVertical)
             .frame(minHeight: 28)
             .jarvisGlassSurface()
             .accessibilityElement(children: .ignore)
@@ -965,6 +976,7 @@ struct JarvisShutterButton: View {
 
 /// Icon, short text or progress view with a 44 pt target and an optional count badge.
 private struct JarvisControlGlyph: View {
+    @Environment(\.jarvisTheme) private var theme
     var systemImage: String?
     var text: String?
     let badge: Int
@@ -1000,7 +1012,7 @@ private struct JarvisControlGlyph: View {
                     .font(.system(size: 10, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(JarvisDesignTokens.primaryAccentForeground)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, theme.spacing.xSmall)
                     .frame(minWidth: 18, minHeight: 16)
                     .background(JarvisDesignTokens.primaryAccent, in: Capsule())
                     .offset(x: -2, y: 2)

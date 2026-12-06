@@ -96,12 +96,12 @@ struct JarvisTaskRowContent: View {
                         .foregroundStyle(task.priority == .high ? Color.red : JarvisDesignTokens.primaryAccent)
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
             if isPinned {
                 Image(systemName: "pin.fill").foregroundStyle(.secondary).accessibilityHidden(true)
             }
         }
-        .padding(.leading, 4)
+        .padding(.leading, JarvisSwiftUITheme.baseline.spacing.xSmall)
         .padding(.trailing, JarvisSwiftUITheme.baseline.spacing.large)
         .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
@@ -214,7 +214,7 @@ struct JarvisTaskDetailSheet: View {
                             }
                         }
                         .font(.title2)
-                        .padding(.top, 6)
+                        .padding(.top, JarvisSwiftUITheme.baseline.spacing.compact)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("task.title")
                     }

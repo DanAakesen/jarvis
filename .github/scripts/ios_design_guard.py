@@ -15,6 +15,10 @@ RULES = {
     "glassEffect": re.compile(r"\.glassEffect\s*\("),
     "ButtonStyle": re.compile(r"\b(?:struct|enum|class)\s+\w+\s*:\s*ButtonStyle\b"),
     "JarvisPageHeaderMetrics": re.compile(r"\bJarvisPageHeaderMetrics\b"),
+    "fixedSystemFont": re.compile(r"\.font\s*\(\s*\.system\s*\(\s*size\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
+    "numericPadding": re.compile(r"\.padding\s*\(\s*(?:\.[A-Za-z]+\s*,\s*)?-?\d+(?:\.\d+)?", re.DOTALL),
+    "numericFrame": re.compile(r"\.frame\s*\([^)]*?\b(?:min|max)?(?:Width|Height)\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
+    "numericCornerRadius": re.compile(r"\bcornerRadius\s*:\s*-?\d+(?:\.\d+)?"),
 }
 CENTRAL_COMPONENTS = {
     "apps/ios/Jarvis/JarvisControls.swift",
@@ -25,8 +29,10 @@ CENTRAL_COMPONENTS = {
 
 def scan(root: Path) -> dict[str, dict[str, int]]:
     result: dict[str, dict[str, int]] = {}
-    source_root = root / "apps/ios"
-    for path in sorted(source_root.rglob("*.swift")):
+    platform_root = root / "apps/ios"
+    sources = sorted(platform_root.rglob("*.swift"))
+    iphone_screens = root / "apps/ios/Jarvis"
+    for path in sources:
         relative = path.relative_to(root).as_posix()
         if relative in CENTRAL_COMPONENTS or "/Tests/" in relative:
             continue
@@ -34,6 +40,8 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
         lines = content.splitlines()
         file_counts = {}
         for rule, pattern in RULES.items():
+            if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):
+                continue
             # Scan the full file so multiline Swift call formatting cannot bypass the ratchet.
             unexcepted = "\n".join(
                 line for line in lines

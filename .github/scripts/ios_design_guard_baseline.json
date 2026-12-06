@@ -1,1 +1,308 @@
-{}
+{
+  "apps/ios/Jarvis/GeneratedHTMLAppView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 1,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/GeneratedWorkspaceView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 1,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisCalendarPage.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisCalendarTimeline.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 2,
+    "numericFrame": 1,
+    "numericCornerRadius": 4
+  },
+  "apps/ios/Jarvis/JarvisChatBlockView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 1,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisChatScreen.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 2,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisFactoryArea.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisFactoryTaskDetailView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 2,
+    "numericPadding": 3,
+    "numericFrame": 5,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisGateRootView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 1,
+    "numericPadding": 0,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisHealthCards.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 2,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisHealthHero.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisInsightsComponents.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 2,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisLockScreenTasksPreview.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 1,
+    "numericPadding": 6,
+    "numericFrame": 0,
+    "numericCornerRadius": 2
+  },
+  "apps/ios/Jarvis/JarvisMealLogRows.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisNoteEditorView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 2,
+    "numericFrame": 1,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisNoteReaderView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 4,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisNotesArea+Chrome.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisNotesArea+Pages.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 14,
+    "numericFrame": 9,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisNotesControls.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 4,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisNotesSheets.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 1
+  },
+  "apps/ios/Jarvis/JarvisNoteTableGrid.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 1
+  },
+  "apps/ios/Jarvis/JarvisPageHeader.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 1,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisProactiveArea.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 3,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisProactiveInlineSettings.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 2,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisSettingsEditorView.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 0,
+    "numericCornerRadius": 1
+  },
+  "apps/ios/Jarvis/JarvisSettingsResourceViews.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 1,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisStatusArea.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 3,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisTaskSheets.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 3,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisTodayActivityCard.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 1,
+    "numericCornerRadius": 1
+  },
+  "apps/ios/Jarvis/JarvisTodayGymSheet.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 2,
+    "numericFrame": 1,
+    "numericCornerRadius": 0
+  },
+  "apps/ios/Jarvis/JarvisTodayScreen.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 6,
+    "numericFrame": 3,
+    "numericCornerRadius": 1
+  },
+  "apps/ios/Jarvis/JarvisUsageArea.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 0,
+    "numericFrame": 0,
+    "numericCornerRadius": 1
+  },
+  "apps/ios/Jarvis/JarvisWidgetLayoutGallery.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 3,
+    "numericFrame": 0,
+    "numericCornerRadius": 1
+  },
+  "apps/ios/Jarvis/VoiceScreen.swift": {
+    "glassEffect": 0,
+    "ButtonStyle": 0,
+    "JarvisPageHeaderMetrics": 0,
+    "fixedSystemFont": 0,
+    "numericPadding": 1,
+    "numericFrame": 0,
+    "numericCornerRadius": 0
+  }
+}

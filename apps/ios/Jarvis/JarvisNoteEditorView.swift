@@ -270,7 +270,7 @@ struct JarvisNoteEditorSheet: View {
                 }
             }.frame(maxHeight: 120)
         } label: { Label(copy[.linkedNotes] + "  " + String(unique.count), systemImage: "link").foregroundStyle(.primary) }
-            .padding(.horizontal).padding(.vertical, 10).jarvisDashboardSurface()
+            .padding(.horizontal).padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical).jarvisDashboardSurface()
     }
 
     private var linkPicker: some View {
@@ -611,7 +611,7 @@ struct JarvisNoteConflictSheet: View {
                                 .strikethrough(row.kind == .removed)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.xxSmall)
                         .background(row.kind == .same ? Color.clear : Color.primary.opacity(0.08))
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel(

@@ -172,7 +172,7 @@ struct JarvisHealthBarChart: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(JarvisDesignTokens.healthAccent)
                             .padding(.horizontal, JarvisDesignTokens.healthMenuSpacing + 2)
-                            .padding(.vertical, 4)
+                            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.xSmall)
                             .background(JarvisDesignTokens.healthAccent.opacity(0.15), in: Capsule())
                             .accessibilityLabel("\(copy.text(.targetLabel)) \(format(target)) \(unit)")
                             .accessibilityIdentifier("\(identifier).target")

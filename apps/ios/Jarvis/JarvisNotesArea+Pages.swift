@@ -57,8 +57,8 @@ extension JarvisNotesArea {
 
     private func sectionHeader(_ title: String, count: Int? = nil) -> some View {
         JarvisSectionHeadline(title, count: count)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
+            .padding(.top, JarvisSwiftUITheme.baseline.spacing.small)
+            .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.compact)
     }
 
     private var notesPage: some View {
@@ -102,7 +102,7 @@ extension JarvisNotesArea {
                     sectionHeader(copy[.folders])
                     LazyVGrid(columns: columns, spacing: 0) {
                         ForEach(folders) { folder in folderRow(folder) }
-                    }.padding(.vertical, 4).jarvisDashboardSurface()
+                    }.padding(.vertical, JarvisSwiftUITheme.baseline.spacing.xSmall).jarvisDashboardSurface()
                 }
                 if !notes.isEmpty {
                     sectionHeader(copy.notes)
@@ -113,9 +113,9 @@ extension JarvisNotesArea {
                     }.jarvisDashboardSurface()
                 }
                 if isLoadingNotes && loadError == nil {
-                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, 24).frame(maxWidth: .infinity)
+                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, JarvisSwiftUITheme.baseline.spacing.xLarge).frame(maxWidth: .infinity)
                 } else if directoryLoading.contains(selectedFolder) && !notes.isEmpty {
-                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, 12).frame(maxWidth: .infinity)
+                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, JarvisSwiftUITheme.baseline.spacing.medium).frame(maxWidth: .infinity)
                 } else if directoryHasMore[selectedFolder] == true {
                     JarvisTextButton(title: copy.loadMore, identifier: "notes.loadMore") {
                         Task { await loadMoreDirectory(selectedFolder) }
@@ -235,7 +235,7 @@ extension JarvisNotesArea {
                 Text(folder.name).font(.body.weight(.semibold)).foregroundStyle(.primary).lineLimit(2).layoutPriority(1)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
             .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical - 2)
             .frame(minHeight: 44)
         }
@@ -283,7 +283,7 @@ extension JarvisNotesArea {
                         }
                     }
                 } else if loadError == nil {
-                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, 24).frame(maxWidth: .infinity)
+                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, JarvisSwiftUITheme.baseline.spacing.xLarge).frame(maxWidth: .infinity)
                 }
             }
             .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
@@ -419,7 +419,7 @@ extension JarvisNotesArea {
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if searchLoading {
-                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, 16).frame(maxWidth: .infinity)
+                    JarvisLoadingView(title: copy.loading, size: .inline).padding(.top, JarvisSwiftUITheme.baseline.spacing.large).frame(maxWidth: .infinity)
                 }
                 if let searchError {
                     stateView(icon: "wifi.exclamationmark", title: searchError, retry: searchRetryUnavailable ? nil : refreshCurrent)
@@ -534,6 +534,6 @@ struct JarvisPinnedNoteTile: View {
                 Text(location)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-        }.padding(12).frame(maxWidth: .infinity, minHeight: 85, alignment: .topLeading)
+        }.padding(JarvisSwiftUITheme.baseline.spacing.medium).frame(maxWidth: .infinity, minHeight: 85, alignment: .topLeading)
     }
 }

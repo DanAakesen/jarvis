@@ -46,6 +46,24 @@ class DesignGuardTests(unittest.TestCase):
             file.write_text("let inset = JarvisPageHeaderMetrics.inset\n", encoding="utf-8")
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["JarvisPageHeaderMetrics"], 1)
 
+    def test_seeded_layout_violations_fail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                "Text(\"x\").font(.system(\nsize: 16))\n"
+                ".padding(.vertical,\n8)\n"
+                ".frame(\nminHeight: 44)\n"
+                "RoundedRectangle(cornerRadius: 12)\n",
+                encoding="utf-8",
+            )
+            counts = guard.scan(root)["apps/ios/Jarvis/Feature.swift"]
+            self.assertEqual(counts["fixedSystemFont"], 1)
+            self.assertEqual(counts["numericPadding"], 1)
+            self.assertEqual(counts["numericFrame"], 1)
+            self.assertEqual(counts["numericCornerRadius"], 1)
+
     def test_annotated_exception_is_ignored(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

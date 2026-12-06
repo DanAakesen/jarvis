@@ -823,7 +823,7 @@ private struct JarvisFactoryBoardRow: View {
                 Image(systemName: task == nil ? "arrow.up.right" : "chevron.right")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
-                    .padding(.top, 4)
+                    .padding(.top, JarvisSwiftUITheme.baseline.spacing.xSmall)
                     .accessibilityHidden(true)
             }
         }

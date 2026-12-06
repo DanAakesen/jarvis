@@ -196,7 +196,7 @@ struct JarvisStatusArea: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.xSmall)
     }
 
     // MARK: Rows
@@ -536,7 +536,7 @@ private struct JarvisStatusRow<Detail: View>: View {
             if isExpanded {
                 detail()
                     .padding(.leading, 34)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

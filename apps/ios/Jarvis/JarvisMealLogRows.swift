@@ -51,7 +51,7 @@ struct JarvisMealLogRows: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
+        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.xSmall)
         .task(id: request) { await loadPage() }
     }
 

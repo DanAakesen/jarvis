@@ -146,7 +146,7 @@ struct JarvisCalendarTimeline: View {
             let time = clock(start)
             Text(start, style: .time)
                 .font(.caption.weight(.semibold)).monospacedDigit()
-                .padding(.horizontal, 4)
+                .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.xSmall)
                 .frame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
                 .foregroundStyle(JarvisDesignTokens.primaryAccent)
                 .background(JarvisDesignTokens.primaryAccent.opacity(0.25), in: RoundedRectangle(cornerRadius: 5))
@@ -197,7 +197,7 @@ struct JarvisCalendarTimeline: View {
             if !compact {
                 Text(event.start, style: .time).font(.caption2)
             }
-        }.padding(.horizontal, compact ? 2 : 6).padding(.top, 2)
+        }.padding(.horizontal, compact ? 2 : 6).padding(.top, JarvisSwiftUITheme.baseline.spacing.xxSmall)
         .foregroundStyle(JarvisDesignTokens.primaryAccent)
         .accessibilityLabel(Text(event.title) + Text(", ") + Text(event.start, style: .time))
     }

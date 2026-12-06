@@ -37,10 +37,10 @@ struct JarvisWidgetLayoutGallery: View {
                         widget("factory") { JarvisFactoryMediumWidgetView(entry: sample) }
                         widget("notes") { JarvisUpcomingWidgetView(entry: sample, family: .systemMedium) }
                     }
-                    .padding(.bottom, 16)
+                    .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.large)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
             .navigationTitle("Synthetic widget samples")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -60,7 +60,7 @@ struct JarvisWidgetLayoutGallery: View {
         _ identifier: String, size: CGSize = CGSize(width: 329, height: 155), @ViewBuilder content: () -> Content
     ) -> some View {
         content()
-            .padding(16) // Identical to Jarvis*MediumWidget's existing configuration inset.
+            .padding(JarvisSwiftUITheme.baseline.spacing.large) // Identical to Jarvis*MediumWidget's existing configuration inset.
             .frame(width: size.width, height: size.height)
             .background(Color(uiColor: .systemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 22))

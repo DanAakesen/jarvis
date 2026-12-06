@@ -187,7 +187,7 @@ struct JarvisInsightsBadge: View {
         .font(.caption.weight(.medium))
         .foregroundStyle(tint)
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
         .background(tint.opacity(0.14), in: Capsule())
         .accessibilityElement(children: .combine)
     }

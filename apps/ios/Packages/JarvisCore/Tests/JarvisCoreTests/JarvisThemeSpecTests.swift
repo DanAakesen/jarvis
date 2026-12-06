@@ -45,6 +45,8 @@ final class JarvisThemeSpecTests: XCTestCase {
 
         let largeRadius = JarvisResolvedTheme(spec: spec, profile: .init(radius: 80, motionScale: .nan))
         XCTAssertEqual(largeRadius.radius.surface, 24)
+        XCTAssertEqual(largeRadius.radius.card, 16)
+        XCTAssertEqual(JarvisResolvedTheme(profile: .init(radius: 12)).radius.card, 8)
         XCTAssertEqual(largeRadius.motion.standard, 0.3)
         XCTAssertEqual(JarvisThemeSpec.RGB(red: .infinity, green: -0.5, blue: 2), .init(red: 0, green: 0, blue: 1))
     }

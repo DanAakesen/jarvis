@@ -5,6 +5,8 @@ import SwiftUI
 public struct JarvisSwiftUITheme {
     public struct Spacing {
         public let xSmall: CGFloat
+        public let xxSmall: CGFloat
+        public let compact: CGFloat
         public let small: CGFloat
         public let medium: CGFloat
         public let large: CGFloat
@@ -15,6 +17,7 @@ public struct JarvisSwiftUITheme {
     }
 
     public struct Radius {
+        public let tiny: CGFloat
         public let control: CGFloat
         public let card: CGFloat
         public let surface: CGFloat
@@ -72,13 +75,18 @@ public struct JarvisSwiftUITheme {
 
     public static let baseline = JarvisSwiftUITheme(spec: .baseline)
 
-    public init(spec: JarvisThemeSpec = .baseline) {
+    public init(spec: JarvisThemeSpec = .baseline, profile: JarvisThemeProfile = .init()) {
+        self.init(resolved: JarvisResolvedTheme(spec: spec, profile: profile))
+    }
+
+    public init(resolved spec: JarvisResolvedTheme) {
         spacing = .init(
-            xSmall: CGFloat(spec.spacing.xSmall), small: CGFloat(spec.spacing.small), medium: CGFloat(spec.spacing.medium),
+            xSmall: CGFloat(spec.spacing.xSmall), xxSmall: CGFloat(spec.spacing.xxSmall), compact: CGFloat(spec.spacing.compact),
+            small: CGFloat(spec.spacing.small), medium: CGFloat(spec.spacing.medium),
             large: CGFloat(spec.spacing.large), xLarge: CGFloat(spec.spacing.xLarge), xxLarge: CGFloat(spec.spacing.xxLarge),
             xxxLarge: CGFloat(spec.spacing.xxxLarge), listRowVertical: CGFloat(spec.spacing.listRowVertical)
         )
-        radius = .init(control: CGFloat(spec.radius.control), card: CGFloat(spec.radius.card),
+        radius = .init(tiny: CGFloat(spec.radius.tiny), control: CGFloat(spec.radius.control), card: CGFloat(spec.radius.card),
                        surface: CGFloat(spec.radius.surface), pill: CGFloat(spec.radius.pill))
         size = .init(touchTarget: CGFloat(spec.size.touchTarget), icon: CGFloat(spec.size.icon),
                      statMinimumWidth: CGFloat(spec.size.statMinimumWidth),
@@ -103,5 +111,20 @@ public struct JarvisSwiftUITheme {
 
 private extension JarvisThemeSpec.RGB {
     var color: Color { Color(red: red, green: green, blue: blue) }
+}
+
+private struct JarvisThemeProfileKey: EnvironmentKey {
+    static let defaultValue = JarvisThemeProfile()
+}
+
+public extension EnvironmentValues {
+    var jarvisThemeProfile: JarvisThemeProfile {
+        get { self[JarvisThemeProfileKey.self] }
+        set { self[JarvisThemeProfileKey.self] = newValue }
+    }
+
+    var jarvisTheme: JarvisSwiftUITheme {
+        JarvisSwiftUITheme(profile: jarvisThemeProfile)
+    }
 }
 #endif

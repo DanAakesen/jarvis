@@ -297,7 +297,7 @@ struct JarvisFactoryTaskDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 10)
+        .padding(.top, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
         .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: 1) }
         .accessibilityIdentifier("factory.progressDetail.\(stage.id)")
     }

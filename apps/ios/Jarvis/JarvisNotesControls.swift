@@ -75,7 +75,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                     .font(.body.weight(.medium))
                     .foregroundStyle(Color.primary.opacity(isCancelDisabled ? 0.4 : 1))
                     .lineLimit(1)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.medium)
                     .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
                     .contentShape(Rectangle())
             }
@@ -98,7 +98,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.medium)
                 .frame(minWidth: JarvisDesignTokens.chatMinimumTapTarget, minHeight: JarvisDesignTokens.chatMinimumTapTarget)
                 .contentShape(Rectangle())
             }
@@ -108,10 +108,10 @@ struct JarvisEditorAccessory<Tools: View>: View {
             .accessibilityHint(saveHint)
             .accessibilityIdentifier("editor.save")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.small)
         .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
         .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-        .padding(.vertical, 6)
+        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.compact)
     }
 }
 
