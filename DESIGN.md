@@ -18,7 +18,7 @@ The Chat bubble uses the resolved surface radius for its glass, outline and soli
 
 Shared tiles resolve their surface radius once through the glass renderer so their visible corners match their interaction shape.
 
-Sheets with default sizing share the background through `jarvisSheetChrome()`. Pass explicit detents for full, medium and fit-to-content variants and keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action.
+Sheets with default sizing share the background through `jarvisSheetChrome()`. Pass explicit detents for full, medium and fit-to-content variants and keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action. Notes uses the same state recipe with its existing body-sized secondary copy, 28 pt icon, spacing, padding and retry button.
 
 ## One living neural background
 

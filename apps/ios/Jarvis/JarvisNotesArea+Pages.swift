@@ -513,22 +513,21 @@ extension JarvisNotesArea {
     // MARK: Shared states
 
     func stateView(icon: String, title: String, retry: (() -> Void)?) -> some View {
-        VStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
-            Image(systemName: icon)
-                .font(.system(size: JarvisNotesPageMetrics.notesEmptyIconSize))
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .accessibilityHidden(true)
-            Text(title)
-                .font(.body)
-                .foregroundStyle(JarvisTextTone.secondary.style)
-                .multilineTextAlignment(.center)
-            if let retry {
-                JarvisLabelledButton(title: copy.retry, identifier: "notes.retry", isEmphasised: true, action: retry)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(JarvisDesignTokens.notesHorizontalInset)
-        .accessibilityElement(children: .contain)
+        JarvisStateView(
+            title: title,
+            systemImage: icon,
+            fillsAvailableHeight: true,
+            identifier: "notes.state",
+            action: retry.map {
+                AnyView(JarvisLabelledButton(title: copy.retry, identifier: "notes.retry", isEmphasised: true, action: $0))
+            },
+            spacing: JarvisDesignTokens.notesSectionSpacing,
+            contentPadding: JarvisDesignTokens.notesHorizontalInset,
+            titleFont: .body,
+            titleColor: .secondary,
+            systemImageFont: .system(size: JarvisNotesPageMetrics.notesEmptyIconSize),
+            systemImageColor: .secondary
+        )
     }
 }
 
