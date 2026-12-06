@@ -82,7 +82,8 @@ final class ChatDictation: ObservableObject {
 
     func stop() {
         session = UUID()
-        if isListening { audio.stop() }
+        // A failed startup can own an active session before isListening is set.
+        audio.stop()
         task?.cancel()
         task = nil
         deadline?.cancel()

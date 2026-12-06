@@ -176,22 +176,21 @@ final class VoiceAudioEngine: @unchecked Sendable {
             guard let data = self.convert(buffer) else { return }
             self.lock.lock()
             let continuation = self.captureContinuation
-            let tolerate = self.activeTolerateDrops
             #if os(watchOS)
+            let finishOnDrop = !self.activeTolerateDrops
             if continuation != nil, !data.isEmpty { self.pcmBufferCount += 1 }
+            #else
+            // Dictation needs a complete recording. A live call can keep streaming after a dropped buffer.
+            let finishOnDrop = self.activeMode == .measurement && !self.activeTolerateDrops
             #endif
             self.lock.unlock()
-            #if os(watchOS)
             if let result = continuation?.yield(data), case .dropped = result {
                 self.lock.lock()
                 self.captureDropped = true
                 self.captureDropCount += 1
                 self.lock.unlock()
-                if !tolerate { continuation?.finish() }
+                if finishOnDrop { continuation?.finish() }
             }
-            #else
-            continuation?.yield(data)
-            #endif
         }
         hasCaptureTap = true
         engine.prepare()
