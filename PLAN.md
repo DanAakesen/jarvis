@@ -92,7 +92,7 @@ This table tracks open GitHub issues. Device checks for previously closed issues
 | Issue | What remains |
 | --- | --- |
 | [#2181](https://github.com/DanAakesen/jarvis/issues/2181) — shared iOS theme and components | Complete the remaining token, role, list/form and loading migrations. Compare Appearance extremes across screens and verify on iPhone and Watch. |
-| [#2182](https://github.com/DanAakesen/jarvis/issues/2182) — personal and proactive Jarvis | Run owner acceptance in Chat and Voice and verify routine delivery. The synced path index is live. The curated Vault map is part of daily reflection; first note creation and context delivery still need ordinary-run verification. Post-acceptance legacy cleanup also remains open. The related issues cover [Soul](https://github.com/DanAakesen/jarvis/issues/2183), [About me and recall](https://github.com/DanAakesen/jarvis/issues/2184), and [proactive delivery](https://github.com/DanAakesen/jarvis/issues/2185). |
+| [#2182](https://github.com/DanAakesen/jarvis/issues/2182) — personal and proactive Jarvis | The 6 December 07:00 Copenhagen routine saved one Chat message and APNs accepted its push. Device receipt and owner acceptance in Voice remain open. The synced path index is live. The curated Vault map is part of daily reflection; first note creation and context delivery still need ordinary-run verification. Post-acceptance legacy cleanup also remains open. The related issues cover [Soul](https://github.com/DanAakesen/jarvis/issues/2183), [About me and recall](https://github.com/DanAakesen/jarvis/issues/2184), and [proactive delivery](https://github.com/DanAakesen/jarvis/issues/2185). |
 
 ## Phase task tracking
 
