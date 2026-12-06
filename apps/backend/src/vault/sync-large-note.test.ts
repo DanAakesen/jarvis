@@ -52,6 +52,8 @@ describe('vault index synchronization', () => {
     expect(prompt).toContain(JSON.stringify({ source: 'notes', ref: queued.id, identity: event.identity,
       label: event.summary, observedAt: now.toISOString(), verifiedAt: now.toISOString() }));
     expect(prompt).toContain('Prefer a direct train.');
+    expect(prompt).toContain('current first-party documentation');
+    expect(prompt).toContain('Lead with the result of that work');
     expect(formatWake({ ...wake, morningCheckIn: true })).toContain('Include it in the single morning update.');
   });
   it('records each changed note and verifies the Jarvis write against its signed push commit', async () => {
