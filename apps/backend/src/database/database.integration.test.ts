@@ -60,6 +60,53 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('migrates existing scalar profile settings and only fills an empty About me', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const transaction = new sql.Transaction(pool);
+    const applyFile = async (name: string) => transaction.request().batch(await readFile(new URL(name, migrations), 'utf8'));
+    const soul = 'Svar på dansk.\nUse "quotes" and \\ as written. ' + '🧭'.repeat(2200);
+    const aboutMe = 'My existing profile.\nKeep this wording.';
+    const guidance = 'Keep calendar updates brief.\nUse "today" when appropriate.';
+
+    await transaction.begin();
+    try {
+      for (const name of ['0001_core_tables.sql', '0054_proactive_push.sql', '0055_proactive_foundation.sql']) {
+        await applyFile(name);
+      }
+      await transaction.request()
+        .input('soul', sql.NVarChar(sql.MAX), JSON.stringify(soul))
+        .input('aboutMe', sql.NVarChar(sql.MAX), JSON.stringify(aboutMe))
+        .input('guidance', sql.NVarChar(1000), guidance)
+        .input('owner', sql.UniqueIdentifier, randomUUID())
+        .query(`INSERT dbo.settings (scope, [key], value) VALUES
+          (N'global', N'identity.description', @soul), (N'global', N'profile.about_me', @aboutMe);
+          INSERT dbo.proactive_settings (owner_object_id, sources_json, news_feeds_json, guidance)
+          VALUES (@owner, N'{}', N'[]', @guidance);`);
+
+      await applyFile('0119_profile_history.sql');
+      await applyFile('0121_proactive_guidance_profile.sql');
+      const readHistory = () => transaction.request().query('SELECT field, revision, content FROM dbo.profile_history ORDER BY field, revision');
+      expect((await readHistory()).recordset).toEqual([
+        { field: 'about_me', revision: 1, content: aboutMe },
+        { field: 'soul', revision: 1, content: soul },
+      ]);
+
+      await transaction.request().query(`UPDATE dbo.settings SET value=N'""'
+        WHERE scope=N'global' AND [key]=N'profile.about_me';`);
+      await applyFile('0121_proactive_guidance_profile.sql');
+      expect((await readHistory()).recordset).toEqual([
+        { field: 'about_me', revision: 1, content: aboutMe },
+        { field: 'about_me', revision: 2, content: guidance },
+        { field: 'soul', revision: 1, content: soul },
+      ]);
+      const saved = await transaction.request().query<{ value: string }>(`SELECT value FROM dbo.settings
+        WHERE scope=N'global' AND [key]=N'profile.about_me';`);
+      expect(JSON.parse(saved.recordset[0]!.value)).toBe(guidance);
+    } finally {
+      await transaction.rollback();
+    }
+  });
+
   it('saves, reloads, pauses and removes X settings through the owner API using the production SQL constraints', async () => {
     const migrations = new URL('../../../../db/migrations/', import.meta.url);
     const core = '0001_core_tables.sql';

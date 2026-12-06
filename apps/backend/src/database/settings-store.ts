@@ -95,7 +95,7 @@ export function createSettingsStore(pool: sql.ConnectionPool): SettingsStore {
               await transaction.request()
                 .input('field', sql.NVarChar(24), profileField)
                 .input('revision', sql.Int, next.recordset[0]!.revision)
-                .input('content', sql.NVarChar(3000), after)
+                .input('content', sql.NVarChar(sql.MAX), after)
                 .input('changedBy', sql.NVarChar(24), profileChange.changedBy)
                 .input('source', sql.BigInt, primarySource ? BigInt(primarySource) : null)
                 .query(`INSERT dbo.profile_history (field, revision, content, changed_by, source_message_id)
