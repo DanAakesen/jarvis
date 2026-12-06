@@ -163,6 +163,12 @@ jobs:
             com.danaakesen.jarvis --component-gallery
           sleep 3; shot orb-gallery-3s
           sleep 2.7; shot orb-gallery-5s
+          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
+            com.danaakesen.jarvis --component-gallery --theme-profile=compact
+          sleep 3; shot orb-gallery-compact
+          xcrun simctl launch --terminate-running-process "$PHONE_ID" \
+            com.danaakesen.jarvis --component-gallery --theme-profile=spacious
+          sleep 3; shot orb-gallery-spacious
 
       - name: Capture Home widget layouts
         if: ${{ !cancelled() }}

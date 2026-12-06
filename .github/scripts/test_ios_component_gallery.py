@@ -35,6 +35,8 @@ class ComponentGalleryTests(unittest.TestCase):
         ):
             with self.subTest(identifier=identifier):
                 self.assertIn(identifier, source)
+        self.assertIn("--theme-profile=compact", source)
+        self.assertIn("--theme-profile=spacious", source)
 
 
 if __name__ == "__main__":

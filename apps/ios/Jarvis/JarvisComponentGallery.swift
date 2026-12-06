@@ -15,10 +15,18 @@ struct JarvisComponentGallery: View {
     @State private var galleryShowsAll = false
     @State private var gallerySetting = true
     @State private var galleryDisclosureExpanded = false
-    @State private var themeProfile = JarvisThemeProfile()
+    @State private var themeProfile = JarvisComponentGallery.launchThemeProfile
     #if targetEnvironment(simulator)
     @State private var showingWidgets = false
     #endif
+
+    private static var launchThemeProfile: JarvisThemeProfile {
+        switch ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--theme-profile=") }) {
+        case "--theme-profile=compact": .init(density: .compact, radius: 0, motionScale: 0)
+        case "--theme-profile=spacious": .init(density: .spacious, radius: 24, motionScale: 2)
+        default: .init()
+        }
+    }
 
     var body: some View {
         NavigationStack {
