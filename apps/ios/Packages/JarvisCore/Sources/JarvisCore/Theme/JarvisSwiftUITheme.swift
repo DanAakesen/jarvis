@@ -2,8 +2,8 @@
 import SwiftUI
 
 /// SwiftUI-facing values derived from the platform-independent specification.
-public struct JarvisSwiftUITheme {
-    public struct Spacing {
+public struct JarvisSwiftUITheme: Sendable {
+    public struct Spacing: Sendable {
         public let xSmall: CGFloat
         public let xxSmall: CGFloat
         public let compact: CGFloat
@@ -17,7 +17,7 @@ public struct JarvisSwiftUITheme {
         public let watchCardInset: CGFloat
     }
 
-    public struct Radius {
+    public struct Radius: Sendable {
         public let tiny: CGFloat
         public let control: CGFloat
         public let card: CGFloat
@@ -25,7 +25,7 @@ public struct JarvisSwiftUITheme {
         public let pill: CGFloat
     }
 
-    public struct Size {
+    public struct Size: Sendable {
         public let touchTarget: CGFloat
         public let icon: CGFloat
         public let statMinimumWidth: CGFloat
@@ -34,7 +34,7 @@ public struct JarvisSwiftUITheme {
         public let compactChartHeight: CGFloat
     }
 
-    public struct Typography {
+    public struct Typography: Sendable {
         public let caption: CGFloat
         public let small: CGFloat
         public let body: CGFloat
@@ -44,14 +44,14 @@ public struct JarvisSwiftUITheme {
         public let title: CGFloat
     }
 
-    public struct Motion {
+    public struct Motion: Sendable {
         public let short: TimeInterval
         public let standard: TimeInterval
         public let long: TimeInterval
         public let scale: Double
     }
 
-    public struct Material {
+    public struct Material: Sendable {
         public let darkFillOpacity: Double
         public let lightFillOpacity: Double
         public let darkSolidFallback: Color
@@ -59,7 +59,7 @@ public struct JarvisSwiftUITheme {
         public let watchSolidFallback: Color
     }
 
-    public struct Colors {
+    public struct Colors: Sendable {
         public let pageDark: Color
         public let pageLight: Color
         public let primaryAccentDark: Color
@@ -76,7 +76,7 @@ public struct JarvisSwiftUITheme {
     public let material: Material
     public let colors: Colors
 
-    public static var baseline: JarvisSwiftUITheme { JarvisSwiftUITheme(spec: .baseline) }
+    public static let baseline = JarvisSwiftUITheme(spec: .baseline)
 
     public init(spec: JarvisThemeSpec = .baseline, profile: JarvisThemeProfile = .init()) {
         self.init(resolved: JarvisResolvedTheme(spec: spec, profile: profile))
@@ -163,17 +163,31 @@ private extension JarvisThemeSpec.RGB {
 }
 
 private struct JarvisThemeProfileKey: EnvironmentKey {
-    static let defaultValue = JarvisThemeProfile()
+    struct Value: Sendable, Equatable {
+        let profile: JarvisThemeProfile
+        let theme: JarvisSwiftUITheme
+
+        init(profile: JarvisThemeProfile) {
+            self.profile = profile
+            theme = profile == JarvisThemeProfile() ? .baseline : JarvisSwiftUITheme(profile: profile)
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.profile == rhs.profile
+        }
+    }
+
+    static let defaultValue = Value(profile: JarvisThemeProfile())
 }
 
 public extension EnvironmentValues {
     var jarvisThemeProfile: JarvisThemeProfile {
-        get { self[JarvisThemeProfileKey.self] }
-        set { self[JarvisThemeProfileKey.self] = newValue }
+        get { self[JarvisThemeProfileKey.self].profile }
+        set { self[JarvisThemeProfileKey.self] = .init(profile: newValue) }
     }
 
     var jarvisTheme: JarvisSwiftUITheme {
-        JarvisSwiftUITheme(profile: jarvisThemeProfile)
+        self[JarvisThemeProfileKey.self].theme
     }
 }
 

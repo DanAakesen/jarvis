@@ -51,7 +51,6 @@ enum JarvisDesignTokens {
     static let sidebarEdgeGestureWidth: CGFloat = 20
     static let sidebarPressedOpacity: CGFloat = 0.58
     static let chatMessageSpacing: CGFloat = 8
-    static let chatMessageDetailSpacing: CGFloat = 6
     static let chatMessageMaximumWidth: CGFloat = 360
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerTextInset: CGFloat = 14
