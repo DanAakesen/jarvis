@@ -76,7 +76,7 @@ public struct JarvisSwiftUITheme {
     public let material: Material
     public let colors: Colors
 
-    public static let baseline = JarvisSwiftUITheme(spec: .baseline)
+    public static var baseline: JarvisSwiftUITheme { JarvisSwiftUITheme(spec: .baseline) }
 
     public init(spec: JarvisThemeSpec = .baseline, profile: JarvisThemeProfile = .init()) {
         self.init(resolved: JarvisResolvedTheme(spec: spec, profile: profile))
