@@ -46,18 +46,13 @@ enum JarvisDesignTokens {
     static let rowSpacing: CGFloat = 12
     static let compactSpacing: CGFloat = 4
     static let iconLabelSpacing: CGFloat = 6
-    static let timelineMarkerTopInset: CGFloat = 7
     static let surfaceCornerRadius: CGFloat = 16
     static let listRowVerticalInset: CGFloat = 12
     static let emptyStateHeight: CGFloat = 180
     static let searchDebounceMilliseconds: Int64 = 250
     static let openedFeedbackMilliseconds: Int64 = 1_600
     static let filterAnimationDuration: Double = 0.18
-    static let chartHeight: CGFloat = 220
     static let chartAreaOpacity: Double = 0.16
-    static let chartMinimumPointSpacing: CGFloat = 40
-    static let chartMaximumWidth: CGFloat = 1_200
-    static let timelineMarkerSize: CGFloat = 8
     static var chartSeriesColors: [Color] { [primaryAccent, secondaryAccent, .green, .pink, .purple] }
     static let iconSize: CGFloat = 20
     static let sidebarWidthFraction: CGFloat = 0.74
@@ -68,13 +63,10 @@ enum JarvisDesignTokens {
     static let chatHorizontalInset: CGFloat = 16
     static let chatVerticalInset: CGFloat = 12
     static let chatMessageSpacing: CGFloat = 8
-    static let chatBubbleVerticalInset: CGFloat = 4
     static let chatMessageDetailSpacing: CGFloat = 6
     static let chatMessageMaximumWidth: CGFloat = 360
-    static let chatComposerPhotoSize: CGFloat = 76
     static let photoRemoveDiameter: CGFloat = 20
     static let photoRemoveGlyphSize: CGFloat = 10
-    static let chatMessagePhotoSize: CGFloat = 220
     /// The one corner radius for floating surfaces: Now bar, composer, bubbles, panels, tiles and sheets of glass.
     static let surfaceRadius: CGFloat = 24
     static let chatBubbleRadius: CGFloat = surfaceRadius
@@ -84,8 +76,6 @@ enum JarvisDesignTokens {
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerIconSize: CGFloat = 20
     static let chatComposerTextInset: CGFloat = 14
-    static let chatVideoTileWidth: CGFloat = 156
-    static let chatVideoTileHeight: CGFloat = 208
     static let chatVideoTileRadius: CGFloat = surfaceRadius
     /// How far the composer rim's pulse travels outwards before it fades.
     static let rimRippleReach: CGFloat = 7
@@ -94,13 +84,11 @@ enum JarvisDesignTokens {
     static let iconButtonDiameter: CGFloat = 48
     static let iconButtonGlyphSize: CGFloat = 20
     static let chatSheetCornerRadius: CGFloat = 28
-    static let chatSheetRowSpacing: CGFloat = 16
     static let chatVisualPreviewMaxHeight: CGFloat = 280
     static let chatGlassInset: CGFloat = 12
     static let chatGlassOpacity: CGFloat = 0.16
     static let chatMessageAnimationDuration: Double = 0.18
     static let chatComposerMaximumLines = 5
-    static let chatPhotoCompressionQuality: CGFloat = 0.88
     static let voiceOrbStrokeWidth: CGFloat = 1.5
     /// Floating glass buttons share the chat header button size everywhere.
     static let voiceControlDiameter: CGFloat = chatMinimumTapTarget
@@ -148,23 +136,14 @@ enum JarvisDesignTokens {
     static let selectionPressScaleY: CGFloat = 0.94
     static let selectionResponseDuration: TimeInterval = 0.28
     static let selectionBounce: Double = 0.18
-    static let notesEmptyIconSize: CGFloat = 28
-    static let notesSearchSnippetLineLimit = 2
     static let settingsSectionSpacing = notesSectionSpacing
     static let settingsRowMinimumHeight = notesRowMinimumHeight
     static let settingsIconSize = notesIconSize
     static var settingsAccent: Color { primaryAccent }
-    static let healthHorizontalInset: CGFloat = 16
     static let healthSectionSpacing: CGFloat = 16
     static let healthRowSpacing: CGFloat = 12
     static let healthControlHeight: CGFloat = 44
     static let healthChartHeight: CGFloat = 100
-    static let healthLegendDotSize: CGFloat = 8
-    static let healthDonutInnerRatio: CGFloat = 0.78
-    static let healthHeroRingSize: CGFloat = 96
-    static let healthBarRadius: CGFloat = 4
-    static let healthMenuSpacing: CGFloat = 6
-    static let healthChartLineWidth: CGFloat = 2
     static let healthTargetLineWidth: CGFloat = 1
     static let healthTargetLineDash: [CGFloat] = [4, 3]
     static var healthAccent: Color { primaryAccent }
@@ -172,9 +151,7 @@ enum JarvisDesignTokens {
     static let factoryHorizontalInset: CGFloat = 16
     static let factorySectionSpacing: CGFloat = 12
     static let factoryControlHeight: CGFloat = 44
-    static let factoryIconSize: CGFloat = 18
     static let factoryRowSpacing: CGFloat = 8
-    static let factoryStateIconSize: CGFloat = 28
     static let factoryMultilineMinimumLines = 4
     static let factoryMultilineMaximumLines = 10
     static let gateOrbSize: CGFloat = 250

@@ -6,6 +6,15 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
+private enum JarvisChatScreenMetrics {
+    static let chatBubbleVerticalInset: CGFloat = 4
+    static let chatComposerPhotoSize: CGFloat = 76
+    static let chatMessagePhotoSize: CGFloat = 220
+    static let chatVideoTileWidth: CGFloat = 156
+    static let chatVideoTileHeight: CGFloat = 208
+    static let chatPhotoCompressionQuality: CGFloat = 0.88
+}
+
 /// One area for approvals, background work and notifications.
 enum ActivitySheetKind: String, Identifiable {
     case activity
@@ -547,7 +556,7 @@ struct JarvisChatScreen: View {
                     ForEach(images, id: \.id) { attachment in
                         JarvisChatPhotoPreview(
                             name: attachment.name,
-                            size: JarvisDesignTokens.chatMessagePhotoSize,
+                            size: JarvisChatScreenMetrics.chatMessagePhotoSize,
                             language: appLanguage,
                             loadData: {
                                 if let preview = row.message.previewData[attachment.id] { return preview }
@@ -668,7 +677,7 @@ struct JarvisChatScreen: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-        .padding(.vertical, JarvisDesignTokens.chatBubbleVerticalInset)
+        .padding(.vertical, JarvisChatScreenMetrics.chatBubbleVerticalInset)
     }
 
     private func messageText(_ text: String, role: ConversationRole, messageID: String, onTap: (() -> Void)?) -> some View {
@@ -782,7 +791,7 @@ struct JarvisChatScreen: View {
                         if attachment.contentType.hasPrefix("image/") {
                             JarvisChatPhotoPreview(
                                 name: attachment.name,
-                                size: JarvisDesignTokens.chatComposerPhotoSize,
+                                size: JarvisChatScreenMetrics.chatComposerPhotoSize,
                                 language: appLanguage,
                                 localData: attachment.data
                             )
@@ -904,8 +913,8 @@ struct JarvisChatScreen: View {
                 .frame(maxWidth: .infinity)
             }
             .frame(
-                width: JarvisDesignTokens.chatVideoTileWidth,
-                height: JarvisDesignTokens.chatVideoTileHeight
+                width: JarvisChatScreenMetrics.chatVideoTileWidth,
+                height: JarvisChatScreenMetrics.chatVideoTileHeight
             )
             .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.chatVideoTileRadius, style: .continuous))
             .padding(.trailing, JarvisDesignTokens.chatHorizontalInset)
@@ -1255,7 +1264,7 @@ struct JarvisChatScreen: View {
             do {
                 guard let data = try await item.loadTransferable(type: Data.self),
                       let image = UIImage(data: data),
-                      let jpeg = image.jpegData(compressionQuality: JarvisDesignTokens.chatPhotoCompressionQuality) else {
+                      let jpeg = image.jpegData(compressionQuality: JarvisChatScreenMetrics.chatPhotoCompressionQuality) else {
                     model.actionError = "Jarvis could not read this photo."
                     return
                 }

@@ -3,6 +3,10 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthChartMetrics {
+    static let healthChartLineWidth: CGFloat = 2
+}
+
 /// Show the recorded dates and preserve their relative spacing.
 struct JarvisHealthBodyChart: View {
     let metric: JarvisHealthMetricSeries
@@ -125,7 +129,7 @@ struct JarvisBodyTrendPlot: View {
                 if trend.readings.count > 1 {
                     LineMark(x: .value(copy.text(.date), point.date), y: .value(title, point.value))
                         .interpolationMethod(.linear)
-                        .lineStyle(StrokeStyle(lineWidth: JarvisDesignTokens.healthChartLineWidth,
+                        .lineStyle(StrokeStyle(lineWidth: JarvisHealthChartMetrics.healthChartLineWidth,
                                                lineCap: .round, lineJoin: .round))
                         .foregroundStyle(JarvisDesignTokens.healthAccent)
                 }

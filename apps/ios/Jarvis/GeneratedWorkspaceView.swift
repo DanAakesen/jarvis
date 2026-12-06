@@ -2,6 +2,14 @@ import JarvisCore
 import Charts
 import SwiftUI
 
+private enum GeneratedWorkspaceMetrics {
+    static let timelineMarkerTopInset: CGFloat = 7
+    static let chartHeight: CGFloat = 220
+    static let chartMinimumPointSpacing: CGFloat = 40
+    static let chartMaximumWidth: CGFloat = 1_200
+    static let timelineMarkerSize: CGFloat = 8
+}
+
 struct GeneratedWorkspaceSheet: View {
     let presented: PresentedWorkspaceView
     let runtime: WorkspaceRuntime
@@ -317,9 +325,9 @@ private struct TimelineRenderer: View {
             ForEach(Array(data.events.enumerated()), id: \.offset) { _, event in
                 HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
                     JarvisIcon(.circleFill)
-                        .font(.system(size: JarvisDesignTokens.timelineMarkerSize))
+                        .font(.system(size: GeneratedWorkspaceMetrics.timelineMarkerSize))
                         .foregroundStyle(Color.accentColor)
-                        .padding(.top, JarvisDesignTokens.timelineMarkerTopInset)
+                        .padding(.top, GeneratedWorkspaceMetrics.timelineMarkerTopInset)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
                         if let at = event.at ?? event.label {
@@ -359,8 +367,8 @@ private struct ChartRenderer: View {
                         let width = max(
                             geometry.size.width,
                             min(
-                                CGFloat(chartPoints.count) * JarvisDesignTokens.chartMinimumPointSpacing,
-                                JarvisDesignTokens.chartMaximumWidth
+                                CGFloat(chartPoints.count) * GeneratedWorkspaceMetrics.chartMinimumPointSpacing,
+                                GeneratedWorkspaceMetrics.chartMaximumWidth
                             )
                         )
                         if fitsVoiceWindow {
@@ -369,7 +377,7 @@ private struct ChartRenderer: View {
                             ScrollView(.horizontal) { chart(width: width) }
                         }
                     }
-                    .frame(height: JarvisDesignTokens.chartHeight)
+                    .frame(height: GeneratedWorkspaceMetrics.chartHeight)
 
                     DisclosureGroup(text(.showValues)) {
                         VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
@@ -444,7 +452,7 @@ private struct ChartRenderer: View {
             }
         }
         .chartLegend(position: .bottom, alignment: .leading)
-        .frame(width: width, height: JarvisDesignTokens.chartHeight)
+        .frame(width: width, height: GeneratedWorkspaceMetrics.chartHeight)
         .accessibilityLabel(chartSummary)
     }
 

@@ -1,6 +1,11 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisFactoryViewMetrics {
+    static let factoryIconSize: CGFloat = 18
+    static let factoryStateIconSize: CGFloat = 28
+}
+
 struct JarvisFactoryCopy {
     let language: JarvisAppLanguage
 
@@ -685,7 +690,7 @@ struct FactoryStateMessage: View {
     var body: some View {
         VStack(spacing: JarvisDesignTokens.factorySectionSpacing) {
             JarvisIcon(action == nil ? .tray : .exclamationmarkArrowCirclepath)
-                .font(.system(size: JarvisDesignTokens.factoryStateIconSize))
+                .font(.system(size: JarvisFactoryViewMetrics.factoryStateIconSize))
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             Text(title)
@@ -750,7 +755,7 @@ private struct JarvisFactoryBoardRow: View {
                     Image("GitHubMark")
                         .resizable()
                         .scaledToFit()
-                        .frame(width: JarvisDesignTokens.factoryIconSize, height: JarvisDesignTokens.factoryIconSize)
+                        .frame(width: JarvisFactoryViewMetrics.factoryIconSize, height: JarvisFactoryViewMetrics.factoryIconSize)
                         .frame(width: JarvisDesignTokens.factoryControlHeight, height: JarvisDesignTokens.factoryControlHeight)
                         .contentShape(Rectangle())
                 }

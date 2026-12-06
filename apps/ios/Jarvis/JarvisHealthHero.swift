@@ -3,6 +3,11 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthHeroMetrics {
+    static let healthBarRadius: CGFloat = 4
+    static let healthMenuSpacing: CGFloat = 6
+}
+
 struct JarvisManualMealSheet: View {
     @Environment(\.dismiss) private var dismiss
     let client: JarvisHealthClient
@@ -171,7 +176,7 @@ struct JarvisHealthBarChart: View {
                         Text("\(copy.text(.targetLabel)) \(format(target))")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(JarvisDesignTokens.healthAccent)
-                            .padding(.horizontal, JarvisDesignTokens.healthMenuSpacing + 2)
+                            .padding(.horizontal, JarvisHealthHeroMetrics.healthMenuSpacing + 2)
                             .jarvisPadding(.vertical, .xSmall)
                             .background(JarvisDesignTokens.healthAccent.opacity(0.15), in: Capsule())
                             .accessibilityLabel("\(copy.text(.targetLabel)) \(format(target)) \(unit)")
@@ -227,7 +232,7 @@ struct JarvisHealthBarChart: View {
                         x: .value(copy.text(.date), day.date),
                         y: .value(title, grown ? value : 0)
                     )
-                    .cornerRadius(JarvisDesignTokens.healthBarRadius)
+                    .cornerRadius(JarvisHealthHeroMetrics.healthBarRadius)
                     .foregroundStyle(
                         (selected == day.date ? JarvisDesignTokens.healthAccent : barColor).gradient
                     )

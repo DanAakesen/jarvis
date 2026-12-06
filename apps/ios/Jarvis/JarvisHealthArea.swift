@@ -3,6 +3,10 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthAreaMetrics {
+    static let healthHorizontalInset: CGFloat = 16
+}
+
 enum JarvisHealthFailure: Error, Equatable {
     case offline
     case denied
@@ -344,7 +348,7 @@ struct JarvisHealthArea: View {
                             freshnessLine(dashboard)
                         }
                     }
-                    .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
+                    .padding(.horizontal, JarvisHealthAreaMetrics.healthHorizontalInset)
                     .padding(.top, JarvisDesignTokens.healthSectionSpacing)
                     .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
                 }
@@ -370,7 +374,7 @@ struct JarvisHealthArea: View {
                     searchBar
                     plusMenu
                 }
-                .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
+                .padding(.horizontal, JarvisHealthAreaMetrics.healthHorizontalInset)
                 .padding(.vertical, JarvisDesignTokens.healthSectionSpacing)
             }
         }

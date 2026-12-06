@@ -2,6 +2,11 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisNotesPageMetrics {
+    static let notesEmptyIconSize: CGFloat = 28
+    static let notesSearchSnippetLineLimit = 2
+}
+
 /// The three browsing pages and the search results. Rows are direct lazy children so a large vault stays fast.
 extension JarvisNotesArea {
     @ViewBuilder
@@ -453,7 +458,7 @@ extension JarvisNotesArea {
                                         Text(node.title).font(.headline).foregroundStyle(JarvisTextTone.primary.style)
                                         Text(hit.snippet.isEmpty ? JarvisNoteTitle.location(path: node.path) : hit.snippet)
                                             .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
-                                            .lineLimit(JarvisDesignTokens.notesSearchSnippetLineLimit)
+                                            .lineLimit(JarvisNotesPageMetrics.notesSearchSnippetLineLimit)
                                     }
                                     Spacer(minLength: 0)
                                     JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
@@ -496,7 +501,7 @@ extension JarvisNotesArea {
     func stateView(icon: String, title: String, retry: (() -> Void)?) -> some View {
         VStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
             Image(systemName: icon)
-                .font(.system(size: JarvisDesignTokens.notesEmptyIconSize))
+                .font(.system(size: JarvisNotesPageMetrics.notesEmptyIconSize))
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             Text(title)

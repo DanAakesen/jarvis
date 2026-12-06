@@ -1,6 +1,10 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisActivitySheetMetrics {
+    static let chatSheetRowSpacing: CGFloat = 16
+}
+
 struct JarvisActivitySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -22,7 +26,7 @@ struct JarvisActivitySheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.chatSheetRowSpacing) {
+                VStack(alignment: .leading, spacing: JarvisActivitySheetMetrics.chatSheetRowSpacing) {
                     pageHead(model.nowFeed)
                     let presentation = model.backgroundPresentation
                     if model.nowFeed == nil {
