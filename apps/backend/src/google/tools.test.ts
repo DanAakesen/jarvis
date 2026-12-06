@@ -221,6 +221,18 @@ describe('recurring calendar events', () => {
     });
   });
 
+  it('adds recurrence to an all-day one-off without converting its date boundaries to timed values', async () => {
+    const allDay = {
+      id: 'all-day-one-off', summary: 'Holiday', etag: '"all-day-v1"',
+      start: { date: '2026-12-24' }, end: { date: '2026-12-25' },
+    };
+    const { call, calls } = tools({ events: [allDay] });
+    expect(await call('calendar_update_event', {
+      eventId: 'all-day-one-off', recurrence: ['RRULE:FREQ=YEARLY'],
+    })).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')?.body).toEqual({ recurrence: ['RRULE:FREQ=YEARLY'] });
+  });
+
   it('refuses invalid all-day ranges without attempting a provider write', async () => {
     const { call, calls } = tools();
     expect(await call('calendar_create_event', {
@@ -244,7 +256,7 @@ describe('recurring calendar events', () => {
 
   it('clears a master recurrence with an empty array while preserving other fields', async () => {
     const { call, calls } = tools({ events: [master] });
-    expect(await call('calendar_update_event', { eventId: 'weekly-master', recurrence: [] }))
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', scope: 'series', recurrence: [] }))
       .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
     expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
       ifMatch: '"master-v7"', body: { recurrence: [] },
@@ -259,7 +271,7 @@ describe('recurring calendar events', () => {
       'EXRULE:FREQ=DAILY;COUNT=1',
     ];
     const { call, calls } = tools({ events: [master] });
-    expect(await call('calendar_update_event', { eventId: 'weekly-master', recurrence: rules }))
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', scope: 'series', recurrence: rules }))
       .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
     expect(calls.find(item => item.method === 'PATCH')?.body).toMatchObject({ recurrence: rules });
   });
@@ -292,6 +304,39 @@ describe('recurring calendar events', () => {
     expect(calls.filter(item => item.method === 'DELETE').at(-1)).toMatchObject({
       path: '/calendars/primary/events/weekly-master', ifMatch: '"master-v7"',
     });
+  });
+
+  it.each([
+    ['update', 'calendar_update_event', { eventId: 'weekly-master', title: 'Rename' }],
+    ['move', 'calendar_move_event', { eventId: 'weekly-master', startDateTime: '2026-11-24T11:00:00+01:00', endDateTime: '2026-11-24T12:00:00+01:00' }],
+    ['delete', 'calendar_delete_event', { eventId: 'weekly-master' }],
+    ['explicit instance scope', 'calendar_delete_event', { eventId: 'weekly-master', scope: 'instance' }],
+  ])('refuses a master ID for a one-occurrence %s without series scope', async (_label, tool, input) => {
+    const { call, calls } = tools({ events: [master] });
+    expect(await call(tool, input)).toMatchObject({
+      outcome: 'refused', result: { refused: expect.stringContaining('This ID is the whole recurring series') },
+    });
+    expect(writes(calls)).toEqual([]);
+  });
+
+  it('accepts explicit series scope when the supplied ID is already the master', async () => {
+    const { call, calls } = tools({ events: [master] });
+    expect(await call('calendar_update_event', { eventId: 'weekly-master', scope: 'series', title: 'Language lesson' }))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/weekly-master', ifMatch: '"master-v7"',
+    });
+  });
+
+  it.each([
+    ['update', 'calendar_update_event', { eventId: 'weekly-instance', scope: 'series', startDateTime: '2026-11-30T11:00:00+01:00', endDateTime: '2026-11-30T12:00:00+01:00' }],
+    ['move', 'calendar_move_event', { eventId: 'weekly-instance', scope: 'series', startDateTime: '2026-11-30T11:00:00+01:00', endDateTime: '2026-11-30T12:00:00+01:00' }],
+  ])('refuses to anchor a whole-series time change on a later occurrence (%s)', async (_label, tool, input) => {
+    const { call, calls } = tools({ events: [master, occurrence] });
+    expect(await call(tool, input)).toMatchObject({
+      outcome: 'refused', result: { refused: expect.stringContaining('must start from its master ID weekly-master') },
+    });
+    expect(writes(calls)).toEqual([]);
   });
 
   it('returns recurrence metadata for an exact occurrence detail read', async () => {

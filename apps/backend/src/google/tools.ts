@@ -294,14 +294,17 @@ async function calendarTarget(
   eventId: string,
   scope: 'instance' | 'series' | undefined,
   signal: AbortSignal,
-): Promise<{ id: string; event: Record<string, unknown> }> {
+): Promise<{ id: string; event: Record<string, unknown>; selectedWasOccurrence: boolean }> {
   const get = async (id: string) => requiredEvent(await google.request(
     'calendar', `/calendars/primary/events/${encodeURIComponent(id)}`, { signal },
   ));
   const selected = await get(eventId);
-  if (scope !== 'series' || typeof selected.recurringEventId !== 'string') return { id: eventId, event: selected };
+  if (Array.isArray(selected.recurrence) && selected.recurrence.length > 0 && scope !== 'series') {
+    throw new ToolRefusal('This ID is the whole recurring series. Use scope="series" to change or delete every occurrence, or use an exact occurrence ID with scope="instance".');
+  }
+  if (scope !== 'series' || typeof selected.recurringEventId !== 'string') return { id: eventId, event: selected, selectedWasOccurrence: false };
   const masterId = selected.recurringEventId;
-  return { id: masterId, event: await get(masterId) };
+  return { id: masterId, event: await get(masterId), selectedWasOccurrence: true };
 }
 
 function eventEtag(event: Record<string, unknown>): string {
@@ -961,14 +964,18 @@ export function createGoogleModule(
           const target = await calendarTarget(google, eventId, scope, signal);
           const path = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const event = target.event;
+          if (start && end && target.selectedWasOccurrence) {
+            throw new ToolRefusal(`Changing a whole series schedule must start from its master ID ${target.id}. Read the master details or use the master dates; this occurrence’s dates would remove earlier series dates.`);
+          }
           if (recurrence !== undefined && typeof event.recurringEventId === 'string') {
             throw new ToolRefusal('Repeat settings can only be changed for the whole series.');
           }
           const eventZone = object(event.start)?.timeZone;
           const hadRecurrence = Array.isArray(event.recurrence) && event.recurrence.length > 0;
           const startingSeries = recurrence !== undefined && recurrence.length > 0 && !hadRecurrence;
-          const rebaseLegacyTimeZone = startingSeries && (typeof eventZone !== 'string' || eventZone === 'UTC');
-          const timeZoneForEdit = rebaseLegacyTimeZone ? timeZone : typeof eventZone === 'string' ? eventZone : 'UTC';
+          const timedEvent = typeof object(event.start)?.dateTime === 'string' && typeof object(event.end)?.dateTime === 'string';
+          const rebaseLegacyTimeZone = startingSeries && timedEvent && (typeof eventZone !== 'string' || eventZone === 'UTC');
+          const timeZoneForEdit = rebaseLegacyTimeZone ? timeZone : typeof eventZone === 'string' ? eventZone : timeZone;
           if (start && end) {
             patch.start = dateTimeBody(start, timeZoneForEdit);
             patch.end = dateTimeBody(end, timeZoneForEdit);
@@ -1037,6 +1044,9 @@ export function createGoogleModule(
         try {
           const target = await calendarTarget(google, eventId, scope, signal);
           const event = target.event;
+          if (target.selectedWasOccurrence) {
+            throw new ToolRefusal(`Moving a whole series must start from its master ID ${target.id}. Read the master details or use the master dates; this occurrence’s dates would remove earlier series dates.`);
+          }
           const targetPath = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
           const preview = eventSummary(event, timeZone);
           return pendingActions.executeRequested({
@@ -1051,7 +1061,7 @@ export function createGoogleModule(
                 await google.request('calendar', targetPath, {
                   method: 'PATCH',
                   signal: confirmSignal,
-                  body: { start: dateTimeBody(start, typeof zone === 'string' ? zone : 'UTC'), end: dateTimeBody(end, typeof zone === 'string' ? zone : 'UTC') },
+                  body: { start: dateTimeBody(start, typeof zone === 'string' ? zone : timeZone), end: dateTimeBody(end, typeof zone === 'string' ? zone : timeZone) },
                   ifMatch: eventEtag(event),
                 });
                 return { status: 'completed', detail: 'The event was moved in Google Calendar.' };
