@@ -30,8 +30,8 @@ struct JarvisHealthCards<Lifts: View>: View {
     @State private var showingMealLog = false
 
     @Environment(\.dynamicTypeSize) private var typeSize
-    private let accent = JarvisDesignTokens.healthAccent
-    private let secondary = JarvisDesignTokens.healthAccentSecondary
+    private let accent = JarvisPalette.shared.primaryColor
+    private let secondary = JarvisPalette.shared.secondaryColor
     private func period(_ value: JarvisHealthPeriodPreset) -> JarvisHealthPeriod {
         .make(value, now: data.activityNow)
     }
@@ -463,8 +463,8 @@ private struct JarvisNightChart: View {
                             context.stroke(guide, with: .color(.secondary.opacity(0.25)), lineWidth: 0.6)
                         }
                         let scale = size.width / CGFloat(last.end.timeIntervalSince(first.start))
-                        let secondary = JarvisDesignTokens.secondaryAccent
-                        let colors = [JarvisDesignTokens.primaryAccent, secondary, secondary.opacity(0.78), Color.indigo]
+                        let secondary = JarvisPalette.shared.secondaryColor
+                        let colors = [JarvisPalette.shared.primaryColor, secondary, secondary.opacity(0.78), Color.indigo]
                         var previous: (end: Date, y: CGFloat)?
                         for segment in timeline.segments {
                             guard let lane = stages.firstIndex(where: { $0.lowercased() == segment.stage }) else { continue }

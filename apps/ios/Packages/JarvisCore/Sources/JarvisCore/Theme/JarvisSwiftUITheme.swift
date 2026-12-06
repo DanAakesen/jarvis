@@ -131,6 +131,16 @@ public enum JarvisTextTone {
     }
 }
 
+/// Shared palette and area fill for generated charts in Chat and Workspaces.
+public enum JarvisChartStyle {
+    public static let areaOpacity = 0.16
+
+    public static var seriesColors: [Color] {
+        let selection = JarvisPalette.shared.selection
+        return [selection.primaryColor, selection.secondaryColor, .green, .pink, .purple]
+    }
+}
+
 /// Native semantic status treatments across Apple surfaces.
 public enum JarvisStatusRole {
     case running, attention, success, failure

@@ -19,7 +19,7 @@ struct JarvisTaskListRow: View {
     private var priorityColor: Color {
         switch task.priority {
         case .high: .red
-        case .medium: JarvisDesignTokens.primaryAccent
+        case .medium: JarvisPalette.shared.primaryColor
         case .normal: .secondary
         }
     }
@@ -71,7 +71,7 @@ struct JarvisTaskListRow: View {
             JarvisThemeHStack(alignment: .center, spacing: .medium) {
                 JarvisIcon(.checklist)
                     .font(.system(size: iconSize, weight: .regular))
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .frame(width: iconSize + theme.spacing.xSmall,
                            height: iconSize + theme.spacing.xSmall)
                     .accessibilityHidden(true)
@@ -128,7 +128,7 @@ struct JarvisTaskListRow: View {
     private var scopeLabel: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(task.scope == .work ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.notesFolderPersonal)
+                .fill(task.scope == .work ? JarvisPalette.shared.primaryColor : JarvisDesignTokens.notesFolderPersonal)
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             Text(scope).fixedSize()

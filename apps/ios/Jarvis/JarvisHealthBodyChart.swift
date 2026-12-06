@@ -94,7 +94,7 @@ struct JarvisHealthBodyChart: View {
 
     private func value(_ reading: JarvisBodyTrend.Reading) -> some View {
         Text("\(formatBodyMeasurement(reading.value, language: language)) \(reading.unit)")
-            .font(.title.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent).monospacedDigit()
+            .font(.title.bold()).foregroundStyle(JarvisPalette.shared.primaryColor).monospacedDigit()
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -131,11 +131,11 @@ struct JarvisBodyTrendPlot: View {
                         .interpolationMethod(.linear)
                         .lineStyle(StrokeStyle(lineWidth: JarvisHealthChartMetrics.healthChartLineWidth,
                                                lineCap: .round, lineJoin: .round))
-                        .foregroundStyle(JarvisDesignTokens.healthAccent)
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                 }
                 PointMark(x: .value(copy.text(.date), point.date), y: .value(title, point.value))
                     .symbolSize(point.id == selectedID ? 64 : 28)
-                    .foregroundStyle(JarvisDesignTokens.healthAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             }
             if let point = trend.readings.first(where: { $0.id == selectedID }) {
                 RuleMark(x: .value(copy.text(.date), point.date))

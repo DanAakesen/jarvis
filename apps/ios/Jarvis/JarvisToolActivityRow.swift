@@ -31,7 +31,7 @@ extension ChatToolStatus {
     var iconColor: Color {
         switch self {
         case .running: .primary
-        case .succeeded: JarvisDesignTokens.primaryAccent
+        case .succeeded: JarvisPalette.shared.primaryColor
         case .failed: .red
         case .refused: .secondary
         }

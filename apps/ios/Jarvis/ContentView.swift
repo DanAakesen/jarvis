@@ -251,7 +251,7 @@ struct ContentView: View {
                     }
                     .jarvisSwipeBack()
                 }
-                .tint(JarvisDesignTokens.primaryAccent)
+                .tint(JarvisPalette.shared.primaryColor)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {

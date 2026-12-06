@@ -260,7 +260,7 @@ struct JarvisTodayScreen: View {
             Spacer(minLength: 0)
             tabControl
             JarvisIconButton(title: "Calendar", systemImage: "calendar", identifier: "today.calendar",
-                             tint: JarvisDesignTokens.primaryAccent, action: onCalendar)
+                             tint: JarvisPalette.shared.primaryColor, action: onCalendar)
         }
         .jarvisAnimation(reduceMotion ? nil : .snappy(duration: 0.25), value: tab)
         .accessibilityElement(children: .contain)
@@ -323,9 +323,9 @@ struct JarvisTodayScreen: View {
                     Text("Up Next").font(.headline)
                     Spacer()
                     if next <= model.now {
-                        Text("Now").font(.caption).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        Text("Now").font(.caption).foregroundStyle(JarvisPalette.shared.primaryColor)
                     } else {
-                        Text(countdown(next)).font(.caption).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        Text(countdown(next)).font(.caption).foregroundStyle(JarvisPalette.shared.primaryColor)
                     }
                 }
                 nextRow(first)
@@ -398,8 +398,8 @@ struct JarvisTodayScreen: View {
                         Text(date, format: .dateTime.month(.abbreviated)).textCase(.uppercase).font(.caption2.bold())
                         Text(date, format: .dateTime.day()).font(.title2.bold())
                     }.frame(minWidth: 46, minHeight: 52)
-                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                        .background(JarvisDesignTokens.primaryAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
+                        .background(JarvisPalette.shared.primaryColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title(row)).font(.headline)
                         Text(time(row)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
@@ -458,7 +458,7 @@ struct JarvisTodayScreen: View {
                             if rowDate(row) != .distantFuture && !JarvisHealthSyncWindow.calendar.isDate(rowDate(row), inSameDayAs: model.now) {
                                 Text(rowDate(row), format: .dateTime.month(.abbreviated).day()).font(.caption2)
                             }
-                        }.font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        }.font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(JarvisPalette.shared.primaryColor)
                         .frame(minWidth: 48, alignment: .leading)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(title(row)).font(.body.weight(.semibold))
@@ -530,7 +530,7 @@ struct JarvisTodayScreen: View {
     }
 
     private var plusMenu: some View {
-        JarvisMenuButton(title: copy(.add), systemImage: "plus", identifier: "today.plus", tint: JarvisDesignTokens.primaryAccent) {
+        JarvisMenuButton(title: copy(.add), systemImage: "plus", identifier: "today.plus", tint: JarvisPalette.shared.primaryColor) {
             Button(copy(.newTask), systemImage: "checklist") { present(.task) }
                 .accessibilityIdentifier("today.plus.task")
             Button(copy(.newNote), systemImage: "note.text") { present(.note) }
@@ -585,7 +585,7 @@ struct JarvisTodayScreen: View {
     private func statusRow(_ text: String, systemImage: String, retry: Bool = false) -> some View {
         HStack(spacing: 8) {
             Image(systemName: systemImage)
-                .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                .foregroundStyle(JarvisPalette.shared.secondaryColor)
                 .accessibilityHidden(true)
             Text(text).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             Spacer(minLength: 0)
@@ -637,7 +637,7 @@ struct JarvisTodayScreen: View {
                 .lineLimit(2)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(JarvisDesignTokens.secondaryAccent.opacity(0.28), in: Capsule())
+                .background(JarvisPalette.shared.secondaryColor.opacity(0.28), in: Capsule())
                 .offset(y: flightRisen ? -240 : 0)
                 .opacity(flightRisen ? 0 : 1)
                 .scaleEffect(flightRisen ? 0.92 : 1)

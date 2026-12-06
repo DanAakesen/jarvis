@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 import UIKit
 
@@ -102,7 +103,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
                 if let view { coordinator?.textViewDidChangeSelection(view) }
             }
         }
-        view.linkTextAttributes = [.foregroundColor: UIColor(JarvisDesignTokens.primaryAccent)]
+        view.linkTextAttributes = [.foregroundColor: UIColor(JarvisPalette.shared.primaryColor)]
     }
 
     static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {

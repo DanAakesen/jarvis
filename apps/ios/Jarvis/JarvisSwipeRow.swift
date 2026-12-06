@@ -123,7 +123,7 @@ private struct JarvisSwipeRow: ViewModifier {
                         VStack(spacing: captionSpacing) {
                             Image(systemName: action.systemImage)
                                 .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(action.isDestructive ? JarvisStatusRole.destructive.color : JarvisDesignTokens.primaryAccent)
+                            .foregroundStyle(action.isDestructive ? JarvisStatusRole.destructive.color : JarvisPalette.shared.primaryColor)
                                 .frame(width: iconDiameter, height: iconDiameter)
                                 .jarvisGlassSurface(in: Circle())
                             Text(action.title)

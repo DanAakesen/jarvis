@@ -95,7 +95,7 @@ struct JarvisLockScreenTasksPreview: View {
                 Text(JarvisApprovalLocalization.string(.decline, language: language))
             }
             .font(.body.weight(.medium))
-            .foregroundStyle(JarvisDesignTokens.primaryAccent)
+            .foregroundStyle(JarvisPalette.shared.primaryColor)
             .jarvisPadding(.top, .listRowVertical)
             .overlay(alignment: .top) {
                 Rectangle()

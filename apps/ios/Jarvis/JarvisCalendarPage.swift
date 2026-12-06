@@ -88,7 +88,7 @@ struct JarvisCalendarPage: View {
                 }
                 if period == .month {
                     DatePicker("Selected day", selection: $date, displayedComponents: .date)
-                        .datePickerStyle(.graphical).tint(JarvisDesignTokens.primaryAccent)
+                        .datePickerStyle(.graphical).tint(JarvisPalette.shared.primaryColor)
                 } else {
                     JarvisCalendarTimeline(days: days, events: events, calendar: calendar, selectedDay: $date,
                                            onSelect: { date = max(interval.start, $0.start); draft = CalendarDraft($0) }, onMove: move,
@@ -127,7 +127,7 @@ struct JarvisCalendarPage: View {
                                 VStack(alignment: .leading) {
                                     if period != .day { Text(event.start, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated)).font(.caption) }
                                     Text(event.allDay == true ? "All day" : clock(event.start) + " – " + clock(event.end))
-                                        .font(.subheadline).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                                        .font(.subheadline).foregroundStyle(JarvisPalette.shared.primaryColor)
                                 }
                                 Text(event.title).font(.body.weight(.semibold)).multilineTextAlignment(.leading)
                                 Spacer()
@@ -147,7 +147,7 @@ struct JarvisCalendarPage: View {
                 }
                 HStack {
                     JarvisSearchField(placeholder: "Search calendar", text: $search, identifier: "calendar.search", clearTitle: "Clear")
-                    JarvisIconButton(title: "New event", systemImage: "plus", identifier: "calendar.add", tint: JarvisDesignTokens.primaryAccent) {
+                    JarvisIconButton(title: "New event", systemImage: "plus", identifier: "calendar.add", tint: JarvisPalette.shared.primaryColor) {
                         startDraft(at: calendar.date(bySettingHour: 9, minute: 0, second: 0, of: date) ?? date)
                     }
                 }
@@ -169,7 +169,7 @@ struct JarvisCalendarPage: View {
 
     private func arrow(_ label: String, _ direction: Int) -> some View {
         JarvisIconButton(title: label, systemImage: direction < 0 ? "chevron.left" : "chevron.right",
-                         identifier: "calendar." + label, tint: JarvisDesignTokens.primaryAccent) {
+                         identifier: "calendar." + label, tint: JarvisPalette.shared.primaryColor) {
             let unit: Calendar.Component = period == .month ? .month : .day
             date = calendar.date(byAdding: unit, value: direction * (period == .week ? 7 : 1), to: date) ?? date
         }

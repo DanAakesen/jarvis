@@ -40,7 +40,7 @@ struct JarvisApp: App {
             JarvisGateRootView()
             #endif
         }
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
         .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
     }
 }

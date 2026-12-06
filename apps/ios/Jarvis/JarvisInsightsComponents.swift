@@ -58,7 +58,7 @@ struct JarvisInsightsDisclosure<Content: View>: View {
             } label: {
                 Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             }
-            .tint(JarvisDesignTokens.primaryAccent)
+            .tint(JarvisPalette.shared.primaryColor)
         }
     }
 }
@@ -191,7 +191,7 @@ struct JarvisStateView: View {
                 if let systemImage {
                     JarvisIcon(systemName: systemImage)
                         .font(.title2)
-                        .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                        .foregroundStyle(JarvisPalette.shared.secondaryColor)
                         .accessibilityHidden(true)
                 }
                 Text(title)
@@ -219,7 +219,7 @@ struct JarvisStateView: View {
 struct JarvisInsightsBadge: View {
     let title: String
     var systemImage: String?
-    var tint: Color = JarvisDesignTokens.secondaryAccent
+    var tint: Color = JarvisPalette.shared.secondaryColor
 
     var body: some View {
         HStack(spacing: 4) {

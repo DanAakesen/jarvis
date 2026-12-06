@@ -483,7 +483,7 @@ private struct ChatBlockChartPanelView: View {
     }
 
     private func color(_ seriesIndex: Int) -> Color {
-        let colors = JarvisDesignTokens.chartSeriesColors
+        let colors = JarvisChartStyle.seriesColors
         return colors[(panelIndex + seriesIndex) % colors.count]
     }
 
@@ -538,7 +538,7 @@ private struct ChatBlockChartPanelView: View {
                     series: .value(JarvisChatLocalization.string(.blockSeries, language: language), point.run),
                     stacking: .unstacked
                 )
-                .foregroundStyle(color(point.seriesIndex).opacity(JarvisDesignTokens.chartAreaOpacity))
+                .foregroundStyle(color(point.seriesIndex).opacity(JarvisChartStyle.areaOpacity))
             }
             LineMark(
                 x: .value(chart.xLabel, point.label),

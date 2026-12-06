@@ -358,7 +358,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             let filters = options.enumerated().map { index, option in
                 let (name, symbol, selected) = option
                 let source = UIImage(systemName: selected ? symbol + ".fill" : symbol)!
-                let image = selected ? source.withTintColor(UIColor(JarvisDesignTokens.primaryAccent), renderingMode: .alwaysOriginal) : source
+                let image = selected ? source.withTintColor(UIColor(JarvisPalette.shared.primaryColor), renderingMode: .alwaysOriginal) : source
                 return CPGridButton(titleVariants: [name], image: image) { [weak self] _ in
                     guard let self, !selected else { return }
                     switch tab {
@@ -549,7 +549,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         guard let controller, voiceTemplate == nil, controller.presentedTemplate == nil, !JarvisComposition.accountAccessSuspended else { return }
         let generation = UUID()
         voiceGeneration = generation
-        let accent = JarvisDesignTokens.primaryAccent
+        let accent = JarvisPalette.shared.primaryColor
         let end = CPButton(image: voiceControlIcon("phone.down", tint: Color.primary.mix(with: Color(uiColor: .systemRed), by: 0.6), width: 18)) { [weak self] _ in self?.endVoice() }
         end.title = "End"
         let mute = CPButton(image: voiceControlIcon("mic", tint: Color.primary.mix(with: accent, by: 0.65))) { [weak self] _ in

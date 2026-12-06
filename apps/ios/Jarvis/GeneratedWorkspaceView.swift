@@ -401,7 +401,8 @@ private struct ChartRenderer: View {
     }
 
     private func chart(width: CGFloat) -> some View {
-        Chart(chartPoints) { point in
+        let colors = JarvisChartStyle.seriesColors
+        return Chart(chartPoints) { point in
             if data.kind == .bar {
                 BarMark(
                     x: .value(text(.xAxis), point.x),
@@ -417,7 +418,7 @@ private struct ChartRenderer: View {
                     yEnd: .value(text(.yAxis), point.y)
                 )
                 .foregroundStyle(by: .value(text(.series), point.series))
-                .opacity(JarvisDesignTokens.chartAreaOpacity)
+                .opacity(JarvisChartStyle.areaOpacity)
                 LineMark(x: .value(text(.xAxis), point.x), y: .value(text(.yAxis), point.y))
                     .foregroundStyle(by: .value(text(.series), point.series))
             } else {
@@ -427,7 +428,7 @@ private struct ChartRenderer: View {
         }
         .chartForegroundStyleScale(
             domain: data.series.map(\.name),
-            range: data.series.indices.map { JarvisDesignTokens.chartSeriesColors[$0 % JarvisDesignTokens.chartSeriesColors.count] }
+            range: data.series.indices.map { colors[$0 % colors.count] }
         )
         .chartXScale(domain: xDomain)
         .chartYScale(domain: yDomain)

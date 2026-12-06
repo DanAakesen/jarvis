@@ -46,7 +46,7 @@ struct JarvisLoadingView: View {
                 let phase = (date?.timeIntervalSinceReferenceDate ?? 0) * .pi / 0.6 - Double(index) * 0.7
                 let strength = date == nil ? 1 : 0.72 + 0.28 * cos(phase)
                 Circle()
-                    .fill(JarvisDesignTokens.primaryAccent)
+                    .fill(JarvisPalette.shared.primaryColor)
                     .frame(width: dotSize, height: dotSize)
                     .scaleEffect(strength)
                     .opacity(strength)

@@ -93,7 +93,7 @@ struct JarvisTaskRowContent: View {
                 if task.priority != .normal {
                     Label(JarvisTaskFormat.priority(task.priority, copy: copy), systemImage: "flag")
                         .font(.footnote)
-                    .foregroundStyle(task.priority == .high ? JarvisStatusRole.highPriority.color : JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(task.priority == .high ? JarvisStatusRole.highPriority.color : JarvisPalette.shared.primaryColor)
                 }
             }
             .jarvisPadding(.vertical, .listRowVertical)

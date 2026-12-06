@@ -57,7 +57,7 @@ struct JarvisMealLogRows: View {
 
     @ViewBuilder private func energy(_ meal: JarvisMealLogPage.Meal) -> some View {
         if let kcal = meal.kcal {
-            Text("\(quantity(kcal)) kcal").foregroundStyle(JarvisDesignTokens.healthAccent)
+            Text("\(quantity(kcal)) kcal").foregroundStyle(JarvisPalette.shared.primaryColor)
         }
     }
 

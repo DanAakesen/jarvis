@@ -207,7 +207,7 @@ struct JarvisTodayGymSheet: View {
         } label: {
             HStack(spacing: 6) {
                 JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
-                    .foregroundStyle(isSelected ? JarvisDesignTokens.primaryAccent : Color.secondary)
+                    .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .accessibilityHidden(true)
                 Text(title).font(.subheadline).multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)

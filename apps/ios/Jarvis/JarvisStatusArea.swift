@@ -138,7 +138,7 @@ struct JarvisStatusArea: View {
                     JarvisInsightsBadge(
                         title: text(.statusPartial) + " · " + text(failure.localizationKey),
                         systemImage: "exclamationmark.arrow.circlepath",
-                        tint: JarvisDesignTokens.primaryAccent
+                        tint: JarvisPalette.shared.primaryColor
                     )
                     .accessibilityIdentifier("status.partial")
                     JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "status.partial.retry") {
@@ -184,7 +184,7 @@ struct JarvisStatusArea: View {
                 JarvisInsightsBadge(
                     title: text(.statusStale),
                     systemImage: "clock.badge.exclamationmark",
-                    tint: JarvisDesignTokens.primaryAccent
+                    tint: JarvisPalette.shared.primaryColor
                 )
                 .accessibilityIdentifier("status.stale")
             }
@@ -455,8 +455,8 @@ struct JarvisStatusArea: View {
 private extension JarvisStatusValue {
     var tint: Color {
         switch self {
-        case .ok: JarvisDesignTokens.secondaryAccent
-        case .degraded: JarvisDesignTokens.primaryAccent
+        case .ok: JarvisPalette.shared.secondaryColor
+        case .degraded: JarvisPalette.shared.primaryColor
         case .down: .red
         case .unknown: .secondary
         }

@@ -656,11 +656,11 @@ struct JarvisChatScreen: View {
                     }
                     .jarvisGlassSurface(
                         cornerRadius: JarvisDesignTokens.chatUserBubbleRadius,
-                        tint: JarvisDesignTokens.primaryAccent.opacity(JarvisDesignTokens.chatGlassOpacity)
+                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisDesignTokens.chatGlassOpacity)
                     )
                     .overlay {
                         userBubbleShape.strokeBorder(
-                            JarvisDesignTokens.primaryAccent.opacity(
+                            JarvisPalette.shared.primaryColor.opacity(
                                 JarvisDesignTokens.chatUserBubbleBorderOpacity
                             ),
                             lineWidth: JarvisDesignTokens.chatUserBubbleBorderWidth

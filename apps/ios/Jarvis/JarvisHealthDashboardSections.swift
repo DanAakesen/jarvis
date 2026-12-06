@@ -37,8 +37,8 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
                 HStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
                     workoutDonut
                     VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-                        workoutLegend(.gym, title: .gym, tint: JarvisDesignTokens.healthAccent)
-                        workoutLegend(.run, title: .run, tint: JarvisDesignTokens.healthAccentSecondary)
+                        workoutLegend(.gym, title: .gym, tint: JarvisPalette.shared.primaryColor)
+                        workoutLegend(.run, title: .run, tint: JarvisPalette.shared.secondaryColor)
                     }
                 }
                 Divider()
@@ -84,9 +84,9 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
         let remaining = max((totalTarget ?? gym + run) - gym - run, 0)
         return Chart {
             SectorMark(angle: .value("Gym", gym), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
-                .foregroundStyle(JarvisDesignTokens.healthAccent)
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
             SectorMark(angle: .value("Run", run), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
-                .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
+                .foregroundStyle(JarvisPalette.shared.secondaryColor)
             SectorMark(angle: .value("Remaining", gym + run + remaining == 0 ? 1 : remaining), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
                 .foregroundStyle(Color.secondary.opacity(0.2))
         }
@@ -280,7 +280,7 @@ struct JarvisHealthSessionsSection: View {
     private func sessionLabel(title: String, date: String, row: [String: JSONValue]) -> some View {
         HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
             Image(systemName: sessionSymbol(row["workout_type"]?.stringValue))
-                .foregroundStyle(JarvisDesignTokens.healthAccent)
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
                 .frame(width: JarvisDesignTokens.healthControlHeight)
                 .accessibilityHidden(true)
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {

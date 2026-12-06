@@ -50,7 +50,7 @@ struct JarvisCalendarTimeline: View {
                                 Text(day, format: .dateTime.weekday(.abbreviated))
                                 Text(day, format: .dateTime.day()).fontWeight(.semibold)
                             }.font(.caption).frame(maxWidth: .infinity, minHeight: 42)
-                                .foregroundStyle(calendar.isDate(day, inSameDayAs: selectedDay) ? JarvisDesignTokens.primaryAccent : .primary)
+                                .foregroundStyle(calendar.isDate(day, inSameDayAs: selectedDay) ? JarvisPalette.shared.primaryColor : .primary)
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         .accessibilityAddTraits(calendar.isDate(day, inSameDayAs: selectedDay) ? .isSelected : [])
@@ -89,7 +89,7 @@ struct JarvisCalendarTimeline: View {
                                     path.move(to: CGPoint(x: x, y: y))
                                     path.addLine(to: CGPoint(x: x + width, y: y))
                                 }
-                                .stroke(JarvisDesignTokens.primaryAccent, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                .stroke(JarvisPalette.shared.primaryColor, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                                 .allowsHitTesting(false)
                             }
                         }
@@ -101,7 +101,7 @@ struct JarvisCalendarTimeline: View {
                                 block(slot.event, compact: days.count > 1)
                                     .frame(width: max(1, column - 2), height: max(10, (slot.end - slot.start) * hour - 1),
                                            alignment: .topLeading)
-                                    .background(JarvisDesignTokens.primaryAccent.opacity(active ? 0.34 : 0.17),
+                                    .background(JarvisPalette.shared.primaryColor.opacity(active ? 0.34 : 0.17),
                                                 in: RoundedRectangle(cornerRadius: 5))
                                     .clipShape(RoundedRectangle(cornerRadius: 5))
                                     .contentShape(Rectangle())
@@ -148,9 +148,9 @@ struct JarvisCalendarTimeline: View {
                 .font(.caption.weight(.semibold)).monospacedDigit()
                 .jarvisPadding(.horizontal, .xSmall)
                 .frame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
-                .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                .background(JarvisDesignTokens.primaryAccent.opacity(0.25), in: RoundedRectangle(cornerRadius: 5))
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(JarvisDesignTokens.primaryAccent) }
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
+                .background(JarvisPalette.shared.primaryColor.opacity(0.25), in: RoundedRectangle(cornerRadius: 5))
+                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(JarvisPalette.shared.primaryColor) }
                 .offset(x: gutter + CGFloat(column) * columnWidth, y: 6 + time * hour)
                 .zIndex(3)
                 .allowsHitTesting(false)
@@ -198,7 +198,7 @@ struct JarvisCalendarTimeline: View {
                 Text(event.start, style: .time).font(.caption2)
             }
         }.padding(.horizontal, compact ? 2 : 6).jarvisPadding(.top, .xxSmall)
-        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+        .foregroundStyle(JarvisPalette.shared.primaryColor)
         .accessibilityLabel(Text(event.title) + Text(", ") + Text(event.start, style: .time))
     }
 

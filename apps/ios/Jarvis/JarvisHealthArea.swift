@@ -382,7 +382,7 @@ struct JarvisHealthArea: View {
         .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: dashboard?.preset)
         .onAppear { goals = JarvisHealthGoals.load() }
         .jarvisPageBackground()
-        .tint(JarvisDesignTokens.healthAccent)
+        .tint(JarvisPalette.shared.primaryColor)
         .environment(\.locale, language.locale)
         .task(id: "\(periodPreset.rawValue)-\(refreshVersion)") {
             await loadDashboard(force: refreshVersion > 0)
@@ -593,7 +593,7 @@ struct JarvisHealthArea: View {
 
     private func lastLiftContent(_ lift: [String: JSONValue]) -> some View {
             HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-                JarvisIcon(.dumbbell).foregroundStyle(JarvisDesignTokens.healthAccent)
+                JarvisIcon(.dumbbell).foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(lift["exerciseName"]?.stringValue ?? copy.text(.workout)).font(.body)

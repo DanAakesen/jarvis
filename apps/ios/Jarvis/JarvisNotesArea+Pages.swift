@@ -155,7 +155,7 @@ extension JarvisNotesArea {
             } label: {
                 JarvisIcon(.pinSlash)
                     .font(.caption)
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -199,7 +199,7 @@ extension JarvisNotesArea {
                     } else {
                         JarvisIcon(.docText)
                             .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
-                            .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                            .foregroundStyle(JarvisPalette.shared.primaryColor)
                             .frame(width: JarvisDesignTokens.notesIconSize + 6)
                     }
                     VStack(alignment: .leading, spacing: 2) {
@@ -210,7 +210,7 @@ extension JarvisNotesArea {
                     Spacer(minLength: 0)
                     JarvisIcon(isPinned ? .pinFill : .chevronRight)
                         .font(isPinned ? .body : .footnote.weight(.semibold))
-                        .foregroundStyle(isPinned ? JarvisDesignTokens.primaryAccent : Color.secondary.opacity(0.7))
+                        .foregroundStyle(isPinned ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.7))
                         .accessibilityHidden(true)
                 }
                 .frame(minHeight: JarvisDesignTokens.notesRowMinimumHeight - 20)
@@ -452,7 +452,7 @@ extension JarvisNotesArea {
                                 HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
                                     JarvisIcon(.docText)
                                         .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
-                                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                                         .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(node.title).font(.headline).foregroundStyle(JarvisTextTone.primary.style)
@@ -530,7 +530,7 @@ struct JarvisPinnedNoteTile: View {
                 JarvisIcon(opening ? .hourglass : .docText)
                 Spacer()
                 if showsPin { JarvisIcon(.pinFill).font(.caption) }
-            }.foregroundStyle(JarvisDesignTokens.primaryAccent)
+            }.foregroundStyle(JarvisPalette.shared.primaryColor)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(.headline)

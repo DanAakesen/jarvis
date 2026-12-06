@@ -126,7 +126,7 @@ struct JarvisTodayActivityCard: View {
             (durations.count < sessions.count ? "≥ " : "") + String(Int(minutes.rounded()))
         let layout = isLargeText ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .top))
         layout {
-            summaryValue(count + " / " + target, label: copy(.workouts), identifier: "today.summary.workouts", tint: JarvisDesignTokens.primaryAccent)
+            summaryValue(count + " / " + target, label: copy(.workouts), identifier: "today.summary.workouts", tint: JarvisPalette.shared.primaryColor)
             summaryValue(duration, label: "Workout minutes", identifier: "today.summary.time")
             summaryValue(activityValue(display.energyTotal), label: copy(.activeKcal), identifier: "today.summary.kcal")
         }
@@ -186,7 +186,7 @@ struct JarvisTodayActivityCard: View {
                 HStack {
                     Text(copy(.steps)).fontWeight(.semibold)
                     Spacer()
-                    Text(stepTotal(display)).fontWeight(.semibold).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    Text(stepTotal(display)).fontWeight(.semibold).foregroundStyle(JarvisPalette.shared.primaryColor)
                 }.font(.subheadline)
                 bars(display).frame(height: isLargeText ? 96 : 54)
                 Text(display.caption)
@@ -224,7 +224,7 @@ struct JarvisTodayActivityCard: View {
                     path.addLine(to: CGPoint(x: geometry.size.width, y: y))
                 }
                 .stroke(
-                    JarvisDesignTokens.secondaryAccent,
+                    JarvisPalette.shared.secondaryColor,
                     style: StrokeStyle(
                         lineWidth: JarvisDesignTokens.healthTargetLineWidth,
                         dash: JarvisDesignTokens.healthTargetLineDash
@@ -247,7 +247,7 @@ struct JarvisTodayActivityCard: View {
             ZStack(alignment: .bottom) {
                 Color.clear
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill((selected ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.secondaryAccent).gradient)
+                    .fill((selected ? JarvisPalette.shared.primaryColor : JarvisPalette.shared.secondaryColor).gradient)
                     .opacity(bar.isEnabled ? (selected || model.activity.selectedBar == nil ? 1 : 0.45) : 0.15)
                     .frame(height: max(2, fill))
             }
@@ -268,7 +268,7 @@ struct JarvisTodayActivityCard: View {
         HStack(spacing: 8) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.secondaryColor)
                     .accessibilityHidden(true)
             } else {
                 JarvisLoadingView()

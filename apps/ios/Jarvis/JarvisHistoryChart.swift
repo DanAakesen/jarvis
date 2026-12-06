@@ -28,12 +28,12 @@ struct JarvisHistoryChart: View {
                     let total = months.reduce(0) { $0 + $1.total }
                     let days = months.reduce(0) { $0 + $1.days }
                     let value = total / Double(days)
-                    Text(formatted(value)).font(.title2.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    Text(formatted(value)).font(.title2.bold()).foregroundStyle(JarvisPalette.shared.primaryColor)
                     Text(caption).font(.subheadline)
                     Chart(months) { item in
                         BarMark(x: .value("Month", item.month),
                                 y: .value(caption, item.average))
-                            .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                            .foregroundStyle(JarvisPalette.shared.primaryColor)
                     }
                     .chartXAxis(.hidden)
                     .frame(height: 90)
@@ -74,7 +74,7 @@ struct JarvisHistoryChart: View {
             Chart(months) { item in
                 if let kcal = item.activeKcal {
                     BarMark(x: .value("Month", item.month), y: .value("Active kcal", kcal))
-                        .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
+                        .foregroundStyle(JarvisPalette.shared.secondaryColor)
                 }
             }
             .chartXScale(domain: months.map(\.month))

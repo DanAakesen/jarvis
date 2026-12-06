@@ -77,7 +77,7 @@ struct JarvisNoteBodyView: View {
                 }
             }
         }
-        .tint(JarvisDesignTokens.ambientCool)
+        .tint(JarvisPalette.shared.secondaryColor)
         .environment(\.openURL, OpenURLAction { url in
             if let target = JarvisNoteLinks.target(of: url) {
                 onOpenTarget(target)
@@ -108,7 +108,7 @@ struct JarvisNoteBodyView: View {
         } else if block.isChecklist {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 JarvisIcon(block.isChecked ? .checkmarkSquareFill : .square)
-                    .foregroundStyle(JarvisDesignTokens.notesTaskRing)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 Text(inline(block.text))
                     .strikethrough(block.isChecked)

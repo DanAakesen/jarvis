@@ -19,9 +19,6 @@ struct JarvisSidebarMenuButton: View {
 }
 
 enum JarvisDesignTokens {
-    static var primaryAccent: Color { JarvisPalette.shared.primaryColor }
-    static var primaryAccentForeground: Color { JarvisPalette.shared.onPrimaryColor }
-    static var secondaryAccent: Color { JarvisPalette.shared.secondaryColor }
     static let controlInk = Color.primary.opacity(0.82)
     static let pageBackground = adaptiveColor(
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
@@ -32,8 +29,6 @@ enum JarvisDesignTokens {
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
         dark: UIColor(red: 2.0 / 255, green: 7.0 / 255, blue: 15.0 / 255, alpha: 1)
     )
-    static var ambientCool: Color { secondaryAccent }
-    static var ambientWarm: Color { primaryAccent }
     static let glassSolid = adaptiveColor(
         light: UIColor(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255, alpha: 1),
         dark: UIColor(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255, alpha: 1)
@@ -52,8 +47,6 @@ enum JarvisDesignTokens {
     static let searchDebounceMilliseconds: Int64 = 250
     static let openedFeedbackMilliseconds: Int64 = 1_600
     static let filterAnimationDuration: Double = 0.18
-    static let chartAreaOpacity: Double = 0.16
-    static var chartSeriesColors: [Color] { [primaryAccent, secondaryAccent, .green, .pink, .purple] }
     static let iconSize: CGFloat = 20
     static let sidebarWidthFraction: CGFloat = 0.74
     static let sidebarMaximumWidth: CGFloat = 320
@@ -118,8 +111,6 @@ enum JarvisDesignTokens {
         light: UIColor(red: 111.0 / 255, green: 79.0 / 255, blue: 214.0 / 255, alpha: 1),
         dark: UIColor(red: 182.0 / 255, green: 156.0 / 255, blue: 1, alpha: 1)
     )
-    /// Open task circles use the owner’s accent. The label also conveys the task state.
-    static var notesTaskRing: Color { primaryAccent }
     static let notesHighlight = Color(uiColor: .systemYellow).opacity(0.32)
     /// Tighter rows in forms and sheets, which open at half height.
     static let sheetRowMinimumHeight: CGFloat = 40
@@ -139,15 +130,12 @@ enum JarvisDesignTokens {
     static let settingsSectionSpacing = notesSectionSpacing
     static let settingsRowMinimumHeight = notesRowMinimumHeight
     static let settingsIconSize = notesIconSize
-    static var settingsAccent: Color { primaryAccent }
     static let healthSectionSpacing: CGFloat = 16
     static let healthRowSpacing: CGFloat = 12
     static let healthControlHeight: CGFloat = 44
     static let healthChartHeight: CGFloat = 100
     static let healthTargetLineWidth: CGFloat = 1
     static let healthTargetLineDash: [CGFloat] = [4, 3]
-    static var healthAccent: Color { primaryAccent }
-    static var healthAccentSecondary: Color { secondaryAccent }
     static let factoryHorizontalInset: CGFloat = 16
     static let factorySectionSpacing: CGFloat = 12
     static let factoryControlHeight: CGFloat = 44
@@ -164,9 +152,6 @@ enum JarvisDesignTokens {
         light: UIColor(white: 1, alpha: 0.44),
         dark: UIColor(red: 16.0 / 255, green: 22.0 / 255, blue: 30.0 / 255, alpha: 0.36)
     )
-    /// The accent glint at the end of the composer rim's sweep.
-    static var rimGlint: Color { primaryAccent }
-
     // The cold-start opening screen is always dark, whatever the theme.
     static var openingTrack: Color { JarvisPalette.shared.secondaryDarkColor.opacity(0.25) }
     static var openingAccent: Color { JarvisPalette.shared.primaryDarkColor }

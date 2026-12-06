@@ -137,7 +137,7 @@ struct JarvisPageHeadline: View {
     private var text: Text {
         phrase.segments.reduce(Text("")) { partial, segment in
             partial + Text(segment.text)
-                .foregroundStyle(segment.isKey ? JarvisDesignTokens.primaryAccent : Color.primary)
+                .foregroundStyle(segment.isKey ? JarvisPalette.shared.primaryColor : Color.primary)
                 .fontWeight(segment.isKey ? .bold : .regular)
         }
     }
@@ -677,7 +677,7 @@ struct JarvisDashboardDisclosure: View {
                 JarvisIcon(expanded ? .chevronUp : .chevronDown).font(.caption2)
             }
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(JarvisDesignTokens.primaryAccent)
+            .foregroundStyle(JarvisPalette.shared.primaryColor)
             .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }.buttonStyle(.plain)

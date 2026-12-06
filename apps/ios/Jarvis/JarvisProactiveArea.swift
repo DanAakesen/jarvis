@@ -515,9 +515,9 @@ struct JarvisProactiveArea: View {
 
     private func urgencySymbol(_ urgency: JarvisProactiveUrgency) -> (name: String, tint: Color) {
         switch urgency {
-        case .timeCritical: ("exclamationmark.circle.fill", JarvisDesignTokens.primaryAccent)
-        case .normal: ("circle", JarvisDesignTokens.secondaryAccent)
-        case .fyi: ("info.circle", JarvisDesignTokens.secondaryAccent)
+        case .timeCritical: ("exclamationmark.circle.fill", JarvisPalette.shared.primaryColor)
+        case .normal: ("circle", JarvisPalette.shared.secondaryColor)
+        case .fyi: ("info.circle", JarvisPalette.shared.secondaryColor)
         }
     }
 

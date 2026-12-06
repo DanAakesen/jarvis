@@ -401,7 +401,7 @@ struct JarvisFactoryArea: View {
                                     Text(jarvisInsightsText(.noReview, language)).foregroundStyle(JarvisTextTone.secondary.style)
                                 } else {
                                     HStack(alignment: .firstTextBaseline) {
-                                        Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                                        Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisPalette.shared.primaryColor)
                                         Text(jarvisInsightsText(.awaitingReview, language)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                     boardRows(needs)
@@ -460,7 +460,7 @@ struct JarvisFactoryArea: View {
             .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
             .accessibilityIdentifier("factory.column.\(id.rawValue)")
         }
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
     }
 
     private func boardRows(_ cards: [FactoryBoardCard]) -> some View {

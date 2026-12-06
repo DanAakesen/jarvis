@@ -93,7 +93,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                         Text(saveTitle)
                             .font(.body.weight(.semibold))
                             .foregroundStyle(
-                                isSaveDisabled ? Color.secondary.opacity(0.6) : JarvisDesignTokens.primaryAccent
+                                isSaveDisabled ? Color.secondary.opacity(0.6) : JarvisPalette.shared.primaryColor
                             )
                             .lineLimit(1)
                     }
@@ -157,7 +157,7 @@ struct JarvisDetailRow: View {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.body)
-                    .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.secondaryColor)
                     .frame(width: 24)
                     .accessibilityHidden(true)
             }
@@ -216,10 +216,10 @@ struct JarvisChoiceRow: View {
             HStack(spacing: 12) {
                 JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
                     .font(.title3)
-                    .foregroundStyle(isSelected ? JarvisDesignTokens.notesTaskRing : Color.secondary)
+                    .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .accessibilityHidden(true)
                 if let systemImage {
-                    Image(systemName: systemImage).foregroundStyle(JarvisDesignTokens.secondaryAccent).accessibilityHidden(true)
+                    Image(systemName: systemImage).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style)
@@ -257,9 +257,9 @@ struct JarvisTaskRing: View {
             } else if isDone {
                 JarvisIconName.checkmarkCircleFill.image
                     .resizable().scaledToFit()
-                    .foregroundStyle(JarvisDesignTokens.notesTaskRing)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             } else {
-                Circle().strokeBorder(JarvisDesignTokens.notesTaskRing, lineWidth: 2.5)
+                Circle().strokeBorder(JarvisPalette.shared.primaryColor, lineWidth: 2.5)
             }
         }
         .frame(width: diameter, height: diameter)

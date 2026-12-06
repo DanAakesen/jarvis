@@ -241,14 +241,14 @@ struct JarvisRim: ViewModifier {
 
     private func rim(angle: Double) -> some View {
         ZStack {
-            shape.strokeBorder(JarvisDesignTokens.primaryAccent.opacity(0.35), lineWidth: 1)
+            shape.strokeBorder(JarvisPalette.shared.primaryColor.opacity(0.35), lineWidth: 1)
             shape.strokeBorder(
                 AngularGradient(
                     stops: [
                         .init(color: .clear, location: 0),
                         .init(color: .clear, location: 0.52),
-                        .init(color: JarvisDesignTokens.primaryAccent, location: 0.78),
-                        .init(color: JarvisDesignTokens.rimGlint, location: 0.94),
+                        .init(color: JarvisPalette.shared.primaryColor, location: 0.78),
+                        .init(color: JarvisPalette.shared.primaryColor, location: 0.94),
                         .init(color: .clear, location: 1),
                     ],
                     center: .center,
@@ -266,7 +266,7 @@ struct JarvisRim: ViewModifier {
         let phase = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
         return shape
             .inset(by: -JarvisDesignTokens.rimRippleReach * phase)
-            .stroke(JarvisDesignTokens.primaryAccent, lineWidth: 1)
+            .stroke(JarvisPalette.shared.primaryColor, lineWidth: 1)
             .opacity((1 - phase) * 0.3 * state.opacity)
     }
 
@@ -321,8 +321,8 @@ struct JarvisShimmer: ViewModifier {
                 let fraction = frame.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: duration) / duration
                 let x = CGFloat(fraction) * 2 - 0.5
                 content.foregroundStyle(LinearGradient(
-                    colors: [.primary.opacity(0.78), JarvisDesignTokens.primaryAccent, .primary,
-                             JarvisDesignTokens.primaryAccent, .primary.opacity(0.78)],
+                    colors: [.primary.opacity(0.78), JarvisPalette.shared.primaryColor, .primary,
+                             JarvisPalette.shared.primaryColor, .primary.opacity(0.78)],
                     startPoint: UnitPoint(x: x - 0.38, y: 0.35),
                     endPoint: UnitPoint(x: x + 0.38, y: 0.65)
                 ))
@@ -499,7 +499,7 @@ private struct JarvisLabelledContent: View {
 
     private var tint: Color {
         if isDestructive { return .red }
-        return isEmphasised ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.controlInk
+        return isEmphasised ? JarvisPalette.shared.primaryColor : JarvisDesignTokens.controlInk
     }
 
     var body: some View {
@@ -656,9 +656,9 @@ struct JarvisTileButton: View {
             HStack(spacing: 10) {
                 Image(systemName: systemImage)
                     .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .frame(width: 36, height: 36)
-                    .background(JarvisDesignTokens.primaryAccent.opacity(0.18), in: Circle())
+                    .background(JarvisPalette.shared.primaryColor.opacity(0.18), in: Circle())
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -794,7 +794,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                 Button { selection = item.tag } label: {
                     Text(item.title)
                         .font(font.weight(selection == item.tag ? .semibold : .regular))
-                        .foregroundStyle(selection == item.tag ? JarvisDesignTokens.primaryAccent : Color.secondary)
+                        .foregroundStyle(selection == item.tag ? JarvisPalette.shared.primaryColor : Color.secondary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, layout == .period
@@ -959,7 +959,7 @@ struct JarvisTextButton: View {
         Button(action: action) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
                 .frame(minWidth: JarvisDesignTokens.controlMinimumHeight, minHeight: JarvisDesignTokens.controlMinimumHeight)
                 .contentShape(Rectangle())
         }
@@ -980,7 +980,7 @@ struct JarvisStatusPill: View {
     var body: some View {
         Label(title, systemImage: systemImage)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+            .foregroundStyle(JarvisPalette.shared.secondaryColor)
             .lineLimit(1)
             .padding(.horizontal, theme.spacing.listRowVertical)
             .frame(minHeight: 28)
@@ -1072,7 +1072,7 @@ private struct JarvisControlGlyph: View {
     var tint: Color?
 
     private var color: Color {
-        (tint ?? (isSelected ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.controlInk))
+        (tint ?? (isSelected ? JarvisPalette.shared.primaryColor : JarvisDesignTokens.controlInk))
             .opacity(isDisabled ? 0.4 : 1)
     }
 
@@ -1097,10 +1097,10 @@ private struct JarvisControlGlyph: View {
                 Text(badge > 99 ? "99+" : "\(badge)")
                     .font(.system(size: 10, weight: .bold))
                     .monospacedDigit()
-                    .foregroundStyle(JarvisDesignTokens.primaryAccentForeground)
+                    .foregroundStyle(JarvisPalette.shared.onPrimaryColor)
                     .padding(.horizontal, theme.spacing.xSmall)
                     .frame(minWidth: 18, minHeight: 16)
-                    .background(JarvisDesignTokens.primaryAccent, in: Capsule())
+                    .background(JarvisPalette.shared.primaryColor, in: Capsule())
                     .offset(x: -2, y: 2)
                     .accessibilityHidden(true)
             }
@@ -1310,7 +1310,7 @@ struct JarvisComposerMenuButton<Content: View>: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
         .menuOrder(.fixed)
         .disabled(isDisabled)
         .accessibilityLabel(title)
@@ -1331,7 +1331,7 @@ private struct JarvisComposerGlyph: View {
             } else {
                 Image(systemName: systemImage)
                     .font(.system(size: iconSize, weight: .regular))
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             }
         }
         .frame(
@@ -1360,7 +1360,7 @@ struct JarvisWaveform: View {
             }
             context.stroke(
                 path,
-                with: .color(JarvisDesignTokens.primaryAccent),
+                with: .color(JarvisPalette.shared.primaryColor),
                 style: StrokeStyle(lineWidth: max(1.5, step * 0.5), lineCap: .round)
             )
         }

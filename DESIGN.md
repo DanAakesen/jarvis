@@ -12,6 +12,8 @@ Use the shared swipe row for iPhone row actions. A horizontal drag slides the ro
 
 `JarvisList` and `JarvisForm` own native iPhone list and form containers. Apply list style and editing behaviour at the call site. The note link picker keeps the system scroll background. The note reorder sheet keeps individual glass rows and its existing move actions.
 
+Read the owner's accent and readable on-accent text from `JarvisPalette`. Generated charts in Chat and Workspaces share the same series colours and area fill through `JarvisChartStyle`.
+
 Sheets with default sizing share the background through `jarvisSheetChrome()`. Pass explicit detents for full, medium and fit-to-content variants and keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action.
 
 ## One living neural background

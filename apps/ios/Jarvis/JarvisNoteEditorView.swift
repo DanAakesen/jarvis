@@ -132,7 +132,7 @@ struct JarvisNoteEditorSheet: View {
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving, action: cancel)
                 JarvisIconButton(title: copy.done, systemImage: "checkmark", identifier: "sheet.confirm", isBusy: saving,
-                                 isDisabled: blockedReason != nil, tint: JarvisDesignTokens.primaryAccent) {
+                                 isDisabled: blockedReason != nil, tint: JarvisPalette.shared.primaryColor) {
                     if isDirty { Task { await save() } } else { dismiss() }
                 }
             }

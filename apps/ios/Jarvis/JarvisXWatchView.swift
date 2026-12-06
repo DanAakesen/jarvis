@@ -81,7 +81,7 @@ struct JarvisXWatchView: View {
         JarvisRowButton(identifier: "proactive.xWatch.\(watch.id)", action: { selection = watch }) {
             JarvisThemeHStack(alignment: .center, spacing: .medium) {
                 JarvisIcon(watch.handle == nil ? .number : .at)
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .frame(width: 24)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
@@ -283,7 +283,7 @@ private struct JarvisXWatchEditor: View {
             deliveryRow("Inbox only", symbol: "tray", choice: .inbox)
             deliveryRow("Inbox + phone notification", symbol: "bell", choice: .push)
             Divider()
-            Toggle("Follow updates", isOn: $draft.enabled).tint(JarvisDesignTokens.primaryAccent)
+            Toggle("Follow updates", isOn: $draft.enabled).tint(JarvisPalette.shared.primaryColor)
                 .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
         }
     }
@@ -295,7 +295,7 @@ private struct JarvisXWatchEditor: View {
                 Label(title, systemImage: symbol)
                 Spacer(minLength: 0)
                 if draft.delivery == choice {
-                    JarvisIcon(.checkmark).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    JarvisIcon(.checkmark).foregroundStyle(JarvisPalette.shared.primaryColor)
                         .accessibilityHidden(true)
                 }
             }

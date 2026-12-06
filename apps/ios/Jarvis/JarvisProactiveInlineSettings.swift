@@ -34,7 +34,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             if editor != nil { sections }
         }
         .environment(\.locale, language.locale)
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
         .task(id: loadToken) { await loadSettings() }
         .task(id: saveToken) { await performSave() }
     }
@@ -332,7 +332,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         Text(text(.editorSaving))
                     case .saved:
                         JarvisIcon(.checkmarkCircleFill)
-                            .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                            .foregroundStyle(JarvisPalette.shared.secondaryColor)
                             .accessibilityHidden(true)
                         Text(text(.editorSaved))
                     case .failed(let failure):

@@ -126,7 +126,7 @@ struct JarvisSettingsArea: View {
             .jarvisSwipeBack()
             .jarvisPageHeader { header }
             .environment(\.locale, language.locale)
-            .tint(JarvisDesignTokens.settingsAccent)
+            .tint(JarvisPalette.shared.primaryColor)
             .jarvisPageFooter {
                 bottomBar
             }
@@ -279,7 +279,7 @@ struct JarvisSettingsArea: View {
                 if section == .general && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section {
                         Toggle(copy(.openingScreen), isOn: appearanceToggle("opening-screen", current: openingEnabled))
-                            .tint(JarvisDesignTokens.primaryAccent)
+                            .tint(JarvisPalette.shared.primaryColor)
                             .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.openingScreen")
                     } footer: {
@@ -288,7 +288,7 @@ struct JarvisSettingsArea: View {
                     .textCase(nil)
                     Section {
                         Toggle(copy(.backgroundMotion), isOn: appearanceToggle("background-motion", current: backgroundMotion))
-                            .tint(JarvisDesignTokens.primaryAccent)
+                            .tint(JarvisPalette.shared.primaryColor)
                             .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.backgroundMotion")
                     } footer: {
@@ -496,7 +496,7 @@ struct JarvisSettingsArea: View {
         JarvisThemeHStack(spacing: .medium) {
             Image(systemName: symbol(for: row.id))
                 .font(.system(size: JarvisDesignTokens.settingsIconSize))
-                .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisDesignTokens.primaryAccent)
+                .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisPalette.shared.primaryColor)
                 .frame(width: JarvisDesignTokens.settingsIconSize)
                 .accessibilityHidden(true)
             layout {

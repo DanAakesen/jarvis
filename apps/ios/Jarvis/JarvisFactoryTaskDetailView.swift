@@ -146,7 +146,7 @@ struct JarvisFactoryTaskDetailView: View {
                                 Capsule()
                                     .fill(stages[index + 1].state == "pending"
                                         ? Color.secondary.opacity(0.24)
-                                        : JarvisDesignTokens.secondaryAccent.opacity(0.75))
+                                        : JarvisPalette.shared.secondaryColor.opacity(0.75))
                                     .frame(maxWidth: .infinity, minHeight: 3, maxHeight: 3)
                             }
                         }
@@ -173,7 +173,7 @@ struct JarvisFactoryTaskDetailView: View {
                                     .accessibilityAddTraits(selected?.id == stage.id ? .isSelected : [])
                                     Text(stage.label)
                                         .font(.caption2.weight(stage.state == "current" ? .semibold : .regular))
-                                        .foregroundStyle(stage.state == "current" ? JarvisDesignTokens.primaryAccent : Color.secondary)
+                                        .foregroundStyle(stage.state == "current" ? JarvisPalette.shared.primaryColor : Color.secondary)
                                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2)
                                         .multilineTextAlignment(.center)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -256,7 +256,7 @@ struct JarvisFactoryTaskDetailView: View {
                 ForEach(Array(runs.prefix(8).enumerated()), id: \.offset) { _, check in
                     HStack(spacing: 7) {
                         JarvisIcon(check.state == "passed" ? .checkmarkCircleFill : check.state == "failed" ? .xmarkOctagonFill : .clock)
-                            .foregroundStyle(check.state == "failed" ? JarvisStatusRole.failure.color : check.state == "passed" ? JarvisDesignTokens.secondaryAccent : .secondary)
+                            .foregroundStyle(check.state == "failed" ? JarvisStatusRole.failure.color : check.state == "passed" ? JarvisPalette.shared.secondaryColor : .secondary)
                         Text(check.name).font(.caption).lineLimit(1)
                         Spacer(minLength: 4)
                         Text(check.conclusion ?? check.state).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
@@ -360,8 +360,8 @@ struct JarvisFactoryTaskDetailView: View {
 
     private func stageColor(_ state: String) -> Color {
         switch state {
-        case "complete": JarvisDesignTokens.secondaryAccent
-        case "current": JarvisDesignTokens.primaryAccent
+        case "complete": JarvisPalette.shared.secondaryColor
+        case "current": JarvisPalette.shared.primaryColor
         case "blocked": .red
         default: Color.secondary
         }
@@ -369,8 +369,8 @@ struct JarvisFactoryTaskDetailView: View {
 
     private func stageFill(_ state: String) -> Color {
         switch state {
-        case "complete": JarvisDesignTokens.secondaryAccent.opacity(0.16)
-        case "current": JarvisDesignTokens.primaryAccent.opacity(0.17)
+        case "complete": JarvisPalette.shared.secondaryColor.opacity(0.16)
+        case "current": JarvisPalette.shared.primaryColor.opacity(0.17)
         case "blocked": .red.opacity(0.17)
         default: Color.secondary.opacity(0.12)
         }

@@ -89,7 +89,7 @@ struct JarvisAppleMapsCard: View {
         .padding(.horizontal, JarvisDesignTokens.rowSpacing)
         .padding(.vertical, JarvisDesignTokens.iconLabelSpacing)
         .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceCornerRadius,
-                            tint: expanded ? JarvisDesignTokens.primaryAccent.opacity(0.12) : nil)
+                            tint: expanded ? JarvisPalette.shared.primaryColor.opacity(0.12) : nil)
     }
 
     @ViewBuilder private func estimateTime(_ place: AppleMapsPlace, _ result: AppleMapsResult) -> some View {
@@ -117,18 +117,18 @@ struct JarvisAppleMapsCard: View {
         return VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(.headline)
-                    .foregroundStyle(active ? JarvisDesignTokens.primaryAccent : Color.primary)
+                    .foregroundStyle(active ? JarvisPalette.shared.primaryColor : Color.primary)
                 Spacer(minLength: JarvisDesignTokens.compactSpacing)
                 if let meters = place.distanceMeters, meters.isFinite, meters >= 0 {
                     let distance = meters < 1000 ? "\(meters.formatted(.number.precision(.fractionLength(0)))) m"
                         : "\((meters / 1000).formatted(.number.precision(.fractionLength(0...1)))) km"
                     Text(distance).font(.subheadline.weight(.semibold))
-                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                         .accessibilityLabel("Route distance \(distance)")
                 }
                 if let disclosure {
                     JarvisIcon(disclosure ? .chevronUp : .chevronDown)
-                        .font(.caption).foregroundStyle(active ? JarvisDesignTokens.primaryAccent : Color.secondary).accessibilityHidden(true)
+                        .font(.caption).foregroundStyle(active ? JarvisPalette.shared.primaryColor : Color.secondary).accessibilityHidden(true)
                 }
             }
             if !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style) }
@@ -154,7 +154,7 @@ struct JarvisAppleMapsCard: View {
             }
             if let selected = selectedPlace(in: result), let path = selected.path, path.count > 1 {
                 MapPolyline(coordinates: path.map { .init(latitude: $0.latitude, longitude: $0.longitude) })
-                    .stroke(JarvisDesignTokens.primaryAccent, lineWidth: 4)
+                    .stroke(JarvisPalette.shared.primaryColor, lineWidth: 4)
             }
         }
         .mapStyle(.standard)
