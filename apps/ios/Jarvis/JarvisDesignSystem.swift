@@ -338,6 +338,41 @@ extension JarvisList where Head == EmptyView {
     }
 }
 
+/// Shared native sheet presentation chrome. Apply explicit sizing only for sheets that supply detents.
+private struct JarvisSheetChrome: ViewModifier {
+    let detents: Set<PresentationDetent>?
+    let dragIndicator: Visibility?
+
+    func body(content: Content) -> some View {
+        sized(content)
+            .presentationBackground { JarvisScreenBackground() }
+    }
+
+    @ViewBuilder private func sized(_ content: Content) -> some View {
+        if let detents, let dragIndicator {
+            content
+                .presentationDetents(detents)
+                .presentationDragIndicator(dragIndicator)
+        } else if let detents {
+            content.presentationDetents(detents)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// Apply the app-owned sheet surface with the system's default presentation sizing.
+    func jarvisSheetChrome() -> some View {
+        modifier(JarvisSheetChrome(detents: nil, dragIndicator: nil))
+    }
+
+    /// Apply the app-owned sheet surface and native sizing controls at the sheet root.
+    func jarvisSheetChrome(detents: Set<PresentationDetent>, dragIndicator: Visibility? = nil) -> some View {
+        modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator))
+    }
+}
+
 extension View {
     /// A page's background: the neural network with the orb behind the content, the same on every page. The page
     /// chrome owns this, so no screen draws its own orb. Sheets and forms use `jarvisAmbientBackground()`, which
