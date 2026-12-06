@@ -17,6 +17,7 @@ extension View {
 }
 /// Round glass icon button with an accent symbol and a native-size hit target.
 struct WatchIconButton: View {
+    @Environment(\.jarvisTheme) private var theme
     var systemName: String
     var label: String
     var action: () -> Void
@@ -24,7 +25,7 @@ struct WatchIconButton: View {
         Button(action: action) {
             JarvisIcon(systemName: systemName).font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget).watchGlass(in: Circle()).contentShape(Circle())
+                .frame(width: theme.size.touchTarget, height: theme.size.touchTarget).watchGlass(in: Circle()).contentShape(Circle())
         }.buttonStyle(.plain).accessibilityLabel(label)
     }
 }
@@ -35,6 +36,7 @@ struct WatchLabelledButton: View {
     var tint: Color?
     var action: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.jarvisTheme) private var theme
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
@@ -44,7 +46,7 @@ struct WatchLabelledButton: View {
                 }
             }
             .foregroundStyle(tint ?? JarvisPalette.shared.primaryDarkColor)
-            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget).watchGlass(in: Capsule()).contentShape(Capsule())
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget).watchGlass(in: Capsule()).contentShape(Capsule())
         }.buttonStyle(.plain).accessibilityLabel(title)
     }
 }
@@ -111,6 +113,7 @@ struct WatchGlyph: View {
     }
 }
 struct JarvisWatchAction: View {
+    @Environment(\.jarvisTheme) private var theme
     var title: String
     var kind: WatchGlyph.Kind
     var action: () -> Void
@@ -120,7 +123,7 @@ struct JarvisWatchAction: View {
                 WatchGlyph(kind: kind).frame(width: 34, height: 26)
                 Text(title).font(.system(.body, design: .rounded, weight: .semibold))
                 Spacer(minLength: 0)
-            }.padding(.horizontal, 14).frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget).modifier(WatchSurface())
+            }.padding(.horizontal, 14).frame(minHeight: theme.size.touchTarget).modifier(WatchSurface())
         }.buttonStyle(.plain).accessibilityLabel(title)
     }
 }
@@ -134,12 +137,13 @@ struct WatchLogLiftComplicationView: View {
 }
 
 struct WatchPrimaryAction: View {
+    @Environment(\.jarvisTheme) private var theme
     var title: String
     var action: () -> Void
     var body: some View {
         Button(action: action) {
             Text(title).font(.system(.body, design: .rounded, weight: .semibold))
-                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
         }.buttonStyle(.borderedProminent).tint(JarvisPalette.shared.primaryDarkColor).foregroundStyle(.black)
     }
 }

@@ -48,7 +48,7 @@ struct WatchVoiceView: View {
             WatchLabelledButton(title: model.muted ? "Unmute" : "Mute", systemName: model.muted ? "mic.slash.fill" : "mic.fill") {
                 Task { await model.setMuted() }
             }
-            WatchLabelledButton(title: "End", systemName: "phone.down.fill", tint: .red) {
+            WatchLabelledButton(title: "End", systemName: "phone.down.fill", tint: JarvisStatusRole.destructive.color) {
                 Task { await model.endVoice() }
             }
         }

@@ -105,7 +105,7 @@ private struct FactoryActivityProgressRail: View {
         switch state {
         case "complete": JarvisPalette.shared.secondaryColor.opacity(0.85)
         case "current": accent
-        case "blocked": .red
+        case "blocked": JarvisStatusRole.failure.color
         default: Color.secondary.opacity(0.35)
         }
     }
