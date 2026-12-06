@@ -73,7 +73,7 @@ struct JarvisTodayScreen: View {
 
     var body: some View {
         JarvisList(customRowBackgrounds: true) {
-            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 JarvisHealthSyncIssue(state: healthSyncState, language: language)
                 upNext
                 JarvisTodayActivityCard(model: model, language: language, fixtureMode: fixtureMode)
@@ -85,7 +85,7 @@ struct JarvisTodayScreen: View {
                 }
             }
             .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-            .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.medium)
+            .jarvisPadding(.bottom, .medium)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
                 Color.clear
@@ -419,7 +419,7 @@ struct JarvisTodayScreen: View {
         let radius = JarvisDesignTokens.surfaceRadius
         let shape = UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0, bottomLeadingRadius: last ? radius : 0,
                                            bottomTrailingRadius: last ? radius : 0, topTrailingRadius: first ? radius : 0)
-        return VStack(alignment: .leading, spacing: 0) { content() }.padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+        return VStack(alignment: .leading, spacing: 0) { content() }.jarvisPadding(.horizontal, .large)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background { JarvisDashboardCardFill(shape: shape, horizontal: true) }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)

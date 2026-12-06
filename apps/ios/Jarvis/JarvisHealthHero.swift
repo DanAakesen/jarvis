@@ -118,7 +118,7 @@ struct JarvisHealthHeroStat: View {
     var tint: Color = .primary
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(value).font(.title.weight(.bold)).foregroundStyle(tint).minimumScaleFactor(0.7).lineLimit(1)
             Text(title).font(.caption).foregroundStyle(.secondary)
         }
@@ -172,7 +172,7 @@ struct JarvisHealthBarChart: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(JarvisDesignTokens.healthAccent)
                             .padding(.horizontal, JarvisDesignTokens.healthMenuSpacing + 2)
-                            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.xSmall)
+                            .jarvisPadding(.vertical, .xSmall)
                             .background(JarvisDesignTokens.healthAccent.opacity(0.15), in: Capsule())
                             .accessibilityLabel("\(copy.text(.targetLabel)) \(format(target)) \(unit)")
                             .accessibilityIdentifier("\(identifier).target")

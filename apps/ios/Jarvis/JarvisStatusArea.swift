@@ -25,7 +25,7 @@ struct JarvisStatusArea: View {
     var body: some View {
         VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     content
                 }
                     .padding(.horizontal)
@@ -196,7 +196,7 @@ struct JarvisStatusArea: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.xSmall)
+        .jarvisPadding(.horizontal, .xSmall)
     }
 
     // MARK: Rows
@@ -447,7 +447,7 @@ struct JarvisStatusArea: View {
             } detail: {
                 if let smoke {
                     ForEach(smoke.entries) { entry in
-                        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                             Text(JarvisStatusLogic.readable(entry.id) + " · " + text(entry.status.localizationKey))
                             if let reason = entry.reason { Text(JarvisStatusLogic.readable(reason)).foregroundStyle(.secondary) }
                         }.font(.subheadline)
@@ -501,7 +501,7 @@ private struct JarvisStatusRow<Detail: View>: View {
                         .foregroundStyle(tint)
                         .frame(width: 24)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(title).font(.body).foregroundStyle(.primary).lineLimit(2)
                         if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                         if dynamicTypeSize.isAccessibilitySize {
@@ -536,7 +536,7 @@ private struct JarvisStatusRow<Detail: View>: View {
             if isExpanded {
                 detail()
                     .padding(.leading, 34)
-                    .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+                    .jarvisPadding(.bottom, .listRowVertical)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

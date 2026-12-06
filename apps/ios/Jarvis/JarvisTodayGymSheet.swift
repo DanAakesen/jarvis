@@ -83,7 +83,7 @@ struct JarvisTodayGymSheet: View {
                         .environment(\.locale, language.locale)
                         .accessibilityIdentifier("today.log.date")
                         .padding(.horizontal)
-                        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.small)
+                        .jarvisPadding(.vertical, .small)
                         .jarvisDashboardSurface()
                     if kind == .lift {
                         liftFields
@@ -102,7 +102,7 @@ struct JarvisTodayGymSheet: View {
                     }
                 }
                 .padding(.horizontal)
-                .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+                .jarvisPadding(.vertical, .listRowVertical)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { formHeight = $0 }
             }
             .scrollBounceBehavior(.basedOnSize)

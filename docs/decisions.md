@@ -4,7 +4,7 @@
 
 | Date | Decision |
 | --- | --- |
-| 2026-12-06 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | U0 guard uses a Linux Python ratchet for screen-owned `glassEffect` and `ButtonStyle`; shared controls/renderers are the documented owners. U1's pure-data theme vocabulary lives in `JarvisCore/Theme`; page/header metrics have migrated and common padding roles are being replaced with exact-value spacing tokens. The owner profile still needs app-root wiring. |
+| 2026-12-06 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | U0 guard uses a Linux Python ratchet for screen-owned `glassEffect` and `ButtonStyle`; shared controls/renderers are the documented owners. U1's pure-data theme vocabulary lives in `JarvisCore/Theme`. U2 profile density and U3 radius/motion now reach migrated shared UI recipes, preserving defaults; OS Reduce Motion wins. The app root still needs the separately owned profile injection. |
 
 Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for what to do next. Merged code and offline fixtures are not live provider or physical-device acceptance.
 

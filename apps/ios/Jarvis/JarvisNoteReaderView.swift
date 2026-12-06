@@ -62,7 +62,7 @@ struct JarvisNoteBodyView: View {
                                     ForEach(table.rows[index].indices, id: \.self) { column in
                                         Text(inline(table.rows[index][column]))
                                             .fontWeight(index == 0 ? .semibold : .regular)
-                                            .padding(JarvisSwiftUITheme.baseline.spacing.small)
+                                            .jarvisPadding(.small)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .background(Color.primary.opacity(index == 0 ? 0.15 : 0.075))
                                     }
@@ -103,7 +103,7 @@ struct JarvisNoteBodyView: View {
         } else if block.headingLevel > 0 {
             Text(inline(block.text))
                 .font(headingFont(block.headingLevel))
-                .padding(.top, JarvisSwiftUITheme.baseline.spacing.small)
+                .jarvisPadding(.top, .small)
                 .accessibilityAddTraits(.isHeader)
         } else if block.isChecklist {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -127,7 +127,7 @@ struct JarvisNoteBodyView: View {
             Text(inline(block.text))
                 .italic()
                 .foregroundStyle(.secondary)
-                .padding(.leading, JarvisSwiftUITheme.baseline.spacing.medium)
+                .jarvisPadding(.leading, .medium)
         } else {
             Text(inline(block.text)).font(.body)
         }
@@ -206,7 +206,7 @@ struct JarvisNoteReaderView: View {
                     },
                     onOpenTarget: openTarget
                 )
-                .padding(.top, JarvisSwiftUITheme.baseline.spacing.xSmall)
+                .jarvisPadding(.top, .xSmall)
                 JarvisRowGroup {
                     JarvisDetailRow(
                         title: copy[.linkedNotes], identifier: "reader.linked",

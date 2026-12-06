@@ -477,11 +477,12 @@ private struct JarvisLoadingShimmer: ViewModifier {
 
     func body(content: Content) -> some View {
         content.overlay {
-            if visible && scenePhase == .active && !reduceMotion && !forceReducedMotion {
+                if visible && scenePhase == .active && !reduceMotion && theme.motion.scale > 0 && !forceReducedMotion {
                 TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
                     GeometryReader { geometry in
+                        let duration = 2.4 / theme.motion.scale
                         let phase = timeline.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: 2.4) / 2.4
+                            .truncatingRemainder(dividingBy: duration) / duration
                         let travel = layoutDirection == .rightToLeft ? 1 - phase : phase
                         LinearGradient(colors: [.clear, .primary.opacity(0.14), .clear],
                                        startPoint: .leading, endPoint: .trailing)

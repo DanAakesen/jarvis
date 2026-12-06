@@ -273,7 +273,7 @@ struct VoiceScreenView: View {
                                 Image(systemName: media.kind == .video ? "video.fill" : "rectangle.on.rectangle")
                                     .font(.caption2)
                                     .foregroundStyle(.white)
-                                    .padding(JarvisSwiftUITheme.baseline.spacing.xxSmall)
+                                    .jarvisPadding(.xxSmall)
                             }
                         }
                         .accessibilityLabel(sentMediaLabel(media.kind))

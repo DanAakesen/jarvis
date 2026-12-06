@@ -13,7 +13,7 @@ final class JarvisThemeSpecTests: XCTestCase {
         XCTAssertEqual(theme.size.skeletonHeroHeight, 156)
         XCTAssertEqual(theme.size.compactChartHeight, 96)
         XCTAssertEqual(theme.typography, .init(caption: 13, small: 14, body: 16, subsection: 17, lead: 18, subheading: 22, title: 32))
-        XCTAssertEqual(theme.motion, .init(short: 0.18, standard: 0.3, long: 0.55))
+        XCTAssertEqual(theme.motion, .init(short: 0.18, standard: 0.3, long: 0.55, scale: 1))
         XCTAssertEqual(theme.material.darkFillOpacity, 0.36)
         XCTAssertEqual(theme.material.darkSolidFallback, .init(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255))
         XCTAssertEqual(theme.colors.pageDark, .init(red: 7.0 / 255, green: 9.0 / 255, blue: 15.0 / 255))

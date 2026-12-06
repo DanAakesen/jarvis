@@ -151,7 +151,7 @@ struct JarvisCalendarPage: View {
                         startDraft(at: calendar.date(bySettingHour: 9, minute: 0, second: 0, of: date) ?? date)
                     }
                 }
-            }.padding(.horizontal).padding(.vertical, JarvisSwiftUITheme.baseline.spacing.xSmall)
+            }.padding(.horizontal).jarvisPadding(.vertical, .xSmall)
         }
         .disabled(busy)
         .environment(\.calendar, calendar).environment(\.timeZone, calendar.timeZone)

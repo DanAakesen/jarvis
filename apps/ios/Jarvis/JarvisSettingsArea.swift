@@ -194,8 +194,8 @@ struct JarvisSettingsArea: View {
                                    items: sectionItems, selection: $selectedSection)
             }
         }
-        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
-        .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.small)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.bottom, .small)
     }
 
     private var visibleSections: [JarvisSettingsSection] {
@@ -348,7 +348,7 @@ struct JarvisSettingsArea: View {
     }
 
     private var bottomBar: some View {
-        VStack(spacing: JarvisSwiftUITheme.baseline.spacing.small) {
+        JarvisThemeVStack(spacing: .small) {
             sectionPicker
             HStack(spacing: JarvisDesignTokens.settingsSectionSpacing) {
                 JarvisSearchField(
@@ -362,9 +362,9 @@ struct JarvisSettingsArea: View {
                 ) { path.append(.newDeployment) }
                 .accessibilityHint(client == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
             }
-            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+            .jarvisPadding(.horizontal, .large)
         }
-        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.small)
+        .jarvisPadding(.vertical, .small)
     }
 
     private func appearanceToggle(_ key: String, current: Bool) -> Binding<Bool> {
@@ -493,7 +493,7 @@ struct JarvisSettingsArea: View {
         let layout = stacksValue
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall))
             : AnyLayout(HStackLayout(spacing: JarvisDesignTokens.settingsSectionSpacing))
-        HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+        JarvisThemeHStack(spacing: .medium) {
             Image(systemName: symbol(for: row.id))
                 .font(.system(size: JarvisDesignTokens.settingsIconSize))
                 .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisDesignTokens.primaryAccent)

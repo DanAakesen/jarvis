@@ -74,7 +74,7 @@ struct JarvisTaskRowContent: View {
                 title: task.done ? copy.completed : copy.complete, isDone: task.done, isBusy: isBusy,
                 identifier: "notes.task.ring.\(task.id)", action: task.done ? nil : onComplete
             )
-            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(JarvisTaskTitle.formatted(task.text))
                     .font(.body)
                     .foregroundStyle(.primary)
@@ -96,13 +96,13 @@ struct JarvisTaskRowContent: View {
                         .foregroundStyle(task.priority == .high ? Color.red : JarvisDesignTokens.primaryAccent)
                 }
             }
-            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+            .jarvisPadding(.vertical, .listRowVertical)
             if isPinned {
                 Image(systemName: "pin.fill").foregroundStyle(.secondary).accessibilityHidden(true)
             }
         }
-        .padding(.leading, JarvisSwiftUITheme.baseline.spacing.xSmall)
-        .padding(.trailing, JarvisSwiftUITheme.baseline.spacing.large)
+        .jarvisPadding(.leading, .xSmall)
+        .jarvisPadding(.trailing, .large)
         .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -214,7 +214,7 @@ struct JarvisTaskDetailSheet: View {
                             }
                         }
                         .font(.title2)
-                        .padding(.top, JarvisSwiftUITheme.baseline.spacing.compact)
+                        .jarvisPadding(.top, .compact)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("task.title")
                     }
@@ -229,7 +229,7 @@ struct JarvisTaskDetailSheet: View {
                             systemImage: "doc.text", identifier: "task.source", isDisabled: busy || dirty,
                             action: onOpenSource.map { open in { open(task.path) } }
                         )
-                        Divider().padding(.leading, JarvisSwiftUITheme.baseline.spacing.large)
+                        Divider().jarvisPadding(.leading, .large)
                         JarvisDetailRow(
                             title: copy.dueDate,
                             value: JarvisTaskFormat.due(date: due, time: time, today: today, language: copy.language) ?? copy.noDate,
@@ -237,7 +237,7 @@ struct JarvisTaskDetailSheet: View {
                             action: editable ? { titleFocused = false; scheduleExpanded.toggle() } : nil
                         )
                         if scheduleExpanded && editable { scheduleFields.disabled(busy) }
-                        Divider().padding(.leading, JarvisSwiftUITheme.baseline.spacing.large)
+                        Divider().jarvisPadding(.leading, .large)
                         if editable {
                             Menu {
                                 ForEach([VaultTask.Priority.normal, .medium, .high], id: \.rawValue) { value in
@@ -250,7 +250,7 @@ struct JarvisTaskDetailSheet: View {
                             .buttonStyle(.plain)
                             .disabled(busy)
                         } else { priorityRow }
-                        Divider().padding(.leading, JarvisSwiftUITheme.baseline.spacing.large)
+                        Divider().jarvisPadding(.leading, .large)
                         JarvisDetailRow(
                             title: copy.scope, value: JarvisTaskFormat.scope(scope, copy: copy),
                             systemImage: "folder", identifier: "task.scope", isDisabled: busy,
@@ -258,7 +258,7 @@ struct JarvisTaskDetailSheet: View {
                         )
                         if scopeExpanded && editable {
                             ForEach([VaultTaskScope.personal, .work], id: \.rawValue) { value in
-                                Divider().padding(.leading, JarvisSwiftUITheme.baseline.spacing.large)
+                                Divider().jarvisPadding(.leading, .large)
                                 JarvisChoiceRow(
                                     title: JarvisTaskFormat.scope(value, copy: copy),
                                     systemImage: value == .work ? "briefcase" : "person",
@@ -327,7 +327,7 @@ struct JarvisTaskDetailSheet: View {
                 }
             }
         }
-        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+        .jarvisPadding(.horizontal, .large)
         .padding(.bottom, JarvisDesignTokens.rowSpacing)
     }
 
@@ -683,7 +683,7 @@ struct JarvisTaskOptionsSheet: View {
                     title: copy.work, systemImage: "briefcase", isSelected: scope == .work,
                     identifier: "options.scope.work"
                 ) { scope = .work }
-                Divider().padding(.leading, JarvisSwiftUITheme.baseline.spacing.large)
+                Divider().jarvisPadding(.leading, .large)
                 JarvisChoiceRow(
                     title: copy.personal, systemImage: "person", isSelected: scope == .personal,
                     identifier: "options.scope.personal"
@@ -692,9 +692,9 @@ struct JarvisTaskOptionsSheet: View {
             Text(copy.priority).font(.headline).accessibilityAddTraits(.isHeader)
             JarvisRowGroup {
                 JarvisChoiceRow(title: copy.priorityNormal, isSelected: priority == .normal, identifier: "options.priority.normal") { priority = .normal }
-                Divider().padding(.leading, JarvisSwiftUITheme.baseline.spacing.large)
+                Divider().jarvisPadding(.leading, .large)
                 JarvisChoiceRow(title: copy.priorityMedium, systemImage: "flag", isSelected: priority == .medium, identifier: "options.priority.medium") { priority = .medium }
-                Divider().padding(.leading, JarvisSwiftUITheme.baseline.spacing.large)
+                Divider().jarvisPadding(.leading, .large)
                 JarvisChoiceRow(title: copy.priorityHigh, systemImage: "flag.fill", isSelected: priority == .high, identifier: "options.priority.high") { priority = .high }
             }
             Spacer(minLength: 0)

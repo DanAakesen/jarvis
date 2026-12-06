@@ -105,7 +105,7 @@ struct JarvisActivitySheet: View {
     /// Title level with the shared glass buttons, inside the content so the sheet has one background and the
     /// close button sits centred in its own circle rather than in a second toolbar capsule.
     private var header: some View {
-        HStack(alignment: .center, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+        JarvisThemeHStack(alignment: .center, spacing: .medium) {
             Text(copy(.activityTitle))
                 .font(.system(size: JarvisSwiftUITheme.baseline.typography.title, weight: .bold))
                 .foregroundStyle(.primary)
@@ -113,7 +113,7 @@ struct JarvisActivitySheet: View {
                 .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("page.title")
-            HStack(spacing: JarvisSwiftUITheme.baseline.spacing.small) {
+            JarvisThemeHStack(spacing: .small) {
                 let items = model.nowFeed?.items ?? []
                 JarvisIconButton(
                     title: copy(.clearAll),
@@ -131,12 +131,12 @@ struct JarvisActivitySheet: View {
                 ) { dismiss() }
             }
         }
-        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
-        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.small)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .small)
     }
 
     private func pageHead(_ feed: JarvisNowFeed?) -> some View {
-        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if let feed {
                 JarvisPageHeadline(phrase: JarvisNotificationsPagePhrase.make(
                     needsYou: model.backgroundPresentation.actionable.count,
@@ -166,7 +166,7 @@ struct JarvisActivitySheet: View {
             JarvisSectionHeadline(JarvisFactoryLocalization.string(.backgroundTask, language: language))
             JarvisRowGroup {
                 ForEach(tasks) { task in
-                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(task.title).font(.body)
                         if let detail = task.detail { Text(detail).font(.footnote).foregroundStyle(.secondary) }
                     }
@@ -194,7 +194,7 @@ struct JarvisActivitySheet: View {
             }
             .padding(.top, JarvisDesignTokens.chatMessageSpacing)
         } label: {
-            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(copy(.failedChecksTitle)).font(.headline)
                 Text(String(format: copy(.failedChecksSummary), tasks.count))
                     .font(.footnote)
@@ -207,7 +207,7 @@ struct JarvisActivitySheet: View {
 
     private func failedTaskRow(_ task: BackgroundTaskRecord) -> some View {
         HStack(alignment: .center, spacing: JarvisDesignTokens.chatComposerSpacing) {
-            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(task.title).font(.body)
                 if let detail = task.detail {
                     Text(detail).font(.callout).foregroundStyle(.secondary)
@@ -237,7 +237,7 @@ struct JarvisActivitySheet: View {
             JarvisRowGroup {
                 ForEach(tasks, id: \.id) { task in
                     taskLink(task.id, identifier: "activity.running.open.\(task.id)") {
-                        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                             Text(task.title).font(.body.weight(.medium))
                             Text(task.activity).font(.subheadline).foregroundStyle(.secondary)
                             Text("\(task.project) · \(task.agent.capitalized)").font(.caption).foregroundStyle(.secondary)
@@ -270,7 +270,7 @@ struct JarvisActivitySheet: View {
         return VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
             HStack(alignment: .center, spacing: JarvisDesignTokens.chatComposerSpacing) {
                 taskLink(group.latest.factoryTaskID, identifier: "activity.open.\(group.latest.id)") {
-                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(group.latest.title).font(.body)
                         HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
                             Text(timeString(group.latest.at))
@@ -327,7 +327,7 @@ struct JarvisActivitySheet: View {
                         ForEach(group.items.dropFirst(), id: \.id) { item in
                             HStack(alignment: .center) {
                                 taskLink(item.factoryTaskID, identifier: "activity.open.\(item.id)") {
-                                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                                         Text(item.title).font(.callout)
                                         Text(timeString(item.at)).font(.caption).foregroundStyle(.secondary)
                                     }

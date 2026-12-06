@@ -137,7 +137,7 @@ struct WorkspacesView: View {
     private var isInitialLoading: Bool { !isCurrentFilter || (loadState == .loading && !hasLoadedPage) }
 
     @ViewBuilder private var pageHead: some View {
-        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if isCurrentFilter && hasLoadedPage {
                 JarvisPageHeadline(phrase: JarvisPagePhrase(markup: formatted(.pageSummary, items.count)))
             }
@@ -172,7 +172,7 @@ struct WorkspacesView: View {
                 JarvisLabelledButton(title: text(.retry)) { refresh() }
             }
         }
-        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+        .jarvisPadding(.horizontal, .large)
     }
 
     private var results: some View {
@@ -264,7 +264,7 @@ struct WorkspacesView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: JarvisDesignTokens.iconSize, height: JarvisDesignTokens.iconSize)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.title)
                                 .font(.body.weight(.semibold))
@@ -321,7 +321,7 @@ struct WorkspacesView: View {
                 }
             }
         }
-        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+        .jarvisPadding(.vertical, .listRowVertical)
         .jarvisSwipeRow(leading: [
             .init(id: "workspaces.swipe.pin.\(item.id)", title: text(item.pinned ? .unpin : .pin),
                 systemImage: item.pinned ? "pin.slash" : "pin") {

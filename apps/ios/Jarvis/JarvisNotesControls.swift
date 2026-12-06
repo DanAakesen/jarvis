@@ -75,7 +75,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                     .font(.body.weight(.medium))
                     .foregroundStyle(Color.primary.opacity(isCancelDisabled ? 0.4 : 1))
                     .lineLimit(1)
-                    .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.medium)
+                    .jarvisPadding(.horizontal, .medium)
                     .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
                     .contentShape(Rectangle())
             }
@@ -98,7 +98,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.medium)
+                .jarvisPadding(.horizontal, .medium)
                 .frame(minWidth: JarvisDesignTokens.chatMinimumTapTarget, minHeight: JarvisDesignTokens.chatMinimumTapTarget)
                 .contentShape(Rectangle())
             }
@@ -108,10 +108,10 @@ struct JarvisEditorAccessory<Tools: View>: View {
             .accessibilityHint(saveHint)
             .accessibilityIdentifier("editor.save")
         }
-        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.small)
+        .jarvisPadding(.horizontal, .small)
         .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
         .padding(.horizontal, JarvisDesignTokens.notesHorizontalInset)
-        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.compact)
+        .jarvisPadding(.vertical, .compact)
     }
 }
 
@@ -178,8 +178,8 @@ struct JarvisDetailRow: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
-        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .listRowVertical)
         .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -227,8 +227,8 @@ struct JarvisChoiceRow: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
-            .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .listRowVertical)
             .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.notesRowMinimumHeight, alignment: .leading)
             .contentShape(Rectangle())
         }

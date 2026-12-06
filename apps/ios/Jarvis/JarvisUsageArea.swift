@@ -201,7 +201,7 @@ struct JarvisUsageArea: View {
         let value = summary.value(in: bucket)
         let amount = summary.usesCost
             ? cost(value) : number(value)
-        return VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.small) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
             (Text(amount + " ") + Text(text(summary.usesCost ? .currencyUnit : .usageRecords)).font(.caption.weight(.semibold)))
                 .font(.largeTitle.weight(.bold))
                 .lineLimit(1)
@@ -391,7 +391,7 @@ struct JarvisUsageArea: View {
                 : AnyLayout(HStackLayout(spacing: JarvisSwiftUITheme.baseline.spacing.small))
             VStack(alignment: .leading, spacing: 4) {
                 layout {
-                    HStack(spacing: JarvisSwiftUITheme.baseline.spacing.small) {
+                    JarvisThemeHStack(spacing: .small) {
                         Circle()
                             .fill(palette[index % palette.count])
                             .frame(width: 10, height: 10)
@@ -403,7 +403,7 @@ struct JarvisUsageArea: View {
                             .layoutPriority(1)
                     }
                     if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                    HStack(spacing: JarvisSwiftUITheme.baseline.spacing.medium) {
+                    JarvisThemeHStack(spacing: .medium) {
                         Text((total > 0 ? slice.value / total : 0).formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale)))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)

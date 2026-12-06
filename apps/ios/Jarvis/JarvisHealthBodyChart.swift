@@ -26,7 +26,7 @@ struct JarvisHealthBodyChart: View {
                 JarvisHealthDetailView(client: client, capabilities: capabilities,
                     kind: .metric(metric.metricName, metric.title, period), language: language, allBodyMetric: allBodyMetric)
             } label: {
-                VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     HStack {
                         Text(copy.text(metric.title)).font(.subheadline.weight(.semibold))
                         Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
@@ -40,7 +40,7 @@ struct JarvisHealthBodyChart: View {
                                 Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
                                 dateLabel(reading)
                             }
-                            VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                                 value(reading)
                                 dateLabel(reading)
                             }

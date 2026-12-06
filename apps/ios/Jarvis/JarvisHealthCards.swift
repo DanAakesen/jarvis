@@ -91,7 +91,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                     JarvisLabelledButton(title: "Scan meal", systemImage: "camera", isDisabled: onPhoto == nil) {
                         Task { await openCamera() }
                     }
-                }.frame(maxWidth: .infinity).padding(.top, JarvisSwiftUITheme.baseline.spacing.xSmall).id("meal-actions")
+                }.frame(maxWidth: .infinity).jarvisPadding(.top, .xSmall).id("meal-actions")
                 if let captureError { Text(captureError).font(.footnote) }
                 if let mealReceipt { Text("\(number(mealReceipt.energyKcal)) kcal logged").font(.footnote).accessibilityIdentifier("health.nutrition.saved") }
                 Divider()

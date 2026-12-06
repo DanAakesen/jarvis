@@ -222,7 +222,7 @@ struct JarvisComponentGallery: View {
             }
             JarvisRowGroup {
                 ForEach(0..<2, id: \.self) { index in
-                    VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text("Row \(index + 1)").accessibilityIdentifier("gallery.row.\(index).title")
                         Text("Supporting line").font(.caption).foregroundStyle(.secondary)
                             .accessibilityIdentifier("gallery.row.\(index).detail")

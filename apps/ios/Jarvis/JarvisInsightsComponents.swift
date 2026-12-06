@@ -38,7 +38,7 @@ struct JarvisInsightsCard<Content: View>: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(JarvisSwiftUITheme.baseline.spacing.large)
+        .jarvisPadding(.large)
         .jarvisDashboardSurface()
     }
 }
@@ -187,7 +187,7 @@ struct JarvisInsightsBadge: View {
         .font(.caption.weight(.medium))
         .foregroundStyle(tint)
         .padding(.horizontal, 14)
-        .padding(.vertical, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+        .jarvisPadding(.vertical, .listRowVertical)
         .background(tint.opacity(0.14), in: Capsule())
         .accessibilityElement(children: .combine)
     }

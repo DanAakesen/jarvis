@@ -38,7 +38,7 @@ struct JarvisLockScreenTasksPreview: View {
                     .font(.system(size: 78, weight: .light, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.primary)
-                    .padding(.bottom, JarvisSwiftUITheme.baseline.spacing.xLarge)
+                    .jarvisPadding(.bottom, .xLarge)
 
                 Spacer(minLength: 0)
 
@@ -57,7 +57,7 @@ struct JarvisLockScreenTasksPreview: View {
 
                 Spacer(minLength: 24)
             }
-            .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.large)
+            .jarvisPadding(.horizontal, .large)
             .padding(.top, 56)
             .padding(.bottom, 64)
         }
@@ -91,14 +91,14 @@ struct JarvisLockScreenTasksPreview: View {
             }
             .font(.body.weight(.medium))
             .foregroundStyle(JarvisDesignTokens.primaryAccent)
-            .padding(.top, JarvisSwiftUITheme.baseline.spacing.listRowVertical)
+            .jarvisPadding(.top, .listRowVertical)
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(.primary.opacity(0.12))
                     .frame(height: 1)
             }
         }
-        .padding(JarvisSwiftUITheme.baseline.spacing.large)
+        .jarvisPadding(.large)
         .jarvisGlassSurface(cornerRadius: 28)
     }
 }

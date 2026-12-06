@@ -23,7 +23,7 @@ struct JarvisProactiveSettingsRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             if let status, status.available {
                 JarvisSettingsSwitch(title: copy(.proactiveSuggestions), isOn: Binding(
                     get: { self.status?.allowsProactiveWakes == true },

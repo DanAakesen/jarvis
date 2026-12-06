@@ -185,11 +185,22 @@ public struct JarvisThemeProfile: Sendable, Equatable {
 }
 
 public struct JarvisResolvedTheme: Sendable, Equatable {
+    public struct Motion: Sendable, Equatable {
+        public let short: Double
+        public let standard: Double
+        public let long: Double
+        public let scale: Double
+
+        public init(short: Double, standard: Double, long: Double, scale: Double) {
+            self.short = short; self.standard = standard; self.long = long; self.scale = scale
+        }
+    }
+
     public let spacing: JarvisThemeSpec.Spacing
     public let radius: JarvisThemeSpec.Radius
     public let size: JarvisThemeSpec.Size
     public let typography: JarvisThemeSpec.Typography
-    public let motion: JarvisThemeSpec.Motion
+    public let motion: Motion
     public let material: JarvisThemeSpec.Material
     public let colors: JarvisThemeSpec.Colors
 
@@ -215,7 +226,7 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
         typography = spec.typography
         let motion = profile.motionScale
         self.motion = .init(short: spec.motion.short * motion, standard: spec.motion.standard * motion,
-                            long: spec.motion.long * motion)
+                            long: spec.motion.long * motion, scale: motion)
         material = spec.material
         colors = spec.colors
     }

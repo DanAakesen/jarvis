@@ -144,7 +144,7 @@ struct JarvisFolderChooserSheet: View {
                         Image(systemName: "checkmark").foregroundStyle(JarvisDesignTokens.primaryAccent).accessibilityHidden(true)
                     }
                 }
-                .padding(.horizontal, JarvisSwiftUITheme.baseline.spacing.small)
+                .jarvisPadding(.horizontal, .small)
                 .background(isSelected ? Color.primary.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
             }
             .accessibilityValue(isSelected ? copy[.selected] : "")

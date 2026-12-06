@@ -47,6 +47,7 @@ public struct JarvisSwiftUITheme {
         public let short: TimeInterval
         public let standard: TimeInterval
         public let long: TimeInterval
+        public let scale: Double
     }
 
     public struct Material {
@@ -97,7 +98,8 @@ public struct JarvisSwiftUITheme {
                            body: CGFloat(spec.typography.body), subsection: CGFloat(spec.typography.subsection),
                            lead: CGFloat(spec.typography.lead), subheading: CGFloat(spec.typography.subheading),
                            title: CGFloat(spec.typography.title))
-        motion = .init(short: spec.motion.short, standard: spec.motion.standard, long: spec.motion.long)
+        motion = .init(short: spec.motion.short, standard: spec.motion.standard,
+                       long: spec.motion.long, scale: spec.motion.scale)
         material = .init(darkFillOpacity: spec.material.darkFillOpacity,
                          lightFillOpacity: spec.material.lightFillOpacity,
                          darkSolidFallback: spec.material.darkSolidFallback.color,
@@ -125,6 +127,14 @@ public extension EnvironmentValues {
 
     var jarvisTheme: JarvisSwiftUITheme {
         JarvisSwiftUITheme(profile: jarvisThemeProfile)
+    }
+}
+
+public extension JarvisSwiftUITheme.Motion {
+    /// OS Reduce Motion always disables optional animation. A zero profile scale does the same.
+    func duration(_ base: TimeInterval, reduceMotion: Bool) -> TimeInterval? {
+        guard !reduceMotion, scale > 0 else { return nil }
+        return base * scale
     }
 }
 #endif
