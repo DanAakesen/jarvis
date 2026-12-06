@@ -2,7 +2,7 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
-private enum JarvisSidebarMetrics {
+enum JarvisSidebarMetrics {
     static let sidebarWidthFraction: CGFloat = 0.74
     static let sidebarMaximumWidth: CGFloat = 320
     static let sidebarGestureMinimumDistance: CGFloat = 8

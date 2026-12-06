@@ -9,10 +9,10 @@ private enum GeneratedHTMLMetrics {
     static let chatVisualFadeDepth: CGFloat = 14
     static let failureMinimumHeight: CGFloat = 160
 
-    static func solidBackground(_ scheme: ColorScheme) -> Color {
-        scheme == .dark
-            ? Color(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255)
-            : Color(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255)
+    static let solidBackground = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255, alpha: 1)
+            : UIColor(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255, alpha: 1)
     }
 }
 
@@ -186,7 +186,7 @@ private struct SandboxedHTMLApp: UIViewRepresentable {
             color-scheme: \(scheme == .dark ? "dark" : "light") !important;
             --jarvis-text: \(color(.label));
             --jarvis-muted: \(color(.secondaryLabel));
-            --jarvis-background: \(color(UIColor(GeneratedHTMLMetrics.solidBackground(colorScheme))));
+            --jarvis-background: \(color(GeneratedHTMLMetrics.solidBackground));
             --jarvis-accent: \(color(UIColor(palette.primaryColor)));
             --jarvis-accent-warm: var(--jarvis-accent);
             --jarvis-accent-secondary: \(color(UIColor(palette.secondaryColor)));
