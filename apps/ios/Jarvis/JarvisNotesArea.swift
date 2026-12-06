@@ -115,24 +115,31 @@ struct JarvisNotesArea: View {
     var isSearching: Bool { !trimmedSearch.isEmpty }
 
     var body: some View {
-        ZStack {
-            // The browsing page stays alive under search results, so leaving search restores its folder,
-            // mode and scroll position exactly.
-            selectedContent
-                .opacity(isSearching && selectedTab != .graph ? 0 : 1)
-                .allowsHitTesting(!(isSearching && selectedTab != .graph))
-                .accessibilityHidden(isSearching && selectedTab != .graph)
-            if isSearching && selectedTab != .graph {
-                searchContent
-                    .background { JarvisScreenBackground() }
-            }
-        }
-        .jarvisPageHeader { header }
-        .jarvisEdgeSwipeBack(isEnabled: canNavigateUp) { navigateUp() }
-        .jarvisSuccessFeedback($successConfirmation)
-        .environment(\.locale, language.locale)
-        .jarvisPageFooter { dock }
-        .jarvisPageBackground()
+        JarvisPageChromeScaffold(
+            hidesNavigationBar: false,
+            header: { header },
+            content: {
+                ZStack {
+                    // The browsing page stays alive under search results, so leaving search restores its folder,
+                    // mode and scroll position exactly.
+                    selectedContent
+                        .opacity(isSearching && selectedTab != .graph ? 0 : 1)
+                        .allowsHitTesting(!(isSearching && selectedTab != .graph))
+                        .accessibilityHidden(isSearching && selectedTab != .graph)
+                    if isSearching && selectedTab != .graph {
+                        searchContent
+                            .background { JarvisScreenBackground() }
+                    }
+                }
+            },
+            decorate: { page in
+                page
+                    .jarvisEdgeSwipeBack(isEnabled: canNavigateUp) { navigateUp() }
+                    .jarvisSuccessFeedback($successConfirmation)
+                    .environment(\.locale, language.locale)
+            },
+            footer: { dock }
+        )
         .toolbarBackground(.hidden, for: .bottomBar)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task(id: "\(selectedTab.rawValue)-\(refreshVersion)") {

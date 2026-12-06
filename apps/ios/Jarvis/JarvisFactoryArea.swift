@@ -154,37 +154,43 @@ struct JarvisFactoryArea: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if previewState == .loading {
-                FactoryLoadingView(copy: copy, releases: segment == .releases)
-            } else if client == nil {
-                FactoryLoadingView(copy: copy, releases: segment == .releases, retry: onRetryConfiguration)
-            } else if projectLoading && projects.isEmpty {
-                FactoryLoadingView(copy: copy, releases: segment == .releases)
-            } else if projectsError && projects.isEmpty {
-                FactoryLoadingView(copy: copy, releases: segment == .releases, retry: { Task { await loadProjects(force: true) } })
-            } else if projects.isEmpty {
-                FactoryStateMessage(title: copy.text(.emptyProjects))
-            } else if segment == .releases {
-                releaseContent
-            } else {
-                boardContent
+        JarvisPageChromeScaffold(
+            hidesNavigationBar: false,
+            header: {
+                VStack(spacing: 0) {
+                    JarvisTaskActivityNotice(language: language)
+                    header
+                }
+            },
+            content: {
+                VStack(spacing: 0) {
+                    if previewState == .loading {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases)
+                    } else if client == nil {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: onRetryConfiguration)
+                    } else if projectLoading && projects.isEmpty {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases)
+                    } else if projectsError && projects.isEmpty {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: { Task { await loadProjects(force: true) } })
+                    } else if projects.isEmpty {
+                        FactoryStateMessage(title: copy.text(.emptyProjects))
+                    } else if segment == .releases {
+                        releaseContent
+                    } else {
+                        boardContent
+                    }
+                }
+            },
+            decorate: { page in
+                page.environment(\.locale, language.locale)
+            },
+            footer: {
+                VStack(spacing: 0) {
+                    segmentRow
+                    bottomDock
+                }
             }
-        }
-        .jarvisPageHeader {
-            VStack(spacing: 0) {
-                JarvisTaskActivityNotice(language: language)
-                header
-            }
-        }
-        .environment(\.locale, language.locale)
-        .jarvisPageFooter {
-            VStack(spacing: 0) {
-                segmentRow
-                bottomDock
-            }
-        }
-        .jarvisPageBackground()
+        )
         .toolbarBackground(.hidden, for: .bottomBar)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task {

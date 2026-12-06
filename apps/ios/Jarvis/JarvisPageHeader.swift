@@ -112,13 +112,14 @@ extension View {
         leading: AnyView? = nil,
         @ViewBuilder actions: () -> Actions
     ) -> some View {
-        jarvisPageHeader {
-            if let title {
-                JarvisPageHeader(title: title, language: language, leading: leading) { actions() }
-            }
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
+        JarvisPageChromeScaffold(
+            header: {
+                if let title {
+                    JarvisPageHeader(title: title, language: language, leading: leading) { actions() }
+                }
+            },
+            content: { self }
+        )
     }
 
     /// Floating controls inset the scroll content without clipping it at the footer boundary.
@@ -126,6 +127,95 @@ extension View {
         self.safeAreaInset(edge: .bottom, spacing: 0, content: footer)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
+    }
+}
+
+/// A custom page body after its shared header has been attached, so a page scaffold can retain modifier order.
+struct JarvisPageHeaderContent<Header: View, Content: View>: View {
+    let header: Header
+    let content: Content
+
+    var body: some View {
+        content.jarvisPageHeader { header }
+    }
+}
+
+/// Shared page composition for custom page bodies. It owns the floating header, optional docked footer and ambient
+/// page background while the screen keeps its own scroll, list, search and navigation state.
+struct JarvisPageChromeScaffold<Header: View, Content: View, Decorated: View, Footer: View>: View {
+    private let header: Header
+    private let content: Content
+    private let decorate: (JarvisPageHeaderContent<Header, Content>) -> Decorated
+    private let footer: Footer
+    private let activity: JarvisOrbActivity
+    private let hidesNavigationBar: Bool
+
+    init(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        decorate: @escaping (JarvisPageHeaderContent<Header, Content>) -> Decorated,
+        @ViewBuilder footer: () -> Footer
+    ) {
+        self.activity = activity
+        self.hidesNavigationBar = hidesNavigationBar
+        self.header = header()
+        self.content = content()
+        self.decorate = decorate
+        self.footer = footer()
+    }
+
+    @ViewBuilder private func navigationBarVisibility<PageBody: View>(_ content: PageBody) -> some View {
+        if hidesNavigationBar {
+            content.toolbar(.hidden, for: .navigationBar)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder var body: some View {
+        let decoratedContent = decorate(JarvisPageHeaderContent(header: header, content: content))
+        if Footer.self == EmptyView.self {
+            navigationBarVisibility(decoratedContent.jarvisPageBackground(activity: activity))
+        } else {
+            navigationBarVisibility(
+                decoratedContent
+                    .jarvisPageFooter { footer }
+                    .jarvisPageBackground(activity: activity)
+            )
+        }
+    }
+}
+
+extension JarvisPageChromeScaffold where Footer == EmptyView {
+    init(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        decorate: @escaping (JarvisPageHeaderContent<Header, Content>) -> Decorated
+    ) {
+        self.activity = activity
+        self.hidesNavigationBar = hidesNavigationBar
+        self.header = header()
+        self.content = content()
+        self.decorate = decorate
+        footer = EmptyView()
+    }
+}
+
+extension JarvisPageChromeScaffold where Footer == EmptyView, Decorated == JarvisPageHeaderContent<Header, Content> {
+    init(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            activity: activity, hidesNavigationBar: hidesNavigationBar,
+            header: header, content: content, decorate: { $0 }
+        )
     }
 }
 
@@ -452,17 +542,25 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: theme.spacing.medium) {
-                headline
-                hero
-                sections
+        JarvisPageChromeScaffold(
+            header: {
+                if let title {
+                    JarvisPageHeader(title: title, language: language) { actions }
+                }
+            },
+            content: {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: theme.spacing.medium) {
+                        headline
+                        hero
+                        sections
+                    }
+                    .padding(.horizontal, theme.spacing.large)
+                    .padding(.top, title == nil ? theme.spacing.medium : 0)
+                    .padding(.bottom, theme.spacing.medium)
+                }
             }
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.top, title == nil ? theme.spacing.medium : 0)
-            .padding(.bottom, theme.spacing.medium)
-        }
-        .jarvisPageChrome(title: title, language: language) { actions }
+        )
     }
 }
 
@@ -506,14 +604,20 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     }
 
     var body: some View {
-        Group {
-            if let scrollIdentifier {
-                scrollView.accessibilityIdentifier(scrollIdentifier)
-            } else {
-                scrollView
+        JarvisPageChromeScaffold(
+            header: {
+                JarvisPageHeader(title: title, language: language, leading: leading) { actions }
+            },
+            content: {
+                Group {
+                    if let scrollIdentifier {
+                        scrollView.accessibilityIdentifier(scrollIdentifier)
+                    } else {
+                        scrollView
+                    }
+                }
             }
-        }
-        .jarvisPageChrome(title: title, language: language, leading: leading) { actions }
+        )
     }
 }
 
