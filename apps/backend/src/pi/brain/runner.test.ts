@@ -213,7 +213,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(context).toHaveBeenCalledTimes(1);
   });
 
-  it('runs a scheduled sweep through PI with categories, scope and guidance in the trusted policy', async () => {
+  it('runs a scheduled sweep with category and scope policy and ignores the retired preferences copy', async () => {
     const t = setup({ readWakeSources: async () => ['scheduled vault context'] });
     await t.ready;
     await t.proactive.settings.patch({ guidance: 'Prefer short operational updates.', brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
@@ -223,7 +223,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.brain.runScheduled(claim!, signal());
     expect(t.gateway.wakes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toMatch(/enabled categories=[^;]*travel/u);
-    expect(t.gateway.wakes[0]!.body).toContain('Prefer short operational updates.');
+    expect(t.gateway.wakes[0]!.body).not.toContain('Prefer short operational updates.');
     expect(t.gateway.wakes[0]!.body).toContain('scheduled vault context');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
     expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');

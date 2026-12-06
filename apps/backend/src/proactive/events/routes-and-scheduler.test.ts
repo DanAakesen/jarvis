@@ -4,6 +4,8 @@ import { createProactiveScheduler } from '../scheduler.js';
 import { registerProactiveRoutes, type ProactiveRouteOptions } from '../routes.js';
 import { createMemoryProactiveStore } from '../store.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
+import { createEventPath } from './wiring.js';
+import type { PiSituationService } from '../../pi/situation.js';
 
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const NOW = new Date('2026-11-15T02:00:00.000Z');
@@ -32,6 +34,29 @@ async function build(caller: string | null = OWNER, xStatus?: ProactiveRouteOpti
   }, NOW);
   return { app, store, outreach, item, record };
 }
+
+it('can start and run the brain when follow-up reconciliation temporarily fails', async () => {
+  const start = vi.fn(async () => {});
+  const tick = vi.fn(async () => {});
+  const synchronizeFollowUps = vi.fn()
+    .mockRejectedValueOnce(new Error('Temporary source failure'))
+    .mockResolvedValueOnce({ changed: true });
+  const wake = vi.fn();
+  const events = createEventPath({
+    enabled: false, ownerObjectId: OWNER, store: createMemoryProactiveStore(OWNER), sources: [], now: () => NOW,
+    brain: () => ({ start, tick, wake }),
+    situation: { attachEvents: vi.fn(), synchronizeFollowUps } as unknown as PiSituationService,
+  })!;
+  try {
+    await events.start();
+    expect(start).toHaveBeenCalledOnce();
+    await events.tick(new AbortController().signal);
+    await events.tick(new AbortController().signal);
+    expect(tick).toHaveBeenCalledTimes(2);
+    expect(synchronizeFollowUps).toHaveBeenCalledTimes(2);
+    expect(wake).toHaveBeenCalledOnce();
+  } finally { await events.stop(); }
+});
 
 describe('finding dismissal', () => {
   it('archives the selected item by ID and filters history before applying the page limit', async () => {

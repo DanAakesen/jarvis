@@ -346,6 +346,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         snapshot = nil; dashboard = nil; cachedBrief = nil
         for id in Array(pending.keys) { complete(id, .failure(WatchFailure.signInRequired)) }
         WatchSnapshotStore.appGroup()?.clear()
+        JarvisSharedThemeProfile.clear()
+        themeProfile = .init()
         WidgetCenter.shared.reloadAllTimelines()
     }
     private func updateReachability() {
