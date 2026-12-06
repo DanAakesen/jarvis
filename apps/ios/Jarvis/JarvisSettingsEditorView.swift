@@ -271,13 +271,13 @@ struct JarvisSettingsEditorView: View {
                             Task { await loadProfileHistory() }
                         }
                     } else {
-                        let currentSoul = response?.string(area: "identity", key: "description") ?? ""
-                        let currentAboutMe = response?.string(area: "aboutMe", key: "text") ?? ""
-                        let previous = profileHistory.filter { $0.content != ($0.field == "soul" ? currentSoul : currentAboutMe) }
-                        if previous.isEmpty {
+                        let newestRevisions = Dictionary(grouping: profileHistory, by: \.field)
+                            .compactMapValues { $0.map(\.revision).max() }
+                        if profileHistory.isEmpty {
                             Text(copy(.profileHistoryEmpty)).foregroundStyle(JarvisTextTone.secondary.style)
                         }
-                        ForEach(previous) { entry in
+                        ForEach(profileHistory.sorted { $0.changedAt > $1.changedAt }) { entry in
+                            let isCurrent = newestRevisions[entry.field] == entry.revision
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("\(entry.field == "soul" ? copy(.soul) : copy(.aboutMe)) · \(copy(.revision)) \(entry.revision)")
@@ -288,8 +288,13 @@ struct JarvisSettingsEditorView: View {
                                     }
                                 }
                                 Spacer(minLength: 8)
-                                JarvisLabelledButton(title: copy(.restore), isBusy: restoringProfile, isDisabled: readOnly) {
-                                    Task { await restoreProfile(entry) }
+                                if isCurrent {
+                                    Text(copy(.currentProfileRevision))
+                                        .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                } else {
+                                    JarvisLabelledButton(title: copy(.restore), isBusy: restoringProfile, isDisabled: readOnly) {
+                                        Task { await restoreProfile(entry) }
+                                    }
                                 }
                             }
                         }

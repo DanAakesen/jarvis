@@ -41,6 +41,29 @@ function merged(tree:ObjectTree,changes:ObjectTree):ObjectTree {
   for(const [key,value] of Object.entries(changes))result[key]=value && typeof value==="object" && !Array.isArray(value)?merged((result[key]??{}) as ObjectTree,value):value;
   return result;
 }
+function ProfileHistory({entries,error,busy,onRetry,onRestore}:{
+  entries:ProfileHistoryEntry[];
+  error:string|null;
+  busy:boolean;
+  onRetry:()=>void;
+  onRestore:(entry:ProfileHistoryEntry)=>void;
+}){
+  const newest={soul:0,about_me:0};
+  for(const entry of entries)newest[entry.field]=Math.max(newest[entry.field],entry.revision);
+  const recent=[...entries].sort((a,b)=>Date.parse(b.changedAt)-Date.parse(a.changedAt)).slice(0,20);
+  return <section className="profile-history" aria-labelledby="profile-history-title">
+    <h3 id="profile-history-title">History and undo</h3>
+    {error?<p role="status">{error}<Button variant="quiet" onClick={onRetry}>Retry</Button></p>
+      :recent.length?recent.map(entry=><div className="profile-history-row" key={entry.field+entry.revision}>
+        <span>{entry.field==="soul"?"Soul":"About me"} · revision {entry.revision}
+          <small>{new Date(entry.changedAt).toLocaleString()} · {entry.changedBy.replace("_"," ")}
+            {entry.sourceMessageIds.length?` · Dan messages ${entry.sourceMessageIds.join(", ")}`:""}</small></span>
+        {entry.revision===newest[entry.field]?<span>Current</span>
+          :<Button variant="quiet" disabled={busy} onClick={()=>onRestore(entry)}>Restore</Button>}
+      </div>):<p>Changes to Soul and About me will appear here.</p>}
+  </section>;
+}
+
 export function DesktopSettings({controller,openAppearance}:{controller:AppearanceController;openAppearance:()=>void}) {
   const account=controller.account?.name??null;
   const remote=useWorkspaceRead(account,"settings",{},previewReport,valid);
@@ -155,9 +178,8 @@ export function DesktopSettings({controller,openAppearance}:{controller:Appearan
       {(remote.error||error)&&<p role="alert">{error||remote.error}</p>}
       {visible==="Location"?<LocationStatus settings={report.settings}/>:visible==="Chart goals"?<ChartGoals/>:visible==="Windows"?<WindowsSettings/>:visible==="Model deployments"?<ModelDeployments account={account}/>:visible==="Saved memories"||visible==="Routines"?<SavedKnowledge key={account+visible} account={account} isRoutine={visible==="Routines"}/>:visible==="Proactive"?<ProactiveSettings key={account} account={account}/>:visible==="Appearance"?<Button onClick={openAppearance}>Open Appearance<ArrowUpRight size={14}/></Button>:health.includes(visible)?<HealthTargets key={account+visible+targetRefresh} draft={controller.drafts[visible===health[0]?"training":"nutrition"]} account={account} training={visible===health[0]}/>:visible==="Account"?<section className="insight-card"><h3>{account??"Preview account"}</h3>{report.credentials.map(c=><div className="insight-pair" key={c.name}><span>{c.name}<small>{c.expiresAt?"Expires "+new Date(c.expiresAt).toLocaleString():""}</small></span><strong>{c.status}</strong>{account&&c.name==="codex-login"&&<Button disabled={busy} onClick={()=>void renew()}>Renew</Button>}</div>)}{account&&<DeviceAccess controller={controller}/>}</section>
       :<form onSubmit={save}><fieldset className="settings-fields" disabled={busy}>{visibleFields.map(fieldControl)}</fieldset>
-        {visible==="Instructions"&&<section className="profile-history" aria-labelledby="profile-history-title"><h3 id="profile-history-title">History and undo</h3>
-          {history.error?<p role="status">{history.error}<Button variant="quiet" onClick={history.refresh}>Retry</Button></p>:history.data?.entries.filter(entry=>entry.content!==(entry.field==="soul"?getPath(report.settings,"identity.description"):getPath(report.settings,"aboutMe.text"))).length?history.data.entries.filter(entry=>entry.content!==(entry.field==="soul"?getPath(report.settings,"identity.description"):getPath(report.settings,"aboutMe.text"))).slice(0,20).map(entry=><div className="profile-history-row" key={entry.field+entry.revision}><span>{entry.field==="soul"?"Soul":"About me"} · revision {entry.revision}<small>{new Date(entry.changedAt).toLocaleString()} · {entry.changedBy.replace("_"," ")}{entry.sourceMessageIds.length?` · Dan messages ${entry.sourceMessageIds.join(", ")}`:""}</small></span><Button variant="quiet" disabled={busy||!!dirty} onClick={()=>void restoreProfile(entry)}>Restore</Button></div>):<p>Changes to Soul and About me will appear here.</p>}
-        </section>}
+        {visible==="Instructions"&&<ProfileHistory entries={history.data?.entries??[]} error={history.error??null}
+          busy={busy||!!dirty} onRetry={history.refresh} onRestore={entry=>void restoreProfile(entry)}/>}
         {conflicts.map(path=>{
           const value=getPath(report.settings,path);
           const label=Object.values(groups).flat().find(field=>field.path===path)?.label??path;

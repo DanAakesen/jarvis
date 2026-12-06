@@ -113,27 +113,28 @@ const optionLabels: Record<string, string> = {
 const settingsDeepLinkIds = new Set(['jarvis-instructions', 'identity-settings-heading', 'personality-settings-heading', 'health-upload', 'projects', 'proactive-settings', 'nutrition-targets', 'training-targets']);
 
 function ProfileHistory({
-  entries, error, currentSoul, currentAboutMe, busy, onRestore, onRetry,
+  entries, error, busy, onRestore, onRetry,
 }: {
   entries: ProfileHistoryEntry[];
   error: string;
-  currentSoul: string;
-  currentAboutMe: string;
   busy: boolean;
   onRestore: (entry: ProfileHistoryEntry) => void;
   onRetry: () => void;
 }) {
-  const previous = entries.filter(entry => entry.content !== (entry.field === 'soul' ? currentSoul : currentAboutMe)).slice(0, 20);
+  const newest = { soul: 0, about_me: 0 };
+  for (const entry of entries) newest[entry.field] = Math.max(newest[entry.field], entry.revision);
+  const recent = [...entries].sort((a, b) => Date.parse(b.changedAt) - Date.parse(a.changedAt)).slice(0, 20);
   return <section className="settings-section" aria-labelledby="profile-history-heading">
     <h3 id="profile-history-heading">History and undo</h3>
     {error ? <p role="status" className="settings-feedback">{error} <button className="secondary-button" type="button" onClick={onRetry}>Retry</button></p>
-      : previous.length === 0 ? <p className="settings-explanation">Changes to Soul and About me will appear here.</p>
+      : recent.length === 0 ? <p className="settings-explanation">Changes to Soul and About me will appear here.</p>
         : <ul className="settings-list">
-      {previous.map(entry => <li key={`${entry.field}-${entry.revision}`}>
+          {recent.map(entry => <li key={`${entry.field}-${entry.revision}`}>
             <span>{entry.field === 'soul' ? 'Soul' : 'About me'} · revision {entry.revision}<small>{new Date(entry.changedAt).toLocaleString()} · {entry.changedBy.replace('_', ' ')}{entry.sourceMessageIds.length ? ` · Dan messages ${entry.sourceMessageIds.join(', ')}` : ''}</small></span>
-            <button className="secondary-button" type="button" disabled={busy}
-              aria-label={`Restore ${entry.field === 'soul' ? 'Soul' : 'About me'} revision ${entry.revision}`}
-              onClick={() => onRestore(entry)}>Restore</button>
+            {entry.revision === newest[entry.field] ? <span>Current</span>
+              : <button className="secondary-button" type="button" disabled={busy}
+                aria-label={`Restore ${entry.field === 'soul' ? 'Soul' : 'About me'} revision ${entry.revision}`}
+                onClick={() => onRestore(entry)}>Restore</button>}
           </li>)}
         </ul>}
   </section>;
@@ -797,8 +798,8 @@ export function SettingsPage({ backendUrl, getAccessToken, presence, notificatio
                 )}
               </div>
             </div>
-            <ProfileHistory entries={profileHistory} error={profileHistoryError} currentSoul={settings.identity.description}
-              currentAboutMe={settings.aboutMe.text} busy={saving} onRestore={(entry) => void restoreProfile(entry)} onRetry={() => void loadProfileHistory()} />
+            <ProfileHistory entries={profileHistory} error={profileHistoryError}
+              busy={saving} onRestore={(entry) => void restoreProfile(entry)} onRetry={() => void loadProfileHistory()} />
           </CollapsibleSection>
 
           {settings.personality.modeInstructions ? (

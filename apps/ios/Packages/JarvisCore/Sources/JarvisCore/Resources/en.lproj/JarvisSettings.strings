@@ -87,6 +87,7 @@
 "settings.soul" = "Soul";
 "settings.aboutMe" = "About me";
 "settings.profileHistory" = "History and undo";
+"settings.currentProfileRevision" = "Current";
 "settings.profileHistoryEmpty" = "Profile changes will appear here.";
 "settings.profileSources" = "Dan messages";
 "settings.restore" = "Restore";

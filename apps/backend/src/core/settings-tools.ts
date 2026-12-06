@@ -5,6 +5,7 @@ import {
   validateSettingsPatch, type SettingsPatch,
 } from './settings.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { hasCredentialMarker } from './memory-policy.js';
 import { readDeviceLocation } from '../proactive/sources/location.js';
 
 const getSettingsSchema = {
@@ -91,7 +92,7 @@ export const getCurrentLocationTool: JarvisTool = {
 
 export const getSettingsTool: JarvisTool = {
   name: 'get_settings',
-  description: 'Read non-secret settings and valid options before updates. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
+  description: 'Read non-secret settings and valid options before updates. Use the aboutMe or identity area in an owner turn for recent profile changes and their sources. The location area reports only the last passive approximate observation and its time. Use get_current_location for the current position.',
   inputSchema: getSettingsSchema,
   sensitive: true,
   async execute(input, request, signal) {
@@ -121,8 +122,14 @@ export const getSettingsTool: JarvisTool = {
       throw new ToolRefusal(`Invalid area. Valid values: ${Object.keys(optionKeys).join(', ')}.`);
     }
     const selectedArea = area as keyof typeof optionKeys;
+    const profileField = selectedArea === 'aboutMe' ? 'about_me' : selectedArea === 'identity' ? 'soul' : undefined;
+    const profileHistory = profileField && request.jarvisPi === 'turn' && store.readProfileHistory
+      ? (await store.readProfileHistory()).filter(entry => entry.field === profileField)
+        .slice(0, 3).map(entry => ({ ...entry, content: hasCredentialMarker(entry.content) ? '' : entry.content }))
+      : undefined;
     return {
       settings: { [selectedArea]: settings[selectedArea] },
+      ...(profileHistory ? { profileHistory } : {}),
       options: Object.fromEntries(optionKeys[selectedArea].map((key) => [key, options[key as keyof typeof options]])),
       fields: fields.filter((field) => field.path.startsWith(`${selectedArea}.`)),
     };

@@ -100,6 +100,7 @@ public enum JarvisSettingsLocalizationKey: String, CaseIterable, Hashable, Senda
     case soul = "settings.soul"
     case aboutMe = "settings.aboutMe"
     case profileHistory = "settings.profileHistory"
+    case currentProfileRevision = "settings.currentProfileRevision"
     case profileHistoryEmpty = "settings.profileHistoryEmpty"
     case profileSources = "settings.profileSources"
     case restore = "settings.restore"
