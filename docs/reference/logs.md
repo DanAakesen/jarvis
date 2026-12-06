@@ -35,6 +35,8 @@ Use operator `pi.mcp_tool` for `replayCheck`, `_meta` key names and the short tu
 
 For a wake, correlate `pi.brain_run` with the ledger by activation ID, not the foreground `requestId`. It records the attempt, not its procedure or guidance. Proactive settings show the current values, not the historical prompt. `pi.brain_tick` with `filtered` means the claimed batch did not produce a wake; it can include older GitHub activity settled without a turn. `pi.conversation_cleanup_failed` gives the scratch kind and reason, not an activation ID or the wake outcome. Neither a wake nor a push count proves delivery.
 
+Daily profile reflection reports `pi.reflection` with its outcome, bounded review counts and any budget hold. Profile text and message sources are available in the owner profile history.
+
 For an exception during the calendar forecast poll, look for `proactive.event_producer` with source `weather` and reason `source_poll_failed` (`component: proactive`). No warning does not prove a fetch. The [SQL ledger](data-model.md) separates the daily reservation from the saved source result. A reservation alone is not a forecast; neither record proves a PI wake or outreach. The log reader does not query that ledger.
 
 For the [daily Azure cost report](../../infra/README.md#daily-azure-cost-report), `proactive.billing` with reason `daily_cost_retry` marks a failed attempt, not a scope diagnosis or delivery outcome. It logs no amounts. Check the stored Chat breakdown, the APNs outcome and the subscription-only banner separately. No warning does not prove the report ran.

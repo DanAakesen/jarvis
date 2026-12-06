@@ -1856,7 +1856,7 @@ try {
             });
             if (!reservation.allowed) {
               deferred = reservation.reason === 'spaced' || reservation.reason === 'policy_changed';
-              if (reservation.reason !== 'digest_reserved') logger.info({ reason: reservation.reason }, 'pi.reflection.held');
+              if (reservation.reason !== 'digest_reserved') logger.info({ outcome: 'held', reason: reservation.reason }, 'pi.reflection');
               throw noAdmission;
             }
             admitted = true;
@@ -1881,12 +1881,12 @@ try {
           void vaultPiContext?.refreshMap(AbortSignal.timeout(3_000)).catch(() => undefined);
         }
         if (result.outcome === 'idle') return 'idle';
-        logger.info({ messages: result.messages, profileChanged: result.profileChanged,
-          memoriesSaved: result.memoriesSaved }, 'pi.reflection.completed');
+        logger.info({ outcome: 'completed', messages: result.messages, profileChanged: result.profileChanged,
+          memoriesSaved: result.memoriesSaved }, 'pi.reflection');
         return 'done';
       } catch (error) {
         if (error === noAdmission) return deferred ? 'deferred' : 'idle';
-        logger.warn({ reason: 'reflection_failed' }, 'pi.reflection.failed');
+        logger.warn({ outcome: 'failed' }, 'pi.reflection');
         return 'failed';
       } finally {
         if (admitted) {

@@ -497,6 +497,8 @@ describe('structured log export', () => {
     ['pi.brain_tick', { outcome: 'daily_cap', queued: 7, wakesToday: 12, nextDueInSec: 129_600, spendMonthDkk: 14.2 }],
     ['pi.brain_state', { enabled: false, paused: true }],
     ['pi.brain_state', { reason: 'unreadable' }],
+    ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],
+    ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
     ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
     ['pi.brain_run', {
