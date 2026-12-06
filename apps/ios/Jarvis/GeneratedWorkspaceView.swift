@@ -680,6 +680,7 @@ private struct StatusRenderer: View {
 }
 
 private struct ImageRenderer: View {
+    @Environment(\.jarvisTheme) private var theme
     let data: GeneratedImageData
     let previewImage: Image?
     let language: JarvisAppLanguage
@@ -692,7 +693,7 @@ private struct ImageRenderer: View {
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
-                        .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+                        .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         .accessibilityLabel(image.alt)
                 } else if let url = URL(string: image.url) {
                     AsyncImage(url: url) { phase in
@@ -714,7 +715,7 @@ private struct ImageRenderer: View {
                                 .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+                    .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                     .accessibilityLabel(image.alt)
                 }
             }
@@ -1019,6 +1020,7 @@ private enum GeneratedWorkspacePreviewSamples {
 }
 
 private struct GeneratedWorkspacePreviewGallery: View {
+    @Environment(\.jarvisTheme) private var theme
     @StateObject private var runtime = WorkspaceRuntime(client: nil)
 
     private var language: JarvisAppLanguage {
@@ -1040,7 +1042,7 @@ private struct GeneratedWorkspacePreviewGallery: View {
                         .padding(JarvisDesignTokens.contentInset)
                         .background {
                             JarvisGlassSurface()
-                                .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+                                .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         }
                     }
                 }

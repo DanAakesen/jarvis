@@ -109,7 +109,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         .background {
             Color.clear
                 .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-                .jarvisRim(cornerRadius: JarvisDesignTokens.surfaceRadius, state: rimState, isAnimated: isRimAnimated)
+                .jarvisRim(state: rimState, isAnimated: isRimAnimated)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }

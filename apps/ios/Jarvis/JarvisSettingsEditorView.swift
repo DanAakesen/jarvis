@@ -44,6 +44,7 @@ struct JarvisSettingsEditorView: View {
     let onFailure: (Error) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.jarvisTheme) private var theme
     @State private var draft: [String: String] = [:]
     @State private var editState: JarvisSettingsEditState?
     @State private var material = JarvisMaterialSettings()
@@ -312,7 +313,7 @@ struct JarvisSettingsEditorView: View {
                             JarvisIcon(.calendar).foregroundStyle(previewPalette.primaryColor)
                         }
                         .padding().background {
-                            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous),
+                            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous),
                                                   style: .card, tint: previewCardTone, highlight: draftMaterial.cardHighlight(palette: previewPalette),
                                                   solid: JarvisDesignTokens.glassSolid)
                         }

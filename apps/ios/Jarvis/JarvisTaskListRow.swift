@@ -59,10 +59,10 @@ struct JarvisTaskListRow: View {
 
     private var shape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
-            topLeadingRadius: isFirst ? JarvisDesignTokens.surfaceRadius : 0,
-            bottomLeadingRadius: isLast ? JarvisDesignTokens.surfaceRadius : 0,
-            bottomTrailingRadius: isLast ? JarvisDesignTokens.surfaceRadius : 0,
-            topTrailingRadius: isFirst ? JarvisDesignTokens.surfaceRadius : 0
+            topLeadingRadius: isFirst ? theme.radius.surface : 0,
+            bottomLeadingRadius: isLast ? theme.radius.surface : 0,
+            bottomTrailingRadius: isLast ? theme.radius.surface : 0,
+            topTrailingRadius: isFirst ? theme.radius.surface : 0
         )
     }
 

@@ -90,7 +90,8 @@ Semantic colours (**Token**, `styles.css`):
 - **Decision:** page titles are bold, left-aligned, about 32pt on iOS (`JarvisPageScaffold`). White text, no gradient text.
 - **Token:** spacing 4, 8, 12, 16, 24, 32, 48px (`--space-1` to `--space-7`); a compact density multiplies by 0.8.
 - **Token:** radii `--radius-control` 10px, `--radius-panel` 18px, `--radius-window` 24px, `--radius-pill` 999px (pills only
-  for noninteractive status). iOS: `surfaceCornerRadius` 16, `surfaceRadius` 24.
+  for noninteractive status). iOS starts at 16 pt for cards and 24 pt for surfaces. Appearance scales those roles
+  together, including the composer rim, joined row corners, photo masks, and the Voice panel overlay.
 - **Token:** control height 44px (`--control-size`), 36px inside a bar (`--control-size-inset`), pill 28px. Compact 36px
   only for fine pointers; restore 44px on touch.
 - Breakpoints: phone ≤700px, tablet >700–900px, desktop >900px, wide ≥1200px.

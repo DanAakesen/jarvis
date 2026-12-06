@@ -123,7 +123,7 @@ private struct VoiceVisualCarousel: View {
                             .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
                             // A material over the card softens its contents without rasterizing WebKit.
                             .overlay {
-                                RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius)
+                                RoundedRectangle(cornerRadius: theme.radius.surface)
                                     .fill(.ultraThinMaterial)
                                     .opacity(0.55 * Double(fraction))
                                     .allowsHitTesting(false)

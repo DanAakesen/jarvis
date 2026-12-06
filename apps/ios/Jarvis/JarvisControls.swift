@@ -231,13 +231,12 @@ enum JarvisRimState {
 struct JarvisRim: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
-    let cornerRadius: CGFloat
     let state: JarvisRimState
     let isAnimated: Bool
     @State private var pulse = 1.0
     @State private var clock = RimClock()
 
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: cornerRadius, style: .continuous) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous) }
     private var isStatic: Bool { reduceMotion || !isAnimated || theme.motion.scale == 0 }
 
     func body(content: Content) -> some View {
@@ -362,8 +361,8 @@ extension View {
 
 extension View {
     /// `isAnimated` is false for fixture and UI-test runs: endless animation keeps XCUITest from ever seeing the app idle.
-    func jarvisRim(cornerRadius: CGFloat, state: JarvisRimState, isAnimated: Bool = true) -> some View {
-        modifier(JarvisRim(cornerRadius: cornerRadius, state: state, isAnimated: isAnimated))
+    func jarvisRim(state: JarvisRimState, isAnimated: Bool = true) -> some View {
+        modifier(JarvisRim(state: state, isAnimated: isAnimated))
     }
 }
 

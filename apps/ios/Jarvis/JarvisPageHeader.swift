@@ -711,11 +711,12 @@ private struct JarvisLoadingShimmer: ViewModifier {
 /// The existing row-group surface, split per row so a LazyVStack can bound the
 /// rendered/accessibility tree. This does not alter page header/footer chrome.
 private struct JarvisLazyRowSurface: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
     let first: Bool
     let last: Bool
 
     func body(content: Content) -> some View {
-        let radius = JarvisDesignTokens.surfaceRadius
+        let radius = theme.radius.surface
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: first ? radius : 0,
             bottomLeadingRadius: last ? radius : 0,

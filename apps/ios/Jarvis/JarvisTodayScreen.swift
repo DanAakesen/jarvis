@@ -417,7 +417,7 @@ struct JarvisTodayScreen: View {
 
     /// Slices of one card keep each task independently accessible.
     private func scheduleSlice<Content: View>(first: Bool = false, last: Bool = false, @ViewBuilder content: () -> Content) -> some View {
-        let radius = JarvisDesignTokens.surfaceRadius
+        let radius = theme.radius.surface
         let shape = UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0, bottomLeadingRadius: last ? radius : 0,
                                            bottomTrailingRadius: last ? radius : 0, topTrailingRadius: first ? radius : 0)
         return VStack(alignment: .leading, spacing: 0) { content() }.jarvisPadding(.horizontal, .large)
