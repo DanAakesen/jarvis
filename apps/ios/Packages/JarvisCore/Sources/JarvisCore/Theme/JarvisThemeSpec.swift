@@ -1,3 +1,5 @@
+import Foundation
+
 /// Platform-independent design vocabulary. UI adapters map these semantic values to native controls.
 public struct JarvisThemeSpec: Sendable, Equatable {
     public struct Spacing: Sendable, Equatable {
@@ -157,7 +159,7 @@ public struct JarvisThemeSpec: Sendable, Equatable {
     }
 }
 
-public enum JarvisThemeDensity: Sendable, Equatable {
+public enum JarvisThemeDensity: String, Codable, Sendable, Equatable {
     case compact
     case standard
     case spacious
@@ -172,7 +174,7 @@ public enum JarvisThemeDensity: Sendable, Equatable {
 }
 
 /// User-selected global layout profile. Radius is a 0...24 point override; nil preserves the spec.
-public struct JarvisThemeProfile: Sendable, Equatable {
+public struct JarvisThemeProfile: Codable, Sendable, Equatable {
     public let density: JarvisThemeDensity
     public let radius: Double?
     public let motionScale: Double
@@ -181,6 +183,38 @@ public struct JarvisThemeProfile: Sendable, Equatable {
         self.density = density
         self.radius = radius.map { min(24, max(0, $0.isFinite ? $0 : 0)) }
         self.motionScale = min(2, max(0, motionScale.isFinite ? motionScale : 1))
+    }
+
+    private enum CodingKeys: String, CodingKey { case density, radius, motionScale }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(density: try values.decodeIfPresent(JarvisThemeDensity.self, forKey: .density) ?? .standard,
+                  radius: try values.decodeIfPresent(Double.self, forKey: .radius),
+                  motionScale: try values.decodeIfPresent(Double.self, forKey: .motionScale) ?? 1)
+    }
+}
+
+/// Shared iOS, widget and Watch storage for the owner's native appearance profile.
+public enum JarvisSharedThemeProfile {
+    public static let appGroupIdentifier = "group.com.danaakesen.jarvis"
+    public static let storageKey = "jarvis.themeProfile"
+
+    public static func save(_ profile: JarvisThemeProfile) {
+        guard let data = try? JSONEncoder().encode(profile) else { return }
+        UserDefaults(suiteName: appGroupIdentifier)?.set(data, forKey: storageKey)
+    }
+
+    public static func load() -> JarvisThemeProfile {
+        guard let data = UserDefaults(suiteName: appGroupIdentifier)?.data(forKey: storageKey),
+              let profile = try? JSONDecoder().decode(JarvisThemeProfile.self, from: data) else {
+            return JarvisThemeProfile()
+        }
+        return profile
+    }
+
+    public static func clear() {
+        UserDefaults(suiteName: appGroupIdentifier)?.removeObject(forKey: storageKey)
     }
 }
 

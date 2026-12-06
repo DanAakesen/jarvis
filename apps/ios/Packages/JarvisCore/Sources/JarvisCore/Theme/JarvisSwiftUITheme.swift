@@ -130,6 +130,13 @@ public extension EnvironmentValues {
     }
 }
 
+public extension View {
+    /// Loads the latest profile from the shared App Group for extension and widget entry roots.
+    func jarvisSharedThemeProfile() -> some View {
+        environment(\.jarvisThemeProfile, JarvisSharedThemeProfile.load())
+    }
+}
+
 public extension JarvisSwiftUITheme.Motion {
     /// OS Reduce Motion always disables optional animation. A zero profile scale does the same.
     func duration(_ base: TimeInterval, reduceMotion: Bool) -> TimeInterval? {

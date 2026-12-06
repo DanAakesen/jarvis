@@ -50,4 +50,15 @@ final class JarvisThemeSpecTests: XCTestCase {
         XCTAssertEqual(largeRadius.motion.standard, 0.3)
         XCTAssertEqual(JarvisThemeSpec.RGB(red: .infinity, green: -0.5, blue: 2), .init(red: 0, green: 0, blue: 1))
     }
+
+    func testSharedProfileCodableRoundTripAndDecodeClamps() throws {
+        let profile = JarvisThemeProfile(density: .spacious, radius: 12, motionScale: 0.5)
+        let data = try JSONEncoder().encode(profile)
+        XCTAssertEqual(try JSONDecoder().decode(JarvisThemeProfile.self, from: data), profile)
+
+        let outOfRange = Data("{\"density\":\"compact\",\"radius\":90,\"motionScale\":4}".utf8)
+        let decoded = try JSONDecoder().decode(JarvisThemeProfile.self, from: outOfRange)
+        XCTAssertEqual(decoded.radius, 24)
+        XCTAssertEqual(decoded.motionScale, 2)
+    }
 }

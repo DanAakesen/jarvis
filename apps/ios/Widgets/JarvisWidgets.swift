@@ -28,7 +28,7 @@ struct JarvisWidgets: WidgetBundle {
 struct JarvisFactoryLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: FactoryTaskActivityAttributes.self) { context in
-            LockScreenFactoryTaskActivity(context: context)
+            LockScreenFactoryTaskActivity(context: context).jarvisSharedThemeProfile()
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.center) {

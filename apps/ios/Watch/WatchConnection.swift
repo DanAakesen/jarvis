@@ -11,6 +11,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Jarvis", category: "WatchConnection")
     @Published private(set) var reachable = false
     @Published private(set) var connecting = true
+    @Published private(set) var themeProfile = JarvisSharedThemeProfile.load()
     @Published private(set) var snapshot: WatchHealthSnapshot?
     @Published private(set) var dashboard: WatchDashboardSnapshot?
     var dashboardSnapshot: WatchDashboardSnapshot? { dashboard }
@@ -387,6 +388,14 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         Task { @MainActor in self.receiveCredentials(message) }
     }
     private func receivePalette(_ context: [String: Any]) {
+        var profileChanged = false
+        if let data = context["themeProfile"] as? Data,
+           let profile = try? JSONDecoder().decode(JarvisThemeProfile.self, from: data),
+           profile != themeProfile {
+            JarvisSharedThemeProfile.save(profile)
+            themeProfile = profile
+            profileChanged = true
+        }
         if let values = context["surfaceMaterial"] as? [String: Int] {
             let colors = context["appearancePalette"] as? [String: String]
             JarvisMaterialPreferences.shared.apply(JarvisMaterialSettings(values,
@@ -394,11 +403,14 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
                 customHex: colors?["customGlow"] ?? JarvisPalette.defaultPrimaryHex))
         }
         guard let colors = context["appearancePalette"] as? [String: String],
-              let primary = colors["primary"], let secondary = colors["secondary"] else { return }
+              let primary = colors["primary"], let secondary = colors["secondary"] else {
+            if profileChanged { WidgetCenter.shared.reloadAllTimelines() }
+            return
+        }
         let palette = JarvisPalette.shared
-        guard primary != palette.primaryHex || secondary != palette.secondaryHex else { return }
-        palette.set(primaryHex: primary, secondaryHex: secondary)
-        WidgetCenter.shared.reloadAllTimelines()
+        let paletteChanged = primary != palette.primaryHex || secondary != palette.secondaryHex
+        if paletteChanged { palette.set(primaryHex: primary, secondaryHex: secondary) }
+        if paletteChanged || profileChanged { WidgetCenter.shared.reloadAllTimelines() }
     }
 
     @discardableResult

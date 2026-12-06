@@ -111,6 +111,7 @@ struct WatchRoot: View {
                 }
             }
         }
+        .environment(\.jarvisThemeProfile, connection.themeProfile)
         .alert("Jarvis", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") { model.error = nil }
         } message: { Text(model.error ?? "") }

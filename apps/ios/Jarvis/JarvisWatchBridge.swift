@@ -133,9 +133,13 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         var context = session.applicationContext
         let colors = paletteContext
         let finish = JarvisMaterialPreferences.shared.current.percentages
-        guard context["appearancePalette"] as? [String: String] != colors || context["surfaceMaterial"] as? [String: Int] != finish else { return }
+        let themeProfileData = try? JSONEncoder().encode(JarvisSharedThemeProfile.load())
+        guard context["appearancePalette"] as? [String: String] != colors
+                || context["surfaceMaterial"] as? [String: Int] != finish
+                || context["themeProfile"] as? Data != themeProfileData else { return }
         context["surfaceMaterial"] = finish
         context["appearancePalette"] = colors
+        context["themeProfile"] = themeProfileData
         try? session.updateApplicationContext(context)
     }
 
@@ -156,8 +160,10 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         pendingCredentialRefresh?.cancel(); credentialRefresh = nil; credential = nil
         credentialRenewal?.cancel(); credentialRenewal = nil
         connectivityGrace?.cancel(); connectivityGrace = nil
+        let themeProfileData = (try? JSONEncoder().encode(JarvisSharedThemeProfile.load())) ?? Data()
         let cleared: [String: Any] = ["clearCredentials": true, "credentialRevision": Date().timeIntervalSince1970,
-                                      "appearancePalette": paletteContext, "surfaceMaterial": JarvisMaterialPreferences.shared.current.percentages]
+                                      "appearancePalette": paletteContext, "surfaceMaterial": JarvisMaterialPreferences.shared.current.percentages,
+                                      "themeProfile": themeProfileData]
         try? WCSession.default.updateApplicationContext(cleared)
         if WCSession.default.isReachable {
             WCSession.default.sendMessage(cleared, replyHandler: nil, errorHandler: { _ in })
