@@ -6,10 +6,12 @@ import SwiftUI
 /// scroller and `JarvisPageHeadline` plus `JarvisPageHeroCard` as the first scrolling content.
 /// HIG: Navigation bars, Toolbars, Buttons, Typography (Dynamic Type), Accessibility.
 /// API: ScaledMetric, ButtonStyle.glass, Menu, Text concatenation, accessibilityAddTraits(.isHeader).
-/// Title bar: the title is left aligned, bold and about 32 pt (scaling with Dynamic Type and wrapping rather than
-/// truncating), level with the right-side glass buttons. The sidebar button always closes the row, as in Chat.
+/// Title bar: the title is leading aligned, bold and about 32 pt (scaling with Dynamic Type and wrapping rather than
+/// truncating). It shares a row with glass buttons at standard sizes and gets a full row at accessibility sizes.
+/// The sidebar button always closes the action group, as in Chat.
 struct JarvisPageHeader<Actions: View>: View {
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize = JarvisSwiftUITheme.baseline.typography.title
     let title: String
     let language: JarvisAppLanguage
@@ -24,28 +26,55 @@ struct JarvisPageHeader<Actions: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: theme.spacing.medium) {
-            // A back button leads pages that sit inside another page; an empty title leaves only the buttons.
-            if let leading { leading }
-            if title.isEmpty {
-                Spacer(minLength: 0)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize && !title.isEmpty {
+                VStack(alignment: .leading, spacing: theme.spacing.small) {
+                    // Keep the back action first in reading order, while giving the large title its own full row.
+                    if let leading {
+                        HStack {
+                            leading
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    titleView
+                    HStack {
+                        Spacer(minLength: 0)
+                        headerActions
+                    }
+                }
             } else {
-                Text(title)
-                    .font(.system(size: titleSize, weight: .bold))
-                    .foregroundStyle(JarvisTextTone.primary.style)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("page.title")
-            }
-            HStack(spacing: theme.spacing.small) {
-                actions
-                JarvisSidebarMenuButton(language: language)
+                HStack(alignment: .center, spacing: theme.spacing.medium) {
+                    // A back button leads pages that sit inside another page; an empty title leaves only the buttons.
+                    if let leading { leading }
+                    if title.isEmpty {
+                        Spacer(minLength: 0)
+                    } else {
+                        titleView
+                    }
+                    headerActions
+                }
             }
         }
         .padding(.horizontal, theme.spacing.large)
         .padding(.top, theme.spacing.small)
         .padding(.bottom, theme.spacing.small)
+    }
+
+    private var titleView: some View {
+        Text(title)
+            .font(.system(size: titleSize, weight: .bold))
+            .foregroundStyle(JarvisTextTone.primary.style)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("page.title")
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: theme.spacing.small) {
+            actions
+            JarvisSidebarMenuButton(language: language)
+        }
     }
 }
 
