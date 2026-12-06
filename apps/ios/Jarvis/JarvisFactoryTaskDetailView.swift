@@ -43,6 +43,7 @@ struct JarvisFactoryTaskDetailView: View {
 
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     private var streamIdentity: String { loadedTaskID == taskID ? "ready-\(taskID)" : "waiting-\(taskID)" }
     private var events: [FactoryTaskEvent] { history?.taskID == taskID ? history?.events ?? [] : [] }
     private var timeline: [FactoryTimelineEntry] {
@@ -118,7 +119,7 @@ struct JarvisFactoryTaskDetailView: View {
                         JarvisProgressIndicator(controlSize: .small)
                     } else {
                         JarvisIcon(.arrowClockwise)
-                            .font(.system(size: JarvisSwiftUITheme.baseline.typography.small, weight: .semibold))
+                            .font(.system(size: theme.typography.small, weight: .semibold))
                     }
                 }
                 .buttonStyle(.plain)
