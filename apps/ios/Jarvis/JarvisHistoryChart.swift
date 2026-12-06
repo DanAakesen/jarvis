@@ -4,6 +4,9 @@ import SwiftUI
 
 /// All-time data is fetched only while its card is open in the All period.
 struct JarvisHistoryChart: View {
+    private static let monthlyTrendHeight: CGFloat = 90
+    private static let workoutHistoryHeight: CGFloat = 124
+
     let metric: JarvisHistoryMetric
     let client: JarvisHealthClient?
     @State private var history: JarvisMonthlyHistory?
@@ -36,7 +39,7 @@ struct JarvisHistoryChart: View {
                             .foregroundStyle(JarvisPalette.shared.primaryColor)
                     }
                     .chartXAxis(.hidden)
-                    .frame(height: 90)
+                    .frame(height: Self.monthlyTrendHeight)
                     HStack {
                         Text(first.month)
                         Spacer()
@@ -83,7 +86,7 @@ struct JarvisHistoryChart: View {
                     AxisValueLabel()
                 }
             }
-            .frame(height: 124)
+            .frame(height: Self.workoutHistoryHeight)
         }
     }
 

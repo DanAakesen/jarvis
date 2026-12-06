@@ -6,6 +6,9 @@ import SwiftUI
 /// retry, refresh or a new period.
 /// HIG: Charting data, Segmented controls, Layout, Accessibility. API: Charts (BarMark, chartXSelection), Picker.
 struct JarvisUsageArea: View {
+    private static let costLegendDotSize: CGFloat = 10
+    private static let costShareBarHeight: CGFloat = 4
+
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
@@ -391,7 +394,7 @@ struct JarvisUsageArea: View {
                     JarvisThemeHStack(spacing: .small) {
                         Circle()
                             .fill(palette[index % palette.count])
-                            .frame(width: 10, height: 10)
+                            .frame(width: Self.costLegendDotSize, height: Self.costLegendDotSize)
                             .accessibilityHidden(true)
                         Text(sliceTitle(slice))
                             .font(.subheadline)
@@ -476,7 +479,7 @@ struct JarvisUsageArea: View {
                                     .fill(JarvisPalette.shared.secondaryColor.opacity(0.6))
                                     .frame(width: maximum > 0 ? proxy.size.width * CGFloat(rank.value / maximum) : 0)
                             }
-                            .frame(height: 4)
+                            .frame(height: Self.costShareBarHeight)
                             .accessibilityHidden(true)
                         }
                         .jarvisListRow()

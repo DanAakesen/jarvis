@@ -5,7 +5,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 0,
-    "numericFrame": 1,
+    "numericFrame": 0,
     "numericCornerRadius": 0
   },
   "apps/ios/Jarvis/GeneratedWorkspaceView.swift": {
@@ -32,7 +32,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 2,
-    "numericFrame": 1,
+    "numericFrame": 2,
     "numericCornerRadius": 4
   },
   "apps/ios/Jarvis/JarvisChatBlockView.swift": {
@@ -50,7 +50,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 2,
-    "numericFrame": 0,
+    "numericFrame": 1,
     "numericCornerRadius": 0,
     "rawStatusColor": 0
   },
@@ -70,7 +70,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 2,
     "numericPadding": 3,
-    "numericFrame": 5,
+    "numericFrame": 3,
     "numericCornerRadius": 0,
     "rawStatusColor": 0
   },
@@ -80,7 +80,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 1,
     "numericPadding": 0,
-    "numericFrame": 0,
+    "numericFrame": 2,
     "numericCornerRadius": 0
   },
   "apps/ios/Jarvis/JarvisHealthCards.swift": {
@@ -116,7 +116,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 1,
     "numericPadding": 6,
-    "numericFrame": 0,
+    "numericFrame": 2,
     "numericCornerRadius": 2
   },
   "apps/ios/Jarvis/JarvisMealLogRows.swift": {
@@ -134,7 +134,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 2,
-    "numericFrame": 1,
+    "numericFrame": 0,
     "numericCornerRadius": 0
   },
   "apps/ios/Jarvis/JarvisNoteReaderView.swift": {
@@ -143,7 +143,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 4,
-    "numericFrame": 0,
+    "numericFrame": 1,
     "numericCornerRadius": 0,
     "rawStatusColor": 0
   },
@@ -162,7 +162,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 14,
-    "numericFrame": 9,
+    "numericFrame": 0,
     "numericCornerRadius": 0
   },
   "apps/ios/Jarvis/JarvisNotesControls.swift": {
@@ -171,7 +171,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 4,
-    "numericFrame": 0,
+    "numericFrame": 2,
     "numericCornerRadius": 0,
     "rawStatusColor": 0
   },
@@ -200,7 +200,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 0,
-    "numericFrame": 1,
+    "numericFrame": 0,
     "numericCornerRadius": 0
   },
   "apps/ios/Jarvis/JarvisProactiveArea.swift": {
@@ -219,7 +219,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 0,
-    "numericFrame": 2,
+    "numericFrame": 0,
     "numericCornerRadius": 0,
     "rawStatusColor": 0
   },
@@ -229,7 +229,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 0,
-    "numericFrame": 0,
+    "numericFrame": 2,
     "numericCornerRadius": 1,
     "rawStatusColor": 0
   },
@@ -268,7 +268,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 0,
-    "numericFrame": 1,
+    "numericFrame": 0,
     "numericCornerRadius": 1
   },
   "apps/ios/Jarvis/JarvisTodayGymSheet.swift": {
@@ -277,7 +277,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 2,
-    "numericFrame": 1,
+    "numericFrame": 0,
     "numericCornerRadius": 0,
     "rawStatusColor": 0
   },
@@ -287,7 +287,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 6,
-    "numericFrame": 3,
+    "numericFrame": 0,
     "numericCornerRadius": 1,
     "rawStatusColor": 0
   },
@@ -315,7 +315,7 @@
     "JarvisPageHeaderMetrics": 0,
     "fixedSystemFont": 0,
     "numericPadding": 1,
-    "numericFrame": 0,
+    "numericFrame": 1,
     "numericCornerRadius": 0,
     "rawStatusColor": 0
   },
@@ -341,9 +341,28 @@
     "rawStatusColor": 0
   },
   "apps/ios/Jarvis/JarvisTaskListRow.swift": {
-    "rawStatusColor": 0
+    "rawStatusColor": 0,
+    "numericFrame": 1
   },
   "apps/ios/Jarvis/WorkspacesView.swift": {
     "rawStatusColor": 0
+  },
+  "apps/ios/Jarvis/ContentView.swift": {
+    "numericFrame": 1
+  },
+  "apps/ios/Jarvis/JarvisAppleMapsCard.swift": {
+    "numericFrame": 1
+  },
+  "apps/ios/Jarvis/JarvisCarPlayScene.swift": {
+    "numericFrame": 1
+  },
+  "apps/ios/Jarvis/JarvisComponentGallery.swift": {
+    "numericFrame": 1
+  },
+  "apps/ios/Jarvis/JarvisSwipeBack.swift": {
+    "numericFrame": 1
+  },
+  "apps/ios/Jarvis/JarvisTrainingSession.swift": {
+    "numericFrame": 1
   }
 }

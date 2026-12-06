@@ -17,7 +17,10 @@ RULES = {
     "JarvisPageHeaderMetrics": re.compile(r"\bJarvisPageHeaderMetrics\b"),
     "fixedSystemFont": re.compile(r"\.font\s*\(\s*\.system\s*\(\s*size\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
     "numericPadding": re.compile(r"\.padding\s*\(\s*(?:\.[A-Za-z]+\s*,\s*)?-?\d+(?:\.\d+)?", re.DOTALL),
-    "numericFrame": re.compile(r"\.frame\s*\([^)]*?\b(?:min|max)?(?:Width|Height)\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
+    "numericFrame": re.compile(
+        r"\.frame\s*\([^)]*?\b(?:width|height|(?:min|ideal|max)(?:Width|Height))\s*:\s*-?\d+(?:\.\d+)?",
+        re.DOTALL,
+    ),
     "numericCornerRadius": re.compile(r"\bcornerRadius\s*:\s*-?\d+(?:\.\d+)?"),
     "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
     "sheetChrome": re.compile(r"\.presentation(?:Detents|DragIndicator|Background)\s*(?:\(|\{)"),

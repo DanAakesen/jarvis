@@ -6,6 +6,8 @@ import SwiftUI
 /// and the app is active, and stop otherwise.
 /// HIG: Disclosure controls, Segmented controls, Sheets, Loading, Notifications. API: Task, ScenePhase, ProgressView.
 struct JarvisProactiveArea: View {
+    private static let disclosureIndicatorHeight: CGFloat = 24
+
     let client: JarvisProactiveClient?
     let settingsClient: JarvisSettingsClient?
     let language: JarvisAppLanguage
@@ -569,7 +571,7 @@ struct JarvisProactiveArea: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))
-                        .frame(height: 24)
+                        .frame(height: Self.disclosureIndicatorHeight)
                         .accessibilityHidden(true)
                 }
                 .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)

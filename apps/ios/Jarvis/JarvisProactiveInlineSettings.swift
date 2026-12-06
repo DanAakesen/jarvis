@@ -3,6 +3,8 @@ import SwiftUI
 
 /// One draft and one revision for all editable sections. A failed write keeps the draft.
 struct JarvisProactiveInlineSettings<Review: View>: View {
+    private var instructionsEditorMinimumHeight: CGFloat { 128 }
+
     let client: JarvisProactiveClient?
     let language: JarvisAppLanguage
     let status: JarvisProactiveStatus?
@@ -242,7 +244,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     set: { editor?.draft.brainInstructions = $0 }
                 ))
                 .font(.body)
-                .frame(minHeight: 128)
+                .frame(minHeight: instructionsEditorMinimumHeight)
                 .scrollContentBackground(.hidden)
                 .accessibilityLabel(text(.editorBrainInstructions))
                 .accessibilityIdentifier("proactive.edit.brainInstructions")

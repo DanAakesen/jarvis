@@ -173,6 +173,22 @@ class DesignGuardTests(unittest.TestCase):
             self.assertEqual(counts["numericFrame"], 1)
             self.assertEqual(counts["numericCornerRadius"], 1)
 
+    def test_numeric_frame_includes_fixed_and_ideal_dimensions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                "Text(\"x\").frame(width: token, height: 44)\n"
+                "Text(\"x\").frame(width: 44, height: token)\n"
+                "Text(\"x\").frame(idealWidth: 180, maxWidth: .infinity)\n"
+                "Text(\"x\").frame(width: spec.width, height: spec.height)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: numericFrame count 3 exceeds baseline 0"
+            ])
+
     def test_annotated_exception_is_ignored(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

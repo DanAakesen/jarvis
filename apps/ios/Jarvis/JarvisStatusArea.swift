@@ -5,6 +5,8 @@ import SwiftUI
 /// A failed refresh keeps the last snapshot on screen and says so.
 /// HIG: Disclosure controls, Segmented controls, Status, Loading. API: Picker, Button, accessibilityAddTraits.
 struct JarvisStatusArea: View {
+    private static let serviceHealthStripHeight: CGFloat = 10
+
     let client: JarvisStatusClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -106,7 +108,7 @@ struct JarvisStatusArea: View {
                             Capsule().fill(tone.tint)
                         }
                     }
-                    .frame(height: 10)
+                    .frame(height: Self.serviceHealthStripHeight)
                     .accessibilityHidden(true)
                 }
             } else { Text("—").font(.title.bold()) }

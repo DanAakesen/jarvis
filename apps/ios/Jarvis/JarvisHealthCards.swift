@@ -4,8 +4,16 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
+private enum JarvisHealthChartLayout {
+    static let workoutEnergyHeight: CGFloat = 124
+    static let hourlyStepsHeight: CGFloat = 92
+    static let sleepStageRowHeight: CGFloat = 20
+    static let sleepStagesHeight: CGFloat = 80
+}
+
 struct JarvisHealthCards<Lifts: View>: View {
     @Environment(\.jarvisTheme) private var theme
+    @ScaledMetric(relativeTo: .subheadline) private var macroLabelWidth = 54.0
     let data: JarvisHealthDashboardData
     let goals: JarvisHealthGoals
     let language: JarvisAppLanguage
@@ -245,7 +253,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                 .chartGesture { proxy in
                     SpatialTapGesture().onEnded { event in proxy.selectXValue(at: event.location.x) }
                 }
-                .frame(height: 124)
+                .frame(height: JarvisHealthChartLayout.workoutEnergyHeight)
             } else { Text("Workout calories unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
             if let selectedDay {
                 Text(JarvisHealthLocalization.formattedDate(selectedDay, language: language)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
@@ -284,7 +292,7 @@ struct JarvisHealthCards<Lifts: View>: View {
                                     .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4,3])).foregroundStyle(secondary)
                             }
                         }
-                    }.chartXScale(domain: 0...24).frame(height: 92)
+                    }.chartXScale(domain: 0...24).frame(height: JarvisHealthChartLayout.hourlyStepsHeight)
                     if let usual = steps.typicalCumulative {
                         Text("Usually \(number(usual[hour])) by the end of this hour").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     }
@@ -400,7 +408,7 @@ struct JarvisHealthCards<Lifts: View>: View {
 
     private func macro(_ title: String, _ value: Double?, _ target: Double, _ tint: Color) -> some View {
         HStack {
-            Text(title).frame(width: 54, alignment: .leading)
+            Text(title).frame(width: macroLabelWidth, alignment: .leading)
             if let value, target > 0 { ProgressView(value: min(value, target), total: target).tint(tint) }
             Spacer(minLength: 4)
             Text("\(number(value)) / \(number(target)) g").font(.caption.monospacedDigit())
@@ -452,7 +460,9 @@ private struct JarvisNightChart: View {
         if let first = timeline.segments.first, let last = timeline.segments.last {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(stages, id: \.self) { Text($0).font(.caption2).frame(height: 20) }
+                    ForEach(stages, id: \.self) {
+                        Text($0).font(.caption2).frame(height: JarvisHealthChartLayout.sleepStageRowHeight)
+                    }
                 }.foregroundStyle(JarvisTextTone.secondary.style)
                 VStack(spacing: 4) {
                     Canvas { context, size in
@@ -482,7 +492,7 @@ private struct JarvisNightChart: View {
                             context.fill(Path(roundedRect: rect, cornerRadius: min(2, width / 2)), with: .color(colors[lane]))
                             previous = (segment.end, y)
                         }
-                    }.frame(height: 80)
+                    }.frame(height: JarvisHealthChartLayout.sleepStagesHeight)
                     HStack {
                         Text(first.start, style: .time)
                         Spacer()
