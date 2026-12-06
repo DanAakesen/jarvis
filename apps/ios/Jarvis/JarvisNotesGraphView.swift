@@ -187,8 +187,8 @@ struct JarvisNotesGraphView: View {
             clusterColors: layout.clusters.map { JarvisNotesGraphPalette.color($0.scope) },
             clusterNames: layout.clusters.map { name(of: $0) },
             neutral: Color.secondary,
-            accent: JarvisDesignTokens.primaryAccent,
-            taskRing: JarvisDesignTokens.notesTaskRing,
+            accent: JarvisPalette.shared.primaryColor,
+            taskRing: JarvisPalette.shared.primaryColor,
             selectedTitle: selectedID.flatMap { prepared.nodesByID[$0]?.title },
             matchTitles: titles
         )
@@ -344,7 +344,7 @@ struct JarvisNotesGraphView: View {
             HStack(spacing: JarvisDesignTokens.notesSectionSpacing) {
                 JarvisIcon(.docText)
                     .font(.system(size: JarvisDesignTokens.notesIconSize + 4))
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(node.title).font(.subheadline.weight(.semibold)).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
@@ -368,7 +368,7 @@ struct JarvisNotesGraphView: View {
     private func taskLabel(_ summary: JarvisGraphTaskSummary) -> some View {
         HStack(spacing: JarvisDesignTokens.notesInlineSpacing * 2) {
             if case .open = summary {
-                Circle().strokeBorder(JarvisDesignTokens.notesTaskRing, lineWidth: 1.5)
+                Circle().strokeBorder(JarvisPalette.shared.primaryColor, lineWidth: 1.5)
                     .frame(width: JarvisDesignTokens.notesChipSpacing * 2, height: JarvisDesignTokens.notesChipSpacing * 2)
                     .accessibilityHidden(true)
             }

@@ -308,8 +308,9 @@ export function facetsOf(observation: Observation): Record<string, unknown> {
     'ledger: warm-up rows': observation.ledger.filter(row => row.kind === 'warm').length,
     'budget: usage records': observation.usage.filter(usage => usage.eventId.startsWith('pi:') && !usage.eventId.includes('warm') && !usage.eventId.includes('brain')),
     'pi.turn logs: one per turn': observation.piTurnLogs.length,
-    'pi.turn logs: content': observation.piTurnLogs.map(record => without(record, 'channel')),
+    'pi.turn logs: content': observation.piTurnLogs.map(record => without(record, 'channel', 'contextResent')),
     'pi.turn logs: channel': observation.piTurnLogs.map(record => record.channel),
+    'pi.turn logs: context attached to turn': observation.piTurnLogs.map(record => record.contextResent),
     'tool activity events': observation.toolActivity.map(event => [event.type, event.tool, event.message, event.outcome]),
     'tool activity event source': observation.toolActivity.map(event => event.source),
     'reply text, flattened': replies,
@@ -387,6 +388,13 @@ export const channelDifferences: Rules = {
   'pi.turn logs: channel': {
     why: 'the log record carries the channel of the turn',
     holds: ((chat: string[], voice: string[]) => chat.length === voice.length && chat.every(value => value === 'chat') && voice.every(value => value === 'voice')) as never,
+  },
+  'pi.turn logs: context attached to turn': {
+    why: 'the voice warm-up can deliver context before its first turn, while cold chat attaches it to the first turn',
+    allowed: true,
+    holds: ((chat: ReadonlyArray<boolean | undefined>, voice: ReadonlyArray<boolean | undefined>) =>
+      isDeepStrictEqual(chat, voice) || (chat[0] === true && voice[0] === false &&
+        isDeepStrictEqual(chat.slice(1), voice.slice(1)))) as never,
   },
 };
 

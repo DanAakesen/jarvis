@@ -5,6 +5,8 @@ import SwiftUI
 /// A failed refresh keeps the last snapshot on screen and says so.
 /// HIG: Disclosure controls, Segmented controls, Status, Loading. API: Picker, Button, accessibilityAddTraits.
 struct JarvisStatusArea: View {
+    private static let serviceHealthStripHeight: CGFloat = 10
+
     let client: JarvisStatusClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -106,7 +108,7 @@ struct JarvisStatusArea: View {
                             Capsule().fill(tone.tint)
                         }
                     }
-                    .frame(height: 10)
+                    .frame(height: Self.serviceHealthStripHeight)
                     .accessibilityHidden(true)
                 }
             } else { Text("—").font(.title.bold()) }
@@ -138,7 +140,7 @@ struct JarvisStatusArea: View {
                     JarvisInsightsBadge(
                         title: text(.statusPartial) + " · " + text(failure.localizationKey),
                         systemImage: "exclamationmark.arrow.circlepath",
-                        tint: JarvisDesignTokens.primaryAccent
+                        tint: JarvisPalette.shared.primaryColor
                     )
                     .accessibilityIdentifier("status.partial")
                     JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "status.partial.retry") {
@@ -184,7 +186,7 @@ struct JarvisStatusArea: View {
                 JarvisInsightsBadge(
                     title: text(.statusStale),
                     systemImage: "clock.badge.exclamationmark",
-                    tint: JarvisDesignTokens.primaryAccent
+                    tint: JarvisPalette.shared.primaryColor
                 )
                 .accessibilityIdentifier("status.stale")
             }
@@ -455,8 +457,8 @@ struct JarvisStatusArea: View {
 private extension JarvisStatusValue {
     var tint: Color {
         switch self {
-        case .ok: JarvisDesignTokens.secondaryAccent
-        case .degraded: JarvisDesignTokens.primaryAccent
+        case .ok: JarvisPalette.shared.secondaryColor
+        case .degraded: JarvisPalette.shared.primaryColor
         case .down: .red
         case .unknown: .secondary
         }
@@ -465,6 +467,7 @@ private extension JarvisStatusValue {
 
 /// One expandable row. The whole header is the button; the sentence under it appears when it is open.
 private struct JarvisStatusRow<Detail: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     let tone: JarvisStatusValue
@@ -493,7 +496,7 @@ private struct JarvisStatusRow<Detail: View>: View {
                 HStack(spacing: JarvisDesignTokens.rowSpacing) {
                     Image(systemName: symbol)
                         .foregroundStyle(tint)
-                        .frame(width: 24)
+                        .frame(width: theme.spacing.xLarge)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
@@ -529,7 +532,7 @@ private struct JarvisStatusRow<Detail: View>: View {
             .accessibilityIdentifier(identifier)
             if isExpanded {
                 detail()
-                    .padding(.leading, 34)
+                    .padding(.leading, theme.spacing.xLarge + theme.spacing.listRowVertical)
                     .jarvisPadding(.bottom, .listRowVertical)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

@@ -24,7 +24,14 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
         const facts = result.facts.filter(f => f.ref !== 'note:p0.md' &&
           !hasCredentialMarker(f.ref) && !hasCredentialMarker(f.text)).slice(0, 6);
         if (!facts.length) return '';
-        const rows = facts.map(f => ({ ref: f.ref, text: f.text.slice(0, 280), ...(f.dueAt ? { due: f.dueAt } : {}) }));
+        const rows = facts.map(f => ({
+          ref: f.ref,
+          text: f.text.slice(0, 280),
+          ...(f.dueAt ? { due: f.dueAt } : {}),
+          ...(source.id === 'calendar' && f.startsAt && f.endsAt
+            ? { startsAt: f.startsAt, endsAt: f.endsAt, allDay: f.allDay === true }
+            : {}),
+        }));
         return `${source.label} sample (source data): ${JSON.stringify(rows)}`;
       } catch { return `${source.label} context unavailable.`; }
     }),

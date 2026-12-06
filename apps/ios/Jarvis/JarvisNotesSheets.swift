@@ -2,10 +2,17 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisNotesSheetLayout {
+    static func selectedFolderCornerRadius(_ theme: JarvisSwiftUITheme) -> CGFloat {
+        12 * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface
+    }
+}
+
 /// Choose folder: the vault root and every normal folder, nested ones included. Expanding a folder and choosing it
 /// are separate targets, and the chosen one carries a check mark. A folder inventory error offers Retry; no tree
 /// is ever invented. New folders are only staged: the vault stores a folder when its first note is saved.
 struct JarvisFolderChooserSheet: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisNotesClient
     let copy: JarvisNotesCopy
     let initial: String
@@ -84,7 +91,7 @@ struct JarvisFolderChooserSheet: View {
             }
             .accessibilityIdentifier("folders.list")
             if let folderError {
-                Text(folderError).font(.footnote).foregroundStyle(.red)
+                Text(folderError).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color)
             } else if stagedFolders.contains(selection) {
                 Text(copy[.folderStagedNote]).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
@@ -135,16 +142,16 @@ struct JarvisFolderChooserSheet: View {
             JarvisRowButton(identifier: "folders.row.\(row.path)", action: { selection = row.path; folderError = nil }) {
                 HStack(spacing: 12) {
                     JarvisIcon(row.path.isEmpty ? .trayFull : .folder)
-                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                         .accessibilityHidden(true)
                     Text(row.name).font(.body).foregroundStyle(JarvisTextTone.primary.style)
                     Spacer(minLength: 0)
                     if isSelected {
-                        JarvisIcon(.checkmark).foregroundStyle(JarvisDesignTokens.primaryAccent).accessibilityHidden(true)
+                        JarvisIcon(.checkmark).foregroundStyle(JarvisPalette.shared.primaryColor).accessibilityHidden(true)
                     }
                 }
                 .jarvisPadding(.horizontal, .small)
-                .background(isSelected ? Color.primary.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+                .background(isSelected ? Color.primary.opacity(0.1) : Color.clear, in: RoundedRectangle(cornerRadius: JarvisNotesSheetLayout.selectedFolderCornerRadius(theme)))
             }
             .accessibilityValue(isSelected ? copy[.selected] : "")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -245,7 +252,7 @@ struct JarvisNewFolderSheet: View {
                 .accessibilityIdentifier("newfolder.name")
             Text(problem ?? copy[.folderStagedNote])
                 .font(.footnote)
-                .foregroundStyle(problem == nil ? Color.secondary : Color.red)
+                .foregroundStyle(problem == nil ? Color.secondary : JarvisStatusRole.failure.color)
             Spacer(minLength: 0)
             JarvisLabelledButton(
                 title: copy[.continueToNote], identifier: "newfolder.continue",
@@ -314,7 +321,7 @@ struct JarvisReorderSheet: View {
                 Spacer()
                 JarvisSheetCloseButton(title: copy.done, action: onClose)
             }
-            List {
+            JarvisList(customRowBackgrounds: true) {
                 ForEach(order, id: \.self) { path in
                     if let item = item(path) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -337,7 +344,6 @@ struct JarvisReorderSheet: View {
                 }
             }
             .listStyle(.plain)
-            .scrollContentBackground(.hidden)
             .environment(\.editMode, .constant(.active))
             JarvisLabelledButton(
                 title: copy.done, identifier: "\(identifierPrefix).done", isFullWidth: true, isEmphasised: true, action: onClose

@@ -5,6 +5,8 @@ import SwiftUI
 /// Renders a note's Markdown body as readable native text: headings, checklists, bullets, quotes, code and
 /// clickable internal links. Properties (frontmatter) never reach this view.
 struct JarvisNoteBodyView: View {
+    private static let blankLineHeight: CGFloat = 6
+
     let markdown: String
     let titleForTarget: (String) -> String?
     let onOpenTarget: (String) -> Void
@@ -77,7 +79,7 @@ struct JarvisNoteBodyView: View {
                 }
             }
         }
-        .tint(JarvisDesignTokens.ambientCool)
+        .tint(JarvisPalette.shared.secondaryColor)
         .environment(\.openURL, OpenURLAction { url in
             if let target = JarvisNoteLinks.target(of: url) {
                 onOpenTarget(target)
@@ -99,7 +101,7 @@ struct JarvisNoteBodyView: View {
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         } else if block.prefix.isEmpty && trimmed.isEmpty {
-            Color.clear.frame(height: 6).accessibilityHidden(true)
+            Color.clear.frame(height: Self.blankLineHeight).accessibilityHidden(true)
         } else if block.headingLevel > 0 {
             Text(inline(block.text))
                 .font(headingFont(block.headingLevel))
@@ -108,7 +110,7 @@ struct JarvisNoteBodyView: View {
         } else if block.isChecklist {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 JarvisIcon(block.isChecked ? .checkmarkSquareFill : .square)
-                    .foregroundStyle(JarvisDesignTokens.notesTaskRing)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 Text(inline(block.text))
                     .strikethrough(block.isChecked)
@@ -197,7 +199,7 @@ struct JarvisNoteReaderView: View {
                     .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("reader.location")
                 if let message {
-                    Text(message).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("reader.message")
+                    Text(message).font(.footnote).foregroundStyle(JarvisStatusRole.failure.color).accessibilityIdentifier("reader.message")
                 }
                 JarvisNoteBodyView(
                     markdown: parts.readableBody,

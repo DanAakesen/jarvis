@@ -90,7 +90,8 @@ Semantic colours (**Token**, `styles.css`):
 - **Decision:** page titles are bold, left-aligned, about 32pt on iOS (`JarvisPageScaffold`). White text, no gradient text.
 - **Token:** spacing 4, 8, 12, 16, 24, 32, 48px (`--space-1` to `--space-7`); a compact density multiplies by 0.8.
 - **Token:** radii `--radius-control` 10px, `--radius-panel` 18px, `--radius-window` 24px, `--radius-pill` 999px (pills only
-  for noninteractive status). iOS: `surfaceCornerRadius` 16, `surfaceRadius` 24.
+  for noninteractive status). iOS starts at 16 pt for cards and 24 pt for surfaces. Appearance scales those roles
+  together, including the composer rim, joined row corners, photo masks, and the Voice panel overlay.
 - **Token:** control height 44px (`--control-size`), 36px inside a bar (`--control-size-inset`), pill 28px. Compact 36px
   only for fine pointers; restore 44px on touch.
 - Breakpoints: phone ≤700px, tablet >700–900px, desktop >900px, wide ≥1200px.
@@ -236,13 +237,15 @@ node positions, not a screenshot.
 - **Rules:** every transition survives interruption and repeated input without jumps or queued animation. Essential content
   works if animation never runs. Honour reduced motion. Stop nonessential motion off-screen or when hidden.
 - Composer rim (**Token**, `JarvisRim`): one lap of light every 16s idle, 8s typing, 5s listening, 4s thinking; 15 fps.
+  The Chat and Home composer and user message bubbles pair one accent perimeter with a tinted material fill at the same resolved corner radius.
 
 ## 7. Components and patterns worth copying
 
 - **Controls:** glass icon button (44pt, stone icon), labelled button (text, optional icon, no large fill), menu button,
   sheet confirm (check) and sheet close (X). Busy buttons keep their width, show a loader and stay disabled.
 - **Swipe rows:** use `jarvisSwipeRow` across iPhone pages. Each revealed action has a round glass icon and a separate
-  caption inside one touch target. Red identifies destructive icons. A swipe reveals actions and a tap executes one.
+  caption inside one touch target. The revealed area lets the page background show through. Red identifies destructive
+  icons. A swipe reveals actions and a tap executes one.
 - **Page scaffold:** transparent top bar, bold left-aligned title, trailing glass actions level with it, then content.
   One headline per block.
 - **Opening screen:** on a cold start, keep the navy background dark in either appearance. Centre the orb and the white

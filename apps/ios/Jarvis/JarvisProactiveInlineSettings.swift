@@ -3,6 +3,8 @@ import SwiftUI
 
 /// One draft and one revision for all editable sections. A failed write keeps the draft.
 struct JarvisProactiveInlineSettings<Review: View>: View {
+    private var instructionsEditorMinimumHeight: CGFloat { 128 }
+
     let client: JarvisProactiveClient?
     let language: JarvisAppLanguage
     let status: JarvisProactiveStatus?
@@ -34,7 +36,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             if editor != nil { sections }
         }
         .environment(\.locale, language.locale)
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
         .task(id: loadToken) { await loadSettings() }
         .task(id: saveToken) { await performSave() }
     }
@@ -242,7 +244,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     set: { editor?.draft.brainInstructions = $0 }
                 ))
                 .font(.body)
-                .frame(minHeight: 128)
+                .frame(minHeight: instructionsEditorMinimumHeight)
                 .scrollContentBackground(.hidden)
                 .accessibilityLabel(text(.editorBrainInstructions))
                 .accessibilityIdentifier("proactive.edit.brainInstructions")
@@ -318,7 +320,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
     private func issue(_ value: JarvisProactiveIssue) -> some View {
         Text(text(value.localizationKey))
             .font(.caption)
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.failure.color)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -332,12 +334,12 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         Text(text(.editorSaving))
                     case .saved:
                         JarvisIcon(.checkmarkCircleFill)
-                            .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                            .foregroundStyle(JarvisPalette.shared.secondaryColor)
                             .accessibilityHidden(true)
                         Text(text(.editorSaved))
                     case .failed(let failure):
                         JarvisIcon(.exclamationmarkTriangleFill)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
                             .accessibilityHidden(true)
                         Text(failureText(failure))
                             .fixedSize(horizontal: false, vertical: true)

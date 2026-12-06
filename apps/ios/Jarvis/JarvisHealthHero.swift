@@ -3,6 +3,11 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthHeroMetrics {
+    static let healthBarRadius: CGFloat = 4
+    static let healthMenuSpacing: CGFloat = 6
+}
+
 struct JarvisManualMealSheet: View {
     @Environment(\.dismiss) private var dismiss
     let client: JarvisHealthClient
@@ -159,7 +164,7 @@ struct JarvisHealthBarChart: View {
                     (
                         Text(values.headline(selected: selected).map(format) ?? "—")
                             .font(prominentHeadline ? .title2.bold() : .headline)
-                            .foregroundColor(prominentHeadline ? JarvisDesignTokens.healthAccent : .primary)
+                            .foregroundColor(prominentHeadline ? JarvisPalette.shared.primaryColor : .primary)
                         + Text(" \(unit) · \(caption)")
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -170,10 +175,10 @@ struct JarvisHealthBarChart: View {
                     if let target = values.target {
                         Text("\(copy.text(.targetLabel)) \(format(target))")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(JarvisDesignTokens.healthAccent)
-                            .padding(.horizontal, JarvisDesignTokens.healthMenuSpacing + 2)
+                            .foregroundStyle(JarvisPalette.shared.primaryColor)
+                            .padding(.horizontal, JarvisHealthHeroMetrics.healthMenuSpacing + 2)
                             .jarvisPadding(.vertical, .xSmall)
-                            .background(JarvisDesignTokens.healthAccent.opacity(0.15), in: Capsule())
+                            .background(JarvisPalette.shared.primaryColor.opacity(0.15), in: Capsule())
                             .accessibilityLabel("\(copy.text(.targetLabel)) \(format(target)) \(unit)")
                             .accessibilityIdentifier("\(identifier).target")
                     }
@@ -227,9 +232,9 @@ struct JarvisHealthBarChart: View {
                         x: .value(copy.text(.date), day.date),
                         y: .value(title, grown ? value : 0)
                     )
-                    .cornerRadius(JarvisDesignTokens.healthBarRadius)
+                    .cornerRadius(JarvisHealthHeroMetrics.healthBarRadius)
                     .foregroundStyle(
-                        (selected == day.date ? JarvisDesignTokens.healthAccent : barColor).gradient
+                        (selected == day.date ? JarvisPalette.shared.primaryColor : barColor).gradient
                     )
                 }
             }
@@ -239,7 +244,7 @@ struct JarvisHealthBarChart: View {
                         lineWidth: JarvisDesignTokens.healthTargetLineWidth,
                         dash: JarvisDesignTokens.healthTargetLineDash
                     ))
-                    .foregroundStyle(JarvisDesignTokens.healthAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             }
         }
         .chartYScale(domain: 0...yMax)

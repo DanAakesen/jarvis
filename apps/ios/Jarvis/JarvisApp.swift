@@ -29,7 +29,7 @@ struct JarvisApp: App {
 
     @ViewBuilder
     private var appRoot: some View {
-        Group {
+        let root = Group {
             #if targetEnvironment(simulator)
             if ProcessInfo.processInfo.arguments.contains("--screenshot-voice-activity-fixture") {
                 VoiceActivityScreenshotView()
@@ -40,7 +40,48 @@ struct JarvisApp: App {
             JarvisGateRootView()
             #endif
         }
-        .tint(JarvisDesignTokens.primaryAccent)
-        .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        .tint(JarvisPalette.shared.primaryColor)
+        #if DEBUG && targetEnvironment(simulator)
+        if let appearance = JarvisAppearanceAudit.launchArgument {
+            root
+                .environment(\.jarvisThemeProfile, appearance.profile)
+                .environment(\.colorScheme, appearance.colorScheme)
+                .environment(\.dynamicTypeSize, appearance.dynamicTypeSize)
+                .environment(\.jarvisReduceTransparencyPreview, appearance.reduceTransparency)
+        } else {
+            root.environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        }
+        #else
+        root.environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
+        #endif
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// Apply Appearance extremes to real navigation fixtures without writing owner settings.
+private enum JarvisAppearanceAudit: String {
+    case lightCompact = "light-compact"
+    case darkSpacious = "dark-spacious"
+    case darkComposer = "dark-composer-radius"
+
+    static var launchArgument: Self? {
+        let arguments = ProcessInfo.processInfo.arguments
+        let prefix = "--appearance-audit="
+        guard arguments.contains("--ui-test-navigation"),
+              let value = arguments.first(where: { $0.hasPrefix(prefix) }) else { return nil }
+        return Self(rawValue: String(value.dropFirst(prefix.count)))
+    }
+
+    var profile: JarvisThemeProfile {
+        switch self {
+        case .lightCompact: .init(density: .compact, radius: 0, motionScale: 0)
+        case .darkSpacious: .init(density: .spacious, radius: 24, motionScale: 0)
+        case .darkComposer: .init(radius: 8, motionScale: 0)
+        }
+    }
+
+    var colorScheme: ColorScheme { self == .lightCompact ? .light : .dark }
+    var dynamicTypeSize: DynamicTypeSize { self == .lightCompact ? .accessibility3 : .large }
+    var reduceTransparency: Bool { self == .lightCompact }
+}
+#endif

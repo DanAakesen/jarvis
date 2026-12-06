@@ -44,7 +44,7 @@ struct JarvisProactiveSettingsRow: View {
                     Task { await load() }
                 }
             } else if let pendingChange {
-                Text(copy(.proactiveSaveFailed)).foregroundStyle(.red)
+                Text(copy(.proactiveSaveFailed)).foregroundStyle(JarvisStatusRole.failure.color)
                 JarvisLabelledButton(title: copy(.retry), isDisabled: readOnly) {
                     Task { await setEnabled(pendingChange) }
                 }
@@ -119,7 +119,7 @@ struct JarvisRoutinesSettingsView: View {
     var body: some View {
         JarvisList {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if loading && !hasLoaded {
                 JarvisLoadingView(title: copy(.loading))
@@ -240,7 +240,7 @@ struct JarvisMemorySettingsView: View {
     var body: some View {
         JarvisList {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if loading && !showsCurrentResults {
                 JarvisLoadingView(title: copy(.loading))
@@ -393,6 +393,8 @@ struct JarvisMemorySettingsView: View {
 }
 
 private struct JarvisMemoryEditorView: View {
+    private static let editorMinimumHeight: CGFloat = 180
+
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let readOnly: Bool
@@ -441,7 +443,7 @@ private struct JarvisMemoryEditorView: View {
     var body: some View {
         JarvisForm {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if let notice {
                 Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
@@ -449,7 +451,7 @@ private struct JarvisMemoryEditorView: View {
             VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
                 Text(copy(.memoryText)).foregroundStyle(JarvisTextTone.primary.style)
                 TextEditor(text: $draft)
-                    .frame(minHeight: 180)
+                    .frame(minHeight: Self.editorMinimumHeight)
                     .accessibilityLabel(copy(.memoryText))
                     .disabled(!loaded || readOnly || saving || deleting)
                     .accessibilityHint(!loaded ? copy(loading ? .loading : .unavailable) : (readOnly ? copy(.readOnly) : ""))
@@ -638,7 +640,7 @@ struct JarvisTargetsSettingsView: View {
     var body: some View {
         JarvisForm {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             ForEach(kind.keys, id: \.self) { key in
                 VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
@@ -800,7 +802,7 @@ struct JarvisHealthCredentialView: View {
     var body: some View {
         JarvisForm {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             LabeledContent(copy(.credentialState)) {
                 if let credential {
@@ -900,7 +902,7 @@ struct JarvisOwnerSettingsView: View {
     var body: some View {
         JarvisForm {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             LabeledContent(copy(.ownerRow)) {
                 if let name {
@@ -971,7 +973,7 @@ struct JarvisCredentialsSettingsView: View {
     var body: some View {
         JarvisList {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if credentials.isEmpty {
                 Text(copy(.noCredentials)).foregroundStyle(JarvisTextTone.secondary.style)

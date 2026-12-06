@@ -1939,9 +1939,9 @@ try {
   if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && database) {
     const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
     const posts = createXPostStore(database.pool);
-    const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal) => {
+    const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
-      await chatDelivery.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+      await chatDelivery.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
     }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
       getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
@@ -1984,7 +1984,8 @@ try {
       token: async signal => (await credential.getToken('https://management.azure.com/.default', { abortSignal: signal })).token,
       deliver: async (day, report, signal) => {
         await chatDelivery.send({
-          text: report.text, notificationEvidence: { subscriptionSummary: report.subscriptionSummary },
+          text: report.text, notificationTitle: 'Azure costs',
+          notificationEvidence: { subscriptionSummary: report.subscriptionSummary },
         }, { runId: 'azure-cost:' + day, sent: [], wrote: [], looked: [] }, signal);
       },
       warn: () => logger.warn({ reason: 'daily_cost_retry' }, 'proactive.billing'),

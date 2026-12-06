@@ -9,12 +9,10 @@ import type { ApprovalNotificationSender } from './approval-notifications.js';
 
 const replyCategory = 'jarvis.reply';
 const redactedReply = 'New reply from Jarvis';
-const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
 const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
-// Node 22 ignores the `ss` locale extension. Suppress breaks at common Danish and English abbreviations.
-const midSentenceAbbreviation = /(?:^|[^\p{L}\p{N}])(?:bl\.a|ca|dr|dvs|f\.eks|kl|mht|mr|mrs|ms|nr|prof)\.$/iu;
 const previewTail = /[ \u200d]+$/u;
 const retryBackoffMs = [1_000, 5_000, 20_000, 60_000] as const;
+const maxApnsPayloadBytes = 4_096;
 export const replyNotificationMaxAttempts = 5;
 
 export interface ReplyNotificationInput {
@@ -63,17 +61,93 @@ export function safeReplyNotificationPreview(text: string): string {
   return !line || shouldRedact(line) ? redactedReply : clipPreview(line, 160);
 }
 
-function firstPreviewSentence(line: string): string {
-  for (const { index, segment } of sentences.segment(line)) {
-    if (!midSentenceAbbreviation.test(segment.trimEnd())) return line.slice(0, index + segment.length).trimEnd();
-  }
-  return line;
+export function safeProactiveNotificationTitle(text: string | null | undefined): string | undefined {
+  if (text == null) return undefined;
+  const line = previewLine(text);
+  return !line || shouldRedact(line) ? undefined : clipPreview(line, 60);
 }
 
-function proactiveAlert(text: string): { title: string; body: string } {
-  const line = previewLine(text);
-  const sentence = !line || shouldRedact(line) ? redactedReply : firstPreviewSentence(line);
-  return { title: clipPreview(sentence, 60), body: clipPreview(sentence, 180) };
+function fallbackProactiveTitle(input: {
+  readonly notificationTitle?: string | null;
+  readonly proactiveRunId?: string | null;
+  readonly proactiveCategory?: string | null;
+  readonly morningCheckIn?: boolean;
+  readonly subscriptionSummary?: string | null;
+}): string {
+  const title = safeProactiveNotificationTitle(input.notificationTitle);
+  if (title) return title;
+  if (input.morningCheckIn) return 'Morning check-in';
+  if (input.proactiveRunId?.startsWith('azure-cost:') || input.subscriptionSummary) return 'Azure costs';
+  if (input.proactiveRunId?.startsWith('tibo-reset:')) return 'X account update';
+  if (input.proactiveRunId === 'budget') return 'Proactive budget';
+  const categoryTitles: Readonly<Record<string, string>> = {
+    deadline: 'Deadline approaching',
+    clash: 'Calendar conflict',
+    travel: 'Travel update',
+    todo: 'Task update',
+    prep: 'Preparation update',
+    news: 'News update',
+    weather: 'Weather update',
+    status: 'Status update',
+    suggestion: 'Personal suggestion',
+  };
+  return input.proactiveCategory && Object.hasOwn(categoryTitles, input.proactiveCategory)
+    ? categoryTitles[input.proactiveCategory]!
+    : 'Proactive update';
+}
+
+function proactiveAlert(text: string, context: Parameters<typeof fallbackProactiveTitle>[0]): { title: string; body: string } {
+  const body = text
+    .replace(/\r\n?/gu, '\n')
+    // Keep line breaks for APNs while removing non-display control characters.
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, ' ')
+    .trim();
+  return { title: fallbackProactiveTitle(context), body: !body || shouldRedact(body) ? redactedReply : body };
+}
+
+function replyPayload(input: {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly alert: { readonly title: string; readonly body: string };
+}): Buffer {
+  return Buffer.from(JSON.stringify({
+    aps: {
+      alert: input.alert,
+      category: replyCategory,
+      'thread-id': replyCategory,
+      sound: 'default',
+    },
+    kind: 'reply',
+    sessionID: input.sessionId,
+    messageID: input.messageId,
+  }));
+}
+
+function boundedProactivePayload(input: {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly alert: { readonly title: string; readonly body: string };
+}): Buffer {
+  const fullPayload = replyPayload(input);
+  if (fullPayload.length <= maxApnsPayloadBytes) return fullPayload;
+
+  const bodyParts = Array.from(graphemes.segment(input.alert.body), ({ segment }) => segment);
+  let low = 0;
+  let high = bodyParts.length;
+  let best = replyPayload({ ...input, alert: { ...input.alert, body: '…' } });
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const body = `${bodyParts.slice(0, middle).join('').replace(previewTail, '')}…`;
+    const candidate = replyPayload({ ...input, alert: { ...input.alert, body } });
+    if (candidate.length <= maxApnsPayloadBytes) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return best;
 }
 
 export function serializeReplyNotificationEvidence(
@@ -93,26 +167,30 @@ export function replyNotificationPayload(
     readonly text?: string;
     readonly proactiveText?: string | null;
     readonly subscriptionSummary?: string | null;
+    readonly notificationTitle?: string | null;
+    readonly proactiveRunId?: string | null;
+    readonly proactiveCategory?: string | null;
+    readonly morningCheckIn?: boolean;
   },
 ): Buffer {
   const preview = input.preview ?? safeReplyNotificationPreview(input.text ?? '');
   if (!validId(input.sessionId) || !validId(input.messageId) || !preview.trim() || [...preview].length > 160) {
     throw new TypeError('Invalid reply notification');
   }
-  const alert = input.subscriptionSummary
-    ? { title: 'Azure subscription', body: safeReplyNotificationPreview(input.subscriptionSummary) }
-    : input.proactiveText ? proactiveAlert(input.proactiveText) : { title: 'Jarvis', body: preview };
-  return Buffer.from(JSON.stringify({
-    aps: {
-      alert,
-      category: replyCategory,
-      'thread-id': replyCategory,
-      sound: 'default',
-    },
-    kind: 'reply',
-    sessionID: input.sessionId,
-    messageID: input.messageId,
-  }));
+  if (input.proactiveText) {
+    return boundedProactivePayload({
+      sessionId: input.sessionId,
+      messageId: input.messageId,
+      alert: proactiveAlert(input.proactiveText, input),
+    });
+  }
+  const alert = {
+    title: input.subscriptionSummary ? 'Azure costs' : 'Jarvis',
+    body: input.subscriptionSummary
+      ? safeReplyNotificationPreview(input.subscriptionSummary)
+      : preview,
+  };
+  return replyPayload({ sessionId: input.sessionId, messageId: input.messageId, alert });
 }
 
 function validId(value: string): boolean {

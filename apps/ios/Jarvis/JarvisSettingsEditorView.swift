@@ -35,6 +35,9 @@ enum JarvisIconTheme: String, CaseIterable {
 }
 
 struct JarvisSettingsEditorView: View {
+    private static let themeThumbnailSize: CGFloat = 48
+    private static let previewOrbSize: CGFloat = 68
+
     let detail: JarvisSettingsDetail
     let response: JarvisSettingsResponse?
     let client: JarvisSettingsClient?
@@ -44,6 +47,7 @@ struct JarvisSettingsEditorView: View {
     let onFailure: (Error) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.jarvisTheme) private var theme
     @State private var draft: [String: String] = [:]
     @State private var editState: JarvisSettingsEditState?
     @State private var material = JarvisMaterialSettings()
@@ -187,7 +191,8 @@ struct JarvisSettingsEditorView: View {
                     setDraft(accent, for: primary)
                 } label: {
                     VStack {
-                        Image("Theme" + theme.rawValue).resizable().scaledToFit().frame(width: 48, height: 48)
+                        Image("Theme" + theme.rawValue).resizable().scaledToFit()
+                            .frame(width: Self.themeThumbnailSize, height: Self.themeThumbnailSize)
                             .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
                         HStack(spacing: 2) {
                             if selected { JarvisIcon(.checkmark) }
@@ -204,10 +209,10 @@ struct JarvisSettingsEditorView: View {
         response?.options["appearanceRegistry"]
     }
 
-    private var advancedAppearanceKeys: [String] {
+    private func appearanceKeys(in group: String) -> [String] {
         guard case .object(let fields)? = appearanceRegistry else { return [] }
         return fields.keys.sorted().filter { key in
-            fields[key]?["group"]?.stringValue == "advanced" && fields[key]?["nativeEditor"]?.booleanValue == true
+            fields[key]?["group"]?.stringValue == group && fields[key]?["nativeEditor"]?.booleanValue == true
         }
     }
 
@@ -253,10 +258,13 @@ struct JarvisSettingsEditorView: View {
         JarvisForm {
             if let error {
                 Text(error)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(JarvisStatusRole.failure.color)
             }
             if detail == .appearance {
-                Section("Basic") { themeChoices }.disabled(response == nil || readOnly || saving)
+                Section("Basic") {
+                    themeChoices
+                    registryAppearanceRows(in: "basic")
+                }.disabled(response == nil || readOnly || saving)
             }
             ForEach(fields.filter { !$0.id.contains(".surface-") && !$0.id.hasPrefix("appearance.card-glow") }) { field in
                 fieldRow(field)
@@ -305,14 +313,14 @@ struct JarvisSettingsEditorView: View {
                 Section("Surface appearance") {
                     ZStack {
                         JarvisLatticeOrbView(activity: .calm, isStatic: true, palette: previewPalette)
-                            .frame(width: 68, height: 68).accessibilityHidden(true)
+                            .frame(width: Self.previewOrbSize, height: Self.previewOrbSize).accessibilityHidden(true)
                         HStack {
                             Text("Up Next").font(.headline)
                             Spacer()
                             JarvisIcon(.calendar).foregroundStyle(previewPalette.primaryColor)
                         }
                         .padding().background {
-                            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius, style: .continuous),
+                            JarvisMaterialSurface(in: RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous),
                                                   style: .card, tint: previewCardTone, highlight: draftMaterial.cardHighlight(palette: previewPalette),
                                                   solid: JarvisDesignTokens.glassSolid)
                         }
@@ -344,11 +352,7 @@ struct JarvisSettingsEditorView: View {
                     }.disabled(material.percentages == JarvisMaterialSettings().percentages)
                 }.disabled(response == nil || readOnly || saving)
                 Section("Advanced") {
-                    ForEach(advancedAppearanceKeys, id: \.self) { key in
-                        if let field = appearanceRegistry?[key] {
-                            advancedAppearanceRow(key, field: field)
-                        }
-                    }
+                    registryAppearanceRows(in: "advanced")
                     ForEach(fields.filter { field in JarvisSurfaceSettings.roles.contains(surfaceRole(field)) }) { field in
                         fieldRow(field)
                     }
@@ -405,36 +409,60 @@ struct JarvisSettingsEditorView: View {
         }
     }
 
-    @ViewBuilder
-    private func advancedAppearanceRow(_ key: String, field: JarvisSettingsValue) -> some View {
+    private func registryAppearanceRows(in group: String) -> some View {
+        ForEach(appearanceKeys(in: group), id: \.self) { key in
+            if let field = appearanceRegistry?[key] {
+                registryAppearanceRow(key, field: field)
+                    .accessibilityIdentifier("settings.field.appearance.\(key)")
+            }
+        }
+    }
+
+    @ViewBuilder private func registryAppearanceRow(_ key: String, field: JarvisSettingsValue) -> some View {
         let label = appearanceLabel(key, fallback: key.capitalized)
         let initial = key == "radius" ? JarvisSettingsValue.number(JarvisThemeSpec.baseline.radius.surface) : field["default"]
         let current = editState?.value["appearance"]?[key] ?? initial
-        if let options = field["schema"]?["enum"]?.arrayValues, let selected = current?.stringValue {
+        let schema = field["schema"]
+        if let options = schema?["enum"]?.arrayValues, let selected = current?.stringValue {
             Picker(label, selection: Binding(
                 get: { selected },
                 set: { setAppearanceValue(.string($0), key: key) }
             )) {
                 ForEach(options, id: \.self) { value in Text(value.capitalized).tag(value) }
             }
-        } else if let minimum = field["schema"]?["minimum"]?.integerValue,
-                  let maximum = field["schema"]?["maximum"]?.integerValue, minimum < maximum {
-            let value: Double = switch current {
-            case .number(let number): number
-            case .integer(let number): Double(number)
-            default: Double(minimum)
-            }
+        } else if schema?["type"]?.stringValue == "boolean", let selected = current?.booleanValue {
+            Toggle(label, isOn: Binding(get: { selected }, set: { setAppearanceValue(.boolean($0), key: key) }))
+        } else if let minimum = schema?["minimum"]?.numberValue,
+                  let maximum = schema?["maximum"]?.numberValue, minimum < maximum {
+            let value = current?.numberValue ?? minimum
+            let step = schema?["type"]?.stringValue == "integer" || key == "radius" ? 1 : (maximum - minimum) / 100
             VStack(alignment: .leading) {
                 LabeledContent(label) {
-                    Text(value, format: .number.precision(.fractionLength(0...1))).monospacedDigit()
+                    Text(value, format: .number.precision(.fractionLength(0...2))).monospacedDigit()
                 }
                 .accessibilityHidden(true)
-                Slider(value: Binding(get: { min(max(value, Double(minimum)), Double(maximum)) },
+                Slider(value: Binding(get: { min(max(value, minimum), maximum) },
                                       set: { setAppearanceValue(.number($0), key: key) }),
-                       in: Double(minimum)...Double(maximum), step: 1)
+                       in: minimum...maximum, step: step)
                     .accessibilityLabel(label)
             }
+        } else if schema?["type"] == .array([.string("string"), .string("null")]) {
+            ColorPicker(label, selection: Binding(
+                get: { JarvisSurfacePalette.color(hex: current?.stringValue) ?? JarvisDesignTokens.glassSolid },
+                set: { if let hex = appearanceHex($0) { setAppearanceValue(.string(hex), key: key) } }
+            ), supportsOpacity: false)
+            if current?.stringValue != nil {
+                JarvisLabelledButton(title: "Reset \(label)") { setAppearanceValue(.null, key: key) }
+            }
         }
+    }
+
+    private func appearanceHex(_ selected: Color) -> String? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let rgb = UIColor(selected).cgColor.converted(to: space, intent: .defaultIntent, options: nil),
+              let components = rgb.components, components.count >= 3 else { return nil }
+        let bytes = components.prefix(3).map { Int((min(1, max(0, $0)) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", bytes[0], bytes[1], bytes[2])
     }
 
     private func setAppearanceValue(_ value: JarvisSettingsValue, key: String) {
@@ -487,11 +515,7 @@ struct JarvisSettingsEditorView: View {
                                  green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
                 },
                 set: { selected in
-                    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-                          let rgb = UIColor(selected).cgColor.converted(to: space, intent: .defaultIntent, options: nil),
-                          let components = rgb.components, components.count >= 3 else { return }
-                    let bytes = components.prefix(3).map { Int((min(1, max(0, $0)) * 255).rounded()) }
-                    setDraft(String(format: "#%02X%02X%02X", bytes[0], bytes[1], bytes[2]), for: field)
+                    if let hex = appearanceHex(selected) { setDraft(hex, for: field) }
                 }
             ), supportsOpacity: false)
             .accessibilityIdentifier("settings.field.\(field.id)")

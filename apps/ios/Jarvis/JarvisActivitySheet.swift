@@ -1,6 +1,10 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisActivitySheetMetrics {
+    static let chatSheetRowSpacing: CGFloat = 16
+}
+
 struct JarvisActivitySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -22,7 +26,7 @@ struct JarvisActivitySheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.chatSheetRowSpacing) {
+                VStack(alignment: .leading, spacing: JarvisActivitySheetMetrics.chatSheetRowSpacing) {
                     pageHead(model.nowFeed)
                     let presentation = model.backgroundPresentation
                     if model.nowFeed == nil {
@@ -49,7 +53,7 @@ struct JarvisActivitySheet: View {
                             HStack {
                                 Text(error)
                                     .font(.footnote)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(JarvisStatusRole.failure.color)
                                 Spacer()
                                 JarvisIconButton(
                                     title: copy(.activityRetry),
@@ -154,8 +158,8 @@ struct JarvisActivitySheet: View {
             JarvisPageHeroCard(title: copy(.activityOverview)) {
                 JarvisPageStatGrid(
                     stats: [
-                        JarvisPageStat(id: "needs", value: feed.map { _ in model.backgroundPresentation.actionable.count }, label: copy(.activityNeedsYou), systemImage: "bell", tint: JarvisDesignTokens.primaryAccent, isLoading: model.activityError == nil),
-                        JarvisPageStat(id: "running", value: feed.map { $0.running.count + model.backgroundPresentation.running.count }, label: copy(.activityRunning), systemImage: "bolt", tint: JarvisDesignTokens.primaryAccent, isLoading: model.activityError == nil),
+                        JarvisPageStat(id: "needs", value: feed.map { _ in model.backgroundPresentation.actionable.count }, label: copy(.activityNeedsYou), systemImage: "bell", tint: JarvisPalette.shared.primaryColor, isLoading: model.activityError == nil),
+                        JarvisPageStat(id: "running", value: feed.map { $0.running.count + model.backgroundPresentation.running.count }, label: copy(.activityRunning), systemImage: "bolt", tint: JarvisPalette.shared.primaryColor, isLoading: model.activityError == nil),
                         JarvisPageStat(id: "updates", value: feed.map { $0.items.count }, label: copy(.activityUpdates), systemImage: "tray", isLoading: model.activityError == nil),
                     ],
                     language: appLanguage
@@ -208,7 +212,7 @@ struct JarvisActivitySheet: View {
             }
         }
         .padding(JarvisDesignTokens.chatGlassInset)
-        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.chatBubbleRadius)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
     }
 
     private func failedTaskRow(_ task: BackgroundTaskRecord) -> some View {

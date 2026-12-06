@@ -121,6 +121,7 @@ struct WatchAddButton: View {
 }
 
 struct WatchChoiceBar<Value: Hashable>: View {
+    @Environment(\.jarvisTheme) private var theme
     let choices: [(Value, String)]
     @Binding var selection: Value
     var compact = false
@@ -157,7 +158,7 @@ struct WatchChoiceBar<Value: Hashable>: View {
                 .contentShape(Rectangle())
                 .background {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(selection == value ? JarvisSwiftUITheme.baseline.material.watchSolidFallback : .clear)
+                        .fill(selection == value ? theme.material.watchSolidFallback : .clear)
                 }
             }.buttonStyle(.plain)
                 .foregroundStyle(selection == value ? JarvisPalette.shared.primaryDarkColor : JarvisPalette.shared.secondaryDarkColor)

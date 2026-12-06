@@ -6,6 +6,9 @@ import SwiftUI
 /// retry, refresh or a new period.
 /// HIG: Charting data, Segmented controls, Layout, Accessibility. API: Charts (BarMark, chartXSelection), Picker.
 struct JarvisUsageArea: View {
+    private static let costLegendDotSize: CGFloat = 10
+    private static let costShareBarHeight: CGFloat = 4
+
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
@@ -232,7 +235,7 @@ struct JarvisUsageArea: View {
                             .usageTruncated, language: language, summary.entries.count, summary.totalEntries
                         ),
                         systemImage: "scissors",
-                        tint: JarvisDesignTokens.primaryAccent
+                        tint: JarvisPalette.shared.primaryColor
                     )
                     JarvisIconButton(
                         title: text(.usageRefreshReport),
@@ -268,7 +271,7 @@ struct JarvisUsageArea: View {
                 )
                 .foregroundStyle(
                     selectedBucketID == nil || selectedBucketID == bucket.id
-                        ? JarvisDesignTokens.primaryAccent
+                        ? JarvisPalette.shared.primaryColor
                         : Color.secondary
                 )
                 .cornerRadius(3)
@@ -348,8 +351,8 @@ struct JarvisUsageArea: View {
     // MARK: Breakdown
 
     private var palette: [Color] {
-        let accent = JarvisDesignTokens.primaryAccent
-        let stone = JarvisDesignTokens.secondaryAccent
+        let accent = JarvisPalette.shared.primaryColor
+        let stone = JarvisPalette.shared.secondaryColor
         return [accent, stone, accent.opacity(0.55), stone.opacity(0.55), accent.opacity(0.3), stone.opacity(0.3)]
     }
 
@@ -391,7 +394,7 @@ struct JarvisUsageArea: View {
                     JarvisThemeHStack(spacing: .small) {
                         Circle()
                             .fill(palette[index % palette.count])
-                            .frame(width: 10, height: 10)
+                            .frame(width: Self.costLegendDotSize, height: Self.costLegendDotSize)
                             .accessibilityHidden(true)
                         Text(sliceTitle(slice))
                             .font(.subheadline)
@@ -420,8 +423,8 @@ struct JarvisUsageArea: View {
         }
         .buttonStyle(.plain)
         .background(
-            selectedSliceID == slice.id ? JarvisDesignTokens.primaryAccent.opacity(0.1) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            selectedSliceID == slice.id ? JarvisPalette.shared.primaryColor.opacity(0.1) : Color.clear,
+            in: RoundedRectangle(cornerRadius: theme.radius.card / 2, style: .continuous)
         )
         .accessibilityAddTraits(selectedSliceID == slice.id ? .isSelected : [])
         .accessibilityIdentifier("usage.slice.\(slice.id)")
@@ -473,10 +476,10 @@ struct JarvisUsageArea: View {
                             }
                             GeometryReader { proxy in
                                 Capsule()
-                                    .fill(JarvisDesignTokens.secondaryAccent.opacity(0.6))
+                                    .fill(JarvisPalette.shared.secondaryColor.opacity(0.6))
                                     .frame(width: maximum > 0 ? proxy.size.width * CGFloat(rank.value / maximum) : 0)
                             }
-                            .frame(height: 4)
+                            .frame(height: Self.costShareBarHeight)
                             .accessibilityHidden(true)
                         }
                         .jarvisListRow()

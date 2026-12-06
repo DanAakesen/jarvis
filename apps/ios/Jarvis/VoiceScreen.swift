@@ -65,7 +65,7 @@ struct VoiceScreenView: View {
                         if let errorMessage = model.errorMessage {
                             Text(errorMessage)
                                 .font(.footnote)
-                                .foregroundStyle(model.isPreview ? Color.secondary : Color.red)
+                                .foregroundStyle(model.isPreview ? Color.secondary : JarvisStatusRole.failure.color)
                                 .multilineTextAlignment(.center)
                                 .accessibilityAddTraits(.updatesFrequently)
                         }
@@ -136,7 +136,7 @@ struct VoiceScreenView: View {
                 accessibilityLabel: JarvisVoiceLocalization.string(.broadcastPicker),
                 presentationToken: screenSharePickerToken
             )
-            .frame(width: 1, height: 1)
+            .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -555,7 +555,7 @@ struct VoiceScreenView: View {
         )
         return VoiceCameraPreview(session: camera.session)
             .frame(width: width, height: height)
-            .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.voiceCameraTileCornerRadius))
+            .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface))
             .overlay(alignment: .topTrailing) {
                 JarvisIconButton(
                     title: JarvisVoiceLocalization.string(.stopCamera),

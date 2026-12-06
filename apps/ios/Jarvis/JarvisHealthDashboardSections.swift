@@ -3,6 +3,12 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthDashboardMetrics {
+    static let healthLegendDotSize: CGFloat = 8
+    static let healthDonutInnerRatio: CGFloat = 0.78
+    static let healthHeroRingSize: CGFloat = 96
+}
+
 struct JarvisHealthRingsSection<Accessory: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let data: JarvisHealthDashboardData
@@ -31,8 +37,8 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
                 HStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
                     workoutDonut
                     VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-                        workoutLegend(.gym, title: .gym, tint: JarvisDesignTokens.healthAccent)
-                        workoutLegend(.run, title: .run, tint: JarvisDesignTokens.healthAccentSecondary)
+                        workoutLegend(.gym, title: .gym, tint: JarvisPalette.shared.primaryColor)
+                        workoutLegend(.run, title: .run, tint: JarvisPalette.shared.secondaryColor)
                     }
                 }
                 Divider()
@@ -77,15 +83,15 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
         let run = workoutCount(.run) ?? 0
         let remaining = max((totalTarget ?? gym + run) - gym - run, 0)
         return Chart {
-            SectorMark(angle: .value("Gym", gym), innerRadius: .ratio(JarvisDesignTokens.healthDonutInnerRatio))
-                .foregroundStyle(JarvisDesignTokens.healthAccent)
-            SectorMark(angle: .value("Run", run), innerRadius: .ratio(JarvisDesignTokens.healthDonutInnerRatio))
-                .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
-            SectorMark(angle: .value("Remaining", gym + run + remaining == 0 ? 1 : remaining), innerRadius: .ratio(JarvisDesignTokens.healthDonutInnerRatio))
+            SectorMark(angle: .value("Gym", gym), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
+            SectorMark(angle: .value("Run", run), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
+                .foregroundStyle(JarvisPalette.shared.secondaryColor)
+            SectorMark(angle: .value("Remaining", gym + run + remaining == 0 ? 1 : remaining), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
                 .foregroundStyle(Color.secondary.opacity(0.2))
         }
         .chartLegend(.hidden)
-        .frame(width: JarvisDesignTokens.healthHeroRingSize, height: JarvisDesignTokens.healthHeroRingSize)
+        .frame(width: JarvisHealthDashboardMetrics.healthHeroRingSize, height: JarvisHealthDashboardMetrics.healthHeroRingSize)
         .overlay {
             JarvisThemeVStack(spacing: .xSmall) {
                 Text(workoutTotal.map { formatNumber($0, language: language) } ?? "—").font(.title.weight(.semibold))
@@ -101,7 +107,7 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
 
     private func workoutLegend(_ kind: JarvisHealthLogic.WorkoutKind, title: JarvisHealthLocalizationKey, tint: Color) -> some View {
         HStack {
-            Circle().fill(tint).frame(width: JarvisDesignTokens.healthLegendDotSize, height: JarvisDesignTokens.healthLegendDotSize).accessibilityHidden(true)
+            Circle().fill(tint).frame(width: JarvisHealthDashboardMetrics.healthLegendDotSize, height: JarvisHealthDashboardMetrics.healthLegendDotSize).accessibilityHidden(true)
             Text(copy.text(title)).font(.subheadline)
             Spacer(minLength: 0)
             Text("\(workoutCount(kind).map { formatNumber($0, language: language) } ?? "—") / \(target(kind).map { formatNumber($0, language: language) } ?? "—")")
@@ -274,7 +280,7 @@ struct JarvisHealthSessionsSection: View {
     private func sessionLabel(title: String, date: String, row: [String: JSONValue]) -> some View {
         HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
             Image(systemName: sessionSymbol(row["workout_type"]?.stringValue))
-                .foregroundStyle(JarvisDesignTokens.healthAccent)
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
                 .frame(width: JarvisDesignTokens.healthControlHeight)
                 .accessibilityHidden(true)
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {

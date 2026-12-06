@@ -5,7 +5,7 @@ import Foundation
 enum JarvisChatBlockFixture {
     static var isEnabled: Bool {
 #if DEBUG && targetEnvironment(simulator)
-        ProcessInfo.processInfo.arguments.contains("--ui-test-chat-blocks") || htmlEnabled
+        ProcessInfo.processInfo.arguments.contains("--ui-test-chat-blocks") || htmlEnabled || bubbleEnabled
 #else
         false
 #endif
@@ -19,6 +19,14 @@ enum JarvisChatBlockFixture {
 #endif
     }
 
+    private static var bubbleEnabled: Bool {
+#if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.arguments.contains("--ui-test-chat-bubble")
+#else
+        false
+#endif
+    }
+
     private static let source: [String: Any] = ["label": "Sample data", "issuedAt": "2026-11-16T16:02:00.000Z"]
     private static let hours = ["08:00", "11:00", "14:00", "17:00", "20:00"]
 
@@ -27,6 +35,12 @@ enum JarvisChatBlockFixture {
     }
 
     static var history: [[String: Any]] {
+        if bubbleEnabled {
+            return [
+                message(id: "59", role: "jarvis", text: "Would you like to see tomorrow's schedule?", at: "2026-11-16T16:07:00Z"),
+                message(id: "60", role: "dan", text: "Yes", at: "2026-11-16T16:07:15Z"),
+            ]
+        }
         if htmlEnabled {
             return [
                 message(id: "54", role: "dan", text: "Show me the sample packing checklist.", at: "2026-11-16T16:04:00Z"),

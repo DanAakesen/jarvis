@@ -81,7 +81,7 @@ export function createBrainTools(options: {
     description: [
       'Tell Dan something, as a chat message from Jarvis that always pushes to his phone and Watch. Only for a background wake; in a chat turn I answer in the reply instead.',
       `Send it only when it is worth interrupting him: something he would want to know now or soon, a decision he has to make, or a result he asked to be kept updated on. Say it in his language, plainly and briefly (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters), with what, why it matters and what he can do. Do not repeat what he was already told, and do not send greetings or status noise.`,
-      'Lead with a short first sentence that names the situation and why it matters: the phone notification is made from that sentence alone. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
+      'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
       'Evidence is required. For a wake event, use the event ID from the wake as ref, its source identity from detail when available, and the printed observed and verified instants. For a source lookup, use the exact current situation ref, identity, original observation time and provider verification time. The server refuses any evidence tuple it did not provide for this wake or current state.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
@@ -91,6 +91,7 @@ export function createBrainTools(options: {
       type: 'object',
       properties: {
         text: { type: 'string', minLength: 1, maxLength: MAX_BRAIN_MESSAGE_CHARACTERS * 4 },
+        title: { type: 'string', minLength: 1, maxLength: 120 },
         category: { enum: [...findingCategories] },
         suggestionScope: { enum: ['personal', 'work', 'unknown'] },
         relatedCategories: { type: 'array', items: { enum: [...findingCategories] }, maxItems: 4, uniqueItems: true },
@@ -140,6 +141,7 @@ export function createBrainTools(options: {
         throw new ToolRefusal(message);
       };
       const text = isRecord(input) && typeof input.text === 'string' ? input.text : '';
+      const notificationTitle = isRecord(input) && typeof input.title === 'string' ? input.title : undefined;
       const category = isRecord(input) && typeof input.category === 'string' ? input.category as FindingCategory : null;
       const suggestionScope = isRecord(input) && typeof input.suggestionScope === 'string'
         ? input.suggestionScope as SuggestionScope
@@ -281,6 +283,7 @@ export function createBrainTools(options: {
         }
         const sent = await comms.send({
           text,
+          ...(notificationTitle === undefined ? {} : { notificationTitle }),
           evidence: canonicalEvidence,
           followUpIds,
           notificationEvidence: {

@@ -6,11 +6,19 @@ Composition and behaviour. See the [style guide](docs/ui/style-guide.md) for app
 
 Use Watch Up Next for depth. iPhone cards use the shared 16 pt baseline insets, 24 pt baseline corners and the [shared finish](docs/ui/style-guide.md#3-glass-and-surfaces). Card glow supplies the upper-left highlight. Centre controls in their hit targets; space them in the parent, use row surfaces for rows and keep pending buttons in place.
 
-Use the shared swipe row for iPhone row actions. A horizontal drag slides the row aside and reveals individually spaced glass icon buttons with labels underneath. Tap a button to act. A reverse swipe or a tap on the exposed row closes the actions. Keep VoiceOver actions available and vertical scrolling responsive.
+Use the shared swipe row for iPhone row actions. A horizontal drag slides the row aside and reveals individually spaced glass icon buttons with labels underneath. Clear the revealed area of the group or native row background so the page shows through behind the buttons and labels. Tap a button to act. A reverse swipe or a tap on the exposed row closes the actions. Keep VoiceOver actions available and vertical scrolling responsive.
 
-`JarvisPageScaffold` and `JarvisScrollPageScaffold` share `jarvisPageChrome` for the floating title, safe-area inset, page background and navigation-bar treatment. Status, Usage and Proactive use the scroll recipe; Workspaces uses the same chrome and keeps its search footer as the next safe-area inset. Each screen keeps its own content, refresh action, selected state and navigation destinations. Preserve this division when adding pages; list and form page variants remain open U3 work.
+`JarvisPageScaffold` and `JarvisScrollPageScaffold` use `JarvisPageChromeScaffold` for the floating title, safe-area inset, page background and navigation-bar treatment. Standard text sizes keep the title and glass actions on one row; accessibility text sizes give the title a full row and place actions on the following trailing row. A leading back action remains first in reading order. Status, Usage and Proactive use the scroll recipe; the People and topics on X subpage uses its leading-back option. Notes, Health and Factory use the shared page shell around their existing search, scroll, selection and navigation content. Notes keeps edge-swipe and success feedback between the header and dock; Health keeps its `ScrollViewReader`, pull refresh and footer inset; Factory keeps its activity notice, board/release content, segment row and bottom dock. Workspaces uses the same chrome and keeps its search footer as the next safe-area inset. Each screen keeps its own content, refresh action, selected state and navigation destinations. Preserve this division when adding pages; list and form page variants remain open U3 work.
 
-Sheets with explicit detents use `jarvisSheetChrome` for the shared background, grabber and sizing modifier. Keep the detent set at the callsite for full, medium and fit-to-content variants; keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action.
+`JarvisList` and `JarvisForm` own native iPhone list and form containers. Apply list style and editing behaviour at the call site. The note link picker keeps the system scroll background. The note reorder sheet keeps individual glass rows and its existing move actions.
+
+Read the owner's accent and readable on-accent text from `JarvisPalette`. Generated charts in Chat and Workspaces share the same series colours and area fill through `JarvisChartStyle`.
+
+The Chat bubble uses the resolved surface radius for its glass, outline and solid accessibility fill. Camera tiles in Chat and Voice use the same resolved radius for clipping.
+
+Shared tiles resolve their surface radius once through the glass renderer so their visible corners match their interaction shape.
+
+Sheets with default sizing share the background through `jarvisSheetChrome()`. Pass explicit detents for full, medium and fit-to-content variants and keep title and Save/Close actions in the existing navigation toolbar. `JarvisStateView` owns loading, empty and failure arrangement while each screen supplies its source-specific retry action. Notes uses the same state recipe with its existing body-sized secondary copy, 28 pt icon, spacing, padding and retry button.
 
 ## One living neural background
 
@@ -45,9 +53,10 @@ Keep one Voice screen without provider or speech settings. Show the real connect
 
 ## Proactive and notification opening
 
-- On iPhone, open **People and topics on X** from Proactive, directly below Findings. Put Add above the list. A row shows the handle or topic, what to look for, and delivery or pause state. Group post reads and estimated spend under **Monthly X usage**. The editor groups the Person or Topic match in one card and **Inbox only**, **Inbox + phone notification** and the follow switch in another.
-- In People and topics on X, label delivery by what happens: **Add to Jarvis inbox** or **Add to inbox and notify me**. Show monthly estimated X spend beside each saved entry.
+- On iPhone, the **People and topics on X** card below Findings opens **X updates**. Add from the header. Each row previews the handle or topic and its delivery or pause state. Long matching instructions open in the editor. **Monthly X usage** shows post reads and estimated spend for each entry.
+- The editor groups the Person or Topic match in one card and **Inbox only**, **Inbox + phone notification**, and the follow switch in another. **What matters** starts at ten lines and grows with the text. Expand gives it at least twenty lines.
 - Findings precede Reviews, which show the next check, last outcome and expandable history. Swipe left to reveal Dismiss. Tap Dismiss or × to move a finding to Earlier. Show three initially and up to five more per tap. Accent-filled thumbs mark saved feedback: Useful or fewer similar findings; tap the latter again to undo. Web uses Useful/Wrong. Edit My preferences inline and keep the routine under collapsed Advanced. Preserve drafts on conflict; reload saved values and offer Retry.
+- Proactive status distinguishes the latest digest decision from the latest ordinary Background PI outreach. For ordinary wakes, show sent, chose silence or held with the backend's verified reason; a saved scheduled Chat delivery counts as sent.
 - **A reply push opens existing Chat.** Show one useful preview, not an approval summary. In Chat open the exact committed message without animating away from the target; allow Jump to latest. Watch waits until an active turn, dictation or Voice is idle and keeps the pending target across refresh. Proactive items and approval actions have distinct routes. If the target cannot load, show Chat's retry state, not another message.
 
 ## Watch

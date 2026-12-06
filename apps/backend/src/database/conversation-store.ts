@@ -237,6 +237,17 @@ function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]):
   return JSON.stringify({ visualContext: persistedVisualContext(visualContext) });
 }
 
+function replyNotificationEvidence(
+  evidence: Readonly<Record<string, unknown>> | undefined,
+  notificationTitle: string | undefined,
+): string | null {
+  if (evidence === undefined && notificationTitle === undefined) return null;
+  return serializeReplyNotificationEvidence({
+    ...(evidence ?? {}),
+    ...(notificationTitle === undefined ? {} : { notificationTitle }),
+  });
+}
+
 async function addMessageWithReplyNotification(
   pool: sql.ConnectionPool,
   input: Parameters<ConversationStore['addMessage']>[0],
@@ -246,12 +257,14 @@ async function addMessageWithReplyNotification(
       input.role !== 'jarvis' ||
       input.attachmentIds?.length ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
+      delivery.notificationTitle !== undefined &&
+      (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
       delivery.turnMessageId !== undefined &&
       (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
         BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n)) {
     throw new TypeError('Invalid reply notification message');
   }
-  const evidenceJson = serializeReplyNotificationEvidence(delivery.evidence);
+  const evidenceJson = replyNotificationEvidence(delivery.evidence, delivery.notificationTitle);
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
@@ -489,6 +502,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       if (delivery &&
           (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
             delivery.ownerObjectId.toLowerCase() !== input.ownerObjectId.toLowerCase() ||
+            delivery.notificationTitle !== undefined &&
+              (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
             delivery.turnMessageId !== undefined &&
               (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
                 BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n))) {
@@ -665,7 +680,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('messageId', sql.BigInt, BigInt(message.id))
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
-              serializeReplyNotificationEvidence(delivery.evidence));
+              replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
           await activeRequest.query(insertReplyNotificationDeliveries);
         }
         input.signal?.throwIfAborted();

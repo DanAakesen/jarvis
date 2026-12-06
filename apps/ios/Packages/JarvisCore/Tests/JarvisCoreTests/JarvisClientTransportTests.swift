@@ -140,6 +140,38 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testAppearanceRegistryCanValidateNewFieldsBeforeSaving() async throws {
+        let registry = try JSONDecoder().decode(JarvisSettingsValue.self, from: Data(#"""
+        {
+            "example-toggle": {"schema": {"type": "boolean"}},
+            "example-strength": {"schema": {"type": "number", "minimum": 0.1, "maximum": 0.9}},
+            "example-shade": {"schema": {"type": ["string", "null"]}}
+        }
+        """#.utf8))
+        let response = jsonResponse(status: 200, body: ["settings": [:], "options": [:], "credentials": []])
+        let transport = FakeHTTPTransport([.response(response)])
+        let client = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let valid = JarvisSettingsPatch(areas: ["appearance": [
+            "example-toggle": .boolean(true), "example-strength": .number(0.5), "example-shade": .null,
+        ]])
+
+        let invalid: [[String: JarvisSettingsValue]] = [
+            ["unknown": .boolean(true)], ["example-strength": .integer(1)], ["example-shade": .string("red")],
+        ]
+        for fields in invalid {
+            do {
+                _ = try await client.saveSettings(.init(areas: ["appearance": fields]), appearanceRegistry: registry)
+                XCTFail("Invalid appearance field reached the transport")
+            } catch JarvisSettingsClientError.invalidRequest {}
+        }
+
+        _ = try await client.saveSettings(valid, appearanceRegistry: registry)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 1)
+        let body = try XCTUnwrap(requests.first?.body)
+        XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: body), valid)
+    }
+
     func testOwnerCanReadEditAndReopenBothTargetPages() async throws {
         for training in [true, false] {
             let kind = training ? "training" : "nutrition"

@@ -1,6 +1,13 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisFactoryTaskDetailMetrics {
+    /// Stage symbols stay fixed inside their 30 pt status dots.
+    static let stageSymbolSize: CGFloat = 12
+    static let stageDotSize: CGFloat = 30
+    static let stageRailThickness: CGFloat = 3
+}
+
 struct JarvisFactoryTaskDetailView: View {
     let client: JarvisFactoryClient
     let taskID: String
@@ -38,6 +45,7 @@ struct JarvisFactoryTaskDetailView: View {
 
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     private var streamIdentity: String { loadedTaskID == taskID ? "ready-\(taskID)" : "waiting-\(taskID)" }
     private var events: [FactoryTaskEvent] { history?.taskID == taskID ? history?.events ?? [] : [] }
     private var timeline: [FactoryTimelineEntry] {
@@ -113,11 +121,11 @@ struct JarvisFactoryTaskDetailView: View {
                         JarvisProgressIndicator(controlSize: .small)
                     } else {
                         JarvisIcon(.arrowClockwise)
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: theme.typography.small, weight: .semibold))
                     }
                 }
                 .buttonStyle(.plain)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
                 .accessibilityLabel("Refresh Factory progress")
                 .disabled(deliveryLoading)
             }
@@ -130,9 +138,11 @@ struct JarvisFactoryTaskDetailView: View {
             GeometryReader { geometry in
                 let count = max(stages.count, 1)
                 let usesLargerLabels = dynamicTypeSize >= .xxxLarge
-                let itemWidth = usesLargerLabels ? 64 : max(44, geometry.size.width / CGFloat(count))
+                let touchTarget = theme.size.touchTarget
+                let itemWidth = usesLargerLabels ? 64 : max(touchTarget, geometry.size.width / CGFloat(count))
                 let labelHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 78 : 30
-                let layoutHeight: CGFloat = 44 + labelHeight + 4
+                let layoutHeight = touchTarget + labelHeight + theme.spacing.xSmall
+                let railThickness = JarvisFactoryTaskDetailMetrics.stageRailThickness
                 ScrollView(.horizontal, showsIndicators: false) {
                     ZStack(alignment: .top) {
                         HStack(spacing: 0) {
@@ -140,12 +150,12 @@ struct JarvisFactoryTaskDetailView: View {
                                 Capsule()
                                     .fill(stages[index + 1].state == "pending"
                                         ? Color.secondary.opacity(0.24)
-                                        : JarvisDesignTokens.secondaryAccent.opacity(0.75))
-                                    .frame(maxWidth: .infinity, minHeight: 3, maxHeight: 3)
+                                        : JarvisPalette.shared.secondaryColor.opacity(0.75))
+                                    .frame(height: railThickness).frame(maxWidth: .infinity)
                             }
                         }
                         .padding(.horizontal, itemWidth / 2)
-                        .padding(.top, 21)
+                        .padding(.top, ((touchTarget - railThickness) / 2).rounded())
                         HStack(spacing: 0) {
                             ForEach(stages) { stage in
                                 VStack(spacing: 3) {
@@ -153,21 +163,22 @@ struct JarvisFactoryTaskDetailView: View {
                                         selectedStageID = stage.id
                                     } label: {
                                         ZStack {
-                                            Circle().fill(stageFill(stage.state)).frame(width: 30, height: 30)
+                                            Circle().fill(stageFill(stage.state))
+                                                .frame(width: JarvisFactoryTaskDetailMetrics.stageDotSize, height: JarvisFactoryTaskDetailMetrics.stageDotSize)
                                             Circle().strokeBorder(stageColor(stage.state).opacity(0.7), lineWidth: 1)
-                                                .frame(width: 30, height: 30)
+                                                .frame(width: JarvisFactoryTaskDetailMetrics.stageDotSize, height: JarvisFactoryTaskDetailMetrics.stageDotSize)
                                             Image(systemName: stageSymbol(stage.state))
-                                                .font(.system(size: 12, weight: .bold))
+                                                .font(.system(size: JarvisFactoryTaskDetailMetrics.stageSymbolSize, weight: .bold))
                                                 .foregroundStyle(stageColor(stage.state))
                                         }
                                     }
                                     .buttonStyle(.plain)
-                                    .frame(width: 44, height: 44)
+                                    .frame(width: touchTarget, height: touchTarget)
                                     .accessibilityLabel("\(stage.label), \(stage.state)")
                                     .accessibilityAddTraits(selected?.id == stage.id ? .isSelected : [])
                                     Text(stage.label)
                                         .font(.caption2.weight(stage.state == "current" ? .semibold : .regular))
-                                        .foregroundStyle(stage.state == "current" ? JarvisDesignTokens.primaryAccent : Color.secondary)
+                                        .foregroundStyle(stage.state == "current" ? JarvisPalette.shared.primaryColor : Color.secondary)
                                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2)
                                         .multilineTextAlignment(.center)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -181,7 +192,7 @@ struct JarvisFactoryTaskDetailView: View {
                 }
                 .scrollDisabled(itemWidth * CGFloat(count) <= geometry.size.width)
             }
-            .frame(height: 44 + (dynamicTypeSize.isAccessibilitySize ? 78 : 30) + 4)
+            .frame(height: theme.size.touchTarget + (dynamicTypeSize.isAccessibilitySize ? 78 : 30) + theme.spacing.xSmall)
             if let selected {
                 factoryProgressDetail(selected)
             }
@@ -201,14 +212,14 @@ struct JarvisFactoryTaskDetailView: View {
             if deliveryActionFailed {
                 Label("Action failed. Refresh status before retrying.", systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(JarvisStatusRole.failure.color)
             } else if deliveryActionCompleted {
                 Label("Action completed. Refreshing status.", systemImage: "checkmark.circle")
                     .font(.caption)
                     .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
-        .padding(14)
+        .padding(theme.spacing.medium + theme.spacing.xxSmall)
         .jarvisDashboardSurface()
         .accessibilityIdentifier("factory.progressRail")
     }
@@ -236,7 +247,7 @@ struct JarvisFactoryTaskDetailView: View {
                             Label("#\(pull.number) · \(copy.text(.openPullRequest))", systemImage: "arrow.up.right.square")
                         }
                         .font(.callout.weight(.semibold))
-                        .frame(minHeight: 44)
+                        .frame(minHeight: theme.size.touchTarget)
                     }
                     JarvisLabelledButton(title: "Changes", systemImage: "doc.text.magnifyingglass") {
                         openPullRequestDetails(FactoryPRDetailSheet(view: "diff", title: "Pull request changes"))
@@ -250,7 +261,7 @@ struct JarvisFactoryTaskDetailView: View {
                 ForEach(Array(runs.prefix(8).enumerated()), id: \.offset) { _, check in
                     HStack(spacing: 7) {
                         JarvisIcon(check.state == "passed" ? .checkmarkCircleFill : check.state == "failed" ? .xmarkOctagonFill : .clock)
-                            .foregroundStyle(check.state == "failed" ? .red : check.state == "passed" ? JarvisDesignTokens.secondaryAccent : .secondary)
+                            .foregroundStyle(check.state == "failed" ? JarvisStatusRole.failure.color : check.state == "passed" ? JarvisPalette.shared.secondaryColor : .secondary)
                         Text(check.name).font(.caption).lineLimit(1)
                         Spacer(minLength: 4)
                         Text(check.conclusion ?? check.state).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
@@ -259,7 +270,7 @@ struct JarvisFactoryTaskDetailView: View {
                                 openPullRequestDetails(FactoryPRDetailSheet(view: "log", runId: runId, title: "CI log · \(check.name)"))
                             }
                             .font(.caption.weight(.semibold))
-                            .frame(minWidth: 44, minHeight: 44)
+                            .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
                             .contentShape(Rectangle())
                             .disabled(pullRequestLoading)
                         }
@@ -267,7 +278,7 @@ struct JarvisFactoryTaskDetailView: View {
                            let sha = delivery?.pullRequest?.headSha {
                             Button("Rerun") { pendingDeliveryAction = FactoryDeliveryAction(kind: "rerun", headSha: sha, runId: runId) }
                                 .font(.caption.weight(.semibold))
-                                .frame(minWidth: 44, minHeight: 44)
+                                .frame(minWidth: theme.size.touchTarget, minHeight: theme.size.touchTarget)
                                 .contentShape(Rectangle())
                                 .disabled(deliveryActionBusy)
                         }
@@ -297,7 +308,7 @@ struct JarvisFactoryTaskDetailView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .jarvisPadding(.top, .listRowVertical)
-        .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: 1) }
+        .overlay(alignment: .top) { Rectangle().fill(.primary.opacity(0.1)).frame(height: JarvisDesignTokens.separatorThickness) }
         .accessibilityIdentifier("factory.progressDetail.\(stage.id)")
     }
 
@@ -354,8 +365,8 @@ struct JarvisFactoryTaskDetailView: View {
 
     private func stageColor(_ state: String) -> Color {
         switch state {
-        case "complete": JarvisDesignTokens.secondaryAccent
-        case "current": JarvisDesignTokens.primaryAccent
+        case "complete": JarvisPalette.shared.secondaryColor
+        case "current": JarvisPalette.shared.primaryColor
         case "blocked": .red
         default: Color.secondary
         }
@@ -363,8 +374,8 @@ struct JarvisFactoryTaskDetailView: View {
 
     private func stageFill(_ state: String) -> Color {
         switch state {
-        case "complete": JarvisDesignTokens.secondaryAccent.opacity(0.16)
-        case "current": JarvisDesignTokens.primaryAccent.opacity(0.17)
+        case "complete": JarvisPalette.shared.secondaryColor.opacity(0.16)
+        case "current": JarvisPalette.shared.primaryColor.opacity(0.17)
         case "blocked": .red.opacity(0.17)
         default: Color.secondary.opacity(0.12)
         }
@@ -522,7 +533,7 @@ struct JarvisFactoryTaskDetailView: View {
                 }
                 if actionFailed {
                     Label(copy.text(.actionFailed), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(JarvisStatusRole.failure.color)
                 }
                 if actionCompleted {
                     Label(copy.text(.actionCompleted), systemImage: "checkmark.circle")
@@ -1182,7 +1193,7 @@ private struct JarvisFactorySteerSheet: View {
                 }
                 if failed {
                     Text(copy.text(.actionFailed))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(JarvisStatusRole.failure.color)
                 }
             }
             .navigationTitle(copy.text(.steer))

@@ -119,6 +119,9 @@ public struct JarvisSwiftUITheme {
 public enum JarvisTextTone {
     case primary, secondary, tertiary
 
+    /// Secondary text used for low emphasis chart markers, preserving the existing half-opacity treatment.
+    public static var mutedSecondary: Color { Color.secondary.opacity(0.5) }
+
     public var style: HierarchicalShapeStyle {
         switch self {
         case .primary: .primary
@@ -128,9 +131,20 @@ public enum JarvisTextTone {
     }
 }
 
+/// Shared palette and area fill for generated charts in Chat and Workspaces.
+public enum JarvisChartStyle {
+    public static let areaOpacity = 0.16
+
+    public static var seriesColors: [Color] {
+        let selection = JarvisPalette.shared.selection
+        return [selection.primaryColor, selection.secondaryColor, .green, .pink, .purple]
+    }
+}
+
 /// Native semantic status treatments across Apple surfaces.
 public enum JarvisStatusRole {
     case running, attention, success, failure
+    case destructive, overdue, highPriority, disconnected
 
     public var color: Color {
         switch self {
@@ -138,6 +152,8 @@ public enum JarvisStatusRole {
         case .attention: .yellow
         case .success: .green
         case .failure: .red
+        case .destructive, .overdue, .highPriority: .red
+        case .disconnected: .orange
         }
     }
 }

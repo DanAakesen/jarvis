@@ -200,7 +200,7 @@ struct JarvisSidebar: View {
                 } label: {
                     Image(systemName: JarvisDestination.settings.symbolName)
                         .font(.system(size: JarvisSidebarMetrics.sidebarIconSize))
-                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                         .frame(
                             width: JarvisSidebarMetrics.sidebarSettingsButtonSize,
                             height: JarvisSidebarMetrics.sidebarSettingsButtonSize
@@ -262,7 +262,7 @@ struct JarvisSidebar: View {
             HStack(spacing: JarvisSidebarMetrics.sidebarRowLabelSpacing) {
                 Image(systemName: destination.symbolName)
                     .font(.system(size: JarvisSidebarMetrics.sidebarIconSize))
-                    .foregroundStyle(destination.isNavigable ? JarvisDesignTokens.primaryAccent : Color.secondary)
+                    .foregroundStyle(destination.isNavigable ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .frame(width: JarvisSidebarMetrics.sidebarIconColumnWidth)
                 Text(destination.localizedTitle(language: language))
                     .font(.body.weight(isHighlighted ? .semibold : .regular))
@@ -286,6 +286,6 @@ struct JarvisSidebar: View {
 
     private func rowColor(for destination: JarvisDestination, selected: Bool) -> Color {
         guard destination.isNavigable else { return .secondary }
-        return selected ? JarvisDesignTokens.primaryAccent : Color.primary
+        return selected ? JarvisPalette.shared.primaryColor : Color.primary
     }
 }

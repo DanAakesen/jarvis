@@ -93,7 +93,7 @@ struct JarvisEditorAccessory<Tools: View>: View {
                         Text(saveTitle)
                             .font(.body.weight(.semibold))
                             .foregroundStyle(
-                                isSaveDisabled ? Color.secondary.opacity(0.6) : JarvisDesignTokens.primaryAccent
+                                isSaveDisabled ? Color.secondary.opacity(0.6) : JarvisPalette.shared.primaryColor
                             )
                             .lineLimit(1)
                     }
@@ -126,7 +126,7 @@ struct JarvisInlineBanner<Actions: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: systemImage).foregroundStyle(.red).accessibilityHidden(true)
+                Image(systemName: systemImage).foregroundStyle(JarvisStatusRole.failure.color).accessibilityHidden(true)
                 Text(message)
                     .font(.subheadline)
                     .foregroundStyle(JarvisTextTone.primary.style)
@@ -144,6 +144,8 @@ struct JarvisInlineBanner<Actions: View>: View {
 
 /// A row on a quiet surface: leading symbol, title, optional detail line and value, chevron when it opens something.
 struct JarvisDetailRow: View {
+    private static let leadingSymbolWidth: CGFloat = 24
+
     let title: String
     var subtitle: String?
     var value: String?
@@ -157,8 +159,8 @@ struct JarvisDetailRow: View {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.body)
-                    .foregroundStyle(JarvisDesignTokens.secondaryAccent)
-                    .frame(width: 24)
+                    .foregroundStyle(JarvisPalette.shared.secondaryColor)
+                    .frame(width: Self.leadingSymbolWidth)
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -216,10 +218,10 @@ struct JarvisChoiceRow: View {
             HStack(spacing: 12) {
                 JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
                     .font(.title3)
-                    .foregroundStyle(isSelected ? JarvisDesignTokens.notesTaskRing : Color.secondary)
+                    .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .accessibilityHidden(true)
                 if let systemImage {
-                    Image(systemName: systemImage).foregroundStyle(JarvisDesignTokens.secondaryAccent).accessibilityHidden(true)
+                    Image(systemName: systemImage).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style)
@@ -257,9 +259,9 @@ struct JarvisTaskRing: View {
             } else if isDone {
                 JarvisIconName.checkmarkCircleFill.image
                     .resizable().scaledToFit()
-                    .foregroundStyle(JarvisDesignTokens.notesTaskRing)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             } else {
-                Circle().strokeBorder(JarvisDesignTokens.notesTaskRing, lineWidth: 2.5)
+                Circle().strokeBorder(JarvisPalette.shared.primaryColor, lineWidth: 2.5)
             }
         }
         .frame(width: diameter, height: diameter)
@@ -347,6 +349,6 @@ private struct JarvisOptionalAccessibilityAction: ViewModifier {
 /// A horizontal hairline for row separators drawn in an overlay, where `Divider` would pick the wrong axis.
 struct JarvisHairline: View {
     var body: some View {
-        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 0.5).accessibilityHidden(true)
+        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: JarvisDesignTokens.hairlineThickness).accessibilityHidden(true)
     }
 }

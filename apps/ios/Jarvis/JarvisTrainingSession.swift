@@ -11,13 +11,15 @@ struct JarvisTrainingTotals: View {
     var body: some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .top))
         layout {
-            JarvisHealthHeroStat(value: count, title: "Workouts", tint: JarvisDesignTokens.healthAccent)
-            JarvisHealthHeroStat(value: calories, title: "Workout active kcal", tint: JarvisDesignTokens.healthAccentSecondary)
+            JarvisHealthHeroStat(value: count, title: "Workouts", tint: JarvisPalette.shared.primaryColor)
+            JarvisHealthHeroStat(value: calories, title: "Workout active kcal", tint: JarvisPalette.shared.secondaryColor)
         }
     }
 }
 
 struct JarvisTrainingSession: View {
+    private static let heartRateChartHeight: CGFloat = 110
+
     let rows: [[String: JSONValue]]
     let name: ([String: JSONValue]) -> String
     let language: JarvisAppLanguage
@@ -78,10 +80,10 @@ struct JarvisTrainingSession: View {
                                     .lineStyle(StrokeStyle(lineWidth: 3, lineCap: .round))
                             }
                         }
-                        .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
+                        .foregroundStyle(JarvisPalette.shared.secondaryColor)
                         .chartYScale(domain: .automatic(includesZero: false))
                         .chartXAxis { AxisMarks(values: .automatic(desiredCount: 3)) { AxisValueLabel(format: .dateTime.hour().minute()) } }
-                        .frame(height: 110)
+                        .frame(height: Self.heartRateChartHeight)
                         .accessibilityLabel("Workout heart rate in beats per minute")
                     } else if failed {
                         JarvisLabelledButton(title: "Retry heart rate", systemImage: "arrow.clockwise", isCompact: true) { attempt += 1 }

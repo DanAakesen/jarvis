@@ -127,7 +127,7 @@ struct WatchDashboardView: View {
                     WatchOrb().frame(width: 22, height: 22)
                     Text(voiceActive ? "Resume" : "Chat")
                 }
-                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel(voiceActive ? "Resume voice" : "Chat")
@@ -140,7 +140,7 @@ struct WatchDashboardView: View {
                     JarvisIcon(.squareGrid2x2).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     Text("Menu")
                 }
-                .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
                 .contentShape(Rectangle())
             }
         }
@@ -320,6 +320,7 @@ struct WatchDashboardHeading: View {
 }
 
 struct WatchDashboardSection<Content: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     let symbol: String
     let route: WatchRoute
@@ -339,7 +340,7 @@ struct WatchDashboardSection<Content: View>: View {
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                .frame(minHeight: theme.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

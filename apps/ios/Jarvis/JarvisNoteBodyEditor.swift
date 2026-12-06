@@ -59,7 +59,7 @@ struct JarvisNoteBodyEditor: UIViewRepresentable {
         defer { coordinator.updating = false }
         view.accessibilityLabel = label
         view.isEditable = isEnabled
-        view.tintColor = UIColor(JarvisDesignTokens.primaryAccent)
+        view.tintColor = UIColor(JarvisPalette.shared.primaryColor)
         if view.markedTextRange == nil {
             if view.text != text { view.text = text }
             if let selection, view.selectedRange != selection, Range(selection, in: text) != nil {

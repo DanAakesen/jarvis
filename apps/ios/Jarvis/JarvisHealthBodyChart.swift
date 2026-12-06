@@ -3,6 +3,10 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthChartMetrics {
+    static let healthChartLineWidth: CGFloat = 2
+}
+
 /// Show the recorded dates and preserve their relative spacing.
 struct JarvisHealthBodyChart: View {
     let metric: JarvisHealthMetricSeries
@@ -90,7 +94,7 @@ struct JarvisHealthBodyChart: View {
 
     private func value(_ reading: JarvisBodyTrend.Reading) -> some View {
         Text("\(formatBodyMeasurement(reading.value, language: language)) \(reading.unit)")
-            .font(.title.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent).monospacedDigit()
+            .font(.title.bold()).foregroundStyle(JarvisPalette.shared.primaryColor).monospacedDigit()
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -125,17 +129,17 @@ struct JarvisBodyTrendPlot: View {
                 if trend.readings.count > 1 {
                     LineMark(x: .value(copy.text(.date), point.date), y: .value(title, point.value))
                         .interpolationMethod(.linear)
-                        .lineStyle(StrokeStyle(lineWidth: JarvisDesignTokens.healthChartLineWidth,
+                        .lineStyle(StrokeStyle(lineWidth: JarvisHealthChartMetrics.healthChartLineWidth,
                                                lineCap: .round, lineJoin: .round))
-                        .foregroundStyle(JarvisDesignTokens.healthAccent)
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                 }
                 PointMark(x: .value(copy.text(.date), point.date), y: .value(title, point.value))
                     .symbolSize(point.id == selectedID ? 64 : 28)
-                    .foregroundStyle(JarvisDesignTokens.healthAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             }
             if let point = trend.readings.first(where: { $0.id == selectedID }) {
                 RuleMark(x: .value(copy.text(.date), point.date))
-                    .foregroundStyle(Color.secondary.opacity(0.5))
+                    .foregroundStyle(JarvisTextTone.mutedSecondary)
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
         }

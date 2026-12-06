@@ -1,6 +1,12 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisTodayScheduleMetrics {
+    static let dateBadgeMinimumWidth: CGFloat = 46
+    static let dateBadgeMinimumHeight: CGFloat = 52
+    static let timeColumnMinimumWidth: CGFloat = 48
+}
+
 /// Home: next appointment, activity overview, quick actions and a native swipeable agenda.
 /// The pinned composer carries the same draft into Chat and Voice.
 struct JarvisTodayScreen: View {
@@ -260,7 +266,7 @@ struct JarvisTodayScreen: View {
             Spacer(minLength: 0)
             tabControl
             JarvisIconButton(title: "Calendar", systemImage: "calendar", identifier: "today.calendar",
-                             tint: JarvisDesignTokens.primaryAccent, action: onCalendar)
+                             tint: JarvisPalette.shared.primaryColor, action: onCalendar)
         }
         .jarvisAnimation(reduceMotion ? nil : .snappy(duration: 0.25), value: tab)
         .accessibilityElement(children: .contain)
@@ -323,9 +329,9 @@ struct JarvisTodayScreen: View {
                     Text("Up Next").font(.headline)
                     Spacer()
                     if next <= model.now {
-                        Text("Now").font(.caption).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        Text("Now").font(.caption).foregroundStyle(JarvisPalette.shared.primaryColor)
                     } else {
-                        Text(countdown(next)).font(.caption).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        Text(countdown(next)).font(.caption).foregroundStyle(JarvisPalette.shared.primaryColor)
                     }
                 }
                 nextRow(first)
@@ -397,9 +403,10 @@ struct JarvisTodayScreen: View {
                     VStack(spacing: 0) {
                         Text(date, format: .dateTime.month(.abbreviated)).textCase(.uppercase).font(.caption2.bold())
                         Text(date, format: .dateTime.day()).font(.title2.bold())
-                    }.frame(minWidth: 46, minHeight: 52)
-                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                        .background(JarvisDesignTokens.primaryAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    }.frame(minWidth: JarvisTodayScheduleMetrics.dateBadgeMinimumWidth,
+                            minHeight: JarvisTodayScheduleMetrics.dateBadgeMinimumHeight)
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
+                        .background(JarvisPalette.shared.primaryColor.opacity(0.12), in: RoundedRectangle(cornerRadius: theme.radius.control))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title(row)).font(.headline)
                         Text(time(row)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
@@ -417,12 +424,12 @@ struct JarvisTodayScreen: View {
 
     /// Slices of one card keep each task independently accessible.
     private func scheduleSlice<Content: View>(first: Bool = false, last: Bool = false, @ViewBuilder content: () -> Content) -> some View {
-        let radius = JarvisDesignTokens.surfaceRadius
+        let radius = theme.radius.surface
         let shape = UnevenRoundedRectangle(topLeadingRadius: first ? radius : 0, bottomLeadingRadius: last ? radius : 0,
                                            bottomTrailingRadius: last ? radius : 0, topTrailingRadius: first ? radius : 0)
         return VStack(alignment: .leading, spacing: 0) { content() }.jarvisPadding(.horizontal, .large)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background { JarvisDashboardCardFill(shape: shape, horizontal: true) }
+            .jarvisSwipeAwareBackground { JarvisDashboardCardFill(shape: shape, horizontal: true) }
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
             .listRowInsets(EdgeInsets(top: 0, leading: JarvisDesignTokens.notesHorizontalInset, bottom: 0, trailing: JarvisDesignTokens.notesHorizontalInset))
     }
@@ -431,13 +438,14 @@ struct JarvisTodayScreen: View {
     private var dayRows: some View {
         let all = rows(for: tab)
         let expansion = JarvisTodayExpansion(total: all.count, isExpanded: listExpanded)
-        scheduleSlice(first: true) { agendaControls.padding(.top, 8).padding(.bottom, 4) }
+        scheduleSlice(first: true) { agendaControls.jarvisPadding(.top, .small).jarvisPadding(.bottom, .xSmall) }
         if isLoadingRows || hasRowIssue {
             scheduleSlice(last: all.isEmpty) { VStack { calendarIssue; taskIssue } }
         }
         if all.isEmpty && !isLoadingRows && !hasRowIssue {
             scheduleSlice(last: true) {
-                statusRow(copy(tab == .today ? .nothingToday : .nothingDue), systemImage: "calendar").padding(.vertical, 8)
+                statusRow(copy(tab == .today ? .nothingToday : .nothingDue), systemImage: "calendar")
+                    .jarvisPadding(.vertical, .small)
             }
         }
         ForEach(Array(all.prefix(expansion.visible).enumerated()), id: \.element.id) { index, row in
@@ -458,8 +466,8 @@ struct JarvisTodayScreen: View {
                             if rowDate(row) != .distantFuture && !JarvisHealthSyncWindow.calendar.isDate(rowDate(row), inSameDayAs: model.now) {
                                 Text(rowDate(row), format: .dateTime.month(.abbreviated).day()).font(.caption2)
                             }
-                        }.font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(JarvisDesignTokens.primaryAccent)
-                        .frame(minWidth: 48, alignment: .leading)
+                        }.font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(JarvisPalette.shared.primaryColor)
+                        .frame(minWidth: JarvisTodayScheduleMetrics.timeColumnMinimumWidth, alignment: .leading)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(title(row)).font(.body.weight(.semibold))
                             switch row {
@@ -476,7 +484,7 @@ struct JarvisTodayScreen: View {
                             }
                         }
                         Spacer(minLength: 0)
-                    }.padding(.vertical, 8).frame(minHeight: 44).contentShape(Rectangle())
+                    }.jarvisPadding(.vertical, .small).frame(minHeight: theme.size.touchTarget).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityIdentifier("today." + row.id)
                     .jarvisSwipeRow(trailing: actions, isEnabled: task.map { !pendingTaskIDs.contains($0.id) } ?? false)
             }
@@ -530,7 +538,7 @@ struct JarvisTodayScreen: View {
     }
 
     private var plusMenu: some View {
-        JarvisMenuButton(title: copy(.add), systemImage: "plus", identifier: "today.plus", tint: JarvisDesignTokens.primaryAccent) {
+        JarvisMenuButton(title: copy(.add), systemImage: "plus", identifier: "today.plus", tint: JarvisPalette.shared.primaryColor) {
             Button(copy(.newTask), systemImage: "checklist") { present(.task) }
                 .accessibilityIdentifier("today.plus.task")
             Button(copy(.newNote), systemImage: "note.text") { present(.note) }
@@ -585,7 +593,7 @@ struct JarvisTodayScreen: View {
     private func statusRow(_ text: String, systemImage: String, retry: Bool = false) -> some View {
         HStack(spacing: 8) {
             Image(systemName: systemImage)
-                .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                .foregroundStyle(JarvisPalette.shared.secondaryColor)
                 .accessibilityHidden(true)
             Text(text).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             Spacer(minLength: 0)
@@ -635,9 +643,9 @@ struct JarvisTodayScreen: View {
             Text(flyingText)
                 .font(.body)
                 .lineLimit(2)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(JarvisDesignTokens.secondaryAccent.opacity(0.28), in: Capsule())
+                .jarvisPadding(.horizontal, .large)
+                .jarvisPadding(.vertical, .listRowVertical)
+                .background(JarvisPalette.shared.secondaryColor.opacity(0.28), in: Capsule())
                 .offset(y: flightRisen ? -240 : 0)
                 .opacity(flightRisen ? 0 : 1)
                 .scaleEffect(flightRisen ? 0.92 : 1)
@@ -680,7 +688,7 @@ struct JarvisTodayScreen: View {
             if dictationFailed {
                 Label(chatCopy(.dictationUnavailable), systemImage: "mic.slash")
                     .font(.footnote)
-                    .foregroundStyle(Color.red)
+                    .foregroundStyle(JarvisStatusRole.failure.color)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
                     .accessibilityIdentifier("today.dictation.error")

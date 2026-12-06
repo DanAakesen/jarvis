@@ -17,6 +17,9 @@ surfaces. Simulator gallery fixtures exercise corner and density extremes, motio
 and accessibility text. Shared page chrome, explicit sheet detents, state layouts and native loading indicators are in use. The release PR
 records the component catalogue and 58 preserved feature-local metrics. Remaining shared token, role, list/form and
 custom loading layout migrations, the full appearance comparison, and physical iPhone and Watch acceptance stay open.
+The Watch build workflow captures ten iPhone destinations with the same synthetic data at the light, compact,
+zero-radius and dark, spacious, 24 pt radius extremes. The light captures also exercise accessibility text and
+Reduce Transparency.
 
 These are priority ranks, not the historical phase IDs. Dan's daily core, in order: **1. Jarvis project** (issues, PRs, workers, releases), **2. Notes**, **3. Tasks**, **4. Workouts**, **5. Nutrition** when logging food (kcal logged and left today, protein still needed), **6. Banking** later (see F).
 
@@ -30,7 +33,7 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 ### Next steps and blockers
 
-The proactive digest reuses a nearby scheduled wake or reserves one owner turn at 10:00, 14:00 or 20:00 Copenhagen. Its status records the latest review and delivery outcome. Device acceptance includes a Vault edit, a calendar change, an X alert without duplicate outreach and a personal morning update. Confirm that Proactive shows the digest result and delivery holds. Daily reflection runs at 21:00 Copenhagen under the same proactive cap and turn allowance. Compare About me history and the latest review time after a regular run.
+The proactive digest reuses a nearby scheduled wake or reserves one owner turn at 10:00, 14:00 or 20:00 Copenhagen. Its status records the latest review and delivery outcome; ordinary Background PI outreach also reports sent, quiet or a bounded hold reason. Device acceptance includes a Vault edit, a calendar change, an X alert without duplicate outreach and a personal morning update. Confirm that Proactive shows the digest result, outreach outcome and delivery holds. Daily reflection runs at 21:00 Copenhagen under the same proactive cap and turn allowance. Compare About me history and the latest review time after a regular run.
 
 Dan confirmed the iPhone transcript follows a CarPlay call live. The revised controls and inline visuals still need an in-car check.
 
@@ -89,7 +92,7 @@ This table tracks open GitHub issues. Device checks for previously closed issues
 | Issue | What remains |
 | --- | --- |
 | [#2181](https://github.com/DanAakesen/jarvis/issues/2181) — shared iOS theme and components | Complete the remaining token, role, list/form and loading migrations. Compare Appearance extremes across screens and verify on iPhone and Watch. |
-| [#2182](https://github.com/DanAakesen/jarvis/issues/2182) — personal and proactive Jarvis | Run owner acceptance in Chat and Voice and verify routine delivery. The synced path index is live. The curated Vault map is part of daily reflection; first note creation and context delivery still need ordinary-run verification. Post-acceptance legacy cleanup also remains open. The related issues cover [Soul](https://github.com/DanAakesen/jarvis/issues/2183), [About me and recall](https://github.com/DanAakesen/jarvis/issues/2184), and [proactive delivery](https://github.com/DanAakesen/jarvis/issues/2185). |
+| [#2182](https://github.com/DanAakesen/jarvis/issues/2182) — personal and proactive Jarvis | The 6 December 07:00 Copenhagen routine saved one Chat message. APNs accepted the push and Dan confirmed receipt on his iPhone. The revised notification and morning preparation need verification after release. Voice acceptance remains open. The synced path index is live. The curated Vault map is part of daily reflection; first note creation and context delivery still need ordinary-run verification. Post-acceptance legacy cleanup also remains open. The related issues cover [Soul](https://github.com/DanAakesen/jarvis/issues/2183), [About me and recall](https://github.com/DanAakesen/jarvis/issues/2184), and [proactive delivery](https://github.com/DanAakesen/jarvis/issues/2185). |
 
 ## Phase task tracking
 

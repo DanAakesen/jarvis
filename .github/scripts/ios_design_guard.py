@@ -17,12 +17,20 @@ RULES = {
     "JarvisPageHeaderMetrics": re.compile(r"\bJarvisPageHeaderMetrics\b"),
     "fixedSystemFont": re.compile(r"\.font\s*\(\s*\.system\s*\(\s*size\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
     "numericPadding": re.compile(r"\.padding\s*\(\s*(?:\.[A-Za-z]+\s*,\s*)?-?\d+(?:\.\d+)?", re.DOTALL),
-    "numericFrame": re.compile(r"\.frame\s*\([^)]*?\b(?:min|max)?(?:Width|Height)\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
+    "numericFrame": re.compile(
+        r"\.frame\s*\([^)]*?\b(?:width|height|(?:min|ideal|max)(?:Width|Height))\s*:\s*-?\d+(?:\.\d+)?",
+        re.DOTALL,
+    ),
     "numericCornerRadius": re.compile(r"\bcornerRadius\s*:\s*-?\d+(?:\.\d+)?"),
     "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
     "sheetChrome": re.compile(r"\.presentation(?:Detents|DragIndicator|Background)\s*(?:\(|\{)"),
     "unavailableState": re.compile(r"\bContentUnavailableView\s*\("),
+    "rawStatusColor": re.compile(
+        r"\.(?:foregroundStyle|foregroundColor)\s*\([^)]*?(?:\bColor\s*\.\s*)?\.(?:red|orange|yellow|green)\b",
+        re.DOTALL,
+    ),
     "rawLoadingIndicator": re.compile(r"\bProgressView\s*(?:\((?!\s*value\s*:)|\{)"),
+    "nativeListForm": re.compile(r"\b(?:List|Form)\s*(?:\(|\{)"),
     "literalTextTone": re.compile(r"\.foregroundStyle\s*\(\s*\.(?:primary|secondary|tertiary)\s*\)"),
     "hapticCall": re.compile(r"\.sensoryFeedback\s*\("),
     "animationModifier": re.compile(r"(?m)^\s*\.animation\s*\("),
@@ -56,6 +64,8 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
             ):
                 continue
             if rule == "literalTextTone" and path.relative_to(platform_root).parts[0] not in application_targets:
+                continue
+            if rule == "nativeListForm" and not path.is_relative_to(iphone_screens):
                 continue
             if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):
                 continue

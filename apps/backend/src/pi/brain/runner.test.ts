@@ -179,6 +179,69 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.pushes).toEqual([]);
   });
 
+  it('records a bounded reason for a held ordinary event outreach and keeps silence distinct', async () => {
+    const held = setup({ decide: async ({ run }) => {
+      run.outreachHeld = 'missing_evidence';
+      return { text: 'I reviewed the change.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    await held.enqueue(event(100));
+    expect((await held.tick()).outcome).toBe('done');
+    expect(await held.queue.lastOutreach()).toEqual({
+      at: held.now(), outcome: 'held', reason: 'The source evidence could not be verified.',
+    });
+
+    const rejected = setup({ decide: async () => ({
+      text: 'I could not deliver the update.', tools: [{ tool: 'message_dan', outcome: 'refused' }],
+    }) });
+    await rejected.enqueue(event(103));
+    expect((await rejected.tick()).outcome).toBe('done');
+    expect(await rejected.queue.lastOutreach()).toEqual({
+      at: rejected.now(), outcome: 'held', reason: 'Jarvis could not add the update to Chat.',
+    });
+
+    const quiet = setup();
+    await quiet.enqueue(event(101));
+    expect((await quiet.tick()).outcome).toBe('done');
+    expect(await quiet.queue.lastOutreach()).toEqual({ at: quiet.now(), outcome: 'quiet' });
+  });
+
+  it('records scheduled outreach outcomes without treating a delivered 07:00 final as held', async () => {
+    const held = setup({ start: '2026-11-16T17:00:00Z', decide: async ({ run }) => {
+      run.outreachHeld = 'source_policy';
+      return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    await held.ready;
+    const evening = await held.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: held.now() });
+    await held.brain.runScheduled(evening!, signal());
+    expect(await held.proactive.runs.latest()).toMatchObject({ status: 'done', reason: 'background_outreach:held:source_policy' });
+    expect(await held.brain.lastOutreach()).toEqual({
+      at: held.now(), outcome: 'held', reason: 'The source, category or scope is turned off.',
+    });
+
+    const morning = setup({ start: '2026-11-16T06:00:00Z', decide: async ({ run }) => {
+      run.outreachHeld = 'source_policy';
+      return { text: 'Good morning, Dan.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    await morning.ready;
+    const seven = await morning.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: morning.now() });
+    await morning.brain.runScheduled(seven!, signal());
+    expect(morning.pushes).toHaveLength(1);
+    expect(await morning.proactive.runs.latest()).toMatchObject({ status: 'done', reason: 'background_outreach:sent' });
+    expect(await morning.brain.lastOutreach()).toEqual({ at: morning.now(), outcome: 'sent' });
+
+    const morningDigest = setup({ start: '2026-11-16T06:00:00Z', decide: async ({ run }) => {
+      run.outreachHeld = 'source_policy';
+      return { text: 'Good morning, Dan.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    await morningDigest.ready;
+    await morningDigest.enqueue(digestChange(event(102, 'github', morningDigest.now().toISOString()), morningDigest.now()));
+    const digestSlot = await morningDigest.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: morningDigest.now() });
+    await morningDigest.brain.runScheduled(digestSlot!, signal());
+    expect(await morningDigest.proactive.runs.latest()).toMatchObject({ status: 'done', reason: null });
+    expect(await morningDigest.queue.lastDigest()).toEqual({ at: morningDigest.now(), outcome: 'digest sent outreach' });
+    expect(await morningDigest.brain.lastOutreach()).toBeNull();
+  });
+
   it('does nothing while the owner\'s test switch is off: no claim, no model call, no spend', async () => {
     const t = setup({ enabled: false });
     await t.enqueue(failedReminder);
@@ -254,8 +317,12 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const t = setup({
       readWakeSources: async () => ['Calendar sample (source data): event tomorrow', 'Tasks sample (source data): prepare the slides'],
       readOwnerContext: async () => 'Trusted owner profile: Soul=warm; About me="Dan likes concise morning notes." Response length=concise.',
-      decide: async () => ({ text: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.' }),
+      decide: async () => ({ text: JSON.stringify({
+        title: 'Calendar prep',
+        message: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.',
+      }) }),
     });
+    const send = vi.spyOn(t.comms, 'send');
     await t.ready;
     await t.proactive.settings.patch({ guidance: 'Prefer short operational updates.', brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
     const claim = await t.proactive.runs.claim({
@@ -271,8 +338,14 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]!.body).toContain('Response length=concise');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
     expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');
-    expect(t.gateway.wakes[0]!.body).toContain('final answer must contain only the message');
+    expect(t.gateway.wakes[0]!.body).toContain('Check times, recorded addresses and tight gaps between appointments');
+    expect(t.gateway.wakes[0]!.body).toContain('without asking permission to do the check or promising to do it later');
+    expect(t.gateway.wakes[0]!.body).toContain('Write a short notification title that fits what you actually found');
     expect(t.conversations.messages.at(-1)?.text).toBe('Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.');
+    expect(send.mock.calls.map(([message]) => message)).toEqual([{
+      text: 'Good morning, Dan. Your calendar has an event tomorrow, and you have slides to prepare.',
+      notificationTitle: 'Calendar prep',
+    }]);
     expect(t.pushes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toContain('# Brain: acting on a wake');
     expect(t.gateway.wakes[0]!.body).toContain('type=scheduled');
@@ -719,7 +792,7 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     t.proactive.spend.record = async () => { throw new Error('db down'); };
     const claim = (await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() }))!;
     await t.brain.runScheduled(claim, signal());
-    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done', reason: null });
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'done', reason: 'background_outreach:quiet' });
     expect(logs.named('pi.brain').map((line) => line.data.reason)).toEqual(['spend_record_failed', 'scheduled_done']);
     expect(logs.named('pi.brain').at(-1)!.data).toMatchObject({ trigger: 'manual', events: 0, sent: 0, tools: 0 });
   });

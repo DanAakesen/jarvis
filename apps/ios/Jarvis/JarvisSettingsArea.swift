@@ -126,7 +126,7 @@ struct JarvisSettingsArea: View {
             .jarvisSwipeBack()
             .jarvisPageHeader { header }
             .environment(\.locale, language.locale)
-            .tint(JarvisDesignTokens.settingsAccent)
+            .tint(JarvisPalette.shared.primaryColor)
             .jarvisPageFooter {
                 bottomBar
             }
@@ -235,7 +235,7 @@ struct JarvisSettingsArea: View {
         JarvisList {
             if let error = loadError {
                 Text(message(for: error))
-                    .foregroundStyle(error == .offline ? Color.secondary : Color.red)
+                    .foregroundStyle(error == .offline ? Color.secondary : JarvisStatusRole.failure.color)
                     .listRowBackground(Color.clear)
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading) {
                     Task { await reload(force: true) }
@@ -279,7 +279,7 @@ struct JarvisSettingsArea: View {
                 if section == .general && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section {
                         Toggle(copy(.openingScreen), isOn: appearanceToggle("opening-screen", current: openingEnabled))
-                            .tint(JarvisDesignTokens.primaryAccent)
+                            .tint(JarvisPalette.shared.primaryColor)
                             .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.openingScreen")
                     } footer: {
@@ -288,7 +288,7 @@ struct JarvisSettingsArea: View {
                     .textCase(nil)
                     Section {
                         Toggle(copy(.backgroundMotion), isOn: appearanceToggle("background-motion", current: backgroundMotion))
-                            .tint(JarvisDesignTokens.primaryAccent)
+                            .tint(JarvisPalette.shared.primaryColor)
                             .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.backgroundMotion")
                     } footer: {
@@ -321,7 +321,7 @@ struct JarvisSettingsArea: View {
     private var accountActions: some View {
         if let signOutError {
             Text(signOutError)
-                .foregroundStyle(.red)
+                .foregroundStyle(JarvisStatusRole.failure.color)
         }
         if visibleAccountActions.contains("signOut") {
             Button {
@@ -331,7 +331,7 @@ struct JarvisSettingsArea: View {
             }
             .disabled(signingOut || client == nil)
             .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.destructive.color)
             .accessibilityIdentifier("settings.signOut")
         }
         if visibleAccountActions.contains("signOutAll") {
@@ -342,7 +342,7 @@ struct JarvisSettingsArea: View {
             }
             .disabled(signingOut || client == nil)
             .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.destructive.color)
             .accessibilityIdentifier("settings.signOutAll")
         }
     }
@@ -496,7 +496,7 @@ struct JarvisSettingsArea: View {
         JarvisThemeHStack(spacing: .medium) {
             Image(systemName: symbol(for: row.id))
                 .font(.system(size: JarvisDesignTokens.settingsIconSize))
-                .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisDesignTokens.primaryAccent)
+                .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisPalette.shared.primaryColor)
                 .frame(width: JarvisDesignTokens.settingsIconSize)
                 .accessibilityHidden(true)
             layout {

@@ -22,6 +22,27 @@ export interface DigestDecision {
   readonly reason?: string;
 }
 
+export type BackgroundOutreachOutcome = 'sent' | 'quiet' | 'held';
+export interface BackgroundOutreachDecision {
+  readonly at: Date;
+  readonly outcome: BackgroundOutreachOutcome;
+  readonly reason?: string;
+}
+
+export function backgroundOutreachReceipt(outcome: 'held', reason: OutreachHoldReason): string;
+export function backgroundOutreachReceipt(outcome: 'sent' | 'quiet'): string;
+export function backgroundOutreachReceipt(outcome: BackgroundOutreachOutcome, reason?: OutreachHoldReason): string {
+  return outcome === 'held' ? `background_outreach:${outcome}:${reason ?? 'delivery_error'}` : `background_outreach:${outcome}`;
+}
+
+export function backgroundOutreachDecision(at: Date, stored: string | null): BackgroundOutreachDecision | null {
+  const [prefix, outcome, reason, ...extra] = stored?.split(':') ?? [];
+  if (prefix !== 'background_outreach' || extra.length > 0) return null;
+  if (outcome === 'sent' || outcome === 'quiet') return reason === undefined ? { at, outcome } : null;
+  if (outcome !== 'held' || !reason || !Object.hasOwn(outreachHoldLabels, reason)) return null;
+  return { at, outcome, reason: outreachHoldLabels[reason as OutreachHoldReason] };
+}
+
 export function digestDecision(at: Date, stored: string | null): DigestDecision | null {
   const [status, reason] = stored?.split(':', 2) ?? [];
   const outcome = digestOutcomes.find(value => value === status);
@@ -121,6 +142,7 @@ export interface EventQueueStore {
   escalatedSince(source: string, since: Date): Promise<number>;
   hasSource(source: string): Promise<boolean>;
   lastDigest(): Promise<DigestDecision | null>;
+  lastOutreach(): Promise<BackgroundOutreachDecision | null>;
   purge(olderThan: Date): Promise<number>;
 }
 
@@ -440,6 +462,15 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       for (const row of rows.values()) {
         if (row.processedAt && (!last || row.processedAt > last.at)) {
           last = digestDecision(row.processedAt, row.outcome) ?? last;
+        }
+      }
+      return last;
+    },
+    async lastOutreach() {
+      let last: BackgroundOutreachDecision | null = null;
+      for (const row of rows.values()) {
+        if (row.processedAt && (!last || row.processedAt > last.at)) {
+          last = backgroundOutreachDecision(row.processedAt, row.outcome) ?? last;
         }
       }
       return last;

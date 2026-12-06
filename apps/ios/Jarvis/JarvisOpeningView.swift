@@ -3,6 +3,9 @@ import SwiftUI
 
 private enum JarvisOpeningMetrics {
     static let openingBarCycle: Double = 1.5
+    // The opening screen uses its dark surface in either app appearance.
+    static var trackColor: Color { JarvisPalette.shared.secondaryDarkColor.opacity(0.25) }
+    static var progressColor: Color { JarvisPalette.shared.primaryDarkColor }
 }
 
 /// The quick off switch for the cold-start opening screen: Settings > General > Opening screen, or the
@@ -88,17 +91,17 @@ struct JarvisActivityBar: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             ZStack(alignment: .leading) {
-                Capsule().fill(JarvisDesignTokens.openingTrack)
+                Capsule().fill(JarvisOpeningMetrics.trackColor)
                 if let fraction = progress.fraction {
                     Capsule()
-                        .fill(JarvisDesignTokens.openingAccent)
+                        .fill(JarvisOpeningMetrics.progressColor)
                         .frame(width: width * fraction)
                         .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
                 } else if reduceMotion || isPaused {
                     TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: isPaused)) { timeline in
                         let beat = 0.5 + 0.5 * sin(timeline.date.timeIntervalSinceReferenceDate * 2 * .pi / 1.6)
                         Capsule()
-                            .fill(JarvisDesignTokens.openingAccent)
+                            .fill(JarvisOpeningMetrics.progressColor)
                             .frame(width: width * segmentFraction)
                             .offset(x: width * (1 - segmentFraction) / 2)
                             .opacity(reduceMotion ? 0.5 + 0.5 * beat : 1)
@@ -110,7 +113,7 @@ struct JarvisActivityBar: View {
                         let eased = cycle * cycle * (3 - 2 * cycle)
                         let segment = width * segmentFraction
                         Capsule()
-                            .fill(JarvisDesignTokens.openingAccent)
+                            .fill(JarvisOpeningMetrics.progressColor)
                             .frame(width: segment)
                             .offset(x: -segment + (width + segment) * eased)
                     }

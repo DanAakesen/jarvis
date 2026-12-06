@@ -41,6 +41,9 @@ describe('sources on an admitted review', () => {
         facts: Array.from({ length: 10 }, (_, n) => ({
           ref: `${id}:${n}`, kind: id === 'calendar' ? 'event' as const : 'factory' as const,
           label: `${text} ${n}`, text: `${text} ${n}`, observedAt: ctx.now.toISOString(),
+          ...(id === 'calendar' ? {
+            startsAt: '2026-11-27T10:00:00.000Z', endsAt: '2026-11-27T11:00:00.000Z', allDay: false,
+          } : {}),
         })) })),
     });
     const calendar = source('calendar', 'Calendar', 'Meeting');
@@ -50,6 +53,7 @@ describe('sources on an admitted review', () => {
     expect(result.join(' ')).toContain('Task 5');
     expect(result.join(' ')).not.toContain('Meeting 6');
     expect(result.join(' ')).not.toContain('Task 6');
+    expect(result.join(' ')).toContain('"startsAt":"2026-11-27T10:00:00.000Z","endsAt":"2026-11-27T11:00:00.000Z","allDay":false');
   });
 
   it('sends only the explicit search, shares concurrent reads and never searches on polling or when disabled', async () => {

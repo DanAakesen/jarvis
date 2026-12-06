@@ -13,6 +13,7 @@ struct JarvisTodayGymSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var formHeight: CGFloat = 0
@@ -111,8 +112,8 @@ struct JarvisTodayGymSheet: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let message = statusMessage {
                     Label(message.text, systemImage: message.symbol)
-                        .foregroundStyle(message.isError ? Color.red : Color.primary)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .foregroundStyle(message.isError ? JarvisStatusRole.failure.color : Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
                         .padding(.horizontal)
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.updatesFrequently)
@@ -207,7 +208,7 @@ struct JarvisTodayGymSheet: View {
         } label: {
             HStack(spacing: 6) {
                 JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
-                    .foregroundStyle(isSelected ? JarvisDesignTokens.primaryAccent : Color.secondary)
+                    .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .accessibilityHidden(true)
                 Text(title).font(.subheadline).multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)

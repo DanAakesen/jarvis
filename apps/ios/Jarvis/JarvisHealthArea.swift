@@ -3,6 +3,10 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthAreaMetrics {
+    static let healthHorizontalInset: CGFloat = 16
+}
+
 enum JarvisHealthFailure: Error, Equatable {
     case offline
     case denied
@@ -300,85 +304,92 @@ struct JarvisHealthArea: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
-                        JarvisHealthSyncIssue(state: scaleRefreshFailed ? .failed : healthSyncState, language: language)
-                        if liftWriteFailed {
-                            Text("The change could not be confirmed. Refresh lifts before trying again.")
-                                .foregroundStyle(.red)
-                                .accessibilityIdentifier("health.lift.writeError")
+        JarvisPageChromeScaffold(
+            hidesNavigationBar: false,
+            header: { header },
+            content: {
+                VStack(spacing: 0) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
+                                JarvisHealthSyncIssue(state: scaleRefreshFailed ? .failed : healthSyncState, language: language)
+                                if liftWriteFailed {
+                                    Text("The change could not be confirmed. Refresh lifts before trying again.")
+                                        .foregroundStyle(JarvisStatusRole.failure.color)
+                                        .accessibilityIdentifier("health.lift.writeError")
+                                }
+                                if let liftFailure, liftFailure != .unavailable { failureRow(liftFailure) }
+                                else if vaultLiftsFailed { failureRow(.failed) }
+                                let dashboard = withDeviceWorkouts(currentDashboard)
+                                if let failure = dashboard.failure {
+                                    failureRow(failure)
+                                }
+                                if dashboard.failure == nil && dashboard.hasFailure {
+                                    failureRow(firstFailure(in: dashboard))
+                                }
+                                if let capabilities = dashboard.capabilities, capabilities.availableSources.isEmpty {
+                                    JarvisStateView(
+                                        title: copy.text(.notAuthorised),
+                                        systemImage: "heart.text.square",
+                                        identifier: "health.empty"
+                                    )
+                                }
+                                JarvisHealthCards(data: dashboard, goals: goals, language: language, client: client,
+                                                  dashboardLoadID: dashboardLoadID, steps: deviceSteps, night: sleepTimeline, onPhoto: onMealPhoto,
+                                                  onMealSaved: {
+                                    await JarvisAppCache.invalidateAll(.health)
+                                    await loadDashboard(force: true)
+                                }) { lastLiftsSection }
+                                JarvisHealthBodySection(
+                                    searchText: searchText,
+                                    dashboardLoadID: dashboardLoadID,
+                                    dashboard: dashboard,
+                                    period: bodyPeriod,
+                                    client: client,
+                                    language: language
+                                )
+                                if dashboard.isStale || dashboard.isPartial {
+                                    freshnessLine(dashboard)
+                                }
+                            }
+                            .padding(.horizontal, JarvisHealthAreaMetrics.healthHorizontalInset)
+                            .padding(.top, JarvisDesignTokens.healthSectionSpacing)
+                            .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
                         }
-                        if let liftFailure, liftFailure != .unavailable { failureRow(liftFailure) }
-                        else if vaultLiftsFailed { failureRow(.failed) }
-                        let dashboard = withDeviceWorkouts(currentDashboard)
-                        if let failure = dashboard.failure {
-                            failureRow(failure)
+                        .scrollIndicators(.hidden)
+                        .scrollEdgeEffectHidden(true, for: .bottom)
+                        .refreshable {
+                            await refreshFromPull()
                         }
-                        if dashboard.failure == nil && dashboard.hasFailure {
-                            failureRow(firstFailure(in: dashboard))
-                        }
-                        if let capabilities = dashboard.capabilities, capabilities.availableSources.isEmpty {
-                            JarvisStateView(
-                                title: copy.text(.notAuthorised),
-                                systemImage: "heart.text.square",
-                                identifier: "health.empty"
-                            )
-                        }
-                        JarvisHealthCards(data: dashboard, goals: goals, language: language, client: client,
-                                          dashboardLoadID: dashboardLoadID, steps: deviceSteps, night: sleepTimeline, onPhoto: onMealPhoto,
-                                          onMealSaved: {
-                            await JarvisAppCache.invalidateAll(.health)
-                            await loadDashboard(force: true)
-                        }) { lastLiftsSection }
-                        JarvisHealthBodySection(
-                            searchText: searchText,
-                            dashboardLoadID: dashboardLoadID,
-                            dashboard: dashboard,
-                            period: bodyPeriod,
-                            client: client,
-                            language: language
-                        )
-                        if dashboard.isStale || dashboard.isPartial {
-                            freshnessLine(dashboard)
-                        }
-                    }
-                    .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
-                    .padding(.top, JarvisDesignTokens.healthSectionSpacing)
-                    .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
-                }
-                .scrollIndicators(.hidden)
-                .scrollEdgeEffectHidden(true, for: .bottom)
-                .refreshable {
-                    await refreshFromPull()
-                }
 #if targetEnvironment(simulator)
-                .task(id: dashboard != nil) {
-                    guard !observeRefreshEvents, dashboard != nil,
-                          let option = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-health-card=") }),
-                          let card = option.split(separator: "=").last else { return }
-                    try? await Task.sleep(for: .milliseconds(650))
-                    guard !Task.isCancelled else { return }
-                    if card == "nutrition" { proxy.scrollTo("meal-actions", anchor: .center) }
-                    else { proxy.scrollTo(String(card), anchor: .top) }
-                }
+                        .task(id: dashboard != nil) {
+                            guard !observeRefreshEvents, dashboard != nil,
+                                  let option = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--screenshot-health-card=") }),
+                                  let card = option.split(separator: "=").last else { return }
+                            try? await Task.sleep(for: .milliseconds(650))
+                            guard !Task.isCancelled else { return }
+                            if card == "nutrition" { proxy.scrollTo("meal-actions", anchor: .center) }
+                            else { proxy.scrollTo(String(card), anchor: .top) }
+                        }
 #endif
-            }
-            .jarvisPageFooter {
-                HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
-                    searchBar
-                    plusMenu
+                    }
+                    .jarvisPageFooter {
+                        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+                            searchBar
+                            plusMenu
+                        }
+                        .padding(.horizontal, JarvisHealthAreaMetrics.healthHorizontalInset)
+                        .padding(.vertical, JarvisDesignTokens.healthSectionSpacing)
+                    }
                 }
-                .padding(.horizontal, JarvisDesignTokens.healthHorizontalInset)
-                .padding(.vertical, JarvisDesignTokens.healthSectionSpacing)
+            },
+            decorate: { page in
+                page
+                    .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: dashboard?.preset)
+                    .onAppear { goals = JarvisHealthGoals.load() }
             }
-        }
-        .jarvisPageHeader { header }
-        .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: dashboard?.preset)
-        .onAppear { goals = JarvisHealthGoals.load() }
-        .jarvisPageBackground()
-        .tint(JarvisDesignTokens.healthAccent)
+        )
+        .tint(JarvisPalette.shared.primaryColor)
         .environment(\.locale, language.locale)
         .task(id: "\(periodPreset.rawValue)-\(refreshVersion)") {
             await loadDashboard(force: refreshVersion > 0)
@@ -589,7 +600,7 @@ struct JarvisHealthArea: View {
 
     private func lastLiftContent(_ lift: [String: JSONValue]) -> some View {
             HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-                JarvisIcon(.dumbbell).foregroundStyle(JarvisDesignTokens.healthAccent)
+                JarvisIcon(.dumbbell).foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text(lift["exerciseName"]?.stringValue ?? copy.text(.workout)).font(.body)

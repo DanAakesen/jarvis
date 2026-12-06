@@ -2,8 +2,15 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisNoteEditorLayout {
+    static func scaledSpacing(_ value: CGFloat, _ theme: JarvisSwiftUITheme) -> CGFloat {
+        value * theme.spacing.medium / JarvisSwiftUITheme.baseline.spacing.medium
+    }
+}
+
 /// Edits the title and body together. Failed writes and conflicts preserve the local draft.
 struct JarvisNoteEditorSheet: View {
+    @Environment(\.jarvisTheme) private var theme
     enum Mode: Equatable {
         case create(folder: String, staged: [String])
         case edit(VaultNote)
@@ -132,7 +139,7 @@ struct JarvisNoteEditorSheet: View {
                 Spacer()
                 JarvisSheetCloseButton(title: copy.cancel, isDisabled: saving, action: cancel)
                 JarvisIconButton(title: copy.done, systemImage: "checkmark", identifier: "sheet.confirm", isBusy: saving,
-                                 isDisabled: blockedReason != nil, tint: JarvisDesignTokens.primaryAccent) {
+                                 isDisabled: blockedReason != nil, tint: JarvisPalette.shared.primaryColor) {
                     if isDirty { Task { await save() } } else { dismiss() }
                 }
             }
@@ -268,14 +275,14 @@ struct JarvisNoteEditorSheet: View {
                         }
                     }
                 }
-            }.frame(maxHeight: 120)
+            }.frame(maxHeight: JarvisNoteEditorLayout.scaledSpacing(120, theme))
         } label: { Label(copy[.linkedNotes] + "  " + String(unique.count), systemImage: "link").foregroundStyle(JarvisTextTone.primary.style) }
             .padding(.horizontal).jarvisPadding(.vertical, .listRowVertical).jarvisDashboardSurface()
     }
 
     private var linkPicker: some View {
         NavigationStack {
-            List {
+            JarvisList(customRowBackgrounds: true, scrollBackground: .automatic) {
                 if graph == nil { Text(copy[.graphUnavailable]) }
                 ForEach((graph?.nodes ?? []).filter { linkSearch.isEmpty || $0.path.localizedCaseInsensitiveContains(linkSearch) || $0.title.localizedCaseInsensitiveContains(linkSearch) }) { node in
                     Button(node.title) {
@@ -516,6 +523,7 @@ struct JarvisNoteEditorSheet: View {
 
 /// "This note changed": the draft stays, the latest version is shown beside it, and nothing is saved until the owner picks.
 struct JarvisNoteConflictSheet: View {
+    @Environment(\.jarvisTheme) private var theme
     let copy: JarvisNotesCopy
     let draft: String
     let latest: VaultNote
@@ -601,7 +609,7 @@ struct JarvisNoteConflictSheet: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             JarvisIcon(row.kind == .added ? .plus : row.kind == .removed ? .minus : .circleFill)
                                 .font(.caption2)
-                                .frame(width: 14)
+                                .frame(width: JarvisNoteEditorLayout.scaledSpacing(14, theme))
                                 .foregroundStyle(row.kind == .same ? Color.secondary.opacity(0.4) : Color.primary)
                                 .accessibilityHidden(true)
                             Text(row.text.isEmpty ? " " : row.text)

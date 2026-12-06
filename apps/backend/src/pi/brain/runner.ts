@@ -3,7 +3,10 @@ import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
 } from '../../proactive/budget.js';
 import { digestWindow, nextDigestAt } from '../../proactive/events/digest.js';
-import type { EventQueueStore } from '../../proactive/events/event-queue.js';
+import {
+  backgroundOutreachDecision, backgroundOutreachReceipt,
+  type BackgroundOutreachDecision, type EventQueueStore,
+} from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
@@ -20,7 +23,7 @@ import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, type BrainComms } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
-import { MAX_WAKE_EVENTS, formatWake } from './wake.js';
+import { MAX_WAKE_EVENTS, formatWake, parseMorningCheckIn } from './wake.js';
 import {
   DEFAULT_BACKGROUND_TURNS_PER_DAY,
   MIN_WAKE_GAP_MS,
@@ -40,7 +43,7 @@ const defaultMaxAgeMs = 24 * HOUR_MS;
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
-const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied current calendar, task and About me context; do not invent facts. If there is no useful commitment to mention, give a useful personal check-in rather than status noise.';
+const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
 
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -184,10 +187,18 @@ export function createBrain(options: BrainOptions) {
     return [...looseEnds, ...recall];
   }
 
-  function digestResult(outcome: PiBrainRunResult): string {
-    if (outcome.run.sent.length) return 'digest sent outreach';
+  function digestResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
+    if (outcome.run.sent.length || finalMessageSent) return 'digest sent outreach';
     const attempted = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
     return attempted ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
+  }
+
+  function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
+    if (outcome.run.sent.length > 0 || finalMessageSent) return backgroundOutreachReceipt('sent');
+    const failed = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
+    const holdReason = outcome.run.outreachHeld ?? (failed ? 'delivery_error' : undefined);
+    if (holdReason) return backgroundOutreachReceipt('held', holdReason);
+    return backgroundOutreachReceipt('quiet');
   }
 
   type ContinuationBudgetInput = Omit<Parameters<PiBackgroundSlotService['reserve']>[0],
@@ -272,6 +283,7 @@ export function createBrain(options: BrainOptions) {
       : `I've used my ${limit.toFixed(0)} DKK proactive budget for this month, so I've stopped looking on my own. Chat still works. You can raise the budget in the proactive settings, or I'll start again next month.`;
     try { await options.comms.send({
       text,
+      notificationTitle: state === 'warn' ? 'Proactive budget nearing its limit' : 'Proactive budget used for this month',
       evidence: [{
         source: 'proactive-budget',
         ref: `budget:${monthKey(now())}`,
@@ -513,8 +525,9 @@ export function createBrain(options: BrainOptions) {
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
       const decision = digestResult(outcome);
+      const outreach = survivors.some(isDigestChange) ? null : outreachResult(outcome);
       await queue.settle(survivors.map(event => ({
-        id: event.id, outcome: isDigestChange(event) ? decision : `brain wake ${runId.slice(0, 8)}`, batchId: runId,
+        id: event.id, outcome: isDigestChange(event) ? decision : outreach ?? `brain wake ${runId.slice(0, 8)}`, batchId: runId,
       })), at);
     } else {
       const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
@@ -659,14 +672,18 @@ export function createBrain(options: BrainOptions) {
     }, signal);
     const at = now();
     let morningFailure: BrainLogReason | undefined;
+    let morningMessageSent = false;
     if (morningCheckIn && outcome.run.sent.length === 1) {
       // message_dan is refused for the 07:00 slot; keep this guard to prevent accidental double delivery if that changes.
     } else if (morningCheckIn && outcome.run.sent.length > 1) {
       morningFailure = 'morning_delivery_failed';
     } else if (morningCheckIn && outcome.ok) {
-      if (outcome.text.trim()) {
-        try { await options.comms.send({ text: outcome.text }, outcome.run, signal); }
-        catch { morningFailure = 'morning_delivery_failed'; }
+      const message = parseMorningCheckIn(outcome.text);
+      if (message.text) {
+        try {
+          await options.comms.send(message, outcome.run, signal);
+          morningMessageSent = true;
+        } catch { morningFailure = 'morning_delivery_failed'; }
       } else morningFailure = 'morning_message_missing';
     } else if (morningCheckIn) {
       morningFailure = outcome.text.trim() ? 'morning_delivery_failed' : 'morning_message_missing';
@@ -675,7 +692,7 @@ export function createBrain(options: BrainOptions) {
     const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     if (folded.length) {
       if (outcome.ok) {
-        const decision = digestResult(outcome);
+        const decision = digestResult(outcome, morningMessageSent);
         await queue.settle(folded.map(({ id }) => ({ id, outcome: decision, batchId: claim.run.id })), at);
       } else {
         const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
@@ -706,7 +723,9 @@ export function createBrain(options: BrainOptions) {
       });
     }
     await flushLogs(signal);
-    const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed', succeeded ? null : failedReason, 0, now());
+    const storedOutreach = succeeded && folded.length === 0 ? outreachResult(outcome, morningMessageSent) : null;
+    const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
+      succeeded ? storedOutreach : failedReason, 0, now());
     if (finished && succeeded) await reviewInbox(claim, signal);
     log(succeeded ? 'info' : 'warn', {
       reason: succeeded ? 'scheduled_done' : failedReason,
@@ -785,6 +804,12 @@ export function createBrain(options: BrainOptions) {
     /** The last pass that read the queue since this backend started, or null. */
     get lastTick(): BrainTickRecord | null { return lastTick; },
     lastDigest: () => queue.lastDigest(),
+    async lastOutreach(): Promise<BackgroundOutreachDecision | null> {
+      const [event, run] = await Promise.all([queue.lastOutreach(), options.proactive.runs.latest()]);
+      const scheduled = run?.status === 'done' && run.finishedAt
+        ? backgroundOutreachDecision(new Date(run.finishedAt), run.reason) : null;
+      return !scheduled || event && event.at > scheduled.at ? event : scheduled;
+    },
     /** When the brain looks again, or null when nothing is scheduled. */
     get nextDueAt(): Date | null { return nextWorkAt; },
   };

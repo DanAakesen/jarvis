@@ -5,6 +5,7 @@ import WebKit
 
 private enum GeneratedHTMLMetrics {
     static let chatVisualFadeDepth: CGFloat = 14
+    static let failureMinimumHeight: CGFloat = 160
 }
 
 struct HTMLAppRenderer: View {
@@ -62,7 +63,7 @@ struct HTMLAppRenderer: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else if artifact?.id.caseInsensitiveCompare(artifactId) != .orderedSame {
                 JarvisLoadingView(title: text(.htmlAppLoading))
-                    .frame(maxWidth: .infinity, minHeight: 160)
+                    .frame(maxWidth: .infinity, minHeight: GeneratedHTMLMetrics.failureMinimumHeight)
             }
         }
         .task(id: "\(artifactId)-\(revision ?? "")-\(artifactVersion ?? 0)-\(attempt)") {

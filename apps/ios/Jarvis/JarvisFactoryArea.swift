@@ -1,6 +1,11 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisFactoryViewMetrics {
+    static let factoryIconSize: CGFloat = 18
+    static let factoryStateIconSize: CGFloat = 28
+}
+
 struct JarvisFactoryCopy {
     let language: JarvisAppLanguage
 
@@ -149,37 +154,43 @@ struct JarvisFactoryArea: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if previewState == .loading {
-                FactoryLoadingView(copy: copy, releases: segment == .releases)
-            } else if client == nil {
-                FactoryLoadingView(copy: copy, releases: segment == .releases, retry: onRetryConfiguration)
-            } else if projectLoading && projects.isEmpty {
-                FactoryLoadingView(copy: copy, releases: segment == .releases)
-            } else if projectsError && projects.isEmpty {
-                FactoryLoadingView(copy: copy, releases: segment == .releases, retry: { Task { await loadProjects(force: true) } })
-            } else if projects.isEmpty {
-                FactoryStateMessage(title: copy.text(.emptyProjects))
-            } else if segment == .releases {
-                releaseContent
-            } else {
-                boardContent
+        JarvisPageChromeScaffold(
+            hidesNavigationBar: false,
+            header: {
+                VStack(spacing: 0) {
+                    JarvisTaskActivityNotice(language: language)
+                    header
+                }
+            },
+            content: {
+                VStack(spacing: 0) {
+                    if previewState == .loading {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases)
+                    } else if client == nil {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: onRetryConfiguration)
+                    } else if projectLoading && projects.isEmpty {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases)
+                    } else if projectsError && projects.isEmpty {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: { Task { await loadProjects(force: true) } })
+                    } else if projects.isEmpty {
+                        FactoryStateMessage(title: copy.text(.emptyProjects))
+                    } else if segment == .releases {
+                        releaseContent
+                    } else {
+                        boardContent
+                    }
+                }
+            },
+            decorate: { page in
+                page.environment(\.locale, language.locale)
+            },
+            footer: {
+                VStack(spacing: 0) {
+                    segmentRow
+                    bottomDock
+                }
             }
-        }
-        .jarvisPageHeader {
-            VStack(spacing: 0) {
-                JarvisTaskActivityNotice(language: language)
-                header
-            }
-        }
-        .environment(\.locale, language.locale)
-        .jarvisPageFooter {
-            VStack(spacing: 0) {
-                segmentRow
-                bottomDock
-            }
-        }
-        .jarvisPageBackground()
+        )
         .toolbarBackground(.hidden, for: .bottomBar)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task {
@@ -396,7 +407,7 @@ struct JarvisFactoryArea: View {
                                     Text(jarvisInsightsText(.noReview, language)).foregroundStyle(JarvisTextTone.secondary.style)
                                 } else {
                                     HStack(alignment: .firstTextBaseline) {
-                                        Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                                        Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisPalette.shared.primaryColor)
                                         Text(jarvisInsightsText(.awaitingReview, language)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                     boardRows(needs)
@@ -455,7 +466,7 @@ struct JarvisFactoryArea: View {
             .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
             .accessibilityIdentifier("factory.column.\(id.rawValue)")
         }
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
     }
 
     private func boardRows(_ cards: [FactoryBoardCard]) -> some View {
@@ -685,7 +696,7 @@ struct FactoryStateMessage: View {
     var body: some View {
         VStack(spacing: JarvisDesignTokens.factorySectionSpacing) {
             JarvisIcon(action == nil ? .tray : .exclamationmarkArrowCirclepath)
-                .font(.system(size: JarvisDesignTokens.factoryStateIconSize))
+                .font(.system(size: JarvisFactoryViewMetrics.factoryStateIconSize))
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             Text(title)
@@ -750,7 +761,7 @@ private struct JarvisFactoryBoardRow: View {
                     Image("GitHubMark")
                         .resizable()
                         .scaledToFit()
-                        .frame(width: JarvisDesignTokens.factoryIconSize, height: JarvisDesignTokens.factoryIconSize)
+                        .frame(width: JarvisFactoryViewMetrics.factoryIconSize, height: JarvisFactoryViewMetrics.factoryIconSize)
                         .frame(width: JarvisDesignTokens.factoryControlHeight, height: JarvisDesignTokens.factoryControlHeight)
                         .contentShape(Rectangle())
                 }
@@ -875,7 +886,7 @@ private struct FactoryChecksStatus: View {
 
     var body: some View {
         Label(copy.text(key), systemImage: symbol)
-            .foregroundStyle(key == .checksPassed ? .green : key == .checksFailed ? .red : .secondary)
+            .foregroundStyle(key == .checksPassed ? JarvisStatusRole.success.color : key == .checksFailed ? JarvisStatusRole.failure.color : .secondary)
             .accessibilityLabel(copy.text(.checks) + ": " + copy.text(key))
     }
 }

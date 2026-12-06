@@ -2,6 +2,16 @@ import JarvisCore
 import Charts
 import SwiftUI
 
+private enum GeneratedWorkspaceMetrics {
+    static let timelineMarkerTopInset: CGFloat = 7
+    static let chartHeight: CGFloat = 220
+    static let chartMinimumPointSpacing: CGFloat = 40
+    static let chartMaximumWidth: CGFloat = 1_200
+    static let timelineMarkerSize: CGFloat = 8
+    static let codeLineNumberWidth: CGFloat = 36
+    static let codeLineVerticalInset: CGFloat = 1
+}
+
 struct GeneratedWorkspaceSheet: View {
     let presented: PresentedWorkspaceView
     let runtime: WorkspaceRuntime
@@ -257,7 +267,7 @@ private struct ListRenderer: View {
                 if index < data.items.count - 1 {
                     Rectangle()
                         .fill(Color(uiColor: .separator))
-                        .frame(height: 0.5)
+                        .frame(height: JarvisDesignTokens.hairlineThickness)
                         .accessibilityHidden(true)
                 }
             }
@@ -317,9 +327,9 @@ private struct TimelineRenderer: View {
             ForEach(Array(data.events.enumerated()), id: \.offset) { _, event in
                 HStack(alignment: .top, spacing: JarvisDesignTokens.rowSpacing) {
                     JarvisIcon(.circleFill)
-                        .font(.system(size: JarvisDesignTokens.timelineMarkerSize))
+                        .font(.system(size: GeneratedWorkspaceMetrics.timelineMarkerSize))
                         .foregroundStyle(Color.accentColor)
-                        .padding(.top, JarvisDesignTokens.timelineMarkerTopInset)
+                        .padding(.top, GeneratedWorkspaceMetrics.timelineMarkerTopInset)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
                         if let at = event.at ?? event.label {
@@ -359,8 +369,8 @@ private struct ChartRenderer: View {
                         let width = max(
                             geometry.size.width,
                             min(
-                                CGFloat(chartPoints.count) * JarvisDesignTokens.chartMinimumPointSpacing,
-                                JarvisDesignTokens.chartMaximumWidth
+                                CGFloat(chartPoints.count) * GeneratedWorkspaceMetrics.chartMinimumPointSpacing,
+                                GeneratedWorkspaceMetrics.chartMaximumWidth
                             )
                         )
                         if fitsVoiceWindow {
@@ -369,7 +379,7 @@ private struct ChartRenderer: View {
                             ScrollView(.horizontal) { chart(width: width) }
                         }
                     }
-                    .frame(height: JarvisDesignTokens.chartHeight)
+                    .frame(height: GeneratedWorkspaceMetrics.chartHeight)
 
                     DisclosureGroup(text(.showValues)) {
                         VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
@@ -393,7 +403,8 @@ private struct ChartRenderer: View {
     }
 
     private func chart(width: CGFloat) -> some View {
-        Chart(chartPoints) { point in
+        let colors = JarvisChartStyle.seriesColors
+        return Chart(chartPoints) { point in
             if data.kind == .bar {
                 BarMark(
                     x: .value(text(.xAxis), point.x),
@@ -409,7 +420,7 @@ private struct ChartRenderer: View {
                     yEnd: .value(text(.yAxis), point.y)
                 )
                 .foregroundStyle(by: .value(text(.series), point.series))
-                .opacity(JarvisDesignTokens.chartAreaOpacity)
+                .opacity(JarvisChartStyle.areaOpacity)
                 LineMark(x: .value(text(.xAxis), point.x), y: .value(text(.yAxis), point.y))
                     .foregroundStyle(by: .value(text(.series), point.series))
             } else {
@@ -419,7 +430,7 @@ private struct ChartRenderer: View {
         }
         .chartForegroundStyleScale(
             domain: data.series.map(\.name),
-            range: data.series.indices.map { JarvisDesignTokens.chartSeriesColors[$0 % JarvisDesignTokens.chartSeriesColors.count] }
+            range: data.series.indices.map { colors[$0 % colors.count] }
         )
         .chartXScale(domain: xDomain)
         .chartYScale(domain: yDomain)
@@ -444,7 +455,7 @@ private struct ChartRenderer: View {
             }
         }
         .chartLegend(position: .bottom, alignment: .leading)
-        .frame(width: width, height: JarvisDesignTokens.chartHeight)
+        .frame(width: width, height: GeneratedWorkspaceMetrics.chartHeight)
         .accessibilityLabel(chartSummary)
     }
 
@@ -671,6 +682,7 @@ private struct StatusRenderer: View {
 }
 
 private struct ImageRenderer: View {
+    @Environment(\.jarvisTheme) private var theme
     let data: GeneratedImageData
     let previewImage: Image?
     let language: JarvisAppLanguage
@@ -683,7 +695,7 @@ private struct ImageRenderer: View {
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
-                        .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+                        .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         .accessibilityLabel(image.alt)
                 } else if let url = URL(string: image.url) {
                     AsyncImage(url: url) { phase in
@@ -705,7 +717,7 @@ private struct ImageRenderer: View {
                                 .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.emptyStateHeight)
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+                    .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                     .accessibilityLabel(image.alt)
                 }
             }
@@ -798,13 +810,13 @@ private struct CodeRenderer: View {
                     Text("\(line.number)")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(JarvisTextTone.secondary.style)
-                        .frame(minWidth: 36, alignment: .trailing)
+                        .frame(minWidth: GeneratedWorkspaceMetrics.codeLineNumberWidth, alignment: .trailing)
                     Text(line.text.isEmpty ? " " : line.text)
                         .font(.system(.footnote, design: .monospaced))
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .fixedSize(horizontal: !fitsVoiceWindow, vertical: true)
                 }
-                .padding(.vertical, 1)
+                .padding(.vertical, GeneratedWorkspaceMetrics.codeLineVerticalInset)
                 .background(line.isHighlighted ? Color.primary.opacity(0.1) : .clear)
                 .accessibilityElement(children: .combine)
             }
@@ -1010,6 +1022,7 @@ private enum GeneratedWorkspacePreviewSamples {
 }
 
 private struct GeneratedWorkspacePreviewGallery: View {
+    @Environment(\.jarvisTheme) private var theme
     @StateObject private var runtime = WorkspaceRuntime(client: nil)
 
     private var language: JarvisAppLanguage {
@@ -1031,7 +1044,7 @@ private struct GeneratedWorkspacePreviewGallery: View {
                         .padding(JarvisDesignTokens.contentInset)
                         .background {
                             JarvisGlassSurface()
-                                .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+                                .clipShape(RoundedRectangle(cornerRadius: theme.radius.card))
                         }
                     }
                 }

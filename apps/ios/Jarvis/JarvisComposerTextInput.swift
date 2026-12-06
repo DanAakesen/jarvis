@@ -38,7 +38,7 @@ struct JarvisComposerTextInput: UIViewRepresentable {
 
         let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: view.traitCollection)
         if view.font != font { view.font = font }
-        view.tintColor = UIColor(JarvisDesignTokens.primaryAccent)
+        view.tintColor = UIColor(JarvisPalette.shared.primaryColor)
         view.updatePresentation(compact: isCompact)
         if view.placeholderLabel.font != font { view.placeholderLabel.font = font }
         if view.placeholderLabel.text != placeholder { view.placeholderLabel.text = placeholder }

@@ -6,10 +6,12 @@ import SwiftUI
 /// scroller and `JarvisPageHeadline` plus `JarvisPageHeroCard` as the first scrolling content.
 /// HIG: Navigation bars, Toolbars, Buttons, Typography (Dynamic Type), Accessibility.
 /// API: ScaledMetric, ButtonStyle.glass, Menu, Text concatenation, accessibilityAddTraits(.isHeader).
-/// Title bar: the title is left aligned, bold and about 32 pt (scaling with Dynamic Type and wrapping rather than
-/// truncating), level with the right-side glass buttons. The sidebar button always closes the row, as in Chat.
+/// Title bar: the title is leading aligned, bold and about 32 pt (scaling with Dynamic Type and wrapping rather than
+/// truncating). It shares a row with glass buttons at standard sizes and gets a full row at accessibility sizes.
+/// The sidebar button always closes the action group, as in Chat.
 struct JarvisPageHeader<Actions: View>: View {
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize = JarvisSwiftUITheme.baseline.typography.title
     let title: String
     let language: JarvisAppLanguage
@@ -24,28 +26,55 @@ struct JarvisPageHeader<Actions: View>: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: theme.spacing.medium) {
-            // A back button leads pages that sit inside another page; an empty title leaves only the buttons.
-            if let leading { leading }
-            if title.isEmpty {
-                Spacer(minLength: 0)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize && !title.isEmpty {
+                VStack(alignment: .leading, spacing: theme.spacing.small) {
+                    // Keep the back action first in reading order, while giving the large title its own full row.
+                    if let leading {
+                        HStack {
+                            leading
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    titleView
+                    HStack {
+                        Spacer(minLength: 0)
+                        headerActions
+                    }
+                }
             } else {
-                Text(title)
-                    .font(.system(size: titleSize, weight: .bold))
-                    .foregroundStyle(JarvisTextTone.primary.style)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("page.title")
-            }
-            HStack(spacing: theme.spacing.small) {
-                actions
-                JarvisSidebarMenuButton(language: language)
+                HStack(alignment: .center, spacing: theme.spacing.medium) {
+                    // A back button leads pages that sit inside another page; an empty title leaves only the buttons.
+                    if let leading { leading }
+                    if title.isEmpty {
+                        Spacer(minLength: 0)
+                    } else {
+                        titleView
+                    }
+                    headerActions
+                }
             }
         }
         .padding(.horizontal, theme.spacing.large)
         .padding(.top, theme.spacing.small)
         .padding(.bottom, theme.spacing.small)
+    }
+
+    private var titleView: some View {
+        Text(title)
+            .font(.system(size: titleSize, weight: .bold))
+            .foregroundStyle(JarvisTextTone.primary.style)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("page.title")
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: theme.spacing.small) {
+            actions
+            JarvisSidebarMenuButton(language: language)
+        }
     }
 }
 
@@ -80,15 +109,17 @@ extension View {
     func jarvisPageChrome<Actions: View>(
         title: String?,
         language: JarvisAppLanguage,
+        leading: AnyView? = nil,
         @ViewBuilder actions: () -> Actions
     ) -> some View {
-        jarvisPageHeader {
-            if let title {
-                JarvisPageHeader(title: title, language: language) { actions() }
-            }
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
+        JarvisPageChromeScaffold(
+            header: {
+                if let title {
+                    JarvisPageHeader(title: title, language: language, leading: leading) { actions() }
+                }
+            },
+            content: { self }
+        )
     }
 
     /// Floating controls inset the scroll content without clipping it at the footer boundary.
@@ -96,6 +127,95 @@ extension View {
         self.safeAreaInset(edge: .bottom, spacing: 0, content: footer)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
+    }
+}
+
+/// A custom page body after its shared header has been attached, so a page scaffold can retain modifier order.
+struct JarvisPageHeaderContent<Header: View, Content: View>: View {
+    let header: Header
+    let content: Content
+
+    var body: some View {
+        content.jarvisPageHeader { header }
+    }
+}
+
+/// Shared page composition for custom page bodies. It owns the floating header, optional docked footer and ambient
+/// page background while the screen keeps its own scroll, list, search and navigation state.
+struct JarvisPageChromeScaffold<Header: View, Content: View, Decorated: View, Footer: View>: View {
+    private let header: Header
+    private let content: Content
+    private let decorate: (JarvisPageHeaderContent<Header, Content>) -> Decorated
+    private let footer: Footer
+    private let activity: JarvisOrbActivity
+    private let hidesNavigationBar: Bool
+
+    init(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        decorate: @escaping (JarvisPageHeaderContent<Header, Content>) -> Decorated,
+        @ViewBuilder footer: () -> Footer
+    ) {
+        self.activity = activity
+        self.hidesNavigationBar = hidesNavigationBar
+        self.header = header()
+        self.content = content()
+        self.decorate = decorate
+        self.footer = footer()
+    }
+
+    @ViewBuilder private func navigationBarVisibility<PageBody: View>(_ content: PageBody) -> some View {
+        if hidesNavigationBar {
+            content.toolbar(.hidden, for: .navigationBar)
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder var body: some View {
+        let decoratedContent = decorate(JarvisPageHeaderContent(header: header, content: content))
+        if Footer.self == EmptyView.self {
+            navigationBarVisibility(decoratedContent.jarvisPageBackground(activity: activity))
+        } else {
+            navigationBarVisibility(
+                decoratedContent
+                    .jarvisPageFooter { footer }
+                    .jarvisPageBackground(activity: activity)
+            )
+        }
+    }
+}
+
+extension JarvisPageChromeScaffold where Footer == EmptyView {
+    init(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content,
+        decorate: @escaping (JarvisPageHeaderContent<Header, Content>) -> Decorated
+    ) {
+        self.activity = activity
+        self.hidesNavigationBar = hidesNavigationBar
+        self.header = header()
+        self.content = content()
+        self.decorate = decorate
+        footer = EmptyView()
+    }
+}
+
+extension JarvisPageChromeScaffold where Footer == EmptyView, Decorated == JarvisPageHeaderContent<Header, Content> {
+    init(
+        activity: JarvisOrbActivity = .calm,
+        hidesNavigationBar: Bool = true,
+        @ViewBuilder header: () -> Header,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            activity: activity, hidesNavigationBar: hidesNavigationBar,
+            header: header, content: content, decorate: { $0 }
+        )
     }
 }
 
@@ -107,7 +227,7 @@ struct JarvisPageHeadline: View {
     private var text: Text {
         phrase.segments.reduce(Text("")) { partial, segment in
             partial + Text(segment.text)
-                .foregroundStyle(segment.isKey ? JarvisDesignTokens.primaryAccent : Color.primary)
+                .foregroundStyle(segment.isKey ? JarvisPalette.shared.primaryColor : Color.primary)
                 .fontWeight(segment.isKey ? .bold : .regular)
         }
     }
@@ -281,7 +401,7 @@ private struct JarvisDashboardSurface: ViewModifier {
     @Environment(\.jarvisTheme) private var theme
 
     func body(content: Content) -> some View {
-        content.background {
+        content.jarvisSwipeAwareBackground {
             JarvisDashboardCardFill(shape: RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
         }
     }
@@ -422,17 +542,25 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: theme.spacing.medium) {
-                headline
-                hero
-                sections
+        JarvisPageChromeScaffold(
+            header: {
+                if let title {
+                    JarvisPageHeader(title: title, language: language) { actions }
+                }
+            },
+            content: {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: theme.spacing.medium) {
+                        headline
+                        hero
+                        sections
+                    }
+                    .padding(.horizontal, theme.spacing.large)
+                    .padding(.top, title == nil ? theme.spacing.medium : 0)
+                    .padding(.bottom, theme.spacing.medium)
+                }
             }
-            .padding(.horizontal, theme.spacing.large)
-            .padding(.top, title == nil ? theme.spacing.medium : 0)
-            .padding(.bottom, theme.spacing.medium)
-        }
-        .jarvisPageChrome(title: title, language: language) { actions }
+        )
     }
 }
 
@@ -442,6 +570,7 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
 struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     let title: String
     let language: JarvisAppLanguage
+    let leading: AnyView?
     let scrollIdentifier: String?
     let actions: Actions
     let content: Content
@@ -450,6 +579,7 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     init(
         title: String,
         language: JarvisAppLanguage,
+        leading: AnyView? = nil,
         scrollIdentifier: String? = nil,
         refresh: (() async -> Void)? = nil,
         @ViewBuilder actions: () -> Actions,
@@ -457,6 +587,7 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     ) {
         self.title = title
         self.language = language
+        self.leading = leading
         self.scrollIdentifier = scrollIdentifier
         self.refresh = refresh
         self.actions = actions()
@@ -473,41 +604,20 @@ struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
     }
 
     var body: some View {
-        Group {
-            if let scrollIdentifier {
-                scrollView.accessibilityIdentifier(scrollIdentifier)
-            } else {
-                scrollView
+        JarvisPageChromeScaffold(
+            header: {
+                JarvisPageHeader(title: title, language: language, leading: leading) { actions }
+            },
+            content: {
+                Group {
+                    if let scrollIdentifier {
+                        scrollView.accessibilityIdentifier(scrollIdentifier)
+                    } else {
+                        scrollView
+                    }
+                }
             }
-        }
-        .jarvisPageChrome(title: title, language: language) { actions }
-    }
-}
-
-/// Shared native sheet presentation chrome. Detents remain an explicit choice at the caller so fit-to-content
-/// editors and full-screen readers keep their existing sizing; the material, grabber and selected detents do not drift.
-private struct JarvisSheetChrome: ViewModifier {
-    let detents: Set<PresentationDetent>
-    let dragIndicator: Visibility?
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if let dragIndicator {
-            content
-                .presentationDetents(detents)
-                .presentationDragIndicator(dragIndicator)
-                .presentationBackground { JarvisScreenBackground() }
-        } else {
-            content
-                .presentationDetents(detents)
-                .presentationBackground { JarvisScreenBackground() }
-        }
-    }
-}
-
-extension View {
-    /// Apply the app-owned sheet surface and native sizing controls at the sheet root.
-    func jarvisSheetChrome(detents: Set<PresentationDetent>, dragIndicator: Visibility? = nil) -> some View {
-        modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator))
+        )
     }
 }
 
@@ -601,11 +711,12 @@ private struct JarvisLoadingShimmer: ViewModifier {
 /// The existing row-group surface, split per row so a LazyVStack can bound the
 /// rendered/accessibility tree. This does not alter page header/footer chrome.
 private struct JarvisLazyRowSurface: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
     let first: Bool
     let last: Bool
 
     func body(content: Content) -> some View {
-        let radius = JarvisDesignTokens.surfaceRadius
+        let radius = theme.radius.surface
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: first ? radius : 0,
             bottomLeadingRadius: last ? radius : 0,
@@ -625,19 +736,20 @@ extension View {
 
 /// A disclosure inside an existing card shares its surface and spans the available touch width.
 struct JarvisDashboardDisclosure: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     let expanded: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            JarvisThemeHStack(spacing: .compact) {
                 Text(title)
                 JarvisIcon(expanded ? .chevronUp : .chevronDown).font(.caption2)
             }
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(JarvisDesignTokens.primaryAccent)
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .foregroundStyle(JarvisPalette.shared.primaryColor)
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .overlay(alignment: .top) { Divider().allowsHitTesting(false) }

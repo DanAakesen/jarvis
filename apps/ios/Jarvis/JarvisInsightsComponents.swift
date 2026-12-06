@@ -58,7 +58,7 @@ struct JarvisInsightsDisclosure<Content: View>: View {
             } label: {
                 Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             }
-            .tint(JarvisDesignTokens.primaryAccent)
+            .tint(JarvisPalette.shared.primaryColor)
         }
     }
 }
@@ -175,29 +175,29 @@ struct JarvisStateView: View {
     var fillsAvailableHeight = false
     var identifier: String
     var action: AnyView? = nil
+    var spacing: CGFloat = JarvisDesignTokens.healthRowSpacing
+    var contentPadding: CGFloat = JarvisDesignTokens.healthSectionSpacing
+    var titleFont: Font = .subheadline.weight(.medium)
+    var titleColor: Color? = nil
+    var systemImageFont: Font = .title2
+    var systemImageColor: Color? = nil
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+        VStack(spacing: spacing) {
             if isLoading {
                 JarvisLoadingView(title: loadingTitleInside ? title : nil, size: loadingSize)
                     .accessibilityHidden(!loadingTitleInside)
                 if !loadingTitleInside {
-                    Text(title)
-                        .font(.subheadline.weight(.medium))
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
+                    titleLabel
                 }
             } else {
                 if let systemImage {
                     JarvisIcon(systemName: systemImage)
-                        .font(.title2)
-                        .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                        .font(systemImageFont)
+                        .foregroundStyle(systemImageColor ?? JarvisPalette.shared.secondaryColor)
                         .accessibilityHidden(true)
                 }
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                titleLabel
             }
             if let detail {
                 Text(detail)
@@ -209,17 +209,33 @@ struct JarvisStateView: View {
             if let action { action }
         }
         .frame(maxWidth: .infinity, maxHeight: fillsAvailableHeight ? .infinity : nil)
-        .padding(JarvisDesignTokens.healthSectionSpacing)
+        .padding(contentPadding)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder private var titleLabel: some View {
+        if let titleColor {
+            Text(title)
+                .font(titleFont)
+                .foregroundStyle(titleColor)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text(title)
+                .font(titleFont)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
 /// A small status pill. Text always carries the meaning; the icon only supports it.
 struct JarvisInsightsBadge: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var systemImage: String?
-    var tint: Color = JarvisDesignTokens.secondaryAccent
+    var tint: Color = JarvisPalette.shared.secondaryColor
 
     var body: some View {
         HStack(spacing: 4) {
@@ -230,7 +246,7 @@ struct JarvisInsightsBadge: View {
         }
         .font(.caption.weight(.medium))
         .foregroundStyle(tint)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, theme.spacing.medium + theme.spacing.xxSmall)
         .jarvisPadding(.vertical, .listRowVertical)
         .background(tint.opacity(0.14), in: Capsule())
         .accessibilityElement(children: .combine)

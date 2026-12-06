@@ -6,6 +6,8 @@ import SwiftUI
 /// and the app is active, and stop otherwise.
 /// HIG: Disclosure controls, Segmented controls, Sheets, Loading, Notifications. API: Task, ScenePhase, ProgressView.
 struct JarvisProactiveArea: View {
+    private static let disclosureIndicatorHeight: CGFloat = 24
+
     let client: JarvisProactiveClient?
     let settingsClient: JarvisSettingsClient?
     let language: JarvisAppLanguage
@@ -34,6 +36,7 @@ struct JarvisProactiveArea: View {
     }
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var itemsLoaded = false
@@ -105,6 +108,14 @@ struct JarvisProactiveArea: View {
         .navigationDestination(isPresented: $showsXWatches) {
             JarvisXWatchView(client: settingsClient, language: language)
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .task {
+            let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-x-watches") {
+                showsXWatches = true
+            }
+        }
+        #endif
         .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) { await poll() }
         .task(id: tab) { await loadEarlierIfNeeded() }
         .task(id: pendingNotificationID) { await openNotification() }
@@ -259,11 +270,20 @@ struct JarvisProactiveArea: View {
                     }
                 }
             }
-            JarvisLabelledButton(title: "People and topics on X", systemImage: "at",
-                trailingSystemImage: "chevron.right", identifier: "proactive.xWatch.open",
-                isFullWidth: true, isLeading: true) {
+            JarvisRowButton(identifier: "proactive.xWatch.open", action: {
                 showsXWatches = true
+            }) {
+                JarvisThemeHStack(spacing: .medium) {
+                    JarvisIcon(.at).foregroundStyle(JarvisPalette.shared.primaryColor).accessibilityHidden(true)
+                    Text("People and topics on X").font(.headline)
+                    Spacer(minLength: 0)
+                    JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
+                        .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
+                }
+                .jarvisPadding(.horizontal, .large)
+                .jarvisPadding(.vertical, .listRowVertical)
             }
+            .jarvisDashboardSurface()
             JarvisProactiveInlineSettings(client: client, language: language, status: loadedStatus,
                 sourceLine: sourceLine, onSaved: { Task { await settingsSaved() } }) {
                 nextCheckCard(loadedStatus)
@@ -385,6 +405,13 @@ struct JarvisProactiveArea: View {
                 default: EmptyView()
                 }
             }
+            if let outreach = loaded?.background?.lastOutreach,
+               let date = JarvisInsightsDates.parse(outreach.at),
+               let label = outreachLabel(outreach) {
+                Text("Latest proactive outreach · \(label) · \(dateTime(date))")
+                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                    .accessibilityIdentifier("proactive.lastOutreach")
+            }
             if let reflection = loaded?.background?.lastReflection,
                let date = JarvisInsightsDates.parse(reflection.at) {
                 Text(String(format: text(reflection.profileChanged ? .lastReflectionChanged : .lastReflection), dateTime(date)))
@@ -399,7 +426,7 @@ struct JarvisProactiveArea: View {
             if let checkMessage {
                 Text(checkMessage == .started ? text(.proactiveCheckStarted) : text(.proactiveCheckFailed))
                     .font(.caption)
-                    .foregroundStyle(checkMessage == .started ? Color.secondary : Color.red)
+                    .foregroundStyle(checkMessage == .started ? Color.secondary : JarvisStatusRole.failure.color)
                     .accessibilityIdentifier("proactive.checkMessage")
             }
         }
@@ -515,9 +542,18 @@ struct JarvisProactiveArea: View {
 
     private func urgencySymbol(_ urgency: JarvisProactiveUrgency) -> (name: String, tint: Color) {
         switch urgency {
-        case .timeCritical: ("exclamationmark.circle.fill", JarvisDesignTokens.primaryAccent)
-        case .normal: ("circle", JarvisDesignTokens.secondaryAccent)
-        case .fyi: ("info.circle", JarvisDesignTokens.secondaryAccent)
+        case .timeCritical: ("exclamationmark.circle.fill", JarvisPalette.shared.primaryColor)
+        case .normal: ("circle", JarvisPalette.shared.secondaryColor)
+        case .fyi: ("info.circle", JarvisPalette.shared.secondaryColor)
+        }
+    }
+
+    private func outreachLabel(_ outreach: PiBrainStatus.OutreachStatus) -> String? {
+        switch outreach.outcome {
+        case "sent": "Sent an update"
+        case "quiet": "Chose silence"
+        case "held": "Delivery held. \(outreach.reason ?? "The update could not be sent.")"
+        default: nil
         }
     }
 
@@ -529,10 +565,10 @@ struct JarvisProactiveArea: View {
             Button {
                 toggle(item, actionable: actionable)
             } label: {
-                HStack(alignment: .top, spacing: 10) {
+                JarvisThemeHStack(alignment: .top, spacing: .listRowVertical) {
                     Image(systemName: symbol.name)
                         .foregroundStyle(symbol.tint)
-                        .frame(width: 24, height: 24)
+                        .frame(width: theme.spacing.xLarge, height: theme.spacing.xLarge)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(item.title)
@@ -551,7 +587,7 @@ struct JarvisProactiveArea: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))
-                        .frame(height: 24)
+                        .frame(height: Self.disclosureIndicatorHeight)
                         .accessibilityHidden(true)
                 }
                 .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
@@ -565,8 +601,8 @@ struct JarvisProactiveArea: View {
             .accessibilityIdentifier("proactive.item.\(item.id)")
             if isExpanded {
                 expanded(item, actionable: actionable)
-                    .padding(.leading, 34)
-                    .padding(.bottom, 10)
+                    .padding(.leading, theme.spacing.xLarge + theme.spacing.listRowVertical)
+                    .jarvisPadding(.bottom, .listRowVertical)
             }
         }
         .jarvisSwipeRow(trailing: actionable ? [
@@ -761,7 +797,7 @@ struct JarvisProactiveArea: View {
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                         }
-                        .padding(.vertical, 6)
+                        .jarvisPadding(.vertical, .compact)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityElement(children: .combine)
                     }

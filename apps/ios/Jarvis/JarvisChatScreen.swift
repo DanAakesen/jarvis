@@ -6,6 +6,20 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
+private enum JarvisChatScreenMetrics {
+    static let chatUserBubbleBorderOpacity: Double = 0.34
+    static let chatUserBubbleBorderWidth: CGFloat = 1
+    static let chatSheetCornerRadius: CGFloat = 28
+    static let chatGlassOpacity: CGFloat = 0.16
+    static let chatMessageAnimationDuration: Double = 0.18
+    static let chatBubbleVerticalInset: CGFloat = 4
+    static let chatComposerPhotoSize: CGFloat = 76
+    static let chatMessagePhotoSize: CGFloat = 220
+    static let chatVideoTileWidth: CGFloat = 156
+    static let chatVideoTileHeight: CGFloat = 208
+    static let chatPhotoCompressionQuality: CGFloat = 0.88
+}
+
 /// One area for approvals, background work and notifications.
 enum ActivitySheetKind: String, Identifiable {
     case activity
@@ -37,7 +51,7 @@ private struct JarvisChatComposerEditor<Content: View>: View {
 
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
@@ -249,11 +263,11 @@ struct JarvisChatScreen: View {
                     presentedSheet = nil
                 }
                     .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
-                    .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             case .runtimeTest:
                 JarvisRuntimeTestSheet(client: runtimeTestClient, appLanguage: appLanguage, fixtureMode: model.fixtureMode)
                     .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
-                    .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             case .camera:
                 // Always built, so the shutter and lens buttons exist even without a capture device.
                 JarvisChatCameraSheet(
@@ -268,7 +282,7 @@ struct JarvisChatScreen: View {
                     onCancel: cancelCameraPhoto
                 )
                 .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
-                .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -318,7 +332,7 @@ struct JarvisChatScreen: View {
                 accessibilityLabel: copy(.screenSharePickerLabel),
                 presentationToken: screenSharePickerToken
             )
-            .frame(width: 1, height: 1)
+            .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -332,7 +346,7 @@ struct JarvisChatScreen: View {
             if isScreenSharing { stopScreenSharing() }
         }
         .jarvisAnimation(
-            reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.chatMessageAnimationDuration),
+            reduceMotion ? nil : .easeOut(duration: JarvisChatScreenMetrics.chatMessageAnimationDuration),
             value: model.messages.count
         )
     }
@@ -406,7 +420,7 @@ struct JarvisChatScreen: View {
                             HStack {
                                 Text(error)
                                     .font(.footnote)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(JarvisStatusRole.failure.color)
                                 Spacer()
                                 JarvisLabelledButton(
                                     title: "Retry",
@@ -547,7 +561,7 @@ struct JarvisChatScreen: View {
                     ForEach(images, id: \.id) { attachment in
                         JarvisChatPhotoPreview(
                             name: attachment.name,
-                            size: JarvisDesignTokens.chatMessagePhotoSize,
+                            size: JarvisChatScreenMetrics.chatMessagePhotoSize,
                             language: appLanguage,
                             loadData: {
                                 if let preview = row.message.previewData[attachment.id] { return preview }
@@ -617,7 +631,7 @@ struct JarvisChatScreen: View {
     ) -> some View {
         let isUser = role == .dan
         let userBubbleShape = RoundedRectangle(
-            cornerRadius: JarvisDesignTokens.chatUserBubbleRadius,
+            cornerRadius: theme.radius.surface,
             style: .continuous
         )
         let content = VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
@@ -639,22 +653,17 @@ struct JarvisChatScreen: View {
                 content
                     .padding(JarvisDesignTokens.chatGlassInset)
                     .fixedSize(horizontal: false, vertical: true)
-                    .background {
-                        if reduceTransparency {
-                            userBubbleShape
-                                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                        }
-                    }
                     .jarvisGlassSurface(
-                        cornerRadius: JarvisDesignTokens.chatUserBubbleRadius,
-                        tint: JarvisDesignTokens.primaryAccent.opacity(JarvisDesignTokens.chatGlassOpacity)
+                        in: userBubbleShape,
+                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisChatScreenMetrics.chatGlassOpacity),
+                        hasAccentOutline: true
                     )
                     .overlay {
                         userBubbleShape.strokeBorder(
-                            JarvisDesignTokens.primaryAccent.opacity(
-                                JarvisDesignTokens.chatUserBubbleBorderOpacity
+                            JarvisPalette.shared.primaryColor.opacity(
+                                JarvisChatScreenMetrics.chatUserBubbleBorderOpacity
                             ),
-                            lineWidth: JarvisDesignTokens.chatUserBubbleBorderWidth
+                            lineWidth: JarvisChatScreenMetrics.chatUserBubbleBorderWidth
                         )
                     }
                     .accessibilityElement(children: .combine)
@@ -668,7 +677,7 @@ struct JarvisChatScreen: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-        .padding(.vertical, JarvisDesignTokens.chatBubbleVerticalInset)
+        .padding(.vertical, JarvisChatScreenMetrics.chatBubbleVerticalInset)
     }
 
     private func messageText(_ text: String, role: ConversationRole, messageID: String, onTap: (() -> Void)?) -> some View {
@@ -696,7 +705,7 @@ struct JarvisChatScreen: View {
             if let status = screenShareStatus {
                 Label(status.text, systemImage: status.symbol)
                     .font(.footnote)
-                    .foregroundStyle(status.isError ? Color.red : Color.secondary)
+                    .foregroundStyle(status.isError ? JarvisStatusRole.failure.color : Color.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
                     .accessibilityAddTraits(.updatesFrequently)
@@ -717,7 +726,7 @@ struct JarvisChatScreen: View {
                 HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
                     Text(feedback)
                         .font(.footnote)
-                        .foregroundStyle(model.actionError == nil ? Color.secondary : Color.red)
+                        .foregroundStyle(model.actionError == nil ? Color.secondary : JarvisStatusRole.failure.color)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
                     if model.actionError != nil && model.failedTurn != nil {
@@ -782,7 +791,7 @@ struct JarvisChatScreen: View {
                         if attachment.contentType.hasPrefix("image/") {
                             JarvisChatPhotoPreview(
                                 name: attachment.name,
-                                size: JarvisDesignTokens.chatComposerPhotoSize,
+                                size: JarvisChatScreenMetrics.chatComposerPhotoSize,
                                 language: appLanguage,
                                 localData: attachment.data
                             )
@@ -899,15 +908,15 @@ struct JarvisChatScreen: View {
                 VStack {
                     Spacer()
                     JarvisCameraControls(camera: cameraCapture, language: appLanguage, usesTorch: true)
-                        .padding(.bottom, 6)
+                        .jarvisPadding(.bottom, .compact)
                 }
                 .frame(maxWidth: .infinity)
             }
             .frame(
-                width: JarvisDesignTokens.chatVideoTileWidth,
-                height: JarvisDesignTokens.chatVideoTileHeight
+                width: JarvisChatScreenMetrics.chatVideoTileWidth,
+                height: JarvisChatScreenMetrics.chatVideoTileHeight
             )
-            .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.chatVideoTileRadius, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
             .padding(.trailing, JarvisDesignTokens.chatHorizontalInset)
             .padding(.top, JarvisDesignTokens.chatMessageSpacing)
             .accessibilityElement(children: .contain)
@@ -1255,7 +1264,7 @@ struct JarvisChatScreen: View {
             do {
                 guard let data = try await item.loadTransferable(type: Data.self),
                       let image = UIImage(data: data),
-                      let jpeg = image.jpegData(compressionQuality: JarvisDesignTokens.chatPhotoCompressionQuality) else {
+                      let jpeg = image.jpegData(compressionQuality: JarvisChatScreenMetrics.chatPhotoCompressionQuality) else {
                     model.actionError = "Jarvis could not read this photo."
                     return
                 }
@@ -1537,7 +1546,7 @@ private struct JarvisChatCameraSheet: View {
                 .accessibilityValue(model.magnificationTitle(option))
             }
         }
-        .padding(.bottom, 16)
+        .jarvisPadding(.bottom, .large)
     }
 
     @ViewBuilder

@@ -19,10 +19,8 @@ struct JarvisSidebarMenuButton: View {
 }
 
 enum JarvisDesignTokens {
-    static var primaryAccent: Color { JarvisPalette.shared.primaryColor }
-    static var primaryAccentForeground: Color { JarvisPalette.shared.onPrimaryColor }
-    static var secondaryAccent: Color { JarvisPalette.shared.secondaryColor }
-    static let controlInk = Color.primary.opacity(0.82)
+    static let hairlineThickness: CGFloat = 0.5
+    static let separatorThickness: CGFloat = 1
     static let pageBackground = adaptiveColor(
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
         dark: UIColor(red: 7.0 / 255, green: 9.0 / 255, blue: 15.0 / 255, alpha: 1)
@@ -32,8 +30,6 @@ enum JarvisDesignTokens {
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
         dark: UIColor(red: 2.0 / 255, green: 7.0 / 255, blue: 15.0 / 255, alpha: 1)
     )
-    static var ambientCool: Color { secondaryAccent }
-    static var ambientWarm: Color { primaryAccent }
     static let glassSolid = adaptiveColor(
         light: UIColor(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255, alpha: 1),
         dark: UIColor(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255, alpha: 1)
@@ -46,19 +42,12 @@ enum JarvisDesignTokens {
     static let rowSpacing: CGFloat = 12
     static let compactSpacing: CGFloat = 4
     static let iconLabelSpacing: CGFloat = 6
-    static let timelineMarkerTopInset: CGFloat = 7
     static let surfaceCornerRadius: CGFloat = 16
     static let listRowVerticalInset: CGFloat = 12
     static let emptyStateHeight: CGFloat = 180
     static let searchDebounceMilliseconds: Int64 = 250
     static let openedFeedbackMilliseconds: Int64 = 1_600
     static let filterAnimationDuration: Double = 0.18
-    static let chartHeight: CGFloat = 220
-    static let chartAreaOpacity: Double = 0.16
-    static let chartMinimumPointSpacing: CGFloat = 40
-    static let chartMaximumWidth: CGFloat = 1_200
-    static let timelineMarkerSize: CGFloat = 8
-    static var chartSeriesColors: [Color] { [primaryAccent, secondaryAccent, .green, .pink, .purple] }
     static let iconSize: CGFloat = 20
     static let sidebarWidthFraction: CGFloat = 0.74
     static let sidebarMaximumWidth: CGFloat = 320
@@ -68,49 +57,23 @@ enum JarvisDesignTokens {
     static let chatHorizontalInset: CGFloat = 16
     static let chatVerticalInset: CGFloat = 12
     static let chatMessageSpacing: CGFloat = 8
-    static let chatBubbleVerticalInset: CGFloat = 4
     static let chatMessageDetailSpacing: CGFloat = 6
     static let chatMessageMaximumWidth: CGFloat = 360
-    static let chatComposerPhotoSize: CGFloat = 76
-    static let photoRemoveDiameter: CGFloat = 20
-    static let photoRemoveGlyphSize: CGFloat = 10
-    static let chatMessagePhotoSize: CGFloat = 220
     /// The one corner radius for floating surfaces: Now bar, composer, bubbles, panels, tiles and sheets of glass.
     static let surfaceRadius: CGFloat = 24
-    static let chatBubbleRadius: CGFloat = surfaceRadius
-    static let chatUserBubbleRadius: CGFloat = surfaceRadius
-    static let chatUserBubbleBorderOpacity: Double = 0.34
-    static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerIconSize: CGFloat = 20
     static let chatComposerTextInset: CGFloat = 14
-    static let chatVideoTileWidth: CGFloat = 156
-    static let chatVideoTileHeight: CGFloat = 208
-    static let chatVideoTileRadius: CGFloat = surfaceRadius
-    /// How far the composer rim's pulse travels outwards before it fades.
-    static let rimRippleReach: CGFloat = 7
     static let chatMinimumTapTarget: CGFloat = 44
     /// The standard circular icon/menu diameter; photo removal keeps its smaller visible chrome.
     static let iconButtonDiameter: CGFloat = 48
     static let iconButtonGlyphSize: CGFloat = 20
-    static let chatSheetCornerRadius: CGFloat = 28
-    static let chatSheetRowSpacing: CGFloat = 16
     static let chatVisualPreviewMaxHeight: CGFloat = 280
     static let chatGlassInset: CGFloat = 12
-    static let chatGlassOpacity: CGFloat = 0.16
-    static let chatMessageAnimationDuration: Double = 0.18
     static let chatComposerMaximumLines = 5
-    static let chatPhotoCompressionQuality: CGFloat = 0.88
-    static let voiceOrbStrokeWidth: CGFloat = 1.5
     /// Floating glass buttons share the chat header button size everywhere.
     static let voiceControlDiameter: CGFloat = chatMinimumTapTarget
     static let voiceControlBottomInset: CGFloat = 24
-    static let voiceCameraTileCornerRadius: CGFloat = surfaceRadius
-    static let voiceCameraFrameInterval = VoiceScreenShareContract.frameInterval
-    static let voiceCameraMaximumFrameWidth = VoiceScreenShareContract.maximumFrameWidth
-    static let voiceCameraMaximumFrameHeight = VoiceScreenShareContract.maximumFrameHeight
-    static let voiceCameraMaximumFrameBytes = VoiceScreenShareContract.maximumFrameBytes
-    static let voiceCameraJPEGQuality = VoiceScreenShareContract.jpegQuality
     static let voiceVerticalSwipeDistance: CGFloat = 32
     /// The orb stepping back for generated content and returning: one eased, critically damped spring, never linear.
     /// It keeps its velocity when interrupted, and Reduce Motion replaces it with no animation.
@@ -130,54 +93,26 @@ enum JarvisDesignTokens {
         light: UIColor(red: 111.0 / 255, green: 79.0 / 255, blue: 214.0 / 255, alpha: 1),
         dark: UIColor(red: 182.0 / 255, green: 156.0 / 255, blue: 1, alpha: 1)
     )
-    /// Open task circles use the owner’s accent. The label also conveys the task state.
-    static var notesTaskRing: Color { primaryAccent }
     static let notesHighlight = Color(uiColor: .systemYellow).opacity(0.32)
     /// Tighter rows in forms and sheets, which open at half height.
     static let sheetRowMinimumHeight: CGFloat = 40
-    static let labelledHorizontalPadding: CGFloat = 16
-    static let labelledVerticalPadding: CGFloat = 10
-    static let periodSelectorHorizontalInset: CGFloat = 10
-    static let periodLensVerticalMargin: CGFloat = 6
-    static let periodLensMinimumHeight = controlMinimumHeight - 2 * periodLensVerticalMargin
     static let notesInlineSpacing: CGFloat = 4
     static let segmentedBarSpacing: CGFloat = 12
-    static let segmentedSelectionInset: CGFloat = 3
-    static let segmentedSelectionOpacity: Double = 0.08
-    static let selectionPressScaleX: CGFloat = 0.97
-    static let selectionPressScaleY: CGFloat = 0.94
-    static let selectionResponseDuration: TimeInterval = 0.28
-    static let selectionBounce: Double = 0.18
-    static let notesEmptyIconSize: CGFloat = 28
-    static let notesSearchSnippetLineLimit = 2
     static let settingsSectionSpacing = notesSectionSpacing
     static let settingsRowMinimumHeight = notesRowMinimumHeight
     static let settingsIconSize = notesIconSize
-    static var settingsAccent: Color { primaryAccent }
-    static let healthHorizontalInset: CGFloat = 16
     static let healthSectionSpacing: CGFloat = 16
     static let healthRowSpacing: CGFloat = 12
     static let healthControlHeight: CGFloat = 44
     static let healthChartHeight: CGFloat = 100
-    static let healthLegendDotSize: CGFloat = 8
-    static let healthDonutInnerRatio: CGFloat = 0.78
-    static let healthHeroRingSize: CGFloat = 96
-    static let healthBarRadius: CGFloat = 4
-    static let healthMenuSpacing: CGFloat = 6
-    static let healthChartLineWidth: CGFloat = 2
     static let healthTargetLineWidth: CGFloat = 1
     static let healthTargetLineDash: [CGFloat] = [4, 3]
-    static var healthAccent: Color { primaryAccent }
-    static var healthAccentSecondary: Color { secondaryAccent }
     static let factoryHorizontalInset: CGFloat = 16
     static let factorySectionSpacing: CGFloat = 12
     static let factoryControlHeight: CGFloat = 44
-    static let factoryIconSize: CGFloat = 18
     static let factoryRowSpacing: CGFloat = 8
-    static let factoryStateIconSize: CGFloat = 28
     static let factoryMultilineMinimumLines = 4
     static let factoryMultilineMaximumLines = 10
-    static let gateOrbSize: CGFloat = 250
     /// The board's light glass fill (`--g-fill-bar`): white in light, deep blue-grey in dark.
     static let dashboardCardTone = adaptiveColor(
         light: UIColor(red: 0.93, green: 0.95, blue: 0.97, alpha: 1),
@@ -187,13 +122,6 @@ enum JarvisDesignTokens {
         light: UIColor(white: 1, alpha: 0.44),
         dark: UIColor(red: 16.0 / 255, green: 22.0 / 255, blue: 30.0 / 255, alpha: 0.36)
     )
-    /// The accent glint at the end of the composer rim's sweep.
-    static var rimGlint: Color { primaryAccent }
-
-    // The cold-start opening screen is always dark, whatever the theme.
-    static var openingTrack: Color { JarvisPalette.shared.secondaryDarkColor.opacity(0.25) }
-    static var openingAccent: Color { JarvisPalette.shared.primaryDarkColor }
-
     private static func adaptiveColor(light: UIColor, dark: UIColor) -> Color {
         Color(uiColor: UIColor { traits in
             traits.userInterfaceStyle == .dark ? dark : light
@@ -364,12 +292,19 @@ struct JarvisForm<Content: View>: View {
 
 struct JarvisList<Head: View, Content: View>: View {
     private let customRowBackgrounds: Bool
+    private let scrollBackground: Visibility
     private let head: Head
     private let content: Content
 
     /// `head` is the page's headline and hero: the first row, with no glass behind it.
-    init(customRowBackgrounds: Bool = false, @ViewBuilder head: () -> Head, @ViewBuilder content: () -> Content) {
+    init(
+        customRowBackgrounds: Bool = false,
+        scrollBackground: Visibility = .hidden,
+        @ViewBuilder head: () -> Head,
+        @ViewBuilder content: () -> Content
+    ) {
         self.customRowBackgrounds = customRowBackgrounds
+        self.scrollBackground = scrollBackground
         self.head = head()
         self.content = content()
     }
@@ -386,13 +321,57 @@ struct JarvisList<Head: View, Content: View>: View {
                 content.listRowBackground(JarvisGlassRowBackground())
             }
         }
-        .scrollContentBackground(.hidden)
+        .scrollContentBackground(scrollBackground)
     }
 }
 
 extension JarvisList where Head == EmptyView {
-    init(customRowBackgrounds: Bool = false, @ViewBuilder content: () -> Content) {
-        self.init(customRowBackgrounds: customRowBackgrounds, head: { EmptyView() }, content: content)
+    init(
+        customRowBackgrounds: Bool = false,
+        scrollBackground: Visibility = .hidden,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            customRowBackgrounds: customRowBackgrounds,
+            scrollBackground: scrollBackground,
+            head: { EmptyView() },
+            content: content
+        )
+    }
+}
+
+/// Shared native sheet presentation chrome. Apply explicit sizing only for sheets that supply detents.
+private struct JarvisSheetChrome: ViewModifier {
+    let detents: Set<PresentationDetent>?
+    let dragIndicator: Visibility?
+
+    func body(content: Content) -> some View {
+        sized(content)
+            .presentationBackground { JarvisScreenBackground() }
+    }
+
+    @ViewBuilder private func sized(_ content: Content) -> some View {
+        if let detents, let dragIndicator {
+            content
+                .presentationDetents(detents)
+                .presentationDragIndicator(dragIndicator)
+        } else if let detents {
+            content.presentationDetents(detents)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// Apply the app-owned sheet surface with the system's default presentation sizing.
+    func jarvisSheetChrome() -> some View {
+        modifier(JarvisSheetChrome(detents: nil, dragIndicator: nil))
+    }
+
+    /// Apply the app-owned sheet surface and native sizing controls at the sheet root.
+    func jarvisSheetChrome(detents: Set<PresentationDetent>, dragIndicator: Visibility? = nil) -> some View {
+        modifier(JarvisSheetChrome(detents: detents, dragIndicator: dragIndicator))
     }
 }
 
@@ -421,6 +400,6 @@ extension View {
             }
             .toolbarBackground(transparentNavigationBar ? .hidden : .automatic, for: .navigationBar)
             .toolbarBackgroundVisibility(.hidden, for: .bottomBar)
-            .presentationBackground { JarvisScreenBackground() }
+            .jarvisSheetChrome()
     }
 }

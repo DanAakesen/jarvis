@@ -287,7 +287,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard CACurrentMediaTime() - lastCapturedAt >= JarvisDesignTokens.voiceCameraFrameInterval,
+        guard CACurrentMediaTime() - lastCapturedAt >= VoiceScreenShareContract.frameInterval,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
@@ -295,8 +295,8 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         let scale = min(
             1,
-            JarvisDesignTokens.voiceCameraMaximumFrameWidth / image.extent.width,
-            JarvisDesignTokens.voiceCameraMaximumFrameHeight / image.extent.height
+            VoiceScreenShareContract.maximumFrameWidth / image.extent.width,
+            VoiceScreenShareContract.maximumFrameHeight / image.extent.height
         )
         let scaledImage = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let jpeg = context.jpegRepresentation(
@@ -304,10 +304,10 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             colorSpace: CGColorSpaceCreateDeviceRGB(),
             options: [
                 CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String):
-                    JarvisDesignTokens.voiceCameraJPEGQuality
+                    VoiceScreenShareContract.jpegQuality
             ]
         ),
-              jpeg.count <= JarvisDesignTokens.voiceCameraMaximumFrameBytes else {
+              jpeg.count <= VoiceScreenShareContract.maximumFrameBytes else {
             return
         }
         lock.lock()

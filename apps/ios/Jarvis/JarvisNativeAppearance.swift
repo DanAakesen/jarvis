@@ -73,7 +73,9 @@ import UIKit
     }
 
     func edit(_ fields: [String: JarvisSettingsValue], base: JarvisSettingsResponse?) throws {
-        try JarvisSettingsLogic.validateSettingsPatch(.init(areas: ["appearance": fields]))
+        try JarvisSettingsLogic.validateSettingsPatch(
+            .init(areas: ["appearance": fields]), appearanceRegistry: state.configuration?.options["registry"]
+        )
         if state.server == nil, case .object(let values)? = base?.settings["appearance"] {
             state.receive(values)
         }
@@ -116,7 +118,9 @@ import UIKit
             }
             while !state.pending.isEmpty {
                 let submitted = state.pending
-                let saved = try await client.saveSettings(.init(areas: ["appearance": submitted]))
+                let saved = try await client.saveSettings(
+                    .init(areas: ["appearance": submitted]), appearanceRegistry: state.configuration?.options["registry"]
+                )
                 try Task.checkCancellation()
                 try accept(saved, acknowledging: submitted)
                 persist()

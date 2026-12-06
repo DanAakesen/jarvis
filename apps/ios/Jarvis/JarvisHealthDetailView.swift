@@ -65,7 +65,7 @@ struct JarvisHealthDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .environment(\.locale, language.locale)
-        .tint(JarvisDesignTokens.healthAccent)
+        .tint(JarvisPalette.shared.primaryColor)
         .task(id: "\(kind.contextID):\(retryVersion)") {
             await load()
         }
@@ -157,7 +157,7 @@ struct JarvisHealthDetailView: View {
                             x: .value(copy.text(.date), point.date),
                             y: .value(copy.text(.heartRate), point.value)
                         )
-                        .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
+                        .foregroundStyle(JarvisPalette.shared.secondaryColor)
                     }
                     .frame(height: JarvisDesignTokens.healthChartHeight)
                     .accessibilityLabel(copy.text(.heartRate))

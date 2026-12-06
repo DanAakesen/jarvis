@@ -228,6 +228,7 @@ jobs:
           # Recovery states: a save that finds a newer version, and a save that fails.
           capture conflict --screenshot-notes-state=reader --screenshot-notes-open-editor --screenshot-notes-edit-save --ui-test-notes-save-conflict
           capture save-failed --screenshot-notes-state=reader --screenshot-notes-open-editor --screenshot-notes-edit-save --ui-test-notes-save-failure
+          capture swipe-actions --screenshot-notes-swipe
           # Large text and light appearance on the busiest pages.
           xcrun simctl ui "$PHONE_ID" content_size accessibility-extra-large || true
           capture tasks-large-text --screenshot-notes-state=tasks
@@ -273,6 +274,10 @@ jobs:
           polish health --screenshot-health-fixture
           polish sleep --screenshot-health-fixture --screenshot-health-card=sleep
           polish nutrition --screenshot-health-fixture --screenshot-health-card=nutrition
+          X_WATCH=(--ui-test-navigation --screenshot-screen=proactive --screenshot-x-watches)
+          polish proactive-x-list "${X_WATCH[@]}"
+          polish proactive-x-interest "${X_WATCH[@]}" --screenshot-x-watch-editor
+          polish proactive-x-interest-expanded "${X_WATCH[@]}" --screenshot-x-watch-editor --screenshot-x-interest-expanded
           polish chat-keyboard --screenshot-chat-fixture --screenshot-chat-keyboard
           polish chat-blocks --screenshot-chat-fixture --ui-test-chat-blocks
           VOICE=(--screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=listening --screenshot-voice-panel)
@@ -282,7 +287,31 @@ jobs:
           polish voice-panel-fullscreen-light "${VOICE[@]}" --screenshot-voice-fullscreen
           polish notes-pinned-light "${NOTES[@]}" --screenshot-notes-state=pinned
           polish today-light --ui-test-navigation --ui-test-today
+
+          # Compare the same ten synthetic destinations at both Appearance extremes.
+          audit() {
+            local mode="$1" name="$2"; shift 2
+            xcrun simctl launch --terminate-running-process "$PHONE_ID" "$APP" \
+              --ui-test-navigation "--appearance-audit=$mode" "$@" || return 1
+            sleep 5
+            xcrun simctl io "$PHONE_ID" screenshot "$OUT/appearance-$mode-$name.png"
+          }
+          for mode in light-compact dark-spacious; do
+            xcrun simctl ui "$PHONE_ID" appearance "${mode%%-*}" || exit 1
+            audit "$mode" home --ui-test-today || exit 1
+            audit "$mode" chat --screenshot-chat-fixture || exit 1
+            audit "$mode" voice "${VOICE[@]}" || exit 1
+            audit "$mode" notes --screenshot-screen=notes --screenshot-notes-swipe || exit 1
+            audit "$mode" health --screenshot-screen=health --screenshot-health-fixture || exit 1
+            audit "$mode" factory --screenshot-screen=factory --screenshot-factory-fixture --screenshot-factory-state=board || exit 1
+            audit "$mode" usage --screenshot-screen=usage || exit 1
+            audit "$mode" status --screenshot-screen=status || exit 1
+            audit "$mode" proactive --screenshot-screen=proactive || exit 1
+            audit "$mode" settings --screenshot-settings-fixture --screenshot-surface-appearance || exit 1
+          done
           xcrun simctl ui "$PHONE_ID" appearance dark
+          audit dark-composer-radius composer-chat --screenshot-chat-fixture --ui-test-chat-bubble || exit 1
+          audit dark-composer-radius composer-home --ui-test-today || exit 1
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
       - name: Upload build logs
         if: always()

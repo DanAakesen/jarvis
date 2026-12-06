@@ -61,6 +61,23 @@ class DesignGuardTests(unittest.TestCase):
                 "apps/ios/Jarvis/Feature.swift: literalTextTone count 1 exceeds baseline 0"
             ])
 
+    def test_raw_status_colors_require_semantic_roles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                'Text("x").foregroundStyle(.red)\n'
+                'Text("y").foregroundStyle(isFailed ? Color.red : Color.secondary)\n'
+                'ProgressView(value: value).tint(.green)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawStatusColor"], 2)
+
+    def test_status_color_guard_is_zero_in_the_repository(self):
+        counts = guard.scan(guard.ROOT)
+        self.assertEqual(sum(rules.get("rawStatusColor", 0) for rules in counts.values()), 0)
+
     def test_sheet_and_state_recipes_block_new_private_implementations(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -91,6 +108,20 @@ class DesignGuardTests(unittest.TestCase):
             file.parent.mkdir(parents=True)
             file.write_text("ProgressView()\n", encoding="utf-8")
             self.assertEqual(guard.scan(root), {})
+
+    def test_native_list_and_form_belong_to_shared_recipes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            screens = root / "apps/ios/Jarvis"
+            screens.mkdir(parents=True)
+            (screens / "JarvisDesignSystem.swift").write_text("List {}\nForm {}", encoding="utf-8")
+            (screens / "Feature.swift").write_text(
+                "List\n{ Text(\"one\") }\nForm() {}\nJarvisList {}\nJarvisForm {}",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: nativeListForm count 2 exceeds baseline 0"
+            ])
 
     def test_seeded_haptic_call_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -141,6 +172,22 @@ class DesignGuardTests(unittest.TestCase):
             self.assertEqual(counts["numericPadding"], 1)
             self.assertEqual(counts["numericFrame"], 1)
             self.assertEqual(counts["numericCornerRadius"], 1)
+
+    def test_numeric_frame_includes_fixed_and_ideal_dimensions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                "Text(\"x\").frame(width: token, height: 44)\n"
+                "Text(\"x\").frame(width: 44, height: token)\n"
+                "Text(\"x\").frame(idealWidth: 180, maxWidth: .infinity)\n"
+                "Text(\"x\").frame(width: spec.width, height: spec.height)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.compare(guard.scan(root), {}), [
+                "apps/ios/Jarvis/Feature.swift: numericFrame count 3 exceeds baseline 0"
+            ])
 
     def test_annotated_exception_is_ignored(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -45,7 +45,7 @@ struct JarvisFactoryLiveActivityWidget: Widget {
                                 Capsule()
                                     .fill(stage.state == "complete" ? JarvisPalette.shared.secondaryColor :
                                           stage.state == "current" ? JarvisPalette.shared.primaryColor :
-                                          stage.state == "blocked" ? .red : .white.opacity(0.35))
+                                          stage.state == "blocked" ? JarvisStatusRole.failure.color : .white.opacity(0.35))
                                     .frame(width: 3, height: 3)
                             }
                         }
