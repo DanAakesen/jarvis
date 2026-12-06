@@ -37,7 +37,7 @@ const outreachReason=(reason:string|null|undefined)=>{
   if(outcome==="sent"&&!hold)return "Sent an update";
   if(outcome==="quiet"&&!hold)return "Chose silence";
   const reasons:Record<string,string>={missing_evidence:"The source evidence could not be verified.",source_policy:"The source, category or scope is turned off.",repeat:"This update was already sent.",message_limit:"The daily notification limit was reached.",invalid_message:"The message or delivery details were incomplete.",delivery_error:"Jarvis could not add the update to Chat."};
-  return outcome==="held"&&hold&&reasons[hold]?`Delivery held. ${reasons[hold]}`:undefined;
+  return outcome==="held"&&hold&&Object.hasOwn(reasons,hold)?`Delivery held. ${reasons[hold]}`:undefined;
 };
 
 type Run={id:string;startedAt:string;status:string;findingCount:number;reason?:string};
