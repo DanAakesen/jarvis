@@ -134,10 +134,6 @@ public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable {
         wasEdited = true
     }
 
-    public mutating func markEdited() {
-        wasEdited = true
-    }
-
     /// Rebase an edited draft on the provider's latest rule while retaining only fields the owner changed.
     public mutating func rebase(rules: [String], anchor: Date, calendar: Calendar) {
         let latest = Self(rules: rules, anchor: anchor, calendar: calendar)
@@ -188,39 +184,43 @@ public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable {
     }
 
     /// `nil` means leave provider recurrence untouched; an empty array explicitly clears a master rule.
-    public func payload(allDay: Bool, calendar: Calendar) -> [String]? {
-        guard wasEdited else { return nil }
+    public func payload(allDay: Bool, calendar: Calendar, convertingDateKind: Bool = false) -> [String]? {
+        let rewritesEnd = endEdited || (convertingDateKind && end == .onDate)
+        guard wasEdited || rewritesEnd else { return nil }
         guard choice != .never else { return [] }
         guard choice != .other else { return nil }
 
-        let originalRule = originalRules.first(where: { $0.uppercased().hasPrefix("RRULE:") })
-        var attributes = originalRule.map(Self.attributes) ?? [:]
-        if end != .other {
+        let ruleIndex = originalRules.firstIndex(where: { $0.uppercased().hasPrefix("RRULE:") })
+        var attributes = ruleIndex.map { Self.attributes(originalRules[$0]) } ?? [:]
+        if rewritesEnd, end != .other {
             attributes.removeValue(forKey: "COUNT")
             attributes.removeValue(forKey: "UNTIL")
+            if end == .onDate, let until {
+                attributes["UNTIL"] = Self.untilValue(until, allDay: allDay, calendar: calendar)
+            } else if end == .afterCount {
+                attributes["COUNT"] = String(count)
+            }
         }
         if choice != originalChoice {
-            for key in ["BYDAY", "BYMONTHDAY", "BYMONTH", "BYSETPOS", "BYWEEKNO", "BYYEARDAY"] {
+            for key in attributes.keys.filter({ $0.hasPrefix("BY") }) {
                 attributes.removeValue(forKey: key)
             }
         }
         attributes["FREQ"] = choice.rawValue.uppercased()
-        if interval == 1 { attributes.removeValue(forKey: "INTERVAL") }
-        else { attributes["INTERVAL"] = String(interval) }
+        if intervalEdited {
+            if interval == 1 { attributes.removeValue(forKey: "INTERVAL") }
+            else { attributes["INTERVAL"] = String(interval) }
+        }
         if choice == .weekly, weekdaysEdited {
             attributes["BYDAY"] = weekdays.map(Self.weekdayCode).joined(separator: ",")
-        }
-        if end == .onDate, let until {
-            attributes["UNTIL"] = Self.untilValue(until, allDay: allDay, calendar: calendar)
-        } else if end == .afterCount {
-            attributes["COUNT"] = String(count)
         }
         let order = ["FREQ", "INTERVAL", "BYDAY", "BYMONTHDAY", "BYMONTH", "COUNT", "UNTIL", "WKST"]
         let ordered = order.compactMap { key in attributes[key].map { "\(key)=\($0)" } }
         let extras = attributes.keys.filter { !order.contains($0) }.sorted().compactMap { key in attributes[key].map { "\(key)=\($0)" } }
         let updatedRule = "RRULE:" + (ordered + extras).joined(separator: ";")
-        var result = originalRules.filter { !$0.uppercased().hasPrefix("RRULE:") }
-        result.insert(updatedRule, at: 0)
+        var result = originalRules
+        if let ruleIndex { result[ruleIndex] = updatedRule }
+        else { result.insert(updatedRule, at: 0) }
         return result
     }
 

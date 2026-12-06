@@ -98,6 +98,8 @@ struct CalendarEventEditor: View {
     }
 
     private var active: CalendarEventDraft { scope == .series ? series : occurrence }
+    private var baseline: CalendarEventDraft? { scope == .series ? seriesBaseline : occurrenceBaseline }
+    private var createsEvent: Bool { scope == .event && occurrence.isNew }
     private var canChooseSeries: Bool { occurrence.recurringEventId != nil }
     private var seriesId: String? { occurrence.recurringEventId }
     private var isMasterSeries: Bool { active.recurringEventId == nil && active.recurrence?.isEmpty == false }
@@ -112,16 +114,14 @@ struct CalendarEventEditor: View {
         return value
     }
     private var activeRepeatRule: JarvisCalendarRecurrenceDraft? {
-        if active.isNew || editsSeries { repeatRule } else { nil }
+        editsSeries ? repeatRule : nil
     }
     private var hasChanges: Bool {
-        if active.isNew { return true }
-        let baseline = scope == .series ? seriesBaseline : occurrenceBaseline
+        if createsEvent { return true }
         return active != baseline || (editsSeries && repeatRule.wasEdited)
     }
     private var canSave: Bool {
-        let loaded = active.isNew || (scope == .series ? seriesLoaded : detailsLoaded)
-        return hasSource && loaded && (active.isNew || active.hasVersion) && conflict == nil && !hasStaleVersion && !isLoading && !isLoadingSeries && !isSaving &&
+        hasSource && detailsReady && conflict == nil && !hasStaleVersion && !isLoading && !isLoadingSeries && !isSaving &&
             active.valid(calendar: repeatCalendar, repeatRule: activeRepeatRule) && hasChanges
     }
     private var hasSource: Bool { if case .some = source { true } else { false } }
@@ -139,7 +139,7 @@ struct CalendarEventEditor: View {
                 } header: {
                     Text("Event")
                 }
-                .disabled(isSaving || isLoading || isLoadingSeries || (!active.isNew && !detailsReady))
+                .disabled(isSaving || isLoading || isLoadingSeries || !detailsReady)
 
                 if canChooseSeries {
                     Section {
@@ -164,9 +164,9 @@ struct CalendarEventEditor: View {
                         .textInputAutocapitalization(.sentences)
                         .accessibilityIdentifier("calendar.editor.description")
                 }
-                .disabled(isSaving || isLoading || isLoadingSeries || (!active.isNew && !detailsReady))
+                .disabled(isSaving || isLoading || isLoadingSeries || !detailsReady)
 
-                if active.isNew || editsSeries {
+                if editsSeries && (scope == .event || seriesLoaded) {
                     Section("Repeat") {
                         Picker("Repeat", selection: repeatChoiceBinding) {
                             Text("Never").tag(JarvisCalendarRecurrenceDraft.Choice.never)
@@ -218,7 +218,7 @@ struct CalendarEventEditor: View {
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
-                    .disabled(isSaving || isLoading || isLoadingSeries || (!active.isNew && !detailsReady))
+                    .disabled(isSaving || isLoading || isLoadingSeries || !detailsReady)
                 }
 
                 if isLoading || isLoadingSeries {
@@ -258,7 +258,7 @@ struct CalendarEventEditor: View {
                         }
                     }
                 }
-                if !active.isNew, payloadLoaded, !active.hasVersion {
+                if !createsEvent, payloadLoaded, !active.hasVersion {
                     Section {
                         Text("Google Calendar did not return a current version for this event. Reload before editing or deleting.")
                             .font(.footnote)
@@ -272,7 +272,7 @@ struct CalendarEventEditor: View {
                     }
                 }
 
-                if !active.isNew {
+                if !createsEvent, payloadLoaded {
                     Section {
                         JarvisLabelledButton(
                             title: deletesSeries ? "Delete entire series" : "Delete this event",
@@ -284,7 +284,7 @@ struct CalendarEventEditor: View {
                     }
                 }
             }
-            .navigationTitle(active.isNew ? "New event" : "Edit event")
+            .navigationTitle(createsEvent ? "New event" : "Edit event")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -317,7 +317,12 @@ struct CalendarEventEditor: View {
     }
 
     private var payloadLoaded: Bool { scope == .series ? seriesLoaded : detailsLoaded }
-    private var detailsReady: Bool { payloadLoaded && (active.isNew || active.hasVersion) }
+    private var detailsReady: Bool {
+        if scope == .series {
+            return seriesLoaded && !series.isNew && series.hasVersion && series.id == seriesId
+        }
+        return detailsLoaded && (createsEvent || occurrence.hasVersion)
+    }
     private var deletesSeries: Bool { scope == .series || isMasterSeries }
 
     private func binding(_ keyPath: WritableKeyPath<CalendarEventDraft, String>) -> Binding<String> {
@@ -349,7 +354,6 @@ struct CalendarEventEditor: View {
                     draft.end = draft.start.addingTimeInterval(3600)
                 }
             }
-            if editsSeries && repeatRule.end == .onDate { repeatRule.markEdited() }
         })
     }
 
@@ -426,8 +430,11 @@ struct CalendarEventEditor: View {
         isSaving = true
         defer { isSaving = false }
         let recurrence: [String]?
-        if active.isNew || editsSeries {
-            recurrence = repeatRule.payload(allDay: active.allDay, calendar: repeatCalendar)
+        if editsSeries {
+            recurrence = repeatRule.payload(
+                allDay: active.allDay, calendar: repeatCalendar,
+                convertingDateKind: baseline.map { $0.allDay != active.allDay } ?? false
+            )
         } else {
             recurrence = nil
         }
@@ -448,7 +455,7 @@ struct CalendarEventEditor: View {
     }
 
     @MainActor private func delete() async {
-        guard !active.isNew, detailsReady, !hasStaleVersion, let version = active.version, !version.isEmpty, let source else { return }
+        guard !createsEvent, detailsReady, !hasStaleVersion, let version = active.version, !version.isEmpty, let source else { return }
         isSaving = true
         defer { isSaving = false }
         do {
@@ -501,15 +508,20 @@ struct CalendarEventEditor: View {
     }
 
     private func keepMyChanges(using latest: CalendarEventDraft) {
+        guard let baseline else { useLatest(latest); return }
         let previousCalendar = repeatCalendar
         let previousUntil = repeatRule.until
         let preserveEditedEndDate = repeatRule.endEdited
-        var current = active
-        current.id = latest.id
-        current.version = latest.version
-        current.recurringEventId = latest.recurringEventId
-        current.recurrence = latest.recurrence
-        current.timeZone = latest.timeZone
+        let edited = active
+        var current = latest
+        if edited.title != baseline.title { current.title = edited.title }
+        if edited.location != baseline.location { current.location = edited.location }
+        if edited.description != baseline.description { current.description = edited.description }
+        if edited.start != baseline.start || edited.end != baseline.end || edited.allDay != baseline.allDay {
+            current.start = edited.start
+            current.end = edited.end
+            current.allDay = edited.allDay
+        }
         if scope == .series {
             series = current
             seriesBaseline = latest

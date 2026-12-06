@@ -56,7 +56,7 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
         guard response.statusCode == 200,
               response.body.count <= 256 * 1024,
               let payload = try? JSONDecoder().decode(EventResponse.self, from: response.body),
-              let entry = payload.event.entry(timeZone: payload.timeZone) else {
+              let entry = payload.event.entry(timeZone: payload.timeZone), entry.id == id else {
             throw JarvisTodayDataError.failed
         }
         return entry
