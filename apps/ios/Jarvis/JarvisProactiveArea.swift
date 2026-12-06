@@ -565,7 +565,9 @@ struct JarvisProactiveArea: View {
                 toggle(item, actionable: actionable)
             } label: {
                 JarvisThemeHStack(alignment: .top, spacing: .listRowVertical) {
-                    Image(systemName: symbol.name)
+                    JarvisIcon(systemName: symbol.name)
+                        .font(dynamicTypeSize.isAccessibilitySize ? .system(size: theme.spacing.xLarge) : .body)
+                        .imageScale(dynamicTypeSize.isAccessibilitySize ? .small : .medium)
                         .foregroundStyle(symbol.tint)
                         .frame(width: theme.spacing.xLarge, height: theme.spacing.xLarge)
                         .accessibilityHidden(true)
@@ -574,12 +576,12 @@ struct JarvisProactiveArea: View {
                             .font(.body)
                             .foregroundStyle(JarvisTextTone.primary.style)
                             .multilineTextAlignment(.leading)
-                            .lineLimit(isExpanded ? nil : 2)
+                            .lineLimit(isExpanded || dynamicTypeSize.isAccessibilitySize ? nil : 2)
                         Text(summary)
                             .font(.caption)
                             .foregroundStyle(JarvisTextTone.secondary.style)
                             .multilineTextAlignment(.leading)
-                            .lineLimit(2)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     }
                     Spacer(minLength: 8)
                     JarvisIcon(.chevronDown)
