@@ -60,6 +60,7 @@ export interface BrainOptions {
   readonly comms: BrainComms;
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext) => Promise<string[]>;
+  readonly readDigestLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
   readonly owner: string;
   readonly timeZone: string;
   readonly now: () => Date;
@@ -386,6 +387,13 @@ export function createBrain(options: BrainOptions) {
       return result(reservation.reason, claimed.length);
     }
     lastWakeAt = current.getTime();
+    const sections = await Promise.all([
+      wakeSources(settings, current, signal),
+      digest && settings.sources.notes && options.readDigestLooseEnds
+        ? bounded(options.readDigestLooseEnds(AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs)
+          .catch(() => ['Loose Ends context is unavailable.'])
+        : [],
+    ]);
     const outcome = await options.gateway.runBrain({
       runId,
       activationType,
@@ -394,7 +402,7 @@ export function createBrain(options: BrainOptions) {
       evidence: activationEvidence(survivors),
       body: formatWake({
         runId, activationType, activationSource,
-        now: current, timeZone: options.timeZone, events: survivors, sections: [...extra.sections, ...await wakeSources(settings, current, signal)],
+        now: current, timeZone: options.timeZone, events: survivors, sections: [...extra.sections, ...sections.flat()],
         brainInstructions: settings.brainInstructions,
         policyNote: policyNote(settings), budgetNote, feedback: await feedbackForWake(signal),
       }),

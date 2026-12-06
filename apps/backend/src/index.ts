@@ -216,7 +216,7 @@ import { registerProactive } from './proactive/composition.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
 import { createXSource } from './proactive/sources/x.js';
-import { readWakeSources } from './pi/brain/wake-sources.js';
+import { readDigestLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
@@ -1873,6 +1873,7 @@ try {
         brainHandle = createBrain({
           afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           readWakeSources: (context) => readWakeSources(piSources, context, vaultClient),
+          ...(config.inboxEnabled && inboxIndex ? { readDigestLooseEnds: signal => readDigestLooseEnds(inboxIndex, signal) } : {}),
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
         });

@@ -32,6 +32,7 @@ function setup(options: {
   start?: string; enabled?: boolean; decide?: Parameters<typeof scriptedGateway>[0]; failVault?: () => boolean; budgetDkk?: number; paused?: boolean;
   logger?: BrainOptions['logger'];
   readWakeSources?: BrainOptions['readWakeSources'];
+  readDigestLooseEnds?: BrainOptions['readDigestLooseEnds'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
@@ -50,6 +51,7 @@ function setup(options: {
     queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
+    ...(options.readDigestLooseEnds ? { readDigestLooseEnds: options.readDigestLooseEnds } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   const ready = (async () => {
@@ -74,7 +76,8 @@ const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00
 
 describe('the brain loop: exact mechanics around the model\'s decision', () => {
   it('coalesces Vault and GitHub changes into one digest and defers overflow to the next window', async () => {
-    const t = setup({ start: '2026-11-16T08:30:00Z' });
+    const looseEnds = vi.fn(async () => ['Open Loose Ends: verify the delivery plan.']);
+    const t = setup({ start: '2026-11-16T08:30:00Z', readDigestLooseEnds: looseEnds });
     await t.enqueue(vaultDigestChange({
       path: 'Projects/Example.md', kind: 'changed', blob: 'b'.repeat(40),
       triggerCommit: 'c'.repeat(40), jarvisMade: false, baseline: false,
@@ -90,6 +93,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes).toHaveLength(1);
     expect(t.gateway.wakes[0]?.body).toContain('source=digest');
     expect(t.gateway.wakes[0]?.body).toContain('Projects/Example.md');
+    expect(t.gateway.wakes[0]?.body).toContain('Open Loose Ends: verify the delivery plan.');
+    expect(looseEnds).toHaveBeenCalledTimes(1);
     expect(t.gateway.wakes[0]?.body).not.toContain('Already recorded');
     expect(t.pushes).toEqual([]);
     expect(await t.queue.lastDigest()).toEqual({ at: t.now(), outcome: 'digest chose silence' });
