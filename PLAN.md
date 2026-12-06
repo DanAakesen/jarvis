@@ -10,32 +10,25 @@
 | **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2011](https://github.com/DanAakesen/jarvis/issues/2011). |
 | **P2** | Polish and everything else. |
 
-The iOS design-system preparation in [#2181](https://github.com/DanAakesen/jarvis/issues/2181) has U0's guard,
-seeded tests, visible-component gallery inventory and baseline captures implemented locally. The baseline records 229
-`JarvisDesignTokens` and 17 `JarvisPageHeaderMetrics` expressions. U0 awaits exact-head CI and macOS app compilation.
-U1's pure-data theme vocabulary, SwiftUI adapter, profile resolver and baseline tests are implemented locally. Fifty-four
-dead token declarations are removed; 23 iPhone files use shared page/header metrics. U2 spacing roles now cover common
-padding and stack gaps across the app, with profile density consumed by migrated call sites and Home Screen widget
-insets/list rows. U3 profile radius and motion reach shared surface, control, loading and selection components; OS
-Reduce Motion takes precedence. U5 now has an App Group profile provider, WidgetKit/Watch profile relay and limited
-native consumer support: Watch cards/orb, Live Activity internals and widget density. The owner Appearance editor/root
-wiring is owned separately. U0 awaits exact-head CI and macOS app compilation. U4's full legacy inventory and golden
-comparison, broad remaining screen migration, and U6/U7 are not complete; keep unrelated settings hidden until their
-consumers are wired and device/leak checks are available.
+[#2181](https://github.com/DanAakesen/jarvis/issues/2181) adds the iOS style guard, theme spec, shared UI consumers
+and component gallery. The owner Appearance registry supplies Basic and Advanced fields. The iPhone app resolves
+native spacing, corners and motion, with the shared profile applied to supported Watch, widget and Live Activity
+surfaces. Simulator gallery fixtures exercise corner and density extremes, motion, light/dark, Reduce Transparency
+and accessibility text. U4's remaining legacy value comparison and U7's device leaks and cleanup stay open.
 
 These are priority ranks, not the historical phase IDs. Dan's daily core, in order: **1. Jarvis project** (issues, PRs, workers, releases), **2. Notes**, **3. Tasks**, **4. Workouts**, **5. Nutrition** when logging food (kcal logged and left today, protein still needed), **6. Banking** later (see F).
 
 | Delivery | State |
 | --- | --- |
 | Model routing | Verify the subscription image result, production role settings, and retirement of the superseded deployments after cutover. |
-| TestFlight **166** | Apple confirmed internal availability on 4 December for the signed iPhone build with the embedded Watch companion. Device acceptance remains open. [TestFlight build](https://github.com/DanAakesen/jarvis/actions/runs/47240359424) |
+| TestFlight **167** | Apple confirmed internal availability for the signed iPhone build with the embedded Watch companion. Device acceptance remains open. [Apple receipt](https://github.com/DanAakesen/jarvis/actions/runs/47564780872) |
 | Windows Factory progress | The signed ARM64 app was built and installed locally. The progress rail and linked evidence passed browser fixture checks. Signed-in acceptance remains open. [Factory release](https://github.com/DanAakesen/jarvis/pull/2176) |
 | Mobile | Dan approved Usage, iPhone Voice CC and inline task editing on build 150. The drawer swipe passed on the iPhone simulator. Earlier device checks cover Obsidian tables, themes, Watch complications, iPhone Voice Thinking and windows, and Directions. Watch Voice testing is parked. |
 | Production | The Factory release applied backend revision `0000796` from `70879e6`, passed deterministic readiness, and produced an accepted receipt before the reporting job timed out. Live model acceptance was skipped. [Deploy receipt](https://github.com/DanAakesen/jarvis/actions/runs/47237564895/artifacts/15791127638) |
 
 ### Next steps and blockers
 
-The proactive digest has owner-scoped reservations at 10:00, 14:00 and 20:00 Copenhagen and records each admitted result. Device acceptance includes a Vault edit, a calendar change, an X alert without duplicate outreach and a personal morning update. Confirm that Proactive shows the digest result and delivery holds.
+The proactive digest reuses a nearby scheduled wake or reserves one owner turn at 10:00, 14:00 or 20:00 Copenhagen. Its status records the latest review and delivery outcome. Device acceptance includes a Vault edit, a calendar change, an X alert without duplicate outreach and a personal morning update. Confirm that Proactive shows the digest result and delivery holds.
 
 Dan confirmed the iPhone transcript follows a CarPlay call live. The revised controls and inline visuals still need an in-car check.
 

@@ -15,7 +15,7 @@ Evidence labels: **Token** = a value read from code, with its file. **Decision**
 - **Glass defaults to a neutral tint.** On iPhone, Appearance sets the page, cards, controls, selection and input colors. Individual cards inherit the shared card color until overridden. Keep the orb visible through the material and use the solid fallback with Reduce Transparency.
 - **Show real state.** Every state is honest: working, empty, failed, offline. No invented numbers.
 - **Motion has a job.** It shows what Jarvis is doing, and it stops when nobody is watching.
-- On Proactive, put **My preferences** first for standing interests. Keep the short **Advanced: review routine** collapsed.
+- Keep standing interests in **About me** and keep the **Advanced: review routine** collapsed on Proactive.
 - **One source per look.** Change a shared token or component, never a screen.
 
 Windows uses charcoal chrome and restrained blue-grey glass. The widget and desktop share a gradient derived from the selected page colour and gradient setting. The open widget and desktop paint the same opaque backdrop so wallpaper cannot shift their colours. The collapsed widget keeps its translucency. Solid mode uses the page colour on both surfaces. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. The web/iOS values below remain their platform references.
