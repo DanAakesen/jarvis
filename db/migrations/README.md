@@ -172,3 +172,5 @@ Roll back the dependent backend before running it.
 `0116_factory_issue_workers.sql` stores an explicit Factory CLI, model and reasoning selection by repository and issue before its Jarvis label is applied. Existing issues use their ordinary worker defaults.
 
 `0118_factory_delivery_phases.sql` supports per-task chat and push receipts for delivery milestones.
+
+`0120_proactive_digest_windows.sql` adds a durable owner-scoped reservation for each proactive digest window.

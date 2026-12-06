@@ -26,7 +26,7 @@ export type PiBackgroundReservation =
   | { readonly allowed: true; readonly status: PiBackgroundSlotStatus }
   | {
     readonly allowed: false;
-    readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted';
+    readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted' | 'digest_reserved';
     readonly status: PiBackgroundSlotStatus;
   };
 
@@ -40,6 +40,7 @@ export interface PiBackgroundSlotService {
     readonly allowQuiet?: boolean;
     readonly policyRevision?: string;
     readonly worstCaseDkk?: number;
+    readonly digestWindow?: string;
   }): Promise<PiBackgroundReservation>;
 }
 
@@ -97,7 +98,7 @@ export function createPiBackgroundSlotService(options: {
             dayStart: copenhagenDayStart(sampledAt),
             quiet: isQuietHour(sampledAt),
             satisfiedSlot: input.activationType === 'event'
-              ? nextSlotAfter(sampledAt).key
+              ? input.digestWindow ? null : nextSlotAfter(sampledAt).key
               : input.satisfiedSlot ?? null,
           };
         },
@@ -108,6 +109,7 @@ export function createPiBackgroundSlotService(options: {
         fallbackAllowed: Math.min(DEFAULT_BACKGROUND_TURNS_PER_DAY, settings.backgroundTurnsPerDay),
         expectedPolicyRevision: policyRevision,
         worstCaseDkk: input.worstCaseDkk ?? 0,
+        ...(input.digestWindow ? { digestWindow: input.digestWindow } : {}),
       });
       if (!reservation.allowed) {
         return {

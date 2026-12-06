@@ -83,6 +83,7 @@ export interface PiBackgroundStatus {
     at: string; totalMs: number; inputTokens: number; cachedTokens: number; outputTokens: number;
     costDkk: number; outcome: string;
   };
+  lastDigest?: { at: string; outcome: string } | null;
   logPending: number;
   slots: {
     used: number; allowed: number; remaining: number; lastAt: string | null; nextAllowedAt: string | null; quiet: boolean;

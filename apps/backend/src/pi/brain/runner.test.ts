@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import { digestChange, nextDigestAt, vaultDigestChange } from '../../proactive/events/digest.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
 import type { ProactiveEventInput } from '../../proactive/events/types.js';
@@ -72,6 +73,40 @@ const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00
 });
 
 describe('the brain loop: exact mechanics around the model\'s decision', () => {
+  it('coalesces Vault and GitHub changes into one digest and defers overflow to the next window', async () => {
+    const t = setup({ start: '2026-11-16T08:30:00Z' });
+    await t.enqueue(vaultDigestChange({
+      path: 'Projects/Example.md', kind: 'changed', blob: 'b'.repeat(40),
+      triggerCommit: 'c'.repeat(40), jarvisMade: false, baseline: false,
+    }, t.now()));
+    await t.enqueue(vaultDigestChange({
+      path: 'Projects/Already recorded.md', kind: 'changed', blob: 'b'.repeat(40),
+      jarvisMade: true, baseline: false,
+    }, t.now()));
+    await t.enqueue(digestChange(event(42, 'github', t.now().toISOString()), t.now()));
+    expect((await t.tick()).outcome).toBe('empty');
+    t.clock.t = nextDigestAt(t.now());
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]?.body).toContain('source=digest');
+    expect(t.gateway.wakes[0]?.body).toContain('Projects/Example.md');
+    expect(t.gateway.wakes[0]?.body).not.toContain('Already recorded');
+    expect(t.pushes).toEqual([]);
+    expect(await t.queue.lastDigest()).toEqual({ at: t.now(), outcome: 'digest chose silence' });
+
+    const due = t.now();
+    const overflow = digestChange(event(43, 'github', due.toISOString()), due);
+    await t.enqueue({ ...overflow, notBeforeAt: due });
+    t.advance(MIN_WAKE_GAP_MS + 1);
+    expect((await t.tick()).outcome).toBe('digest_reserved');
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(await t.queue.nextDueAt()).toEqual(nextDigestAt(t.now()));
+
+    t.clock.t = nextDigestAt(t.now());
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes).toHaveLength(2);
+  });
+
   it('does nothing while the owner\'s test switch is off: no claim, no model call, no spend', async () => {
     const t = setup({ enabled: false });
     await t.enqueue(failedReminder);

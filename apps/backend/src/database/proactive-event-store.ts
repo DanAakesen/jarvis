@@ -3,6 +3,7 @@ import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import {
   normalizeEvent,
+  type DigestOutcome,
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
@@ -626,6 +627,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('budgetLimit', sql.Decimal(9, 4), effectiveProactiveBudget(settings.monthlyBudgetDkk))
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
+          .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
           .query<{
             allowed: boolean;
             reason: EventBatchReserveResult['reason'] | null;
@@ -670,6 +672,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             ELSE IF EXISTS (SELECT 1 FROM dbo.proactive_event_batches
                 WHERE owner_object_id = @owner AND id = @id)
               SET @reason = NULL;
+            ELSE IF @digestWindow IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.proactive_event_batches
+                WHERE owner_object_id = @owner AND digest_window = @digestWindow)
+              SET @reason = 'digest_reserved';
             ELSE IF @paused = 1
               SET @reason = 'paused';
             ELSE IF @quiet = 1 AND @allowQuiet = 0
@@ -685,10 +690,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             BEGIN
               INSERT dbo.proactive_event_batches (
                 id, owner_object_id, created_at, event_count, activation_type, satisfied_slot,
-                policy_revision, month_key, reserved_dkk
+                policy_revision, month_key, reserved_dkk, digest_window
               ) VALUES (
                 @id, @owner, @at, @count, @activationType, @satisfiedSlot,
-                @policyRevision, @monthKey, @worstCase
+                @policyRevision, @monthKey, @worstCase, @digestWindow
               );
               SET @used += 1;
               SET @lastAt = @at;
@@ -776,6 +781,18 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('source', sql.NVarChar(64), source)
         .query(`SELECT TOP (1) 1 AS found FROM dbo.proactive_events WHERE owner_object_id = @owner AND source = @source;`);
       return recordset.length > 0;
+    },
+
+    async lastDigest() {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .query<{ processed_at: Date | string; outcome: DigestOutcome }>(`SELECT TOP (1) processed_at, outcome
+          FROM dbo.proactive_events
+          WHERE owner_object_id = @owner AND processed_at IS NOT NULL AND batch_id IS NOT NULL
+            AND outcome IN (N'digest sent outreach', N'digest chose silence', N'digest outreach held')
+          ORDER BY processed_at DESC, id DESC;`);
+      const result = recordset[0];
+      return result ? { at: date(result.processed_at), outcome: result.outcome } : null;
     },
 
     async purge(olderThan) {

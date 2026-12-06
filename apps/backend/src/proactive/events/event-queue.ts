@@ -4,6 +4,10 @@ import {
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
 
+export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
+export type DigestOutcome = (typeof digestOutcomes)[number];
+export interface DigestDecision { readonly at: Date; readonly outcome: DigestOutcome }
+
 export interface EventSettlement {
   id: string;
   /** Free text: what happened to the event. Never a closed list. */
@@ -35,13 +39,14 @@ export interface EventBatchReserveInput {
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
   readonly worstCaseDkk: number;
+  readonly digestWindow?: string;
   /** Memory-store fallback; SQL reads the owner setting inside the reservation transaction. */
   readonly fallbackAllowed: number;
 }
 
 export interface EventBatchReserveResult {
   readonly allowed: boolean;
-  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted';
+  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted' | 'digest_reserved';
   readonly status: {
     readonly used: number;
     readonly allowed: number;
@@ -83,6 +88,7 @@ export interface EventQueueStore {
   }>;
   escalatedSince(source: string, since: Date): Promise<number>;
   hasSource(source: string): Promise<boolean>;
+  lastDigest(): Promise<DigestDecision | null>;
   purge(olderThan: Date): Promise<number>;
 }
 
@@ -175,6 +181,7 @@ export function createMemoryEventQueueStore(): EventQueueStore {
   const byKey = new Map<string, string>();
   const batches: EventBatchReservation[] = [];
   const batchIds = new Map<string, EventBatchReservation>();
+  const digestWindows = new Set<string>();
   const view = (row: MemoryRow): QueuedEvent => ({
     id: row.id, source: row.source, kind: row.kind, dedupeKey: row.dedupeKey, summary: row.summary,
     detail: structuredClone(row.detail), occurredAt: row.occurredAt, receivedAt: row.receivedAt, attempts: row.attempts,
@@ -326,6 +333,7 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         reason,
         status: { used, allowed: input.fallbackAllowed, last },
       });
+      if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
@@ -336,6 +344,7 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       } as const;
       batches.push(reservation);
       batchIds.set(input.batchId, reservation);
+      if (input.digestWindow) digestWindows.add(input.digestWindow);
       return {
         allowed: true,
         status: {
@@ -364,6 +373,14 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         row.processedAt !== null && row.processedAt >= since).length;
     },
     async hasSource(source) { return [...rows.values()].some((row) => row.source === source); },
+    async lastDigest() {
+      let last: DigestDecision | null = null;
+      for (const row of rows.values()) {
+        const outcome = digestOutcomes.find(value => value === row.outcome);
+        if (row.processedAt && outcome && (!last || row.processedAt > last.at)) last = { at: row.processedAt, outcome };
+      }
+      return last;
+    },
     async purge(olderThan) {
       let removed = 0;
       for (const [id, row] of rows) {

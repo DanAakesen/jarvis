@@ -104,10 +104,19 @@ export interface MemoryEmbeddingLogFields {
 }
 
 type VaultSyncSummary = { readonly added: number; readonly changed: number; readonly removed: number };
+interface VaultSyncOrigin { readonly commit: string; readonly jarvisPaths?: readonly string[] | undefined }
+export interface VaultIndexChange {
+  readonly path: string;
+  readonly kind: 'added' | 'changed' | 'removed';
+  readonly blob: string;
+  readonly triggerCommit?: string | undefined;
+  readonly jarvisMade: boolean;
+  readonly baseline: boolean;
+}
 
 export interface VaultModule extends BackendModule {
   synchronize(signal: AbortSignal): Promise<VaultSyncSummary>;
-  queueSynchronization(): Promise<VaultSyncSummary>;
+  queueSynchronization(origin?: VaultSyncOrigin): Promise<VaultSyncSummary>;
   syncStatus(): {
     readonly outcome: VaultIndexOutcome['outcome'];
     readonly latestAttemptAt: string | null;
@@ -872,6 +881,7 @@ export function createVaultModule(options: {
   readonly apiMemoryStore?: MemoryStore;
   readonly onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   readonly onTaskWrite?: () => void;
+  readonly onIndexChange?: (change: VaultIndexChange) => Promise<void>;
   readonly embedder?: MemoryEmbedder;
   readonly getEmbedder?: () => Promise<MemoryEmbedder | undefined>;
   readonly getEmbeddingModel?: () => Promise<string>;
@@ -892,6 +902,7 @@ export function createVaultModule(options: {
   const log = options.log ?? (() => {});
   let synchronization: Promise<VaultSyncSummary> | undefined;
   let queuedSynchronization: Promise<VaultSyncSummary> | undefined;
+  let queuedOrigin: VaultSyncOrigin | undefined;
   let indexStatus: 'pending' | 'ready' | 'failed' = 'pending';
   let appMissing = false;
   let lastVaultSyncAt: string | null = null;
@@ -1032,7 +1043,7 @@ export function createVaultModule(options: {
     return chunks;
   }
 
-  async function performSynchronization(signal: AbortSignal) {
+  async function performSynchronization(signal: AbortSignal, origin?: VaultSyncOrigin) {
     const embedder = await activeEmbedder();
     const embeddingModel = await activeEmbeddingModel(embedder);
     // Snapshot the index first so an old tree cannot retire a note newly indexed by a concurrent write.
@@ -1050,6 +1061,10 @@ export function createVaultModule(options: {
     let remainingBackfillEmbeddings = maxBackfillEmbeddingsPerSync;
     const titlesToBackfill: VaultIndexedFile[] = [];
     const touchedFolders = new Set<string>();
+    const jarvisPaths = new Set(origin?.jarvisPaths);
+    const record = (path: string, kind: VaultIndexChange['kind'], blob: string, jarvisMade: boolean) => options.onIndexChange?.({
+      path, kind, blob, triggerCommit: origin?.commit, jarvisMade, baseline: indexed.length === 0,
+    });
 
     for (const file of markdown) {
       const previous = oldByPath.get(file.path);
@@ -1065,8 +1080,15 @@ export function createVaultModule(options: {
         continue;
       }
       let note: VaultFile | null;
+      let jarvisMade = false;
       try {
-        note = await options.client.read(file.path, signal);
+        if (origin && jarvisPaths.has(file.path)) {
+          note = await options.client.read(file.path, signal, origin.commit);
+          jarvisMade = note?.sha === file.sha;
+          if (!jarvisMade) note = await options.client.read(file.path, signal);
+        } else {
+          note = await options.client.read(file.path, signal);
+        }
       } catch (error) {
         if (error instanceof VaultFileTooLargeError || (error instanceof Error &&
             (error.message === 'GitHub file content is not a bounded text note' ||
@@ -1087,6 +1109,7 @@ export function createVaultModule(options: {
       if (sameContent && sections.length > remainingBackfillEmbeddings) continue;
       if (sameContent) remainingBackfillEmbeddings -= sections.length;
       const chunks = await makeChunks(sections, signal, embedder, embeddingModel);
+      if (!sameContent) await record(note.path, previous ? 'changed' : 'added', note.sha, jarvisMade);
       await options.indexStore.replaceFile(note.path, note.sha, title, chunks, extractLinkTargets(note.content), signal);
       if (oldByPath.has(note.path)) changed += 1;
       else added += 1;
@@ -1094,6 +1117,10 @@ export function createVaultModule(options: {
     }
 
     const deleted = [...new Set(remove)];
+    for (const path of deleted) {
+      const previous = oldByPath.get(path);
+      if (previous) await record(path, 'removed', previous.blobSha, jarvisPaths.has(path));
+    }
     await options.indexStore.deleteFiles(deleted, signal);
     for (const path of deleted) {
       touchedFolders.add(safeFolder(path));
@@ -1160,11 +1187,11 @@ export function createVaultModule(options: {
     return titles;
   }
 
-  function synchronize(signal: AbortSignal) {
+  function synchronize(signal: AbortSignal, origin?: VaultSyncOrigin) {
     if (!synchronization) {
       latestSyncAttemptAt = new Date().toISOString();
       lastIndexOutcome = { outcome: 'pending', at: latestSyncAttemptAt };
-      synchronization = performSynchronization(signal)
+      synchronization = performSynchronization(signal, origin)
         .then(async ({ summary, directoryTree: nextDirectoryTree, titlesToBackfill, repairEmbeddings }) => {
           indexStatus = 'ready';
           appMissing = false;
@@ -1187,13 +1214,16 @@ export function createVaultModule(options: {
     return synchronization;
   }
 
-  function queueSynchronization() {
+  function queueSynchronization(origin?: VaultSyncOrigin) {
+    if (!synchronization) return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs), origin);
+    if (origin) queuedOrigin = origin;
     if (queuedSynchronization) return queuedSynchronization;
-    if (!synchronization) return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs));
     // The current tree may predate the push; give the follow-up its own deadline.
     const startNext = () => {
+      const next = queuedOrigin;
+      queuedOrigin = undefined;
       queuedSynchronization = undefined;
-      return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs));
+      return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs), next);
     };
     queuedSynchronization = synchronization.then(startNext, startNext);
     return queuedSynchronization;

@@ -121,8 +121,21 @@ export function createContextSources(dependencies: ContextDependencies): Proacti
       for (const row of metrics.items) {
         const key = String(row.metric_name); const values = grouped.get(key) ?? []; values.push(row); grouped.set(key, values);
       }
+      const onToday = (value: unknown) => {
+        const at = stamp(value);
+        return at !== null && dayKey(new Date(at)) === today;
+      };
+      const recordedWorkouts = workouts.items.filter(row => onToday(row.start_at)).map(row => ({
+        id: row.id, type: row.workout_type ?? row.activity_identifier, start: row.start_at,
+      }));
+      const manualWorkouts = manual.items.filter(row => onToday(row.startedAt)).map(row => ({
+        id: row.id, type: row.sessionType, start: row.startedAt,
+      }));
       return [fact('health', 'training:progress', trainingProgress(now, targets, workouts.items, manual.items, steps,
         !workouts.truncated && manual.items.length < 100 && !metrics.truncated), at),
+        ...((recordedWorkouts.length || manualWorkouts.length) ? [fact('health', `training:workouts:${today}`, {
+          recordedWorkouts, manualWorkouts,
+        }, at)] : []),
         fact('health', 'health:coverage', { sync, partial: metrics.truncated || sleep.truncated || workouts.truncated,
           note: 'Sync receipt is not permission or proof of complete data. No claims about absent activity or unlogged days.' }, at),
         ...[...grouped].slice(0, 16).map(([key, rows]) => fact('health', `metric:${key}`, metricTrend(rows), at)),

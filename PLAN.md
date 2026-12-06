@@ -33,6 +33,8 @@ These are priority ranks, not the historical phase IDs. Dan's daily core, in ord
 
 ### Next steps and blockers
 
+The proactive digest has owner-scoped reservations at 10:00, 14:00 and 20:00 Copenhagen and records each admitted result. Device acceptance includes a Vault edit, a calendar change, an X alert without duplicate outreach and a personal morning update. Confirm that Proactive shows the digest result and delivery holds.
+
 Dan confirmed the iPhone transcript follows a CarPlay call live. The revised controls and inline visuals still need an in-car check.
 
 | Feedback | Remaining verification |

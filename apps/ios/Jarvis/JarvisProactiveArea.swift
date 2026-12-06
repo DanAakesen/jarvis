@@ -376,6 +376,21 @@ struct JarvisProactiveArea: View {
                 }
                 .accessibilityHint(statusAvailabilityText)
             }
+            if let digest = loaded?.background?.lastDigest,
+               let date = JarvisInsightsDates.parse(digest.at) {
+                switch digest.outcome {
+                case "digest sent outreach":
+                    Text("Digest sent an update · \(dateTime(date))")
+                        .font(.caption).foregroundStyle(.secondary)
+                case "digest chose silence":
+                    Text("Digest reviewed changes and stayed quiet · \(dateTime(date))")
+                        .font(.caption).foregroundStyle(.secondary)
+                case "digest outreach held":
+                    Text("Digest reviewed changes. Delivery was held · \(dateTime(date))")
+                        .font(.caption).foregroundStyle(.secondary)
+                default: EmptyView()
+                }
+            }
             if let loaded, case .quietHours = JarvisProactiveLogic.statusLine(loaded) {
                 JarvisInsightsBadge(title: text(.proactiveQuietBanner), systemImage: "moon.zzz")
                     .accessibilityIdentifier("proactive.quiet")

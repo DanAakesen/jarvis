@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
 } from '../../proactive/budget.js';
+import { digestWindow, nextDigestAt } from '../../proactive/events/digest.js';
 import type { EventQueueStore } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
-import { eventSourceSwitches, contextOnlyReason, type QueuedEvent } from '../../proactive/events/types.js';
+import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
   isQuietHour, latestSlotAtOrBefore, localSlotInstant, monthKey, nextCopenhagenDayStart, nextSlotAfter,
@@ -290,6 +291,8 @@ export function createBrain(options: BrainOptions) {
     const claimed = queueDue ? await queue.claim(current, MAX_WAKE_EVENTS, LEASE_MS) : [];
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
+    const heldDigestIds: string[] = [];
+    const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of claimed) {
       const maxAge = event.source === 'timer' ? timerMaxAgeMs : defaultMaxAgeMs;
@@ -302,7 +305,13 @@ export function createBrain(options: BrainOptions) {
       else if (current.getTime() - event.occurredAt.getTime() > maxAge) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
+      else if (isDigestChange(event) && !currentDigestWindow) heldDigestIds.push(event.id);
       else survivors.push(event);
+    }
+    if (heldDigestIds.length > 0) {
+      const retryAt = nextDigestAt(current);
+      await queue.retryLater(heldDigestIds, retryAt);
+      wake(retryAt);
     }
     // A timer review alone is not worth waking at night; the evening or morning one covers it.
     const timerOnly = survivors.length > 0 && survivors.every((event) => event.source === 'timer');
@@ -338,25 +347,36 @@ export function createBrain(options: BrainOptions) {
     }
     const runId = (options.newRunId ?? randomUUID)();
     const sourceNames = [...new Set(survivors.map(({ source }) => source))];
+    const digest = currentDigestWindow && survivors.some(isDigestChange) ? currentDigestWindow : null;
+    const digestOnly = digest !== null && survivors.every(isDigestChange) && !extraNow;
     const activationType = sourceNames.length > 0 && sourceNames.every((source) => source === 'timer')
       ? 'scheduled' as const
       : 'event' as const;
-    const activationSource = sourceNames.length === 1
+    const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const slotKey = activationType === 'event' ? nextSlotAfter(current).key : null;
+    const slotKey = activationType === 'event' && !digest ? nextSlotAfter(current).key : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
       eventCount: survivors.length,
       activationType,
       satisfiedSlot: slotKey,
-      allowQuiet: activationType === 'event',
+      allowQuiet: activationType === 'event' && !digestOnly,
+      ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
     });
     if (!reservation.allowed) {
+      if (reservation.reason === 'digest_reserved') {
+        const nextDigest = nextDigestAt(current);
+        await queue.retryLater(survivors.filter(isDigestChange).map(({ id }) => id), nextDigest);
+        const immediate = survivors.filter(event => !isDigestChange(event)).map(({ id }) => id);
+        await queue.retryLater(immediate, current);
+        wake(immediate.length > 0 || extraNow ? current : nextDigest);
+        return result('digest_reserved', claimed.length);
+      }
       const retryAt = reservation.status.nextAllowedAt
         ? new Date(reservation.status.nextAllowedAt)
         : new Date(current.getTime() + HOUR_MS);
@@ -387,7 +407,12 @@ export function createBrain(options: BrainOptions) {
     await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
-      await queue.settle(survivors.map(({ id }) => ({ id, outcome: `brain wake ${runId.slice(0, 8)}`, batchId: runId })), at);
+      const attemptedOutreach = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
+      const digestResult = outcome.run.sent.length ? 'digest sent outreach'
+        : attemptedOutreach ? 'digest outreach held' : 'digest chose silence';
+      await queue.settle(survivors.map(event => ({
+        id: event.id, outcome: isDigestChange(event) ? digestResult : `brain wake ${runId.slice(0, 8)}`, batchId: runId,
+      })), at);
     } else {
       const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
       const retryAt = new Date(at.getTime() + attempts * 5 * 60_000);
@@ -594,6 +619,7 @@ export function createBrain(options: BrainOptions) {
     get pendingLogs() { return pendingLogs.length; },
     /** The last pass that read the queue since this backend started, or null. */
     get lastTick(): BrainTickRecord | null { return lastTick; },
+    lastDigest: () => queue.lastDigest(),
     /** When the brain looks again, or null when nothing is scheduled. */
     get nextDueAt(): Date | null { return nextWorkAt; },
   };

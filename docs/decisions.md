@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-06 · Collect changed facts for PI digests
+
+A digest collects exact Vault, task, GitHub, workout and nutrition changes in the existing SQL event queue. One reservation per local digest window shares the existing Background PI limits. Exact reminders, calendar, mail and direct X delivery keep their own routing. This supersedes the November 26 GitHub and November 27 background-context decisions for these digest sources.
+
 ### 2026-12-06 · Automatically detect dictation language
 
 Use [MAI-Transcribe-2.5](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe) on the shared iPhone and Watch transcription path in Sweden Central. The backend sends no locale or language candidates. One recording produces one editable draft update. The existing managed identity authenticates to Azure Speech.

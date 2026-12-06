@@ -11,6 +11,7 @@ type Preferences = {
 type Status = {
   paused:boolean; quietNow:boolean; nextSlotAt:string|null;
   budget:{estimatedSpendDkk:number;monthlyLimitDkk:number};
+  background?: {lastDigest?: {at:string;outcome:string}|null}|null;
 };
 const switches=(names:string)=>names.split(" ").map(id=>({id,enabled:true}));
 let sample:Preferences={
@@ -76,6 +77,10 @@ export function ProactiveSettings({account}:{account:string|null}) {
   };
   if(!base||remote.loading)return <p role="status">{remote.error??"Loading proactive settings…"} {remote.error&&<Button onClick={refresh}>Retry</Button>}</p>;
   const values={...base,...changes}, live=status.data;
+  const digest=live?.background?.lastDigest;
+  const digestLabel=digest?.outcome==="digest sent outreach"?"Sent an update"
+    :digest?.outcome==="digest chose silence"?"Reviewed changes and stayed quiet"
+    :digest?.outcome==="digest outreach held"?"Reviewed changes. Delivery was held":null;
   const change=(patch:Partial<Preferences>)=>setChanges(previous=>({...previous,...patch}));
   const dirty=Object.keys(changes).length>0;
   async function save(event:FormEvent){
@@ -105,6 +110,7 @@ export function ProactiveSettings({account}:{account:string|null}) {
     {live&&<section className="insight-card">
       <div className="insight-pair"><strong>{live.paused?"Paused":live.quietNow?"Quiet hours":"Active"}</strong>
         {live.nextSlotAt&&<span>Next check · {new Date(live.nextSlotAt).toLocaleString()}</span>}</div>
+      {digest&&digestLabel&&<div className="insight-pair"><span>Last digest</span><span>{digestLabel} · {new Date(digest.at).toLocaleString()}</span></div>}
       <div className="insight-pair"><span>Estimated this month</span><span>{live.budget.estimatedSpendDkk.toFixed(2)} / {live.budget.monthlyLimitDkk} DKK</span></div>
     </section>}
     <RecentChecks account={account} paused={base.paused}/>

@@ -92,6 +92,7 @@ import { createGitHubReleaseGraphReader } from './github/release-graph.js';
 import { createChecksLoop } from './github/checks-loop.js';
 import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
+import { digestChange, vaultDigestChange } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
 import { createGitHubIssueClient } from './github/issues.js';
@@ -697,6 +698,10 @@ try {
       client: vaultClient,
       indexStore: vaultIndexStore,
       onTaskWrite: () => triggerTaskReminderPlanning(),
+      onIndexChange: async change => {
+        if (!proactiveEventSink || change.path.startsWith('PI/')) return;
+        await proactiveEventSink.enqueue(vaultDigestChange(change, new Date()));
+      },
       memoryStore,
       apiMemoryStore: memoryStore,
       ...(notesPreferencesStore ? { onPreferenceChange: operation => notesPreferencesStore.reconcile(config.auth.ownerObjectId, operation) } : {}),
@@ -1115,7 +1120,7 @@ try {
       }
       if (isVaultDefaultBranchPush(mapping)) {
         if (vaultModule) {
-          void vaultModule.queueSynchronization().catch(() => {
+          void vaultModule.queueSynchronization({ commit: mapping.sha, jarvisPaths: mapping.jarvisPaths }).catch(() => {
             logger.warn({
               msg: 'vault.index', outcome: 'error', added: 0, changed: 0, removed: 0,
             }, 'vault.index');
@@ -1131,8 +1136,14 @@ try {
       await app.reconcileFactoryDelivery(mapping);
       await checksLoop?.handleMapping(mapping);
       await projectPolicyEvaluator?.handle(mapping);
-      const event = githubEvent(mapping, new Date());
-      if (event) enqueueProactiveEvent(event);
+      const now = new Date();
+      const event = githubEvent(mapping, now);
+      if (event && (mapping.kind !== 'workflow_run' || mapping.conclusion !== 'success' || mapping.deploymentWorkflow === true)) {
+        const own = [event.detail?.actor, event.detail?.commenter].includes('jarvis-software-factory[bot]');
+        enqueueProactiveEvent(digestChange({
+          ...event, detail: { ...event.detail, jarvisMade: own }, baseline: own,
+        }, now));
+      }
     },
   });
   const phoneStatusModule = createPhoneStatusModule({
@@ -1780,7 +1791,15 @@ try {
       getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
       receive: async (postId, watchIds, receivedAt, notice) => {
         await posts.receive(postId, watchIds, receivedAt, notice);
-        if (notice) delivery.wake();
+        if (notice) {
+          delivery.wake();
+          // The direct watchlist delivery owns outreach for this post; keep the observation without a second wake.
+          enqueueProactiveEvent(digestChange({
+            source: 'x', kind: 'observation.changed', dedupeKey: `x:post:${postId}`,
+            summary: notice.title, detail: { ref: `https://x.com/i/web/status/${postId}`, directDelivery: true },
+            baseline: true, occurredAt: receivedAt,
+          }, receivedAt));
+        }
       },
       token: async signal => {
         const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
