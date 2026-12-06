@@ -7,6 +7,11 @@ import UniformTypeIdentifiers
 import UIKit
 
 private enum JarvisChatScreenMetrics {
+    static let chatUserBubbleBorderOpacity: Double = 0.34
+    static let chatUserBubbleBorderWidth: CGFloat = 1
+    static let chatSheetCornerRadius: CGFloat = 28
+    static let chatGlassOpacity: CGFloat = 0.16
+    static let chatMessageAnimationDuration: Double = 0.18
     static let chatBubbleVerticalInset: CGFloat = 4
     static let chatComposerPhotoSize: CGFloat = 76
     static let chatMessagePhotoSize: CGFloat = 220
@@ -259,11 +264,11 @@ struct JarvisChatScreen: View {
                     presentedSheet = nil
                 }
                     .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
-                    .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             case .runtimeTest:
                 JarvisRuntimeTestSheet(client: runtimeTestClient, appLanguage: appLanguage, fixtureMode: model.fixtureMode)
                     .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
-                    .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             case .camera:
                 // Always built, so the shutter and lens buttons exist even without a capture device.
                 JarvisChatCameraSheet(
@@ -278,7 +283,7 @@ struct JarvisChatScreen: View {
                     onCancel: cancelCameraPhoto
                 )
                 .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
-                .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -342,7 +347,7 @@ struct JarvisChatScreen: View {
             if isScreenSharing { stopScreenSharing() }
         }
         .jarvisAnimation(
-            reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.chatMessageAnimationDuration),
+            reduceMotion ? nil : .easeOut(duration: JarvisChatScreenMetrics.chatMessageAnimationDuration),
             value: model.messages.count
         )
     }
@@ -657,14 +662,14 @@ struct JarvisChatScreen: View {
                     }
                     .jarvisGlassSurface(
                         in: userBubbleShape,
-                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisDesignTokens.chatGlassOpacity)
+                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisChatScreenMetrics.chatGlassOpacity)
                     )
                     .overlay {
                         userBubbleShape.strokeBorder(
                             JarvisPalette.shared.primaryColor.opacity(
-                                JarvisDesignTokens.chatUserBubbleBorderOpacity
+                                JarvisChatScreenMetrics.chatUserBubbleBorderOpacity
                             ),
-                            lineWidth: JarvisDesignTokens.chatUserBubbleBorderWidth
+                            lineWidth: JarvisChatScreenMetrics.chatUserBubbleBorderWidth
                         )
                     }
                     .accessibilityElement(children: .combine)

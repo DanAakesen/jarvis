@@ -1,6 +1,27 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisControlMetrics {
+    static let controlInk = Color.primary.opacity(0.82)
+    static let photoRemoveDiameter: CGFloat = 20
+    static let photoRemoveGlyphSize: CGFloat = 10
+    /// How far the composer rim's pulse travels outwards before it fades.
+    static let rimRippleReach: CGFloat = 7
+    static let voiceOrbStrokeWidth: CGFloat = 1.5
+    static let labelledHorizontalPadding: CGFloat = 16
+    static let labelledVerticalPadding: CGFloat = 10
+    static let periodSelectorHorizontalInset: CGFloat = 10
+    static let periodLensVerticalMargin: CGFloat = 6
+    static let periodLensMinimumHeight = JarvisDesignTokens.controlMinimumHeight - 2 * periodLensVerticalMargin
+    static let segmentedSelectionInset: CGFloat = 3
+    static let segmentedSelectionOpacity: Double = 0.08
+    static let selectionPressScaleX: CGFloat = 0.97
+    static let selectionPressScaleY: CGFloat = 0.94
+    static let selectionResponseDuration: TimeInterval = 0.28
+    static let selectionBounce: Double = 0.18
+    static let gateOrbSize: CGFloat = 250
+}
+
 enum JarvisSpacingRole {
     case xxSmall, xSmall, compact, small, medium, large, xLarge, xxLarge, xxxLarge, listRowVertical
 
@@ -265,7 +286,7 @@ struct JarvisRim: ViewModifier {
         let period = state == .thinking ? 2.4 : 3.6
         let phase = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
         return shape
-            .inset(by: -JarvisDesignTokens.rimRippleReach * phase)
+            .inset(by: -JarvisControlMetrics.rimRippleReach * phase)
             .stroke(JarvisPalette.shared.primaryColor, lineWidth: 1)
             .opacity((1 - phase) * 0.3 * state.opacity)
     }
@@ -369,10 +390,10 @@ struct JarvisIconButton: View {
         Button(action: action) {
             if isCompact {
                 JarvisIcon(systemName: systemImage ?? JarvisIconName.xmark.rawValue)
-                    .font(.system(size: JarvisDesignTokens.photoRemoveGlyphSize, weight: .regular))
-                    .foregroundStyle(tint ?? JarvisDesignTokens.controlInk)
+                    .font(.system(size: JarvisControlMetrics.photoRemoveGlyphSize, weight: .regular))
+                    .foregroundStyle(tint ?? JarvisControlMetrics.controlInk)
                     .opacity(isDisabled ? 0.4 : 1)
-                    .frame(width: JarvisDesignTokens.photoRemoveDiameter, height: JarvisDesignTokens.photoRemoveDiameter)
+                    .frame(width: JarvisControlMetrics.photoRemoveDiameter, height: JarvisControlMetrics.photoRemoveDiameter)
                     .jarvisGlassCircle()
                     .padding(theme.spacing.xxSmall)
                     .frame(
@@ -499,7 +520,7 @@ private struct JarvisLabelledContent: View {
 
     private var tint: Color {
         if isDestructive { return .red }
-        return isEmphasised ? JarvisPalette.shared.primaryColor : JarvisDesignTokens.controlInk
+        return isEmphasised ? JarvisPalette.shared.primaryColor : JarvisControlMetrics.controlInk
     }
 
     var body: some View {
@@ -527,8 +548,8 @@ private struct JarvisLabelledContent: View {
             }
         }
         .foregroundStyle(tint.opacity(isDisabled ? 0.4 : 1))
-        .padding(.horizontal, isCompact ? 10 : JarvisDesignTokens.labelledHorizontalPadding)
-        .padding(.vertical, isCompact ? 4 : JarvisDesignTokens.labelledVerticalPadding)
+        .padding(.horizontal, isCompact ? 10 : JarvisControlMetrics.labelledHorizontalPadding)
+        .padding(.vertical, isCompact ? 4 : JarvisControlMetrics.labelledVerticalPadding)
         .frame(
             maxWidth: isFullWidth ? .infinity : nil,
             minHeight: isCompact ? 28 : JarvisDesignTokens.chatMinimumTapTarget,
@@ -631,8 +652,8 @@ struct JarvisContentTileButton<Content: View>: View {
         Button(action: action) {
             content()
                 .frame(width: width, alignment: .leading)
-                .padding(JarvisDesignTokens.labelledHorizontalPadding)
-                .jarvisGlassSurface(cornerRadius: theme.radius.surface)
+                .padding(theme.spacing.large)
+                .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
                 .foregroundStyle(JarvisTextTone.primary.style)
         }
         .buttonStyle(.plain)
@@ -683,7 +704,7 @@ struct JarvisTileButton: View {
             .contentShape(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
         }
         .buttonStyle(.plain)
-        .jarvisGlassSurface(cornerRadius: theme.radius.surface)
+        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface)
         .accessibilityLabel(subtitle.map { "\(title). \($0)" } ?? title)
         .accessibilityIdentifier(identifier)
     }
@@ -705,14 +726,14 @@ private struct JarvisSelectionPressStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let duration = isEnabled
-            ? theme.motion.duration(JarvisDesignTokens.selectionResponseDuration, reduceMotion: reduceMotion)
+            ? theme.motion.duration(JarvisControlMetrics.selectionResponseDuration, reduceMotion: reduceMotion)
             : nil
-        let animation: Animation? = isEnabled ? .spring(duration: JarvisDesignTokens.selectionResponseDuration,
-                                                        bounce: JarvisDesignTokens.selectionBounce) : nil
+        let animation: Animation? = isEnabled ? .spring(duration: JarvisControlMetrics.selectionResponseDuration,
+                                                        bounce: JarvisControlMetrics.selectionBounce) : nil
         configuration.label
             .scaleEffect(
-                x: isEnabled && configuration.isPressed && duration != nil ? JarvisDesignTokens.selectionPressScaleX : 1,
-                y: isEnabled && configuration.isPressed && duration != nil ? JarvisDesignTokens.selectionPressScaleY : 1
+                x: isEnabled && configuration.isPressed && duration != nil ? JarvisControlMetrics.selectionPressScaleX : 1,
+                y: isEnabled && configuration.isPressed && duration != nil ? JarvisControlMetrics.selectionPressScaleY : 1
             )
             .brightness(isEnabled && configuration.isPressed ? 0.03 : 0)
             .jarvisAnimation(animation, value: configuration.isPressed)
@@ -731,12 +752,12 @@ private struct JarvisSelectionLens: ViewModifier {
             if !isSeparate {
                 content.background {
                     Capsule()
-                        .fill((JarvisSurfacePalette.shared.color("selected") ?? Color.primary).opacity(JarvisDesignTokens.segmentedSelectionOpacity))
+                        .fill((JarvisSurfacePalette.shared.color("selected") ?? Color.primary).opacity(JarvisControlMetrics.segmentedSelectionOpacity))
                         .matchedGeometryEffect(id: "selected", in: namespace)
                 }
             } else {
                 content.modifier(JarvisGlassBackground(
-                    tint: (JarvisSurfacePalette.shared.color("selected") ?? Color.primary).opacity(JarvisDesignTokens.segmentedSelectionOpacity),
+                    tint: (JarvisSurfacePalette.shared.color("selected") ?? Color.primary).opacity(JarvisControlMetrics.segmentedSelectionOpacity),
                     isInteractive: true))
             }
         } else if isSeparate {
@@ -766,8 +787,8 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
     }
 
     var body: some View {
-        let animation = Animation.spring(duration: JarvisDesignTokens.selectionResponseDuration,
-                                         bounce: JarvisDesignTokens.selectionBounce)
+        let animation = Animation.spring(duration: JarvisControlMetrics.selectionResponseDuration,
+                                         bounce: JarvisControlMetrics.selectionBounce)
         // A glass container composites detached lenses above its children and can
         // refract their labels. Keep the material behind the entire button row.
         Group {
@@ -776,7 +797,7 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
             } else if layout == .period {
                 choices.background {
                     Color.clear.jarvisGlassCapsule()
-                        .padding(.vertical, JarvisDesignTokens.segmentedSelectionInset)
+                        .padding(.vertical, JarvisControlMetrics.segmentedSelectionInset)
                         .allowsHitTesting(false)
                 }
             } else {
@@ -798,18 +819,18 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, layout == .period
-                                   ? JarvisDesignTokens.periodSelectorHorizontalInset
-                                   : JarvisDesignTokens.labelledHorizontalPadding)
-                        .padding(.vertical, layout == .period ? JarvisDesignTokens.segmentedSelectionInset : JarvisDesignTokens.labelledVerticalPadding)
+                                   ? JarvisControlMetrics.periodSelectorHorizontalInset
+                                   : JarvisControlMetrics.labelledHorizontalPadding)
+                        .padding(.vertical, layout == .period ? JarvisControlMetrics.segmentedSelectionInset : JarvisControlMetrics.labelledVerticalPadding)
                         .frame(
                             minWidth: JarvisDesignTokens.controlMinimumHeight,
                             maxWidth: layout == .segments ? .infinity : nil,
-                            minHeight: layout == .period ? JarvisDesignTokens.periodLensMinimumHeight : JarvisDesignTokens.controlMinimumHeight
+                            minHeight: layout == .period ? JarvisControlMetrics.periodLensMinimumHeight : JarvisDesignTokens.controlMinimumHeight
                         )
                         .modifier(JarvisSelectionLens(namespace: namespace,
                                                       isSelected: selection == item.tag,
                                                       isSeparate: layout == .scrolling))
-                        .padding(.vertical, layout == .period ? JarvisDesignTokens.periodLensVerticalMargin : 0)
+                        .padding(.vertical, layout == .period ? JarvisControlMetrics.periodLensVerticalMargin : 0)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(JarvisSelectionPressStyle())
@@ -817,8 +838,8 @@ private struct JarvisSelectionRow<Tag: Hashable>: View {
                 .accessibilityIdentifier(item.identifier ?? "\(identifierPrefix).\(index)")
             }
         }
-        .padding(.horizontal, layout == .scrolling ? 0 : JarvisDesignTokens.segmentedSelectionInset)
-        .padding(.vertical, layout == .segments ? JarvisDesignTokens.segmentedSelectionInset : 0)
+        .padding(.horizontal, layout == .scrolling ? 0 : JarvisControlMetrics.segmentedSelectionInset)
+        .padding(.vertical, layout == .segments ? JarvisControlMetrics.segmentedSelectionInset : 0)
     }
 }
 
@@ -899,8 +920,8 @@ struct JarvisSearchField: View {
                 .accessibilityIdentifier("\(identifier).clear")
             }
         }
-        .padding(.leading, JarvisDesignTokens.labelledHorizontalPadding)
-        .padding(.trailing, text.isEmpty ? JarvisDesignTokens.labelledHorizontalPadding : 0)
+        .padding(.leading, JarvisControlMetrics.labelledHorizontalPadding)
+        .padding(.trailing, text.isEmpty ? JarvisControlMetrics.labelledHorizontalPadding : 0)
         .frame(minHeight: JarvisDesignTokens.iconButtonDiameter)
         .frame(maxWidth: .infinity)
         .jarvisGlassSurface(tint: JarvisSurfacePalette.shared.color("field")?.opacity(0.35))
@@ -1048,7 +1069,7 @@ struct JarvisShutterButton: View {
                     .frame(width: JarvisDesignTokens.voiceControlDiameter, height: JarvisDesignTokens.voiceControlDiameter)
             } else {
                 Circle()
-                    .stroke(.white, lineWidth: JarvisDesignTokens.voiceOrbStrokeWidth * 2)
+                    .stroke(.white, lineWidth: JarvisControlMetrics.voiceOrbStrokeWidth * 2)
                     .frame(width: JarvisDesignTokens.voiceControlDiameter, height: JarvisDesignTokens.voiceControlDiameter)
                     .overlay(Circle().fill(.white).padding(JarvisDesignTokens.voiceStatusSpacing / 2))
             }
@@ -1072,7 +1093,7 @@ private struct JarvisControlGlyph: View {
     var tint: Color?
 
     private var color: Color {
-        (tint ?? (isSelected ? JarvisPalette.shared.primaryColor : JarvisDesignTokens.controlInk))
+        (tint ?? (isSelected ? JarvisPalette.shared.primaryColor : JarvisControlMetrics.controlInk))
             .opacity(isDisabled ? 0.4 : 1)
     }
 
@@ -1190,7 +1211,7 @@ struct JarvisSheetToolbar: ToolbarContent {
 /// API: View.aspectRatio(_:contentMode:), View.clipShape(_:), Circle.
 struct JarvisOrb: View {
     let activity: JarvisOrbActivity
-    var size: CGFloat = JarvisDesignTokens.gateOrbSize
+    var size: CGFloat = JarvisControlMetrics.gateOrbSize
     var isStatic = false
     var isPaused = false
     var adaptsToLowPower = false

@@ -19,7 +19,6 @@ struct JarvisSidebarMenuButton: View {
 }
 
 enum JarvisDesignTokens {
-    static let controlInk = Color.primary.opacity(0.82)
     static let pageBackground = adaptiveColor(
         light: UIColor(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255, alpha: 1),
         dark: UIColor(red: 7.0 / 255, green: 9.0 / 255, blue: 15.0 / 255, alpha: 1)
@@ -58,28 +57,18 @@ enum JarvisDesignTokens {
     static let chatMessageSpacing: CGFloat = 8
     static let chatMessageDetailSpacing: CGFloat = 6
     static let chatMessageMaximumWidth: CGFloat = 360
-    static let photoRemoveDiameter: CGFloat = 20
-    static let photoRemoveGlyphSize: CGFloat = 10
     /// The one corner radius for floating surfaces: Now bar, composer, bubbles, panels, tiles and sheets of glass.
     static let surfaceRadius: CGFloat = 24
-    static let chatUserBubbleBorderOpacity: Double = 0.34
-    static let chatUserBubbleBorderWidth: CGFloat = 1
     static let chatComposerSpacing: CGFloat = 10
     static let chatComposerIconSize: CGFloat = 20
     static let chatComposerTextInset: CGFloat = 14
-    /// How far the composer rim's pulse travels outwards before it fades.
-    static let rimRippleReach: CGFloat = 7
     static let chatMinimumTapTarget: CGFloat = 44
     /// The standard circular icon/menu diameter; photo removal keeps its smaller visible chrome.
     static let iconButtonDiameter: CGFloat = 48
     static let iconButtonGlyphSize: CGFloat = 20
-    static let chatSheetCornerRadius: CGFloat = 28
     static let chatVisualPreviewMaxHeight: CGFloat = 280
     static let chatGlassInset: CGFloat = 12
-    static let chatGlassOpacity: CGFloat = 0.16
-    static let chatMessageAnimationDuration: Double = 0.18
     static let chatComposerMaximumLines = 5
-    static let voiceOrbStrokeWidth: CGFloat = 1.5
     /// Floating glass buttons share the chat header button size everywhere.
     static let voiceControlDiameter: CGFloat = chatMinimumTapTarget
     static let voiceControlBottomInset: CGFloat = 24
@@ -105,19 +94,8 @@ enum JarvisDesignTokens {
     static let notesHighlight = Color(uiColor: .systemYellow).opacity(0.32)
     /// Tighter rows in forms and sheets, which open at half height.
     static let sheetRowMinimumHeight: CGFloat = 40
-    static let labelledHorizontalPadding: CGFloat = 16
-    static let labelledVerticalPadding: CGFloat = 10
-    static let periodSelectorHorizontalInset: CGFloat = 10
-    static let periodLensVerticalMargin: CGFloat = 6
-    static let periodLensMinimumHeight = controlMinimumHeight - 2 * periodLensVerticalMargin
     static let notesInlineSpacing: CGFloat = 4
     static let segmentedBarSpacing: CGFloat = 12
-    static let segmentedSelectionInset: CGFloat = 3
-    static let segmentedSelectionOpacity: Double = 0.08
-    static let selectionPressScaleX: CGFloat = 0.97
-    static let selectionPressScaleY: CGFloat = 0.94
-    static let selectionResponseDuration: TimeInterval = 0.28
-    static let selectionBounce: Double = 0.18
     static let settingsSectionSpacing = notesSectionSpacing
     static let settingsRowMinimumHeight = notesRowMinimumHeight
     static let settingsIconSize = notesIconSize
@@ -133,7 +111,6 @@ enum JarvisDesignTokens {
     static let factoryRowSpacing: CGFloat = 8
     static let factoryMultilineMinimumLines = 4
     static let factoryMultilineMaximumLines = 10
-    static let gateOrbSize: CGFloat = 250
     /// The board's light glass fill (`--g-fill-bar`): white in light, deep blue-grey in dark.
     static let dashboardCardTone = adaptiveColor(
         light: UIColor(red: 0.93, green: 0.95, blue: 0.97, alpha: 1),
