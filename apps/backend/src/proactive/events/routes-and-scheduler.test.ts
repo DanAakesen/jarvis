@@ -138,7 +138,7 @@ describe('proactive PI policy', () => {
     try {
       const url = '/proactive/settings';
       const initial = (await app.inject({ method: 'GET', url })).json();
-      expect(initial.brainInstructions).toContain('my preferences and current priorities');
+      expect(initial.brainInstructions).toContain('About me profile and priorities');
       const brainInstructions = 'Read my upcoming appointments.\nNotify me about new clashes.';
       const save = (payload: Record<string, unknown>) => app.inject({ method: 'PATCH', url, payload });
       expect((await save({ brainInstructions })).statusCode).toBe(400);
@@ -208,6 +208,27 @@ describe('scheduler event tick', () => {
     await scheduler.tick();
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
     expect(onTick).toHaveBeenCalledTimes(1);
+    await scheduler.stop();
+  });
+
+  it('leaves a temporarily spaced 07:00 slot unclaimed so the normal scheduler tick can recover it', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    let defer = true;
+    const run = vi.fn(async () => undefined);
+    const scheduler = createProactiveScheduler({
+      store,
+      now: () => new Date('2026-11-15T06:00:30.000Z'),
+      deferSlot: async (slot) => { expect(slot).toBe('2026-11-15T07:00'); return defer; },
+      run,
+    });
+    await scheduler.tick();
+    expect(await store.runs.latest()).toBeNull();
+    expect(run).not.toHaveBeenCalled();
+
+    defer = false;
+    await scheduler.tick();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(await store.runs.latest()).toMatchObject({ slot: '2026-11-15T07:00', status: 'running' });
     await scheduler.stop();
   });
 

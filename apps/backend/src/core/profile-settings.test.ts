@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readSettings, validateSettingsPatch } from './settings.js';
+import { updateProfileTool } from './settings-tools.js';
+import { isWakeTool } from './tool-registry.js';
 
 describe('shared profile settings', () => {
   it('accepts a bounded About me field and includes it in global reads', async () => {
@@ -12,5 +14,10 @@ describe('shared profile settings', () => {
       write: async () => {},
     });
     expect(settings.aboutMe.text).toBe('Dan prefers a short morning summary.');
+  });
+
+  it('keeps profile edits interactive-only and rejects them through update_settings', async () => {
+    expect(updateProfileTool.name).toBe('update_profile');
+    expect(isWakeTool(updateProfileTool.name)).toBe(false);
   });
 });

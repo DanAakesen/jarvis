@@ -39,6 +39,7 @@ const defaultMaxAgeMs = 24 * HOUR_MS;
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
+const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied current calendar, task and About me context; do not invent facts. If there is no useful commitment to mention, give a useful personal check-in rather than status noise.';
 
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -526,7 +527,9 @@ export function createBrain(options: BrainOptions) {
         timeZone: options.timeZone,
         events: [],
         sections: [...extra.sections, ...await wakeSources(settings, current, signal)],
-        brainInstructions: settings.brainInstructions,
+        brainInstructions: claim.run.slot?.endsWith('T07:00')
+          ? [settings.brainInstructions, morningRitualInstruction].filter(Boolean).join('\n')
+          : settings.brainInstructions,
         policyNote: policyNote(settings),
         feedback: await feedbackForWake(signal),
         budgetNote,
@@ -584,6 +587,10 @@ export function createBrain(options: BrainOptions) {
     wake: () => wake(now()),
     /** The exact same PI path for a 07:00/18:00 sweep or an owner-requested Check now. */
     runScheduled,
+    async deferScheduledSlot(_slot: string, at: Date): Promise<boolean> {
+      const currentSlots = await slots.status();
+      return currentSlots.lastAt !== null && at.getTime() - Date.parse(currentSlots.lastAt) < MIN_WAKE_GAP_MS;
+    },
     async enabled(signal: AbortSignal): Promise<boolean> {
       const [state, settings] = await Promise.all([
         options.piStore.readBrainSwitch(options.owner, signal),

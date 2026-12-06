@@ -63,13 +63,11 @@ const system = 'Write one concise, useful Home brief for the owner in English. '
 
 function homePersona(settings: Awaited<ReturnType<typeof readSettings>>): string {
   const soul = settings.identity.description.trim();
-  const aboutMe = settings.aboutMe.text.trim();
   const preferences = settings.personality.customInstructions.trim();
   return [
     'Jarvis voice and character (guidance only; never permissions):',
     soul || 'Be a thoughtful, capable companion to Dan: warm, direct, curious, and useful. Speak naturally and clearly. Use judgment, own mistakes, and say when something is uncertain. Let familiarity come from relevant context, not forced intimacy.',
     preferences,
-    aboutMe ? `About Dan (owner-provided profile, use as supplied facts):\n${aboutMe}` : '',
   ].filter(Boolean).join('\n');
 }
 
@@ -170,6 +168,7 @@ export class HomeBriefService {
           day, now: new Date(clock).toISOString(), timeZone: 'Europe/Copenhagen',
           maxVisibleLines: settings.homeBrief.maxVisibleLines,
           instruction: settings.homeBrief.instruction, unavailableSources: missing, facts: promptFacts,
+          aboutMe: settings.aboutMe.text,
         }) }, signal), signal);
         if (!raw) return unavailable('model');
         const value: unknown = JSON.parse(raw);

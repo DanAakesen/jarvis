@@ -29,6 +29,7 @@ export interface EventConsumer {
     claim: { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number },
     signal?: AbortSignal,
   ): Promise<void>;
+  deferScheduledSlot?(slot: string, now: Date): Promise<boolean>;
 }
 
 export interface EventPathOptions {
@@ -59,6 +60,7 @@ export interface EventPath {
   start(): Promise<void>;
   stop(): Promise<void>;
   runScheduled?: EventConsumer['runScheduled'];
+  deferScheduledSlot?: EventConsumer['deferScheduledSlot'];
 }
 
 /** The queue, rules, reasoner, tiers and producers, assembled. Undefined when switched off or not configured. */
@@ -136,7 +138,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   const unsubscribe = options.store.settings.subscribePreferencesChanged(() => pipeline.wake());
   return {
-    sink, outreach, runScheduled: pipeline.runScheduled,
+    sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
     tick: async (signal) => {
       const reconciled = await options.situation?.synchronizeFollowUps(signal);
       if (reconciled?.changed) pipeline.wake();

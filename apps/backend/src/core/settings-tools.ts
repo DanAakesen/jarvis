@@ -47,6 +47,9 @@ export async function applySettingsPatch(
   if (isObject(value) && Object.hasOwn(value, 'xWatchlist')) {
     throw new ToolRefusal('Use proactive_x_watch to add people or topics on X.');
   }
+  if (isObject(value) && (Object.hasOwn(value, 'identity') || Object.hasOwn(value, 'aboutMe'))) {
+    throw new ToolRefusal('Use update_profile to change Soul or About me, with the current Dan message as the source.');
+  }
   const store = request.server.settingsStore;
   if (!store) throw new ToolRefusal('Settings are unavailable.');
   const catalogue = await request.server.modelCatalogue.read();
@@ -137,5 +140,41 @@ export const updateSettingsTool: JarvisTool = {
     }
     const settings = await applySettingsPatch(request, input.settings, signal);
     return { settings };
+  },
+};
+
+export const updateProfileTool: JarvisTool = {
+  name: 'update_profile',
+  description: 'Update Jarvis Soul and/or Dan About me during an interactive Dan turn. Preserve existing meaning, use free-form text, and cite the current Dan message automatically. Never call this from a background wake.',
+  inputSchema: {
+    type: 'object', minProperties: 1, additionalProperties: false,
+    properties: {
+      soul: { type: 'string', maxLength: 3_000 },
+      aboutMe: { type: 'string', maxLength: 3_000 },
+    },
+  },
+  sensitive: true,
+  execution: { defaultEffect: 'action' },
+  async execute(input, request) {
+    if (request.jarvisPi !== 'turn' || !isObject(input) ||
+        Object.keys(input).some(key => key !== 'soul' && key !== 'aboutMe') ||
+        !Object.keys(input).length || Object.values(input).some(value => typeof value !== 'string' || value.length > 3_000)) {
+      throw new ToolRefusal('Update Soul or About me only in a Dan chat or voice turn, using bounded text. Nothing changed.');
+    }
+    const header = request.headers['x-jarvis-message-id'];
+    const sourceMessageId = typeof header === 'string' ? header : request.jarvisMemorySourceMessageId;
+    if (typeof sourceMessageId !== 'string' || !/^[1-9][0-9]{0,18}$/u.test(sourceMessageId) || BigInt(sourceMessageId) > 9_223_372_036_854_775_807n) {
+      throw new ToolRefusal('There is no stored Dan message to verify this profile change against. Nothing changed.');
+    }
+    const store = request.server.settingsStore;
+    if (!store) throw new ToolRefusal('Settings are unavailable. Nothing changed.');
+    const patch: SettingsPatch = {
+      ...(typeof input.soul === 'string' ? { identity: { description: input.soul } } : {}),
+      ...(typeof input.aboutMe === 'string' ? { aboutMe: { text: input.aboutMe } } : {}),
+    };
+    await store.write(patch, undefined, undefined, { changedBy: 'pi_turn', sourceMessageId });
+    publishSettingsChanged(request.server);
+    const changed = [typeof input.soul === 'string' ? 'Soul' : '', typeof input.aboutMe === 'string' ? 'About me' : ''].filter(Boolean);
+    return { updated: changed, sourceMessageId };
   },
 };

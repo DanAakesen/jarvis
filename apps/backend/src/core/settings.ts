@@ -289,14 +289,22 @@ function validInstruction(value: unknown): value is string {
     });
 }
 
+function validProfileText(value: unknown): value is string {
+  return typeof value === 'string' && [...value].length <= 3_000 &&
+    ![...value].some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 0x20 && character !== '\n' && character !== '\r' && character !== '\t';
+    });
+}
+
 function validSetting(
   area: keyof Settings,
   key: string,
   value: unknown,
   catalogue: ModelCatalogue = fallbackModelCatalogue(),
 ): boolean {
-  if (area === 'identity') return key === 'description' && validInstruction(value);
-  if (area === 'aboutMe') return key === 'text' && validInstruction(value) && [...value].length <= 3_000;
+  if (area === 'identity') return key === 'description' && validProfileText(value);
+  if (area === 'aboutMe') return key === 'text' && validProfileText(value);
   if (area === 'xWatchlist') return key === 'watches' && normalizeXWatches(value) !== null;
   if (area === 'homeBrief') {
     if (key === 'instruction') return validInstruction(value);
@@ -458,7 +466,7 @@ const settingsPatchSchema = {
         },
         identity: {
           type: 'object', minProperties: 1, additionalProperties: true,
-          properties: { description: { type: 'string', maxLength: 2_000 } },
+          properties: { description: { type: 'string', maxLength: 3_000 } },
         },
         aboutMe: {
           type: 'object', minProperties: 1, additionalProperties: true,
@@ -1127,7 +1135,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
             },
             identity: {
               type: 'object',
-              properties: { description: { type: 'string', maxLength: 2_000 } },
+              properties: { description: { type: 'string', maxLength: 3_000 } },
               required: ['description'],
               additionalProperties: false,
             },

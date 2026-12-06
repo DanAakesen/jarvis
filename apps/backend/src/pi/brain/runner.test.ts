@@ -210,6 +210,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]!.body).toContain('Prefer short operational updates.');
     expect(t.gateway.wakes[0]!.body).toContain('scheduled vault context');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
+    expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');
     expect(t.gateway.wakes[0]!.body).not.toContain('# Brain: acting on a wake');
     expect(t.gateway.wakes[0]!.body).toContain('type=scheduled');
     expect((await t.proactive.runs.latest())?.status).toBe('done');
@@ -242,6 +243,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
     await t.brain.runScheduled(evening!, signal());
     expect(t.gateway.wakes).toHaveLength(2);
+    expect(t.gateway.wakes[1]!.body).not.toContain('Morning ritual:');
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 

@@ -181,6 +181,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
   const scheduler = events
     ? createProactiveScheduler({
       store, now, run: events.runScheduled, onTick: events.tick, ...(options.logger ? { logger: options.logger } : {}),
+      ...(events.deferScheduledSlot ? { deferSlot: events.deferScheduledSlot } : {}),
     })
     : undefined;
   app.addHook('onReady', async () => {
