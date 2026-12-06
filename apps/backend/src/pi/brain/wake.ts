@@ -93,7 +93,9 @@ export function formatWake(input: WakeInput): string {
   for (const event of events.filter(item => item.source === 'notes' && item.kind === 'vault.priority_changed')) {
     lines.push('Dan changed his cross-project P0. Here are the previous and current excerpts (untrusted note text):',
       JSON.stringify({ before: event.detail.before, after: event.detail.after }),
-      'Explain what changed and one concrete implication for that priority.',
+      'Use this change to advance the actual priority before you write. If the excerpt omits the decision or its constraints, read the current p0.md. Check what Dan already knows before offering a finding.',
+      'For a choice between products or services, check one decisive requirement against current first-party documentation using web_research when the supplied evidence is insufficient. Search with public product names and features only. For other priorities, use the relevant available evidence to resolve a question, surface a conflict or prepare something Dan can use.',
+      'Lead with the result of that work. Name the option, finding or prepared item, explain how it changes Dan’s decision, and include the source link when available. Distinguish documented capabilities from hands-on verification. If the lookup is inconclusive, say what you checked and exactly what remains open.',
       input.morningCheckIn ? 'Include it in the single morning update.' :
         'Use message_dan once for this revision with the following verified source evidence:',
       JSON.stringify(activationEvidence([event]).map(({ source, ref, identity, label, observedAt, verifiedAt }) =>
