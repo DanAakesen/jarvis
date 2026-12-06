@@ -5,6 +5,9 @@ private enum JarvisLockScreenPreviewMetrics {
     /// Simulates the native rounded lock-screen clock at its current fixed size.
     static let clockFontSize: CGFloat = 78
     static let orbSize: CGFloat = 38
+    static let alertCornerRadius: CGFloat = 28
+    static let topInset: CGFloat = 56
+    static let bottomInset: CGFloat = 64
 }
 
 struct JarvisLockScreenTasksPreview: View {
@@ -48,7 +51,7 @@ struct JarvisLockScreenTasksPreview: View {
 
                 Spacer(minLength: 0)
 
-                VStack(spacing: 12) {
+                JarvisThemeVStack(spacing: .medium) {
                     FactoryTaskActivitySurface(
                         factoryTitle: factoryTitle,
                         state: JarvisFactoryLocalization.string(.running, language: language),
@@ -56,7 +59,7 @@ struct JarvisLockScreenTasksPreview: View {
                         startedAt: startedAt,
                         language: language
                     )
-                    .jarvisGlassSurface(cornerRadius: 28)
+                    .jarvisGlassSurface(cornerRadius: JarvisLockScreenPreviewMetrics.alertCornerRadius)
 
                     approvalNotification
                 }
@@ -64,15 +67,15 @@ struct JarvisLockScreenTasksPreview: View {
                 Spacer(minLength: 24)
             }
             .jarvisPadding(.horizontal, .large)
-            .padding(.top, 56)
-            .padding(.bottom, 64)
+            .padding(.top, JarvisLockScreenPreviewMetrics.topInset)
+            .padding(.bottom, JarvisLockScreenPreviewMetrics.bottomInset)
         }
         .environment(\.locale, language.locale)
     }
 
     private var approvalNotification: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisOrb(activity: .calm, size: JarvisLockScreenPreviewMetrics.orbSize)
                     .frame(width: JarvisLockScreenPreviewMetrics.orbSize, height: JarvisLockScreenPreviewMetrics.orbSize)
                     .accessibilityHidden(true)
@@ -105,6 +108,6 @@ struct JarvisLockScreenTasksPreview: View {
             }
         }
         .jarvisPadding(.large)
-        .jarvisGlassSurface(cornerRadius: 28)
+        .jarvisGlassSurface(cornerRadius: JarvisLockScreenPreviewMetrics.alertCornerRadius)
     }
 }

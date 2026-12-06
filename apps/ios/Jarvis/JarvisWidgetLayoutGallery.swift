@@ -6,6 +6,7 @@ import WidgetKit
 /// Actual extension views at constrained small, medium and large widget sizes. This checks native content layout;
 /// WidgetKit's Xcode previews/device checks still own host margins, tinting and Home Screen rendering.
 struct JarvisWidgetLayoutGallery: View {
+    private static let previewCornerRadius: CGFloat = 22
     @Environment(\.dismiss) private var dismiss
     @State private var appearance: String
 
@@ -63,7 +64,7 @@ struct JarvisWidgetLayoutGallery: View {
             .jarvisPadding(.large) // Identical to Jarvis*MediumWidget's existing configuration inset.
             .frame(width: size.width, height: size.height)
             .background(Color(uiColor: .systemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 22))
+            .clipShape(RoundedRectangle(cornerRadius: Self.previewCornerRadius))
             // Preserve action geometry while preventing touch and accessibility fixture writes.
             .disabled(true)
             .allowsHitTesting(false)

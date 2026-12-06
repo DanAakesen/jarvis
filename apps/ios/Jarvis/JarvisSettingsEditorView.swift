@@ -36,6 +36,7 @@ enum JarvisIconTheme: String, CaseIterable {
 
 struct JarvisSettingsEditorView: View {
     private static let themeThumbnailSize: CGFloat = 48
+    private static let themeThumbnailCornerRadius: CGFloat = 11
     private static let previewOrbSize: CGFloat = 68
 
     let detail: JarvisSettingsDetail
@@ -193,7 +194,7 @@ struct JarvisSettingsEditorView: View {
                     VStack {
                         Image("Theme" + theme.rawValue).resizable().scaledToFit()
                             .frame(width: Self.themeThumbnailSize, height: Self.themeThumbnailSize)
-                            .clipShape(RoundedRectangle(cornerRadius: 11)).accessibilityHidden(true)
+                            .clipShape(RoundedRectangle(cornerRadius: Self.themeThumbnailCornerRadius)).accessibilityHidden(true)
                         HStack(spacing: 2) {
                             if selected { JarvisIcon(.checkmark) }
                             Text(label)
