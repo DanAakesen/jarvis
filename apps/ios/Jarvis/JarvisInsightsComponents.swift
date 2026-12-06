@@ -217,6 +217,7 @@ struct JarvisStateView: View {
 
 /// A small status pill. Text always carries the meaning; the icon only supports it.
 struct JarvisInsightsBadge: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var systemImage: String?
     var tint: Color = JarvisPalette.shared.secondaryColor
@@ -230,7 +231,7 @@ struct JarvisInsightsBadge: View {
         }
         .font(.caption.weight(.medium))
         .foregroundStyle(tint)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, theme.spacing.medium + theme.spacing.xxSmall)
         .jarvisPadding(.vertical, .listRowVertical)
         .background(tint.opacity(0.14), in: Capsule())
         .accessibilityElement(children: .combine)

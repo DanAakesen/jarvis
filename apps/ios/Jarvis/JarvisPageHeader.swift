@@ -736,19 +736,20 @@ extension View {
 
 /// A disclosure inside an existing card shares its surface and spans the available touch width.
 struct JarvisDashboardDisclosure: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     let expanded: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
+            JarvisThemeHStack(spacing: .compact) {
                 Text(title)
                 JarvisIcon(expanded ? .chevronUp : .chevronDown).font(.caption2)
             }
             .font(.footnote.weight(.semibold))
             .foregroundStyle(JarvisPalette.shared.primaryColor)
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .overlay(alignment: .top) { Divider().allowsHitTesting(false) }

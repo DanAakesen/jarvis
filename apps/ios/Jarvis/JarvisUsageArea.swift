@@ -421,7 +421,7 @@ struct JarvisUsageArea: View {
         .buttonStyle(.plain)
         .background(
             selectedSliceID == slice.id ? JarvisPalette.shared.primaryColor.opacity(0.1) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            in: RoundedRectangle(cornerRadius: theme.radius.card / 2, style: .continuous)
         )
         .accessibilityAddTraits(selectedSliceID == slice.id ? .isSelected : [])
         .accessibilityIdentifier("usage.slice.\(slice.id)")

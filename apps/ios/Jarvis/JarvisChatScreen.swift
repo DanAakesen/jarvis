@@ -915,7 +915,7 @@ struct JarvisChatScreen: View {
                 VStack {
                     Spacer()
                     JarvisCameraControls(camera: cameraCapture, language: appLanguage, usesTorch: true)
-                        .padding(.bottom, 6)
+                        .jarvisPadding(.bottom, .compact)
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -1553,7 +1553,7 @@ private struct JarvisChatCameraSheet: View {
                 .accessibilityValue(model.magnificationTitle(option))
             }
         }
-        .padding(.bottom, 16)
+        .jarvisPadding(.bottom, .large)
     }
 
     @ViewBuilder

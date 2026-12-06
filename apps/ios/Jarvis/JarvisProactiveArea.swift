@@ -34,6 +34,7 @@ struct JarvisProactiveArea: View {
     }
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var itemsLoaded = false
@@ -546,10 +547,10 @@ struct JarvisProactiveArea: View {
             Button {
                 toggle(item, actionable: actionable)
             } label: {
-                HStack(alignment: .top, spacing: 10) {
+                JarvisThemeHStack(alignment: .top, spacing: .listRowVertical) {
                     Image(systemName: symbol.name)
                         .foregroundStyle(symbol.tint)
-                        .frame(width: 24, height: 24)
+                        .frame(width: theme.spacing.xLarge, height: theme.spacing.xLarge)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(item.title)
@@ -582,8 +583,8 @@ struct JarvisProactiveArea: View {
             .accessibilityIdentifier("proactive.item.\(item.id)")
             if isExpanded {
                 expanded(item, actionable: actionable)
-                    .padding(.leading, 34)
-                    .padding(.bottom, 10)
+                    .padding(.leading, theme.spacing.xLarge + theme.spacing.listRowVertical)
+                    .jarvisPadding(.bottom, .listRowVertical)
             }
         }
         .jarvisSwipeRow(trailing: actionable ? [
@@ -778,7 +779,7 @@ struct JarvisProactiveArea: View {
                                 .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                         }
-                        .padding(.vertical, 6)
+                        .jarvisPadding(.vertical, .compact)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityElement(children: .combine)
                     }

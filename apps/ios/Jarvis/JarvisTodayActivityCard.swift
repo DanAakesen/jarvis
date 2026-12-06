@@ -246,12 +246,12 @@ struct JarvisTodayActivityCard: View {
         } label: {
             ZStack(alignment: .bottom) {
                 Color.clear
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                RoundedRectangle(cornerRadius: theme.radius.tiny / 2, style: .continuous)
                     .fill((selected ? JarvisPalette.shared.primaryColor : JarvisPalette.shared.secondaryColor).gradient)
                     .opacity(bar.isEnabled ? (selected || model.activity.selectedBar == nil ? 1 : 0.45) : 0.15)
                     .frame(height: max(2, fill))
             }
-            .frame(maxWidth: .infinity, minHeight: 0)
+            .frame(maxWidth: .infinity, minHeight: .zero)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

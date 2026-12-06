@@ -465,6 +465,7 @@ private extension JarvisStatusValue {
 
 /// One expandable row. The whole header is the button; the sentence under it appears when it is open.
 private struct JarvisStatusRow<Detail: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     let tone: JarvisStatusValue
@@ -493,7 +494,7 @@ private struct JarvisStatusRow<Detail: View>: View {
                 HStack(spacing: JarvisDesignTokens.rowSpacing) {
                     Image(systemName: symbol)
                         .foregroundStyle(tint)
-                        .frame(width: 24)
+                        .frame(width: theme.spacing.xLarge)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
@@ -529,7 +530,7 @@ private struct JarvisStatusRow<Detail: View>: View {
             .accessibilityIdentifier(identifier)
             if isExpanded {
                 detail()
-                    .padding(.leading, 34)
+                    .padding(.leading, theme.spacing.xLarge + theme.spacing.listRowVertical)
                     .jarvisPadding(.bottom, .listRowVertical)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

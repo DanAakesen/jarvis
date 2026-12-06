@@ -1,6 +1,12 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisTodayScheduleMetrics {
+    static let dateBadgeMinimumWidth: CGFloat = 46
+    static let dateBadgeMinimumHeight: CGFloat = 52
+    static let timeColumnMinimumWidth: CGFloat = 48
+}
+
 /// Home: next appointment, activity overview, quick actions and a native swipeable agenda.
 /// The pinned composer carries the same draft into Chat and Voice.
 struct JarvisTodayScreen: View {
@@ -397,9 +403,10 @@ struct JarvisTodayScreen: View {
                     VStack(spacing: 0) {
                         Text(date, format: .dateTime.month(.abbreviated)).textCase(.uppercase).font(.caption2.bold())
                         Text(date, format: .dateTime.day()).font(.title2.bold())
-                    }.frame(minWidth: 46, minHeight: 52)
+                    }.frame(minWidth: JarvisTodayScheduleMetrics.dateBadgeMinimumWidth,
+                            minHeight: JarvisTodayScheduleMetrics.dateBadgeMinimumHeight)
                         .foregroundStyle(JarvisPalette.shared.primaryColor)
-                        .background(JarvisPalette.shared.primaryColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .background(JarvisPalette.shared.primaryColor.opacity(0.12), in: RoundedRectangle(cornerRadius: theme.radius.control))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(title(row)).font(.headline)
                         Text(time(row)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
@@ -431,13 +438,14 @@ struct JarvisTodayScreen: View {
     private var dayRows: some View {
         let all = rows(for: tab)
         let expansion = JarvisTodayExpansion(total: all.count, isExpanded: listExpanded)
-        scheduleSlice(first: true) { agendaControls.padding(.top, 8).padding(.bottom, 4) }
+        scheduleSlice(first: true) { agendaControls.jarvisPadding(.top, .small).jarvisPadding(.bottom, .xSmall) }
         if isLoadingRows || hasRowIssue {
             scheduleSlice(last: all.isEmpty) { VStack { calendarIssue; taskIssue } }
         }
         if all.isEmpty && !isLoadingRows && !hasRowIssue {
             scheduleSlice(last: true) {
-                statusRow(copy(tab == .today ? .nothingToday : .nothingDue), systemImage: "calendar").padding(.vertical, 8)
+                statusRow(copy(tab == .today ? .nothingToday : .nothingDue), systemImage: "calendar")
+                    .jarvisPadding(.vertical, .small)
             }
         }
         ForEach(Array(all.prefix(expansion.visible).enumerated()), id: \.element.id) { index, row in
@@ -459,7 +467,7 @@ struct JarvisTodayScreen: View {
                                 Text(rowDate(row), format: .dateTime.month(.abbreviated).day()).font(.caption2)
                             }
                         }.font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(JarvisPalette.shared.primaryColor)
-                        .frame(minWidth: 48, alignment: .leading)
+                        .frame(minWidth: JarvisTodayScheduleMetrics.timeColumnMinimumWidth, alignment: .leading)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(title(row)).font(.body.weight(.semibold))
                             switch row {
@@ -476,7 +484,7 @@ struct JarvisTodayScreen: View {
                             }
                         }
                         Spacer(minLength: 0)
-                    }.padding(.vertical, 8).frame(minHeight: 44).contentShape(Rectangle())
+                    }.jarvisPadding(.vertical, .small).frame(minHeight: theme.size.touchTarget).contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityIdentifier("today." + row.id)
                     .jarvisSwipeRow(trailing: actions, isEnabled: task.map { !pendingTaskIDs.contains($0.id) } ?? false)
             }
@@ -635,8 +643,8 @@ struct JarvisTodayScreen: View {
             Text(flyingText)
                 .font(.body)
                 .lineLimit(2)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .jarvisPadding(.horizontal, .large)
+                .jarvisPadding(.vertical, .listRowVertical)
                 .background(JarvisPalette.shared.secondaryColor.opacity(0.28), in: Capsule())
                 .offset(y: flightRisen ? -240 : 0)
                 .opacity(flightRisen ? 0 : 1)

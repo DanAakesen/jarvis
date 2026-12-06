@@ -5,6 +5,7 @@ import SwiftUI
 import UIKit
 
 struct JarvisHealthCards<Lifts: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     let data: JarvisHealthDashboardData
     let goals: JarvisHealthGoals
     let language: JarvisAppLanguage
@@ -170,7 +171,7 @@ struct JarvisHealthCards<Lifts: View>: View {
             DisclosureGroup {
                 ForEach(names, id: \.self) { title in
                     LabeledContent(title, value: (groups[title]?.count ?? 0).formatted())
-                        .font(.subheadline).padding(.vertical, 3)
+                        .font(.subheadline).padding(.vertical, theme.spacing.compact / 2)
                 }
             } label: {
                 HStack {
