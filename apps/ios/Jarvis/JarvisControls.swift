@@ -105,7 +105,7 @@ struct JarvisGlassBackground: ViewModifier {
     var tint: Color?
     var isCircle = false
     var isInteractive = false
-    var isComposer = false
+    var hasAccentOutline = false
     @Environment(\.jarvisCardRole) private var cardRole
     @Environment(\.jarvisTheme) private var theme
     var customShape: AnyShape?
@@ -131,7 +131,7 @@ struct JarvisGlassBackground: ViewModifier {
     func body(content: Content) -> some View {
         let tint = surfaceTint ?? JarvisSurfacePalette.shared.color("control")?.opacity(0.3) ?? JarvisDesignTokens.glassFill
         content.jarvisSwipeAwareBackground {
-            JarvisMaterialSurface(in: shape, style: isComposer ? .composer : .control, tint: tint,
+            JarvisMaterialSurface(in: shape, style: hasAccentOutline ? .accentedControl : .control, tint: tint,
                                   solid: JarvisDesignTokens.glassSolid, interactive: isInteractive)
         }
     }
@@ -145,12 +145,12 @@ extension View {
     }
 
     func jarvisComposerGlassSurface() -> some View {
-        modifier(JarvisGlassBackground(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface, isComposer: true))
+        modifier(JarvisGlassBackground(cornerRadius: JarvisSwiftUITheme.baseline.radius.surface, hasAccentOutline: true))
     }
 
     /// The same glass in any shape: list rows use it with their own corner pattern, so rows and buttons share one look.
-    func jarvisGlassSurface<S: Shape>(in shape: S, tint: Color? = nil) -> some View {
-        modifier(JarvisGlassBackground(tint: tint, customShape: AnyShape(shape)))
+    func jarvisGlassSurface<S: Shape>(in shape: S, tint: Color? = nil, hasAccentOutline: Bool = false) -> some View {
+        modifier(JarvisGlassBackground(tint: tint, hasAccentOutline: hasAccentOutline, customShape: AnyShape(shape)))
     }
 
     /// Interactive glass in a capsule for the shared labelled buttons and tabs.

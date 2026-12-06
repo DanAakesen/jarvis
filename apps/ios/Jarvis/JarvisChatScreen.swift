@@ -51,8 +51,6 @@ private struct JarvisChatComposerEditor<Content: View>: View {
 
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.jarvisReduceTransparencyPreview) private var previewReduceTransparency
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: JarvisChatModel
@@ -655,15 +653,10 @@ struct JarvisChatScreen: View {
                 content
                     .padding(JarvisDesignTokens.chatGlassInset)
                     .fixedSize(horizontal: false, vertical: true)
-                    .background {
-                        if reduceTransparency || previewReduceTransparency {
-                            userBubbleShape
-                                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                        }
-                    }
                     .jarvisGlassSurface(
                         in: userBubbleShape,
-                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisChatScreenMetrics.chatGlassOpacity)
+                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisChatScreenMetrics.chatGlassOpacity),
+                        hasAccentOutline: true
                     )
                     .overlay {
                         userBubbleShape.strokeBorder(

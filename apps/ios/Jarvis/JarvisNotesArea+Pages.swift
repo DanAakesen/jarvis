@@ -170,7 +170,7 @@ extension JarvisNotesArea {
                 JarvisIcon(.pinSlash)
                     .font(.caption)
                     .foregroundStyle(JarvisPalette.shared.primaryColor)
-                .frame(width: JarvisDesignTokens.controlMinimumHeight, height: JarvisDesignTokens.controlMinimumHeight)
+                    .frame(width: JarvisDesignTokens.controlMinimumHeight, height: JarvisDesignTokens.controlMinimumHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
