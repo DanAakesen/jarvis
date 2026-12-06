@@ -26,6 +26,20 @@ final class JarvisCalendarRecurrenceDraftTests: XCTestCase {
         XCTAssertEqual(draft.payload(allDay: false, calendar: calendar), ["RRULE:FREQ=WEEKLY"])
     }
 
+    func testSwitchingToOnDateDefaultsToTheCurrentEventDate() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let anchor = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 18, hour: 10)))
+        var draft = JarvisCalendarRecurrenceDraft()
+        draft.choose(.weekly)
+
+        draft.setEnd(.onDate, anchor: anchor, calendar: calendar)
+
+        XCTAssertEqual(calendar.startOfDay(for: draft.until ?? .distantPast), calendar.startOfDay(for: anchor))
+        XCTAssertTrue(draft.valid(anchor: anchor, calendar: calendar))
+        XCTAssertEqual(draft.payload(allDay: true, calendar: calendar), ["RRULE:FREQ=WEEKLY;UNTIL=20260618"])
+    }
+
     func testUntouchedProviderRuleIsOmittedFromWrite() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))

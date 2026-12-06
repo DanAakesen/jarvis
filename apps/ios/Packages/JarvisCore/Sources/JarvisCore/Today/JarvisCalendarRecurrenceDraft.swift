@@ -122,6 +122,14 @@ public struct JarvisCalendarRecurrenceDraft: Equatable, Sendable {
         wasEdited = true
     }
 
+    /// Picks a valid displayed final date when switching an unbounded recurrence to an end-date rule.
+    public mutating func setEnd(_ value: End, anchor: Date, calendar: Calendar) {
+        if value == .onDate, until == nil {
+            setUntil(anchor, calendar: calendar)
+        }
+        setEnd(value)
+    }
+
     public mutating func setUntil(_ value: Date, calendar: Calendar) {
         until = calendar.startOfDay(for: value)
         endEdited = true

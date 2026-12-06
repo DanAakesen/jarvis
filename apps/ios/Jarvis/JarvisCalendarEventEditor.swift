@@ -364,7 +364,7 @@ struct CalendarEventEditor: View {
         Binding(get: { repeatRule.interval }, set: { repeatRule.setInterval($0) })
     }
     private var repeatEndBinding: Binding<JarvisCalendarRecurrenceDraft.End> {
-        Binding(get: { repeatRule.end }, set: { repeatRule.setEnd($0) })
+        Binding(get: { repeatRule.end }, set: { repeatRule.setEnd($0, anchor: active.start, calendar: repeatCalendar) })
     }
     private var repeatUntilBinding: Binding<Date> {
         Binding(get: { repeatRule.until ?? active.start }, set: { repeatRule.setUntil($0, calendar: repeatCalendar) })
