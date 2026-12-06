@@ -38,7 +38,7 @@ struct JarvisMealLogRows: View {
                 if meal.id != meals.last?.id { Divider() }
             }
             if loading {
-                ProgressView().accessibilityLabel("Loading meals")
+                JarvisProgressIndicator().accessibilityLabel("Loading meals")
             } else if let failure {
                 Text(failure.title(language: language)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 if client != nil {

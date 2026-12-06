@@ -98,7 +98,7 @@ struct JarvisCalendarPage: View {
         }, sections: {
             VStack(alignment: .leading, spacing: 8) {
                 Text(search.isEmpty ? label(date, .dateTime.weekday(.wide).day().month(.wide)) : "Search results").font(.headline)
-                if loading { ProgressView() }
+                if loading { JarvisProgressIndicator() }
                 if let error {
                     Text(error).font(.footnote)
                     JarvisLabelledButton(title: "Refresh", systemImage: "arrow.clockwise") { refresh = UUID() }

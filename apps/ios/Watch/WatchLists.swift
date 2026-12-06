@@ -17,7 +17,7 @@ struct WatchHealthList: View {
                 HStack { Spacer(minLength: 0); WatchAddButton(title: "Add lift") { showAdd = true } }
                     .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
             }
-            if loading { ProgressView() }
+            if loading { JarvisProgressIndicator() }
             if let failure {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(failure).font(.footnote)
@@ -182,7 +182,7 @@ struct WatchFactoryView: View {
     @State private var loading = true
     var body: some View {
         List {
-            if loading { ProgressView() }
+            if loading { JarvisProgressIndicator() }
             if let error { Text(error); Button("Retry") { Task { await load() } } }
             else if !loading && projects.isEmpty { Text("No projects") }
             ForEach(projects) { project in
@@ -225,7 +225,7 @@ struct WatchFactoryTasks: View {
         List {
             WatchLabelledButton(title: "New task", systemName: "plus") { showCreate = true }
                 .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            if loading { ProgressView() }
+            if loading { JarvisProgressIndicator() }
             if let error { Text(error); Button("Retry") { Task { await load() } } }
             else if !loading && tasks.isEmpty { Text("No tasks") }
             let states = Dictionary(grouping: tasks, by: \.state)

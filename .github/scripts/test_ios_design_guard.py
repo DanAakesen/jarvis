@@ -72,6 +72,25 @@ class DesignGuardTests(unittest.TestCase):
                 "apps/ios/Jarvis/Feature.swift: unavailableState count 1 exceeds baseline 0",
             ])
 
+    def test_raw_indeterminate_progress_uses_shared_recipe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Jarvis/Feature.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                'ProgressView()\nProgressView("Loading")\nProgressView(value: progress)\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawLoadingIndicator"], 2)
+
+    def test_shared_progress_indicator_owns_native_progress_view(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            file = root / "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisProgressIndicator.swift"
+            file.parent.mkdir(parents=True)
+            file.write_text("ProgressView()\n", encoding="utf-8")
+            self.assertEqual(guard.scan(root), {})
+
     def test_seeded_haptic_call_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

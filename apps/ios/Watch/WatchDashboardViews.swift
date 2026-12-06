@@ -27,7 +27,7 @@ struct WatchDashboardView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     dashboardActions
                     if loading && connection.dashboard == nil {
-                        ProgressView("Loading dashboard").font(.caption)
+                        JarvisProgressIndicator(title: "Loading dashboard").font(.caption)
                     }
                     if let failure = connection.dashboardError, connection.reachable {
                         Text(failure).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)

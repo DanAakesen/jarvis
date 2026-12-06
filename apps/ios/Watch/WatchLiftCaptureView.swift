@@ -158,7 +158,7 @@ struct WatchLiftCaptureView: View {
                     JarvisWatchAction(title: "Voice", kind: .voice, action: voice)
                         .disabled(!connection.reachable || capture.draft.phase == .submitting || capture.draft.phase == .uncertain)
                     if capture.draft.phase == .submitting {
-                        HStack { ProgressView(); Text("Saving…").font(.caption) }
+                        HStack { JarvisProgressIndicator(); Text("Saving…").font(.caption) }
                     }
                     if model.voiceID != nil {
                         Text("End voice before saving a typed lift.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)

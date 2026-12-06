@@ -61,7 +61,7 @@ struct FactoryTaskActivitySurface: View {
             if let flowStages, !flowStages.isEmpty {
                 FactoryActivityProgressRail(stages: flowStages, accent: accent)
             } else if !isStale && isRunning {
-                    ProgressView()
+                    JarvisProgressIndicator()
                         .progressViewStyle(.linear)
                         .tint(accent)
                         .accessibilityLabel(

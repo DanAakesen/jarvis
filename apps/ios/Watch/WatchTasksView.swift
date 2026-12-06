@@ -34,7 +34,7 @@ struct WatchTasksView: View {
                 choices: [(.today, "Today"), (.upcoming, "Upcoming")],
                 selection: $tab, compact: true, counts: tabCounts
             ).listRowBackground(Color.clear).listRowInsets(EdgeInsets())
-            if loading { ProgressView("Loading tasks").listRowBackground(Color.clear) }
+            if loading { JarvisProgressIndicator(title: "Loading tasks").listRowBackground(Color.clear) }
             if let failure {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(failure).font(.footnote)

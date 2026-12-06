@@ -410,8 +410,7 @@ private struct VoiceVisualPage: View {
         let source = presented.view.workspaceSource
         switch source?.status {
         case .running:
-            ProgressView(text(.voicePanelUpdating))
-                .controlSize(.small)
+            JarvisProgressIndicator(title: text(.voicePanelUpdating), controlSize: .small)
         case .partial:
             Label(source?.reason ?? text(.voicePanelPartial), systemImage: "exclamationmark.triangle")
                 .font(.footnote)

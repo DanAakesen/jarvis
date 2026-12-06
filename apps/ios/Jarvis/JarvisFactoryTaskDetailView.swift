@@ -110,7 +110,7 @@ struct JarvisFactoryTaskDetailView: View {
                     Task { await refreshDeliveryStatus(taskID: task.id, task: task) }
                 } label: {
                     if deliveryLoading {
-                        ProgressView().controlSize(.small)
+                        JarvisProgressIndicator(controlSize: .small)
                     } else {
                         JarvisIcon(.arrowClockwise)
                             .font(.system(size: 14, weight: .semibold))

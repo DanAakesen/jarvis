@@ -8,7 +8,7 @@ struct WatchReadState: View {
     let emptyText: String
     let retry: () -> Void
     var body: some View {
-        if loading { ProgressView("Loading").font(.caption) }
+        if loading { JarvisProgressIndicator(title: "Loading").font(.caption) }
         if let failure {
             Text(failure).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             Button("Retry", action: retry).disabled(loading)
