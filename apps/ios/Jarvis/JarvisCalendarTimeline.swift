@@ -71,6 +71,7 @@ struct JarvisCalendarTimeline: View {
                     }
                 }
             }
+            allDayEvents
             ScrollView(.vertical) {
                 GeometryReader { geo in
                     let width = max(1, (geo.size.width - gutter) / CGFloat(days.count))
@@ -121,6 +122,7 @@ struct JarvisCalendarTimeline: View {
                                     .contentShape(Rectangle())
                                     .gesture(moveGesture(slot.event, width: width))
                                     .onTapGesture { onSelect(slot.event) }
+                                    .accessibilityIdentifier("calendar.timeline.event.\(slot.event.id)")
                                     .accessibilityAddTraits(.isButton)
                                     .accessibilityAction { onSelect(slot.event) }
                                     .offset(x: gutter + CGFloat(index) * width + CGFloat(slot.lane) * column + (active ? shift.width : 0),
@@ -135,6 +137,41 @@ struct JarvisCalendarTimeline: View {
             // A 10-hour window centred in the 24-hour sheet starts at 07.00.
             .defaultScrollAnchor(.center, for: .initialOffset)
         }
+    }
+
+    private var allDayEvents: some View {
+        HStack(spacing: 4) {
+            Text("All day")
+                .font(.caption2)
+                .foregroundStyle(JarvisTextTone.secondary.style)
+                .frame(width: gutter - 3, alignment: .leading)
+            ForEach(days, id: \.self) { day in
+                let entries = events.filter { event in
+                    event.allDay == true && event.start < (calendar.date(byAdding: .day, value: 1, to: day) ?? day) &&
+                    event.end > day
+                }
+                VStack(spacing: 3) {
+                    ForEach(entries) { event in
+                        Button { onSelect(event) } label: {
+                            Text(event.title)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+                                .jarvisPadding(.horizontal, .xxSmall)
+                                .foregroundStyle(JarvisPalette.shared.primaryColor)
+                                .background(JarvisPalette.shared.primaryColor.opacity(0.17),
+                                            in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(event.title), all day")
+                        .accessibilityIdentifier("calendar.timeline.event.\(event.id)")
+                    }
+                    if entries.isEmpty { Color.clear.frame(height: theme.size.touchTarget) }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
