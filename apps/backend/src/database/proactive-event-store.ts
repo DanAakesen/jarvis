@@ -211,9 +211,9 @@ async function cancelInTransaction(
 
 export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectId: string): EventQueueStore {
   const owner = ownerObjectId.toLowerCase();
-  const dueClause = `processed_at IS NULL AND (retry_at IS NULL OR retry_at <= @now)
-    AND (claimed_until IS NULL OR claimed_until <= @now)
-    AND (not_before_at IS NULL OR not_before_at <= @now)`;
+  const availableClause = `processed_at IS NULL AND (retry_at IS NULL OR retry_at <= @now)
+    AND (claimed_until IS NULL OR claimed_until <= @now)`;
+  const dueClause = `${availableClause} AND (not_before_at IS NULL OR not_before_at <= @now)`;
   return {
     supportsSituationOutbox: true,
     async reconcileSituationOutbox(at, signal) {
@@ -523,15 +523,20 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset[0] ? date(recordset[0].due_at) : null;
     },
 
-    async claim(now, limit, leaseMs) {
+    async claim(now, limit, leaseMs, digestBefore) {
+      const eligible = digestBefore
+        ? `${availableClause} AND (not_before_at IS NULL OR not_before_at <= @digestBefore)
+          AND JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, '$.digest') = N'true'`
+        : dueClause;
       const { recordset } = await pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('now', sql.DateTime2, now)
         .input('until', sql.DateTime2, new Date(now.getTime() + leaseMs))
         .input('limit', sql.Int, limit)
+        .input('digestBefore', sql.DateTime2, digestBefore ?? null)
         .query<EventRow>(`WITH due AS (
             SELECT TOP (@limit) * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
-            WHERE owner_object_id = @owner AND ${dueClause}
+            WHERE owner_object_id = @owner AND ${eligible}
             ORDER BY received_at, id)
           UPDATE due SET claimed_until = @until, attempts = attempts + 1
           OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,

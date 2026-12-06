@@ -89,7 +89,8 @@ export interface EventQueueStore {
   hasWork(now: Date): Promise<boolean>;
   /** When the earliest unprocessed event becomes due, or null when none is waiting. */
   nextDueAt(): Promise<Date | null>;
-  claim(now: Date, limit: number, leaseMs: number): Promise<QueuedEvent[]>;
+  /** A scheduled wake can also claim only digest changes due by its next collection window. */
+  claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
   retryLater(ids: readonly string[], retryAt: Date): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
@@ -211,8 +212,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
     ...(row.materialHash !== undefined ? { materialHash: row.materialHash } : {}),
     ...(row.notBeforeAt !== undefined ? { notBeforeAt: row.notBeforeAt } : {}),
   });
-  const due = (row: MemoryRow, now: Date) => row.processedAt === null &&
-    (row.notBeforeAt == null || row.notBeforeAt <= now) &&
+  const due = (row: MemoryRow, now: Date, digestBefore?: Date) => row.processedAt === null &&
+    (!digestBefore || row.detail.digest === true) &&
+    (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
   return {
     supportsSituationOutbox: false,
@@ -300,8 +302,8 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         ));
       return times.length ? new Date(Math.min(...times)) : null;
     },
-    async claim(now, limit, leaseMs) {
-      const claimed = [...rows.values()].filter((row) => due(row, now))
+    async claim(now, limit, leaseMs, digestBefore) {
+      const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
         .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit);
       for (const row of claimed) {
         row.claimedUntil = new Date(now.getTime() + leaseMs);
