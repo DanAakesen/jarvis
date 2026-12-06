@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
 
-export type MemoryCategory = 'preference' | 'project_fact' | 'decision' | 'unfinished_task';
+export type MemoryCategory = string;
 export type MemorySearchMethod = 'vector' | 'fulltext' | 'substring';
 
 export interface MemorySource {
@@ -392,7 +392,7 @@ export function createMemoryStore(pool: sql.ConnectionPool): MemoryStore {
     await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
     try {
       const request = new sql.Request(transaction)
-        .input('category', sql.NVarChar(24), input.category)
+        .input('category', sql.NVarChar(80), input.category)
         .input('memoryKey', sql.NVarChar(100), input.key)
         .input('content', sql.NVarChar(2000), input.content)
         .input('sourceKind', sql.VarChar(12), source.kind)
@@ -659,7 +659,7 @@ export function createMemoryStore(pool: sql.ConnectionPool): MemoryStore {
         const result = await execute(request, signal, () => request.query<{
           category: MemoryCategory;
           memory_key: string;
-        }>(`DECLARE @category nvarchar(24);
+        }>(`DECLARE @category nvarchar(80);
           DECLARE @memoryKey nvarchar(100);
           IF @sourceKind = 'conversation'
             AND NOT EXISTS (SELECT 1 FROM dbo.messages WHERE id = @requestMessageId AND role = N'dan')

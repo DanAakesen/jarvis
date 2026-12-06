@@ -178,3 +178,5 @@ Roll back the dependent backend before running it.
 `0120_proactive_digest_windows.sql` adds a durable owner-scoped reservation for each proactive digest window.
 
 `0121_proactive_guidance_profile.sql` copies saved Proactive preferences into an empty About me profile and records a revision. It retains the previous column and preserves the profile on rollback.
+
+`0122_freeform_memory_categories.sql` widens Personal Memory category labels from the original four values to bounded free-form text. It preserves current and historical rows. Its down batch refuses to revert while any free-form category remains.

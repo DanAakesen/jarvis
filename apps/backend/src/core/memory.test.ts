@@ -189,6 +189,20 @@ describe('Personal Memory', () => {
     await expect(remember('æble dag')).rejects.toThrow(/letters in any language/u);
   });
 
+  it('accepts free-form nonblank categories and normalizes their text', async () => {
+    const fixture = memoryStore(new Map([['42', 'Remember that I prefer quiet rooms.']]));
+    const module = createMemoryModule({ store: fixture.store });
+    const remember = (category: unknown) => tool(module, 'memory_remember').execute({
+      category, key: 'room.preference', content: 'Prefers quiet rooms.',
+    }, ownerRequest('42'), AbortSignal.timeout(1_000));
+
+    expect(await remember('  Travel planning  ')).toMatchObject({ category: 'Travel planning', changed: true });
+    expect(await remember('Trave\u0301l')).toMatchObject({ category: 'Travél', changed: true });
+    for (const invalid of ['', '   ', 'x'.repeat(81), null, 2]) {
+      await expect(remember(invalid)).rejects.toBeInstanceOf(ToolRefusal);
+    }
+  });
+
   it('automatically captures one clearly stated fact without creating duplicate identities', async () => {
     const fixture = memoryStore(new Map([['42', 'I prefer afternoon appointments.']]));
     const module = createMemoryModule({
