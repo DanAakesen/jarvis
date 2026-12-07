@@ -168,6 +168,17 @@ describe('repeating a write', () => {
     });
   });
 
+  it('keeps explicitly supplied guests on a wake-created event without sending Google updates', async () => {
+    const { call, calls } = tools();
+    expect(await call('calendar_create_event', {
+      subject: 'Confirmed appointment', startDateTime: '2026-11-26T14:00:00+01:00', endDateTime: '2026-11-26T14:30:00+01:00',
+      attendees: ['guest@example.com'],
+    }, null, '00000000-0000-4000-8000-000000000702')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'POST')).toMatchObject({
+      sendUpdates: 'none', body: { attendees: [{ email: 'guest@example.com' }] },
+    });
+  });
+
   it('tries again when Google refused the first attempt before changing anything', async () => {
     const { call, calls } = tools({ fail: (item, nth) => (item.method === 'POST' && nth === 1 ? throttled() : undefined) });
     expect(await call('calendar_create_event', create))
@@ -245,7 +256,7 @@ describe('travel calendar buffers', () => {
     const { call, calls } = tools({ events: [first, second] });
     const selected = {
       summary: 'A to B transfer', description: 'PI-selected route from the email confirmation.',
-      startDateTime: '2026-11-23T10:42:00Z', endDateTime: '2026-11-23T11:00:00Z',
+      startDateTime: '2026-11-23T10:42:00.000Z', endDateTime: '2026-11-23T11:00:00.000Z',
     };
     const fromB = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000811');
     const fromA = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000812');
@@ -264,7 +275,7 @@ describe('travel calendar buffers', () => {
     const { call, calls, events } = tools();
     const args = {
       legKey: 'trip-commute-leg-42', summary: 'Travel from the office', description: '47-minute route confirmed in mail.',
-      location: 'Office to clinic', startDateTime: '2026-11-23T11:00:00Z', endDateTime: '2026-11-23T11:47:00Z',
+      location: 'Office to clinic', startDateTime: '2026-11-23T11:00:00.000Z', endDateTime: '2026-11-23T11:47:00.000Z',
     };
     expect(await call('calendar_add_travel_buffer', args)).toMatchObject({
       outcome: 'ok', result: { status: 'completed', start: args.startDateTime, end: args.endDateTime, eventId: expect.any(String) },

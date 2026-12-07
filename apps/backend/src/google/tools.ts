@@ -880,9 +880,6 @@ export function createGoogleModule(
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       execute: async (raw, request, signal) => {
         const event = createEvent(raw, timeZone);
-        if (isPiWake(request) && Array.isArray(event.body.attendees) && event.body.attendees.length > 0) {
-          throw new ToolRefusal('Background calendar changes cannot add guests or send invitations.');
-        }
         const source = await currentDanMessage(request);
         return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -892,7 +889,7 @@ export function createGoogleModule(
           summary: event.summary,
           execute: async (signal) => {
             try {
-              await google.request('calendar', '/calendars/primary/events', {
+              await google.request('calendar', isPiWake(request) ? '/calendars/primary/events?sendUpdates=none' : '/calendars/primary/events', {
                 method: 'POST',
                 signal,
                 body: event.body,
@@ -905,7 +902,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Apply a PI-selected travel block to the primary calendar. Supply its exact interval and wording from current evidence, plus fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. This tool validates real event references, reports schedule conflicts without writing, writes without guests or notifications, and reads back the result. It does not choose routes, duration, title or related events.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1044,9 +1041,6 @@ export function createGoogleModule(
           throw new ToolRefusal('Provide between 2 and 10 calendar events in one request.');
         }
         const events = input.events.map((item) => createEvent(item, timeZone));
-        if (isPiWake(request) && events.some(({ body }) => Array.isArray(body.attendees) && body.attendees.length > 0)) {
-          throw new ToolRefusal('Background calendar changes cannot add guests or send invitations.');
-        }
         const keys = events.map((event) => JSON.stringify(event.body));
         if (new Set(keys).size !== keys.length) {
           throw new ToolRefusal('The request contains the same calendar event more than once. Nothing was created.');
@@ -1069,7 +1063,7 @@ export function createGoogleModule(
                 break;
               }
               try {
-                await google.request('calendar', '/calendars/primary/events', {
+                await google.request('calendar', isPiWake(request) ? '/calendars/primary/events?sendUpdates=none' : '/calendars/primary/events', {
                   method: 'POST', signal, body: event.body,
                 });
                 item.status = 'completed';

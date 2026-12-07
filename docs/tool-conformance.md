@@ -29,8 +29,8 @@ and when this file no longer matches the registry.
 | Static contract ok | 174 |
 | Discoverable, top 3 | 168 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 165 |
-| Callable: refusal | 1 |
+| Callable: ok | 166 |
+| Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
 | Callable: not advertised (legacy) | 6 |
@@ -80,7 +80,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `backend_sleep` | core | chat and voice | unclassified | ok | "put the Jarvis backend to sleep" (en, #1) | ok (2 calls) | 37 |  |
 | `browser_do` | pc | chat and voice | action | ok | "go to dmi.dk and check the forecast" (en, #2) | ok (3 calls) | 64 |  |
 | `browser_do_shared` | pc | chat and voice | action | ok | "click the button on the page I am sharing" (en, #1) | ok (2 calls, 1 typed refusals or failures proven) | 49 |  |
-| `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add a 30 minute travel buffer before my meeting" (en, #1) | refusal | 84 | "The appointment no longer exists. Refresh the calendar before planning travel." |
+| `calendar_add_travel_buffer` | google | chat and voice | action | ok | "add an 18 minute travel buffer from my office to the clinic before my…" (en, #1) | ok | 212 |  |
 | `calendar_confirm_change` | google | HTTP only (legacy) | action | ok | n/a | not advertised | 39 | kept for cached clients; the door refuses it |
 | `calendar_create_event` | google | chat and voice | action | ok | "add a meeting with Anna tomorrow at 10 to my calendar" (en, #1) | ok (4 calls, 1 typed refusals or failures proven) | 287 |  |
 | `calendar_create_events` | google | chat and voice | action | ok | "plan lunch with Peter on Thursday" (en, #2) | ok (2 calls, 1 typed refusals or failures proven) | 324 |  |
