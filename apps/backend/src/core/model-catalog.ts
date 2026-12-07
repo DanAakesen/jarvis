@@ -33,7 +33,7 @@ const fallback: ModelDeployment[] = [
 ];
 
 export interface ModelCatalogueReader {
-  read(): Promise<ModelCatalogue>;
+  read(options?: { fresh?: boolean }): Promise<ModelCatalogue>;
   invalidate?(): void;
 }
 
@@ -225,9 +225,9 @@ export function createArmModelCatalogueReader({
   }
 
   return {
-    async read() {
+    async read({ fresh = false } = {}) {
       const currentTime = now();
-      if (cached && currentTime - cachedAt < 5 * 60_000) return cached;
+      if (!fresh && cached && currentTime - cachedAt < 5 * 60_000) return cached;
       if (inFlight) return inFlight;
       const generation = cacheGeneration;
       inFlight = (async () => {

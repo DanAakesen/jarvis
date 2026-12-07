@@ -67,6 +67,10 @@ Dan chose a row that slides aside to reveal separate icons and labels. All iPhon
 
 Keep Queued, Coding and PR open as the first three steps. After that, follow the pull request’s repository and target branch. Checks and review can overlap, and a merge queue appears where the branch uses one. Use the same evidence in iPhone, Windows, Live Activity and Chat. Dan chose the labelled glass progress rail with the Appearance primary colour for the active stage and secondary for completed stages.
 
+### 2026-12-03 · Refresh service health on every read
+
+Keep the public container probe lightweight and run the authenticated subsystem checks on each Status read. Send `no-store` on both responses. iPhone requests a fresh snapshot on every open and keeps the previous one available while loading or after an error. Retained runtime and smoke evidence keeps its original timestamps.
+
 ### 3 December 2026 — One Windows app with an embedded browser
 
 One standalone Electron application in `apps/windows` owns the desktop and floating widget. Dan chose one ongoing conversation, click activation, a separate embedded browsing session, the shared Microsoft registration, and shared iPhone Appearance. The PC bridge remains independent.
