@@ -81,8 +81,7 @@ def qualify(head: str) -> dict:
         if not pull["merged_at"] or pull["base"]["ref"] != "main":
             continue
         candidate = pull["head"]["sha"]
-        runs = api("/actions/workflows/ci.yml/runs?status=success"
-                   f"&head_sha={candidate}&per_page=10")["workflow_runs"]
+        runs = api(f"/actions/workflows/ci.yml/runs?head_sha={candidate}&per_page=10")["workflow_runs"]
         for run in runs:
             if (run["head_sha"] != candidate or run["conclusion"] != "success"
                     or run["event"] not in {"pull_request", "workflow_dispatch"}):

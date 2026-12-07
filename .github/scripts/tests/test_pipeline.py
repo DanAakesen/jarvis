@@ -110,6 +110,28 @@ class QualificationTests(unittest.TestCase):
                     self.assertEqual(qualify(CONTEXT["source"])["run"], 1)
 
 
+    def test_release_queries_exact_head_without_github_status_filter(self):
+        pull = {"number": 9, "merged_at": "now", "base": {"ref": "main"},
+                "head": {"sha": "e" * 40}}
+        run = {"id": 1, "head_sha": "e" * 40, "conclusion": "success", "run_attempt": 1,
+               "event": "pull_request"}
+        receipt = {**CONTEXT, "kind": "qualification", "qualified": True,
+                   "pull_request": 9, "head": "e" * 40, "evidence_artifact": {"id": 2}}
+        with (patch("release_state.git", return_value=CONTEXT["tree"]),
+              patch("release_state.api", side_effect=[[pull], {"workflow_runs": [run]}]) as api_call,
+              patch("release_state.artifact", return_value=receipt)):
+            self.assertEqual(qualify(CONTEXT["source"])["run"], 1)
+        self.assertEqual(api_call.call_args_list[1].args[0],
+                         "/actions/workflows/ci.yml/runs?head_sha=" + "e" * 40 + "&per_page=10")
+
+        failed_run = run | {"conclusion": "failure"}
+        with (patch("release_state.git", return_value=CONTEXT["tree"]),
+              patch("release_state.api", side_effect=[[pull], {"workflow_runs": [failed_run]}]),
+              patch("release_state.artifact", return_value=receipt)):
+            with self.assertRaisesRegex(RuntimeError, "qualification"):
+                qualify(CONTEXT["source"])
+
+
 class SecretHandlingTests(unittest.TestCase):
     def test_budget_contact_values_are_compared_only_in_memory(self):
         configured = "synthetic.one@example.test, synthetic.two@example.test"
