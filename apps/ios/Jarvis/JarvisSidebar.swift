@@ -179,6 +179,7 @@ struct JarvisSidebarReveal<Page: View>: View {
 struct JarvisSidebar: View {
     @EnvironmentObject private var navigation: JarvisNavigationModel
     @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .body) private var sidebarIconFrameWidth: CGFloat = JarvisSidebarMetrics.sidebarIconColumnWidth
     @FocusState private var focusedDestination: JarvisDestination?
     @FocusState private var settingsFocused: Bool
     @State private var hoveredDestination: JarvisDestination?
@@ -266,7 +267,7 @@ struct JarvisSidebar: View {
                 Image(systemName: destination.symbolName)
                     .jarvisThemeFont(points: JarvisSidebarMetrics.sidebarIconSize)
                     .foregroundStyle(destination.isNavigable ? JarvisPalette.shared.primaryColor : Color.secondary)
-                    .frame(width: JarvisSidebarMetrics.sidebarIconColumnWidth)
+                    .frame(width: sidebarIconFrameWidth)
                 Text(destination.localizedTitle(language: language))
                     .font(.body.weight(isHighlighted ? .semibold : .regular))
                 Spacer(minLength: 0)
