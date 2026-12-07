@@ -438,6 +438,7 @@ struct ContentView: View {
         } else if destination == .proactive {
             JarvisProactiveArea(
                 client: proactiveClient,
+                notesClient: notesClient,
                 settingsClient: settingsClient,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },

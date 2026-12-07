@@ -16,6 +16,11 @@ test("notes paths and search strings use URL query encoding",()=>{
   assert.deepEqual([...parsed.searchParams],[["path",path]]);
   assert.throws(()=>workspaceRequest("https://example.test"));
 });
+test("Inbox reads accept only the two explicit scopes",()=>{
+  assert.deepEqual(workspaceRequest("inboxItems",{}),{method:"GET",path:"/inbox/items?limit=200"});
+  assert.deepEqual(workspaceRequest("inboxItems",{scope:"work"}),{method:"GET",path:"/inbox/items?scope=work&limit=200"});
+  assert.throws(()=>workspaceRequest("inboxItems",{scope:"../settings"}));
+});
 test("Saves preserve original versions and use the owning Vault routes",()=>{
   const task={path:"Personal/tasks.md",line:2,text:"Review",version:"abc",newText:"Review draft"};
   assert.deepEqual(workspaceRequest("saveTask",task),{method:"PUT",path:"/vault/tasks",body:task});

@@ -9,6 +9,9 @@ export const MAX_INBOX_QUOTE_BYTES = 16 * 1024;
 export const MAX_INBOX_TITLE_LENGTH = 120;
 const maxFileNameTitleLength = 80;
 const timeZone = 'Europe/Copenhagen';
+const inboxScopeComment = /^[ \t]*<!--[ \t]*jarvis-inbox-scope:([^>\s]+)[ \t]*-->[ \t]*(?:\r?\n|$)/gimu;
+const anyInboxScopeComment = /^[ \t]*<!--[ \t]*jarvis-inbox-scope:[^>]*-->[ \t]*(?:\r?\n|$)/gimu;
+export type InboxScope = 'work' | 'personal';
 
 export class InboxError extends Error {
   constructor(
@@ -68,7 +71,7 @@ export function inboxPath(date: string, title: string, copy = 1): string {
   return path;
 }
 
-/** The Closed path for a live note: same name, with a copy suffix when that name is taken. */
+/** The Jarvis Inbox Closed path for a live note: same name, with a copy suffix when that name is taken. */
 export function closedPathFor(path: string, copy = 1): string {
   if (!isLiveInboxPath(path)) throw new InboxError('invalid', 'Only live inbox notes can be closed.');
   const name = path.slice('Inbox/'.length, -'.md'.length);
@@ -89,6 +92,7 @@ export function cleanTitle(value: unknown): string {
   const title = value
     .normalize('NFC')
     .replace(anyIdComment, ' ')
+    .replace(anyInboxScopeComment, ' ')
     .replace(controlCharacters, ' ')
     .replace(/^#+\s*/u, '')
     .replace(/\s+/gu, ' ')
@@ -107,6 +111,7 @@ export function cleanText(value: unknown, field: string, maxBytes: number): stri
     .normalize('NFC')
     .replace(/\r\n?/gu, '\n')
     .replace(anyIdComment, '')
+    .replace(anyInboxScopeComment, '')
     .replace(controlCharacters, (character) => character === '\n' || character === '\t' ? character : '')
     .trim();
   if (Buffer.byteLength(text, 'utf8') > maxBytes) {
@@ -118,6 +123,19 @@ export function cleanText(value: unknown, field: string, maxBytes: number): stri
 export function noteId(content: string): string | undefined {
   const matches = [...content.matchAll(idComment)];
   return matches.at(-1)?.[1]?.toLowerCase();
+}
+
+/** Only explicit metadata written by the inbox store defines scope; legacy notes remain unknown. */
+export function noteScope(content: string): InboxScope | undefined {
+  const matches = [...content.matchAll(inboxScopeComment)];
+  if (matches.length !== 1) return undefined;
+  const scope = matches[0]?.[1];
+  return scope === 'work' || scope === 'personal' ? scope : undefined;
+}
+
+/** Remove the internal scope marker from any content shown to a person or another model. */
+export function withoutInboxScopeMetadata(content: string): string {
+  return content.replace(anyInboxScopeComment, '');
 }
 
 /** Identity for a note written by another tool: stable per path until the id comment exists. */
@@ -136,7 +154,7 @@ export function datePrefix(path: string): string | undefined {
 }
 
 export function noteExcerpt(content: string, maxLength = 280): string {
-  return withoutIdComment(content).split('\n')
+  return withoutInboxScopeMetadata(withoutIdComment(content)).split('\n')
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('#') && !line.startsWith('>'))
     .join(' ')
@@ -147,10 +165,17 @@ export function withoutIdComment(content: string): string {
   return content.replace(anyIdComment, '').replace(/\n{3,}/gu, '\n\n').trimEnd();
 }
 
-/** The hidden id is the last line of the note; it is added (or restored) here and nowhere else. */
-export function withId(content: string, id: string): string {
+/** Jarvis Inbox metadata stays on the final lines and never becomes visible note text. */
+export function withId(content: string, id: string, scope?: InboxScope): string {
   if (!isInboxId(id)) throw new InboxError('invalid', 'The inbox id is invalid.');
-  return `${withoutIdComment(content)}\n\n<!-- jarvis-inbox:${id} -->\n`;
+  if (scope !== undefined && scope !== 'work' && scope !== 'personal') {
+    throw new InboxError('invalid', 'The inbox scope is invalid.');
+  }
+  const body = withoutInboxScopeMetadata(content)
+    .replace(anyIdComment, '')
+    .replace(/[ \t]*(?:\r?\n)*$/u, '');
+  const scopeLine = scope === undefined ? '' : `<!-- jarvis-inbox-scope:${scope} -->\n\n`;
+  return `${body}\n\n${scopeLine}<!-- jarvis-inbox:${id} -->\n`;
 }
 
 function copenhagenParts(at: Date) {
@@ -179,6 +204,8 @@ export function trailDay(at: Date): string {
 export interface NoteDraft {
   readonly title: string;
   readonly note?: string | undefined;
+  /** Explicit classification only; absent means the item has no known scope. */
+  readonly scope?: InboxScope | undefined;
   /** The owner's own words, kept verbatim in a quote. */
   readonly quote?: string | undefined;
   /** Where the words came from, for example "voice" or "chat". */
@@ -196,7 +223,7 @@ export function composeNote(draft: NoteDraft, id: string, at: Date): string {
   const quoted = quote
     ? `${`${attribution}: "${quote}"`.split('\n').map((line) => `> ${line}`.trimEnd()).join('\n')}\n\n`
     : '';
-  const content = withId(`# ${title}\n\n${quoted}${note}`, id);
+  const content = withId(`# ${title}\n\n${quoted}${note}`, id, draft.scope);
   assertSavable(content);
   return content;
 }
@@ -218,7 +245,7 @@ export function appendTrail(content: string, line: string, at: Date, id: string)
   const next = lastHeading && /^trail$/iu.test(lastHeading[1]!)
     ? `${body}\n${entry}`
     : `${body}\n\n## Trail\n${entry}`;
-  const result = withId(next, id);
+  const result = withId(next, id, noteScope(content));
   assertSavable(result);
   return result;
 }
