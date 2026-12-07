@@ -2,9 +2,24 @@ import { createHash } from 'node:crypto';
 import type { VaultGraphFile, VaultSearchHit } from '../database/memory-store.js';
 import { hasCredentialMarker, hasSensitiveMarker } from '../core/memory-policy.js';
 import { isInboxPath } from '../inbox/note.js';
+import { createPiArea, type PiVault } from './area.js';
 
 export const MANAGED_VAULT_MAP_PATH = 'PI/Notes/Vault map.md';
 export const MANAGED_VAULT_MAP_MAX_CHARACTERS = 2_400;
+
+/** Reflection can maintain one navigation file in the owner's Vault. */
+export function createManagedVaultMapStore(vault: PiVault) {
+  const area = createPiArea({ vault });
+  return {
+    async readCurrent(signal: AbortSignal) {
+      return (await area.read(MANAGED_VAULT_MAP_PATH, signal))?.content ?? null;
+    },
+    update(expected: string, existed: boolean, sourceHash: string, links: string, signal: AbortSignal) {
+      return area.transform(MANAGED_VAULT_MAP_PATH, signal, 'PI: curate Vault map', current =>
+        updateManagedVaultMap(current, expected, existed, sourceHash, links));
+    },
+  };
+}
 
 const startMarker = '<!-- jarvis-managed-vault-map:start -->';
 const endMarker = '<!-- jarvis-managed-vault-map:end -->';
