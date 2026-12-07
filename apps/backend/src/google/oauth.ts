@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const REQUEST_TIMEOUT_MS = 20_000;
 
@@ -23,6 +25,8 @@ export interface GoogleTokenProviderOptions {
 
 export interface GoogleTokenProvider {
   getToken(signal: AbortSignal): Promise<string>;
+  /** Opaque account-grant identity, stable across access-token refreshes. */
+  grantKeyFor?(accessToken: string): string | undefined;
 }
 
 async function responseJson(response: Response): Promise<unknown> {
@@ -74,10 +78,11 @@ export function createGoogleTokenProvider({
   fetch: fetcher = fetch,
   now = Date.now,
 }: GoogleTokenProviderOptions): GoogleTokenProvider {
-  let cachedToken: { value: string; expiresAt: number } | undefined;
+  let cachedToken: { value: string; expiresAt: number; grantKey: string } | undefined;
   let refreshRequest: Promise<string> | undefined;
 
   return {
+    grantKeyFor: value => cachedToken?.value === value ? cachedToken.grantKey : undefined,
     async getToken(signal) {
       signal.throwIfAborted();
       if (cachedToken && cachedToken.expiresAt - 60_000 > now()) return cachedToken.value;
@@ -127,7 +132,8 @@ export function createGoogleTokenProvider({
             !Number.isFinite(expiresIn) || expiresIn <= 0 || expiresIn > 86_400) {
           throw new GoogleOAuthError('unavailable');
         }
-        cachedToken = { value: token, expiresAt: now() + expiresIn * 1000 };
+        const grantKey = createHash('sha256').update('jarvis:google-grant:').update(credentials.refreshToken).digest('hex');
+        cachedToken = { value: token, expiresAt: now() + expiresIn * 1000, grantKey };
         return token;
       })().finally(() => { refreshRequest = undefined; });
       return waitForSignal(refreshRequest, signal);

@@ -24,21 +24,29 @@ it('archives an Inbox-only post once and uses one Inbox item and one push for re
   const conversations = memoryConversations();
   const push = vi.fn();
   const chat = createBrainComms({ conversations: conversations.store, ownerObjectId: 'o', push, announce: vi.fn(), now: () => new Date() });
+  const enqueue = vi.fn(async () => {});
   const service = createXWatchDelivery(inbox, undefined, async (id, text, signal, title) => {
     await chat.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
-  });
-  const notice = { id: '12345', title: 'Post from @example', text: 'A qualifying X announcement.', createdAt: '2026-12-03T07:00:00Z', push: false, reset: false };
+  }, { enqueue });
+  const notice = { id: '12345', title: 'Post from @example', text: 'A qualifying X announcement.', createdAt: '2026-12-03T07:00:00Z', push: false, reset: false, watchIds: ['person', 'topic'] };
   const signal = new AbortController().signal;
   await service(notice, signal);
   await service(notice, signal);
   expect(records.size).toBe(1);
   expect(push).not.toHaveBeenCalled();
-  const pushNotice = { ...notice, id: '12346', push: true };
-  await service(pushNotice, signal);
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: 'watch.matched', detail: expect.objectContaining({
+    delivery: 'inbox_only', watchIds: ['person', 'topic'], path: 'Inbox/2026-12-03 X post 12345.md',
+  }) }));
+  const pushNotice = { ...notice, id: '12346', push: true,
+    sourceText: 'The release supports desktop. '.repeat(60) + 'Mobile handoffs ship later.' };
+  enqueue.mockRejectedValueOnce(new Error('review queue offline'));
+  await expect(service(pushNotice, signal)).rejects.toThrow('review queue offline');
   await service(pushNotice, signal);
   expect(records.size).toBe(2);
   expect([...records.keys()]).toContain('Inbox/2026-12-03 X post 12346.md');
   expect(push).toHaveBeenCalledOnce();
+  expect(records.get('Inbox/2026-12-03 X post 12346.md')?.content).toContain('Watch delivery: Inbox and notification.');
+  expect(records.get('Inbox/2026-12-03 X post 12346.md')?.content).toContain('Mobile handoffs ship later.');
   expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
     notificationTitle: 'Post from @example',
   });

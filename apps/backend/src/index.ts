@@ -93,9 +93,9 @@ import { createGitHubReleaseGraphReader } from './github/release-graph.js';
 import { createChecksLoop } from './github/checks-loop.js';
 import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
-import { digestChange, vaultDigestChange } from './proactive/events/digest.js';
+import { vaultChangeEvent } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
-import type { ProactiveEventSink } from './proactive/events/types.js';
+import { isDigestChange, type ProactiveEventSink } from './proactive/events/types.js';
 import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
@@ -224,7 +224,7 @@ import { registerProactive } from './proactive/composition.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
 import { createXSource } from './proactive/sources/x.js';
-import { readDigestLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
+import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
@@ -728,7 +728,7 @@ try {
       onTaskWrite: () => triggerTaskReminderPlanning(),
       onIndexChange: async change => {
         if (!proactiveEventSink || change.path.startsWith('PI/')) return;
-        await proactiveEventSink.enqueue(vaultDigestChange(change, new Date()));
+        await proactiveEventSink.enqueue(vaultChangeEvent(change, new Date()));
       },
       memoryStore,
       apiMemoryStore: memoryStore,
@@ -1168,9 +1168,9 @@ try {
       const event = githubEvent(mapping, now);
       if (event && (mapping.kind !== 'workflow_run' || mapping.conclusion !== 'success' || mapping.deploymentWorkflow === true)) {
         const own = [event.detail?.actor, event.detail?.commenter].includes('jarvis-software-factory[bot]');
-        enqueueProactiveEvent(digestChange({
+        enqueueProactiveEvent({
           ...event, detail: { ...event.detail, jarvisMade: own }, baseline: own,
-        }, now));
+        });
       }
     },
   });
@@ -1947,20 +1947,14 @@ try {
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
       await chatDelivery.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
-    }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
+    }, { enqueue: async event => {
+      await proactiveEventSink?.enqueue(event);
+    } }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
       getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
       receive: async (postId, watchIds, receivedAt, notice) => {
         await posts.receive(postId, watchIds, receivedAt, notice);
-        if (notice) {
-          delivery.wake();
-          // The direct watchlist delivery owns outreach for this post; keep the observation without a second wake.
-          enqueueProactiveEvent(digestChange({
-            source: 'x', kind: 'observation.changed', dedupeKey: `x:post:${postId}`,
-            summary: notice.title, detail: { ref: `https://x.com/i/web/status/${postId}`, directDelivery: true },
-            baseline: true, occurredAt: receivedAt,
-          }, receivedAt));
-        }
+        if (notice) delivery.wake();
       },
       token: async signal => {
         const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
@@ -2036,11 +2030,14 @@ try {
           afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
-          readWakeSources: (context) => readWakeSources(piSources, context, vaultClient),
-          ...(config.inboxEnabled && inboxIndex ? { readDigestLooseEnds: signal => readDigestLooseEnds(inboxIndex, signal) } : {}),
-          ...(piRecall ? { readDigestRecall: async (events, signal) => {
+          readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),
+          ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal, includeWatchedPosts) =>
+            readLooseEnds(inboxIndex, signal, includeWatchedPosts, vaultIndexStore) } : {}),
+          ...(piRecall && memoryStore ? { readChangeRecall: async (events, signal) => {
             const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
-            const result = await piRecall(text, signal, false);
+            const result = events.some(isDigestChange)
+              ? await piRecall(text, signal, false)
+              : await readFusedRecallContext(memoryStore, '', text, signal);
             return result.count ? [result.context] : [];
           } } : {}),
           readOwnerContext: async () => settingsStore

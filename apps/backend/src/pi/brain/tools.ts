@@ -24,6 +24,7 @@ import type { OutreachHoldReason } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
+import { MAX_WAKE_EVENTS } from './wake.js';
 
 const noteName = /^[^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}.][^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}]{0,95}$/u;
 
@@ -80,10 +81,10 @@ export function createBrainTools(options: {
     name: 'message_dan',
     description: [
       'Tell Dan something, as a chat message from Jarvis that always pushes to his phone and Watch. Only for a background wake; in a chat turn I answer in the reply instead.',
-      `Send it only when it is worth interrupting him: something he would want to know now or soon, a decision he has to make, or a result he asked to be kept updated on. Say it in his language, plainly and briefly (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters), with what, why it matters and what he can do. Do not repeat what he was already told, and do not send greetings or status noise.`,
+      `Send the useful findings from this review, grouping related changes. Explain what you established, why it matters and what Dan can do, in his language (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters). Check prior outreach for duplicates.`,
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
-      'Evidence is required. For a wake event, use the event ID from the wake as ref, its source identity from detail when available, and the printed observed and verified instants. For a source lookup, use the exact current situation ref, identity, original observation time and provider verification time. The server refuses any evidence tuple it did not provide for this wake or current state.',
+      'For wake evidence, pass the IDs printed next to the events in eventIds. The server supplies their sources and timestamps. For additional evidence from a source lookup, supply its verified situation tuple in evidence. List all contributing sources in evidenceSources.',
       'There is a daily limit and exact repeats are refused; the result says so. Report success only from the result.',
     ].join(' '),
     execution: { defaultEffect: 'action' },
@@ -99,8 +100,12 @@ export function createBrainTools(options: {
           type: 'array',
           items: { enum: [...sourceIds] },
           minItems: 1,
-          maxItems: 4,
+          maxItems: sourceIds.length,
           uniqueItems: true,
+        },
+        eventIds: {
+          type: 'array', minItems: 1, maxItems: MAX_WAKE_EVENTS, uniqueItems: true,
+          items: { type: 'string', minLength: 1, maxLength: 160 },
         },
         evidence: {
           type: 'array',
@@ -127,7 +132,7 @@ export function createBrainTools(options: {
           items: { type: 'string', minLength: 1, maxLength: 120, pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]*$' },
         },
       },
-      required: ['text', 'category', 'suggestionScope', 'evidenceSources', 'evidence'],
+      required: ['text', 'category', 'suggestionScope', 'evidenceSources'],
       additionalProperties: false,
     },
     execute: async (input, request, signal) => {
@@ -157,8 +162,18 @@ export function createBrainTools(options: {
       const submittedEvidence = isRecord(input) && Array.isArray(input.evidence)
         ? input.evidence
         : [];
+      const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
+      if (eventIds.length > MAX_WAKE_EVENTS || new Set(eventIds).size !== eventIds.length) {
+        return refuse('invalid_message', 'Use each offered event ID at most once.');
+      }
+      const citedEvents: PiProactiveEvidence[] = [];
+      for (const eventId of eventIds) {
+        const refs = brain.evidence?.filter(entry => entry.origin === 'event' && entry.ref === eventId);
+        if (!refs?.length) return refuse('missing_evidence', 'That event ID is not in this wake.');
+        citedEvents.push(...refs);
+      }
       const evidence: PiProactiveEvidence[] = [];
-      for (const value of submittedEvidence) {
+      for (const value of [...submittedEvidence, ...citedEvents]) {
         if (!isRecord(value) ||
             typeof value.source !== 'string' || !sourceIds.includes(value.source as SourceId) ||
             (value.ref !== null && typeof value.ref !== 'string') ||
@@ -223,7 +238,7 @@ export function createBrainTools(options: {
         } else {
           return refuse('missing_evidence', 'Exact source evidence is required for a proactive message. Nothing was sent.');
         }
-        const needsSituation = followUpIds.length > 0 || evidence.length > 0;
+        const needsSituation = followUpIds.length > 0 || submittedEvidence.length > 0;
         const view = needsSituation
           ? options.situation
             ? await options.situation.read(signal)
@@ -269,6 +284,12 @@ export function createBrainTools(options: {
           }
           return { ...known };
         });
+        if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
+          return refuse('source_policy', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
+        }
+        if (canonicalEvidence.every(entry => entry.xDelivery === 'already_notified')) {
+          return refuse('repeat', 'This X alert has already been delivered. Add context to its Inbox item, or cite additional evidence for a new finding.');
+        }
         if (category === 'weather' || relatedCategories.includes('weather') || evidenceSources.includes('weather')) {
           const forecast = await options.weather?.read({ now: options.now(), settings, signal });
           if (!forecast || !supportsWeatherMessage(forecast.facts, canonicalEvidence)) {

@@ -3,6 +3,8 @@ import type { ActivityAlert } from '../../alerts.js';
 import { taskStatusMessage, taskStatusNotification } from '../../factory/task-status-notifications.js';
 import type { TaskEventMessage } from '../../factory/task-store.js';
 import type { GithubWebhookMapping } from '../../github/webhook-mapping.js';
+import { VAULT_REPOSITORY } from '../../vault/github-client.js';
+import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { dayKey, localTimeLabel } from '../time.js';
 import type { SourceFact } from '../types.js';
 import { EVENT_SUMMARY_MAX, type ProactiveEventInput } from './types.js';
@@ -13,6 +15,12 @@ import { EVENT_SUMMARY_MAX, type ProactiveEventInput } from './types.js';
  */
 function oneLine(value: string, max: number): string {
   return Array.from(value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').replace(/\s+/gu, ' ').trim()).slice(0, max).join('');
+}
+
+/** GitHub titles, comments and commit messages are external text; never carry credential-like content to PI. */
+function safeExternalText(value: string, max: number): string {
+  const cleaned = oneLine(value, max);
+  return hasCredentialMarker(value) || hasCredentialMarker(cleaned) ? '[redacted content]' : cleaned;
 }
 
 /** The summary column counts UTF-16 units, so clip by units and never split a surrogate pair. */
@@ -34,9 +42,13 @@ function localStamp(date: Date): string {
  */
 function githubSignal(
   kind: string, key: string, summary: string, detail: Record<string, unknown>, occurredAt: Date,
+  identity?: string, material?: unknown,
 ): ProactiveEventInput {
   const dedupeKey = `github:${key}`;
-  return { source: 'github', kind, dedupeKey, material: dedupeKey, summary: summaryLine(summary), detail, occurredAt };
+  return {
+    source: 'github', kind, dedupeKey, material: material ?? dedupeKey, summary: summaryLine(summary), detail, occurredAt,
+    ...(identity ? { identity } : {}),
+  };
 }
 
 /**
@@ -48,16 +60,46 @@ function githubSignal(
  */
 export function githubEvent(mapping: GithubWebhookMapping, now: Date): ProactiveEventInput | undefined {
   const by = (actor: string | null) => actor ? ` (by ${actor})` : '';
+  if (mapping.kind === 'push') {
+    // Vault pushes are reviewed from the indexed note changes below, so they must not create a second GitHub wake.
+    if (mapping.repository.toLowerCase() === VAULT_REPOSITORY.toLowerCase() || mapping.commits.length === 0) return undefined;
+    const commits = mapping.commits.map(commit => ({
+      sha: commit.sha.slice(0, 12),
+      message: safeExternalText(commit.message, 140),
+      ...(commit.author ? { author: commit.author } : {}),
+      ...(commit.at ? { at: commit.at } : {}),
+      ...(commit.url ? { url: commit.url } : {}),
+      ...(commit.added.length ? { added: commit.added.map(path => safeExternalText(path, 80)) } : {}),
+      ...(commit.modified.length ? { modified: commit.modified.map(path => safeExternalText(path, 80)) } : {}),
+      ...(commit.removed.length ? { removed: commit.removed.map(path => safeExternalText(path, 80)) } : {}),
+    }));
+    const lead = commits.map(commit => commit.message).filter(message => message !== '[redacted content]').slice(0, 2).join('; ');
+    const branch = mapping.ref.startsWith('refs/heads/') ? mapping.ref.slice('refs/heads/'.length) : mapping.ref;
+    return {
+      source: 'github', kind: 'push.commits',
+      dedupeKey: `github:push:${mapping.repository}:${mapping.ref}`,
+      identity: `github:push:${mapping.repository}:${mapping.ref}`,
+      material: mapping.sha,
+      summary: summaryLine(`Push to ${oneLine(branch, 80)} on ${mapping.repository}: ${lead || `${commits.length} commit${commits.length === 1 ? '' : 's'}`}${by(mapping.actor)}`),
+      detail: {
+        repository: mapping.repository, branch: oneLine(branch, 80), sha: mapping.sha.slice(0, 12),
+        commits, ...(mapping.before ? { before: mapping.before.slice(0, 12) } : {}),
+        ...(mapping.url ? { url: mapping.url } : {}), ...(mapping.actor ? { actor: mapping.actor } : {}),
+      },
+      occurredAt: new Date(mapping.at),
+    };
+  }
   if (mapping.kind === 'workflow_run') {
     if (mapping.status !== 'completed') return undefined;
     const result = mapping.conclusion ?? 'unknown';
     return {
       source: 'github', kind: `workflow_run.${result}`,
       dedupeKey: `github:workflow_run:${mapping.repository}:${mapping.id}:${result}`,
-      summary: `Workflow "${oneLine(mapping.name, 80)}" ${result} on ${mapping.repository} (${oneLine(mapping.branch, 60)})`,
+      summary: `Workflow "${safeExternalText(mapping.name, 80)}" ${result} on ${mapping.repository} (${oneLine(mapping.branch, 60)})`,
       detail: {
-        repository: mapping.repository, workflow: oneLine(mapping.name, 80), branch: oneLine(mapping.branch, 60),
+        repository: mapping.repository, workflow: safeExternalText(mapping.name, 80), branch: oneLine(mapping.branch, 60),
         trigger: mapping.event, deployment: mapping.deploymentWorkflow === true, runNumber: mapping.runNumber,
+        ...(mapping.url ? { url: mapping.url } : {}),
       },
       occurredAt: mapping.completedAt ? new Date(mapping.completedAt) : now,
     };
@@ -72,32 +114,60 @@ export function githubEvent(mapping: GithubWebhookMapping, now: Date): Proactive
     };
   }
   if (mapping.kind === 'release') {
-    const name = mapping.name && mapping.name !== mapping.tag ? ` "${oneLine(mapping.name, 100)}"` : '';
+    const name = mapping.name && mapping.name !== mapping.tag ? ` "${safeExternalText(mapping.name, 100)}"` : '';
     return githubSignal(
       'release.published', `release:${mapping.repository}:${mapping.id}:${mapping.publishedAt}`,
-      `${mapping.prerelease ? 'Pre-release' : 'Release'} ${oneLine(mapping.tag, 80)}${name} published on ${mapping.repository}${by(mapping.actor)}`,
+      `${mapping.prerelease ? 'Pre-release' : 'Release'} ${safeExternalText(mapping.tag, 80)}${name} published on ${mapping.repository}${by(mapping.actor)}`,
       {
-        repository: mapping.repository, tag: oneLine(mapping.tag, 80), prerelease: mapping.prerelease,
+        repository: mapping.repository, tag: safeExternalText(mapping.tag, 80), prerelease: mapping.prerelease,
+        ...(mapping.url ? { url: mapping.url } : {}),
         ...(mapping.actor ? { actor: mapping.actor } : {}),
       },
       new Date(mapping.publishedAt),
     );
   }
   if (mapping.kind === 'issue') {
+    if (mapping.action === 'edited') {
+      const beforeTitle = mapping.beforeTitle === undefined ? undefined : safeExternalText(mapping.beforeTitle, 180);
+      const title = safeExternalText(mapping.title, 180);
+      const beforeBody = mapping.beforeBody === undefined ? undefined : safeExternalText(mapping.beforeBody, 180);
+      const body = mapping.body === undefined ? undefined : safeExternalText(mapping.body, 180);
+      const material = { title, beforeTitle: beforeTitle ?? null, beforeBody: beforeBody ?? null, body: body ?? null };
+      return githubSignal(
+        'issues.edited', `issues:${mapping.repository}#${mapping.number}:edited:${mapping.at}`,
+        `Issue #${mapping.number} changed on ${mapping.repository}: ${title}${by(mapping.actor)}`,
+        {
+          repository: mapping.repository, number: mapping.number,
+          ...(mapping.url ? { url: mapping.url } : {}),
+          ...(beforeTitle !== undefined ? { beforeTitle } : {}),
+          ...(beforeBody !== undefined ? { beforeBody } : {}),
+          ...(body !== undefined ? { body } : {}),
+          ...(mapping.actor ? { actor: mapping.actor } : {}),
+        },
+        new Date(mapping.at), `github:issue:${mapping.repository}#${mapping.number}`, material,
+      );
+    }
     return githubSignal(
       `issues.${mapping.action}`, `issues:${mapping.repository}#${mapping.number}:${mapping.action}:${mapping.at}`,
-      `Issue #${mapping.number} ${mapping.action} on ${mapping.repository}: ${oneLine(mapping.title, 150)}${by(mapping.actor)}`,
-      { repository: mapping.repository, number: mapping.number, ...(mapping.actor ? { actor: mapping.actor } : {}) },
+      `Issue #${mapping.number} ${mapping.action} on ${mapping.repository}: ${safeExternalText(mapping.title, 150)}${by(mapping.actor)}`,
+      {
+        repository: mapping.repository, number: mapping.number,
+        ...(mapping.url ? { url: mapping.url } : {}),
+        ...(mapping.actor ? { actor: mapping.actor } : {}),
+      },
       new Date(mapping.at),
     );
   }
   if (mapping.kind === 'issue_comment') {
     const what = mapping.pullRequest ? 'pull request' : 'issue';
+    const title = safeExternalText(mapping.title, 100);
+    const excerpt = safeExternalText(mapping.excerpt, 150);
     return githubSignal(
       'issue_comment.created', `issue_comment:${mapping.repository}:${mapping.id}`,
-      `${mapping.commenter ?? 'Someone'} commented on ${what} #${mapping.number} on ${mapping.repository} ("${oneLine(mapping.title, 100)}")${mapping.excerpt ? `: ${oneLine(mapping.excerpt, 150)}` : ''}`,
+      `${mapping.commenter ?? 'Someone'} commented on ${what} #${mapping.number} on ${mapping.repository} ("${title}")${excerpt ? `: ${excerpt}` : ''}`,
       {
         repository: mapping.repository, number: mapping.number, pullRequest: mapping.pullRequest,
+        ...(mapping.url ? { url: mapping.url } : {}),
         ...(mapping.commenter ? { commenter: mapping.commenter } : {}),
       },
       new Date(mapping.at),
@@ -105,9 +175,11 @@ export function githubEvent(mapping: GithubWebhookMapping, now: Date): Proactive
   }
   if (mapping.kind === 'pull_request' && mapping.activity) {
     const { activity } = mapping;
-    const subject = `#${mapping.number} on ${mapping.repository}: ${oneLine(activity.title, 150)}`;
+    const title = safeExternalText(activity.title, 150);
+    const subject = `#${mapping.number} on ${mapping.repository}: ${title}`;
     const detail = {
       repository: mapping.repository, number: mapping.number, branch: oneLine(mapping.branch, 60),
+      ...(mapping.url ? { url: mapping.url } : {}),
       ...(activity.actor ? { actor: activity.actor } : {}),
     };
     if (activity.action === 'opened') {
@@ -123,6 +195,42 @@ export function githubEvent(mapping: GithubWebhookMapping, now: Date): Proactive
         'pull_request.closed', `pull_request:${mapping.repository}#${mapping.number}:closed:${mergedAt}`,
         `Pull request ${subject} was merged${by(activity.actor)}`,
         { ...detail, merged: true }, new Date(mergedAt),
+      );
+    }
+    if (activity.action === 'closed' && mapping.state === 'closed') {
+      return githubSignal(
+        'pull_request.closed_unmerged', `pull_request:${mapping.repository}#${mapping.number}:closed:${activity.updatedAt}`,
+        `Pull request ${subject} was closed without merging${by(activity.actor)}`,
+        { ...detail, merged: false }, new Date(activity.updatedAt),
+      );
+    }
+    if (activity.action === 'synchronize') {
+      const commit = activity.commitSha ?? mapping.headSha;
+      return githubSignal(
+        'pull_request.synchronized', `pull_request:${mapping.repository}#${mapping.number}:synchronize:${commit}`,
+        `Pull request ${subject} received commit ${commit.slice(0, 12)}${by(activity.actor)}`,
+        { ...detail, commitSha: commit }, new Date(activity.updatedAt), `github:pull-request:${mapping.repository}#${mapping.number}`, commit,
+      );
+    }
+    if (activity.action === 'review_submitted' || activity.action === 'review_dismissed') {
+      const state = activity.reviewState ?? (activity.action === 'review_dismissed' ? 'dismissed' : 'commented');
+      const excerpt = activity.reviewExcerpt ? safeExternalText(activity.reviewExcerpt, 180) : '';
+      const reviewIdentity = activity.reviewId === undefined
+        ? `${activity.reviewer ?? 'unknown'}:${activity.updatedAt}`
+        : String(activity.reviewId);
+      const material = { state, excerpt, commitSha: activity.commitSha ?? null };
+      return githubSignal(
+        `pull_request.${state}`,
+        `pull_request_review:${mapping.repository}#${mapping.number}:${reviewIdentity}`,
+        `${activity.reviewer ?? 'A reviewer'} ${state.replace('_', ' ')} pull request ${subject}${excerpt ? `: ${excerpt}` : ''}`,
+        {
+          ...detail, reviewState: state,
+          ...(activity.reviewer ? { reviewer: activity.reviewer } : {}),
+          ...(activity.commitSha ? { commitSha: activity.commitSha.slice(0, 12) } : {}),
+          ...(excerpt ? { reviewExcerpt: excerpt } : {}),
+          ...((activity.reviewUrl ?? mapping.url) ? { url: activity.reviewUrl ?? mapping.url } : {}),
+        },
+        new Date(activity.updatedAt), `github:pull-request-review:${mapping.repository}#${mapping.number}:${reviewIdentity}`, material,
       );
     }
     if (activity.action === 'review_requested') {
@@ -145,6 +253,7 @@ export function githubEvent(mapping: GithubWebhookMapping, now: Date): Proactive
       {
         repository: mapping.repository, check: mapping.name === null ? null : oneLine(mapping.name, 100),
         branch: oneLine(mapping.branch, 60), sha: mapping.headSha.slice(0, 12),
+        ...(mapping.url ? { url: mapping.url } : {}),
       },
       mapping.completedAt ? new Date(mapping.completedAt) : now,
     );

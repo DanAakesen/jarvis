@@ -29,6 +29,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-07 · Investigate changes across connected sources
+
+Capture provider changes independently of paid PI turns. Group pending changes under the existing wake and spend budgets. Use the same investigation instructions for Gmail, the primary Google Calendar, GitHub, Vault, permissioned location and watched X posts. Match X news against current priorities in both directions. Preserve each watch’s delivery choice and use the local archive when a priority changes. A notification should contribute a verified consequence, completed preparation or a concrete decision. The daily PI log records what was checked and why a group was sent, deferred or left quiet. This changes the December 6 digest routing for external Vault and GitHub changes.
+
 ### 2026-12-06 · Load one shared Soul on PI and Home
 
 PI now receives the owner's character guidance as a plain-text `jarvis_soul` context block. Existing tone and style notes remain inside that block; response length and mode instructions remain separate. The default Soul gives PI a warm, direct companion voice when no owner text is saved. The Home brief uses the same saved character and style notes. This guidance cannot grant tool permissions; the kernel and tool rules remain authoritative. Chat, Voice through PI, and wakes use the shared PI context. The separate GPT-Live voice front end still needs Dan's Foundry text update. This is local implementation evidence only; no provider call or live verification was performed.

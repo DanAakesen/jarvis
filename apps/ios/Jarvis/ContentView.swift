@@ -179,7 +179,14 @@ struct ContentView: View {
         .task(id: scenePhase == .active) {
             guard scenePhase == .active,
                   !fixtureMode, let settingsClient else { return }
-            let location = JarvisDeviceLocation()
+            let location = JarvisDeviceLocation.shared
+            if let proactiveClient, let proactiveSettings = try? await proactiveClient.settings(), !Task.isCancelled {
+                location.setLocationSourceEnabled(
+                    proactiveSettings.sources.first(where: { $0.id == .location })?.enabled ?? false
+                )
+            }
+            location.activate(using: settingsClient, proactive: proactiveClient)
+            _ = await location.sync(using: settingsClient, force: true)
             while !Task.isCancelled {
                 _ = await location.sync(using: settingsClient)
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readWakeSources } from './wake-sources.js';
+import { readLooseEnds, readWakeSources } from './wake-sources.js';
 import { createXSource } from '../../proactive/sources/x.js';
 import { defaultProactiveSettings } from '../../proactive/store.js';
 import { contextOnlyReason } from '../../proactive/events/types.js';
@@ -14,6 +14,26 @@ function context(): SourceContext {
 function file(path: string, content: string) { return { path, sha: 'a'.repeat(40), content }; }
 
 describe('sources on an admitted review', () => {
+  it('uses the current P0 revision and local watched posts without querying the X provider', async () => {
+    const ctx = context();
+    const source = createXSource('test-token', { read: async path => file(path, 'query: handoffs') },
+      vi.fn(() => { throw Error('unexpected network request'); }));
+    const read = vi.spyOn(source, 'read');
+    let revision = 'old';
+    const vault = { read: async (path: string) => file(path, 'Other priority. '.repeat(160) + revision) };
+    expect((await readWakeSources([source], ctx, vault)).join(' ')).toContain('old');
+    revision = 'Mobile handoffs';
+    expect((await readWakeSources([source], ctx, vault)).join(' ')).toContain(revision);
+    expect(read).not.toHaveBeenCalled();
+    const path = 'Inbox/2026-12-03 X post 123.md';
+    const inbox = { rows: async () => [{ path, itemId: '23', sha: null, lastNudgedAt: null, lastNudgeItemId: null,
+      lastFeedback: null, lastFeedbackAt: null, createdAt: ctx.now }] };
+    const index = { searchByPath: vi.fn(async () => [{ path, heading: 'Release notes', content: 'Desktop handoffs' }]) };
+    expect(await readLooseEnds(inbox, ctx.signal, false, index)).toEqual([]);
+    expect(index.searchByPath).not.toHaveBeenCalled();
+    expect((await readLooseEnds(inbox, ctx.signal, true, index)).join(' ')).toContain('Desktop handoffs');
+    expect(index.searchByPath).toHaveBeenCalledWith(path, 1, ctx.signal);
+  });
   it('includes active-vault tasks and current priorities only when their switches allow it', async () => {
     const ctx = context();
     const path = 'General/Workshop.md';
@@ -28,6 +48,9 @@ describe('sources on an admitted review', () => {
     ctx.settings.sources.todos = false;
     expect(await readWakeSources([tasks], ctx, vault)).toEqual([]);
     for (const source of ['notes', 'todos', 'x']) expect(contextOnlyReason({ source, kind: 'observation.changed' })).toBeTruthy();
+    expect(contextOnlyReason({ source: 'notes', kind: 'vault.changed' })).toBeUndefined();
+    expect(contextOnlyReason({ source: 'github', kind: 'issues.opened' })).toBeUndefined();
+    expect(contextOnlyReason({ source: 'alert', kind: 'deployment_failure' })).toBe('github_context_only');
     expect(contextOnlyReason({ source: 'reminder', kind: 'reminder.delivery_failed' })).toBeUndefined();
   });
 

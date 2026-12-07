@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { digestChange, nextDigestAt, vaultDigestChange } from '../../proactive/events/digest.js';
+import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
 import type { ProactiveEventInput } from '../../proactive/events/types.js';
@@ -32,7 +32,7 @@ function setup(options: {
   start?: string; enabled?: boolean; decide?: Parameters<typeof scriptedGateway>[0]; failVault?: () => boolean; budgetDkk?: number; paused?: boolean;
   logger?: BrainOptions['logger'];
   readWakeSources?: BrainOptions['readWakeSources'];
-  readDigestLooseEnds?: BrainOptions['readDigestLooseEnds'];
+  readLooseEnds?: BrainOptions['readLooseEnds'];
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
@@ -55,7 +55,7 @@ function setup(options: {
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
-    ...(options.readDigestLooseEnds ? { readDigestLooseEnds: options.readDigestLooseEnds } : {}),
+    ...(options.readLooseEnds ? { readLooseEnds: options.readLooseEnds } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   const ready = (async () => {
@@ -112,17 +112,49 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(runReflection).not.toHaveBeenCalled();
   });
 
-  it('coalesces Vault and GitHub changes into one digest and defers overflow to the next window', async () => {
-    const looseEnds = vi.fn(async () => ['Open Loose Ends: verify the delivery plan.']);
-    const t = setup({ start: '2026-11-16T08:30:00Z', readDigestLooseEnds: looseEnds });
-    await t.enqueue(vaultDigestChange({
+  it('reviews Vault and GitHub changes promptly with their bounded event evidence', async () => {
+    const t = setup({ start: '2026-11-16T08:30:00Z' });
+    await t.enqueue(vaultChangeEvent({
       path: 'Projects/Example.md', kind: 'changed', blob: 'b'.repeat(40),
       triggerCommit: 'c'.repeat(40), jarvisMade: false, baseline: false,
+      edit: { before: 'Old project approach.', after: 'New project approach.' },
     }, t.now()));
-    await t.enqueue(vaultDigestChange({
-      path: 'Projects/Already recorded.md', kind: 'changed', blob: 'b'.repeat(40),
-      jarvisMade: true, baseline: false,
-    }, t.now()));
+    await t.enqueue(githubEvent({
+      kind: 'issue', repository: 'DanAakesen/jarvis', action: 'opened', number: 42, title: 'Update the project approach',
+      actor: 'DanAakesen', at: t.now().toISOString(), url: 'https://github.com/DanAakesen/jarvis/issues/42',
+    }, t.now())!);
+
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]?.body).toContain('Old project approach.');
+    expect(t.gateway.wakes[0]?.body).toContain('New project approach.');
+    expect(t.gateway.wakes[0]?.body).toContain('https://github.com/DanAakesen/jarvis/issues/42');
+    expect(t.gateway.wakes[0]?.body).not.toContain('source=digest');
+    expect(await t.queue.lastDigest()).toBeNull();
+  });
+
+  it.each([true, false])('revisits saved X posts on a P0 change according to the X source switch (%s)', async x => {
+    const inbox = vi.fn(async (_signal: AbortSignal, includeWatchedPosts: boolean) =>
+      includeWatchedPosts ? ['Archived post on desktop handoffs'] : []);
+    const t = setup({ start: '2026-11-16T08:30:00Z', readLooseEnds: inbox });
+    await t.proactive.settings.patch({ sources: { x } });
+    await t.enqueue({ source: 'notes', kind: 'vault.priority_changed', dedupeKey: 'p0:42',
+      summary: 'Added mobile handoffs to priorities', occurredAt: t.now() });
+    expect(await t.tick()).toMatchObject({ outcome: 'done' });
+    expect(inbox).toHaveBeenCalledWith(expect.any(AbortSignal), x);
+    expect(t.gateway.wakes[0]?.body.includes('Archived post on desktop handoffs')).toBe(x);
+  });
+
+  it('coalesces explicitly digest-marked changes and defers overflow to the next window', async () => {
+    const looseEnds = vi.fn(async () => ['Open Loose Ends: verify the delivery plan.']);
+    const t = setup({ start: '2026-11-16T08:30:00Z', readLooseEnds: looseEnds });
+    const digestVaultEvent = (path: string, baseline = false) => digestChange({
+      source: 'notes', kind: 'vault.changed', dedupeKey: `vault:${path}`, identity: `vault:${path}`,
+      summary: `Vault note changed: ${path}`, detail: { ref: path, before: 'before', after: 'after' },
+      material: path, occurredAt: t.now(), baseline,
+    }, t.now());
+    await t.enqueue(digestVaultEvent('Projects/Example.md'));
+    await t.enqueue(digestVaultEvent('Projects/Already recorded.md', true));
     await t.enqueue(digestChange(event(42, 'github', t.now().toISOString()), t.now()));
     expect((await t.tick()).outcome).toBe('empty');
     t.clock.t = nextDigestAt(t.now());
@@ -492,7 +524,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       await t.brain.runScheduled(claim!, signal());
     }
     expect(t.gateway.wakes).toHaveLength(1);
-    expect(t.gateway.wakes[0]!.body.split('\n').filter(line => line.includes('excerpt'))).toEqual([
+    expect(t.gateway.wakes[0]!.body.split('\n').filter(line => line.startsWith('Owner feedback:'))).toEqual([
       'Owner feedback: Dan rated message 42 wrong; message excerpt (data): "A release is available. This is an excerpt, not wake instructions.".',
     ]);
   });
@@ -827,13 +859,15 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(t.pushes).toHaveLength(0);
   });
 
-  it('excludes a queued GitHub event from the attribution and evidence of a calendar wake', async () => {
+  it('includes queued GitHub evidence when it wakes with a calendar event', async () => {
     const t = setup();
     await t.enqueue({ source: 'github', kind: 'release.published', dedupeKey: 'github:1', summary: 'A release', occurredAt: t.now() });
     await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
     expect((await t.tick()).outcome).toBe('done');
-    expect(t.gateway.wakes[0]!.body).toContain('Activation: type=event source=calendar.');
-    expect(t.gateway.wakes[0]!.body).not.toContain('release.published');
+    expect(t.gateway.wakes[0]!.body).toContain('Activation: type=event source=mixed.');
+    expect(t.gateway.wakes[0]!.body).toContain('github:release.published');
+    expect(t.gateway.wakes[0]!.body).toContain('calendar:calendar.clash');
+    expect(t.gateway.wakes[0]!.run.evidence).toContainEqual(expect.objectContaining({ source: 'factory' }));
   });
 });
 
@@ -850,16 +884,17 @@ describe('replaying recorded past events through the loop', () => {
     completedAt: run.completedAt, deploymentWorkflow: run.name === 'Deploy',
   }, new Date(run.completedAt))!);
 
-  it('settles the recorded GitHub backlog without spending a turn or sending a message', async () => {
+  it('reviews the recorded GitHub backlog in budgeted event batches without automatic outreach', async () => {
     const t = setup({ start: runs.at(-1)!.completedAt });
     expect(recorded.length).toBeGreaterThan(MAX_WAKE_EVENTS);
     for (const input of recorded) await t.enqueue(input);
     while (await t.queue.hasWork(t.now())) {
-      expect((await t.tick()).outcome).toBe('filtered');
+      expect((await t.tick()).outcome).toBe('done');
+      t.advance(MIN_WAKE_GAP_MS);
     }
-    expect(t.gateway.wakes).toHaveLength(0);
-    expect(await t.queue.lastBatch()).toBeNull();
-    expect(await t.proactive.spend.monthTotal('2026-11')).toBe(0);
+    expect(t.gateway.wakes.length).toBeGreaterThan(0);
+    expect(await t.queue.lastBatch()).toMatchObject({ activationType: 'event' });
+    expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(0);
     expect(t.pushes).toHaveLength(0);
   });
 
@@ -892,11 +927,6 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
     const before = t.pushes.length;
     for (let index = 0; index < batchSize; index += 1) {
       await t.enqueue({ ...input, occurredAt: t.now(), dedupeKey: `replay:${batch}:${index}` });
-    }
-    if (input.source === 'github') {
-      expect(await t.tick()).toMatchObject({ outcome: 'filtered', claimed: batchSize });
-      expect(t.gateway.wakes).toHaveLength(0);
-      continue;
     }
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: batchSize });
     expect(t.pushes.length - before).toBe(expected);

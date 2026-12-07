@@ -137,7 +137,9 @@ export function createBrainComms(options: BrainCommsOptions) {
     }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
     if (newlyStored) {
-      run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id });
+      const eventRefs = [...new Set(evidence.flatMap(entry =>
+        entry.origin === 'event' && entry.ref ? [entry.ref] : []))];
+      run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id, ...(eventRefs.length ? { eventRefs } : {}) });
       options.announce();
       if (options.pushEnabled !== false) {
         options.push({ sessionId: session.id, messageId: message.id, text });

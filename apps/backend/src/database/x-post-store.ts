@@ -12,7 +12,8 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
     async receive(postId, watchIds, receivedAt, notice) {
       const ids = [...new Set(watchIds)];
       if (!ids.length) return;
-      const payload = notice && { title: notice.title, text: notice.text, createdAt: notice.createdAt, push: notice.push };
+      const payload = notice && { title: notice.title, text: notice.text, createdAt: notice.createdAt, push: notice.push,
+        watchIds: notice.watchIds, sourceText: notice.sourceText };
       await pool.request().input('day', sql.Char(10), receivedAt.toISOString().slice(0, 10))
         .input('post', sql.VarChar(20), postId).input('watches', sql.NVarChar(sql.MAX), JSON.stringify(ids))
         .input('notice', sql.NVarChar(sql.MAX), payload && JSON.stringify(payload))

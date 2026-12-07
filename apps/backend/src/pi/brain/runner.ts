@@ -19,7 +19,7 @@ import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
-import type { PiStore } from '../store.js';
+import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, type BrainComms } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
@@ -57,6 +57,13 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
 
 type LogFields = Record<string, string | number | boolean>;
 
+interface WatchContext {
+  sections: readonly string[];
+  lines: readonly string[];
+  due: readonly string[];
+  evidence?: readonly PiProactiveEvidence[];
+}
+
 export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
@@ -64,9 +71,10 @@ export interface BrainOptions {
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
   readonly comms: BrainComms;
   readonly decisionLog: DecisionLog;
-  readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext) => Promise<string[]>;
-  readonly readDigestLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
-  readonly readDigestRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
+  readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext,
+    recordPriority?: (evidence: PiProactiveEvidence) => void) => Promise<string[]>;
+  readonly readLooseEnds?: (signal: AbortSignal, includeWatchedPosts: boolean) => Promise<string[]>;
+  readonly readChangeRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
   readonly readOwnerContext?: () => Promise<string>;
   readonly readMorningProfileSeed?: (
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
@@ -87,7 +95,7 @@ export interface BrainOptions {
   readonly extras?: {
     /** When something besides the queue is due, so the wake is not missed. */
     nextDueAt(signal: AbortSignal): Promise<Date | null>;
-    sections(now: Date, signal: AbortSignal): Promise<{ sections: readonly string[]; lines: readonly string[]; due: readonly string[] }>;
+    sections(now: Date, signal: AbortSignal): Promise<WatchContext>;
     /** After a wake: what it cost, and what woke it, so each watch looked at can be given its share. */
     afterRun(input: { runId: string; costDkk: number; events: number; run: PiBrainRun; due: readonly string[] }, signal: AbortSignal): Promise<void>;
   } | undefined;
@@ -139,7 +147,8 @@ export function createBrain(options: BrainOptions) {
   const notified = new Set<string>();
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
-  async function wakeSources(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, current: Date, signal: AbortSignal) {
+  async function wakeSources(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, current: Date, signal: AbortSignal,
+    recordPriority?: (evidence: PiProactiveEvidence) => void) {
     const ownerContext = options.readOwnerContext
       ? await bounded(options.readOwnerContext(), diagnosticReadMs).catch(() => '')
       : '';
@@ -152,25 +161,27 @@ export function createBrain(options: BrainOptions) {
     if (!options.readWakeSources) return [...(ownerContext ? [ownerContext] : []), ...preference];
     try {
       return [...(ownerContext ? [ownerContext] : []), ...preference,
-        ...await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true })];
+        ...await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true }, recordPriority)];
     } catch {
       return [...(ownerContext ? [ownerContext] : []), ...preference, 'Additional source context unavailable for this turn.'];
     }
   }
-  async function digestSections(
+  async function relatedContext(
     events: readonly QueuedEvent[],
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
     signal: AbortSignal,
   ): Promise<string[]> {
-    const changes = events.filter(isDigestChange);
+    const changes = events.filter(event => eventSourceSwitches(event).length > 0);
     if (!changes.length) return [];
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)]);
     const [looseEnds, recall] = await Promise.all([
-      settings.sources.notes && options.readDigestLooseEnds
-        ? bounded(options.readDigestLooseEnds(timeout), diagnosticReadMs).catch(() => ['Loose Ends context is unavailable.'])
+      settings.sources.notes && options.readLooseEnds
+        ? bounded(options.readLooseEnds(timeout, settings.sources.x && changes.some(event =>
+          (event.source === 'notes' && event.kind === 'vault.priority_changed') ||
+          (event.source === 'x' && event.kind === 'watch.matched'))), diagnosticReadMs).catch(() => ['Inbox context is unavailable.'])
         : [],
-      settings.sources.memory && options.readDigestRecall
-        ? bounded(options.readDigestRecall(changes, timeout), diagnosticReadMs).catch(() => ['Relevant memory context is unavailable.'])
+      settings.sources.memory && options.readChangeRecall
+        ? bounded(options.readChangeRecall(changes, timeout), diagnosticReadMs).catch(() => ['Relevant memory context is unavailable.'])
         : [],
     ]);
     return [...looseEnds, ...recall];
@@ -427,7 +438,7 @@ export function createBrain(options: BrainOptions) {
     if (settled.length > 0) await queue.settle(settled, current);
     if (survivors.length === 0 && !extraNow) return result('filtered', claimed.length);
 
-    let extra: { sections: readonly string[]; lines: readonly string[]; due: readonly string[] } = { sections: [], lines: [], due: [] };
+    let extra: WatchContext = { sections: [], lines: [], due: [] };
     if (options.extras) {
       try { extra = await options.extras.sections(current, signal); } catch {
         // Without the open watches a wake would miss what the events are about; keep the events and try again shortly.
@@ -479,16 +490,18 @@ export function createBrain(options: BrainOptions) {
     }
     lastWakeAt = current.getTime();
     const reservationMonth = monthKey(reservation.reservedAt);
+    const priorityEvidence: PiProactiveEvidence[] = [];
+    const reviewingWatchedPost = survivors.some(event => event.source === 'x' && event.kind === 'watch.matched');
     const sections = await Promise.all([
-      wakeSources(settings, current, signal),
-      digest ? digestSections(survivors, settings, signal) : [],
+      wakeSources(settings, current, signal, reviewingWatchedPost ? evidence => priorityEvidence.push(evidence) : undefined),
+      relatedContext(survivors, settings, signal),
     ]);
     const outcome = await options.gateway.runBrain({
       runId,
       activationType,
       activationSource,
       slotKey,
-      evidence: activationEvidence(survivors),
+      evidence: [...activationEvidence(survivors), ...priorityEvidence, ...(extra.evidence ?? [])],
       body: formatWake({
         runId, activationType, activationSource,
         now: current, timeZone: options.timeZone, events: survivors, sections: [...extra.sections, ...sections.flat()],
@@ -514,9 +527,9 @@ export function createBrain(options: BrainOptions) {
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
       const decision = digestResult(outcome);
-      const outreach = survivors.some(isDigestChange) ? null : outreachResult(outcome);
+      const outreach = outreachResult(outcome);
       await queue.settle(survivors.map(event => ({
-        id: event.id, outcome: isDigestChange(event) ? decision : outreach ?? `brain wake ${runId.slice(0, 8)}`, batchId: runId,
+        id: event.id, outcome: isDigestChange(event) ? decision : outreach, batchId: runId,
       })), at);
     } else {
       const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
@@ -525,7 +538,8 @@ export function createBrain(options: BrainOptions) {
       wake(new Date(Math.max(retryAt.getTime(), at.getTime() + MIN_WAKE_GAP_MS)));
     }
     const record: DecisionRecord = {
-      runId, at, events: survivors, extra: extra.lines, result: outcome, errorMessage: outcome.error?.code,
+      runId, at, events: survivors, extra: [...extra.lines, ...priorityEvidence.map(evidence =>
+        'Current priority revision supplied for X review: ' + evidence.ref)], result: outcome, errorMessage: outcome.error?.code,
     };
     if (pendingLogs.length < maxPendingLogs) pendingLogs.push(record);
     await flushLogs(signal);
@@ -584,7 +598,7 @@ export function createBrain(options: BrainOptions) {
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
       ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month. Be sparing.`
       : undefined;
-    let extra: { sections: readonly string[]; lines: readonly string[]; due: readonly string[] } = {
+    let extra: WatchContext = {
       sections: [], lines: [], due: [],
     };
     if (options.extras) {
@@ -622,7 +636,7 @@ export function createBrain(options: BrainOptions) {
         AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => '')
       : undefined;
     const [context, nearbyChanges, recentMorning, seed] = await Promise.all([
-      wakeSources(settings, current, signal), digestSections(folded, settings, signal), previousCheckIns, profileSeed,
+      wakeSources(settings, current, signal), relatedContext(folded, settings, signal), previousCheckIns, profileSeed,
     ]);
     const morningHistory = morningCheckIn
       ? recentMorning === undefined
@@ -631,7 +645,7 @@ export function createBrain(options: BrainOptions) {
       : [];
     const outcome = await options.gateway.runBrain({
       runId: claim.run.id,
-      evidence: activationEvidence(folded),
+      evidence: [...activationEvidence(folded), ...(extra.evidence ?? [])],
       activationType: 'scheduled',
       activationSource: claim.run.trigger === 'manual' ? 'manual' : 'timer',
       slotKey: claim.run.slot,

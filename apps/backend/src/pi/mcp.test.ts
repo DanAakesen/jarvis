@@ -9,6 +9,7 @@ import type { ConversationStore } from '../core/conversation-store.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
+import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
 import { createVaultModule } from '../vault/index.js';
 import { requestIdentity } from './mcp.js';
@@ -437,6 +438,31 @@ describe('PI MCP server', () => {
     // Only names that a search showed are callable.
     const unseen = await tool('call_tool', { turn: grant.turn, name: 'probe_echo', arguments: { text: 'x' } });
     expect(unseen.body).toMatchObject({ outcome: 'refused' });
+  });
+
+  it('reads the changed Gmail thread and primary calendar event through the regular background tool door', async () => {
+    const google = { request: async (_api: string, path: string) => {
+      if (path.startsWith('/users/me/threads/thread-1?')) return { messages: [{ id: 'm1' }] };
+      if (path === '/users/me/messages/m1?format=full') return { internalDate: '1750000000000',
+        payload: { headers: [], mimeType: 'text/plain', body: { data: Buffer.from('The room moved to 4B.').toString('base64url') } } };
+      if (path === '/calendars/primary/events/evt') return { id: 'evt', status: 'cancelled' };
+      throw new Error('Unexpected Google read');
+    } };
+    const tools = createGoogleModule(google, { timeZone: 'Europe/Copenhagen' }).tools
+      .filter(t => t.name === 'mail_search' || t.name === 'calendar_list_events');
+    const { registry, tool } = setup([], { tools });
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000001', sent: [], wrote: [], looked: [] },
+      activation: { id: '00000000-0000-4000-8000-000000000001', type: 'event', source: 'timer', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
+    for (const [name, args, expected] of [
+      ['mail_search', { threadId: 'thread-1' }, { messages: [{ id: 'm1', body: 'The room moved to 4B.' }] }],
+      ['calendar_list_events', { eventId: 'evt' }, { event: { id: 'evt', status: 'cancelled' } }],
+    ] as const) {
+      await tool('find_tools', { turn: grant.turn, query: name });
+      const read = await tool('call_tool', { turn: grant.turn, name, arguments: args });
+      expect(read.body).toMatchObject({ outcome: 'ok', result: expected });
+    }
   });
 
   it('hides and refuses automatic mail tools when Mail is disabled', async () => {

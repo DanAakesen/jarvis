@@ -113,23 +113,32 @@ export interface VaultIndexChange {
   readonly triggerCommit?: string | undefined;
   readonly jarvisMade: boolean;
   readonly baseline: boolean;
-  readonly priorityEdit?: { readonly before: string; readonly after: string };
+  readonly edit?: { readonly before: string; readonly after: string };
 }
 
-/** Strip shared text at both ends so a change late in a long P0 is visible in the wake. */
-export function priorityEdit(previous: string, current: string): VaultIndexChange['priorityEdit'] {
+/** Strip shared text at both ends so edits late in a note remain visible in the bounded event evidence. */
+export function noteEdit(previous: string, current: string): VaultIndexChange['edit'] {
   const before = previous.replace(/\s+/gu, ' ').trim();
   const after = current.replace(/\s+/gu, ' ').trim();
   if (before === after) return undefined;
+  // Never persist note text into the proactive queue when any part of either version contains a credential or
+  // another sensitive owner detail. The model can still inspect the note through its normal, policy-checked tools.
+  if ([before, after].some(text => hasCredentialMarker(text) || containsSensitiveOwnerData(text))) return undefined;
+  const beforeChars = Array.from(before);
+  const afterChars = Array.from(after);
+  if (!before) return { before: '', after: afterChars.slice(0, 180).join('') };
+  if (!after) return { before: beforeChars.slice(0, 180).join(''), after: '' };
   let start = 0;
-  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  while (start < beforeChars.length && start < afterChars.length && beforeChars[start] === afterChars[start]) start++;
   let suffix = 0;
-  while (suffix < before.length - start && suffix < after.length - start &&
-    before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix++;
+  while (suffix < beforeChars.length - start && suffix < afterChars.length - start &&
+    beforeChars[beforeChars.length - suffix - 1] === afterChars[afterChars.length - suffix - 1]) suffix++;
   // Include adjacent words so pure insertions and deletions still have context.
-  const excerpt = (text: string) => text.slice(Math.max(0, start - 60), Math.min(text.length, text.length - suffix + 60)).slice(0, 360);
-  const edit = { before: excerpt(before), after: excerpt(after) };
-  return hasCredentialMarker(edit.before) || hasCredentialMarker(edit.after) ? undefined : edit;
+  const excerpt = (characters: string[]) => characters
+    .slice(Math.max(0, start - 60), Math.min(characters.length, characters.length - suffix + 60))
+    .slice(0, 180).join('');
+  const edit = { before: excerpt(beforeChars), after: excerpt(afterChars) };
+  return edit;
 }
 
 export interface VaultModule extends BackendModule {
@@ -1093,10 +1102,14 @@ export function createVaultModule(options: {
     const touchedFolders = new Set<string>();
     const jarvisPaths = new Set(origin?.jarvisPaths);
     const record = (path: string, kind: VaultIndexChange['kind'], blob: string, jarvisMade: boolean,
-      edit?: VaultIndexChange['priorityEdit']) => options.onIndexChange?.({
+      edit?: VaultIndexChange['edit']) => options.onIndexChange?.({
       path, kind, blob, triggerCommit: origin?.commit, jarvisMade, baseline: indexed.length === 0,
-      ...(edit ? { priorityEdit: edit } : {}),
+      ...(edit ? { edit } : {}),
     });
+    const previousContent = async (blobSha: string): Promise<string | undefined> => {
+      try { return await options.client.readBlob(blobSha, signal); }
+      catch { return undefined; }
+    };
 
     for (const file of markdown) {
       const previous = oldByPath.get(file.path);
@@ -1142,8 +1155,8 @@ export function createVaultModule(options: {
       if (sameContent && !isManagedPiMap(note.path)) remainingBackfillEmbeddings -= sections.length;
       const chunks = await makeChunks(sections, signal, isManagedPiMap(note.path) ? undefined : embedder, embeddingModel);
       if (!sameContent && options.onIndexChange) {
-        const edit = note.path === 'p0.md' && previous && !jarvisMade
-          ? priorityEdit(await options.client.readBlob(previous.blobSha, signal), note.content) : undefined;
+        const before = !jarvisMade && previous ? await previousContent(previous.blobSha) : !jarvisMade ? '' : undefined;
+        const edit = before === undefined ? undefined : noteEdit(before, note.content);
         await record(note.path, previous ? 'changed' : 'added', note.sha, jarvisMade, edit);
       }
       await options.indexStore.replaceFile(note.path, note.sha, title, chunks, extractLinkTargets(note.content), signal);
@@ -1155,7 +1168,12 @@ export function createVaultModule(options: {
     const deleted = [...new Set(remove)];
     for (const path of deleted) {
       const previous = oldByPath.get(path);
-      if (previous) await record(path, 'removed', previous.blobSha, jarvisPaths.has(path));
+      if (previous) {
+        const jarvisMade = jarvisPaths.has(path);
+        const before = jarvisMade ? undefined : await previousContent(previous.blobSha);
+        const edit = before === undefined ? undefined : noteEdit(before, '');
+        await record(path, 'removed', previous.blobSha, jarvisMade, edit);
+      }
     }
     await options.indexStore.deleteFiles(deleted, signal);
     for (const path of deleted) {

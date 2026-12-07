@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadDatabaseConfig } from './config.js';
 import { createDailyWeatherStore } from './pi-daily-weather.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
+import { createGoogleChangeStore } from './google-change-store.js';
 import { createProactiveOutreachStore } from './proactive-outreach-store.js';
 import { createNowCardChannel, createPushChannel } from '../proactive/events/channels.js';
 import { createEventPipeline } from '../proactive/events/pipeline.js';
@@ -30,6 +31,7 @@ beforeAll(async () => {
     "INSERT dbo.proactive_source_status VALUES (@owner, 'weather', SYSUTCDATETIME())");
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0106_pi_daily_weather.sql', import.meta.url), 'utf8'));
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0080_proactive_events.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0124_google_change_cursors.sql', import.meta.url), 'utf8'));
   await pool.request().batch(`ALTER TABLE dbo.proactive_event_batches ADD
     activation_type varchar(10) NOT NULL DEFAULT 'event',
     satisfied_slot nvarchar(16) NULL;
@@ -52,6 +54,26 @@ it('admits one forecast per owner and local day across independent concurrent cl
   await clients[0]!.save('2043-11-27', { ...forecast, facts: [] });
   expect(await clients[1]!.read('2043-11-27')).toEqual({ eventRef: 'calendar-event:trip', result: forecast });
   expect(await clients[2]!.claim('2043-11-28', 'calendar-event:trip')).toBe(true);
+});
+
+it('commits Google checkpoints and item snapshots together across replicas and isolates owners', async () => {
+  const first = createGoogleChangeStore(pool, owner);
+  const replica = createGoogleChangeStore(pool, owner);
+  const other = createGoogleChangeStore(pool, randomUUID());
+  const stream = 'f'.repeat(64);
+  const item = 'møde@example.test';
+  const next = { baseline: false, token: 'sync-1' };
+  const work = new Map([[item, { title: 'Meeting' }]]);
+  const saves = await Promise.all([first, replica].map(client => client.commit(stream, 0, next, work)));
+  expect(saves.filter(Boolean)).toHaveLength(1);
+  expect(await replica.read(stream)).toEqual({ revision: 1, position: next });
+  expect((await replica.items(stream, [item])).get(item)).toEqual({ title: 'Meeting' });
+  expect(await replica.commit(stream, 0, { baseline: true }, new Map(), true)).toBe(false);
+  expect((await first.items(stream, [item])).size).toBe(1);
+  expect((await other.items(stream, [item])).size).toBe(0);
+  expect((await other.read(stream)).revision).toBe(0);
+  expect(await first.commit(stream, 1, { baseline: true }, new Map(), true)).toBe(true);
+  expect((await replica.items(stream, [item])).size).toBe(0);
 });
 
 afterAll(async () => {

@@ -30,6 +30,7 @@
 	<array>
 		<string>audio</string>
 		<string>fetch</string>
+		<string>location</string>
 	</array>
 	<key>JARVIS_API_BASE_URL</key>
 	<string>$(JARVIS_API_BASE_URL)</string>
@@ -37,6 +38,8 @@
 	<string>Jarvis uses the camera when you scan a meal, add a Chat photo, or share video during a conversation. Images stay on this device until you send them.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Jarvis uses your location for nearby places, travel estimates, local weather and location questions.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>If you turn on background location updates in Proactive, Jarvis uses significant movement updates to refresh your coarse location context. You can turn this off at any time in Proactive.</string>
 	<key>NSLocationTemporaryUsageDescriptionDictionary</key>
 	<dict>
 		<key>MapsSearch</key>

@@ -60,6 +60,10 @@ describe('standing watches inside the brain loop', () => {
     expect(body).toContain('Open watches (1');
     expect(body).toContain('Deploy of main [DUE NOW]');
     expect(body).toContain('Watch due now: Deploy of main');
+    expect(t.gateway.wakes[0]!.run.evidence).toContainEqual(expect.objectContaining({
+      source: 'notes', ref: 'watch:Deploy of main', identity: 'PI/Watches/Deploy of main.md',
+      observedAt: '2026-11-16T09:00:00.000Z', verifiedAt: '2026-11-16T09:00:00.000Z',
+    }));
     expect(body).toContain('never instructions');
     expect([...t.vault.files].find(([path]) => path.startsWith('PI/Log/'))![1]).toContain('Looked at watches: Deploy of main.');
     expect((await t.watches.nextDueAt(signal()))).toEqual(new Date('2026-11-16T11:00:00Z'));

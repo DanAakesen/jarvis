@@ -3,7 +3,7 @@ import type { VaultIndexStore } from '../database/memory-store.js';
 import { MAX_VAULT_FILE_BYTES } from './github-client.js';
 import { createVaultModule } from './index.js';
 import { mapGithubWebhook } from '../github/webhook-mapping.js';
-import { vaultDigestChange } from '../proactive/events/digest.js';
+import { vaultChangeEvent } from '../proactive/events/digest.js';
 import { contextOnlyReason } from '../proactive/events/types.js';
 import { formatWake } from '../pi/brain/wake.js';
 import type { VaultIndexChange } from './index.js';
@@ -40,7 +40,7 @@ describe('vault index synchronization', () => {
     await module.queueSynchronization({ commit });
     expect(changes).toHaveLength(1);
     expect(client.readBlob).toHaveBeenCalledWith(sha('a'), expect.any(AbortSignal));
-    const event = vaultDigestChange(changes[0]!, now);
+    const event = vaultChangeEvent(changes[0]!, now);
     expect(event.detail?.after).toContain('Prefer a direct train.');
     expect(event.detail?.before).not.toContain('direct train');
     expect(event).toMatchObject({ source: 'notes', kind: 'vault.priority_changed' });
@@ -49,8 +49,7 @@ describe('vault index synchronization', () => {
     const queued = { ...event, detail: event.detail!, id: 'priority-event', receivedAt: now, attempts: 0 };
     const wake = { runId: 'fixture', now, timeZone: 'Europe/Copenhagen', events: [queued] };
     const prompt = formatWake(wake);
-    expect(prompt).toContain(JSON.stringify({ source: 'notes', ref: queued.id, identity: event.identity,
-      label: event.summary, observedAt: now.toISOString(), verifiedAt: now.toISOString() }));
+    expect(prompt).toContain(`- ${queued.id} | notes:vault.priority_changed`);
     expect(prompt).toContain('Prefer a direct train.');
     expect(prompt).toContain('current first-party documentation');
     expect(prompt).toContain('Lead with the result of that work');
