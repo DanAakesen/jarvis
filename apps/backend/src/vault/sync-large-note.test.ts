@@ -11,6 +11,27 @@ import type { VaultIndexChange } from './index.js';
 const sha = (digit: string) => digit.repeat(40);
 
 describe('vault index synchronization', () => {
+  it('retires operational index copies without reading them again or waking PI', async () => {
+    const retired = ['PI/Log/Decisions.md', 'Inbox/Example.md', 'PI/Watches/Closed/Example.md'];
+    const retained = ['Personal/Task inbox.md', 'Work/Task inbox.md', 'PI/Notes/Vault map.md', 'PI/Notes/PrivateFolder/Document.md'];
+    const paths = [...retired, ...retained];
+    const client = {
+      tree: async () => paths.map(path => ({ path, sha: sha('b') })),
+      read: vi.fn(async (path: string) => ({ path, sha: sha('b'), content: '# Example' })),
+    };
+    const index = {
+      files: async () => paths.map(path => ({ path, blobSha: sha('b') })),
+      deleteFiles: vi.fn(async () => {}), supportsVectorSearch: () => false,
+    };
+    const onIndexChange = vi.fn(async () => {});
+    const module = createVaultModule({ client: client as never, indexStore: index as unknown as VaultIndexStore,
+      memoryStore: { getSourceMessage: vi.fn() }, onIndexChange });
+    await expect(module.synchronize(AbortSignal.timeout(5_000))).resolves.toEqual({ added: 0, changed: 0, removed: 3 });
+    expect(index.deleteFiles).toHaveBeenCalledWith(retired, expect.any(AbortSignal));
+    expect(client.read).not.toHaveBeenCalled();
+    expect(onIndexChange).not.toHaveBeenCalled();
+  });
+
   it('wakes on a mirrored owner edit using the previous Git blob, even during startup catch-up', async () => {
     const now = new Date('2026-12-06T16:20:00Z');
     const commit = sha('e');
