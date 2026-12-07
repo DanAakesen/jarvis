@@ -73,7 +73,6 @@ export interface SystemStatusProbes {
 export interface SystemStatusReader {
   read(): Promise<SystemStatus>;
   peek?(): SystemStatus | undefined;
-  refresh(): Promise<SystemStatus>;
   recordEvidence(id: SystemStatusSubsystem, evidence: {
     readonly status: SystemStatusValue;
     readonly checkedAt: string;
@@ -101,7 +100,6 @@ const subsystems: readonly SystemStatusSubsystem[] = [
   'last_error',
 ];
 
-const cacheTtlMs = 60_000;
 const lastErrorFreshMs = 5 * 60_000;
 export const runtimeServices = ['foundry.chat', 'foundry.voice', 'foundry.embeddings', 'runner'] as const;
 export type RuntimeService = typeof runtimeServices[number];
@@ -470,10 +468,8 @@ export function createSystemStatusReader(
   probes: SystemStatusProbes,
   deployedCommit: string | undefined,
   now: () => number = Date.now,
-  ttlMs = cacheTtlMs,
   store?: StatusEvidenceStore,
 ): SystemStatusReader & { flush(): Promise<void> } {
-  let cached: { expiresAt: number; value: SystemStatus } | undefined;
   let pending: Promise<SystemStatus> | undefined;
   let lastError: { occurredAt: string; route: string | null; statusCode: number } | undefined;
   let latestSmoke: SystemSmokeStatus | undefined;
@@ -597,24 +593,13 @@ export function createSystemStatusReader(
         : latestSmoke ? { checkedAt: latestSmoke.checkedAt, entries: [], smoke: latestSmoke } : undefined;
     },
     async read() {
-      const timestamp = now();
-      if (cached && timestamp < cached.expiresAt) return snapshot(cached.value);
       if (pending) return pending;
+      const checkedAt = new Date(now()).toISOString();
       pending = Promise.all([Promise.all(subsystems.map(readProbe)), readHistory()]).then(([entries]) => {
-        const value: SystemStatus = {
-          checkedAt: new Date(timestamp).toISOString(),
-          entries,
-          ...(latestSmoke ? { smoke: latestSmoke } : {}),
-        };
-        cached = { expiresAt: timestamp + ttlMs, value };
-        latest = value;
-        return snapshot(value);
+        latest = { checkedAt, entries };
+        return snapshot(latest);
       }).finally(() => { pending = undefined; });
       return pending;
-    },
-    refresh() {
-      cached = undefined;
-      return this.read();
     },
     recordEvidence(id, recorded) {
       const entry = { id, ...recorded };
@@ -634,7 +619,6 @@ export function createSystemStatusReader(
         ? route.slice(0, 128)
         : null;
       lastError = { occurredAt: new Date(now()).toISOString(), route: safeRoute, statusCode };
-      cached = undefined;
     },
     recordSmoke(report) {
       latestSmoke = { ...report, entries: report.entries.map((entry) => safeSmokeEntry(entry, true)) };
@@ -658,7 +642,6 @@ export function createSystemStatusReader(
           },
         });
       }
-      if (cached) cached.value = { ...cached.value, smoke: latestSmoke };
     },
   };
 }
@@ -676,7 +659,7 @@ export function createSystemSmokeReader(
   return {
     async run() {
       const [snapshot, probeResults] = await Promise.all([
-        status.refresh(),
+        status.read(),
         Promise.all(Object.entries(probes).map(async ([id, probe]) => {
           try {
             return [id, await probe!()] as const;

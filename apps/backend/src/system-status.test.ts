@@ -54,7 +54,7 @@ describe('system status evidence', () => {
     });
 
     now += 16 * 60_000;
-    expect((await reader.refresh()).entries.find(entry => entry.id === 'foundry.chat')).toMatchObject({
+    expect((await reader.read()).entries.find(entry => entry.id === 'foundry.chat')).toMatchObject({
       status: 'ok',
       checkedAt: checkAt,
       details: { runtimeProbe: 'runtime', lastEvidenceAt: checkAt },
@@ -91,7 +91,7 @@ describe('system status evidence', () => {
       },
     };
     const probes = { runner: async () => ({ status: 'ok' as const, details: { configured: true } }) };
-    const create = () => createSystemStatusReader(probes, undefined, () => now, 0, store);
+    const create = () => createSystemStatusReader(probes, undefined, () => now, store);
     const first = create();
     first.recordEvidence('runner', { status: 'down', checkedAt: checkAt });
     await first.flush();
@@ -143,8 +143,8 @@ describe('system status evidence', () => {
     expect(entry?.details).not.toHaveProperty('evidence');
   });
 
-  it('surfaces a current check error even if the last runtime observation succeeded', async () => {
-    let failed = true;
+  it('reruns a probe on consecutive reads and retains the latest snapshot for diagnostics', async () => {
+    let failed = false;
     const reader = createSystemStatusReader({
       runner: async () => {
         if (failed) throw new Error('check unavailable');
@@ -152,11 +152,14 @@ describe('system status evidence', () => {
       },
     }, undefined, () => Date.parse(checkAt));
     reader.recordEvidence('runner', { status: 'ok', checkedAt: checkAt });
+    expect((await reader.read()).entries.find(entry => entry.id === 'runner')?.status).toBe('ok');
+    failed = true;
     expect((await reader.read()).entries.find(entry => entry.id === 'runner')).toMatchObject({
       status: 'down', details: { reason: 'check_failed' },
     });
     failed = false;
-    expect((await reader.refresh()).entries.find(entry => entry.id === 'runner')?.status).toBe('ok');
+    expect(reader.peek?.()?.entries.find(entry => entry.id === 'runner')?.status).toBe('down');
+    expect((await reader.read()).entries.find(entry => entry.id === 'runner')?.status).toBe('ok');
   });
 
   it('clears superseded failure details when newer runtime evidence succeeds', async () => {

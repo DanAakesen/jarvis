@@ -4,7 +4,6 @@ import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 
 /** GET routes the on-device cache revalidates with If-None-Match. Everything else is left untouched. */
 export const cacheableGetRoutes: ReadonlySet<string> = new Set([
-  '/status',
   '/settings',
   '/settings/appearance',
   '/now',

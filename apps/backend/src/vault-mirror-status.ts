@@ -118,7 +118,7 @@ export function createVaultMirrorStatusReader(
     }
   }
   async function read(paths: boolean): Promise<VaultMirrorStatusView> {
-    if (!cached || now() >= cached.expiresAt) {
+    if (paths || !cached || now() >= cached.expiresAt) {
       pending ??= load().then((value) => {
         cached = { value, expiresAt: now() + CACHE_MS };
         return value;
