@@ -8,7 +8,8 @@ struct JarvisTaskListRow: View {
 
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    private let iconSize: CGFloat = 20
+    private let iconFontSize: CGFloat = 20
+    @ScaledMetric(relativeTo: .body) private var iconFrameSize: CGFloat = 20
     @ScaledMetric(relativeTo: .subheadline) private var maximumDueWidth: CGFloat = 120
     let task: VaultTask
     let copy: JarvisNotesCopy
@@ -72,10 +73,10 @@ struct JarvisTaskListRow: View {
         JarvisRowButton(identifier: "\(accessibilityPrefix).open", action: onOpen) {
             JarvisThemeHStack(alignment: .center, spacing: .medium) {
                 JarvisIcon(.checklist)
-                    .jarvisThemeFont(points: iconSize, weight: .regular)
+                    .jarvisThemeFont(points: iconFontSize, weight: .regular)
                     .foregroundStyle(JarvisPalette.shared.primaryColor)
-                    .frame(width: iconSize + theme.spacing.xSmall,
-                           height: iconSize + theme.spacing.xSmall)
+                    .frame(width: iconFrameSize + theme.spacing.xSmall,
+                           height: iconFrameSize + theme.spacing.xSmall)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     title

@@ -12,8 +12,6 @@ struct JarvisTodayActivityCard: View {
 
     @State private var expanded = false
     @State private var showAll = false
-    private let summaryValueSize: CGFloat = 34
-
     private var isLargeText: Bool { dynamicTypeSize.isAccessibilitySize }
 
     private func copy(_ key: JarvisTodayLocalizationKey) -> String {
@@ -149,7 +147,7 @@ struct JarvisTodayActivityCard: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(value)
                 .foregroundStyle(tint)
-                .jarvisThemeFont(points: isLargeText ? summaryValueSize : 34, weight: .bold, design: .rounded)
+                .jarvisThemeFont(points: 34, weight: .bold, design: .rounded, relativeTo: .title)
                 .monospacedDigit()
                 .minimumScaleFactor(0.5)
                 .lineLimit(1)

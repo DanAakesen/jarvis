@@ -21,7 +21,6 @@ enum JarvisDashboardCardMetrics {
 struct JarvisPageHeader<Actions: View>: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    private let titleSize = JarvisSwiftUITheme.baseline.typography.title
     let title: String
     let language: JarvisAppLanguage
     let leading: AnyView?
@@ -71,7 +70,7 @@ struct JarvisPageHeader<Actions: View>: View {
 
     private var titleView: some View {
         Text(title)
-            .jarvisThemeFont(points: titleSize, weight: .bold)
+            .jarvisThemeFont(points: JarvisSwiftUITheme.baseline.typography.title, weight: .bold, relativeTo: .largeTitle)
             .foregroundStyle(JarvisTextTone.primary.style)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
