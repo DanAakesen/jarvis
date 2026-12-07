@@ -229,7 +229,8 @@ def _model_settings(value: Any) -> ModelSettings:
         except ValueError:
             pass
     personality = value.get("personality", {})
-    if not isinstance(personality, dict) or set(personality) != {"responseStyle", "modeInstructions"}:
+    expected_personality_keys = {"responseStyle", "modeInstructions"}
+    if not isinstance(personality, dict) or set(personality) != expected_personality_keys:
         raise ValueError("invalid Jarvis settings")
     response_style = personality.get("responseStyle", "concise")
     mode_instructions = personality.get(
