@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
 import { effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
@@ -5,7 +6,6 @@ import type { ProactiveStore } from '../proactive/store.js';
 import { copenhagenDayStart, isQuietHour, nextSlotAfter } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
-export const DEFAULT_BACKGROUND_TURNS_PER_DAY = 12;
 
 export function nextEventSatisfiedSlot(now: Date): string | null {
   const next = nextSlotAfter(now).key;
@@ -74,7 +74,7 @@ export function createPiBackgroundSlotService(options: {
     const gapReady = lastAt ? new Date(lastAt.getTime() + MIN_WAKE_GAP_MS) : at;
     const quietReady = quiet || isQuietHour(gapReady) ? nextSlotAfter(quiet ? at : gapReady).at : at;
     const nextAllowed = new Date(Math.max(gapReady.getTime(), quietReady.getTime()));
-    const allowed = Math.min(DEFAULT_BACKGROUND_TURNS_PER_DAY, settings.backgroundTurnsPerDay);
+    const allowed = Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay);
     return {
       used,
       allowed,
@@ -126,7 +126,7 @@ export function createPiBackgroundSlotService(options: {
         activationType: input.activationType,
         allowQuiet: input.allowQuiet === true,
         minimumGapMs: MIN_WAKE_GAP_MS,
-        fallbackAllowed: Math.min(DEFAULT_BACKGROUND_TURNS_PER_DAY, settings.backgroundTurnsPerDay),
+        fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),
         expectedPolicyRevision: policyRevision,
         worstCaseDkk: input.worstCaseDkk ?? 0,
         ...(continuation === undefined ? {} : {

@@ -89,6 +89,16 @@ The [workspace routes](../../apps/backend/src/core/now.ts) serve all clients:
 - A foreground iPhone advertises `appleMaps`, `appleMapsNearby` and `appleMapsNearest`. Receipts give match count, narration status, optional reason and origin (`precise_iphone` or `provided_address`). Nearby matches include `nearbyRadiusMeters`; a successful nearest lookup returns one match with `nearest: true`. Results stay in phone memory for five minutes; Refresh reruns the saved lookup. Attachment does not prove display.
 - With `preciseLocation`, `current-location` returns a `locationReceipt` with coordinates, accuracy in metres, observation time and optional address. Denied permission, reduced accuracy or a missing fresh fix returns unavailable.
 
+### Proactive device location
+
+The Proactive `Location` source reads the saved device location from Settings and treats it as coarse, last-observed context. The iPhone refreshes it while Jarvis is active and after a significant movement callback. A separate **Update location in background** switch in Proactive is off by default and controls Core Location significant-change monitoring; monitoring also requires the Proactive `Location` source to be enabled. Turning that source off stops monitoring and clears the local background opt-in. The app never requests Always authorization. With While In Use access, the opt-in background session may show iOS's location indicator and can refresh while iOS keeps Jarvis active. With Always access, iOS can relaunch Jarvis for a significant movement event unless the person force quits the app. **Open iPhone Location Settings** lets the person choose an access level explicitly.
+
+Movement and foreground-resume updates use the existing coarse location settings patch (city, coordinates rounded to about one kilometre, and observation time). The backend's existing location-source poll detects the changed fact when that source is enabled; no new API route or automatic proactive-source enablement is involved. Maps keeps its separate foreground precise-location flow and temporary full-accuracy prompt.
+
+The AppDelegate restores the opted-in Core Location monitor before the scene is created, including when Core Location launches the app for an event. A location launch marks a pending settings sync. The app clears that marker only after the backend accepts the coarse location; if the device has not been unlocked since restart and the session token is unavailable, the next foreground resume forces a fresh sync. Background saves are serialized by observation time so an older geocoder or network request cannot overwrite a newer fix. A disabled Location source, revoked iOS permission, signed-out session, or backend owner rejection stops the monitor; signing in again does not restore the opt-in automatically. Always access is never requested in code.
+
+Before each unattended background write, the app fetches the authenticated owner's current Proactive settings and proceeds only when the Location source is confirmed enabled. A disabled or unverifiable source skips the write; foreground location saves remain unchanged.
+
 ## 6. Tools
 
 - `GET /tools` lists them. `POST /tools/:toolName` runs one and returns `{tool, outcome: "ok" or "refused" or "error", result, confirmation}`.
@@ -250,7 +260,7 @@ Web Health and iPhone Training use the same owner routes.
 
 `GET /usage?period=` uses `healthCostTotals` for daily costs in `current_month` or `last_month` (UTC), and `monthlyCostTotals` for `all`. Show the cutoff and distinguish truncated details and list-price model estimates. A bar scopes the breakdown to its interval; expired snapshots wait for refresh.
 
-Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `/proactive/runs`; `POST /proactive/runs` returns 202. Edit `guidance` or `brainInstructions` through `PATCH /proactive/settings` with `expectedRevision`; `409 settings_changed` requires refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
+Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `/proactive/runs`. `POST /proactive/runs` returns 202. Edit About me through `PATCH /settings` using `settings.aboutMe.text`. Edit the review routine through `PATCH /proactive/settings` using `brainInstructions` and `expectedRevision`. A `409 settings_changed` response requires a refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
 
 ## Calendar
 

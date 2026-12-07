@@ -37,7 +37,7 @@ export interface ProactiveConversationEvidence {
   readonly label: string;
   readonly observedAt: string | null;
   readonly verifiedAt: string;
-  readonly origin?: 'event' | 'situation';
+  readonly origin?: 'event' | 'situation' | 'direct';
   readonly materialHash?: string | null;
 }
 

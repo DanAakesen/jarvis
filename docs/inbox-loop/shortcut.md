@@ -1,10 +1,10 @@
 # Capture to the inbox from an iPhone or Apple Watch Shortcut
 
-Status: **unverified on a device.** The endpoint is tested in CI with a fake vault; the Shortcut steps below follow Apple's documented actions but have not been run on a phone or watch yet. Needs `JARVIS_INBOX_ENABLED=true` on the backend.
+The capture endpoint has automated coverage. The Shortcut steps below still need verification on a phone or watch. Enable `JARVIS_INBOX_ENABLED=true` and activate SQL Inbox storage before trying them.
 
 ## What you get
 
-Say or type a thought, tap the Shortcut, and it becomes a note in the vault's `Inbox/` folder. Jarvis keeps your words verbatim, structures the note (one note per thought), and follows up later. The Shortcut holds a **write-only capture credential**: it can add inbox items and nothing else, so a lost phone cannot read your inbox, notes or anything else.
+Say or type a thought and tap the Shortcut. Jarvis saves one item per thought in your Inbox and keeps your original words for follow-up. Find it under Proactive → Inbox. The Shortcut’s **write-only capture credential** can add items.
 
 ## 1. Get a capture credential
 

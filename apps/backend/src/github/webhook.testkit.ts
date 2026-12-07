@@ -69,6 +69,16 @@ export const queuedWebhooks: Record<string, WebhookFixture> = {
     dedupeKey: 'github:issues:DanAakesen/jarvis#7:reopened:2026-11-21T12:00:00.000Z',
     summary: 'Issue #7 reopened on DanAakesen/jarvis: Login fails on Safari (by DanAakesen)',
   },
+  issueEdited: {
+    event: 'issues', kind: 'issues.edited',
+    payload: {
+      action: 'edited', repository, sender: dan,
+      issue: issue({ title: 'Safari login fails after refresh', body: 'The refresh flow now returns a blank page.', updated_at: '2026-11-21T12:15:00Z' }),
+      changes: { title: { from: 'Login fails on Safari' }, body: { from: 'The login flow fails.' } },
+    },
+    dedupeKey: 'github:issues:DanAakesen/jarvis#7:edited:2026-11-21T12:15:00.000Z',
+    summary: 'Issue #7 changed on DanAakesen/jarvis: Safari login fails after refresh (by DanAakesen)',
+  },
   issueComment: {
     event: 'issue_comment', kind: 'issue_comment.created',
     payload: {
@@ -106,6 +116,47 @@ export const queuedWebhooks: Record<string, WebhookFixture> = {
     dedupeKey: 'github:pull_request:DanAakesen/jarvis#21:closed:2026-11-21T11:00:00.000Z',
     summary: 'Pull request #21 on DanAakesen/jarvis: Add release signals was merged (by DanAakesen)',
   },
+  pullRequestClosed: {
+    event: 'pull_request', kind: 'pull_request.closed_unmerged',
+    payload: {
+      action: 'closed', repository, sender: dan,
+      pull_request: pullRequest({ state: 'closed', closed_at: '2026-11-21T11:10:00Z', updated_at: '2026-11-21T11:10:00Z' }),
+    },
+    dedupeKey: 'github:pull_request:DanAakesen/jarvis#21:closed:2026-11-21T11:10:00.000Z',
+    summary: 'Pull request #21 on DanAakesen/jarvis: Add release signals was closed without merging (by DanAakesen)',
+  },
+  pullRequestSynchronized: {
+    event: 'pull_request', kind: 'pull_request.synchronized',
+    payload: { action: 'synchronize', repository, sender: dan, pull_request: pullRequest({ updated_at: '2026-11-21T11:20:00Z' }) },
+    dedupeKey: `github:pull_request:DanAakesen/jarvis#21:synchronize:${'b'.repeat(40)}`,
+    summary: `Pull request #21 on DanAakesen/jarvis: Add release signals received commit ${'b'.repeat(12)} (by DanAakesen)`,
+  },
+  reviewChangesRequested: {
+    event: 'pull_request_review', kind: 'pull_request.changes_requested',
+    payload: {
+      action: 'submitted', repository, sender: anna, pull_request: pullRequest(),
+      review: {
+        id: 8801, state: 'changes_requested', body: 'Please add coverage for the retry path.',
+        submitted_at: '2026-11-21T11:25:00Z', commit_id: 'b'.repeat(40), user: anna,
+      },
+    },
+    dedupeKey: 'github:pull_request_review:DanAakesen/jarvis#21:8801',
+    summary: 'anna changes requested pull request #21 on DanAakesen/jarvis: Add release signals: Please add coverage for the retry path.',
+  },
+  branchCommit: {
+    event: 'push', kind: 'push.commits',
+    payload: {
+      ref: 'refs/heads/feature/notes', before: 'a'.repeat(40), after: 'b'.repeat(40), compare: `https://github.com/${WEBHOOK_REPO}/compare/${'a'.repeat(40)}...${'b'.repeat(40)}`,
+      repository: { ...repository, pushed_at: '2026-11-21T11:35:00Z' }, sender: dan,
+      commits: [{
+        id: 'b'.repeat(40), message: 'Clarify priority change review', timestamp: '2026-11-21T11:30:00Z',
+        url: `https://github.com/${WEBHOOK_REPO}/commit/${'b'.repeat(40)}`, author: { name: 'DanAakesen' },
+        added: [], modified: ['apps/backend/src/pi/brain/wake.ts'], removed: [],
+      }],
+    },
+    dedupeKey: 'github:push:DanAakesen/jarvis:refs/heads/feature/notes',
+    summary: 'Push to feature/notes on DanAakesen/jarvis: Clarify priority change review (by DanAakesen)',
+  },
   reviewRequested: {
     event: 'pull_request', kind: 'pull_request.review_requested',
     payload: {
@@ -127,15 +178,13 @@ export const ignoredWebhooks: Record<string, { event: string; payload: Record<st
   'a check that failed on a pull request branch': { event: 'check_run', payload: checkRun({}, { head_branch: 'feature/signals' }) },
   'a check that passed on the default branch': { event: 'check_run', payload: checkRun({ conclusion: 'success' }) },
   'a check still running': { event: 'check_run', payload: checkRun({ status: 'in_progress', conclusion: null }) },
-  'a pull request closed without a merge': {
-    event: 'pull_request',
-    payload: { action: 'closed', repository, sender: dan, pull_request: pullRequest({ state: 'closed', closed_at: '2026-11-21T11:00:00Z' }) },
-  },
-  'a pull request push': { event: 'pull_request', payload: { action: 'synchronize', repository, sender: dan, pull_request: pullRequest() } },
-  'an issue edit': { event: 'issues', payload: { action: 'edited', issue: issue(), repository, sender: dan } },
   'a comment edit': {
     event: 'issue_comment',
     payload: { action: 'edited', issue: issue(), repository, sender: dan, comment: { id: 5001, body: 'x', created_at: '2026-11-21T10:30:00Z', user: dan } },
+  },
+  'an issue label-only edit': {
+    event: 'issues',
+    payload: { action: 'edited', issue: issue({ updated_at: '2026-11-21T12:15:00Z' }), repository, sender: dan, changes: { labels: { from: [], to: [] } } },
   },
   'a release that is only created': {
     event: 'release',

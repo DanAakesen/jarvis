@@ -25,6 +25,7 @@ function setup(reasonerResult: (ids: string[]) => Partial<ReasonerResult> = () =
   const queue = createMemoryEventQueueStore();
   const outreach = createMemoryOutreachStore();
   const store = createMemoryProactiveStore(OWNER);
+  const readProfile = vi.fn(async () => ({ 'profile.about_me': JSON.stringify('I work outdoors.') }));
   const reason = vi.fn(async (input: { events: { id: string }[] }): Promise<ReasonerResult> => ({
     decisions: [], quiet: [], usage: { model: 'gpt-6.1-terra', inputTokens: 5_000, outputTokens: 500 },
     ...reasonerResult(input.events.map(({ id }) => id)),
@@ -39,32 +40,35 @@ function setup(reasonerResult: (ids: string[]) => Partial<ReasonerResult> = () =
   };
   const pipeline = createEventPipeline({
     queue, outreach, store, reasoner, contextSources: [contextSource], channels, now: () => clock,
+    settingsStore: { read: readProfile, write: async () => {} },
   });
   const enqueue = async (input: ProactiveEventInput) => {
     const result = await queue.enqueue(input, clock);
     pipeline.wake();
     return result.id;
   };
-  return { queue, outreach, store, reason, record, send, pipeline, enqueue, advance: (ms: number) => { clock = new Date(clock.getTime() + ms); } };
+  return { queue, outreach, store, reason, readProfile, record, send, pipeline, enqueue, advance: (ms: number) => { clock = new Date(clock.getTime() + ms); } };
 }
 
 describe('event pipeline', () => {
   it('stays idle and reads nothing while nothing is queued', async () => {
-    const { pipeline, queue } = setup();
+    const { pipeline, queue, readProfile } = setup();
     const hasWork = vi.spyOn(queue, 'hasWork');
     const claim = vi.spyOn(queue, 'claim');
     expect((await pipeline.tick(signal)).outcome).toBe('idle');
     expect(hasWork).not.toHaveBeenCalled();
     expect(claim).not.toHaveBeenCalled();
+    expect(readProfile).not.toHaveBeenCalled();
   });
 
-  it('filters routine events without a model call', async () => {
+  it('sends GitHub events to the reasoner while filtering a duplicate deployment alert', async () => {
     const { pipeline, enqueue, reason, queue } = setup();
     await enqueue(event({ source: 'github', kind: 'workflow_run.success' }));
     await enqueue(event({ source: 'alert', kind: 'deployment_failure' }));
     const result = await pipeline.tick(signal);
-    expect(result).toMatchObject({ outcome: 'filtered', claimed: 2, dropped: 2 });
-    expect(reason).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ outcome: 'done', claimed: 2, dropped: 1 });
+    expect(reason).toHaveBeenCalledTimes(1);
+    expect(reason).toHaveBeenCalledWith(expect.objectContaining({ aboutMe: 'I work outdoors.' }), expect.anything());
     expect(await queue.hasWork(NOW)).toBe(false);
   });
 

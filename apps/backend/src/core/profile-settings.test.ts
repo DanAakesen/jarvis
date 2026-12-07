@@ -1,9 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { readSettings, validateSettingsPatch } from './settings.js';
-import { updateProfileTool } from './settings-tools.js';
+import { applySettingsPatch, updateProfileTool } from './settings-tools.js';
+import type { FastifyRequest } from 'fastify';
 import { isWakeTool } from './tool-registry.js';
 
 describe('shared profile settings', () => {
+  it('requires a runtime opt-in for automatic health and finance capture', async () => {
+    const stored: Record<string, string> = {};
+    const store = { read: async () => stored, write: async () => {} };
+    expect((await readSettings(store)).memory.captureHealthAndFinance).toBe(false);
+    const patch = { memory: { captureHealthAndFinance: true } };
+    expect(validateSettingsPatch(patch)).toEqual(patch);
+    expect(validateSettingsPatch({ memory: { captureHealthAndFinance: 'true' } })).toBeNull();
+    stored['memory.capture_health_and_finance'] = 'true';
+    expect((await readSettings(store)).memory.captureHealthAndFinance).toBe(true);
+    await expect(applySettingsPatch({ jarvisPi: 'wake' } as unknown as FastifyRequest, patch, new AbortController().signal))
+      .rejects.toThrow('Personal Memory preferences');
+  });
+
   it('accepts a bounded About me field and includes it in global reads', async () => {
     expect(validateSettingsPatch({ aboutMe: { text: 'Dan prefers a short morning summary.' } })).toEqual({
       aboutMe: { text: 'Dan prefers a short morning summary.' },
@@ -21,6 +35,7 @@ describe('shared profile settings', () => {
   it('keeps profile edits interactive-only and rejects them through update_settings', async () => {
     expect(updateProfileTool.name).toBe('update_profile');
     expect(isWakeTool(updateProfileTool.name)).toBe(false);
+    expect(isWakeTool('vault_write')).toBe(false);
   });
 
   it('keeps response length and mode instructions but rejects retired tone and Style fields', async () => {

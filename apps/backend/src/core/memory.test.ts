@@ -155,9 +155,9 @@ describe('Personal Memory', () => {
   });
 
   it('lets an explicit remember request write while automatic capture is off and attributes the stored Dan message', async () => {
-    const automatic = vi.fn(async () => false);
+    const automatic = vi.fn(async () => ({ automaticCapture: false }));
     const fixture = memoryStore(new Map([['42', 'Remember that I prefer afternoon appointments.']]));
-    const module = createMemoryModule({ store: fixture.store, automaticCapture: automatic });
+    const module = createMemoryModule({ store: fixture.store, captureSettings: automatic });
     const result = await tool(module, 'memory_remember').execute({
       category: 'preference',
       key: 'appointments.time',
@@ -207,7 +207,7 @@ describe('Personal Memory', () => {
     const fixture = memoryStore(new Map([['42', 'I prefer afternoon appointments.']]));
     const module = createMemoryModule({
       store: fixture.store,
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
     });
     const input = {
       category: 'preference',
@@ -225,7 +225,7 @@ describe('Personal Memory', () => {
     const disabled = memoryStore(new Map([['42', 'I prefer afternoon appointments.']]));
     const disabledModule = createMemoryModule({
       store: disabled.store,
-      automaticCapture: async () => false,
+      captureSettings: async () => ({ automaticCapture: false }),
     });
     await expect(tool(disabledModule, 'memory_remember').execute({
       category: 'preference', key: 'appointments.time', content: 'Prefers afternoon appointments.',
@@ -237,15 +237,38 @@ describe('Personal Memory', () => {
     ]));
     const automaticModule = createMemoryModule({
       store: automatic.store,
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
     });
     await expect(tool(automaticModule, 'memory_remember').execute({
       category: 'preference', key: 'health.diagnosis', content: 'The diagnosis is private.',
-    }, ownerRequest('43'), AbortSignal.timeout(1_000))).rejects.toThrow(/Sensitive/u);
+    }, ownerRequest('43'), AbortSignal.timeout(1_000))).rejects.toThrow(/outside the current automatic capture preference/u);
     await expect(tool(automaticModule, 'memory_remember').execute({
       category: 'preference', key: 'login', content: 'violet-thunder',
     }, ownerRequest('44'), AbortSignal.timeout(1_000))).rejects.toThrow(/Secrets/u);
     expect(automatic.records.size).toBe(0);
+  });
+
+  it('honors the runtime health and finance opt-in and keeps credentials and private identifiers out', async () => {
+    const sources = new Map([
+      ['51', 'My medical exercise plan includes pool sessions on Tuesdays.'],
+      ['52', 'I set aside a fixed amount of my salary for an annual holiday.'],
+      ['53', 'My passport number is a synthetic test value.'],
+      ['54', 'My passphrase is a synthetic test value.'],
+    ]);
+    const fixture = memoryStore(sources);
+    const module = createMemoryModule({
+      store: fixture.store, captureSettings: async () => ({ automaticCapture: true, captureHealthAndFinance: true }),
+    });
+    const remember = (id: string) => tool(module, 'memory_remember').execute({
+      category: 'fixture', key: 'fact.' + id, content: sources.get(id), sourceIntent: 'automatic',
+    }, ownerRequest(id), AbortSignal.timeout(1_000));
+    await expect(remember('51')).resolves.toMatchObject({ changed: true });
+    await expect(remember('52')).resolves.toMatchObject({ changed: true });
+    await expect(remember('53')).rejects.toBeInstanceOf(ToolRefusal);
+    await expect(remember('54')).rejects.toBeInstanceOf(ToolRefusal);
+    expect(fixture.writes.map(write => write.source)).toEqual([
+      { kind: 'conversation', messageId: '51' }, { kind: 'conversation', messageId: '52' },
+    ]);
   });
 
   it('checks category, key, source and content for secrets before embedding remember or correct', async () => {
@@ -262,7 +285,7 @@ describe('Personal Memory', () => {
     }));
     const module = createMemoryModule({
       store: fixture.store,
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       embedder: { model: 'fixture-embedding', embed },
     });
 
@@ -383,7 +406,7 @@ describe('Personal Memory', () => {
     }));
     const module = createMemoryModule({
       store: fixture.store,
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
     });
     const result = await tool(module, 'memory_correct').execute({
       memoryId: '1',

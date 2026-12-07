@@ -1,7 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { compileXInterest } from './x-watch-interest.js';
+import { compileWatchInterests, compileXInterest } from './x-watch-interest.js';
+import { desiredWatchRules, matchWatchPost } from './x-watch-rules.js';
 
 describe('X interest matching', () => {
+  it('accepts a single subject in a multi-paragraph watch and combines overlapping subscriptions into one notice', () => {
+    const watches = [
+      { id: 'person', handle: 'example', interest: 'Foundry news, new models available and updates to the managed harness.\n\nInterviews with the lead designer', enabled: true, delivery: 'inbox' as const },
+      { id: 'topic', handle: null, interest: 'Foundry news', enabled: true, delivery: 'push' as const },
+    ];
+    const rules = [...desiredWatchRules({ watches }).values()];
+    const matching = rules.filter(rule => rule.value.includes('"foundry"'));
+    const post = { id: '111', text: 'Foundry added mobile handoffs today.', authorId: '44', createdAt: '2026-01-03T10:00:00Z' };
+    expect(matchWatchPost(post, matching)).toMatchObject({ watchIds: ['person', 'topic'], push: true });
+    expect(matchWatchPost({ ...post, text: 'The cafeteria is open.' }, rules)).toBeNull();
+    expect(rules.filter(rule => rule.criteria.some(c => c.watch.id === 'person')).every(rule => rule.value.startsWith('from:example '))).toBe(true);
+    const excluded = compileWatchInterests('"red, green", Foundry but not pricing');
+    expect(excluded).toHaveLength(2);
+    expect(excluded.some(rule => rule.matches('Foundry pricing'))).toBe(false);
+    expect(excluded.some(rule => rule.matches('red green'))).toBe(true);
+  });
   it('requires a specific concept and matches action variants with word boundaries', () => {
     expect(compileXInterest('anything interesting')).toBeNull();
     expect(compileXInterest('news about releases')).toBeNull();

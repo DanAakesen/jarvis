@@ -2,6 +2,7 @@ import type sql from 'mssql';
 import type { FastifyBaseLogger } from 'fastify';
 import type { ActivityAlert } from '../../alerts.js';
 import type { ModelCatalogueReader } from '../../core/model-catalog.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { UsageStore } from '../../core/usage.js';
 import { createProactiveEventStore } from '../../database/proactive-event-store.js';
 import { createProactiveOutreachStore } from '../../database/proactive-outreach-store.js';
@@ -18,6 +19,9 @@ import { ConfigurationError } from '../../configuration-error.js';
 import type { EventQueueStore } from './event-queue.js';
 import { eventSourceSwitches, contextOnlyReason, type OutreachChannel, type ProactiveEventSink } from './types.js';
 import type { PiSituationService } from '../../pi/situation.js';
+import type { GoogleApiClient } from '../../google/api-client.js';
+import { createGoogleChangeStore } from '../../database/google-change-store.js';
+import { createGoogleChanges } from './google-changes.js';
 
 /** What reads the queue: the old one-shot pipeline, or the PI brain. */
 export interface EventConsumer {
@@ -38,6 +42,8 @@ export interface EventPathOptions {
   /** The PI brain reads the queue instead. It cannot run together with the old pipeline: two readers would split the events. */
   brain?: ((queue: EventQueueStore) => EventConsumer) | undefined;
   ownerObjectId: string;
+  googleApiClient?: GoogleApiClient | undefined;
+  settingsStore?: SettingsStore | undefined;
   pool?: sql.ConnectionPool | undefined;
   store: ProactiveStore;
   sources: readonly ProactiveSource[];
@@ -88,7 +94,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       ...(options.systemPushSender ? [createPushChannel(options.systemPushSender)] : []),
     ];
     pipeline = createEventPipeline({
-      queue, outreach, store: options.store,
+      queue, outreach, store: options.store, settingsStore: options.settingsStore,
       reasoner: createFoundryEventReasoner({
         modelCatalogue: options.modelCatalogue,
         foundryProjectEndpoint: options.foundryProjectEndpoint,
@@ -130,6 +136,11 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     sources: options.sources,
     sink, queue, now: options.now,
     settings: () => options.store.settings.read(),
+    ...(options.googleApiClient && options.pool ? {
+      googleChanges: createGoogleChanges({ google: options.googleApiClient, store: createGoogleChangeStore(options.pool, options.ownerObjectId),
+        sink, now: options.now, warn: (source, reason) => options.logger?.warn({ source, reason }, 'proactive.event_source') }),
+      googleSourceStatuses: () => options.store.sources.list(),
+    } : {}),
     ...(options.situation ? {
       observe: (source, result, signal) => options.situation!.observe(source, result, signal),
     } : {}),

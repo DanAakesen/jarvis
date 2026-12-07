@@ -107,4 +107,16 @@ describe('vault mirror status reader', () => {
       expect((await reader.read()).state).toBe('stale');
     }
   });
+
+  it('reads the current mirror outcome for every status request at the same time', async () => {
+    const blob = blobWith(status);
+    const reader = createVaultMirrorStatusReader(blob, () => at);
+    expect((await reader.read()).state).toBe('healthy');
+    expect((await reader.readForStatus()).state).toBe('healthy');
+
+    blob.download.mockImplementationOnce(blobWith({ ...status, outcome: 'failed' }).download);
+    expect((await reader.readForStatus()).state).toBe('failed');
+    expect((await reader.read()).state).toBe('failed');
+    expect(blob.download).toHaveBeenCalledTimes(3);
+  });
 });

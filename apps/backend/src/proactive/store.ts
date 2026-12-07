@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import { copenhagenDayStart } from './time.js';
 import { proactiveSettingsRevision, ProactiveSettingsConflictError } from './preferences.js';
@@ -32,7 +33,7 @@ export function defaultProactiveSettings(): ProactiveSettings {
   return {
     paused: false,
     monthlyBudgetDkk: 100,
-    backgroundTurnsPerDay: 12,
+    backgroundTurnsPerDay: backgroundTurnAllowance.defaultValue,
     sources: {
       todos: true,
       calendar: true,
@@ -51,11 +52,10 @@ export function defaultProactiveSettings(): ProactiveSettings {
     categories: Object.fromEntries(findingCategories.map((category) => [category, true])) as Record<FindingCategory, boolean>,
     suggestionScope: 'all',
     newsFeeds: [...DEFAULT_NEWS_FEEDS],
-    guidance: '',
   };
 }
 
-export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'guidance' | 'brainInstructions'>> & {
+export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'brainInstructions'>> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;

@@ -120,26 +120,30 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
     ],
     vault_write: [
       {
-        label: 'creates a note', arguments: { ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nA first draft.\n' },
+        label: 'creates a note at the destination Dan requested',
+        ownerMessage: 'Save a note named Conformance note in my Personal folder with the text: A first draft.',
+        arguments: { ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nA first draft.\n', automaticCapture: false },
         check: (result) => { expect(record(result).path).toBe('Personal/Conformance note.md'); expect(vault.files.get('Personal/Conformance note.md')).toContain('first draft'); },
       },
       {
-        label: 'appends to the note', arguments: { ...note('Personal/Conformance note.md'), append: '\nA second line.\n' },
+        label: 'appends to the note when Dan requests it', ownerMessage: 'Append A second line to Personal/Conformance note.md',
+        arguments: { ...note('Personal/Conformance note.md'), append: '\nA second line.\n', automaticCapture: false },
         check: () => { expect(vault.files.get('Personal/Conformance note.md')).toContain('second line'); },
       },
       {
-        label: 'replaces the note with the sha it has now',
-        arguments: live(() => ({ ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nRewritten.\n', expectedSha: vault.shaOf('Personal/Conformance note.md') })),
+        label: 'replaces the note when Dan requests it with the sha it has now',
+        ownerMessage: 'Replace Personal/Conformance note.md with the text Rewritten.',
+        arguments: live(() => ({ ...note('Personal/Conformance note.md'), content: '# Conformance note\n\nRewritten.\n', expectedSha: vault.shaOf('Personal/Conformance note.md'), automaticCapture: false })),
         check: () => { expect(vault.files.get('Personal/Conformance note.md')).toBe('# Conformance note\n\nRewritten.'); },
       },
       {
-        label: 'saves a clearly stated fact without being asked', ownerMessage: 'I prefer window seats on trains',
-        arguments: { path: 'General/Preferences.md', append: 'Dan prefers window seats on trains.\n', reason: 'Dan stated a preference', automaticCapture: true },
+        label: 'saves a preference to the requested note', ownerMessage: 'Add my train window seat preference to General/Preferences.md',
+        arguments: { path: 'General/Preferences.md', append: 'Dan prefers window seats on trains.\n', reason: 'Dan requested this preference be saved', automaticCapture: false },
       },
       {
-        label: 'a background wake saves a note without an owner message', turn: 'wake',
-        arguments: { path: 'Work/Morning digest.md', append: 'Nothing urgent today.\n', reason: 'The brain wrote its digest', automaticCapture: false },
-        check: () => { expect(vault.files.get('Work/Morning digest.md')).toContain('Nothing urgent'); },
+        label: 'a preference statement alone does not authorize an automatic Vault write', ownerMessage: 'I prefer window seats on trains', expect: 'refused',
+        arguments: { path: 'General/Unrequested preference.md', append: 'Dan prefers window seats on trains.\n', reason: 'Dan stated a preference', automaticCapture: true },
+        check: () => { expect(vault.files.has('General/Unrequested preference.md')).toBe(false); },
       },
     ],
     vault_delete: [

@@ -31,6 +31,7 @@ enum JarvisComposition {
         if suspended && accountAccessSuspended { return }
         accountAccessSuspended = suspended
         if suspended {
+            JarvisDeviceLocation.shared.disableBackgroundUpdatesForAccountSuspension()
             JarvisWidgetSnapshotPublisher.shared.invalidate()
             CarScheduleActivityAttributes.clearActivities()
         }

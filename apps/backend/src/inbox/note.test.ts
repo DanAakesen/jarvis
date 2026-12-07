@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { taskWriteHelpers } from '../vault/index.js';
 import {
   InboxError, appendTrail, blobSha, closedPathFor, composeNote, inboxPath, isClosedInboxPath, isLiveInboxPath,
-  noteExcerpt, noteId, noteTitle, pathItemId, withId,
+  noteExcerpt, noteId, noteScope, noteTitle, pathItemId, withId, withoutInboxScopeMetadata,
 } from './note.js';
 
 const at = new Date('2026-11-14T21:41:00Z');
@@ -47,6 +47,20 @@ describe('inbox note format', () => {
     expect(content).not.toContain('deadbeef');
   });
 
+  it('keeps inbox scope as hidden, authoritative metadata and preserves legacy whitespace', () => {
+    const legacy = '# Legacy\n\nbody  \n\nend\n\n';
+    expect(withoutInboxScopeMetadata(legacy)).toBe(legacy);
+    expect(noteScope(legacy)).toBeUndefined();
+    const scoped = withId(`${legacy}<!-- jarvis-inbox-scope:work -->\n`, id, 'personal');
+    expect(noteScope(scoped)).toBe('personal');
+    expect(scoped).not.toContain('jarvis-inbox-scope:work');
+    expect(withoutInboxScopeMetadata(scoped)).not.toContain('jarvis-inbox-scope');
+    expect(withoutInboxScopeMetadata(scoped)).toContain('body  \n\nend');
+    expect(noteScope('# inline <!-- jarvis-inbox-scope:work -->\n')).toBeUndefined();
+    expect(noteScope('<!-- jarvis-inbox-scope:work -->\n<!-- jarvis-inbox-scope:personal -->\n'))
+      .toBeUndefined();
+  });
+
   it('builds safe, bounded file names inside Inbox/', () => {
     expect(inboxPath('2026-11-14', 'Padel: night / team [x] #1?')).toBe('Inbox/2026-11-14 Padel night team x 1.md');
     expect(inboxPath('2026-11-14', 'Same', 2)).toBe('Inbox/2026-11-14 Same 2.md');
@@ -79,6 +93,18 @@ describe('inbox note format', () => {
     expect(second).toContain('- 14 Nov: nudged about weekends\n- 18 Nov: closed: binned\n');
     expect(second.trimEnd().endsWith(`<!-- jarvis-inbox:${id} -->`)).toBe(true);
     expect(second.match(/## Trail/gu)).toHaveLength(1);
+  });
+
+  it('preserves explicit scope through trail updates and strips injected metadata on replacement', () => {
+    const original = composeNote({ title: 'T', note: 'body', scope: 'work' }, id, at);
+    expect(noteScope(original)).toBe('work');
+    const trailed = appendTrail(original, 'added context', at, id);
+    expect(noteScope(trailed)).toBe('work');
+    const replaced = withId('# T\n\nupdated\n\n<!-- jarvis-inbox-scope:personal -->\n', id, noteScope(original));
+    expect(noteScope(replaced)).toBe('work');
+    expect(replaced).not.toContain('scope:personal');
+    expect(withId('# T\n\nupdated\n\n<!-- jarvis-inbox-scope:personal -->\n', id))
+      .not.toContain('jarvis-inbox-scope');
   });
 
   it('adds an id to a note written by another tool, and derives a stable one meanwhile', () => {

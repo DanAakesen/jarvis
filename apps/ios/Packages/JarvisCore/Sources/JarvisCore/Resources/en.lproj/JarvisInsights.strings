@@ -208,6 +208,16 @@
 "insights.proactiveReasonLocationPermissionUnknown" = "The iPhone has not reported location permission";
 "insights.proactiveReasonLocationPermissionUndecided" = "Location permission has not been decided";
 "insights.proactiveReasonLocationStale" = "The last location is stale";
+"insights.proactiveBackgroundLocationUpdates" = "Update location in background";
+"insights.proactiveBackgroundLocationExplanation" = "When enabled, Jarvis uses significant movement updates to refresh the coarse location used by Proactive. iOS may show its location indicator. This switch never asks for Always access.";
+"insights.proactiveBackgroundLocationAlwaysStatus" = "Always access is allowed. iOS can relaunch Jarvis after significant movement unless you force quit the app.";
+"insights.proactiveBackgroundLocationAlwaysOffStatus" = "Always access is allowed, but background movement updates are off.";
+"insights.proactiveBackgroundLocationWhenInUseStatus" = "While Using access is allowed. Updates can run while iOS keeps Jarvis active; iOS cannot relaunch it after termination with this access.";
+"insights.proactiveBackgroundLocationWhenInUseOffStatus" = "While Using access is allowed, but background movement updates are off.";
+"insights.proactiveBackgroundLocationOffStatus" = "Background movement updates are off. Jarvis refreshes location while you use the app.";
+"insights.proactiveBackgroundLocationPermissionStatus" = "Location access is unavailable. Choose While Using or Always in iPhone Settings.";
+"insights.proactiveBackgroundLocationSourceOffStatus" = "The Proactive Location source is off. Turn it on and save to enable background location updates.";
+"insights.proactiveOpenLocationSettings" = "Open iPhone Location Settings";
 "insights.proactiveReasonTodoMissing" = "Todo file not found";
 "insights.proactiveReasonTodoAmbiguous" = "More than one todo file";
 "insights.proactiveReasonNoProvider" = "No provider connected";
@@ -274,7 +284,6 @@
 "insights.editorSaveOffline" = "You are offline. Your changes are kept.";
 "insights.editorRetrySave" = "Retry saving";
 "insights.editorIssueBudget" = "Budget must be 0–1000 DKK";
-"insights.editorIssueGuidance" = "Guidance can be at most 1000 characters";
 "insights.editorIssueFeeds" = "Feeds must be https links (at most 10)";
 "insights.editorIssuePreferences" = "At most 12 preferences";
 "insights.editorEditSources" = "Edit sources";

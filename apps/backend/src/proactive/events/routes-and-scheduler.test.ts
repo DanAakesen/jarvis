@@ -174,20 +174,20 @@ describe('proactive PI policy', () => {
       expect(saved.statusCode).toBe(200);
       expect(saved.json().revision).not.toBe(initial.revision);
       expect((await save({ brainInstructions: 'stale edit', expectedRevision: initial.revision })).statusCode).toBe(409);
-      expect((await save({ guidance: 'Chelsea updates' })).json().brainInstructions).toBe(brainInstructions);
+      expect((await save({ guidance: 'Retired field' })).statusCode).toBe(400);
       expect((await app.inject({ method: 'GET', url })).json().brainInstructions).toBe(brainInstructions);
     } finally {
       await app.close();
     }
   });
 
-  it('keeps the combined allowance in 1-12 and the hard spend cap at 100 DKK', async () => {
+  it('keeps the combined allowance in 1-30 and the hard spend cap at 100 DKK', async () => {
     const { app } = await build();
     const current = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json();
     expect(current.backgroundTurnsPerDay).toBe(12);
     const tooMany = await app.inject({
       method: 'PATCH', url: '/proactive/settings',
-      payload: { backgroundTurnsPerDay: 13, expectedRevision: current.revision },
+      payload: { backgroundTurnsPerDay: 31, expectedRevision: current.revision },
     });
     expect(tooMany.statusCode).toBe(400);
     const overBudget = await app.inject({
@@ -197,9 +197,12 @@ describe('proactive PI policy', () => {
     expect(overBudget.statusCode).toBe(400);
     const saved = await app.inject({
       method: 'PATCH', url: '/proactive/settings',
-      payload: { backgroundTurnsPerDay: 4, expectedRevision: current.revision },
+      payload: { backgroundTurnsPerDay: 30, expectedRevision: current.revision },
     });
-    expect(saved.json()).toMatchObject({ backgroundTurnsPerDay: 4 });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json()).toMatchObject({ backgroundTurnsPerDay: 30 });
+    const reloaded = await app.inject({ method: 'GET', url: '/proactive/settings' });
+    expect(reloaded.json().backgroundTurnsPerDay).toBe(30);
     await app.close();
   });
 

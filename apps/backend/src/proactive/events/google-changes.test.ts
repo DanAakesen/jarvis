@@ -1,0 +1,193 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { FastifyRequest } from 'fastify';
+import type { GoogleChangePosition, GoogleChangeSnapshot, GoogleChangeStore } from '../../database/google-change-store.js';
+import { createGoogleModule } from '../../google/tools.js';
+import { createGoogleApiClient, GoogleApiError } from '../../google/api-client.js';
+import { createGoogleTokenProvider } from '../../google/oauth.js';
+import { createGoogleChanges } from './google-changes.js';
+import type { ProactiveEventInput } from './types.js';
+
+function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
+  const positions = new Map<string, { revision: number; position: GoogleChangePosition }>();
+  const items = new Map<string, Map<string, GoogleChangeSnapshot>>();
+  const store: GoogleChangeStore = {
+    async read(key) { return positions.get(key) ?? { revision: 0, position: { baseline: true } }; },
+    async items(key, ids) { return new Map([...items.get(key) ?? []].filter(([id]) => ids.includes(id))); },
+    async commit(key, revision, position, changes, reset) {
+      if ((positions.get(key)?.revision ?? 0) !== revision) return false;
+      const state = reset ? new Map<string, GoogleChangeSnapshot>() : items.get(key) ?? new Map<string, GoogleChangeSnapshot>();
+      for (const [id, snapshot] of changes) { if (snapshot) state.set(id, snapshot); else state.delete(id); }
+      items.set(key, state);
+      positions.set(key, { revision: revision + 1, position });
+      return true;
+    },
+  };
+  const events: ProactiveEventInput[] = [];
+  const enqueue = vi.fn(async (e: ProactiveEventInput) => { events.push(e); });
+  const warn = vi.fn();
+  const google = { async openReadSession() { return { cacheKey: 'fixture', grantKey: 'fixture-grant', get: async (path: string) => get(new URL(path, 'https://example.test')) }; },
+    request: async (_api: string, path: string) => get(new URL(path, 'https://example.test')) };
+  const options = { store, google, sink: { enqueue }, now: () => new Date('2026-12-07T12:00Z'), warn };
+  return { positions, items, events, warn, enqueue, google, poll: (source: 'mail' | 'calendar') =>
+    createGoogleChanges(options)(source, 'initial', new AbortController().signal) };
+}
+describe('Google proactive synchronization', () => {
+  it('pins primary sync to the same grant across token expiry and isolates a reconnected account', async () => {
+    let ms = 0;
+    let grant = 'first-account-fixture';
+    const tokens = createGoogleTokenProvider({ getCredentials: async () => ({ clientId: 'client', clientSecret: 'test', refreshToken: grant }),
+      now: () => ms, onInvalidGrant: async () => {}, fetch: async () => Response.json({ access_token: `test-${ms}`, expires_in: 3600 }) });
+    const client = createGoogleApiClient({ tokens });
+    const session = () => client.openReadSession!('calendar', new AbortController().signal);
+    const first = await session();
+    ms += 3_600_000;
+    const refreshed = await session();
+    expect(first.grantKey).toMatch(/^[a-f0-9]{64}$/u);
+    expect(refreshed.grantKey).toBe(first.grantKey);
+    expect(refreshed.cacheKey).not.toBe(first.cacheKey);
+    grant = 'second-account-fixture'; ms += 3_600_000;
+    expect((await session()).grantKey).not.toBe(first.grantKey);
+  });
+  it('silently baselines the inbox; history sees read arrivals, read changes and archiving across restarts', async () => {
+    const msg = { id: 'm', threadId: 't' };
+    const old = { id: 'old', threadId: 'old-thread' };
+    let profileHistory = '99';
+    const f = fixture(path => {
+      if (path.pathname.endsWith('/profile')) return { emailAddress: 'a@example.test', historyId: profileHistory };
+      if (path.pathname.endsWith('/messages')) return { messages: [old] };
+      if (path.pathname.endsWith('/history')) {
+        expect(path.searchParams.get('startHistoryId')).toBe('99');
+        return { historyId: '103', history: [
+          { id: '100', messagesAdded: [{ message: msg }] },
+          { id: '101', labelsRemoved: [{ message: old, labelIds: ['UNREAD'] }] },
+          { id: '102', labelsRemoved: [{ message: { id: 'old' }, labelIds: ['INBOX'] }] },
+        ] };
+      }
+      return { labelIds: path.pathname.endsWith('/m') ? ['INBOX', 'CATEGORY_PROMOTIONS'] : [],
+        payload: { headers: [{ name: 'Subject', value: 'Your verification code is 123456' }] } };
+    });
+    await f.poll('mail');
+    expect(f.events).toHaveLength(0);
+    profileHistory = '103';
+    await f.poll('mail');
+    await f.poll('mail');
+    expect(f.events.map(e => e.kind)).toEqual(['message.new', 'message.read', 'message.archived']);
+    expect(f.events[0]?.detail).toMatchObject({ messageId: 'm', threadId: 't' });
+    expect(f.events[2]?.detail).toMatchObject({ messageId: 'old', threadId: 'old-thread' });
+    expect(JSON.stringify([...f.events, ...[...f.items.values()].map(m => [...m.values()])])).not.toContain('123456');
+  });
+  it('preserves the history cursor on failure, resumes paginated history, and rebaselines an expired account cursor', async () => {
+    let account = 'one@example.test';
+    const requested: string[] = [];
+    let fail = true;
+    let profileHistory = '10';
+    const f = fixture(path => {
+      if (path.pathname.endsWith('/profile')) return { emailAddress: account, historyId: profileHistory };
+      if (path.pathname.endsWith('/messages')) return {};
+      if (path.pathname.endsWith('/history')) {
+        const page = path.searchParams.get('pageToken') ?? 'first';
+        requested.push(page);
+        if (path.searchParams.get('startHistoryId') === '12') throw new GoogleApiError('not-found', 404);
+        if (page === 'first') return { nextPageToken: 'two', historyId: '12' };
+        if (fail) { fail = false; throw new GoogleApiError('throttled', 429); }
+        return { historyId: '12' };
+      }
+      throw new Error('unexpected GET');
+    });
+    await f.poll('mail');
+    profileHistory = '14';
+    await expect(f.poll('mail')).rejects.toMatchObject({ statusCode: 429 });
+    await f.poll('mail'); await f.poll('mail');
+    expect(requested).toEqual(['first', 'two', 'two', 'first']);
+    expect(f.warn).toHaveBeenCalledWith('mail', 'cursor_expired');
+    account = 'another@example.test';
+    await f.poll('mail');
+    expect(f.positions.size).toBe(2);
+    expect(f.events).toHaveLength(0);
+  });
+
+  it('replays a partially enqueued page with the same keys, retaining a fast archive and excluding sent-only mail', async () => {
+    let historyId = '20';
+    const inbox = { id: 'm', threadId: 't' };
+    const sent = { id: 'sent', threadId: 's' };
+    const f = fixture(path => {
+      if (path.pathname.endsWith('/profile')) return { emailAddress: 'a@example.test', historyId };
+      if (path.pathname.endsWith('/messages')) return {};
+      if (path.pathname.endsWith('/history')) return { historyId, history: [
+        { id: '21', messagesAdded: [{ message: inbox }, { message: sent }] },
+        { id: '22', labelsRemoved: [{ message: inbox, labelIds: ['INBOX'] }] },
+      ] };
+      return { labelIds: path.pathname.endsWith('/sent') ? ['SENT'] : [], payload: { headers: [] } };
+    });
+    await f.poll('mail');
+    historyId = '22';
+    f.enqueue.mockImplementationOnce(async event => { f.events.push(event); }).mockRejectedValueOnce(new Error('queue unavailable'));
+    await expect(f.poll('mail')).rejects.toThrow('queue unavailable');
+    await f.poll('mail');
+    expect(f.events.map(e => e.kind)).toEqual(['message.new', 'message.new', 'message.archived']);
+    expect(f.events[0]!.dedupeKey).toBe(f.events[1]!.dedupeKey);
+    expect(f.events.every(e => e.detail?.messageId === 'm')).toBe(true);
+  });
+
+  it('only reads primary calendar changes, including future moves and sparse cancellations', async () => {
+    let invalid = false;
+    const requested: string[] = [];
+    const f = fixture(path => {
+      requested.push(path.pathname);
+      expect(path.pathname).toBe('/calendars/primary/events');
+      expect(path.searchParams.has('timeMin')).toBe(false);
+      expect(path.searchParams.get('singleEvents')).toBe('false');
+      const original = { id: 'event-1', summary: 'Offsite', start: { date: '2027-07-14' }, end: { date: '2027-07-15' } };
+      const sync = path.searchParams.get('syncToken');
+      if (!sync) return { items: [original], nextSyncToken: 'baseline' };
+      if (invalid) throw new GoogleApiError('rejected', 410);
+      return sync === 'baseline' ? { nextSyncToken: 'moved', items: [{ ...original, etag: 'move', start: { date: '2027-09-10' }, end: { date: '2027-09-11' } }] }
+        : { nextSyncToken: 'deleted', items: [{ id: original.id, status: 'cancelled' }] };
+    });
+    await f.poll('calendar');
+    expect(f.events).toHaveLength(0);
+    await f.poll('calendar');
+    await f.poll('calendar');
+    invalid = true;
+    await f.poll('calendar');
+    expect(f.warn).toHaveBeenCalledWith('calendar', 'cursor_expired');
+    expect(new Set(requested)).toEqual(new Set(['/calendars/primary/events']));
+    expect(f.events.map(e => e.kind)).toEqual(['event.moved', 'event.cancelled']);
+    expect(f.events[0]?.detail).toMatchObject({ eventId: 'event-1', previousStart: '2027-07-14', start: '2027-09-10' });
+    expect(f.events[1]?.detail).toMatchObject({ title: 'Offsite', start: '2027-09-10' });
+  });
+
+  it('resumes a primary calendar page after a temporary outage and emits the change once', async () => {
+    let failed = false;
+    const f = fixture(path => {
+      expect(path.pathname).toBe('/calendars/primary/events');
+      if (!path.searchParams.has('syncToken')) return { nextSyncToken: 'one' };
+      if (!path.searchParams.has('pageToken')) return { nextPageToken: 'page-two' };
+      if (!failed) { failed = true; throw new GoogleApiError('unavailable', 503); }
+      return { nextSyncToken: 'two', items: [{ id: 'm', summary: 'Meeting', etag: 'r' }] };
+    });
+    await f.poll('calendar');
+    await expect(f.poll('calendar')).rejects.toMatchObject({ statusCode: 503 });
+    await f.poll('calendar');
+    expect(f.events).toHaveLength(1);
+    expect(f.events[0]).toMatchObject({ kind: 'event.created', detail: { eventId: 'm' } });
+  });
+
+  it('opens the exact calendar event and all successive pages of a Gmail thread', async () => {
+    const requested: string[] = [];
+    const f = fixture(path => {
+      requested.push(path.pathname);
+      if (path.pathname === '/calendars/primary/events/abc') return { id: 'abc', status: 'cancelled' };
+      if (path.pathname === '/users/me/threads/t') return { id: 't', messages: [{ id: 'a' }, { id: 'b' }] };
+      return { snippet: 'preview', internalDate: '1750000000000', payload: { headers: [], mimeType: 'text/plain',
+        body: { data: Buffer.from(path.pathname.endsWith('/a') ? 'a'.repeat(2500) + 'first message conclusion' : 'actual second message').toString('base64url') } } };
+    });
+    const tools = createGoogleModule(f.google, { timeZone: 'Europe/Copenhagen' }).tools;
+    const call = (name: string, args: Record<string, unknown>) => tools.find(tool => tool.name === name)!.execute(args, {} as FastifyRequest, new AbortController().signal);
+    expect(await call('calendar_list_events', { eventId: 'abc' })).toMatchObject({ event: { id: 'abc', status: 'cancelled' } });
+    expect(await call('mail_search', { threadId: 't', maxResults: 1 })).toMatchObject({ nextOffset: 1, messages: [{ id: 'a', nextBodyOffset: 2500 }] });
+    expect(await call('mail_search', { threadId: 't', bodyOffset: 2500 })).toMatchObject({ nextOffset: 1, messages: [{ body: 'first message conclusion', nextBodyOffset: null }] });
+    expect(await call('mail_search', { threadId: 't', offset: 1, maxResults: 1 })).toMatchObject({ nextOffset: null, messages: [{ id: 'b', body: 'actual second message' }] });
+    expect(requested).toContain('/users/me/messages/b');
+  });
+});

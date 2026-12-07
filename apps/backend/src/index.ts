@@ -64,7 +64,7 @@ import {
   normalizeFoundryProjectEndpoint,
 } from './voice/live-protocol.js';
 import { createArmContainerAppScaler } from './operations/container-app-scale.js';
-import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel } from './core/model-catalog.js';
+import { createArmModelCatalogueReader, fallbackModelCatalogue, routineModel, type ModelCatalogueReader } from './core/model-catalog.js';
 import { createFoundryAgentAdmin } from './core/foundry-agents.js';
 import { createArmModelDeploymentClient, createModelDeploymentWorkflow } from './core/model-deployments.js';
 import { createSleepModule } from './operations/sleep.js';
@@ -93,7 +93,7 @@ import { createGitHubReleaseGraphReader } from './github/release-graph.js';
 import { createChecksLoop } from './github/checks-loop.js';
 import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
-import { digestChange, vaultDigestChange } from './proactive/events/digest.js';
+import { vaultChangeEvent } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
 import { createGitHubIssueClient } from './github/issues.js';
@@ -132,15 +132,17 @@ import { createPiActivationService } from './pi/activation.js';
 import { createPiSituationService } from './pi/situation.js';
 import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
+import { createPiAreaTools } from './pi/area-tools.js';
 import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js';
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
-import { MANAGED_VAULT_MAP_PATH, updateManagedVaultMap } from './pi/managed-vault-map.js';
+import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
+import { createLiveXContext } from './proactive/x-live-context.js';
 import { createXPostStore } from './database/x-post-store.js';
-import { createXDeliveryWorker, createXWatchDelivery } from './proactive/x-watch-delivery.js';
+import { createXDeliveryWorker, createXFindingDelivery, createXWatchDelivery } from './proactive/x-watch-delivery.js';
 import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
@@ -163,6 +165,7 @@ import { createInboxNudgePass } from './inbox/nudge.js';
 import { createInboxNudgeHook, createProactiveNudgeDelivery, createProactiveReactions } from './inbox/proactive-hook.js';
 import { createInboxCaptureCredentialStore, InboxCaptureCredentials } from './auth/inbox-capture-credential.js';
 import { createInboxStore } from './inbox/store.js';
+import { createSqlOperationalDocuments } from './database/operational-documents.js';
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
@@ -223,8 +226,9 @@ import { composeHealth } from './health/composition.js';
 import { registerProactive } from './proactive/composition.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
-import { createXSource } from './proactive/sources/x.js';
-import { readDigestLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
+import { createXSearchTool } from './pi/x-search-tool.js';
+import { createXSource, searchRecentX } from './proactive/sources/x.js';
+import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
@@ -315,6 +319,7 @@ try {
   const usageStore = database ? createUsageStore(database.pool) : undefined;
   const memoryStore = database ? createMemoryStore(database.pool) : undefined;
   const settingsStore = database ? createSettingsStore(database.pool) : undefined;
+  const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;
   const reflectionCursor = database ? createProfileReflectionCursorStore(database.pool, config.auth.ownerObjectId) : undefined;
   const htmlArtifactStore = database ? new HtmlArtifactStore(database.pool) : undefined;
   const workspaceHtmlArtifactStore = database ? new WorkspaceHtmlArtifactStore(database.pool) : undefined;
@@ -546,7 +551,7 @@ try {
       .finally(() => { webhookSecretRequest = undefined; });
     return webhookSecretRequest;
   };
-  const modelCatalogue = config.foundryAccountResourceId && credential
+  const modelCatalogue: ModelCatalogueReader = config.foundryAccountResourceId && credential
     ? createArmModelCatalogueReader({
       resourceId: config.foundryAccountResourceId,
       getToken: async (scope, signal) => {
@@ -556,8 +561,8 @@ try {
       },
     })
     : { read: async () => fallbackModelCatalogue() };
-  const embeddingModel = async () => settingsStore
-    ? (await readSettings(settingsStore, await modelCatalogue.read())).roles.embedding.model
+  const embeddingModel = async (options?: { fresh?: boolean }) => settingsStore
+    ? (await readSettings(settingsStore, await modelCatalogue.read(options))).roles.embedding.model
     : config.foundryMemoryEmbeddingDeploymentName ?? 'text-embedding-3-small';
   const embeddingClients = new Map<string, MemoryEmbedder>();
   const statusEvidenceWriter: { current?: Pick<SystemStatusReader, 'recordEvidence'> } = {};
@@ -711,9 +716,7 @@ try {
       store: memoryStore,
       getEmbedder: getMemoryEmbedder,
       getEmbeddingModel: embeddingModel,
-      automaticCapture: async () => settingsStore
-        ? (await readSettings(settingsStore)).memory.automaticCapture
-        : false,
+      ...(settingsStore ? { captureSettings: async () => (await readSettings(settingsStore)).memory } : {}),
       ...(usageStore ? { usageStore } : {}),
     })
     : undefined;
@@ -728,7 +731,7 @@ try {
       onTaskWrite: () => triggerTaskReminderPlanning(),
       onIndexChange: async change => {
         if (!proactiveEventSink || change.path.startsWith('PI/')) return;
-        await proactiveEventSink.enqueue(vaultDigestChange(change, new Date()));
+        await proactiveEventSink.enqueue(vaultChangeEvent(change, new Date()));
       },
       memoryStore,
       apiMemoryStore: memoryStore,
@@ -784,8 +787,10 @@ try {
       },
     })
     : undefined;
-  const inboxStore = vaultClient ? createInboxStore({
-    vault: vaultClient,
+  const operationalDocuments = database ? createSqlOperationalDocuments(database.pool, config.auth.ownerObjectId) : undefined;
+  const inboxStore = operationalDocuments ? createInboxStore({
+    vault: operationalDocuments.inbox,
+    lookup: operationalDocuments,
     log: (fields) => logger.info({ msg: 'inbox.write', ...fields }, 'inbox.write'),
   }) : undefined;
   const inboxIndex = inboxStore && database
@@ -803,6 +808,7 @@ try {
       credentials: inboxCredentials,
       ops: inboxOps,
       routes: [createInboxRoutes({
+        store: inboxStore,
         ownerObjectId: config.auth.ownerObjectId,
         credentials: inboxCredentials,
         capture: createInboxCapture({
@@ -1168,9 +1174,9 @@ try {
       const event = githubEvent(mapping, now);
       if (event && (mapping.kind !== 'workflow_run' || mapping.conclusion !== 'success' || mapping.deploymentWorkflow === true)) {
         const own = [event.detail?.actor, event.detail?.commenter].includes('jarvis-software-factory[bot]');
-        enqueueProactiveEvent(digestChange({
+        enqueueProactiveEvent({
           ...event, detail: { ...event.detail, jarvisMade: own }, baseline: own,
-        }, now));
+        });
       }
     },
   });
@@ -1238,9 +1244,12 @@ try {
       onReminderScheduled: (fireAt: Date) => scheduleOwnerReminderWake(fireAt),
     } : {}),
   });
-  // The PI brain: its own tools (message to Dan, notes in PI's corner of the vault, an inbox trail line), its Proactive switch and its
-  // status. The brain itself is built when the event queue exists (registerProactive below); it needs the vault for its decision log.
-  const piArea = vaultClient ? createPiArea({ vault: vaultClient }) : undefined;
+  // The PI brain: its own tools (message to Dan, private operational notes, an inbox trail line), its Proactive switch and its
+  // status. The brain itself is built when the event queue exists (registerProactive below); its decision log uses operational storage.
+  // PI operational records have one authoritative store. A missing or inactive SQL cutover reports unavailable;
+  // silently falling back to the Git mirror could read stale notes and split writes across stores.
+  const piArea = operationalDocuments?.pi ? createPiArea({ vault: operationalDocuments.pi }) : undefined;
+  const managedVaultMap = vaultClient ? createManagedVaultMapStore(vaultClient) : undefined;
   let brainHandle: Brain | undefined;
   const chatDelivery = conversationStore
     ? createBrainComms({
@@ -1249,13 +1258,24 @@ try {
       push: (message) => notifyReply?.(message), announce: () => announceSharedMessage(), now: () => new Date(),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
-  // Standing watches: free-text notes in PI's corner of the vault, woken by the same ticker, listed and stopped from chat.
+  // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
   const watches = piArea && piStore ? createWatches({ area: piArea, store: piStore, now: () => new Date(), changed: () => brainHandle?.wake() }) : undefined;
   vaultWatchRefreshHandler = () => {
     if (!watches) return;
     void watches.refresh(AbortSignal.timeout(20_000)).catch(() => {
       logger.warn({ reason: 'watch_index_refresh_failed' }, 'pi.watches');
     });
+  };
+  const xSecrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
+  const xPosts = database ? createXPostStore(database.pool) : undefined;
+  const readXToken = async (signal: AbortSignal) => {
+    const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
+    if (local) return local;
+    try { return (await xSecrets?.getSecret('x-tibo-stream-bearer-token', { abortSignal: signal }))?.value; }
+    catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 404) return undefined;
+      throw error;
+    }
   };
   const xSource = createXSource(config.xBearerToken, vaultClient);
   piSources = buildSourceRegistry({
@@ -1283,6 +1303,16 @@ try {
   const piModule = {
     id: 'pi',
     tools: [
+      ...(proactiveStore && xPosts ? [createXSearchTool({
+        registry: piRegistry, settings: proactiveStore.settings,
+        search: async (query, now, signal) => {
+          const token = await readXToken(signal);
+          if (!token) return { source: 'x', state: 'unavailable', reason: 'no_provider', observedAt: now.toISOString(), facts: [] };
+          return searchRecentX(query, token, { now, signal }, fetch, xPosts.recordResearchReads);
+        },
+        now: () => new Date(),
+      })] : []),
+      ...(piArea ? createPiAreaTools(piArea, config.auth.ownerObjectId) : []),
       ...(piSituationService ? createSituationTools({ registry: piRegistry, service: piSituationService, now: () => new Date() }) : []),
       ...(brainComms && proactiveStore ? createBrainTools({
         registry: piRegistry,
@@ -1291,6 +1321,7 @@ try {
         proactive: proactiveStore,
         area: piArea,
         inbox: inboxStore,
+        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
         now: () => new Date(),
       }) : []),
@@ -1412,7 +1443,7 @@ try {
   ) => {
     if (!configured) return { status: 'down' as const, details: { configured: false } };
     try {
-      const catalogue = await modelCatalogue.read();
+      const catalogue = await modelCatalogue.read({ fresh: true });
       const deploymentAvailable = catalogue.deployments.some(({ capabilities }) => capabilities.includes(capability));
       if (catalogue.source !== 'arm') {
         return { status: 'unknown' as const, details: { configured: true, deploymentAvailable, catalogue: 'fallback' } };
@@ -1525,7 +1556,7 @@ try {
       if (!vaultIndexStore || !config.foundryProjectEndpoint || !credential) {
         return { status: 'down', details: { configured: false } };
       }
-      const model = await embeddingModel();
+      const model = await embeddingModel({ fresh: true });
       const summary = await vaultIndexStore.summary(model, AbortSignal.timeout(2_000));
       return assessVaultIndex(summary, vaultModule?.syncStatus() ?? {
         outcome: 'pending', latestAttemptAt: null, lastSuccessfulAt: null,
@@ -1536,7 +1567,7 @@ try {
       if (!githubAppTokenIssuer.readInstallationPermissions) {
         return { status: 'unknown', details: { configured: true, permissions: 'unavailable' } };
       }
-      const permissions = await githubAppTokenIssuer.readInstallationPermissions('DanAakesen/jarvis');
+      const permissions = await githubAppTokenIssuer.readInstallationPermissions('DanAakesen/jarvis', { fresh: true });
       return {
         status: 'ok',
         details: {
@@ -1578,7 +1609,7 @@ try {
       };
     },
   }, deployedCommit && /^[\da-f]{7,64}$/iu.test(deployedCommit) ? deployedCommit.toLowerCase() : undefined,
-  Date.now, undefined, database ? createStatusEvidenceStore(database.pool) : undefined);
+  Date.now, database ? createStatusEvidenceStore(database.pool) : undefined);
   statusEvidenceWriter.current = systemStatusReader;
   // A cold managed-identity token took about 7 s on the first Watch dictation; keep one warm and refreshed.
   const watchSpeechToken = credential && config.foundryEndpoints ? createVoiceCredentialCache(async (scope, signal) => {
@@ -1834,6 +1865,7 @@ try {
           onStage: stage => { reflectionStage = stage; },
           messages: { readAfter: readReflectionMessages },
           cursor: reflectionCursor,
+          captureSettings: async () => (await readSettings(settingsStore)).memory,
           profile: {
             read: async () => (await readSettings(settingsStore)).aboutMe.text,
             write: async (content, sourceMessageIds, previousContent) => {
@@ -1844,14 +1876,10 @@ try {
             },
           },
           memory: memoryStore,
-          ...(settings.sources.notes && vaultModule && vaultIndexStore?.mapFiles && piArea ? {
+          ...(settings.sources.notes && vaultModule && vaultIndexStore?.mapFiles && managedVaultMap ? {
             vaultMap: {
+              ...managedVaultMap,
               readSources: (mapSignal: AbortSignal) => vaultIndexStore.mapFiles!(80, mapSignal),
-              readCurrent: async (mapSignal: AbortSignal) =>
-                (await piArea.read(MANAGED_VAULT_MAP_PATH, mapSignal))?.content ?? null,
-              update: async (expectedManaged: string, expectedNoteExists: boolean, sourceHash: string, next: string, mapSignal: AbortSignal) =>
-                piArea.transform(MANAGED_VAULT_MAP_PATH, mapSignal, 'PI: curate Vault map', current =>
-                  updateManagedVaultMap(current, expectedManaged, expectedNoteExists, sourceHash, next)),
               indexWritten: (content: string, mapSignal: AbortSignal) => vaultModule.indexManagedPiNote(content, mapSignal),
             },
           } : {}),
@@ -1940,37 +1968,25 @@ try {
       ].filter(Boolean).join('\n');
     }
     : undefined;
+  const liveXContext = createLiveXContext();
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
-  if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && database) {
-    const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
-    const posts = createXPostStore(database.pool);
+  if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && xPosts) {
+    const posts = xPosts;
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
       await chatDelivery.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
-    }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
+    }, { enqueue: async event => {
+      if (!proactiveEventSink) throw new Error('PI event queue unavailable');
+      await proactiveEventSink.enqueue(event);
+    } }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
-      getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
-      receive: async (postId, watchIds, receivedAt, notice) => {
+      getWatchlist: readXWatchlist,
+      receive: async (postId, watchIds, receivedAt, notice, _signal, liveText) => {
+        if (notice) liveXContext.offer(postId, liveText);
         await posts.receive(postId, watchIds, receivedAt, notice);
-        if (notice) {
-          delivery.wake();
-          // The direct watchlist delivery owns outreach for this post; keep the observation without a second wake.
-          enqueueProactiveEvent(digestChange({
-            source: 'x', kind: 'observation.changed', dedupeKey: `x:post:${postId}`,
-            summary: notice.title, detail: { ref: `https://x.com/i/web/status/${postId}`, directDelivery: true },
-            baseline: true, occurredAt: receivedAt,
-          }, receivedAt));
-        }
+        if (notice) delivery.wake();
       },
-      token: async signal => {
-        const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
-        if (local) return local;
-        try { return (await secrets?.getSecret('x-tibo-stream-bearer-token', { abortSignal: signal }))?.value; }
-        catch (error) {
-          if ((error as { statusCode?: number }).statusCode === 404) return undefined;
-          throw error;
-        }
-      },
+      token: readXToken,
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });
@@ -1979,7 +1995,7 @@ try {
       delivery.start();
       if (xStatus) stream.start();
     });
-    app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); });
+    app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); liveXContext.clear(); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
@@ -2036,11 +2052,14 @@ try {
           afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
-          readWakeSources: (context) => readWakeSources(piSources, context, vaultClient),
-          ...(config.inboxEnabled && inboxIndex ? { readDigestLooseEnds: signal => readDigestLooseEnds(inboxIndex, signal) } : {}),
-          ...(piRecall ? { readDigestRecall: async (events, signal) => {
+          readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),
+          takeLiveSourceContext: liveXContext.take,
+          ...(readXWatchlist ? { readXWatchlist } : {}),
+          ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: signal => readLooseEnds(inboxIndex, signal) } : {}),
+          ...(vaultPiContext ? { readIndexedContext: vaultPiContext.read } : {}),
+          ...(memoryStore ? { readChangeRecall: async (events, signal) => {
             const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
-            const result = await piRecall(text, signal, false);
+            const result = await readFusedRecallContext(memoryStore, '', text, signal);
             return result.count ? [result.context] : [];
           } } : {}),
           readOwnerContext: async () => settingsStore

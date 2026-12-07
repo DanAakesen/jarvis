@@ -151,6 +151,7 @@ export const defaultSettings: Settings = {
     searchTopK: 5,
     graphTextSimilarityThreshold: 0.12,
     automaticCapture: true,
+    captureHealthAndFinance: false,
   },
   location: { city: '', latitude: null, longitude: null, observedAt: null, permission: 'unknown' },
   codex: { model: defaultRoleModels.codex, reasoning: 'default' },
@@ -232,6 +233,7 @@ const settingKeys = {
     searchTopK: 'memory.search_top_k',
     graphTextSimilarityThreshold: 'memory.graph_text_similarity_threshold',
     automaticCapture: 'memory.automatic_capture',
+    captureHealthAndFinance: 'memory.capture_health_and_finance',
   },
   location: {
     city: 'location.home_city',
@@ -353,7 +355,7 @@ function validSetting(
         value >= memorySettingsBounds.searchTopK.minimum &&
         value <= memorySettingsBounds.searchTopK.maximum;
     }
-    if (key === 'automaticCapture') return typeof value === 'boolean';
+    if (key === 'automaticCapture' || key === 'captureHealthAndFinance') return typeof value === 'boolean';
   }
   if (area === 'location') {
     if (key === 'city') {
@@ -1281,7 +1283,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
       if (memory && typeof memory === 'object' && !Array.isArray(memory) &&
           (['similarityThreshold', 'graphTextSimilarityThreshold', 'searchTopK'].some((key) =>
             memory[key] !== undefined && typeof memory[key] !== 'number') ||
-           (memory.automaticCapture !== undefined && typeof memory.automaticCapture !== 'boolean'))) {
+           ['automaticCapture', 'captureHealthAndFinance'].some(key => memory[key] !== undefined && typeof memory[key] !== 'boolean'))) {
         return reply.code(400).send({ error: 'Invalid setting value' });
       }
     },

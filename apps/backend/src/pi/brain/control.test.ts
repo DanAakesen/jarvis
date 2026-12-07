@@ -90,7 +90,10 @@ describe('the brain test switch', () => {
       enabled: false, lastTick: { at: '2026-11-16T09:59:30.000Z', outcome: 'off' }, nextDueAt: '2026-11-16T10:05:00.000Z',
     });
     const unwired = setup({ wired: false });
-    expect((await unwired.call('GET', ownerToken)).json()).toMatchObject({ available: false, lastTick: null, nextDueAt: null });
+    await unwired.proactive.settings.patch({ backgroundTurnsPerDay: 30 });
+    expect((await unwired.call('GET', ownerToken)).json()).toMatchObject({
+      available: false, lastTick: null, nextDueAt: null, today: { allowedTurns: 30 }, slots: { allowed: 30 },
+    });
   });
 
   it('shows only a safe outreach outcome at least as recent as the last Background PI turn', async () => {

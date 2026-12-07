@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from "@jarvis/contracts";
 import { useEffect, useState, type FormEvent } from "react";
 import { Button, SelectField } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
@@ -6,7 +7,7 @@ type Switch = {id:string; enabled:boolean};
 type Preferences = {
   revision:string; paused:boolean; monthlyBudgetDkk:number; backgroundTurnsPerDay:number;
   sources:Switch[]; categories:Switch[]; suggestionScope:string; newsFeeds:string[];
-  guidance:string; brainInstructions:string;
+  brainInstructions:string;
 };
 type Status = {
   paused:boolean; quietNow:boolean; nextSlotAt:string|null;
@@ -19,10 +20,10 @@ type Status = {
 };
 const switches=(names:string)=>names.split(" ").map(id=>({id,enabled:true}));
 let sample:Preferences={
-  revision:"preview",paused:false,monthlyBudgetDkk:30,backgroundTurnsPerDay:4,
+  revision:"preview",paused:false,monthlyBudgetDkk:30,backgroundTurnsPerDay:backgroundTurnAllowance.defaultValue,
   sources:switches("todos calendar mail weather factory news travel x health nutrition notes memory location"),
   categories:switches("deadline clash travel todo prep news weather status suggestion"),
-  suggestionScope:"all",newsFeeds:[],guidance:"",brainInstructions:"Prioritize timely, actionable updates."
+  suggestionScope:"all",newsFeeds:[],brainInstructions:"Prioritize timely, actionable updates."
 };
 const preview=()=>sample;
 const previewStatus=()=>({paused:sample.paused,quietNow:false,nextSlotAt:null,budget:{estimatedSpendDkk:4.8,monthlyLimitDkk:sample.monthlyBudgetDkk}});
@@ -39,6 +40,33 @@ const outreachReason=(reason:string|null|undefined)=>{
   const reasons:Record<string,string>={missing_evidence:"The source evidence could not be verified.",source_policy:"The source, category or scope is turned off.",repeat:"This update was already sent.",message_limit:"The daily notification limit was reached.",invalid_message:"The message or delivery details were incomplete.",delivery_error:"Jarvis could not add the update to Chat."};
   return outcome==="held"&&hold&&Object.hasOwn(reasons,hold)?`Delivery held. ${reasons[hold]}`:undefined;
 };
+
+type InboxItem={id:string;title:string;excerpt:string;scope?:"work"|"personal";closed:boolean};
+const emptyInbox=()=>({items:[] as InboxItem[],truncated:false});
+const validInbox=(value:ReturnType<typeof emptyInbox>)=>Array.isArray(value?.items)&&typeof value?.truncated==="boolean"&&value.items.every(item=>
+  typeof item?.id==="string"&&typeof item.title==="string"&&typeof item.excerpt==="string"&&
+  (item.scope===undefined||item.scope==="work"||item.scope==="personal")&&typeof item.closed==="boolean");
+function InboxSection({account}:{account:string|null}){
+  const [scope,setScope]=useState<"all"|"work"|"personal">("all");
+  const page=useWorkspaceRead(account,"inboxItems",scope==="all"?{}:{scope},emptyInbox,validInbox);
+  const refresh=()=>page.refresh();
+  return <section className="insight-card" aria-labelledby="desktop-proactive-inbox-heading">
+    <div className="insight-pair"><h3 id="desktop-proactive-inbox-heading">Inbox</h3>
+      <SelectField label="Scope" value={scope} onChange={value=>setScope(value as typeof scope)}>
+        <option value="all">All</option><option value="work">Work</option><option value="personal">Personal</option>
+      </SelectField>
+      <Button disabled={page.loading} onClick={refresh}>Refresh</Button>
+    </div>
+    {page.loading&&!page.data&&<p role="status">Loading Inbox…</p>}
+    {page.error&&<p role="alert">Inbox could not be loaded. <Button onClick={refresh}>Retry</Button></p>}
+    {page.data?.items.length===0&&!page.error&&<p>No open Inbox items in this scope.</p>}
+    {page.data?.items.map(item=><div className="insight-pair" key={item.id}>
+      <span>{item.title}<small>{item.scope?item.scope==="work"?"Work":"Personal":"Unscoped"}{item.excerpt?` · ${item.excerpt}`:""}</small></span>
+      <strong>{item.closed?"Closed":"Open"}</strong>
+    </div>)}
+    {page.data?.truncated&&<p>Showing the first page of Inbox items.</p>}
+  </section>;
+}
 
 type Run={id:string;startedAt:string;status:string;findingCount:number;reason?:string};
 const demoRuns=()=>({runs:[] as Run[]});
@@ -124,7 +152,8 @@ export function ProactiveSettings({account}:{account:string|null}) {
       setError(message.includes("409")?"Another device updated these settings. Your edits are still here. Copy any text you need before discarding and reloading.":message);
     }finally{setBusy(false);}
   }
-  return <form onSubmit={save}>
+  return <>
+  <form onSubmit={save}>
     {live&&<section className="insight-card">
       <div className="insight-pair"><strong>{live.paused?"Paused":live.quietNow?"Quiet hours":"Active"}</strong>
         {live.nextSlotAt&&<span>Next check · {new Date(live.nextSlotAt).toLocaleString()}</span>}</div>
@@ -141,7 +170,13 @@ export function ProactiveSettings({account}:{account:string|null}) {
         <option value="all">Personal and work</option><option value="personal">Personal</option><option value="work">Work</option>
       </SelectField>
       <label>Monthly budget (DKK)<input className="ui-field" type="number" min={0} max={100} required value={Number.isFinite(values.monthlyBudgetDkk)?values.monthlyBudgetDkk:""} onChange={e=>change({monthlyBudgetDkk:e.target.valueAsNumber})}/></label>
-      <label>Background turns per day<input className="ui-field" type="number" min={1} max={12} required value={Number.isFinite(values.backgroundTurnsPerDay)?values.backgroundTurnsPerDay:""} onChange={e=>change({backgroundTurnsPerDay:e.target.valueAsNumber})}/></label>
+      <label className="appearance-field slider" htmlFor="background-turn-allowance">
+        Background turns per day
+        <output htmlFor="background-turn-allowance">{values.backgroundTurnsPerDay}</output>
+        <input id="background-turn-allowance" type="range"
+          min={backgroundTurnAllowance.minimum} max={backgroundTurnAllowance.maximum} step={1}
+          value={values.backgroundTurnsPerDay} onChange={event=>change({backgroundTurnsPerDay:event.target.valueAsNumber})}/>
+      </label>
       {(["sources","categories"] as const).map(key=><details key={key} className="settings-disclosure">
         <summary>{label(key)}<small>{values[key].filter(x=>x.enabled).length} enabled</small></summary>
         <div className="settings-fields">{values[key].map(item=><label className="settings-toggle" key={item.id}>{label(item.id)}
@@ -157,5 +192,7 @@ export function ProactiveSettings({account}:{account:string|null}) {
     <div className="settings-save"><Button disabled={busy} onClick={refresh}>{dirty?"Discard and reload":"Refresh"}</Button>
       {dirty&&<Button disabled={busy||!values.brainInstructions.trim()} variant="primary" type="submit">{busy?"Saving…":"Save changes"}</Button>}
     </div>
-  </form>;
+  </form>
+  <InboxSection account={account}/>
+  </>;
 }

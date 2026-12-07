@@ -42,7 +42,7 @@ The checked-in `JARVIS_OWNER_SESSION_ENABLED` pin is **true** in [Bicep](../infr
 
 ### Backend Container Apps revision
 
-In single-revision mode, Container Apps keeps the previous revision serving until the new one is ready. A later Deploy check can fail after traffic moves. Check the serving revision, not just `/health`.
+Container Apps sends startup, readiness and liveness probes directly to the backend port. Deploy checks the public `/health` route through ingress. The route confirms the backend is listening after startup and sends `Cache-Control: no-store`. In single-revision mode, Container Apps keeps the previous revision serving until the new one is ready, so verify the serving revision. A later Deploy check can fail after traffic moves.
 
 Even if traffic never moved, the [applied migration ledger](../db/migrations/README.md) must match an unchanged prefix of the target image's migrations by name and checksum. If it does not, roll forward with a compatible image. Preserve applied migrations in the reconciliation PR.
 
@@ -54,11 +54,11 @@ Determine which agent serves the affected path before changing a pin. Normal Cha
 
 ## X reset alerts
 
-Use an X developer app with [Filtered Stream access](https://docs.x.com/x-api/posts/filtered-stream/quickstart). Store its app-only bearer token as `x-tibo-stream-bearer-token` in the backend’s configured Key Vault. The backend reads the secret on connection and retries while it is missing. A replacement version takes effect on reconnect. Keep the backend awake for live coverage.
+Use an X developer app with [Filtered Stream access](https://docs.x.com/x-api/posts/filtered-stream/quickstart). For on-demand research the same app also needs recent-search access. Research reads use one page of up to ten posts and share the X balance with the stream. Monthly usage attributes first reads made by search to `research:recent`. Store its app-only bearer token as `x-tibo-stream-bearer-token` in the backend’s configured Key Vault. The backend reads the secret on connection and retries while it is missing. A replacement version takes effect on reconnect. Keep the backend awake for live coverage.
 
 Dedicate the app’s stream rules to Jarvis. Edit handles, interests, delivery and pause state in **Proactive → People and topics on X**. The backend requests post fields only and reconciles its managed rules with those settings. If diagnostics show `mixed_rules`, check for other rules on the developer app. X bills for [resources returned](https://docs.x.com/x-api/getting-started/pricing), including candidate posts that Jarvis subsequently filters out. The estimate covers recorded candidate reads at $0.005 each. The developer console provides the actual bill.
 
-The X row under Proactive Sources reads the current stream state without making an X request. Check `proactive.tibo_stream` in backend logs. `connected` means X accepted the rules and opened the stream. For `credits_required`, check the X developer app balance. For `access_denied`, check the token and stream entitlement. `received_reset` identifies a Tibo reset and `received_post` identifies another matching post. Matched posts are queued in SQL as they are counted. The worker resumes unfinished deliveries at startup and retries failed Inbox or push handoffs after 30 seconds. It clears the queued text once the Inbox save and any requested chat notification outbox write have succeeded. Check Jarvis Inbox for the saved item. For phone delivery, also check the notification outbox and APNs outcome. A stream gap can leave posts unseen.
+The X row under Proactive Sources reads the current stream state without making an X request. Check `proactive.tibo_stream` in backend logs. `connected` means X accepted the rules and opened the stream. For `credits_required`, check the X developer app balance. For `access_denied`, check the token and stream entitlement. `received_reset` identifies a Tibo reset and `received_post` identifies another matching post. Check the SQL receipt by post ID and match it to the PI event and decision. The retry queue holds metadata only. Ordinary matches create an Inbox item only when PI delivers a finding. The selected notification option also creates a chat message and a notification outbox entry. Check APNs acceptance separately. Tibo reset alerts deliver immediately. A stream gap can leave news unseen. After a backend restart the original post text is unavailable to the review.
 
 ## Rotate credentials
 

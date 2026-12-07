@@ -50,6 +50,7 @@ describe('proactive_x_watch', () => {
     await expect(call({ operation: 'add', kind: 'person', interest: 'Battery recalls' })).rejects.toThrow('X handle');
     await expect(call({ operation: 'add', kind: 'person', handle: 'example', interest: 'All updates' })).rejects.toThrow('specific subject');
     request.jarvisPi = 'wake';
+    await expect(call({ operation: 'list' })).resolves.toMatchObject({ watches: [existing] });
     await expect(call({ operation: 'add', kind: 'topic', interest: 'Battery recalls' })).rejects.toThrow('Chat or Voice');
     expect(write).not.toHaveBeenCalled();
   });
