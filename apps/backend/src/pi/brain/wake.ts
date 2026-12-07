@@ -20,8 +20,8 @@ export function activationEvidence(events: readonly QueuedEvent[]): PiProactiveE
 }
 
 const morningCheckInInstructions = [
-  'For this 07:00 morning check-in, do useful read-only preparation before writing one short, personal update.',
-  'Use the supplied calendar, task and profile facts. Check times, recorded addresses and tight gaps between appointments when relevant. If a location matters and the sample is incomplete, look up the event. When two places are verified and the route tool is available, check travel time once and report the result. Flag a missing address or an unverified travel estimate plainly.',
+  'For this 07:00 morning check-in, follow my current editable Proactive routine and use the original source evidence for useful preparation, then write one short, personal update.',
+  'Use the supplied calendar, task and profile facts. Check times, recorded addresses and tight gaps between appointments when relevant. If a location matters and the sample is incomplete, look up the exact event. When the current Proactive routine calls for a calendar correction or travel block, use the exact calendar tool and source records; preserve event details, suppress guest notifications, and review returned conflicts and readback.',
   'Carry out routine checks during this wake. The message should say what you checked or found, without asking permission to do the check or promising to do it later. If nothing needs preparation, give a brief personal check-in.',
   'An enabled profile question can follow a useful finding only when an important preference is still unknown. If About me is blank and the supplied sources support a useful first draft, include the draft for review in Chat. Skip questions and drafts already raised in recent check-ins. Keep the existing profile unchanged.',
   'The server delivers your final answer once. Leave message_dan unused for this slot. Answer with a JSON object with two string fields: title and message. Write a short notification title that fits what you actually found, and put the complete Chat text in message. Use urgency only for a time-sensitive finding.',

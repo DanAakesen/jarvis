@@ -19,7 +19,7 @@ const categories: readonly Category[] = [
   { label: 'Inbox for Dan\'s ideas, asks and loose thoughts that are not dated tasks or facts about him', matches: prefix('inbox_'),
     examples: ['inbox_capture', 'inbox_items', 'inbox_close'] },
   { label: 'Calendar', matches: prefix('calendar_'),
-    examples: ['calendar_today_agenda', 'calendar_list_events', 'calendar_create_event', 'calendar_find_free_slots'] },
+    examples: ['calendar_today_agenda', 'calendar_list_events', 'calendar_create_event', 'calendar_add_travel_buffer'] },
   { label: 'Mail', matches: prefix('mail_'),
     examples: ['mail_search', 'mail_draft_reply', 'mail_send', 'mail_list_drafts'] },
   { label: 'Notes and vault', matches: prefix('vault_', 'show_knowledge'),

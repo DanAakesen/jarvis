@@ -9,7 +9,7 @@ import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { createGoogleModule } from './tools.js';
 
 type Json = Record<string, unknown>;
-interface Call { readonly method: string; readonly path: string; readonly ifMatch?: string; readonly body?: unknown }
+interface Call { readonly method: string; readonly path: string; readonly ifMatch?: string; readonly sendUpdates?: string | null; readonly body?: unknown }
 
 const now = () => new Date('2026-11-23T07:15:00Z');
 const danMessage = { id: '101', sessionId: '7', role: 'dan', text: 'Please do it.', model: null, at: new Date('2026-11-23T07:00:00Z') };
@@ -31,10 +31,20 @@ function scriptedGoogle(options: {
   const calls: Call[] = [];
   const client: GoogleApiClient = {
     async request(_api, path, { method = 'GET', ifMatch, body }) {
-      const call = { method, path: path.split('?')[0]!, ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) };
+      const call = { method, path: path.split('?')[0]!, sendUpdates: new URLSearchParams(path.split('?')[1] ?? '').get('sendUpdates'), ...(ifMatch ? { ifMatch } : {}), ...(body ? { body } : {}) };
       calls.push(call);
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
+      if (method === 'POST' && call.path === '/calendars/primary/events' && call.body && typeof call.body === 'object') {
+        const inserted = { ...(call.body as Json), etag: '"written-v1"' } as Json;
+        if (typeof inserted.id === 'string') events.push(inserted);
+        return inserted;
+      }
+      if (method === 'PATCH' && call.body && typeof call.body === 'object') {
+        const index = events.findIndex((item) => call.path.endsWith(`/${String(item.id)}`));
+        if (index >= 0) events[index] = { ...events[index], ...(call.body as Json), etag: '"written-v2"' };
+        return { id: 'written' };
+      }
       if (method !== 'GET') return { id: 'written' };
       if (call.path === '/calendars/primary/events') return options.calendarPage?.(new URLSearchParams(path.split('?')[1])) ?? { items: events };
       if (call.path === '/users/me/labels') return { labels: [{ id: 'Label_1', name: 'Travel' }] };
@@ -43,27 +53,28 @@ function scriptedGoogle(options: {
       return found;
     },
   };
-  return { client, calls };
+  return { client, calls, events };
 }
 
 /** One tool call as the dispatcher reports it: the result, a refusal or a failure. */
 function tools(options: Parameters<typeof scriptedGoogle>[0] = {}) {
-  const { client, calls } = scriptedGoogle(options);
+  const { client, calls, events } = scriptedGoogle(options);
   const module = createGoogleModule(client, { timeZone: 'Europe/Copenhagen', now });
-  const request = (message: typeof danMessage | null) => ({
-    headers: {}, principal: { objectId: 'owner' }, agentPrincipal: null, log: { error() {} },
+  const request = (message: typeof danMessage | null, wakeRunId?: string) => ({
+    headers: wakeRunId ? { 'x-jarvis-brain': wakeRunId } : {}, principal: { objectId: 'owner' },
+    agentPrincipal: wakeRunId ? { objectId: 'pi' } : null, ...(wakeRunId ? { jarvisPi: 'wake' } : {}), log: { error() {} },
     ...(message ? { jarvisConversationMessage: message } : {}),
   }) as unknown as FastifyRequest;
-  const call = async (name: string, input: Json, message: typeof danMessage | null = danMessage) => {
+  const call = async (name: string, input: Json, message: typeof danMessage | null = danMessage, wakeRunId?: string) => {
     try {
-      return { outcome: 'ok', result: await module.tools.find((tool) => tool.name === name)!.execute(input, request(message), AbortSignal.timeout(5_000)) };
+      return { outcome: 'ok', result: await module.tools.find((tool) => tool.name === name)!.execute(input, request(message, wakeRunId), AbortSignal.timeout(5_000)) };
     } catch (error) {
       if (error instanceof ToolRefusal) return { outcome: 'refused', result: { refused: error.message } };
       if (error instanceof ToolFailure) return { outcome: 'error', result: { error: error.message } };
       throw error;
     }
   };
-  return { call, calls };
+  return { call, calls, events };
 }
 
 const writes = (calls: readonly Call[]) => calls.filter((call) => call.method !== 'GET');
@@ -131,6 +142,31 @@ describe('repeating a write', () => {
       { subject: 'Dinner with Lars', startDateTime: '2026-12-04T19:00:00+01:00', endDateTime: '2026-12-04T21:30:00+01:00' },
     ],
   };
+
+  it('lets a wake apply a freshly read event correction once, with its current ETag and no guest changes', async () => {
+    const meeting = event('confirmed-meeting', 'Planning', '10:00', '11:00', {
+      etag: '"v4"', location: 'Room 2', description: 'Bring the printed agenda',
+      attendees: [{ email: 'colleague@example.com', responseStatus: 'accepted' }],
+    });
+    const { call, calls, events } = tools({ events: [meeting] });
+    const args = { eventId: 'confirmed-meeting', title: 'Planning in Room 4B', location: 'Room 4B' };
+    expect(await call('calendar_update_event', args, null, '00000000-0000-4000-8000-000000000701'))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(await call('calendar_update_event', args, null, '00000000-0000-4000-8000-000000000701'))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.filter(item => item.method === 'GET').map(item => item.path))
+      .toEqual(Array(3).fill('/calendars/primary/events/confirmed-meeting'));
+    expect(calls.filter(item => item.method === 'PATCH')).toHaveLength(1);
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      ifMatch: '"v4"', sendUpdates: 'none', body: { summary: 'Planning in Room 4B', location: 'Room 4B' },
+    });
+    expect(calls.find(item => item.method === 'PATCH')?.body).not.toHaveProperty('attendees');
+    expect(calls.find(item => item.method === 'PATCH')?.body).not.toHaveProperty('description');
+    expect(events[0]).toMatchObject({
+      summary: 'Planning in Room 4B', location: 'Room 4B', description: 'Bring the printed agenda',
+      attendees: [{ email: 'colleague@example.com', responseStatus: 'accepted' }],
+    });
+  });
 
   it('tries again when Google refused the first attempt before changing anything', async () => {
     const { call, calls } = tools({ fail: (item, nth) => (item.method === 'POST' && nth === 1 ? throttled() : undefined) });
@@ -202,6 +238,57 @@ describe('repeating a write', () => {
   });
 });
 
+describe('travel calendar buffers', () => {
+  it('uses the PI-selected interval and one stable event for the same A-to-B pair from either side', async () => {
+    const first = event('appointment-a', 'Client review', '10:00', '11:00', { etag: '"a-v1"', location: 'Office A' });
+    const second = event('appointment-b', 'Dentist', '12:00', '13:00', { etag: '"b-v1"', location: 'Clinic B' });
+    const { call, calls } = tools({ events: [first, second] });
+    const selected = {
+      summary: 'A to B transfer', description: 'PI-selected route from the email confirmation.',
+      startDateTime: '2026-11-23T10:42:00Z', endDateTime: '2026-11-23T11:00:00Z',
+    };
+    const fromB = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000811');
+    const fromA = await call('calendar_add_travel_buffer', { ...selected, fromEventId: 'appointment-a', toEventId: 'appointment-b' }, null, '00000000-0000-4000-8000-000000000812');
+    expect(fromB).toMatchObject({ outcome: 'ok', result: { status: 'completed', start: selected.startDateTime, end: selected.endDateTime } });
+    expect(fromA).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const creates = calls.filter(item => item.method === 'POST');
+    expect(creates).toHaveLength(1);
+    expect(creates[0]?.body).toMatchObject({
+      summary: selected.summary, description: selected.description,
+      start: { dateTime: selected.startDateTime }, end: { dateTime: selected.endDateTime },
+    });
+    expect(calls.find(item => item.method === 'POST')?.sendUpdates).toBe('none');
+  });
+
+  it('applies a different PI-selected interval from a stable leg key and validates its readback', async () => {
+    const { call, calls, events } = tools();
+    const args = {
+      legKey: 'trip-commute-leg-42', summary: 'Travel from the office', description: '47-minute route confirmed in mail.',
+      location: 'Office to clinic', startDateTime: '2026-11-23T11:00:00Z', endDateTime: '2026-11-23T11:47:00Z',
+    };
+    expect(await call('calendar_add_travel_buffer', args)).toMatchObject({
+      outcome: 'ok', result: { status: 'completed', start: args.startDateTime, end: args.endDateTime, eventId: expect.any(String) },
+    });
+    const saved = events[0]!;
+    expect(saved).toMatchObject({ summary: args.summary, description: args.description, location: args.location,
+      start: { dateTime: args.startDateTime }, end: { dateTime: args.endDateTime } });
+    expect(calls.filter(item => item.method === 'GET' && item.path.endsWith(`/${String(saved.id)}`)).length)
+      .toBeGreaterThanOrEqual(1);
+  });
+
+  it('returns exact overlapping event evidence without writing', async () => {
+    const selected = event('appointment', 'Site visit', '10:00', '11:00', { location: 'Customer office' });
+    const conflict = event('busy', 'Board review', '10:30', '11:30', { etag: '"busy-v1"' });
+    const { call, calls } = tools({ events: [selected, conflict] });
+    expect(await call('calendar_add_travel_buffer', {
+      fromEventId: 'appointment', summary: 'Travel after visit',
+      startDateTime: '2026-11-23T10:15:00Z', endDateTime: '2026-11-23T10:45:00Z',
+    })).toMatchObject({ outcome: 'ok', result: { status: 'conflict', conflicts: [
+      { eventId: 'busy', summary: 'Board review', start: '2026-11-23T09:30:00.000Z', end: '2026-11-23T10:30:00.000Z' },
+    ] } });
+    expect(writes(calls)).toEqual([]);
+  });
+});
 describe('recurring calendar events', () => {
   const master = event('weekly-master', 'Language class', '10:00', '11:00', {
     etag: '"master-v7"', recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO'],

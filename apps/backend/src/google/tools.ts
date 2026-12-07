@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
@@ -318,6 +320,50 @@ function eventEtag(event: Record<string, unknown>): string {
     throw new ToolRefusal('Google Calendar did not provide a current event version. Refresh and try again.');
   }
   return event.etag;
+}
+
+function calendarIdentity(event: Record<string, unknown>): string {
+  const original = object(event.originalStartTime);
+  const originalKey = typeof original?.dateTime === 'string' ? original.dateTime
+    : typeof original?.date === 'string' ? original.date : '';
+  return `${String(event.id)}:${originalKey}`;
+}
+
+function travelEventId(identity: string): string {
+  // The ID comes from PI-selected source-event identities or a stable PI-supplied leg key, not from mutable event details.
+  return createHash('sha256').update(`jarvis-primary-travel:${identity}`).digest('hex');
+}
+
+function eventTimes(event: Record<string, unknown>, timeZone: string): { start: Date; end: Date } | undefined {
+  const start = object(event.start);
+  const end = object(event.end);
+  let startDate: Date;
+  let endDate: Date;
+  if (typeof start?.dateTime === 'string' && typeof end?.dateTime === 'string') {
+    startDate = new Date(start.dateTime);
+    endDate = new Date(end.dateTime);
+  } else if (typeof start?.date === 'string' && typeof end?.date === 'string') {
+    startDate = calendarDateBoundary(start.date, 'event start', false, timeZone);
+    endDate = calendarDateBoundary(end.date, 'event end', true, timeZone);
+  } else return undefined;
+  return Number.isFinite(startDate.getTime()) && Number.isFinite(endDate.getTime()) && endDate > startDate
+    ? { start: startDate, end: endDate } : undefined;
+}
+
+function sameTravelBody(event: Record<string, unknown>, body: Record<string, unknown>): boolean {
+  return event.summary === body.summary &&
+    isDeepStrictEqual(event.start, body.start) && isDeepStrictEqual(event.end, body.end) &&
+    (body.description === undefined || event.description === body.description) &&
+    (body.location === undefined || event.location === body.location);
+}
+
+async function getCalendarEvent(google: GoogleApiClient, id: string, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+  try {
+    return requiredEvent(await google.request('calendar', `/calendars/primary/events/${encodeURIComponent(id)}`, { signal }));
+  } catch (error) {
+    if (error instanceof GoogleApiError && error.kind === 'not-found') return undefined;
+    throw error;
+  }
 }
 
 function eventSummary(event: Record<string, unknown>, timeZone: string) {
@@ -834,6 +880,9 @@ export function createGoogleModule(
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       execute: async (raw, request, signal) => {
         const event = createEvent(raw, timeZone);
+        if (isPiWake(request) && Array.isArray(event.body.attendees) && event.body.attendees.length > 0) {
+          throw new ToolRefusal('Background calendar changes cannot add guests or send invitations.');
+        }
         const source = await currentDanMessage(request);
         return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -855,6 +904,125 @@ export function createGoogleModule(
       },
     },
     {
+      name: 'calendar_add_travel_buffer',
+      description: 'Apply a PI-selected travel block to the primary calendar. Supply its exact interval and wording from current evidence, plus fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. This tool validates real event references, reports schedule conflicts without writing, writes without guests or notifications, and reads back the result. It does not choose routes, duration, title or related events.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          fromEventId: { type: 'string', minLength: 1, maxLength: 512 },
+          toEventId: { type: 'string', minLength: 1, maxLength: 512 },
+          legKey: { type: 'string', minLength: 1, maxLength: 256 },
+          summary: { type: 'string', minLength: 1, maxLength: 200 },
+          description: { type: 'string', maxLength: 8000 },
+          location: { type: 'string', maxLength: 500 },
+          startDateTime: dateTimeSchema,
+          endDateTime: dateTimeSchema,
+        },
+        required: ['summary', 'startDateTime', 'endDateTime'],
+        anyOf: [{ required: ['fromEventId'] }, { required: ['toEventId'] }, { required: ['legKey'] }],
+        additionalProperties: false,
+      },
+      sensitive: true,
+      explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
+      execute: async (raw, request, signal) => {
+        const input = object(raw);
+        const summary = string(input?.summary, 'summary', 1, 200);
+        const description = input?.description === undefined ? undefined : string(input.description, 'description', 0, 8000, true);
+        const location = input?.location === undefined ? undefined : string(input.location, 'location', 0, 500);
+        const start = dateTime(input?.startDateTime, 'startDateTime');
+        const end = dateTime(input?.endDateTime, 'endDateTime');
+        validateWindow(start, end, 14);
+        const fromEventId = input?.fromEventId === undefined ? undefined : string(input.fromEventId, 'fromEventId', 1, 512);
+        const toEventId = input?.toEventId === undefined ? undefined : string(input.toEventId, 'toEventId', 1, 512);
+        const legKey = input?.legKey === undefined ? undefined : string(input.legKey, 'legKey', 1, 256);
+        if (!fromEventId && !toEventId && !legKey) throw new ToolRefusal('Provide a source event ID or stable legKey for repeat-safe writes.');
+        const source = await currentDanMessage(request);
+        const execute = async (executeSignal: AbortSignal): Promise<Record<string, unknown>> => {
+          try {
+            const readReference = async (eventId: string | undefined) => {
+              if (!eventId) return undefined;
+              const event = await getCalendarEvent(google, eventId, executeSignal);
+              if (!event || event.status === 'cancelled' || declinedByDan(event)) {
+                throw new ToolRefusal('A selected source event is missing, cancelled or declined. Refresh the calendar before writing.');
+              }
+              return event;
+            };
+            const fromEvent = await readReference(fromEventId);
+            const toEvent = await readReference(toEventId);
+            const identity = fromEvent && toEvent
+              ? `from:${calendarIdentity(fromEvent)}|to:${calendarIdentity(toEvent)}`
+              : fromEvent ? `from:${calendarIdentity(fromEvent)}`
+                : toEvent ? `to:${calendarIdentity(toEvent)}` : `leg:${legKey}`;
+            const id = travelEventId(identity);
+            const body: Record<string, unknown> = {
+              summary, start: dateTimeBody(start, timeZone), end: dateTimeBody(end, timeZone),
+              ...(description !== undefined ? { description } : {}),
+              ...(location !== undefined ? { location } : {}),
+            };
+            let existing = await getCalendarEvent(google, id, executeSignal);
+            if (existing?.status === 'cancelled') {
+              return { status: 'conflict', eventId: id, conflicts: [{ eventId: id, summary: existing.summary, status: 'cancelled' }] };
+            }
+            const conflicts: Record<string, unknown>[] = [];
+            const tokens = new Set<string>();
+            let pageToken: string | undefined;
+            let complete = false;
+            for (let page = 0; page < 10; page += 1) {
+              const payload = await google.request('calendar', calendarViewPath(start, end, 100, undefined, pageToken), { signal: executeSignal });
+              if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an incomplete conflict window.');
+              for (const event of calendarEvents(payload, 100)) {
+                if (event.id === id || event.status === 'cancelled' || event.transparency === 'transparent' || declinedByDan(event)) continue;
+                const times = eventTimes(event, timeZone);
+                if (!times || times.start >= end || times.end <= start) continue;
+                conflicts.push({
+                  eventId: event.id, summary: typeof event.summary === 'string' ? event.summary : '(No title)',
+                  start: times.start.toISOString(), end: times.end.toISOString(),
+                  ...(typeof event.location === 'string' ? { location: event.location } : {}),
+                });
+              }
+              const next = payload.nextPageToken;
+              if (typeof next !== 'string' || !next) { complete = true; break; }
+              if (tokens.has(next)) break;
+              tokens.add(next);
+              pageToken = next;
+            }
+            if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
+            if (conflicts.length > 0) return { status: 'conflict', conflicts };
+            if (existing && sameTravelBody(existing, body)) {
+              return { status: 'completed', detail: 'The travel block already matches the primary calendar.', eventId: id,
+                start: object(body.start)?.dateTime, end: object(body.end)?.dateTime };
+            }
+
+            const path = `/calendars/primary/events/${id}?sendUpdates=none`;
+            try {
+              if (existing) {
+                await google.request('calendar', path, { method: 'PATCH', ifMatch: eventEtag(existing), signal: executeSignal, body });
+              } else {
+                await google.request('calendar', '/calendars/primary/events?sendUpdates=none', { method: 'POST', signal: executeSignal, body: { id, ...body } });
+              }
+            } catch (error) {
+              try { existing = await getCalendarEvent(google, id, executeSignal); }
+              catch { throw new ToolFailure('The travel block may have been written, but its result could not be checked. Read the primary calendar before retrying.', { outcomeUnknown: true }); }
+              if (!existing || !sameTravelBody(existing, body)) throw error;
+            }
+            let readback: Record<string, unknown> | undefined;
+            try { readback = await getCalendarEvent(google, id, executeSignal); }
+            catch { throw new ToolFailure('The travel block may have been written, but its result could not be checked. Read the primary calendar before retrying.', { outcomeUnknown: true }); }
+            if (!readback || readback.status === 'cancelled' || !sameTravelBody(readback, body)) {
+              throw new ToolFailure('The travel block write could not be verified. Read the primary calendar before retrying.', { outcomeUnknown: true });
+            }
+            return { status: 'completed', detail: 'The PI-selected travel block was saved and verified.', eventId: id,
+              start: object(body.start)?.dateTime, end: object(body.end)?.dateTime };
+          } catch (error) { googleFailure(error, 'travel block'); }
+        };
+        return pendingActions.executeRequested({
+          signal, requestKey: JSON.stringify(raw), scope: 'calendar', sourceMessageId: source.id,
+          sourceSessionId: source.sessionId,
+          summary: 'Apply the PI-selected travel block to the primary calendar.',
+          execute,
+        });
+      },
+    },    {
       name: 'calendar_create_events',
       description: 'Create 2–10 requested Google Calendar events together without another approval. Use for both/all requested bookings. Writes are sequential, not atomic; after full success, confirm briefly with only the count. Report per item only on failure or unverified/not-attempted results, and never replay completed or unverified items.',
       inputSchema: {
@@ -876,6 +1044,9 @@ export function createGoogleModule(
           throw new ToolRefusal('Provide between 2 and 10 calendar events in one request.');
         }
         const events = input.events.map((item) => createEvent(item, timeZone));
+        if (isPiWake(request) && events.some(({ body }) => Array.isArray(body.attendees) && body.attendees.length > 0)) {
+          throw new ToolRefusal('Background calendar changes cannot add guests or send invitations.');
+        }
         const keys = events.map((event) => JSON.stringify(event.body));
         if (new Set(keys).size !== keys.length) {
           throw new ToolRefusal('The request contains the same calendar event more than once. Nothing was created.');
@@ -979,6 +1150,9 @@ export function createGoogleModule(
             description === undefined && recurrence === undefined) {
           throw new ToolRefusal('Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.');
         }
+        if (isPiWake(request) && attendees !== undefined) {
+          throw new ToolRefusal('Background calendar changes cannot change guests or send invitations.');
+        }
         const patch: Record<string, unknown> = {};
         if (title !== undefined) patch.summary = title;
         if (location !== undefined) patch.location = location;
@@ -989,6 +1163,7 @@ export function createGoogleModule(
         try {
           const target = await calendarTarget(google, eventId, scope, signal);
           const path = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
+          const updatePath = isPiWake(request) ? `${path}?sendUpdates=none` : path;
           const event = target.event;
           if (start && end && target.selectedWasOccurrence) {
             throw masterScheduleRequired(target.id, event, timeZone);
@@ -1013,6 +1188,19 @@ export function createGoogleModule(
             patch.end = dateTimeBody(existingEnd, timeZone);
           }
           if (recurrence !== undefined) patch.recurrence = recurrence;
+          const currentTimes = eventTimes(event, timeZone);
+          const requestedTimesMatch = start && end
+            ? Boolean(currentTimes && currentTimes.start.getTime() === start.getTime() && currentTimes.end.getTime() === end.getTime())
+            : true;
+          const requestedRecurrenceMatch = recurrence === undefined
+            ? true
+            : isDeepStrictEqual(Array.isArray(event.recurrence) ? event.recurrence : [], recurrence);
+          if (isPiWake(request) && requestedTimesMatch && requestedRecurrenceMatch &&
+              (title === undefined || event.summary === title) &&
+              (location === undefined || event.location === location) &&
+              (description === undefined || (typeof event.description === 'string' ? event.description : '') === description)) {
+            return { status: 'completed', detail: 'The current calendar event already has the verified details.', eventId: target.id };
+          }
           const changes = [
             title === undefined ? undefined : `title to "${title}"`,
             start && end ? `time to ${calendarLocalTime(start, timeZone)}–${calendarLocalTime(end, timeZone)} (${timeZone} local time)` : undefined,
@@ -1029,12 +1217,35 @@ export function createGoogleModule(
             summary: `Update "${event.summary}" in Google Calendar: ${changes.join('; ')}.`,
             execute: async (confirmSignal) => {
               try {
-                await google.request('calendar', path, {
+                await google.request('calendar', updatePath, {
                   method: 'PATCH',
                   signal: confirmSignal,
                   body: patch,
                   ifMatch: eventEtag(event),
                 });
+                if (isPiWake(request)) {
+                  let readback: Record<string, unknown> | undefined;
+                  try { readback = await getCalendarEvent(google, target.id, confirmSignal); }
+                  catch { throw new ToolFailure('The event update may have completed, but its result could not be checked. Check the calendar before retrying.', { outcomeUnknown: true }); }
+                  const sameTimes = (value: Record<string, unknown> | undefined, expected: Record<string, unknown> | undefined) => {
+                    if (!expected) return true;
+                    const actualStart = object(value?.start)?.dateTime;
+                    const actualEnd = object(value?.end)?.dateTime;
+                    const expectedStart = object(expected.start)?.dateTime;
+                    const expectedEnd = object(expected.end)?.dateTime;
+                    return typeof actualStart === 'string' && typeof actualEnd === 'string' &&
+                      new Date(actualStart).getTime() === new Date(String(expectedStart)).getTime() &&
+                      new Date(actualEnd).getTime() === new Date(String(expectedEnd)).getTime();
+                  };
+                  const matches = readback !== undefined && readback.status !== 'cancelled' &&
+                    (patch.summary === undefined || readback.summary === patch.summary) &&
+                    (patch.location === undefined || readback.location === patch.location) &&
+                    (patch.description === undefined || readback.description === patch.description) &&
+                    (patch.recurrence === undefined || isDeepStrictEqual(readback.recurrence, patch.recurrence)) &&
+                    sameTimes(readback, patch.start ? patch : undefined) &&
+                    (patch.attendees !== undefined || isDeepStrictEqual(readback.attendees, event.attendees));
+                  if (!matches) throw new ToolFailure('The event update could not be verified and may be partial. Check the calendar before retrying.', { outcomeUnknown: true });
+                }
                 return { status: 'completed', detail: 'The event was updated in Google Calendar.' };
               } catch (error) { googleFailure(error, 'calendar event'); }
             },
@@ -1074,6 +1285,7 @@ export function createGoogleModule(
             throw masterScheduleRequired(target.id, event, timeZone);
           }
           const targetPath = `/calendars/primary/events/${encodeURIComponent(target.id)}`;
+          const movePath = isPiWake(request) ? `${targetPath}?sendUpdates=none` : targetPath;
           const preview = eventSummary(event, timeZone);
           return pendingActions.executeRequested({
           signal, requestKey: JSON.stringify(raw),
@@ -1084,7 +1296,7 @@ export function createGoogleModule(
             execute: async (confirmSignal) => {
               try {
                 const zone = object(event.start)?.timeZone;
-                await google.request('calendar', targetPath, {
+                await google.request('calendar', movePath, {
                   method: 'PATCH',
                   signal: confirmSignal,
                   body: { start: dateTimeBody(start, typeof zone === 'string' ? zone : timeZone), end: dateTimeBody(end, typeof zone === 'string' ? zone : timeZone) },
