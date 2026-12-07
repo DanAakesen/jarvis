@@ -21,7 +21,7 @@ struct JarvisAccessoryToolButton: View {
                 if let glyph { Text(glyph).fontWeight(.semibold) }
                 else { Image(systemName: systemImage) }
             }
-                .jarvisThemeFont(points: JarvisSwiftUITheme.baseline.size.icon, weight: .regular)
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular)) // design-guard: allow fixedSystemFont — accessory glyph stays inside its 44-point target at accessibility sizes
                 .foregroundStyle(Color.primary.opacity(isDisabled ? 0.4 : 1))
                 .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
@@ -44,7 +44,7 @@ struct JarvisAccessoryToolMenu<Content: View>: View {
             content()
         } label: {
             Image(systemName: systemImage)
-                .jarvisThemeFont(points: JarvisSwiftUITheme.baseline.size.icon, weight: .regular)
+                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon, weight: .regular)) // design-guard: allow fixedSystemFont — menu glyph stays inside its 44-point target at accessibility sizes
                 .foregroundStyle(JarvisTextTone.primary.style)
                 .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
