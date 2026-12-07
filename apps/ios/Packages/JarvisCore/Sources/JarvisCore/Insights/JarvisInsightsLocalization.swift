@@ -314,7 +314,6 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case editorSaveOffline = "insights.editorSaveOffline"
     case editorRetrySave = "insights.editorRetrySave"
     case editorIssueBudget = "insights.editorIssueBudget"
-    case editorIssueGuidance = "insights.editorIssueGuidance"
     case editorIssueFeeds = "insights.editorIssueFeeds"
     case editorIssuePreferences = "insights.editorIssuePreferences"
     case editorEditSources = "insights.editorEditSources"

@@ -2,6 +2,7 @@ import type sql from 'mssql';
 import type { FastifyBaseLogger } from 'fastify';
 import type { ActivityAlert } from '../../alerts.js';
 import type { ModelCatalogueReader } from '../../core/model-catalog.js';
+import type { SettingsStore } from '../../core/settings.js';
 import type { UsageStore } from '../../core/usage.js';
 import { createProactiveEventStore } from '../../database/proactive-event-store.js';
 import { createProactiveOutreachStore } from '../../database/proactive-outreach-store.js';
@@ -42,6 +43,7 @@ export interface EventPathOptions {
   brain?: ((queue: EventQueueStore) => EventConsumer) | undefined;
   ownerObjectId: string;
   googleApiClient?: GoogleApiClient | undefined;
+  settingsStore?: SettingsStore | undefined;
   pool?: sql.ConnectionPool | undefined;
   store: ProactiveStore;
   sources: readonly ProactiveSource[];
@@ -92,7 +94,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       ...(options.systemPushSender ? [createPushChannel(options.systemPushSender)] : []),
     ];
     pipeline = createEventPipeline({
-      queue, outreach, store: options.store,
+      queue, outreach, store: options.store, settingsStore: options.settingsStore,
       reasoner: createFoundryEventReasoner({
         modelCatalogue: options.modelCatalogue,
         foundryProjectEndpoint: options.foundryProjectEndpoint,

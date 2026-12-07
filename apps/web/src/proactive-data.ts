@@ -66,7 +66,6 @@ export interface ProactiveSettings {
   categories: { id: FindingCategory; enabled: boolean }[];
   suggestionScope: SuggestionScopePreference;
   newsFeeds: string[];
-  guidance: string;
   revision: string;
   preferences: string[];
   capabilities: { title: string; examples: string[] };
@@ -251,7 +250,6 @@ export function isProactiveSettings(value: unknown): value is ProactiveSettings 
     new Set(value.categories.map((category) => isRecord(category) ? category.id : null)).size === findingCategoryIds.length &&
     (value.suggestionScope === 'all' || value.suggestionScope === 'personal' || value.suggestionScope === 'work') &&
     Array.isArray(value.newsFeeds) && value.newsFeeds.every((feed) => typeof feed === 'string' && feed.length <= 300) &&
-    typeof value.guidance === 'string' && value.guidance.length <= 1000 &&
     typeof value.revision === 'string' && /^[a-f0-9]{64}$/u.test(value.revision) &&
     Array.isArray(value.preferences) && value.preferences.length <= 12 &&
     value.preferences.every((preference) => typeof preference === 'string' && preference.length <= 300) &&

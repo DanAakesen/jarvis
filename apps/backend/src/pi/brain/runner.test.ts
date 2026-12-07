@@ -372,7 +372,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(context).toHaveBeenCalledTimes(1);
   });
 
-  it('runs a scheduled sweep with category and scope policy and ignores the retired preferences copy', async () => {
+  it('runs a scheduled sweep with category and scope policy and the current owner profile', async () => {
     const t = setup({
       readWakeSources: async () => ['Calendar sample (source data): event tomorrow', 'Tasks sample (source data): prepare the slides'],
       readOwnerContext: async () => 'Trusted owner profile: Soul=warm; About me="Dan likes concise morning notes." Response length=concise.',
@@ -383,14 +383,13 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
     const send = vi.spyOn(t.comms, 'send');
     await t.ready;
-    await t.proactive.settings.patch({ guidance: 'Prefer short operational updates.', brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
+    await t.proactive.settings.patch({ brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
     const claim = await t.proactive.runs.claim({
       trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now(),
     });
     await t.brain.runScheduled(claim!, signal());
     expect(t.gateway.wakes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toMatch(/enabled categories=[^;]*travel/u);
-    expect(t.gateway.wakes[0]!.body).not.toContain('Prefer short operational updates.');
     expect(t.gateway.wakes[0]!.body).toContain('Calendar sample (source data)');
     expect(t.gateway.wakes[0]!.body).toContain('Tasks sample (source data)');
     expect(t.gateway.wakes[0]!.body).toContain('Dan likes concise morning notes');

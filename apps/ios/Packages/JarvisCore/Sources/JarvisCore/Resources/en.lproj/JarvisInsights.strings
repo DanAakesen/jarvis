@@ -284,7 +284,6 @@
 "insights.editorSaveOffline" = "You are offline. Your changes are kept.";
 "insights.editorRetrySave" = "Retry saving";
 "insights.editorIssueBudget" = "Budget must be 0–1000 DKK";
-"insights.editorIssueGuidance" = "Guidance can be at most 1000 characters";
 "insights.editorIssueFeeds" = "Feeds must be https links (at most 10)";
 "insights.editorIssuePreferences" = "At most 12 preferences";
 "insights.editorEditSources" = "Edit sources";
