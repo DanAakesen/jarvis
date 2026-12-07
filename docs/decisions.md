@@ -4,6 +4,7 @@
 
 | Date | Decision |
 | --- | --- |
+| 2026-12-07 — [#2184](https://github.com/DanAakesen/jarvis/issues/2184) | About me supplies the owner profile to background review and Inbox follow-up. Proactive settings control delivery and the review routine. The iPhone, web and desktop readers accept a settings response without the former guidance property. Older iPhone builds receive an empty string while the clients roll out. |
 | 2026-12-07 — Proactive calendar and research | Use corroborating mail or Vault details to fill a missing appointment address on the primary calendar. Reserve 30 minutes as estimated travel on either side when the corresponding location is unknown. An open choice in the owner's priorities can justify a comparison and a standing watch for material changes. |
 | 2026-12-07 — Direct provider evidence | PI can cite a record it retrieved during an active wake, including an archived email outside the recent situation sample. At message commit, recheck source enablement and invalidation. Citations from the situation sample retain their generation checks. |
 | 2026-12-07 — Background turn allowance | The owner can select 1–30 combined event and scheduled turns per Copenhagen day. The default stays at 12, and widening the range preserves saved preferences and the monthly spending limit. |

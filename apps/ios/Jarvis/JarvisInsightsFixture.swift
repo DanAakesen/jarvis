@@ -28,7 +28,6 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
     private var backgroundEnabled = false
     private var backgroundTurns = 12
     private var scope = "all"
-    private var guidance = "Keep it short."
     private var feeds: [String] = []
     private var sourceEnabled: [String: Bool] = [
         "todos": true, "calendar": true, "mail": true, "weather": true,
@@ -357,7 +356,6 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
             "categories": categories.map { ["id": $0, "enabled": categoryEnabled[$0] ?? false] },
             "suggestionScope": scope,
             "newsFeeds": feeds,
-            "guidance": guidance,
             "revision": String(format: "%064x", revision),
             "preferences": ["Prefers short summaries", "Do not suggest anything before 08:00"],
         ]
@@ -376,7 +374,6 @@ actor JarvisInsightsFixtureTransport: HTTPTransport {
         if let value = patch["monthlyBudgetDkk"] as? Int { budget = value }
         if let value = patch["backgroundTurnsPerDay"] as? Int { backgroundTurns = value }
         if let value = patch["suggestionScope"] as? String { scope = value }
-        if let value = patch["guidance"] as? String { guidance = value }
         if let value = patch["newsFeeds"] as? [String] { feeds = value }
         for toggle in patch["sources"] as? [[String: Any]] ?? [] {
             if let id = toggle["id"] as? String, let enabled = toggle["enabled"] as? Bool { sourceEnabled[id] = enabled }

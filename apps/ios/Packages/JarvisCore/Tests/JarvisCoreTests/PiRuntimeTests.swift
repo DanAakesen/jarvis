@@ -152,12 +152,12 @@ final class PiRuntimeTests: XCTestCase {
         editor.draft.brainInstructions = " "
         XCTAssertFalse(editor.canConfirm)
         editor.draft.brainInstructions = "Read my calendar.\nFlag conflicts."
-        let newer = JarvisProactiveConfig(guidance: "Travel", brainInstructions: "Default procedure", revision: String(repeating: "b", count: 64))
+        let newer = JarvisProactiveConfig(monthlyBudgetDkk: 60, brainInstructions: "Default procedure", revision: String(repeating: "b", count: 64))
         editor.rebase(onto: newer)
         let patch = try XCTUnwrap(editor.beginSave())
         XCTAssertEqual(patch.expectedRevision, newer.revision)
         XCTAssertEqual(patch.brainInstructions, "Read my calendar.\nFlag conflicts.")
-        XCTAssertNil(patch.guidance)
+        XCTAssertNil(patch.monthlyBudgetDkk)
     }
 
     func testProactiveEditorPatchesTheCombinedBackgroundTurnAllowance() throws {
@@ -176,13 +176,13 @@ final class PiRuntimeTests: XCTestCase {
 
     func testProactiveRetryPreservesOtherDeviceEdits() throws {
         var editor = JarvisProactiveSettingsEditor(settings: JarvisProactiveConfig(monthlyBudgetDkk: 100))
-        editor.draft.guidance = "Review open tasks"
+        editor.draft.backgroundTurnsPerDay = 15
         _ = try XCTUnwrap(editor.beginSave())
         editor.rebase(onto: JarvisProactiveConfig(monthlyBudgetDkk: 50))
         let retry = try XCTUnwrap(editor.draft.patch(from: editor.saved))
         XCTAssertEqual(editor.draft.budget, 50)
         XCTAssertNil(retry.monthlyBudgetDkk)
-        XCTAssertEqual(retry.guidance, "Review open tasks")
+        XCTAssertEqual(retry.backgroundTurnsPerDay, 15)
     }
 
     func testVoiceEndpointAlwaysUsesTheSinglePiRoute() throws {
@@ -570,7 +570,7 @@ final class PiRuntimeTests: XCTestCase {
             "paused": paused, "monthlyBudgetDkk": 50, "backgroundTurnsPerDay": 12,
             "sources": JarvisProactiveSourceID.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
             "categories": JarvisProactiveCategory.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
-            "suggestionScope": "all", "newsFeeds": [], "guidance": "", "preferences": [],
+            "suggestionScope": "all", "newsFeeds": [], "preferences": [],
             "revision": String(repeating: "a", count: 64),
         ]
         return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: config))

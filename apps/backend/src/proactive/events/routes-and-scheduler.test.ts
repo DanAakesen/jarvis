@@ -174,7 +174,7 @@ describe('proactive PI policy', () => {
       expect(saved.statusCode).toBe(200);
       expect(saved.json().revision).not.toBe(initial.revision);
       expect((await save({ brainInstructions: 'stale edit', expectedRevision: initial.revision })).statusCode).toBe(409);
-      expect((await save({ guidance: 'Chelsea updates' })).json().brainInstructions).toBe(brainInstructions);
+      expect((await save({ guidance: 'Retired field' })).statusCode).toBe(400);
       expect((await app.inject({ method: 'GET', url })).json().brainInstructions).toBe(brainInstructions);
     } finally {
       await app.close();

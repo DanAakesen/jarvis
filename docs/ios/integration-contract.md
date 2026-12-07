@@ -260,7 +260,7 @@ Web Health and iPhone Training use the same owner routes.
 
 `GET /usage?period=` uses `healthCostTotals` for daily costs in `current_month` or `last_month` (UTC), and `monthlyCostTotals` for `all`. Show the cutoff and distinguish truncated details and list-price model estimates. A bar scopes the breakdown to its interval; expired snapshots wait for refresh.
 
-Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `/proactive/runs`; `POST /proactive/runs` returns 202. Edit `guidance` or `brainInstructions` through `PATCH /proactive/settings` with `expectedRevision`; `409 settings_changed` requires refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
+Read `GET /status`, `/proactive/status`, `/proactive/items?state=open|all` and `/proactive/runs`. `POST /proactive/runs` returns 202. Edit About me through `PATCH /settings` using `settings.aboutMe.text`. Edit the review routine through `PATCH /proactive/settings` using `brainInstructions` and `expectedRevision`. A `409 settings_changed` response requires a refresh and draft reconciliation. `POST /proactive/items/:id/feedback` supports `seen`, `dismiss`, `snooze`, `fewer` and `undo_fewer`. The latter two change `fewerLikeThis` without dismissal. Status 404 means unavailable.
 
 ## Calendar
 
