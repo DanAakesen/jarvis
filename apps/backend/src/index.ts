@@ -135,7 +135,7 @@ import { createPiArea } from './pi/area.js';
 import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js';
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
-import { MANAGED_VAULT_MAP_PATH, updateManagedVaultMap } from './pi/managed-vault-map.js';
+import { createManagedVaultMapStore } from './pi/managed-vault-map.js';
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
@@ -163,6 +163,7 @@ import { createInboxNudgePass } from './inbox/nudge.js';
 import { createInboxNudgeHook, createProactiveNudgeDelivery, createProactiveReactions } from './inbox/proactive-hook.js';
 import { createInboxCaptureCredentialStore, InboxCaptureCredentials } from './auth/inbox-capture-credential.js';
 import { createInboxStore } from './inbox/store.js';
+import { createSqlOperationalDocuments } from './database/operational-documents.js';
 import { createInboxIndex } from './inbox/item-index.js';
 import { createInboxIndexStore } from './database/inbox-index-store.js';
 import { createArmBudgetReader, startBudgetAlertMonitor } from './operations/budget-alert.js';
@@ -784,8 +785,10 @@ try {
       },
     })
     : undefined;
-  const inboxStore = vaultClient ? createInboxStore({
-    vault: vaultClient,
+  const operationalDocuments = database ? createSqlOperationalDocuments(database.pool, config.auth.ownerObjectId) : undefined;
+  const inboxStore = operationalDocuments ? createInboxStore({
+    vault: operationalDocuments.inbox,
+    lookup: operationalDocuments,
     log: (fields) => logger.info({ msg: 'inbox.write', ...fields }, 'inbox.write'),
   }) : undefined;
   const inboxIndex = inboxStore && database
@@ -803,6 +806,7 @@ try {
       credentials: inboxCredentials,
       ops: inboxOps,
       routes: [createInboxRoutes({
+        store: inboxStore,
         ownerObjectId: config.auth.ownerObjectId,
         credentials: inboxCredentials,
         capture: createInboxCapture({
@@ -1240,7 +1244,10 @@ try {
   });
   // The PI brain: its own tools (message to Dan, notes in PI's corner of the vault, an inbox trail line), its Proactive switch and its
   // status. The brain itself is built when the event queue exists (registerProactive below); it needs the vault for its decision log.
-  const piArea = vaultClient ? createPiArea({ vault: vaultClient }) : undefined;
+  // PI operational records have one authoritative store. A missing or inactive SQL cutover reports unavailable;
+  // silently falling back to the Git mirror could read stale notes and split writes across stores.
+  const piArea = operationalDocuments?.pi ? createPiArea({ vault: operationalDocuments.pi }) : undefined;
+  const managedVaultMap = vaultClient ? createManagedVaultMapStore(vaultClient) : undefined;
   let brainHandle: Brain | undefined;
   const chatDelivery = conversationStore
     ? createBrainComms({
@@ -1834,6 +1841,7 @@ try {
           onStage: stage => { reflectionStage = stage; },
           messages: { readAfter: readReflectionMessages },
           cursor: reflectionCursor,
+          automaticCapture: async () => (await readSettings(settingsStore)).memory.automaticCapture,
           profile: {
             read: async () => (await readSettings(settingsStore)).aboutMe.text,
             write: async (content, sourceMessageIds, previousContent) => {
@@ -1844,14 +1852,10 @@ try {
             },
           },
           memory: memoryStore,
-          ...(settings.sources.notes && vaultModule && vaultIndexStore?.mapFiles && piArea ? {
+          ...(settings.sources.notes && vaultModule && vaultIndexStore?.mapFiles && managedVaultMap ? {
             vaultMap: {
+              ...managedVaultMap,
               readSources: (mapSignal: AbortSignal) => vaultIndexStore.mapFiles!(80, mapSignal),
-              readCurrent: async (mapSignal: AbortSignal) =>
-                (await piArea.read(MANAGED_VAULT_MAP_PATH, mapSignal))?.content ?? null,
-              update: async (expectedManaged: string, expectedNoteExists: boolean, sourceHash: string, next: string, mapSignal: AbortSignal) =>
-                piArea.transform(MANAGED_VAULT_MAP_PATH, mapSignal, 'PI: curate Vault map', current =>
-                  updateManagedVaultMap(current, expectedManaged, expectedNoteExists, sourceHash, next)),
               indexWritten: (content: string, mapSignal: AbortSignal) => vaultModule.indexManagedPiNote(content, mapSignal),
             },
           } : {}),
