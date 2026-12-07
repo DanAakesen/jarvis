@@ -249,6 +249,7 @@ describe('Personal Memory', () => {
   });
 
   it('honors the runtime health and finance opt-in and keeps credentials and private identifiers out', async () => {
+    const approvalInterpreter = vi.fn();
     const sources = new Map([
       ['51', 'My medical exercise plan includes pool sessions on Tuesdays.'],
       ['52', 'I set aside a fixed amount of my salary for an annual holiday.'],
@@ -261,7 +262,7 @@ describe('Personal Memory', () => {
     });
     const remember = (id: string) => tool(module, 'memory_remember').execute({
       category: 'fixture', key: 'fact.' + id, content: sources.get(id), sourceIntent: 'automatic',
-    }, ownerRequest(id), AbortSignal.timeout(1_000));
+    }, { ...ownerRequest(id), server: { approvalInterpreter } } as unknown as FastifyRequest, AbortSignal.timeout(1_000));
     await expect(remember('51')).resolves.toMatchObject({ changed: true });
     await expect(remember('52')).resolves.toMatchObject({ changed: true });
     await expect(remember('53')).rejects.toBeInstanceOf(ToolRefusal);
@@ -269,6 +270,7 @@ describe('Personal Memory', () => {
     expect(fixture.writes.map(write => write.source)).toEqual([
       { kind: 'conversation', messageId: '51' }, { kind: 'conversation', messageId: '52' },
     ]);
+    expect(approvalInterpreter).not.toHaveBeenCalled();
   });
 
   it('checks category, key, source and content for secrets before embedding remember or correct', async () => {
