@@ -93,7 +93,7 @@ describe('read-only vault source client', () => {
   it('uses the read-only Contents token and reads the complete tree and exact blob with GET only', async () => {
     const calls: Array<{ method: string; url: string }> = [];
     let readScope = 0;
-    const content = '# Private note\n';
+    const content = '\uFEFF# Private note\r\n';
     const sha = blobSha(content);
     const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
@@ -126,6 +126,10 @@ describe('read-only vault source client', () => {
       fetcher: (async () => json(value)) as typeof fetch,
     });
     await expect(response({ sha: head, truncated: true, tree: [] }).snapshot(signal)).rejects.toThrow(/incomplete or invalid/);
+    await expect(response({ sha: head, tree: [] }).snapshot(signal)).rejects.toThrow(/incomplete or invalid/);
+    await expect(response({ sha: head, truncated: false, tree: [
+      { path: 'PI/Notes/Example.md', sha: sourceSha, mode: '100644' },
+    ] }).snapshot(signal)).rejects.toThrow(/incomplete entry/);
     await expect(response({ sha: head, truncated: false, tree: [
       { path: 'Inbox/link.md', sha: sourceSha, type: 'blob', mode: '120000' },
     ] }).snapshot(signal)).rejects.toThrow(/non-regular operational file/);

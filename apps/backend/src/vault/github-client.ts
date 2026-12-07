@@ -108,7 +108,7 @@ async function responseBody(response: Response, limit: number): Promise<unknown>
   }
 }
 
-function decodeContent(value: unknown): string {
+function decodeContent(value: unknown, preserveByteOrderMark = false): string {
   if (typeof value !== 'string') throw new Error('GitHub file content is invalid');
   const encoded = value.replace(/\s/gu, '');
   if (encoded.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(encoded)) {
@@ -120,7 +120,7 @@ function decodeContent(value: unknown): string {
     throw new Error('GitHub file content is not a bounded text note');
   }
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveByteOrderMark }).decode(bytes);
   } catch {
     throw new Error('GitHub file content is not valid UTF-8');
   }
@@ -397,14 +397,17 @@ export function createGitHubVaultReadClient(options: {
       if (!response.ok) throw new Error('Could not read the vault Git tree');
       const tree = object(value);
       if (typeof tree?.sha !== 'string' || !/^[\da-f]{40}$/iu.test(tree.sha) ||
-          tree.truncated === true || !Array.isArray(tree.tree) || tree.tree.length > 100_000) {
+          tree.truncated !== false || !Array.isArray(tree.tree) || tree.tree.length > 100_000) {
         throw new Error('The vault Git tree is incomplete or invalid');
       }
       const files = tree.tree.flatMap((entry): VaultTreeFile[] => {
         const item = object(entry);
-        if (typeof item?.path === 'string' && (item.path.startsWith('Inbox/') || item.path.startsWith('PI/')) &&
-            item.type === 'blob' && (item.mode !== '100644' || typeof item.sha !== 'string' ||
-            !/^[\da-f]{40}$/iu.test(item.sha))) {
+        if (typeof item?.path !== 'string' || typeof item.type !== 'string' ||
+            typeof item.sha !== 'string' || !/^[\da-f]{40}$/iu.test(item.sha)) {
+          throw new Error('The vault Git tree has an incomplete entry');
+        }
+        if ((item.path.startsWith('Inbox/') || item.path.startsWith('PI/')) &&
+            (item.type !== 'tree' && (item.type !== 'blob' || item.mode !== '100644'))) {
           throw new Error('The vault Git tree has a non-regular operational file');
         }
         return typeof item?.path === 'string' && typeof item.sha === 'string' &&
@@ -426,7 +429,7 @@ export function createGitHubVaultReadClient(options: {
       if (!response.ok || blob?.sha !== sha.toLowerCase() || blob.encoding !== 'base64') {
         throw new Error('Could not read the previous Vault revision');
       }
-      return decodeContent(blob.content);
+      return decodeContent(blob.content, true);
     },
   };
 }

@@ -35,6 +35,8 @@ The one-time Vault-to-SQL import is an operator action. It reads the configured 
 
 The command writes only aggregate counts and hashes to stdout in production. It never writes to the Vault or stores source bodies in temporary files. Do not remove legacy source records until the private pre-removal audit is complete and SQL readback is verified.
 
+After activation, recover with a SQL-aware backend revision. An older version can write new records into the retired Vault folders, and the original files lack later SQL updates. If import verification detects a changed source, retain both copies and reconcile those records before cleanup.
+
 ### Offline checks
 
 Run from the repository root unless noted. These checks are declared in scripts or CI; no production authentication is needed.
