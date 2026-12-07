@@ -262,7 +262,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
       issue?.labels.some((label) => ['needs-decision', 'blocked'].includes(label.toLowerCase()))) {
     result.verdict = 'needs_attention';
   } else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) ||
-      issue?.labels.some((label) => ['jarvis', 'copilot', 'codex', 'dan'].includes(label.toLowerCase()))) {
+      issue?.labels.some((label) => ['jarvis', 'copilot', 'copilotlocal', 'codex', 'dan'].includes(label.toLowerCase()))) {
     result.verdict = 'in_progress';
   } else if (issue || matched.length) result.verdict = 'not_started';
   else warn('Work not found.');

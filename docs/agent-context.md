@@ -206,4 +206,4 @@ Proactive X search requires a server-side `JARVIS_X_BEARER_TOKEN`, the X source 
 
 Run `npm ci`, `npm run setup:electron`, `npm test` and `npm run package:windows` inside `apps/windows`. See the [Windows run instructions](../apps/windows/README.md). Browser previews use fixtures. Native builds use the live owner API. Verify owner reads separately from edits and device acceptance.
 
-No workflow builds or tests the app. [The impact rules](../.github/scripts/pipeline_impact.py) do not special-case `apps/windows/`, so a non-Markdown change there selects every CI check and all Deploy parts, while a Markdown change selects none. Run the package's own commands yourself; CI does not cover them.
+No workflow builds or tests the app. [The impact rules](../.github/scripts/pipeline_impact.py) do not special-case `apps/windows/`, so a non-Markdown change there selects every CI check and all Deploy parts, while a Markdown change selects no Deploy part (only the baseline Python check runs). Run the package's own commands yourself; CI does not cover them.
