@@ -11,6 +11,11 @@ type Preferences = {
 type Status = {
   paused:boolean; quietNow:boolean; nextSlotAt:string|null;
   budget:{estimatedSpendDkk:number;monthlyLimitDkk:number};
+  background?: {
+    lastDigest?: {at:string;outcome:string;reason?:string}|null;
+    lastOutreach?: {at:string;outcome:'sent'|'quiet'|'held';reason?:string}|null;
+    lastReflection?: {at:string;profileChanged:boolean}|null;
+  }|null;
 };
 const switches=(names:string)=>names.split(" ").map(id=>({id,enabled:true}));
 let sample:Preferences={
@@ -25,6 +30,15 @@ const valid=(s:Preferences)=>!!s?.revision&&Array.isArray(s.sources)&&Array.isAr
 const validStatus=(s:Status)=>Number.isFinite(s?.budget?.estimatedSpendDkk);
 const names:Record<string,string>={todos:"Tasks",todo:"Tasks",clash:"Schedule conflicts",prep:"Preparation",x:"X",factory:"Software Factory"};
 const label=(id:string)=>names[id]??id[0].toUpperCase()+id.slice(1);
+const outreachReason=(reason:string|null|undefined)=>{
+  if(!reason?.startsWith("background_outreach:"))return reason;
+  const [,outcome,hold,...extra]=reason.split(":");
+  if(extra.length)return undefined;
+  if(outcome==="sent"&&!hold)return "Sent an update";
+  if(outcome==="quiet"&&!hold)return "Chose silence";
+  const reasons:Record<string,string>={missing_evidence:"The source evidence could not be verified.",source_policy:"The source, category or scope is turned off.",repeat:"This update was already sent.",message_limit:"The daily notification limit was reached.",invalid_message:"The message or delivery details were incomplete.",delivery_error:"Jarvis could not add the update to Chat."};
+  return outcome==="held"&&hold&&Object.hasOwn(reasons,hold)?`Delivery held. ${reasons[hold]}`:undefined;
+};
 
 type Run={id:string;startedAt:string;status:string;findingCount:number;reason?:string};
 const demoRuns=()=>({runs:[] as Run[]});
@@ -53,7 +67,7 @@ function RecentChecks({account,paused}:{account:string|null;paused:boolean}){
     {account&&<Button disabled={paused||busy||running} onClick={()=>void check()}>Check now</Button>}
     {(notice||page.error)&&<p role="status">{page.error||notice}</p>}
     {page.data?.runs.map(r=><div className="insight-pair" key={r.id}>
-      <span>{new Date(r.startedAt).toLocaleString()}<small>{r.reason??r.findingCount+" findings"}</small></span>
+      <span>{new Date(r.startedAt).toLocaleString()}<small>{outreachReason(r.reason)??r.findingCount+" findings"}</small></span>
       <strong>{r.status==="done"?"Completed":label(r.status)}</strong>
     </div>)}
   </details>;
@@ -76,6 +90,15 @@ export function ProactiveSettings({account}:{account:string|null}) {
   };
   if(!base||remote.loading)return <p role="status">{remote.error??"Loading proactive settings…"} {remote.error&&<Button onClick={refresh}>Retry</Button>}</p>;
   const values={...base,...changes}, live=status.data;
+  const digest=live?.background?.lastDigest;
+  const outreach=live?.background?.lastOutreach;
+  const reflection=live?.background?.lastReflection;
+  const digestLabel=digest?.outcome==="digest sent outreach"?"Sent an update"
+    :digest?.outcome==="digest chose silence"?"Reviewed changes and stayed quiet"
+    :digest?.outcome==="digest outreach held"?`Reviewed changes. ${digest.reason??"Delivery was held."}`:null;
+  const outreachLabel=outreach?.outcome==="sent"?"Sent an update"
+    :outreach?.outcome==="quiet"?"Chose silence"
+    :outreach?.outcome==="held"?`Delivery held. ${outreach.reason??"The update could not be sent."}`:null;
   const change=(patch:Partial<Preferences>)=>setChanges(previous=>({...previous,...patch}));
   const dirty=Object.keys(changes).length>0;
   async function save(event:FormEvent){
@@ -105,6 +128,9 @@ export function ProactiveSettings({account}:{account:string|null}) {
     {live&&<section className="insight-card">
       <div className="insight-pair"><strong>{live.paused?"Paused":live.quietNow?"Quiet hours":"Active"}</strong>
         {live.nextSlotAt&&<span>Next check · {new Date(live.nextSlotAt).toLocaleString()}</span>}</div>
+      {digest&&digestLabel&&<div className="insight-pair"><span>Last digest</span><span>{digestLabel} · {new Date(digest.at).toLocaleString()}</span></div>}
+      {outreach&&outreachLabel&&<div className="insight-pair"><span>Latest proactive outreach</span><span>{outreachLabel} · {new Date(outreach.at).toLocaleString()}</span></div>}
+      {reflection&&<div className="insight-pair"><span>{reflection.profileChanged?"About me updated":"Profile reviewed"}</span><span>{new Date(reflection.at).toLocaleString()}</span></div>}
       <div className="insight-pair"><span>Estimated this month</span><span>{live.budget.estimatedSpendDkk.toFixed(2)} / {live.budget.monthlyLimitDkk} DKK</span></div>
     </section>}
     <RecentChecks account={account} paused={base.paused}/>
@@ -116,7 +142,6 @@ export function ProactiveSettings({account}:{account:string|null}) {
       </SelectField>
       <label>Monthly budget (DKK)<input className="ui-field" type="number" min={0} max={100} required value={Number.isFinite(values.monthlyBudgetDkk)?values.monthlyBudgetDkk:""} onChange={e=>change({monthlyBudgetDkk:e.target.valueAsNumber})}/></label>
       <label>Background turns per day<input className="ui-field" type="number" min={1} max={12} required value={Number.isFinite(values.backgroundTurnsPerDay)?values.backgroundTurnsPerDay:""} onChange={e=>change({backgroundTurnsPerDay:e.target.valueAsNumber})}/></label>
-      <label>Guidance<textarea className="ui-field" rows={3} maxLength={1000} value={values.guidance} onChange={e=>change({guidance:e.target.value})}/></label>
       {(["sources","categories"] as const).map(key=><details key={key} className="settings-disclosure">
         <summary>{label(key)}<small>{values[key].filter(x=>x.enabled).length} enabled</small></summary>
         <div className="settings-fields">{values[key].map(item=><label className="settings-toggle" key={item.id}>{label(item.id)}

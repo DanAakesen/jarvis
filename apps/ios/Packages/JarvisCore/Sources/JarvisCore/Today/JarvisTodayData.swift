@@ -7,15 +7,25 @@ public struct JarvisTodayCalendarEntry: Codable, Equatable, Identifiable, Sendab
     public let start: Date
     public let end: Date
     public let location: String?
+    public let description: String?
+    public let recurrence: [String]?
+    public let recurringEventId: String?
+    public let timeZone: String?
     public let allDay: Bool?
     public let etag: String?
 
-    public init(id: String, title: String, start: Date, end: Date, location: String? = nil, allDay: Bool? = nil, etag: String? = nil) {
+    public init(id: String, title: String, start: Date, end: Date, location: String? = nil,
+                description: String? = nil, recurrence: [String]? = nil, recurringEventId: String? = nil,
+                timeZone: String? = nil, allDay: Bool? = nil, etag: String? = nil) {
         self.id = id
         self.title = title
         self.start = start
         self.end = end
         self.location = location
+        self.description = description
+        self.recurrence = recurrence
+        self.recurringEventId = recurringEventId
+        self.timeZone = timeZone
         self.allDay = allDay
         self.etag = etag
     }

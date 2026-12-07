@@ -1,4 +1,6 @@
+import type { ProfileReflectionStatus } from '../../database/profile-reflection-store.js';
 import { budgetState, effectiveProactiveBudget, type BudgetState } from '../../proactive/budget.js';
+import type { BackgroundOutreachDecision, DigestDecision, DigestOutcome } from '../../proactive/events/event-queue.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { copenhagenDayStart, monthKey } from '../../proactive/time.js';
 import { brainTurnKinds, type PiStore } from '../store.js';
@@ -25,6 +27,9 @@ export interface BrainStatus {
    * tell a brain that is switched off from one that is on and has nothing to do; `nextDueAt` is when it looks again (null: nothing scheduled).
    */
   readonly lastTick: null | { readonly at: string; readonly outcome: BrainTickOutcome };
+  readonly lastDigest: null | { readonly at: string; readonly outcome: DigestOutcome; readonly reason?: string };
+  readonly lastOutreach: null | { readonly at: string; readonly outcome: 'sent' | 'quiet' | 'held'; readonly reason?: string };
+  readonly lastReflection: null | (Omit<ProfileReflectionStatus, 'at'> & { readonly at: string });
   readonly nextDueAt: string | null;
   /** Decision-log entries not yet in the vault; retried on every tick. */
   readonly logPending: number;
@@ -60,11 +65,14 @@ export function createBrainControl(options: {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend'>;
   readonly now: () => Date;
   readonly situation: PiSituationService;
+  readonly lastReflection?: () => Promise<ProfileReflectionStatus | null>;
   /** Present once the brain is wired; its wake is called when the owner turns the switch on. */
   readonly brain: () => {
     wake(): void;
     readonly pendingLogs: number;
     readonly lastTick: BrainTickRecord | null;
+    lastDigest?: () => Promise<DigestDecision | null>;
+    lastOutreach?: () => Promise<BackgroundOutreachDecision | null>;
     readonly nextDueAt: Date | null;
     status(): Promise<PiBackgroundSlotStatus>;
   } | undefined;
@@ -73,7 +81,7 @@ export function createBrainControl(options: {
     const now = options.now();
     const brain = options.brain();
     const dayStart = copenhagenDayStart(now);
-    const [state, settings, spent, month, ledgerToday, last, today, situation, slots] = await Promise.all([
+    const [state, settings, spent, month, ledgerToday, last, today, situation, slots, digest, outreach, reflection] = await Promise.all([
       options.store.readBrainSwitch(options.owner, signal),
       options.proactive.settings.read(),
       options.proactive.spend.monthTotal(monthKey(now)),
@@ -87,6 +95,9 @@ export function createBrainControl(options: {
         lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false,
         queue: { pending: 0, leased: 0, retrying: 0 },
       } as const),
+      brain?.lastDigest?.() ?? Promise.resolve(null),
+      brain?.lastOutreach?.() ?? Promise.resolve(null),
+      options.lastReflection?.().catch(() => null) ?? Promise.resolve(null),
     ]);
     return {
       available: brain !== undefined, enabled: state.enabled, updatedAt: state.updatedAt?.toISOString() ?? null, paused: settings.paused,
@@ -105,6 +116,10 @@ export function createBrainControl(options: {
         outputTokens: last.outputTokens, costDkk: last.costDkk, outcome: last.outcome,
       } : null,
       lastTick: brain?.lastTick ? { at: brain.lastTick.at.toISOString(), outcome: brain.lastTick.outcome } : null,
+      lastDigest: digest ? { ...digest, at: digest.at.toISOString() } : null,
+      lastOutreach: outreach && (!last || outreach.at >= last.at)
+        ? { ...outreach, at: outreach.at.toISOString() } : null,
+      lastReflection: reflection ? { ...reflection, at: reflection.at.toISOString() } : null,
       nextDueAt: brain?.nextDueAt?.toISOString() ?? null,
       logPending: brain?.pendingLogs ?? 0,
       slots,

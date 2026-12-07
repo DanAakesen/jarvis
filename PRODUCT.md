@@ -62,7 +62,7 @@ List Tasks by their current state, not by stale chat text. Dan can create, find,
 
 ### Calendar
 
-Browse and edit the primary Google Calendar used by Home, Chat and Voice. Schedule combines appointments with tasks and keeps their actions distinct.
+Browse and edit the primary Google Calendar used by Home, Chat and Voice. Tap a timed or all-day event on the Day or Week timeline, or an agenda row, to open the native editor. Edit its title, schedule, location, notes and repeat settings, or delete it. Recurring occurrences offer **This event** or **Entire series**. Schedule combines appointments with tasks and keeps their actions distinct.
 
 ### Appearance
 
@@ -82,13 +82,18 @@ Answer for the current Copenhagen day: kcal logged, kcal left and protein still 
 
 Manage People and topics on X from Proactive on iPhone. Each person needs a handle and a description of what matters. Topics use the description alone. Dan can also ask Jarvis in Chat or Voice to look up a named person's public X handle and add the person or a specific topic to the shared list. Delivery is Inbox only unless Dan selects or asks for a phone notification.
 
-Say why a signal needs attention now and open the exact message with its evidence. Weather and GitHub never trigger a review; reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. On iPhone, the default-off **Proactive suggestions** switch belongs only in Settings. Preserve edits to My preferences (interests) and Advanced (routine); Vault `p0.md` holds focus. Notes, tasks, configured X and reversible **Show me fewer like this** feedback inform PI after wake admission; none triggers a wake. Report ran, skipped or failed.
+Say why a signal needs attention now and open the exact message with its evidence. Vault notes, tasks, GitHub, workout and nutrition changes are collected for a bounded digest. An owner edit to the cross-project `p0.md` queues a review of the actual change at the next available background turn. The update should contribute a verified finding, a resolved question or useful preparation. A product comparison should identify a documented capability or a specific gap and link the evidence. Calendar and mail changes retain their individual triggers. X posts retain their watchlist delivery and are recorded as seen for the digest. Weather never triggers a review. Reserve at most one automatic forecast per Copenhagen day and reuse it only for the same unchanged trip. Failed reminders and overlaps follow their source switches; exact-time reminders deliver separately. On iPhone, the default-off **Proactive suggestions** switch belongs only in Settings. About me holds standing interests and what to watch. Advanced holds the review routine and Vault `p0.md` holds current focus. Show whether the latest digest sent an update, stayed quiet or could not deliver. For ordinary Background PI wakes, show whether outreach was sent, left quiet or held, with only a verified hold reason. Notes, tasks, configured X and reversible **Show me fewer like this** feedback also inform PI after wake admission. Report ran, skipped or failed.
+
+When a proactive message is saved to Chat and sent through APNs, show its complete persisted text in the notification body within APNs's 4,096-byte payload limit. Keep the notification title short and distinct; ordinary Chat reply notifications keep their existing preview policy.
+
+Choose a title that fits the message's subject. PI can supply it in the same `message_dan` turn; deterministic senders use their known event title or type. Older queued messages derive a title from their run or evidence category.
 
 ### Memory vs Vault Knowledge
 
 | Layer | Source and contract |
 | --- | --- |
 | **Session context** | Current conversation, active work and tool receipts. Use these first when they answer the request. |
+| **About me** | The owner-editable profile used by Chat, Voice, proactive reviews and Home. History can restore an earlier profile. |
 | **Personal Memory** | Durable owner facts, preferences, corrections and commitments in Azure SQL, with source attribution and history. A clear “remember this” in Chat or Voice writes here, not to the Vault. Confirm only after commit. Corrections update the same identity; forget resolves an exact memory before deletion. Do not infer sensitive facts or save credentials. |
 | **Vault Knowledge** | Authoritative Obsidian/GitHub notes, tasks, plans and research. Indices are retrieval aids. Retrieval from the Vault does not turn a note into a memory. Chat and Voice recall matching saved memory for the current request and look up Vault notes or past conversations when they carry the answer. |
 

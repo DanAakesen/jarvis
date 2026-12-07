@@ -5,6 +5,8 @@ import SwiftUI
 /// A failed refresh keeps the last snapshot on screen and says so.
 /// HIG: Disclosure controls, Segmented controls, Status, Loading. API: Picker, Button, accessibilityAddTraits.
 struct JarvisStatusArea: View {
+    private static let serviceHealthStripHeight: CGFloat = 10
+
     let client: JarvisStatusClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -23,25 +25,19 @@ struct JarvisStatusArea: View {
     }
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
-                    content
-                }
-                    .padding(.horizontal)
-                    .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+        JarvisScrollPageScaffold(
+            title: JarvisDestination.status.localizedTitle(language: language),
+            language: language,
+            scrollIdentifier: "status.scroll",
+            refresh: { await refresh(force: true) },
+            actions: {}
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                content
             }
-            .refreshable { await refresh(force: true) }
-            .accessibilityIdentifier("status.scroll")
+                .padding(.horizontal)
+                .jarvisPadding(.bottom, .large)
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(
-                title: JarvisDestination.status.localizedTitle(language: language),
-                language: language
-            )
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
         .task(id: reloadToken) { await refresh(force: reloadToken > 0) }
         .task { await keepClockFresh() }
     }
@@ -82,7 +78,7 @@ struct JarvisStatusArea: View {
     // MARK: Content
 
     @ViewBuilder private var content: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             overview
             if let snapshot = state.snapshot {
                 loaded(snapshot)
@@ -111,7 +107,7 @@ struct JarvisStatusArea: View {
                             Capsule().fill(tone.tint)
                         }
                     }
-                    .frame(height: 10)
+                    .frame(height: Self.serviceHealthStripHeight)
                     .accessibilityHidden(true)
                 }
             } else { Text("—").font(.title.bold()) }
@@ -137,13 +133,13 @@ struct JarvisStatusArea: View {
         let mirror = snapshot.vaultMirror ?? JarvisVaultMirror(state: .notSetUp, readReason: "status-missing")
         let issues = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) != nil }
         let otherChecks = entries.filter { JarvisStatusLogic.reportedIssue(for: $0, now: now) == nil }
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if state.isPartial, let failure = state.failure {
                 HStack {
                     JarvisInsightsBadge(
                         title: text(.statusPartial) + " · " + text(failure.localizationKey),
                         systemImage: "exclamationmark.arrow.circlepath",
-                        tint: JarvisDesignTokens.primaryAccent
+                        tint: JarvisPalette.shared.primaryColor
                     )
                     .accessibilityIdentifier("status.partial")
                     JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "status.partial.retry") {
@@ -182,20 +178,20 @@ struct JarvisStatusArea: View {
                     )
                 )
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityIdentifier("status.checked")
             }
             if stale {
                 JarvisInsightsBadge(
                     title: text(.statusStale),
                     systemImage: "clock.badge.exclamationmark",
-                    tint: JarvisDesignTokens.primaryAccent
+                    tint: JarvisPalette.shared.primaryColor
                 )
                 .accessibilityIdentifier("status.stale")
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 4)
+        .jarvisPadding(.horizontal, .xSmall)
     }
 
     // MARK: Rows
@@ -221,18 +217,18 @@ struct JarvisStatusArea: View {
                 if reason != nil, let checked {
                     Text(checked)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let evidence {
                     Text(text(.statusEvidence) + ": " + evidence)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Text(text(tone.localizationKey))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("status.reason.\(entry.id)")
             }
         }
@@ -273,49 +269,49 @@ struct JarvisStatusArea: View {
                     if line != summary {
                         Text(line)
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 if let outcome = mirror.outcome {
                     Text(text(.statusMirrorLastOutcome) + ": " + JarvisStatusLogic.readable(outcome))
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let reasons = mirror.guardReasons, !reasons.isEmpty {
                     Text(reasons.map(mirrorGuardReasonText).joined(separator: " "))
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let changedOnGitHub = mirror.changedOnGitHub {
                     Text(text(.statusMirrorChangedGitHub) + ": \(changedOnGitHub)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let changedOnObsidian = mirror.changedOnObsidian {
                     Text(text(.statusMirrorChangedObsidian) + ": \(changedOnObsidian)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deletedOnGitHub = mirror.deletedOnGitHub {
                     Text(text(.statusMirrorDeletedGitHub) + ": \(deletedOnGitHub)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deletedOnObsidian = mirror.deletedOnObsidian {
                     Text(text(.statusMirrorDeletedObsidian) + ": \(deletedOnObsidian)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deferredOnGitHub = mirror.deferredOnGitHub {
                     Text(text(.statusMirrorDeferredGitHub) + ": \(deferredOnGitHub)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let deferredOnObsidian = mirror.deferredOnObsidian {
                     Text(text(.statusMirrorDeferredObsidian) + ": \(deferredOnObsidian)")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let writeBack = mirror.writeBack {
                     Text(
@@ -323,7 +319,7 @@ struct JarvisStatusArea: View {
                             + (writeBack == "dry-run" ? text(.statusMirrorWriteBackDryRun) : text(.statusMirrorWriteBackOn))
                     )
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if let reason = mirror.reason {
                     Text(JarvisStatusLogic.readable(reason))
@@ -343,7 +339,7 @@ struct JarvisStatusArea: View {
                                     .monospacedDigit()
                                 Text(text(row.0))
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                                     .lineLimit(2)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -359,7 +355,7 @@ struct JarvisStatusArea: View {
                         ForEach(paths, id: \.self) { path in
                             Text(path)
                                 .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                                 .lineLimit(2)
                                 .truncationMode(.middle)
                         }
@@ -446,9 +442,9 @@ struct JarvisStatusArea: View {
             } detail: {
                 if let smoke {
                     ForEach(smoke.entries) { entry in
-                        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                             Text(JarvisStatusLogic.readable(entry.id) + " · " + text(entry.status.localizationKey))
-                            if let reason = entry.reason { Text(JarvisStatusLogic.readable(reason)).foregroundStyle(.secondary) }
+                            if let reason = entry.reason { Text(JarvisStatusLogic.readable(reason)).foregroundStyle(JarvisTextTone.secondary.style) }
                         }.font(.subheadline)
                     }
                 }
@@ -460,8 +456,8 @@ struct JarvisStatusArea: View {
 private extension JarvisStatusValue {
     var tint: Color {
         switch self {
-        case .ok: JarvisDesignTokens.secondaryAccent
-        case .degraded: JarvisDesignTokens.primaryAccent
+        case .ok: JarvisPalette.shared.secondaryColor
+        case .degraded: JarvisPalette.shared.primaryColor
         case .down: .red
         case .unknown: .secondary
         }
@@ -470,6 +466,7 @@ private extension JarvisStatusValue {
 
 /// One expandable row. The whole header is the button; the sentence under it appears when it is open.
 private struct JarvisStatusRow<Detail: View>: View {
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     let tone: JarvisStatusValue
@@ -495,14 +492,14 @@ private struct JarvisStatusRow<Detail: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onToggle) {
-                HStack(spacing: JarvisDesignTokens.rowSpacing) {
+                JarvisThemeHStack(spacing: .medium) {
                     Image(systemName: symbol)
                         .foregroundStyle(tint)
-                        .frame(width: 24)
+                        .frame(width: theme.spacing.xLarge)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                        Text(title).font(.body).foregroundStyle(.primary).lineLimit(2)
-                        if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                    JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                        Text(title).font(.body).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2)
+                        if let subtitle { Text(subtitle).font(.caption).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(2) }
                         if dynamicTypeSize.isAccessibilitySize {
                             Text(toneTitle).font(.caption.weight(.semibold)).foregroundStyle(tint)
                         }
@@ -516,13 +513,13 @@ private struct JarvisStatusRow<Detail: View>: View {
                             .fixedSize()
                             .layoutPriority(1)
                     }
-                    Image(systemName: "chevron.down")
+                    JarvisIcon(.chevronDown)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .rotationEffect(.degrees(isExpanded ? 0 : -90))
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -534,8 +531,8 @@ private struct JarvisStatusRow<Detail: View>: View {
             .accessibilityIdentifier(identifier)
             if isExpanded {
                 detail()
-                    .padding(.leading, 34)
-                    .padding(.bottom, 10)
+                    .padding(.leading, theme.spacing.xLarge + theme.spacing.listRowVertical)
+                    .jarvisPadding(.bottom, .listRowVertical)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

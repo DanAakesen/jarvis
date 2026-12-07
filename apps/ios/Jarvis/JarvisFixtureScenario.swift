@@ -124,10 +124,11 @@ enum JarvisFixtureScenario {
               "appearance": {"theme": "system"},
               "personality": {"tone": "british_butler", "responseStyle": "balanced", "customInstructions": "", "modeInstructions": {"present": "Synthetic present instruction", "away": "Synthetic away instruction", "on_the_move": "Synthetic move instruction"}},
               "homeBrief": {"instruction": "Synthetic grounded Home brief instruction", "maxVisibleLines": 3},
-              "identity": {"description": "Synthetic assistant identity"},
+              "identity": {"description": "Synthetic assistant Soul"},
+              "aboutMe": {"text": "Synthetic About me"},
               "presentation": {"showWork": true},
               "xWatchlist": {"watches": [
-                {"id": "sample-person", "handle": "fixture_lab", "interest": "Battery recall notices", "delivery": "push", "enabled": true},
+                {"id": "sample-person", "handle": "fixture_lab", "interest": "Battery recall notices for home storage systems, including newly affected models and replacement instructions.\n\nAlso watch for firmware updates that resolve charging faults or change maintenance requirements.", "delivery": "push", "enabled": true},
                 {"id": "sample-topic", "handle": null, "interest": "Local rail service closures", "delivery": "inbox", "enabled": false}
               ]},
               "voice": {"minimizeWindowsOnVoiceStart": false},

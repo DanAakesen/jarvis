@@ -1,14 +1,16 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
-import { registerProactiveRoutes } from '../routes.js';
+import { registerProactiveRoutes, type ProactiveRouteOptions } from '../routes.js';
 import { createMemoryProactiveStore } from '../store.js';
 import { createMemoryOutreachStore } from './outreach-store.js';
+import { createEventPath } from './wiring.js';
+import type { PiSituationService } from '../../pi/situation.js';
 
 const OWNER = '11111111-1111-4111-8111-111111111111';
 const NOW = new Date('2026-11-15T02:00:00.000Z');
 
-async function build(caller: string | null = OWNER) {
+async function build(caller: string | null = OWNER, xStatus?: ProactiveRouteOptions['xStatus']) {
   const app = Fastify();
   app.decorateRequest('principal', null);
   app.addHook('onRequest', async (request) => {
@@ -19,6 +21,7 @@ async function build(caller: string | null = OWNER) {
   registerProactiveRoutes(app as never, {
     store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
     databaseAvailable: false, registerItemDetail: true, now: () => NOW, outreach,
+    ...(xStatus ? { xStatus } : {}),
   });
   await app.ready();
   const item = await store.items.upsertFinding({
@@ -31,6 +34,29 @@ async function build(caller: string | null = OWNER) {
   }, NOW);
   return { app, store, outreach, item, record };
 }
+
+it('can start and run the brain when follow-up reconciliation temporarily fails', async () => {
+  const start = vi.fn(async () => {});
+  const tick = vi.fn(async () => {});
+  const synchronizeFollowUps = vi.fn()
+    .mockRejectedValueOnce(new Error('Temporary source failure'))
+    .mockResolvedValueOnce({ changed: true });
+  const wake = vi.fn();
+  const events = createEventPath({
+    enabled: false, ownerObjectId: OWNER, store: createMemoryProactiveStore(OWNER), sources: [], now: () => NOW,
+    brain: () => ({ start, tick, wake }),
+    situation: { attachEvents: vi.fn(), synchronizeFollowUps } as unknown as PiSituationService,
+  })!;
+  try {
+    await events.start();
+    expect(start).toHaveBeenCalledOnce();
+    await events.tick(new AbortController().signal);
+    await events.tick(new AbortController().signal);
+    expect(tick).toHaveBeenCalledTimes(2);
+    expect(synchronizeFollowUps).toHaveBeenCalledTimes(2);
+    expect(wake).toHaveBeenCalledOnce();
+  } finally { await events.stop(); }
+});
 
 describe('finding dismissal', () => {
   it('archives the selected item by ID and filters history before applying the page limit', async () => {
@@ -49,6 +75,27 @@ describe('finding dismissal', () => {
       expect(open.json().items).not.toContainEqual(expect.objectContaining({ id: item.id }));
       const earlier = await app.inject({ method: 'GET', url: '/proactive/items?state=earlier&limit=1' });
       expect(earlier.json().items).toMatchObject([{ id: item.id, state: 'dismissed' }]);
+    } finally { await app.close(); }
+  });
+});
+
+describe('X source status', () => {
+  it('uses the live stream status and honours the source switch', async () => {
+    type Status = ReturnType<NonNullable<ProactiveRouteOptions['xStatus']>>;
+    let live: Status = { state: 'ok', reason: null, observedAt: NOW.toISOString() };
+    const { app, store } = await build(OWNER, () => live);
+    await store.settings.patch({ sources: { x: true } });
+    async function readX() {
+      const result = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(result.statusCode).toBe(200);
+      return result.json().sources.find((entry: { id: string }) => entry.id === 'x');
+    }
+    try {
+      expect(await readX()).toMatchObject({ ...live, enabled: true });
+      live = { ...live, state: 'unavailable', reason: 'rate_limited' };
+      expect(await readX()).toMatchObject({ ...live, enabled: true });
+      await store.settings.patch({ sources: { x: false } });
+      expect(await readX()).toMatchObject({ enabled: false, state: 'disabled', reason: null });
     } finally { await app.close(); }
   });
 });
@@ -116,7 +163,7 @@ describe('proactive PI policy', () => {
     try {
       const url = '/proactive/settings';
       const initial = (await app.inject({ method: 'GET', url })).json();
-      expect(initial.brainInstructions).toContain('my preferences and current priorities');
+      expect(initial.brainInstructions).toContain('About me profile and priorities');
       const brainInstructions = 'Read my upcoming appointments.\nNotify me about new clashes.';
       const save = (payload: Record<string, unknown>) => app.inject({ method: 'PATCH', url, payload });
       expect((await save({ brainInstructions })).statusCode).toBe(400);
@@ -186,6 +233,27 @@ describe('scheduler event tick', () => {
     await scheduler.tick();
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
     expect(onTick).toHaveBeenCalledTimes(1);
+    await scheduler.stop();
+  });
+
+  it('leaves a temporarily spaced 07:00 slot unclaimed so the normal scheduler tick can recover it', async () => {
+    const store = createMemoryProactiveStore(OWNER);
+    let defer = true;
+    const run = vi.fn(async () => undefined);
+    const scheduler = createProactiveScheduler({
+      store,
+      now: () => new Date('2026-11-15T06:00:30.000Z'),
+      deferSlot: async (slot) => { expect(slot).toBe('2026-11-15T07:00'); return defer; },
+      run,
+    });
+    await scheduler.tick();
+    expect(await store.runs.latest()).toBeNull();
+    expect(run).not.toHaveBeenCalled();
+
+    defer = false;
+    await scheduler.tick();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(await store.runs.latest()).toMatchObject({ slot: '2026-11-15T07:00', status: 'running' });
     await scheduler.stop();
   });
 

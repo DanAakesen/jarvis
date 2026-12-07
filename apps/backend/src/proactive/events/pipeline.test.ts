@@ -282,10 +282,10 @@ describe('switch', () => {
     outboxWake!();
     expect(wake).toHaveBeenCalledTimes(1);
     await path.start();
-    expect(synchronize).toHaveBeenCalledTimes(1);
+    expect(synchronize).not.toHaveBeenCalled();
     expect(start).toHaveBeenCalledTimes(1);
     await path.tick(new AbortController().signal);
-    expect(synchronize).toHaveBeenCalledTimes(2);
+    expect(synchronize).toHaveBeenCalledTimes(1);
     await path.stop();
   });
 });

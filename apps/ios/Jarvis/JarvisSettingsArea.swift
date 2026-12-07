@@ -2,6 +2,11 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
+enum JarvisSettingsMetrics {
+    static let rowMinimumHeight: CGFloat = 52
+    static let iconSize: CGFloat = 18
+}
+
 extension JarvisSettingsResponse {
     var materialSettings: JarvisMaterialSettings {
         var values: [String: Int] = [:]
@@ -15,7 +20,7 @@ extension JarvisSettingsResponse {
     }
 
     @MainActor
-    func applyNativePalette() {
+    func applyNativePalette(profileChanged: Bool) {
         guard case .object? = settings["appearance"] else { return }
         let primary = string(area: "appearance", key: "accent") ?? JarvisPalette.defaultPrimaryHex
         let secondary = string(area: "appearance", key: "accent-secondary") ?? JarvisPalette.defaultSecondaryHex
@@ -26,7 +31,7 @@ extension JarvisSettingsResponse {
         let palette = JarvisPalette.shared
         let previous = (palette.primaryHex, palette.secondaryHex)
         palette.set(primaryHex: primary, secondaryHex: secondary)
-        guard previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
+        guard profileChanged || previous != (palette.primaryHex, palette.secondaryHex) || previousMaterial != material.current else { return }
         WidgetCenter.shared.reloadAllTimelines()
         JarvisWatchBridge.shared.syncPalette()
     }
@@ -92,6 +97,7 @@ private struct JarvisSettingsGroup: Identifiable {
 
 struct JarvisSettingsArea: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     @AppStorage(JarvisOpening.enabledKey) private var openingEnabled = true
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var backgroundMotion = true
 
@@ -122,15 +128,15 @@ struct JarvisSettingsArea: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            settingsList
-            .jarvisSwipeBack()
-            .jarvisPageHeader { header }
-            .environment(\.locale, language.locale)
-            .tint(JarvisDesignTokens.settingsAccent)
-            .jarvisPageFooter {
-                bottomBar
-            }
-            .jarvisPageBackground()
+            JarvisPageChromeScaffold(
+                hidesNavigationBar: false,
+                header: { header },
+                content: { settingsList.jarvisSwipeBack() },
+                decorate: { page in
+                    page.environment(\.locale, language.locale).tint(JarvisPalette.shared.primaryColor)
+                },
+                footer: { bottomBar }
+            )
             .task {
                 if response == nil { await reload() }
                 #if DEBUG
@@ -194,8 +200,8 @@ struct JarvisSettingsArea: View {
                                    items: sectionItems, selection: $selectedSection)
             }
         }
-        .padding(.horizontal, JarvisPageHeaderMetrics.inset)
-        .padding(.bottom, JarvisPageHeaderMetrics.actionSpacing)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.bottom, .small)
     }
 
     private var visibleSections: [JarvisSettingsSection] {
@@ -235,7 +241,7 @@ struct JarvisSettingsArea: View {
         JarvisList {
             if let error = loadError {
                 Text(message(for: error))
-                    .foregroundStyle(error == .offline ? Color.secondary : Color.red)
+                    .foregroundStyle(error == .offline ? Color.secondary : JarvisStatusRole.failure.color)
                     .listRowBackground(Color.clear)
                 JarvisLabelledButton(title: copy(.retry), isDisabled: loading) {
                     Task { await reload(force: true) }
@@ -264,10 +270,10 @@ struct JarvisSettingsArea: View {
                                 }
                                 .accessibilityIdentifier("settings.row.\(row.id)")
                                 .listRowInsets(EdgeInsets(
-                                    top: JarvisPageHeaderMetrics.rowVerticalInset,
-                                    leading: JarvisPageHeaderMetrics.rowInset,
-                                    bottom: JarvisPageHeaderMetrics.rowVerticalInset,
-                                    trailing: JarvisPageHeaderMetrics.rowInset
+                                    top: JarvisSwiftUITheme.baseline.spacing.listRowVertical,
+                                    leading: JarvisSwiftUITheme.baseline.spacing.large,
+                                    bottom: JarvisSwiftUITheme.baseline.spacing.listRowVertical,
+                                    trailing: JarvisSwiftUITheme.baseline.spacing.large
                                 ))
                             }
                         } header: {
@@ -279,7 +285,7 @@ struct JarvisSettingsArea: View {
                 if section == .general && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section {
                         Toggle(copy(.openingScreen), isOn: appearanceToggle("opening-screen", current: openingEnabled))
-                            .tint(JarvisDesignTokens.primaryAccent)
+                            .tint(JarvisPalette.shared.primaryColor)
                             .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.openingScreen")
                     } footer: {
@@ -288,7 +294,7 @@ struct JarvisSettingsArea: View {
                     .textCase(nil)
                     Section {
                         Toggle(copy(.backgroundMotion), isOn: appearanceToggle("background-motion", current: backgroundMotion))
-                            .tint(JarvisDesignTokens.primaryAccent)
+                            .tint(JarvisPalette.shared.primaryColor)
                             .disabled(readOnly || client == nil)
                             .accessibilityIdentifier("settings.backgroundMotion")
                     } footer: {
@@ -305,12 +311,12 @@ struct JarvisSettingsArea: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .contentMargins(.top, 0, for: .scrollContent)
-        .listSectionSpacing(JarvisPageHeaderMetrics.spacing)
+        .listSectionSpacing(JarvisSwiftUITheme.baseline.spacing.medium)
         .id(selectedSection)
         .overlay {
             if !hasVisibleContent {
                 Text(copy(search.isEmpty ? .noItems : .noResults))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }
@@ -321,7 +327,7 @@ struct JarvisSettingsArea: View {
     private var accountActions: some View {
         if let signOutError {
             Text(signOutError)
-                .foregroundStyle(.red)
+                .foregroundStyle(JarvisStatusRole.failure.color)
         }
         if visibleAccountActions.contains("signOut") {
             Button {
@@ -331,7 +337,7 @@ struct JarvisSettingsArea: View {
             }
             .disabled(signingOut || client == nil)
             .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.destructive.color)
             .accessibilityIdentifier("settings.signOut")
         }
         if visibleAccountActions.contains("signOutAll") {
@@ -342,15 +348,15 @@ struct JarvisSettingsArea: View {
             }
             .disabled(signingOut || client == nil)
             .accessibilityHint(client == nil ? copy(.unavailable) : "")
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.destructive.color)
             .accessibilityIdentifier("settings.signOutAll")
         }
     }
 
     private var bottomBar: some View {
-        VStack(spacing: JarvisPageHeaderMetrics.actionSpacing) {
+        JarvisThemeVStack(spacing: .small) {
             sectionPicker
-            HStack(spacing: JarvisDesignTokens.settingsSectionSpacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 JarvisSearchField(
                     placeholder: copy(.search), text: $search,
                     identifier: "settings.search", clearTitle: copy(.cancel)
@@ -362,9 +368,9 @@ struct JarvisSettingsArea: View {
                 ) { path.append(.newDeployment) }
                 .accessibilityHint(client == nil ? copy(.unavailable) : (readOnly ? copy(.readOnly) : ""))
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.inset)
+            .jarvisPadding(.horizontal, .large)
         }
-        .padding(.vertical, JarvisPageHeaderMetrics.actionSpacing)
+        .jarvisPadding(.vertical, .small)
     }
 
     private func appearanceToggle(_ key: String, current: Bool) -> Binding<Bool> {
@@ -491,13 +497,13 @@ struct JarvisSettingsArea: View {
     private func rowContent(_ row: JarvisSettingsRow) -> some View {
         let stacksValue = dynamicTypeSize.isAccessibilitySize || row.disabledHint != nil
         let layout = stacksValue
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing))
-            : AnyLayout(HStackLayout(spacing: JarvisDesignTokens.settingsSectionSpacing))
-        HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisSwiftUITheme.baseline.spacing.xSmall))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.medium))
+        JarvisThemeHStack(spacing: .medium) {
             Image(systemName: symbol(for: row.id))
-                .font(.system(size: JarvisDesignTokens.settingsIconSize))
-                .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisDesignTokens.primaryAccent)
-                .frame(width: JarvisDesignTokens.settingsIconSize)
+                .font(.system(size: JarvisSettingsMetrics.iconSize))
+                .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisPalette.shared.primaryColor)
+                .frame(width: JarvisSettingsMetrics.iconSize)
                 .accessibilityHidden(true)
             layout {
                 Text(copy(row.title))
@@ -505,11 +511,11 @@ struct JarvisSettingsArea: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(1)
                 if !stacksValue {
-                    Spacer(minLength: JarvisDesignTokens.settingsSectionSpacing)
+                    Spacer(minLength: theme.spacing.medium)
                 }
                 if let value = row.value, !value.isEmpty {
                     Text(value)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .lineLimit(stacksValue ? nil : 1)
                         .truncationMode(.middle)
                 } else if response == nil && loading && ["appearance", "voice", "research", "jarvis", "decisions", "credentials"].contains(row.id) {
@@ -517,7 +523,7 @@ struct JarvisSettingsArea: View {
                 }
             }
         }
-        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight - JarvisPageHeaderMetrics.rowVerticalInset * 2)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget - JarvisSwiftUITheme.baseline.spacing.listRowVertical * 2)
         .contentShape(Rectangle())
     }
 

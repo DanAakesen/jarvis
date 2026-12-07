@@ -46,6 +46,7 @@ export interface ProactiveRouteOptions {
   /** PI background switch, queue/slot and situational-state status. */
   background?: BrainControl;
   locationStatus?: () => Promise<Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>>;
+  xStatus?: () => Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>;
 }
 
 function validUrl(value: unknown): value is string {
@@ -208,13 +209,15 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         options.locationStatus?.() ?? Promise.resolve(null),
       ]);
       const byId = new Map(storedStatuses.map((entry) => [entry.id, entry]));
+      const liveX = options.xStatus?.();
       const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
       const sources: SourceStatus[] = sourceIds.map((id) => {
         const status = byId.get(id);
         const enabled = settings.sources[id];
+        const live = id === 'location' ? liveLocation : id === 'x' ? liveX : undefined;
         const unavailableReason = id === 'x' ? 'no_provider' : !options.databaseAvailable ? 'not_connected' : null;
         const observedMs = status?.observedAt ? Date.parse(status.observedAt) : Number.NaN;
-        const current = id === 'location' && liveLocation ? liveLocation : status;
+        const current = live ?? status;
         const currentObservedMs = current?.observedAt ? Date.parse(current.observedAt) : observedMs;
         const stale = id === 'location' && Number.isFinite(currentObservedMs) &&
           now.getTime() - currentObservedMs > LOCATION_FRESHNESS_MS;
@@ -224,7 +227,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           enabled,
           state: !enabled ? 'disabled' : stale ? 'stale'
             : current?.state ?? (!options.databaseAvailable ? 'unavailable' : id === 'x' ? 'unavailable' : 'not_run'),
-          reason: !enabled ? null : stale ? 'location_observation_stale' : current?.reason ?? unavailableReason,
+          reason: !enabled ? null : stale ? 'location_observation_stale' : live ? live.reason : status?.reason ?? unavailableReason,
           observedAt: current?.observedAt ?? null,
         };
       });

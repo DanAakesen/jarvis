@@ -2,6 +2,7 @@ import JarvisCore
 import SwiftUI
 
 struct JarvisDeploymentsSettingsView: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let readOnly: Bool
@@ -21,19 +22,19 @@ struct JarvisDeploymentsSettingsView: View {
     var body: some View {
         JarvisList {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if let notice {
-                Text(notice).foregroundStyle(.secondary)
+                Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if loading && catalogue == nil {
                 JarvisLoadingView(title: copy(.loading))
             } else if let catalogue {
                 if catalogue.deployments.isEmpty {
-                    Text(copy(.noItems)).foregroundStyle(.secondary)
+                    Text(copy(.noItems)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 ForEach(catalogue.deployments) { deployment in
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.settingsSectionSpacing / 2) {
+                    VStack(alignment: .leading, spacing: theme.spacing.medium / 2) {
                         HStack {
                             Text(deployment.name)
                                 .font(.body.weight(.medium))
@@ -51,17 +52,17 @@ struct JarvisDeploymentsSettingsView: View {
                         }
                         Text("\(deployment.model) · \(deployment.version) · \(deployment.sku)")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         Text("\(copy(.deploymentCapacity)): \(deployment.capacity)")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         if !deployment.capabilities.isEmpty {
                             Text(deployment.capabilities.joined(separator: " · "))
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
-                    .frame(minHeight: JarvisDesignTokens.settingsRowMinimumHeight)
+                    .frame(minHeight: JarvisSettingsMetrics.rowMinimumHeight)
                 }
                 if error != nil {
                     JarvisLabelledButton(
@@ -179,10 +180,10 @@ struct JarvisNewDeploymentView: View {
     var body: some View {
         JarvisForm {
             if let error {
-                Text(error).foregroundStyle(.red)
+                Text(error).foregroundStyle(JarvisStatusRole.failure.color)
             }
             if let notice {
-                Text(notice).foregroundStyle(.secondary)
+                Text(notice).foregroundStyle(JarvisTextTone.secondary.style)
             }
             JarvisSettingsTextField(title: copy(.deploymentModel), text: $model,
                                     identifier: "settings.deployment.model")

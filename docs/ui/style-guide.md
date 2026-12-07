@@ -15,7 +15,7 @@ Evidence labels: **Token** = a value read from code, with its file. **Decision**
 - **Glass defaults to a neutral tint.** On iPhone, Appearance sets the page, cards, controls, selection and input colors. Individual cards inherit the shared card color until overridden. Keep the orb visible through the material and use the solid fallback with Reduce Transparency.
 - **Show real state.** Every state is honest: working, empty, failed, offline. No invented numbers.
 - **Motion has a job.** It shows what Jarvis is doing, and it stops when nobody is watching.
-- On Proactive, put **My preferences** first for standing interests. Keep the short **Advanced: review routine** collapsed.
+- Keep standing interests in **About me** and keep the **Advanced: review routine** collapsed on Proactive.
 - **One source per look.** Change a shared token or component, never a screen.
 
 Windows uses charcoal chrome and restrained blue-grey glass. The widget and desktop share a gradient derived from the selected page colour and gradient setting. The open widget and desktop paint the same opaque backdrop so wallpaper cannot shift their colours. The collapsed widget keeps its translucency. Solid mode uses the page colour on both surfaces. Windows shared buttons, pills, fields, dropdowns and search docks use `apps/windows/src/ui/Controls.tsx` and `controls.css`. Base material tokens are local to `apps/windows/src/styles.css` and `src/chat/chat.css`. The web/iOS values below remain their platform references.
@@ -67,6 +67,8 @@ Semantic colours (**Token**, `styles.css`):
 
 **Native material ownership.** Settings → General → Appearance has one Gradient, Frost and Glass slider for all app-owned iPhone and Watch surfaces. Use the shared card and control components, backed by `JarvisMaterialSurface` and `JarvisMaterialSettings`. Card glow sets the upper-left highlight for every dashboard card, including Sleep. It follows Primary by default, or Secondary or a custom colour. A role can override its base tint. The renderer alone sets wash strength, backdrop frosting and lens strength. Reduce Transparency uses a solid surface. System-owned menus, keyboard and widget chrome follow the OS. Home Screen widgets use the shared WidgetKit surface. Start with the readings, tasks or current status. Keep the widget name in the picker and let charts and rows use the available height. Use the full widget area for content and omit refresh timestamps on iPhone and Watch. Line up labels and values across rows, and keep list dividers next to the rows they separate.
 
+Use the JarvisCore stack and padding components for shared spacing on iPhone, Watch, widgets and Live Activities. Widget layouts and independent Dynamic Island regions that read theme values load the saved Appearance profile at their roots.
+
 - **Decision (owner-approved Notes direction, 15 Nov):** every action button is **neutral dark smoked
   glass**. No yellow, orange or gold fill, no warm gradient. Primary labels (Save, Done, Retry) are **amber text**;
   secondary labels are neutral; disabled labels are muted. Orange survives only on task rings, with a label.
@@ -90,7 +92,8 @@ Semantic colours (**Token**, `styles.css`):
 - **Decision:** page titles are bold, left-aligned, about 32pt on iOS (`JarvisPageScaffold`). White text, no gradient text.
 - **Token:** spacing 4, 8, 12, 16, 24, 32, 48px (`--space-1` to `--space-7`); a compact density multiplies by 0.8.
 - **Token:** radii `--radius-control` 10px, `--radius-panel` 18px, `--radius-window` 24px, `--radius-pill` 999px (pills only
-  for noninteractive status). iOS: `surfaceCornerRadius` 16, `surfaceRadius` 24.
+  for noninteractive status). iOS starts at 16 pt for cards and 24 pt for surfaces. Appearance scales those roles
+  together, including the composer rim, joined row corners, photo masks, and the Voice panel overlay.
 - **Token:** control height 44px (`--control-size`), 36px inside a bar (`--control-size-inset`), pill 28px. Compact 36px
   only for fine pointers; restore 44px on touch.
 - Breakpoints: phone ≤700px, tablet >700–900px, desktop >900px, wide ≥1200px.
@@ -236,13 +239,16 @@ node positions, not a screenshot.
 - **Rules:** every transition survives interruption and repeated input without jumps or queued animation. Essential content
   works if animation never runs. Honour reduced motion. Stop nonessential motion off-screen or when hidden.
 - Composer rim (**Token**, `JarvisRim`): one lap of light every 16s idle, 8s typing, 5s listening, 4s thinking; 15 fps.
+  The Chat and Home composer and user message bubbles pair one accent perimeter with a tinted material fill at the same resolved corner radius.
 
 ## 7. Components and patterns worth copying
 
 - **Controls:** glass icon button (44pt, stone icon), labelled button (text, optional icon, no large fill), menu button,
   sheet confirm (check) and sheet close (X). Busy buttons keep their width, show a loader and stay disabled.
 - **Swipe rows:** use `jarvisSwipeRow` across iPhone pages. Each revealed action has a round glass icon and a separate
-  caption inside one touch target. Red identifies destructive icons. A swipe reveals actions and a tap executes one.
+  caption inside one touch target. The revealed area shows the page background across the full row height, including the
+  space above and below the buttons. The row outline ends at the edge of the revealed actions. Red identifies destructive
+  icons. A swipe reveals actions and a tap executes one.
 - **Page scaffold:** transparent top bar, bold left-aligned title, trailing glass actions level with it, then content.
   One headline per block.
 - **Opening screen:** on a cold start, keep the navy background dark in either appearance. Centre the orb and the white

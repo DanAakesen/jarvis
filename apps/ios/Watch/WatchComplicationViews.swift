@@ -51,7 +51,7 @@ struct WatchMacroBar: View {
                                 RoundedRectangle(cornerRadius: 1)
                                     .fill(.white.opacity(0.18))
                                     .overlay(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 1).fill(WatchStyle.accent)
+                                        RoundedRectangle(cornerRadius: 1).fill(JarvisPalette.shared.primaryDarkColor)
                                             .frame(width: width * CGFloat(fill))
                                     }
                                     .frame(width: width)
@@ -59,14 +59,14 @@ struct WatchMacroBar: View {
                         }
                     }.frame(height: compact ? 9 : 13)
                 } else {
-                    Text("No goal").font(.caption2).foregroundStyle(.secondary)
+                    Text("No goal").font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                     Spacer(minLength: 0)
                 }
                 Text("\(partial ? "≥" : "")\((partial ? floor(consumed) : consumed).formatted(.number.precision(.fractionLength(0))))g")
                     .font(.system(size: compact ? 10 : 12, weight: .medium, design: .rounded))
                     .lineLimit(1).minimumScaleFactor(0.7)
             } else {
-                Text("—").foregroundStyle(.secondary)
+                Text("—").foregroundStyle(JarvisTextTone.secondary.style)
                 Spacer(minLength: 0)
             }
         }
@@ -86,7 +86,7 @@ struct WatchBriefText: View {
         result.foregroundColor = .white
         for term in highlightedTerms where !term.isEmpty {
             if let range = result.range(of: term, options: [.caseInsensitive]) {
-                result[range].foregroundColor = WatchStyle.accent
+                result[range].foregroundColor = JarvisPalette.shared.primaryDarkColor
             }
         }
         return result
@@ -104,8 +104,8 @@ struct WatchTaskPreviewRows: View {
         VStack(alignment: .leading, spacing: compact ? 5 : 8) {
             ForEach(Array(titles.enumerated()), id: \.offset) { _, title in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: "square").font(.system(size: compact ? 10 : 12, weight: .medium))
-                        .foregroundStyle(WatchStyle.accent).accessibilityHidden(true)
+                    JarvisIcon(.square).font(.system(size: compact ? 10 : 12, weight: .medium))
+                        .foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
                     Text(title).font(.system(size: compact ? 12 : 14, weight: .medium, design: .rounded))
                         .foregroundStyle(.white).lineLimit(compact ? 1 : 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -125,7 +125,7 @@ struct WatchBodyFatChart: View {
     private var upper: Double { min(100, max(lower + 5, ceil(((values.max() ?? 0) + 1) / 5) * 5)) }
     var body: some View {
         VStack(spacing: 3) {
-            HStack(spacing: 4) {
+            JarvisThemeHStack(spacing: .xSmall) {
                 VStack(alignment: .trailing, spacing: 0) {
                     Text(percent(upper))
                     Spacer(minLength: 0)
@@ -134,8 +134,8 @@ struct WatchBodyFatChart: View {
                         Spacer(minLength: 0)
                     }
                     Text(percent(lower))
-                }.font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
-                Canvas { [accent = WatchStyle.accent] context, size in
+                }.font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(JarvisTextTone.secondary.style)
+                Canvas { [accent = JarvisPalette.shared.primaryDarkColor] context, size in
                     let inset: CGFloat = 3
                     let width = max(0, size.width - 2 * inset)
                     let height = max(0, size.height - 2 * inset)
@@ -181,7 +181,7 @@ struct WatchBodyFatChart: View {
                     Text(first, format: .dateTime.month(.abbreviated).day())
                     Spacer()
                     if first != last { Text(last, format: .dateTime.month(.abbreviated).day()) }
-                }.font(compact ? .system(size: 9, weight: .medium, design: .rounded) : .caption2).foregroundStyle(.secondary)
+                }.font(compact ? .system(size: 9, weight: .medium, design: .rounded) : .caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }.accessibilityHidden(true)
     }
@@ -217,7 +217,7 @@ struct WatchComplicationUnavailable: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.system(.caption, design: .rounded, weight: .semibold))
-            Text(message).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(message).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style).fixedSize(horizontal: false, vertical: true)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 }
@@ -234,7 +234,7 @@ struct WatchNutritionComplicationView: View {
                 WatchMacroBar(label: "PROT", consumed: nutrition.proteinGrams, goal: nutrition.proteinGoalGrams, compact: true,
                               partial: WatchDashboardFormatting.isPartialNutrient("PROT", in: nutrition.partialNutrients))
                 if !nutrition.partialNutrients.isEmpty {
-                    Text("* Lower-bound intake").font(.system(size: 9)).foregroundStyle(.secondary)
+                    Text("* Lower-bound intake").font(.system(size: 9)).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         } else {
@@ -253,7 +253,7 @@ struct WatchProteinLeftComplicationView: View {
             if let remaining, remaining.fraction > 0 {
                 Circle().inset(by: 1.5)
                     .trim(from: 0, to: CGFloat(remaining.fraction))
-                    .stroke(WatchStyle.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .stroke(JarvisPalette.shared.primaryDarkColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .widgetAccentable()
             }
@@ -344,7 +344,7 @@ struct WatchHealthView: View {
     }
     private func number(_ value: Int?) -> String { value.map { $0.formatted() } ?? "—" }
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
             Text(number(health?.steps))
                 .font(.system(size: 34, weight: .bold, design: .rounded))
                 .minimumScaleFactor(0.75).lineLimit(1)
@@ -363,7 +363,7 @@ struct WatchStepsChart: View {
     var values: [Int]
     var goal: Int? = nil
     var body: some View {
-        Canvas { [accent = WatchStyle.accent, goalColor = WatchStyle.secondaryAccent] context, size in
+        Canvas { [accent = JarvisPalette.shared.primaryDarkColor, goalColor = JarvisPalette.shared.secondaryDarkColor] context, size in
             let plot = WatchStepsPlot(values: values, goal: goal)
             let inset: CGFloat = 1
             let width = max(0, size.width - 2 * inset)

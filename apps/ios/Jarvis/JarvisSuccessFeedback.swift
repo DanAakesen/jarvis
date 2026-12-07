@@ -1,5 +1,11 @@
+import JarvisCore
 import SwiftUI
 import UIKit
+
+private enum JarvisSuccessFeedbackMetrics {
+    static let contentInset: CGFloat = 20
+    static let openedFeedbackMilliseconds: Int64 = 1_600
+}
 
 /// A confirmed write, never a pending or uncertain outcome.
 struct JarvisSuccessConfirmation: Equatable {
@@ -17,26 +23,26 @@ private struct JarvisSuccessFeedbackModifier: ViewModifier {
                 if let confirmation {
                     Label(confirmation.message, systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, JarvisDesignTokens.contentInset)
-                        .padding(.vertical, JarvisDesignTokens.listRowVerticalInset)
-                        .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceCornerRadius)
-                        .padding(.horizontal, JarvisDesignTokens.contentInset)
-                        .padding(.top, JarvisDesignTokens.compactSpacing)
+                        .foregroundStyle(JarvisTextTone.primary.style)
+                        .padding(.horizontal, JarvisSuccessFeedbackMetrics.contentInset)
+                        .jarvisPadding(.vertical, .medium)
+                        .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.card)
+                        .padding(.horizontal, JarvisSuccessFeedbackMetrics.contentInset)
+                        .jarvisPadding(.top, .xSmall)
                         .accessibilityElement(children: .combine)
                         .accessibilityIdentifier("action.success")
                         .allowsHitTesting(false)
                         .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.filterAnimationDuration), value: confirmation?.id)
-            .sensoryFeedback(.success, trigger: confirmation?.id) { _, new in new != nil }
+            .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisThemeSpec.baseline.motion.short), value: confirmation?.id)
+            .jarvisHaptics(.success, trigger: confirmation?.id) { _, new in new != nil }
             .onDisappear { confirmation = nil }
             .task(id: confirmation?.id) {
                 guard let current = confirmation else { return }
                 UIAccessibility.post(notification: .announcement, argument: current.message)
                 do {
-                    try await Task.sleep(for: .milliseconds(JarvisDesignTokens.openedFeedbackMilliseconds))
+                    try await Task.sleep(for: .milliseconds(JarvisSuccessFeedbackMetrics.openedFeedbackMilliseconds))
                 } catch { return }
                 guard !Task.isCancelled, confirmation?.id == current.id else { return }
                 confirmation = nil

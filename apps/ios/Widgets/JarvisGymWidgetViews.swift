@@ -17,9 +17,9 @@ struct JarvisGymStepsWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Image(systemName: "figure.walk").foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .xSmall) {
+                    JarvisIcon(.figureWalk).foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
                     Text(JarvisWidgetFormat.count(data.stepsToday, language: language))
                         .font(.title.weight(.bold))
                         .lineLimit(1)
@@ -48,8 +48,8 @@ struct JarvisGymWorkoutsWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
-            VStack(alignment: .leading, spacing: 4) {
-                VStack(alignment: .leading, spacing: 2) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                     Text("\(data.workoutsDone)/\(data.workoutsTarget)")
                         .font(.largeTitle.weight(.bold))
                         .lineLimit(1)
@@ -78,7 +78,7 @@ struct JarvisGymMediumWidgetView: View {
         let activity = entry.rollingActivity
         let steps = activity?.dailySteps ?? []
         let today = steps.last ?? nil
-        VStack(alignment: .leading, spacing: 6) {
+        JarvisThemeVStack(alignment: .leading, spacing: .compact) {
             Grid(alignment: .leading, horizontalSpacing: 7, verticalSpacing: 4) {
                 if case .content(let data, _) = entry.composition {
                     metric(.weight, symbol: "scalemass", unit: "kg", color: JarvisPalette.shared.primaryColor, points: data.weight)
@@ -88,7 +88,7 @@ struct JarvisGymMediumWidgetView: View {
                     JarvisWidgetStateView(state: entry.composition, language: entry.language, emptyCopy: .emptyGym, skeletonRows: 3) { _, _ in EmptyView() }
                 }
                 GridRow {
-                    Image(systemName: "figure.walk").font(.caption).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
+                    JarvisIcon(.figureWalk).font(.caption).foregroundStyle(JarvisPalette.shared.secondaryColor).accessibilityHidden(true)
                     Text(JarvisTodayLocalization.string(.dailySteps, language: entry.language))
                         .font(.caption.weight(.semibold)).fixedSize(horizontal: true, vertical: false)
                         .accessibilityValue(Text(today.map { "Today, \($0.formatted()) steps" } ?? "No reading today"))
@@ -102,7 +102,7 @@ struct JarvisGymMediumWidgetView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .privacySensitive()
             Divider()
-            HStack(spacing: 4) {
+            JarvisThemeHStack(spacing: .xSmall) {
                 Text("7d").font(.caption.weight(.semibold))
                     .foregroundStyle(JarvisWidgetPalette.secondaryText)
                     .accessibilityLabel("Last seven days")
@@ -226,10 +226,10 @@ struct JarvisGymLargeWidgetView: View {
     var body: some View {
         let language = entry.language
         JarvisWidgetStateView(state: entry.gym, language: language, emptyCopy: .emptyGym) { data, _ in
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "figure.walk").foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                    JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .compact) {
+                        JarvisIcon(.figureWalk).foregroundStyle(JarvisWidgetPalette.lift).accessibilityHidden(true)
                         Text(JarvisWidgetFormat.count(data.averageSteps, language: language))
                             .font(.title.weight(.bold))
                         Text(JarvisWidgetCopy.average.text(language: language))
@@ -247,7 +247,7 @@ struct JarvisGymLargeWidgetView: View {
                         accessibilityText: stepsDescription(data, language: language)
                     )
                 }
-                VStack(alignment: .leading, spacing: 4) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     HStack(spacing: 18) {
                         headline(.lift, lifts(data), JarvisWidgetPalette.lift)
                         headline(.run, runs(data), JarvisWidgetPalette.run)

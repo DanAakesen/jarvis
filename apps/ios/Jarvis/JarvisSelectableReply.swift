@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 import UIKit
 
@@ -8,6 +9,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
     var rendersMarkdown = true
     var onTap: (() -> Void)? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.chatSelectionChanged) private var selectionChanged
 
     func makeUIView(context: Context) -> UITextView {
@@ -102,7 +104,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
                 if let view { coordinator?.textViewDidChangeSelection(view) }
             }
         }
-        view.linkTextAttributes = [.foregroundColor: UIColor(JarvisDesignTokens.primaryAccent)]
+        view.linkTextAttributes = [.foregroundColor: UIColor(JarvisPalette.shared.primaryColor)]
     }
 
     static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
@@ -112,7 +114,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        let proposedWidth = proposal.width ?? JarvisDesignTokens.chatMessageMaximumWidth
+        let proposedWidth = proposal.width ?? JarvisChatScreenMetrics.chatMessageMaximumWidth
         let width: CGFloat
         if rendersMarkdown {
             width = proposedWidth
@@ -157,7 +159,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
             }
             let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: traits)
             let paragraph = NSMutableParagraphStyle()
-            paragraph.paragraphSpacing = JarvisDesignTokens.chatMessageSpacing
+            paragraph.paragraphSpacing = theme.spacing.small
             paragraph.headIndent = (prefix as NSString).size(withAttributes: [.font: font]).width
             let segment = NSMutableAttributedString(string: prefix, attributes: [.font: font, .foregroundColor: UIColor.label])
             let attributed = (try? AttributedString(markdown: content)) ?? AttributedString(content)

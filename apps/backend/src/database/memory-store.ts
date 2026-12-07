@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
 
-export type MemoryCategory = 'preference' | 'project_fact' | 'decision' | 'unfinished_task';
+export type MemoryCategory = string;
 export type MemorySearchMethod = 'vector' | 'fulltext' | 'substring';
 
 export interface MemorySource {
@@ -169,6 +169,8 @@ export interface VaultIndexStore {
   backfillFileTitle(path: string, blobSha: string, title: string, signal: AbortSignal): Promise<void>;
   deleteFiles(paths: readonly string[], signal: AbortSignal): Promise<void>;
   graphFiles(signal: AbortSignal, paths?: readonly string[]): Promise<VaultGraphFile[]>;
+  /** Bounded metadata-only inventory for generated navigation context. */
+  mapFiles?(limit: number, signal: AbortSignal): Promise<VaultGraphFile[]>;
   graphData(
     paths: readonly string[],
     embeddingModel: string,
@@ -177,6 +179,8 @@ export interface VaultIndexStore {
   ): Promise<VaultGraphData>;
   searchByVector(embedding: readonly number[], embeddingModel: string, limit: number, signal: AbortSignal): Promise<VaultSearchHit[]>;
   searchByTerms(terms: readonly string[], limit: number, signal: AbortSignal): Promise<VaultSearchHit[]>;
+  /** Exact-path lookup over indexed chunks for standing owner context such as p0.md. */
+  searchByPath?(path: string, limit: number, signal: AbortSignal): Promise<VaultSearchHit[]>;
 }
 
 export class VectorSearchUnavailableError extends Error {
@@ -392,7 +396,7 @@ export function createMemoryStore(pool: sql.ConnectionPool): MemoryStore {
     await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
     try {
       const request = new sql.Request(transaction)
-        .input('category', sql.NVarChar(24), input.category)
+        .input('category', sql.NVarChar(80), input.category)
         .input('memoryKey', sql.NVarChar(100), input.key)
         .input('content', sql.NVarChar(2000), input.content)
         .input('sourceKind', sql.VarChar(12), source.kind)
@@ -659,7 +663,7 @@ export function createMemoryStore(pool: sql.ConnectionPool): MemoryStore {
         const result = await execute(request, signal, () => request.query<{
           category: MemoryCategory;
           memory_key: string;
-        }>(`DECLARE @category nvarchar(24);
+        }>(`DECLARE @category nvarchar(80);
           DECLARE @memoryKey nvarchar(100);
           IF @sourceKind = 'conversation'
             AND NOT EXISTS (SELECT 1 FROM dbo.messages WHERE id = @requestMessageId AND role = N'dan')
@@ -1089,6 +1093,21 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
       }));
     },
 
+    async mapFiles(limit, signal) {
+      ensureInitialized();
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new RangeError('Vault map limit is invalid');
+      const request = databaseReadRequest(pool).input('take', sql.Int, limit);
+      const result = await execute(request, signal, () => request.query<{
+        path: string; blob_sha: string; title: string | null; updated_at: Date;
+      }>(`SELECT TOP (@take) path, blob_sha, title, updated_at
+        FROM dbo.vault_notes
+        WHERE path NOT LIKE N'PI/Log/%' AND path NOT LIKE N'PI/Notes/%'
+        ORDER BY updated_at DESC, path;`));
+      return result.recordset.map(({ path, blob_sha, title, updated_at }) => ({
+        path, blobSha: blob_sha.trim(), title, updatedAt: updated_at,
+      }));
+    },
+
     async graphData(paths, embeddingModel, signal, similarityThreshold = vaultSimilarityThreshold) {
       ensureInitialized();
       if (paths.length === 0) return { links: [], similarities: [], embeddings: [] };
@@ -1237,6 +1256,23 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
         WHERE ranked.matches > 0
         ORDER BY ranked.matches DESC, chunk.path, chunk.chunk_index;`));
       return result.recordset.map((hit) => ({ ...hit, score: Number(hit.score) }));
+    },
+
+    async searchByPath(path, limit, signal) {
+      ensureInitialized();
+      if (!path || path.length > 1024 || !Number.isInteger(limit) || limit < 1 || limit > 20) {
+        throw new RangeError('Vault path search bounds are invalid');
+      }
+      const request = databaseReadRequest(pool)
+        .input('pathHash', sql.VarBinary(32), pathHash(path))
+        .input('take', sql.Int, limit);
+      const result = await execute(request, signal, () => request.query<{
+        path: string; heading: string; content: string;
+      }>(`SELECT TOP (@take) chunks.path, chunks.heading, chunks.content
+        FROM dbo.vault_notes AS notes JOIN dbo.vault_chunks AS chunks
+          ON chunks.path_hash=notes.path_hash AND chunks.blob_sha=notes.blob_sha
+        WHERE notes.path_hash=@pathHash ORDER BY chunks.chunk_index;`));
+      return result.recordset;
     },
   };
 }

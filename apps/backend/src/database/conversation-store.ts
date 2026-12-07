@@ -237,6 +237,17 @@ function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]):
   return JSON.stringify({ visualContext: persistedVisualContext(visualContext) });
 }
 
+function replyNotificationEvidence(
+  evidence: Readonly<Record<string, unknown>> | undefined,
+  notificationTitle: string | undefined,
+): string | null {
+  if (evidence === undefined && notificationTitle === undefined) return null;
+  return serializeReplyNotificationEvidence({
+    ...(evidence ?? {}),
+    ...(notificationTitle === undefined ? {} : { notificationTitle }),
+  });
+}
+
 async function addMessageWithReplyNotification(
   pool: sql.ConnectionPool,
   input: Parameters<ConversationStore['addMessage']>[0],
@@ -246,12 +257,14 @@ async function addMessageWithReplyNotification(
       input.role !== 'jarvis' ||
       input.attachmentIds?.length ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
+      delivery.notificationTitle !== undefined &&
+      (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
       delivery.turnMessageId !== undefined &&
       (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
         BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n)) {
     throw new TypeError('Invalid reply notification message');
   }
-  const evidenceJson = serializeReplyNotificationEvidence(delivery.evidence);
+  const evidenceJson = replyNotificationEvidence(delivery.evidence, delivery.notificationTitle);
   const transaction = new sql.Transaction(pool);
   await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
   try {
@@ -489,6 +502,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       if (delivery &&
           (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
             delivery.ownerObjectId.toLowerCase() !== input.ownerObjectId.toLowerCase() ||
+            delivery.notificationTitle !== undefined &&
+              (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
             delivery.turnMessageId !== undefined &&
               (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
                 BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n))) {
@@ -665,7 +680,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('messageId', sql.BigInt, BigInt(message.id))
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
-              serializeReplyNotificationEvidence(delivery.evidence));
+              replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
           await activeRequest.query(insertReplyNotificationDeliveries);
         }
         input.signal?.throwIfAborted();
@@ -744,6 +759,35 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN dbo.jarvis_sessions AS s ON s.id = m.jarvis_session_id
           WHERE m.role = N'dan' AND m.at >= @since AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = s.id) ORDER BY m.id ASC;`);
       return result.recordset.map((row) => ({ id: row.id, text: row.text, at: row.at }));
+    },
+
+    async readDanMessagesAfter(messageId, limit) {
+      if (!/^(?:0|[1-9][0-9]{0,18})$/u.test(messageId) || BigInt(messageId) > 9_223_372_036_854_775_807n ||
+          !Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new RangeError('Reflection cursor or message limit is invalid');
+      }
+      const result = await databaseReadRequest(pool)
+        .input('limit', sql.Int, limit)
+        .input('afterId', sql.BigInt, BigInt(messageId))
+        .query<{ id: string; text: string; at: Date }>(`IF @afterId=0
+          BEGIN
+            WITH eligible AS (
+              SELECT m.id, m.text, m.at FROM dbo.messages AS m
+              INNER JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
+              WHERE m.role=N'dan'
+                AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id=s.id)
+            ), bounded AS (SELECT TOP (@limit) id,text,at FROM eligible ORDER BY id DESC)
+            SELECT CONVERT(varchar(20),id) AS id,text,at FROM bounded ORDER BY id ASC;
+          END
+          ELSE
+          BEGIN
+            SELECT TOP (@limit) CONVERT(varchar(20),m.id) AS id,m.text,m.at
+            FROM dbo.messages AS m INNER JOIN dbo.jarvis_sessions AS s ON s.id=m.jarvis_session_id
+            WHERE m.role=N'dan' AND m.id>@afterId
+              AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id=s.id)
+            ORDER BY m.id ASC;
+          END`);
+      return result.recordset.map(row => ({ id: row.id, text: row.text, at: row.at }));
     },
 
     async readRecentUserMessages(limit = 5) {

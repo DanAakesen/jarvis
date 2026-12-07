@@ -387,6 +387,25 @@ describe('structured log export', () => {
     expect(JSON.parse(records[5]!)).toMatchObject({ reason: 'client_tool_round_limit' });
   });
 
+  it('exports only the context attachment and resend bits and an opaque conversation prefix on pi.turn', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const logger = createLogger({ logLevel: 'info' }, { ...sdk, trackTrace: vi.fn() }, output);
+    logger.info({
+      channel: 'chat', outcome: 'ok', contextAttached: true, contextResent: false, sessionPrefix: 'a1b2c3d4',
+      context: 'private owner context', text: 'private user text', invalidPrefix: 'private-id',
+    }, 'pi.turn');
+    expect(JSON.parse(records[0]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn',
+      channel: 'chat', outcome: 'ok', contextAttached: true, contextResent: false, sessionPrefix: 'a1b2c3d4',
+    });
+    logger.info({ channel: 'chat', outcome: 'ok', contextAttached: 'yes', contextResent: 'yes', sessionPrefix: 'not-safe' }, 'pi.turn');
+    expect(JSON.parse(records[1]!)).toEqual({
+      level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: 'pi.turn', channel: 'chat', outcome: 'ok',
+    });
+    expect(records.join('')).not.toContain('private');
+  });
+
   it('exports only the bounded fields of a weather.phase and drops places, queries and anything else', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -497,6 +516,9 @@ describe('structured log export', () => {
     ['pi.brain_tick', { outcome: 'daily_cap', queued: 7, wakesToday: 12, nextDueInSec: 129_600, spendMonthDkk: 14.2 }],
     ['pi.brain_state', { enabled: false, paused: true }],
     ['pi.brain_state', { reason: 'unreadable' }],
+    ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],
+    ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
+    ['pi.reflection', { outcome: 'failed', reason: 'reflection_memories_invalid' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
     ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
     ['pi.brain_run', {

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { UsageStore } from '../../core/usage.js';
-import { copenhagenDateStart, dayKey, shiftDate } from '../time.js';
+import { copenhagenDateStart, dayKey, localTimeLabel, shiftDate } from '../time.js';
 import type { ProactiveSource, SourceId, SourceResult } from '../types.js';
 import type { ProactiveSettings } from '../types.js';
 import type { EventQueueStore } from './event-queue.js';
+import { digestFact } from './digest.js';
 import { clashEvents, factEvent } from './producers.js';
 import { contextOnlyReason, type ProactiveEventSink } from './types.js';
 
@@ -13,6 +14,7 @@ const SOURCE_TIMEOUT_MS = 20_000;
 const MAX_SEEN = 2_000;
 const SPIKE_MIN_DKK = 15;
 const SPIKE_FACTOR = 3;
+const digestObservationSources = new Set<SourceId>(['todos', 'health', 'nutrition']);
 const observationEventSources = new Set<SourceId>([
   'news', 'travel', 'memory', 'location',
 ]);
@@ -116,6 +118,8 @@ export function createSourceChangePoller(options: {
 }) {
   const seen = new Set<string>();
   const baselined = new Set<string>();
+  const digestBaselined = new Set<SourceId>();
+  const digestSeen = new Map<string, unknown>();
   const disabled = new Set<string>();
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -153,6 +157,34 @@ export function createSourceChangePoller(options: {
           options.logger?.warn?.({ reason: 'source_poll_failed', source: 'weather' }, 'proactive.event_producer');
         }
       }
+    }
+    if (digestObservationSources.has(source.id)) {
+      if (result.state !== 'ok' || !observation) return;
+      const baseline = !digestBaselined.has(source.id) && !await options.queue.hasSource(source.id);
+      const today = dayKey(now);
+      const facts = source.id === 'health' ? result.facts.filter(fact => fact.ref === `training:workouts:${today}`)
+        : source.id === 'nutrition' ? result.facts.filter(fact => fact.ref === `nutrition:day:${today}`)
+        : result.facts;
+      if (source.id === 'nutrition' && !facts.length && localTimeLabel(now) >= '18:00') facts.push({
+        ref: `nutrition:day:${today}`, kind: 'nutrition', label: "No meals recorded yet today",
+        text: 'Jarvis has no meal entries for this date. Unlogged meals and actual intake are unknown.',
+        observedAt: now.toISOString(), taskScope: 'personal',
+      });
+      if (baseline && !facts.length) {
+        await options.sink.enqueue({
+          source: source.id, kind: 'observation.baseline', dedupeKey: `${source.id}:digest-baseline`,
+          summary: `${source.label} change tracking initialised.`, occurredAt: now, baseline: true,
+        });
+      }
+      for (const fact of facts) {
+        const event = digestFact(source.id, fact, now, baseline);
+        if (digestSeen.get(event.dedupeKey) === event.material) continue;
+        await options.sink.enqueue(event);
+        digestSeen.set(event.dedupeKey, event.material);
+        if (digestSeen.size > MAX_SEEN) digestSeen.delete(digestSeen.keys().next().value as string);
+      }
+      digestBaselined.add(source.id);
+      return;
     }
     if (source.id !== 'mail' && source.id !== 'calendar') {
       const kind = result.state === 'ok' ? 'observation.changed' : 'observation.unavailable';
@@ -195,22 +227,20 @@ export function createSourceChangePoller(options: {
       // Overlapping calendar entries are found in the facts just read; there is no second read.
       ...(id === 'calendar' ? clashEvents(result.facts, now) : []),
     ];
-    if (!baselined.has(source.id)) {
-      baselined.add(source.id);
-      // A source with earlier events is not new: only a source never seen before is baselined.
-      const baseline = !await options.queue.hasSource(source.id);
-      for (const event of events) {
-        seen.add(event.dedupeKey);
-        await options.sink.enqueue({ ...event, baseline });
-      }
-      return;
+    const baseline = !baselined.has(id) && !await options.queue.hasSource(id);
+    if (baseline && events.length === 0) {
+      await options.sink.enqueue({
+        source: id, kind: 'observation.baseline', dedupeKey: `${id}:source-baseline`,
+        summary: `${source.label} change tracking initialised.`, occurredAt: now, baseline: true,
+      });
     }
     for (const event of events) {
       if (seen.has(event.dedupeKey)) continue;
-      await options.sink.enqueue(event);
+      await options.sink.enqueue({ ...event, baseline });
       seen.add(event.dedupeKey);
       if (seen.size > MAX_SEEN) seen.delete(seen.values().next().value as string);
     }
+    baselined.add(id);
   }
 
   async function poll() {

@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Session totals and steps for the selected range, with details available on demand.
 struct JarvisTodayActivityCard: View {
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var model: JarvisTodayModel
@@ -33,7 +34,7 @@ struct JarvisTodayActivityCard: View {
             } else {
                 workoutsBlock(display)
                 if !model.dailyActivity.isLoading, let issue = activityIssue(display) {
-                    Text(issue).font(.footnote).foregroundStyle(.secondary)
+                    Text(issue).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityIdentifier("today.activity.issue")
                 }
                 Divider().accessibilityHidden(true)
@@ -41,22 +42,22 @@ struct JarvisTodayActivityCard: View {
                 if expanded {
                     let training = model.periodWorkouts.filter { JarvisHealthLogic.workoutKind($0.workoutType) != .other }
                     let walks = model.periodWorkouts.filter { ["walk", "walking", "52", "healthkit52"].contains(JarvisHealthLogic.normalizedWorkoutType($0.workoutType)) }
-                    Text("Workouts include walks. The target is for gym sessions and runs.").font(.caption).foregroundStyle(.secondary)
+                    Text("Workouts include walks. The target is for gym sessions and runs.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     Text("Gym & runs").font(.subheadline.weight(.semibold))
                     ForEach(Array(training.sorted { $0.performedAt > $1.performedAt }.enumerated()), id: \.offset) { _, workout in
                         HStack {
-                            Text(workout.performedAt, format: .dateTime.day().month(.abbreviated)).foregroundStyle(.secondary)
+                            Text(workout.performedAt, format: .dateTime.day().month(.abbreviated)).foregroundStyle(JarvisTextTone.secondary.style)
                             Text(workout.session.shortTitle(language: language)).fontWeight(.semibold)
                             Spacer()
-                            Text(workout.durationMinutes > 0 ? "\(Int(workout.durationMinutes.rounded())) min" : "—").foregroundStyle(.secondary)
+                            Text(workout.durationMinutes > 0 ? "\(Int(workout.durationMinutes.rounded())) min" : "—").foregroundStyle(JarvisTextTone.secondary.style)
                         }.font(.footnote)
                     }
-                    if training.isEmpty { Text("No gym sessions or runs recorded").font(.footnote).foregroundStyle(.secondary) }
+                    if training.isEmpty { Text("No gym sessions or runs recorded").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style) }
                     if !walks.isEmpty {
                         let timed = walks.map(\.durationMinutes).filter { $0 > 0 }
                         let minutes = (timed.count == walks.count ? "" : "≥ ") + "\(Int(timed.reduce(0, +).rounded())) min"
                         Text("\(walks.count) \(walks.count == 1 ? "walk" : "walks")" + (timed.isEmpty ? "" : " · " + minutes))
-                            .font(.footnote).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 JarvisDashboardDisclosure(title: expanded ? "Show less" : "Show more", expanded: expanded) {
@@ -64,8 +65,8 @@ struct JarvisTodayActivityCard: View {
                 }
             }
         }
-        .padding([.horizontal, .top], JarvisPageHeaderMetrics.heroInset)
-        .padding(.bottom, showAll ? JarvisPageHeaderMetrics.heroInset : JarvisPageHeaderMetrics.rowLineSpacing)
+        .jarvisPadding([.horizontal, .top], .large)
+        .padding(.bottom, showAll ? theme.spacing.large : theme.spacing.xSmall)
         .frame(maxWidth: .infinity, alignment: .leading)
         .jarvisDashboardSurface().environment(\.jarvisCardRole, "activity")
         .accessibilityElement(children: .contain)
@@ -96,7 +97,8 @@ struct JarvisTodayActivityCard: View {
         if reduceMotion {
             change()
         } else {
-            withAnimation(.snappy(duration: 0.25), change)
+            JarvisMotion.animate(.snappy(duration: 0.25), profileScale: theme.motion.scale,
+                                 reduceMotion: reduceMotion, changes: change)
         }
     }
 
@@ -124,7 +126,7 @@ struct JarvisTodayActivityCard: View {
             (durations.count < sessions.count ? "≥ " : "") + String(Int(minutes.rounded()))
         let layout = isLargeText ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .top))
         layout {
-            summaryValue(count + " / " + target, label: copy(.workouts), identifier: "today.summary.workouts", tint: JarvisDesignTokens.primaryAccent)
+            summaryValue(count + " / " + target, label: copy(.workouts), identifier: "today.summary.workouts", tint: JarvisPalette.shared.primaryColor)
             summaryValue(duration, label: "Workout minutes", identifier: "today.summary.time")
             summaryValue(activityValue(display.energyTotal), label: copy(.activeKcal), identifier: "today.summary.kcal")
         }
@@ -153,11 +155,11 @@ struct JarvisTodayActivityCard: View {
                 .lineLimit(1)
             Text(label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(isLargeText ? nil : 1)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, isLargeText ? JarvisPageHeaderMetrics.actionSpacing : 0)
+        .padding(.vertical, isLargeText ? theme.spacing.small : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
@@ -184,12 +186,12 @@ struct JarvisTodayActivityCard: View {
                 HStack {
                     Text(copy(.steps)).fontWeight(.semibold)
                     Spacer()
-                    Text(stepTotal(display)).fontWeight(.semibold).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    Text(stepTotal(display)).fontWeight(.semibold).foregroundStyle(JarvisPalette.shared.primaryColor)
                 }.font(.subheadline)
                 bars(display).frame(height: isLargeText ? 96 : 54)
                 Text(display.caption)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .accessibilityIdentifier("today.steps.caption")
             }
@@ -222,10 +224,10 @@ struct JarvisTodayActivityCard: View {
                     path.addLine(to: CGPoint(x: geometry.size.width, y: y))
                 }
                 .stroke(
-                    JarvisDesignTokens.secondaryAccent,
+                    JarvisPalette.shared.secondaryColor,
                     style: StrokeStyle(
-                        lineWidth: JarvisDesignTokens.healthTargetLineWidth,
-                        dash: JarvisDesignTokens.healthTargetLineDash
+                        lineWidth: JarvisHealthMetrics.targetLineWidth,
+                        dash: JarvisHealthMetrics.targetLineDash
                     )
                 )
                 .allowsHitTesting(false)
@@ -244,12 +246,12 @@ struct JarvisTodayActivityCard: View {
         } label: {
             ZStack(alignment: .bottom) {
                 Color.clear
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill((selected ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.secondaryAccent).gradient)
+                RoundedRectangle(cornerRadius: theme.radius.tiny / 2, style: .continuous)
+                    .fill((selected ? JarvisPalette.shared.primaryColor : JarvisPalette.shared.secondaryColor).gradient)
                     .opacity(bar.isEnabled ? (selected || model.activity.selectedBar == nil ? 1 : 0.45) : 0.15)
                     .frame(height: max(2, fill))
             }
-            .frame(maxWidth: .infinity, minHeight: 0)
+            .frame(maxWidth: .infinity, minHeight: .zero)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -266,12 +268,12 @@ struct JarvisTodayActivityCard: View {
         HStack(spacing: 8) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                    .foregroundStyle(JarvisPalette.shared.secondaryColor)
                     .accessibilityHidden(true)
             } else {
                 JarvisLoadingView()
             }
-            Text(text).font(.subheadline).foregroundStyle(.secondary)
+            Text(text).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             Spacer(minLength: 0)
             if retry {
                 JarvisIconButton(
@@ -281,6 +283,6 @@ struct JarvisTodayActivityCard: View {
                 ) { Task { await model.refresh(force: true) } }
             }
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
     }
 }

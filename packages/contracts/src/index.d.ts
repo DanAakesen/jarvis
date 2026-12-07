@@ -42,12 +42,32 @@ export type AppearancePreferences = {
   frost?: number;
   glass?: number;
 } & Partial<Record<AppearanceSurfaceKey, string>>;
+export type AppearanceFieldSchema = {
+  readonly type: 'string' | 'boolean' | 'number' | 'integer' | readonly ['string', 'null'];
+  readonly enum?: readonly string[];
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly pattern?: string;
+  readonly maxLength?: number;
+};
+export interface AppearanceFieldDefinition {
+  readonly group: 'basic' | 'advanced';
+  readonly nativeEditor?: boolean;
+  readonly label: { readonly en: string; readonly da: string };
+  readonly default: string | number | boolean | null;
+  readonly schema: AppearanceFieldSchema;
+}
+export declare const appearanceFieldRegistry: Readonly<Record<keyof AppearancePreferences, AppearanceFieldDefinition>>;
+export declare const appearanceFieldSchemas: Readonly<Record<keyof AppearancePreferences, AppearanceFieldSchema>>;
+export declare const appearanceClearableKeys: readonly (AppearanceSurfaceKey | 'accent' | 'accent-secondary' | 'surface-tint' | 'card-glow-color')[];
+export declare function isAppearanceFieldValue(key: string, value: unknown): boolean;
 export interface AppearanceSnapshot {
   appearance: AppearancePreferences;
   effective: Required<Omit<AppearancePreferences, AppearanceSurfaceKey | 'surface-tint'>> & Record<AppearanceSurfaceKey | 'surface-tint', string | null>;
   options: {
     orbPresets: typeof appearanceOrbPresets;
-    fields: Record<keyof AppearancePreferences, { type: string | readonly string[]; enum?: readonly string[]; minimum?: number; maximum?: number; pattern?: string; maxLength?: number }>;
+    fields: typeof appearanceFieldSchemas;
+    registry?: typeof appearanceFieldRegistry;
   };
 }
 

@@ -83,6 +83,9 @@ export interface PiBackgroundStatus {
     at: string; totalMs: number; inputTokens: number; cachedTokens: number; outputTokens: number;
     costDkk: number; outcome: string;
   };
+  lastDigest?: { at: string; outcome: string; reason?: string } | null;
+  lastOutreach?: { at: string; outcome: 'sent' | 'quiet' | 'held'; reason?: string } | null;
+  lastReflection?: { at: string; messages: number; profileChanged: boolean; memoriesSaved: number } | null;
   logPending: number;
   slots: {
     used: number; allowed: number; remaining: number; lastAt: string | null; nextAllowedAt: string | null; quiet: boolean;
@@ -196,6 +199,14 @@ export function isBackgroundStatus(value: unknown): value is PiBackgroundStatus 
     Number.isSafeInteger(value.today.messages) && Number.isSafeInteger(value.today.usedTurns) &&
     Number.isSafeInteger(value.today.allowedTurns) &&
     (value.lastWake === null || isRecord(value.lastWake) && isDate(value.lastWake.at)) &&
+    (value.lastOutreach === undefined || value.lastOutreach === null || isRecord(value.lastOutreach) && isDate(value.lastOutreach.at) &&
+      (value.lastOutreach.outcome === 'sent' || value.lastOutreach.outcome === 'quiet' || value.lastOutreach.outcome === 'held') &&
+      (value.lastOutreach.outcome === 'held'
+        ? typeof value.lastOutreach.reason === 'string' && value.lastOutreach.reason.length <= 128
+        : value.lastOutreach.reason === undefined)) &&
+    (value.lastReflection == null || isRecord(value.lastReflection) && isDate(value.lastReflection.at) &&
+      typeof value.lastReflection.profileChanged === 'boolean' &&
+      Number.isSafeInteger(value.lastReflection.messages) && Number.isSafeInteger(value.lastReflection.memoriesSaved)) &&
     Number.isSafeInteger(value.logPending) &&
     Number.isSafeInteger(slots.used) && Number.isSafeInteger(slots.allowed) &&
     Number.isSafeInteger(slots.remaining) && (slots.lastAt === null || isDate(slots.lastAt)) &&
@@ -320,11 +331,30 @@ const runReasons: Record<string, string> = {
   paused: 'Paused',
 };
 
+const outreachHoldReasons: Record<string, string> = {
+  missing_evidence: 'The source evidence could not be verified.',
+  source_policy: 'The source, category or scope is turned off.',
+  repeat: 'This update was already sent.',
+  message_limit: 'The daily notification limit was reached.',
+  invalid_message: 'The message or delivery details were incomplete.',
+  delivery_error: 'Jarvis could not add the update to Chat.',
+};
+
 export function sourceReason(code: string | null): string {
   return code && Object.hasOwn(sourceReasons, code) ? sourceReasons[code]! : 'Unavailable';
 }
 
 export function runReason(code: string | null): string | null {
+  if (code?.startsWith('background_outreach:')) {
+    const [, outcome, reason, ...extra] = code.split(':');
+    if (extra.length > 0) return null;
+    if (outcome === 'sent' && reason === undefined) return 'Sent an update';
+    if (outcome === 'quiet' && reason === undefined) return 'Chose silence';
+    if (outcome === 'held' && reason && Object.hasOwn(outreachHoldReasons, reason)) {
+      return `Delivery held. ${outreachHoldReasons[reason]}`;
+    }
+    return null;
+  }
   return code && Object.hasOwn(runReasons, code) ? runReasons[code]! : null;
 }
 

@@ -1,5 +1,19 @@
 # Decisions
 
+## Decisions of the last 14 days
+
+| Date | Decision |
+| --- | --- |
+| 2026-12-06 — Vault priority updates | Compare the previously indexed Git blob with the current root `p0.md`. A material owner edit, including one delivered by the Vault mirror, queues a budgeted wake with both excerpts. Initial indexing and verified Jarvis writes do not notify. |
+| 2026-12-06 — Calendar recurrence and editing | Use native Google repeat rules and open one iPhone editor from a timed or all-day Day/Week event or an agenda row. **This event** targets that occurrence. **Entire series** loads the master, its dates and its ETag. Keep unrecognized rules until the owner selects a new pattern. |
+| 2026-12-06 — proactive APNs reply text | Use a concise, contextual title from the same PI turn or deterministic sender and the full persisted PI message as the alert body, preserving multiline text and truncating only at the serialized 4,096-byte APNs limit. Older pending rows derive title from run type or evidence category. Keep ordinary Chat reply previews unchanged and reuse the existing outbox identity and retry path. |
+| 2026-12-06 — PI wake continuation budget | Before each additional background Responses request, top up the existing SQL batch reservation with completed-round estimated cost plus one request allowance. Reuse its run ID and daily-turn slot. Stop on a cap denial or Copenhagen month rollover. The Jarvis cap governs its estimated-cost ledger; it cannot guarantee Azure's eventual bill equals that estimate. |
+| 2026-12-06 — [#2185](https://github.com/DanAakesen/jarvis/issues/2185) | The change digest supersedes the November 26–27 rule that GitHub and Vault activity only provide context. Use the existing SQL queue and budget for new digest windows. Weather still provides context. The 07:00 Copenhagen run sends one short personal Chat update through the existing notification outbox. |
+| 2026-12-06 — [#2185](https://github.com/DanAakesen/jarvis/issues/2185) | Proactive status distinguishes ordinary Background PI outreach as sent, quiet or held. Persist only bounded outcomes in existing queue/run receipts; expose a hold reason only from the fixed reason set. A saved 07:00 Chat message takes precedence over a held tool attempt. |
+| 2026-12-06 — [#2184](https://github.com/DanAakesen/jarvis/issues/2184) | Fold saved Proactive preferences into About me. Daily 21:00 Copenhagen reflection reads owner messages through a cursor, cites changes, and uses the existing background turn and spend limits. In that same completion it curates the private Vault map from SQL-indexed paths and titles, writes only its marked section, and indexes it lexically without embedding or a digest wake. |
+| 2026-12-06 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | U0 guard uses a Linux Python ratchet for screen-owned `glassEffect` and `ButtonStyle`; shared controls/renderers are the documented owners. U1's pure-data theme vocabulary lives in `JarvisCore/Theme`. U2 profile density and U3 radius/motion reach migrated shared UI recipes, preserving defaults; OS Reduce Motion wins. U4 adds a semantic icon adapter, central animation and haptic entry points, and guard rules. U5 shares the profile through the App Group and Watch appearance context; only selected widget, Watch and Live Activity consumers respond so far. The iPhone root and Appearance editor source the owner's shared profile. U3 has three scroll-page adopters (Status, Usage, Proactive), three existing `JarvisPageScaffold` call sites and Workspaces on the shared page chrome; the shared sheet chrome serves all 21 explicit-detent call sites, and the shared state layout serves Insights sections plus Chat, Activity, Health and Factory PR detail. Default-detent/full-screen modal variants, list/form scaffolds, loading skeleton conversion, and the remaining screen migrations stay open. |
+| 2026-12-06 — [#2184](https://github.com/DanAakesen/jarvis/issues/2184) | Personal Memory categories are model-selected, nonblank free-form labels up to 80 characters. Migration 0122 preserves current and historical rows; rollback refuses while free-form values remain. |
+
 Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for what to do next. Merged code and offline fixtures are not live provider or physical-device acceptance.
 
 ## Standing rules
@@ -13,13 +27,23 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 | 2026-11-22 — Dan | Use Astra for real decisions; never commit `CopilotAndCodex.md`. Answer first, keep replies short, and put a legend on diagrams. |
 | 2026-11-21 — [#2011](https://github.com/DanAakesen/jarvis/issues/2011), [#2012](https://github.com/DanAakesen/jarvis/issues/2012) | Prefer model judgement and deterministic checks for exact results. No new PI approvals, confirmations or guardrails except for DELETE. Banking is outside this rule. |
 
-## Decisions of the last 14 days
-
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
-### 2026-12-05 · Recall relevant context on each Chat and Voice turn
+### 2026-12-06 · Load one shared Soul on PI and Home
 
-The shared PI gateway retrieves matching Personal Memory for the current request and instructs the agent to use the Vault, previous conversations and live sources when needed. This runs on the backend and follows the owner’s existing memory and tool permissions.
+PI now receives the owner's character guidance as a plain-text `jarvis_soul` context block. Existing tone and style notes remain inside that block; response length and mode instructions remain separate. The default Soul gives PI a warm, direct companion voice when no owner text is saved. The Home brief uses the same saved character and style notes. This guidance cannot grant tool permissions; the kernel and tool rules remain authoritative. Chat, Voice through PI, and wakes use the shared PI context. The separate GPT-Live voice front end still needs Dan's Foundry text update. This is local implementation evidence only; no provider call or live verification was performed.
+
+### 2026-12-06 · Collect changed facts for PI digests
+
+A digest collects exact Vault, task, GitHub, workout and nutrition changes in the existing SQL event queue. One reservation per local digest window shares the existing Background PI limits. Exact reminders, calendar, mail and direct X delivery keep their own routing. This supersedes the November 26 GitHub and November 27 background-context decisions for these digest sources.
+
+### 2026-12-06 · Automatically detect dictation language
+
+Use [MAI-Transcribe-2.5](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/mai-transcribe) on the shared iPhone and Watch transcription path in Sweden Central. The backend sends no locale or language candidates. One recording produces one editable draft update. The existing managed identity authenticates to Azure Speech.
+
+### 2026-12-06 · Recall personal context in Chat, Voice and digests
+
+PI combines lexical and semantic Personal Memory matches for the current request, recent owner turns and About me. It gives the model source-linked results and instructions to resolve personal references with the Vault, previous conversations and live sources. Digests reuse the same retrieval over collected event summaries when the owner enables Memory. The 07:00 check-in can ask one new profile question if the owner enables it and a useful gap remains. An About me draft built from known sources stays in Chat for review before it is saved.
 
 ### 2026-12-05 · Put X monitoring in Proactive on iPhone
 

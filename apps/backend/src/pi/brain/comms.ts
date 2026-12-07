@@ -4,6 +4,7 @@ import type { PiProactiveEvidence } from '../store.js';
 import { copenhagenDayStart } from '../../proactive/time.js';
 import { shouldRedact } from '../../vault/index.js';
 import type { PiBrainRun } from '../turns.js';
+import { safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
 
 /** An exact guard on how often the brain may speak on its own. A chat message always pushes, so the limit is on messages. */
 export const MAX_BRAIN_MESSAGES_PER_DAY = 8;
@@ -11,7 +12,7 @@ export const MAX_BRAIN_MESSAGE_CHARACTERS = 1_500;
 
 export class BrainCommsRefusal extends Error {
   /** `duplicate`: Dan already has exactly this today. Anything else is a refusal that may pass later. */
-  constructor(message: string, readonly reason: 'duplicate' | 'other' = 'other') {
+  constructor(message: string, readonly reason: 'duplicate' | 'daily_limit' | 'other' = 'other') {
     super(message);
     this.name = 'BrainCommsRefusal';
   }
@@ -58,6 +59,7 @@ export function createBrainComms(options: BrainCommsOptions) {
   let admission: Promise<unknown> = Promise.resolve();
   async function admit(input: {
     readonly text: string;
+    readonly notificationTitle?: string;
     readonly evidence?: readonly PiProactiveEvidence[] | Readonly<Record<string, unknown>>;
     readonly followUpIds?: readonly string[];
     readonly notificationEvidence?: Readonly<Record<string, unknown>>;
@@ -89,11 +91,15 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (!session) throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
     let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
     let newlyStored: boolean;
-    const notificationEvidence: Readonly<Record<string, unknown>> | undefined =
+    const baseNotificationEvidence: Readonly<Record<string, unknown>> | undefined =
       input.notificationEvidence ??
       (input.evidence !== undefined && !Array.isArray(input.evidence)
         ? input.evidence as Readonly<Record<string, unknown>>
         : undefined);
+    const notificationTitle = safeProactiveNotificationTitle(input.notificationTitle);
+    const notificationEvidence = notificationTitle === undefined
+      ? baseNotificationEvidence
+      : { ...baseNotificationEvidence, notificationTitle };
     {
       const atomic = await options.conversations.addProactiveMessage({
         signal,
@@ -109,6 +115,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         ...(options.pushEnabled === false ? {} : {
           replyNotification: {
             ownerObjectId: options.ownerObjectId,
+            ...(notificationTitle === undefined ? {} : { notificationTitle }),
             ...(notificationEvidence === undefined ? {} : { evidence: notificationEvidence }),
           },
         }),
@@ -117,7 +124,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         maxMessages: subscription ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
       }).catch((error: unknown) => { throw storeRefusal(error) ?? error; });
       if (atomic.status === 'daily_limit') {
-        throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`);
+        throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
       }
       if (atomic.status === 'duplicate') {
         throw new BrainCommsRefusal('Dan was already told exactly this today. Nothing was sent.', 'duplicate');
@@ -130,7 +137,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
     if (newlyStored) {
-      run.sent.push({ title: null, text, messageId: message.id });
+      run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id });
       options.announce();
       if (options.pushEnabled !== false) {
         options.push({ sessionId: session.id, messageId: message.id, text });
@@ -141,6 +148,7 @@ export function createBrainComms(options: BrainCommsOptions) {
   return {
     send(input: {
       readonly text: string;
+      readonly notificationTitle?: string;
       readonly evidence?: readonly PiProactiveEvidence[] | Readonly<Record<string, unknown>>;
       readonly followUpIds?: readonly string[];
       readonly notificationEvidence?: Readonly<Record<string, unknown>>;

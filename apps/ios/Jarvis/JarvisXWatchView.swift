@@ -3,6 +3,7 @@ import SwiftUI
 
 struct JarvisXWatchView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisSettingsClient?
     let language: JarvisAppLanguage
 
@@ -14,21 +15,27 @@ struct JarvisXWatchView: View {
     @State private var refreshID = 0
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
+        JarvisScrollPageScaffold(
+            title: "X updates",
+            language: language,
+            leading: AnyView(JarvisIconButton(
+                title: "Back to Proactive",
+                systemImage: "chevron.left",
+                identifier: "proactive.xWatch.back"
+            ) { dismiss() }),
+            actions: {
+                JarvisIconButton(title: "Add person or topic", systemImage: "plus",
+                    identifier: "proactive.xWatch.add", isDisabled: watches.map { $0.count >= 50 } ?? true) {
+                    selection = JarvisXWatch()
+                }
+            }
+        ) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 content
             }
-            .padding(.horizontal, JarvisPageHeaderMetrics.inset)
-            .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+            .padding(.horizontal)
+            .jarvisPadding(.bottom, .large)
         }
-        .jarvisPageHeader {
-            JarvisPageHeader(title: "People and topics on X", language: language, leading: AnyView(
-                JarvisIconButton(title: "Back to Proactive", systemImage: "chevron.left",
-                    identifier: "proactive.xWatch.back") { dismiss() }
-            )) {}
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
         .task(id: refreshID) { await load() }
         .sheet(item: $selection) { selected in
             if let client, let watches {
@@ -41,22 +48,18 @@ struct JarvisXWatchView: View {
 
     @ViewBuilder private var content: some View {
         if let watches {
-            JarvisLabelledButton(title: "Add person or topic", systemImage: "plus",
-                identifier: "proactive.xWatch.add", isDisabled: watches.count >= 50, isEmphasised: true) {
-                selection = JarvisXWatch()
-            }
             if watches.count >= 50 {
-                Text("Remove an entry to add another. The limit is 50.").font(.footnote).foregroundStyle(.secondary)
+                Text("Remove an entry to add another. The limit is 50.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if watches.isEmpty {
                 JarvisInsightsCard {
-                    Text("People and topics you add will appear here.").foregroundStyle(.secondary)
+                    Text("People and topics you add will appear here.").foregroundStyle(JarvisTextTone.secondary.style)
                 }
             } else {
                 JarvisRowGroup {
                     ForEach(watches) { watch in
                         if watch.id != watches.first?.id {
-                            Divider().padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
+                            Divider().jarvisPadding(.horizontal, .large)
                         }
                         watchRow(watch)
                     }
@@ -78,47 +81,54 @@ struct JarvisXWatchView: View {
 
     private func watchRow(_ watch: JarvisXWatch) -> some View {
         JarvisRowButton(identifier: "proactive.xWatch.\(watch.id)", action: { selection = watch }) {
-            HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.spacing) {
-                Image(systemName: watch.handle == nil ? "number" : "at")
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                    .frame(width: 24)
+            JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .medium) {
+                JarvisIcon(watch.handle == nil ? .number : .at)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
+                    .frame(width: theme.spacing.large)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                    Text(watch.handle.map { "@\($0)" } ?? watch.interest).font(.headline)
-                    if watch.handle != nil { Text(watch.interest).font(.subheadline) }
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                    Text(watch.handle.map { "@\($0)" } ?? interestPreview(watch))
+                        .font(.headline).lineLimit(2)
+                    if watch.handle != nil {
+                        Text(interestPreview(watch)).font(.subheadline).lineLimit(2)
+                    }
                     Label(watch.enabled ? (watch.delivery == .push ? "Inbox + phone notification" : "Inbox only") : "Paused",
                         systemImage: watch.enabled ? (watch.delivery == .push ? "bell" : "tray") : "pause.circle")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                JarvisIcon(.chevronRight).font(.footnote.weight(.semibold))
+                    .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, JarvisPageHeaderMetrics.rowInset)
-            .padding(.vertical, JarvisPageHeaderMetrics.rowVerticalInset)
+            .foregroundStyle(JarvisTextTone.primary.style)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.vertical, .listRowVertical)
         }
+    }
+
+    private func interestPreview(_ watch: JarvisXWatch) -> String {
+        watch.interest.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     @ViewBuilder private func usageDetails(_ watches: [JarvisXWatch]) -> some View {
         if let usage {
-            Text(usage.month).font(.footnote).foregroundStyle(.secondary)
+            Text(usage.month).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             ForEach(watches) { watch in
                 let entry = usage.watches.first { $0.id == watch.id }
                 let reads = entry?.postReads ?? 0
                 let cost = (entry?.estimatedUsd ?? 0).formatted(.currency(code: "USD").precision(.fractionLength(2...5)))
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                    Text(watch.handle.map { "@\($0) · \(watch.interest)" } ?? watch.interest)
-                        .font(.subheadline)
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                    Text(watch.handle.map { "@\($0)" } ?? interestPreview(watch))
+                        .font(.subheadline).lineLimit(2)
                     Text(reads == 1 ? "1 post read · \(cost) estimated" : "\(reads) post reads · \(cost) estimated")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
         }
         if usageFailed {
             Text(usage == nil ? "Monthly usage is unavailable." : "Couldn't refresh monthly usage.")
-                .font(.footnote).foregroundStyle(.secondary)
+                .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             JarvisLabelledButton(title: "Retry usage", systemImage: "arrow.clockwise") {
                 usageFailed = false
                 Task { await loadUsage() }
@@ -135,6 +145,12 @@ struct JarvisXWatchView: View {
             guard !Task.isCancelled else { return }
             watches = fresh
             loadError = nil
+            #if DEBUG && targetEnvironment(simulator)
+            let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-x-watch-editor") {
+                selection = fresh.first
+            }
+            #endif
             await loadUsage()
         } catch {
             guard !Task.isCancelled else { return }
@@ -167,6 +183,7 @@ private struct JarvisXWatchEditor: View {
     @State private var person: Bool
     @State private var handle: String
     @State private var draft: JarvisXWatch
+    @State private var expandsInterest = false
     @State private var working = false
     @State private var confirmRemove = false
     @State private var mustRefresh = false
@@ -183,6 +200,12 @@ private struct JarvisXWatchEditor: View {
         _person = State(initialValue: original.handle != nil)
         _handle = State(initialValue: original.handle.map { "@" + $0 } ?? "")
         _draft = State(initialValue: original)
+        #if DEBUG && targetEnvironment(simulator)
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-x-interest-expanded") {
+            _expandsInterest = State(initialValue: true)
+        }
+        #endif
     }
 
     private var edited: JarvisXWatch? {
@@ -196,7 +219,7 @@ private struct JarvisXWatchEditor: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .large) {
                     if let errorMessage {
                         JarvisInsightsCard {
                             Text(errorMessage).accessibilityIdentifier("proactive.xWatch.error")
@@ -214,7 +237,7 @@ private struct JarvisXWatchEditor: View {
                             isDestructive: true) { confirmRemove = true }
                     }
                 }
-                .padding(JarvisPageHeaderMetrics.inset)
+                .jarvisPadding(.large)
             }
             .scrollDismissesKeyboard(.interactively)
             .disabled(working || readOnly)
@@ -238,41 +261,51 @@ private struct JarvisXWatchEditor: View {
             }
         }
         .interactiveDismissDisabled(working)
+        .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
     }
 
     private var matchCard: some View {
-        JarvisInsightsCard(title: "What to look for") {
+        JarvisInsightsCard {
             JarvisSegmentedBar(title: "Watch type", identifierPrefix: "proactive.xWatch.type",
                 items: [.init(tag: true, title: "Person"), .init(tag: false, title: "Topic")], selection: $person)
             if person {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     Text("X handle").font(.subheadline.weight(.semibold))
                     TextField("X handle", text: $handle, prompt: Text("@handle"))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+                        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
                         .accessibilityIdentifier("proactive.xWatch.handle")
                     if !handle.isEmpty, JarvisXWatch.normalizedHandle(handle) == nil {
-                        Text("Use 1–15 letters, numbers or underscores.").font(.footnote).foregroundStyle(.secondary)
+                        Text("Use 1–15 letters, numbers or underscores.").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
                 Divider()
             }
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
-                Text("What matters").font(.subheadline.weight(.semibold))
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                JarvisThemeHStack(spacing: .small) {
+                    Text("What matters").font(.subheadline.weight(.semibold)).accessibilityHidden(true)
+                    Spacer(minLength: 0)
+                    JarvisIconButton(title: expandsInterest ? "Collapse What matters" : "Expand What matters",
+                        systemImage: expandsInterest ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                        identifier: "proactive.xWatch.interest.expand") {
+                        expandsInterest.toggle()
+                    }
+                }
                 TextField("What matters", text: $draft.interest,
                     prompt: Text("e.g. Codex usage resets"), axis: .vertical)
-                    .lineLimit(1...4)
-                    .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+                    .lineLimit((expandsInterest ? 20 : 10)...)
+                    .jarvisPadding(.small)
+                    .jarvisGlassSurface(cornerRadius: JarvisSwiftUITheme.baseline.radius.control)
                     .accessibilityIdentifier("proactive.xWatch.interest")
                 if !draft.interest.isEmpty && JarvisXWatch.normalizedInterest(draft.interest) == nil {
-                    Text("Use one phrase with a letter or number, up to 240 characters.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("Describe the updates you want Jarvis to find.")
+                        .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             if !person {
                 Text("Specific topics limit how many posts X charges you to read.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -282,23 +315,23 @@ private struct JarvisXWatchEditor: View {
             deliveryRow("Inbox only", symbol: "tray", choice: .inbox)
             deliveryRow("Inbox + phone notification", symbol: "bell", choice: .push)
             Divider()
-            Toggle("Follow updates", isOn: $draft.enabled).tint(JarvisDesignTokens.primaryAccent)
-                .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
+            Toggle("Follow updates", isOn: $draft.enabled).tint(JarvisPalette.shared.primaryColor)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         }
     }
 
     private func deliveryRow(_ title: String, symbol: String, choice: JarvisXWatch.Delivery) -> some View {
         JarvisRowButton(identifier: "proactive.xWatch.delivery.\(choice.rawValue)",
             action: { draft.delivery = choice }) {
-            HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+            JarvisThemeHStack(spacing: .medium) {
                 Label(title, systemImage: symbol)
                 Spacer(minLength: 0)
                 if draft.delivery == choice {
-                    Image(systemName: "checkmark").foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    JarvisIcon(.checkmark).foregroundStyle(JarvisPalette.shared.primaryColor)
                         .accessibilityHidden(true)
                 }
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
         }
         .accessibilityAddTraits(draft.delivery == choice ? .isSelected : [])
     }

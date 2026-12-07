@@ -152,6 +152,8 @@
 "insights.statusExpand" = "Show reason";
 "insights.proactiveSettings" = "Settings";
 "insights.proactiveCheckNow" = "Check now";
+"insights.lastReflection" = "Profile reviewed · %@";
+"insights.lastReflectionChanged" = "About me updated · %@";
 "insights.proactiveChecking" = "Checking…";
 "insights.proactiveTabOpen" = "Open";
 "insights.proactiveTabEarlier" = "Earlier";

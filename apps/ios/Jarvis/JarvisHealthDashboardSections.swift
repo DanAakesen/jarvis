@@ -3,8 +3,21 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthDashboardMetrics {
+    static let healthLegendDotSize: CGFloat = 8
+    static let healthDonutInnerRatio: CGFloat = 0.78
+    static let healthHeroRingSize: CGFloat = 96
+}
+
+enum JarvisHealthMetrics {
+    static let chartHeight: CGFloat = 100
+    static let targetLineWidth: CGFloat = 1
+    static let targetLineDash: [CGFloat] = [4, 3]
+}
+
 struct JarvisHealthRingsSection<Accessory: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.jarvisTheme) private var theme
     let data: JarvisHealthDashboardData
     let period: JarvisHealthPeriod
     let language: JarvisAppLanguage
@@ -27,18 +40,18 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
 
     var body: some View {
         JarvisPageHeroCard(title: copy.text(.training), accessory: { accessory }) {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
-                HStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .large) {
+                JarvisThemeHStack(spacing: .large) {
                     workoutDonut
-                    VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-                        workoutLegend(.gym, title: .gym, tint: JarvisDesignTokens.healthAccent)
-                        workoutLegend(.run, title: .run, tint: JarvisDesignTokens.healthAccentSecondary)
+                    JarvisThemeVStack(spacing: .medium) {
+                        workoutLegend(.gym, title: .gym, tint: JarvisPalette.shared.primaryColor)
+                        workoutLegend(.run, title: .run, tint: JarvisPalette.shared.secondaryColor)
                     }
                 }
                 Divider()
                 let layout = dynamicTypeSize.isAccessibilitySize
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing))
-                    : AnyLayout(HStackLayout(alignment: .top, spacing: JarvisDesignTokens.healthSectionSpacing))
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.medium))
+                    : AnyLayout(HStackLayout(alignment: .top, spacing: theme.spacing.large))
                 layout {
                     trainingStat(stepCount.map { formatNumber($0, language: language) } ?? "—", title: .steps)
                     trainingStat(activityValue(exerciseTotal), title: .activeTime)
@@ -77,20 +90,20 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
         let run = workoutCount(.run) ?? 0
         let remaining = max((totalTarget ?? gym + run) - gym - run, 0)
         return Chart {
-            SectorMark(angle: .value("Gym", gym), innerRadius: .ratio(JarvisDesignTokens.healthDonutInnerRatio))
-                .foregroundStyle(JarvisDesignTokens.healthAccent)
-            SectorMark(angle: .value("Run", run), innerRadius: .ratio(JarvisDesignTokens.healthDonutInnerRatio))
-                .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
-            SectorMark(angle: .value("Remaining", gym + run + remaining == 0 ? 1 : remaining), innerRadius: .ratio(JarvisDesignTokens.healthDonutInnerRatio))
+            SectorMark(angle: .value("Gym", gym), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
+            SectorMark(angle: .value("Run", run), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
+                .foregroundStyle(JarvisPalette.shared.secondaryColor)
+            SectorMark(angle: .value("Remaining", gym + run + remaining == 0 ? 1 : remaining), innerRadius: .ratio(JarvisHealthDashboardMetrics.healthDonutInnerRatio))
                 .foregroundStyle(Color.secondary.opacity(0.2))
         }
         .chartLegend(.hidden)
-        .frame(width: JarvisDesignTokens.healthHeroRingSize, height: JarvisDesignTokens.healthHeroRingSize)
+        .frame(width: JarvisHealthDashboardMetrics.healthHeroRingSize, height: JarvisHealthDashboardMetrics.healthHeroRingSize)
         .overlay {
-            VStack(spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+            JarvisThemeVStack(spacing: .xSmall) {
                 Text(workoutTotal.map { formatNumber($0, language: language) } ?? "—").font(.title.weight(.semibold))
                 Text(totalTarget.map { String(format: copy.text(.totalTarget), formatNumber($0, language: language)) }
-                    ?? (data.trainingTargets == nil ? "—" : copy.text(.noTarget))).font(.caption2).foregroundStyle(.secondary)
+                    ?? (data.trainingTargets == nil ? "—" : copy.text(.noTarget))).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -101,7 +114,7 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
 
     private func workoutLegend(_ kind: JarvisHealthLogic.WorkoutKind, title: JarvisHealthLocalizationKey, tint: Color) -> some View {
         HStack {
-            Circle().fill(tint).frame(width: JarvisDesignTokens.healthLegendDotSize, height: JarvisDesignTokens.healthLegendDotSize).accessibilityHidden(true)
+            Circle().fill(tint).frame(width: JarvisHealthDashboardMetrics.healthLegendDotSize, height: JarvisHealthDashboardMetrics.healthLegendDotSize).accessibilityHidden(true)
             Text(copy.text(title)).font(.subheadline)
             Spacer(minLength: 0)
             Text("\(workoutCount(kind).map { formatNumber($0, language: language) } ?? "—") / \(target(kind).map { formatNumber($0, language: language) } ?? "—")")
@@ -111,9 +124,9 @@ struct JarvisHealthRingsSection<Accessory: View>: View {
     }
 
     private func trainingStat(_ value: String, title: JarvisHealthLocalizationKey) -> some View {
-        VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             Text(value).font(.title2.weight(.semibold))
-            Text(copy.text(title)).font(.caption).foregroundStyle(.secondary)
+            Text(copy.text(title)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -210,7 +223,7 @@ struct JarvisHealthSessionsSection: View {
     private var copy: JarvisHealthCopy { JarvisHealthCopy(language: language) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             JarvisSectionHeadline(copy.text(.recentSessions))
             JarvisRowGroup {
                 if read.state == .loading {
@@ -222,7 +235,7 @@ struct JarvisHealthSessionsSection: View {
                     if sessions.isEmpty {
                         Text(copy.text(.noSessions))
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .jarvisListRow(separator: false)
                     } else {
                         VStack(spacing: 0) {
@@ -272,33 +285,33 @@ struct JarvisHealthSessionsSection: View {
     }
 
     private func sessionLabel(title: String, date: String, row: [String: JSONValue]) -> some View {
-        HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             Image(systemName: sessionSymbol(row["workout_type"]?.stringValue))
-                .foregroundStyle(JarvisDesignTokens.healthAccent)
-                .frame(width: JarvisDesignTokens.healthControlHeight)
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
+                .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                 Text(title)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                 Text(JarvisHealthLocalization.formattedDate(date, language: language))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Spacer(minLength: 0)
             if let duration = row["duration_seconds"]?.numberValue, duration >= 0 {
                 Text(formatDuration(duration, language: language))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
             if row["id"]?.stringValue != nil, row["device_only"]?.booleanValue != true {
-                Image(systemName: "chevron.right")
+                JarvisIcon(.chevronRight)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(JarvisTextTone.tertiary.style)
                     .accessibilityHidden(true)
             }
         }
-        .frame(minHeight: JarvisDesignTokens.healthControlHeight)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -371,7 +384,7 @@ struct JarvisHealthBodySection: View {
                 }
                 metricRow(selected).id(selected.metricName)
             } else {
-                Text(copy.text(searchText.isEmpty ? .empty : .noResults)).font(.subheadline).foregroundStyle(.secondary)
+                Text(copy.text(searchText.isEmpty ? .empty : .noResults)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .task(id: "\(all)-\(dashboardLoadID?.uuidString ?? "")-\(retry)") {
@@ -408,13 +421,13 @@ struct JarvisHealthPanel<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             JarvisSectionHeadline(title)
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 content
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(JarvisPageHeaderMetrics.heroInset)
+            .jarvisPadding(.large)
             .jarvisDashboardSurface()
         }
     }
@@ -427,21 +440,21 @@ struct JarvisHealthStateLine: View {
     private var copy: JarvisHealthCopy { JarvisHealthCopy(language: language) }
 
     var body: some View {
-        HStack(spacing: JarvisDesignTokens.notesInlineSpacing) {
+        JarvisThemeHStack(spacing: .xSmall) {
             if state == .loading {
                 JarvisLoadingView()
                     .controlSize(.small)
                     .accessibilityHidden(true)
             } else if state == .offline {
-                Image(systemName: "wifi.slash")
+                JarvisIcon(.wifiSlash)
                     .accessibilityHidden(true)
             } else if state == .failed {
-                Image(systemName: "exclamationmark.triangle")
+                JarvisIcon(.exclamationmarkTriangle)
                     .accessibilityHidden(true)
             }
             Text(label)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityElement(children: .combine)
     }

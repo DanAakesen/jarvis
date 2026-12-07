@@ -78,7 +78,11 @@ private struct JarvisEdgeSwipeBack: ViewModifier {
 extension View {
     /// Keeps the system edge-swipe back working for every page pushed on the enclosing navigation stack.
     func jarvisSwipeBack() -> some View {
-        background { JarvisSwipeBackEnabler().frame(width: 0, height: 0).accessibilityHidden(true) }
+        background {
+            JarvisSwipeBackEnabler()
+                .frame(width: 0, height: 0) // design-guard: allow numericFrame — invisible navigation controller bridge
+                .accessibilityHidden(true)
+        }
     }
 
     /// Edge-swipe back for a page whose back button changes its own state instead of popping a stack.

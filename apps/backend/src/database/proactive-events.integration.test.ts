@@ -144,6 +144,19 @@ describe('proactive event queue on SQL Server', () => {
     expect(recordset.map((row) => row.outcome)).toEqual(['outreach x (medium)', 'rule: stale']);
   });
 
+  it('reads only bounded background outreach receipts from settled SQL events', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    const held = await queue.enqueue(event('outreach-held'), now);
+    await queue.settle([{ id: held.id, outcome: 'background_outreach:held:missing_evidence', batchId: randomUUID() }], now);
+    expect(await queue.lastOutreach()).toEqual({
+      at: now, outcome: 'held', reason: 'The source evidence could not be verified.',
+    });
+    const later = new Date(now.getTime() + 1);
+    const quiet = await queue.enqueue({ ...event('outreach-quiet'), occurredAt: later }, later);
+    await queue.settle([{ id: quiet.id, outcome: 'background_outreach:quiet', batchId: randomUUID() }], later);
+    expect(await queue.lastOutreach()).toEqual({ at: later, outcome: 'quiet' });
+  });
+
   it('records baseline events as seen and purges old processed events', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     await queue.enqueue({ ...event('baseline'), baseline: true }, now);

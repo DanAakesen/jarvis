@@ -31,7 +31,7 @@ extension ChatToolStatus {
     var iconColor: Color {
         switch self {
         case .running: .primary
-        case .succeeded: JarvisDesignTokens.primaryAccent
+        case .succeeded: JarvisPalette.shared.primaryColor
         case .failed: .red
         case .refused: .secondary
         }
@@ -139,13 +139,13 @@ struct JarvisToolActivityRow: View {
     var isExpanded: Bool?
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: JarvisDesignTokens.iconLabelSpacing) {
+        JarvisThemeHStack(alignment: .firstTextBaseline, spacing: .compact) {
             JarvisToolActivityIcon(kind: kind, status: status)
             JarvisToolActivityLabel(title: title, status: status, statusText: statusText)
             if let isExpanded {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                JarvisIcon(isExpanded ? .chevronDown : .chevronRight)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityHidden(true)
             }
             Spacer(minLength: 0)

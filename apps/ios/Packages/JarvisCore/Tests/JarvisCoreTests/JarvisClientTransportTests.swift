@@ -54,8 +54,10 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertNil(JarvisXWatch.normalizedHandle("@@name"))
         XCTAssertEqual(JarvisXWatch.normalizedInterest("  Battery   chemistry "), "Battery chemistry")
         XCTAssertNil(JarvisXWatch.normalizedInterest("😄"))
-        XCTAssertNil(JarvisXWatch.normalizedInterest("line\nbreak"))
-        XCTAssertNil(JarvisXWatch.normalizedInterest(String(repeating: "a", count: 241)))
+        XCTAssertEqual(JarvisXWatch.normalizedInterest("line\r\nbreak"), "line\nbreak")
+        let longInterest = String(repeating: "Codex resets ", count: 30).trimmingCharacters(in: .whitespaces)
+        XCTAssertEqual(JarvisXWatch.normalizedInterest(longInterest), longInterest)
+        XCTAssertNil(JarvisXWatch.normalizedInterest("Codex\u{0}resets"))
         let original = JarvisXWatch(id: "sample", interest: "Quarterly reports")
         var edited = original
         edited.interest = "Annual reports"
@@ -136,6 +138,38 @@ final class JarvisClientTransportTests: XCTestCase {
             XCTAssertEqual(request.url.path, "/api/settings")
             XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: XCTUnwrap(request.body)), patch)
         }
+    }
+
+    func testAppearanceRegistryCanValidateNewFieldsBeforeSaving() async throws {
+        let registry = try JSONDecoder().decode(JarvisSettingsValue.self, from: Data(#"""
+        {
+            "example-toggle": {"schema": {"type": "boolean"}},
+            "example-strength": {"schema": {"type": "number", "minimum": 0.1, "maximum": 0.9}},
+            "example-shade": {"schema": {"type": ["string", "null"]}}
+        }
+        """#.utf8))
+        let response = jsonResponse(status: 200, body: ["settings": [:], "options": [:], "credentials": []])
+        let transport = FakeHTTPTransport([.response(response)])
+        let client = JarvisSettingsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let valid = JarvisSettingsPatch(areas: ["appearance": [
+            "example-toggle": .boolean(true), "example-strength": .number(0.5), "example-shade": .null,
+        ]])
+
+        let invalid: [[String: JarvisSettingsValue]] = [
+            ["unknown": .boolean(true)], ["example-strength": .integer(1)], ["example-shade": .string("red")],
+        ]
+        for fields in invalid {
+            do {
+                _ = try await client.saveSettings(.init(areas: ["appearance": fields]), appearanceRegistry: registry)
+                XCTFail("Invalid appearance field reached the transport")
+            } catch JarvisSettingsClientError.invalidRequest {}
+        }
+
+        _ = try await client.saveSettings(valid, appearanceRegistry: registry)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 1)
+        let body = try XCTUnwrap(requests.first?.body)
+        XCTAssertEqual(try JSONDecoder().decode(JarvisSettingsPatch.self, from: body), valid)
     }
 
     func testOwnerCanReadEditAndReopenBothTargetPages() async throws {

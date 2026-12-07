@@ -4,6 +4,9 @@ import SwiftUI
 
 /// Shared task anatomy, inside a native List so swipe completion remains available.
 struct JarvisTaskListRow: View {
+    private static let scopeDotSize: CGFloat = 7
+
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 20
     @ScaledMetric(relativeTo: .subheadline) private var maximumDueWidth: CGFloat = 120
@@ -18,7 +21,7 @@ struct JarvisTaskListRow: View {
     private var priorityColor: Color {
         switch task.priority {
         case .high: .red
-        case .medium: JarvisDesignTokens.primaryAccent
+        case .medium: JarvisPalette.shared.primaryColor
         case .normal: .secondary
         }
     }
@@ -58,23 +61,23 @@ struct JarvisTaskListRow: View {
 
     private var shape: UnevenRoundedRectangle {
         UnevenRoundedRectangle(
-            topLeadingRadius: isFirst ? JarvisDesignTokens.surfaceRadius : 0,
-            bottomLeadingRadius: isLast ? JarvisDesignTokens.surfaceRadius : 0,
-            bottomTrailingRadius: isLast ? JarvisDesignTokens.surfaceRadius : 0,
-            topTrailingRadius: isFirst ? JarvisDesignTokens.surfaceRadius : 0
+            topLeadingRadius: isFirst ? theme.radius.surface : 0,
+            bottomLeadingRadius: isLast ? theme.radius.surface : 0,
+            bottomTrailingRadius: isLast ? theme.radius.surface : 0,
+            topTrailingRadius: isFirst ? theme.radius.surface : 0
         )
     }
 
     var body: some View {
         JarvisRowButton(identifier: "\(accessibilityPrefix).open", action: onOpen) {
-            HStack(alignment: .center, spacing: JarvisPageHeaderMetrics.spacing) {
-                Image(systemName: "checklist")
+            JarvisThemeHStack(alignment: .center, spacing: .medium) {
+                JarvisIcon(.checklist)
                     .font(.system(size: iconSize, weight: .regular))
-                    .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                    .frame(width: iconSize + JarvisPageHeaderMetrics.rowLineSpacing,
-                           height: iconSize + JarvisPageHeaderMetrics.rowLineSpacing)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
+                    .frame(width: iconSize + theme.spacing.xSmall,
+                           height: iconSize + theme.spacing.xSmall)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     title
                     if dynamicTypeSize.isAccessibilitySize {
                         metadata
@@ -82,7 +85,7 @@ struct JarvisTaskListRow: View {
                     } else {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             metadata
-                            Spacer(minLength: JarvisPageHeaderMetrics.actionSpacing)
+                            Spacer(minLength: theme.spacing.small)
                             dueLabel
                                 .frame(maxWidth: maximumDueWidth, alignment: .trailing)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -90,7 +93,7 @@ struct JarvisTaskListRow: View {
                     }
                 }
             }
-            .frame(minHeight: JarvisDesignTokens.controlMinimumHeight, alignment: .leading)
+            .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
             .jarvisListRow(separator: !isLast)
         }
         .accessibilityLabel(JarvisTaskTitle.plain(task.text))
@@ -103,7 +106,7 @@ struct JarvisTaskListRow: View {
     private var title: some View {
         Text(JarvisTaskTitle.formatted(task.text))
             .font(.body)
-            .foregroundStyle(.primary)
+            .foregroundStyle(JarvisTextTone.primary.style)
             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -121,14 +124,14 @@ struct JarvisTaskListRow: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .font(.footnote)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(JarvisTextTone.secondary.style)
     }
 
     private var scopeLabel: some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(task.scope == .work ? JarvisDesignTokens.primaryAccent : JarvisDesignTokens.notesFolderPersonal)
-                .frame(width: 7, height: 7)
+                .fill(task.scope == .work ? JarvisPalette.shared.primaryColor : JarvisNotesFolderPalette.personal)
+                .frame(width: Self.scopeDotSize, height: Self.scopeDotSize)
                 .accessibilityHidden(true)
             Text(scope).fixedSize()
         }
@@ -139,7 +142,7 @@ struct JarvisTaskListRow: View {
             // List's automatic Label style can hide the word and give the symbol
             // an expanded row proposal. Keep this compact metadata explicit.
             HStack(spacing: 3) {
-                Image(systemName: "flag").accessibilityHidden(true)
+                JarvisIcon(.flag).accessibilityHidden(true)
                 Text(priority)
             }
             .foregroundStyle(priorityColor)
@@ -152,7 +155,7 @@ struct JarvisTaskListRow: View {
             Text(due)
                 .font(.subheadline)
                 .multilineTextAlignment(dynamicTypeSize.isAccessibilitySize ? .leading : .trailing)
-                .foregroundStyle(overdue ? Color.red : Color.secondary)
+        .foregroundStyle(overdue ? JarvisStatusRole.overdue.color : Color.secondary)
         }
     }
 }

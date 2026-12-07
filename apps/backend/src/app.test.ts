@@ -165,8 +165,7 @@ describe('Fastify backend', () => {
     const transcribe = vi.fn<WatchTranscriber>(async (_audio, requestSignal, stage) => {
       signal = requestSignal;
       stage?.('token_acquired');
-      stage?.('recognizer_started');
-      stage?.('audio_written');
+      stage?.('transcription_requested');
       started();
       return new Promise(() => {});
     });
@@ -183,8 +182,8 @@ describe('Fastify backend', () => {
     expect(response.json()).toEqual({ error: 'Transcription timed out' });
     expect(signal?.aborted).toBe(true);
     const logs = records.map((record) => JSON.parse(record) as { msg?: string; stage?: string; durationMs?: number; status?: string; reason?: string });
-    for (const stage of ['request_accepted', 'owner_authenticated', 'audio_received', 'token_acquired', 'recognizer_started',
-      'audio_written', 'deadline_exceeded', 'completed']) {
+    for (const stage of ['request_accepted', 'owner_authenticated', 'audio_received', 'token_acquired',
+      'transcription_requested', 'deadline_exceeded', 'completed']) {
       expect(logs.some((entry) => entry.msg === 'watch_transcription.stage' && entry.stage === stage &&
         typeof entry.durationMs === 'number')).toBe(true);
     }
@@ -195,16 +194,16 @@ describe('Fastify backend', () => {
       stage: 'audio_received', audioBytes: 2, audioMs: 0,
     }));
     expect(logs).toContainEqual(expect.objectContaining({
-      stage: 'deadline_exceeded', lastStage: 'audio_written',
+      stage: 'deadline_exceeded', lastStage: 'transcription_requested',
     }));
     expect(records.join('')).not.toContain('AAA=');
     expect(records.join('')).not.toContain('a.b.c');
     transcribe.mockResolvedValueOnce('recovered');
     expect((await call()).json()).toEqual({ text: 'recovered' });
   });
-  it('records sanitized completion outcomes and recognition stop reasons', async () => {
+  it('records sanitized completion outcomes and recognition metadata', async () => {
     const transcribe = vi.fn<WatchTranscriber>(async (_audio, _signal, stage) => {
-      stage?.('recognizer_cancelled', 'end_of_stream');
+      stage?.('first_recognized', { language: 'da' });
       return 'private speech';
     });
     const { app, records } = fixture({ watchTranscriber: transcribe });
@@ -212,22 +211,23 @@ describe('Fastify backend', () => {
     const call = () => app.inject({ method: 'POST', url: '/watch/transcribe', headers, payload: { audio: 'AAA=' } });
     expect((await call()).statusCode).toBe(200);
     transcribe.mockImplementationOnce(async (_audio, _signal, stage) => {
-      stage?.('recognizer_cancelled', 'provider_cancelled');
+      stage?.('transcription_response', { errorCode: 429 });
       throw new Error('private provider error');
     });
     expect((await call()).statusCode).toBe(503);
     transcribe.mockImplementationOnce(async (_audio, _signal, stage) => {
-      stage?.('recognizer_stopped', 'stop_awaiting_cancellation');
-      stage?.('recognizer_cancelled', 'end_of_stream');
+      stage?.('transcription_response');
       return '';
     });
     expect((await call()).statusCode).toBe(200);
     const logs = records.map(record => JSON.parse(record) as { stage?: string; status?: string; reason?: string });
     expect(logs.filter(record => record.stage === 'completed')).toEqual([
-      expect.objectContaining({ status: 'success', reason: 'end_of_stream' }),
-      expect.objectContaining({ status: 'failure', reason: 'provider_cancelled' }),
-      expect.objectContaining({ status: 'success', reason: 'end_of_stream' }),
+      expect.objectContaining({ status: 'success', reason: 'completed' }),
+      expect.objectContaining({ status: 'failure', reason: 'request_failed' }),
+      expect.objectContaining({ status: 'success', reason: 'completed' }),
     ]);
+    expect(logs).toContainEqual(expect.objectContaining({ stage: 'first_recognized', language: 'da' }));
+    expect(logs).toContainEqual(expect.objectContaining({ stage: 'transcription_response', errorCode: 429 }));
     expect(records.join('')).not.toContain('private speech');
     expect(records.join('')).not.toContain('private provider error');
   });

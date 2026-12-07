@@ -44,7 +44,7 @@ struct JarvisHealthLiftLog: View {
                 JarvisHealthStateLine(state: .loading, language: language)
             } else {
                 Text(copy.text(failed ? .loadFailed : searchText.isEmpty ? .noLifts : .noResults))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
     }
@@ -63,7 +63,7 @@ struct JarvisHealthLiftLog: View {
     }
 
     private func liftContent(_ lift: [String: JSONValue]) -> some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             Text(lift["exerciseName"]?.stringValue ?? "").font(.body.weight(.medium))
             let metrics = [
                 lift["weightKg"]?.numberValue.map { "\($0.formatted()) kg" },
@@ -72,11 +72,11 @@ struct JarvisHealthLiftLog: View {
             ].compactMap { $0 }
             Text(metrics.joined(separator: " · "))
             .font(.subheadline)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
             if let performedAt = lift["performedAt"]?.stringValue {
                 Text(JarvisHealthLocalization.formattedDateTime(performedAt, language: language))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -3,6 +3,11 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
+private enum JarvisVoiceActivityMetrics {
+    static let liveActivityOrbSize: CGFloat = 46
+    static let liveActivityWaveformHeight: CGFloat = 28
+}
+
 @main
 struct JarvisVoiceActivityBundle: WidgetBundle {
     var body: some Widget {
@@ -15,6 +20,7 @@ struct JarvisVoiceActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: VoiceActivityAttributes.self) { context in
             VoiceActivityPresentation(attributes: context.attributes, state: context.state)
+                .jarvisSharedThemeProfile()
                 .activityBackgroundTint(Color.black.opacity(0.86))
                 .activitySystemActionForegroundColor(context.state.appearance.primaryDarkColor)
         } dynamicIsland: { context in
@@ -31,7 +37,7 @@ struct JarvisVoiceActivity: Widget {
                     )
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         Text(VoiceLiveActivityCopy.title.text(language: context.attributes.appLanguage))
                             .font(.headline)
                             .foregroundStyle(.white)
@@ -42,6 +48,7 @@ struct JarvisVoiceActivity: Widget {
                         .foregroundStyle(context.state.appearance.secondaryDarkColor)
                         .lineLimit(1)
                     }
+                    .jarvisSharedThemeProfile()
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text(context.attributes.startedAt, style: .timer)
@@ -54,52 +61,8 @@ struct JarvisVoiceActivity: Widget {
                         )
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: JarvisDesignTokens.compactSpacing + 4) {
-                        VoiceActivityWaveformView(
-                            color: context.state.appearance.primaryDarkColor,
-                            levels: context.state.waveform,
-                            barCount: VoiceWaveform.sampleCount,
-                            height: JarvisDesignTokens.liveActivityWaveformHeight,
-                            language: context.attributes.appLanguage
-                        )
-                        HStack(spacing: JarvisDesignTokens.compactSpacing + 4) {
-                            Button(intent: MuteVoiceActivityIntent(
-                                sessionID: context.attributes.sessionID.uuidString,
-                                muted: !context.state.isMuted
-                            )) {
-                                Label(
-                                    (context.state.isMuted ? VoiceLiveActivityCopy.unmute : .mute)
-                                        .text(language: context.attributes.appLanguage),
-                                    systemImage: context.state.isMuted ? "mic" : "mic.slash"
-                                )
-                                .font(.caption)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .frame(maxWidth: .infinity, minHeight: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(context.state.appearance.primaryDarkColor)
-                            .background(.white.opacity(0.08), in: Capsule())
-
-                            Button(intent: EndVoiceActivityIntent(
-                                sessionID: context.attributes.sessionID.uuidString
-                            )) {
-                                Label(
-                                    VoiceLiveActivityCopy.end.text(language: context.attributes.appLanguage),
-                                    systemImage: "stop.fill"
-                                )
-                                .font(.caption)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, minHeight: 36)
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(context.state.appearance.primaryDarkColor)
-                            .background(
-                                context.state.appearance.primaryDarkColor.opacity(0.12),
-                                in: Capsule()
-                            )
-                        }
-                    }
+                    VoiceActivityExpandedControls(attributes: context.attributes, state: context.state)
+                        .jarvisSharedThemeProfile()
                 }
             } compactLeading: {
                 VoiceActivityMark(
@@ -139,12 +102,13 @@ struct JarvisVoiceActivity: Widget {
 
 private struct VoiceActivityPresentation: View {
     @Environment(\.activityFamily) private var family
+    @Environment(\.jarvisTheme) private var theme
     let attributes: VoiceActivityAttributes
     let state: VoiceActivityAttributes.ContentState
 
     var body: some View {
         if family == .small {
-            HStack(spacing: JarvisDesignTokens.rowSpacing) {
+            HStack(spacing: theme.spacing.medium) {
                 JarvisOrb(activity: JarvisOrbActivity(livePhase: state.phase), size: 32,
                           isStatic: true, palette: state.appearance)
                 VStack(alignment: .leading) {
@@ -155,6 +119,52 @@ private struct VoiceActivityPresentation: View {
             }
         } else {
             VoiceLockScreenView(attributes: attributes, state: state)
+        }
+    }
+}
+
+private struct VoiceActivityExpandedControls: View {
+    @Environment(\.jarvisTheme) private var theme
+    let attributes: VoiceActivityAttributes
+    let state: VoiceActivityAttributes.ContentState
+
+    var body: some View {
+        VStack(spacing: theme.spacing.small) {
+            VoiceActivityWaveformView(
+                color: state.appearance.primaryDarkColor,
+                levels: state.waveform,
+                barCount: VoiceWaveform.sampleCount,
+                height: JarvisVoiceActivityMetrics.liveActivityWaveformHeight,
+                language: attributes.appLanguage
+            )
+            HStack(spacing: theme.spacing.small) {
+                Button(intent: MuteVoiceActivityIntent(
+                    sessionID: attributes.sessionID.uuidString,
+                    muted: !state.isMuted
+                )) {
+                    Label(
+                        (state.isMuted ? VoiceLiveActivityCopy.unmute : .mute).text(language: attributes.appLanguage),
+                        systemImage: state.isMuted ? "mic" : "mic.slash"
+                    )
+                    .font(.caption)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(state.appearance.primaryDarkColor)
+                .background(.white.opacity(0.08), in: Capsule())
+
+                Button(intent: EndVoiceActivityIntent(sessionID: attributes.sessionID.uuidString)) {
+                    Label(VoiceLiveActivityCopy.end.text(language: attributes.appLanguage), systemImage: "stop.fill")
+                        .font(.caption)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(state.appearance.primaryDarkColor)
+                .background(state.appearance.primaryDarkColor.opacity(0.12), in: Capsule())
+            }
         }
     }
 }
@@ -209,6 +219,7 @@ private struct VoiceActivityWaveformView: View {
 }
 
 struct VoiceLockScreenView: View {
+    @Environment(\.jarvisTheme) private var theme
     let attributes: VoiceActivityAttributes
     let state: VoiceActivityAttributes.ContentState
 
@@ -217,20 +228,20 @@ struct VoiceLockScreenView: View {
     }
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.liveActivitySpacing) {
-            HStack(spacing: JarvisDesignTokens.rowSpacing) {
+        VStack(spacing: theme.spacing.small) {
+            HStack(spacing: theme.spacing.medium) {
                 JarvisOrb(
-                    activity: JarvisOrbActivity(livePhase: state.phase), size: JarvisDesignTokens.liveActivityOrbSize,
+                    activity: JarvisOrbActivity(livePhase: state.phase), size: JarvisVoiceActivityMetrics.liveActivityOrbSize,
                     isStatic: true, palette: state.appearance
                 )
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
                     Text(text(.title)).font(.headline).foregroundStyle(.white)
                     Text(voiceActivityStatusText(state.phase, language: attributes.appLanguage))
                         .font(.subheadline)
                         .foregroundStyle(state.appearance.secondaryDarkColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: JarvisDesignTokens.compactSpacing)
+                Spacer(minLength: theme.spacing.xSmall)
                 Text(attributes.startedAt, style: .timer)
                     .monospacedDigit()
                     .font(.subheadline)
@@ -254,16 +265,16 @@ struct VoiceLockScreenView: View {
                 }
                 .frame(height: geometry.size.height)
             }
-            .frame(height: JarvisDesignTokens.liveActivityWaveformHeight)
+            .frame(height: JarvisVoiceActivityMetrics.liveActivityWaveformHeight)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text(.waveform))
 
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: JarvisDesignTokens.rowSpacing) { controls }
-                VStack(spacing: JarvisDesignTokens.compactSpacing) { controls }
+                HStack(spacing: theme.spacing.medium) { controls }
+                VStack(spacing: theme.spacing.xSmall) { controls }
             }
         }
-        .padding(JarvisDesignTokens.liveActivityInset)
+        .padding(theme.spacing.medium)
         .font(.subheadline)
         .environment(\.locale, JarvisAppLanguage.default.locale)
     }
@@ -274,18 +285,18 @@ struct VoiceLockScreenView: View {
             sessionID: attributes.sessionID.uuidString, muted: !state.isMuted
         )) {
             Label(text(state.isMuted ? .unmute : .mute), systemImage: state.isMuted ? "mic" : "mic.slash")
-                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
+                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
         }
         .buttonStyle(.plain)
         .foregroundStyle(state.appearance.primaryDarkColor)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: theme.radius.card))
 
         Button(intent: EndVoiceActivityIntent(sessionID: attributes.sessionID.uuidString)) {
             Label(text(.end), systemImage: "stop.fill")
-                .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.controlMinimumHeight)
+                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
         }
         .buttonStyle(.plain)
         .foregroundStyle(state.appearance.primaryDarkColor)
-        .background(state.appearance.primaryDarkColor.opacity(0.12), in: RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceCornerRadius))
+        .background(state.appearance.primaryDarkColor.opacity(0.12), in: RoundedRectangle(cornerRadius: theme.radius.card))
     }
 }

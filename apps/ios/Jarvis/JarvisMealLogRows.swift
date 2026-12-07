@@ -29,7 +29,7 @@ struct JarvisMealLogRows: View {
                             energy(meal)
                         }
                     }.font(.subheadline.weight(.semibold))
-                    Text(detail(for: meal)).font(.caption).foregroundStyle(.secondary)
+                    Text(detail(for: meal)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     let macros = nutrients(for: meal)
                     if !macros.isEmpty { Text(macros).font(.caption) }
                 }
@@ -38,26 +38,26 @@ struct JarvisMealLogRows: View {
                 if meal.id != meals.last?.id { Divider() }
             }
             if loading {
-                ProgressView().accessibilityLabel("Loading meals")
+                JarvisProgressIndicator().accessibilityLabel("Loading meals")
             } else if let failure {
-                Text(failure.title(language: language)).font(.footnote).foregroundStyle(.secondary)
+                Text(failure.title(language: language)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 if client != nil {
                     JarvisLabelledButton(title: copy.text(.retry), action: requestPage)
                 }
             } else if meals.isEmpty {
-                Text("No meals logged in this period.").font(.subheadline).foregroundStyle(.secondary)
+                Text("No meals logged in this period.").font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             } else if next != nil {
                 JarvisLabelledButton(title: copy.text(.loadMore), action: requestPage)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
+        .jarvisPadding(.vertical, .xSmall)
         .task(id: request) { await loadPage() }
     }
 
     @ViewBuilder private func energy(_ meal: JarvisMealLogPage.Meal) -> some View {
         if let kcal = meal.kcal {
-            Text("\(quantity(kcal)) kcal").foregroundStyle(JarvisDesignTokens.healthAccent)
+            Text("\(quantity(kcal)) kcal").foregroundStyle(JarvisPalette.shared.primaryColor)
         }
     }
 

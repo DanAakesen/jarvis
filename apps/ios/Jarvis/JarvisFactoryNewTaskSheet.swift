@@ -78,7 +78,7 @@ struct JarvisFactoryNewTaskSheet: View {
                     TextField(copy.text(.titleField), text: $title)
                         .accessibilityLabel(copy.text(.titleField))
                     TextField(copy.text(.requestField), text: $request, axis: .vertical)
-                        .lineLimit(JarvisDesignTokens.factoryMultilineMinimumLines...JarvisDesignTokens.factoryMultilineMaximumLines)
+                        .lineLimit(JarvisFactoryMetrics.multilineMinimumLines...JarvisFactoryMetrics.multilineMaximumLines)
                         .accessibilityLabel(copy.text(.requestField))
                 }
 
@@ -131,7 +131,7 @@ struct JarvisFactoryNewTaskSheet: View {
                     }
                     if policySaveFailed {
                         Text(copy.text(.policySaveFailed))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
                         JarvisLabelledButton(title: copy.text(.retry), isDisabled: savingPolicy) {
                             Task { await savePolicy(policy) }
                         }
@@ -141,7 +141,7 @@ struct JarvisFactoryNewTaskSheet: View {
                 if createFailed {
                     Section {
                         Text(copy.text(.createFailed))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
                     }
                 }
             }

@@ -96,6 +96,7 @@ type PushMapping = {
   readonly ref: string;
   readonly sha: string;
   readonly at: string;
+  readonly jarvisPaths?: readonly string[];
 };
 
 type DeploymentStatusMapping = {
@@ -332,10 +333,19 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
   if (event === 'push') {
     const ref = text(payload.ref, 512);
     const after = sha(payload.after);
-    const at = timestamp(object(payload.repository)?.pushed_at);
-    return ref && after && at && !/^0+$/u.test(after)
-      ? { kind: 'push', repository: repo, ref, sha: after, at }
-      : undefined;
+    const pushedAt = object(payload.repository)?.pushed_at;
+    const at = typeof pushedAt === 'number' && Number.isSafeInteger(pushedAt) && pushedAt >= 0 && pushedAt <= 253402300799
+      ? new Date(pushedAt * 1000).toISOString() : timestamp(pushedAt);
+    if (!ref || !after || !at || /^0+$/u.test(after)) return undefined;
+    const sender = object(payload.sender);
+    const head = object(payload.head_commit);
+    // The mirror uses the same installation identity to transport edits from Obsidian.
+    const jarvisPaths = sender?.type === 'Bot' && sender.login === 'jarvis-software-factory[bot]' &&
+      head?.id === after && head.message !== 'Update vault mirror'
+      ? [head.added, head.modified, head.removed].flatMap(paths => (Array.isArray(paths) ? paths.slice(0, 500) : [])
+        .filter((path): path is string => typeof path === 'string' && path.length <= 1_024))
+      : [];
+    return { kind: 'push', repository: repo, ref, sha: after, at, ...(jarvisPaths.length ? { jarvisPaths } : {}) };
   }
 
   if (event === 'deployment_status') {

@@ -39,7 +39,7 @@ describe('daily Azure cost report', () => {
     const payload = replyNotificationPayload({
       sessionId: '1', messageId: '2', proactiveText: report.text, subscriptionSummary: report.subscriptionSummary,
     });
-    expect(JSON.parse(payload.toString()).aps.alert).toEqual({ title: 'Azure subscription', body: 'DKK 24.00 · June so far' });
+    expect(JSON.parse(payload.toString()).aps.alert).toEqual({ title: 'Azure costs', body: report.text });
   });
 
   it('includes earlier posted charges and revisions each day and starts fresh on December 1', async () => {

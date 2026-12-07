@@ -4,6 +4,9 @@ import SwiftUI
 
 /// All-time data is fetched only while its card is open in the All period.
 struct JarvisHistoryChart: View {
+    private static let monthlyTrendHeight: CGFloat = 90
+    private static let workoutHistoryHeight: CGFloat = 124
+
     let metric: JarvisHistoryMetric
     let client: JarvisHealthClient?
     @State private var history: JarvisMonthlyHistory?
@@ -28,20 +31,20 @@ struct JarvisHistoryChart: View {
                     let total = months.reduce(0) { $0 + $1.total }
                     let days = months.reduce(0) { $0 + $1.days }
                     let value = total / Double(days)
-                    Text(formatted(value)).font(.title2.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent)
+                    Text(formatted(value)).font(.title2.bold()).foregroundStyle(JarvisPalette.shared.primaryColor)
                     Text(caption).font(.subheadline)
                     Chart(months) { item in
                         BarMark(x: .value("Month", item.month),
                                 y: .value(caption, item.average))
-                            .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                            .foregroundStyle(JarvisPalette.shared.primaryColor)
                     }
                     .chartXAxis(.hidden)
-                    .frame(height: 90)
+                    .frame(height: Self.monthlyTrendHeight)
                     HStack {
                         Text(first.month)
                         Spacer()
                         if last.id != first.id { Text(last.month) }
-                    }.font(.caption).foregroundStyle(.secondary)
+                    }.font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 } else { Text("No recorded history").font(.footnote) }
             } else if failed {
                 Text("History unavailable").font(.footnote)
@@ -66,15 +69,15 @@ struct JarvisHistoryChart: View {
         JarvisTrainingTotals(count: formatted(count), calories: calories.isEmpty && count > 0 ? "—" :
             (Double(measured) < count ? "≥ " : "") + formatted(calories.reduce(0, +)))
         if months.isEmpty {
-            Text("No recorded workouts").font(.footnote).foregroundStyle(.secondary)
+            Text("No recorded workouts").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         } else if calories.isEmpty {
-            Text("Workout calories unavailable").font(.footnote).foregroundStyle(.secondary)
+            Text("Workout calories unavailable").font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
         } else {
             Text(caption).font(.subheadline.weight(.semibold))
             Chart(months) { item in
                 if let kcal = item.activeKcal {
                     BarMark(x: .value("Month", item.month), y: .value("Active kcal", kcal))
-                        .foregroundStyle(JarvisDesignTokens.healthAccentSecondary)
+                        .foregroundStyle(JarvisPalette.shared.secondaryColor)
                 }
             }
             .chartXScale(domain: months.map(\.month))
@@ -83,7 +86,7 @@ struct JarvisHistoryChart: View {
                     AxisValueLabel()
                 }
             }
-            .frame(height: 124)
+            .frame(height: Self.workoutHistoryHeight)
         }
     }
 

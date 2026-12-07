@@ -136,6 +136,7 @@ export interface ConversationStore {
     readonly replyNotification?: {
       readonly ownerObjectId: string;
       readonly turnMessageId?: string;
+      readonly notificationTitle?: string;
       /** Bounded source/policy evidence for proactive continuity; never enters the APNs payload. */
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
@@ -155,6 +156,7 @@ export interface ConversationStore {
     readonly replyNotification?: {
       readonly ownerObjectId: string;
       readonly turnMessageId?: string;
+      readonly notificationTitle?: string;
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
     readonly at: Date;
@@ -177,6 +179,8 @@ export interface ConversationStore {
   getLatestDanMessageText?(sessionId: string): Promise<string | null>;
   /** The owner's own messages on every channel since a time, oldest first, at most 100. Used by the daily missed-capture audit. */
   readDanMessagesSince?(since: Date, limit: number): Promise<ReadonlyArray<{ readonly id: string; readonly text: string; readonly at: Date }>>;
+  /** Dan's messages after a durable identity cursor, oldest first; excludes runtime-test sessions. */
+  readDanMessagesAfter?(messageId: string, limit: number): Promise<ReadonlyArray<{ readonly id: string; readonly text: string; readonly at: Date }>>;
   /** Newest-first user chat text only; defaults to five messages and permits at most twenty. */
   readRecentUserMessages(limit?: number): Promise<string[]>;
   getHistory(input: {

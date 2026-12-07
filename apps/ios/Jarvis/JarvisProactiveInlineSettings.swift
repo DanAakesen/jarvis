@@ -3,6 +3,8 @@ import SwiftUI
 
 /// One draft and one revision for all editable sections. A failed write keeps the draft.
 struct JarvisProactiveInlineSettings<Review: View>: View {
+    private var instructionsEditorMinimumHeight: CGFloat { 128 }
+
     let client: JarvisProactiveClient?
     let language: JarvisAppLanguage
     let status: JarvisProactiveStatus?
@@ -25,7 +27,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
     private var isSaving: Bool { editor?.state == .saving }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthSectionSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
             JarvisInsightsCard(title: text(.reviewsTitle)) {
                 JarvisProactiveSettingsRow(client: client, language: language, readOnly: false, onFailure: { _ in })
                 review()
@@ -34,7 +36,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             if editor != nil { sections }
         }
         .environment(\.locale, language.locale)
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
         .task(id: loadToken) { await loadSettings() }
         .task(id: saveToken) { await performSave() }
     }
@@ -113,22 +115,6 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
     }
 
     @ViewBuilder private var sections: some View {
-        JarvisInsightsDisclosure(title: text(.editorGuidance)) {
-            Text(text(.editorPreferencesHint)).font(.footnote).foregroundStyle(.secondary)
-            if editor != nil {
-                TextEditor(text: draft(\.guidance, fallback: ""))
-                    .scrollContentBackground(.hidden)
-                    .frame(minHeight: 120)
-                    .accessibilityLabel(text(.editorGuidance))
-                    .accessibilityIdentifier("proactive.edit.guidance")
-                guidanceCounter
-                if (editor?.draft.guidance.count ?? 0) > JarvisProactiveLimits.guidanceLength {
-                    issue(.guidanceTooLong)
-                }
-            } else { pendingValue(text(.editorGuidance)) }
-
-            saveControl(.editorGuidance)
-        }.disabled(isSaving)
         JarvisInsightsDisclosure(title: text(.editorSources)) {
             ForEach(JarvisProactiveSourceID.allCases) { id in
                 if editor != nil {
@@ -136,11 +122,11 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         VStack(alignment: .leading) {
                             Text(text(id.localizationKey))
                             if let source = status?.sources.first(where: { $0.id == id }) {
-                                Text(sourceLine(source)).font(.caption).foregroundStyle(.secondary)
+                                Text(sourceLine(source)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                             }
                         }
                     }
-                        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .accessibilityIdentifier("proactive.edit.source.\(id.rawValue)")
                 } else { pendingValue(text(id.localizationKey)) }
             }
@@ -154,10 +140,10 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     Spacer(minLength: 0)
                     Text("\(budgetValue)")
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Slider(value: budgetSlider, in: Double(JarvisProactiveLimits.budgetRange.lowerBound)...Double(JarvisProactiveLimits.budgetRange.upperBound), step: 10)
-                    .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                    .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .accessibilityLabel(text(.editorBudget))
                     .accessibilityValue("\(budgetValue)")
                     .accessibilityIdentifier("proactive.edit.budget")
@@ -171,7 +157,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     Spacer(minLength: 0)
                     Text("\(backgroundTurns)")
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 Slider(
                     value: Binding(
@@ -181,18 +167,18 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     in: Double(JarvisProactiveLimits.backgroundTurnsRange.lowerBound)...Double(JarvisProactiveLimits.backgroundTurnsRange.upperBound),
                     step: 1
                 )
-                    .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                    .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                     .accessibilityLabel(text(.editorBackgroundTurns))
                     .accessibilityIdentifier("proactive.edit.backgroundTurns")
             } else { pendingValue(text(.editorBackgroundTurns)) }
             if let budget = status?.budget {
                 Text(JarvisInsightsLocalization.format(.proactiveBudgetSpend, language: language,
                     budget.estimatedSpendDkk.formatted() + " DKK", budget.monthlyLimitDkk.formatted() + " DKK"))
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
             if let today = status?.background?.today {
                 Text(JarvisInsightsLocalization.format(.proactiveTurnsToday, language: language,
-                    today.usedTurns, today.allowedTurns)).font(.footnote).foregroundStyle(.secondary)
+                    today.usedTurns, today.allowedTurns)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
             }
 
             saveControl(.budgetLimits)
@@ -201,8 +187,8 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             if editor == nil { pendingValue(text(.editorFeeds)) }
             ForEach(Array(feedRows.enumerated()), id: \.offset) { index, feed in
                 HStack(spacing: 8) {
-                    Image(systemName: "dot.radiowaves.up.forward")
-                        .foregroundStyle(.secondary)
+                    JarvisIcon(.dotRadiowavesUpForward)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityHidden(true)
                     Text(feed)
                         .font(.subheadline)
@@ -212,7 +198,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     JarvisIconButton(title: text(.editorRemoveFeed), systemImage: "minus.circle",
                         identifier: "proactive.edit.removeFeed.\(index)") { removeFeed(at: index) }
                 }
-                .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .accessibilityElement(children: .combine)
                 .accessibilityAction(named: text(.editorRemoveFeed)) { removeFeed(at: index) }
                 .accessibilityIdentifier("proactive.edit.feed.\(index)")
@@ -243,7 +229,7 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             ForEach(JarvisProactiveCategory.allCases) { id in
                 if editor != nil {
                     Toggle(text(id.localizationKey), isOn: categoryBinding(id))
-                        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+                        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .accessibilityIdentifier("proactive.edit.category.\(id.rawValue)")
                 } else { pendingValue(text(id.localizationKey)) }
             }
@@ -252,13 +238,13 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         }.disabled(isSaving)
         if editor?.saved.brainInstructions != nil {
             JarvisInsightsDisclosure(title: text(.editorBrainInstructions)) {
-                Text(text(.editorRoutineHint)).font(.footnote).foregroundStyle(.secondary)
+                Text(text(.editorRoutineHint)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 TextEditor(text: Binding(
                     get: { editor?.draft.brainInstructions ?? "" },
                     set: { editor?.draft.brainInstructions = $0 }
                 ))
                 .font(.body)
-                .frame(minHeight: 128)
+                .frame(minHeight: instructionsEditorMinimumHeight)
                 .scrollContentBackground(.hidden)
                 .accessibilityLabel(text(.editorBrainInstructions))
                 .accessibilityIdentifier("proactive.edit.brainInstructions")
@@ -291,9 +277,9 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
             Text(label)
             Spacer(minLength: 0)
             if case .loading = load { JarvisLoadingView().accessibilityHidden(true) }
-            else { Text("—").foregroundStyle(.secondary) }
+            else { Text("—").foregroundStyle(JarvisTextTone.secondary.style) }
         }
-        .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .accessibilityElement(children: .combine)
         .accessibilityValue(pendingText)
     }
@@ -331,23 +317,10 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         (editor?.draft.issues ?? []).filter { $0 == .invalidFeed || $0 == .tooManyFeeds }
     }
 
-    private var guidanceCounter: some View {
-        let count = editor?.draft.guidance.count ?? 0
-        return Text(
-            JarvisInsightsLocalization.format(
-                .editorGuidanceCount, language: language, count, JarvisProactiveLimits.guidanceLength
-            )
-        )
-        .font(.caption)
-        .monospacedDigit()
-        .foregroundStyle(count > JarvisProactiveLimits.guidanceLength ? Color.red : Color.secondary)
-        .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-
     private func issue(_ value: JarvisProactiveIssue) -> some View {
         Text(text(value.localizationKey))
             .font(.caption)
-            .foregroundStyle(.red)
+            .foregroundStyle(JarvisStatusRole.failure.color)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -360,13 +333,13 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                         JarvisLoadingView().accessibilityHidden(true)
                         Text(text(.editorSaving))
                     case .saved:
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(JarvisDesignTokens.secondaryAccent)
+                        JarvisIcon(.checkmarkCircleFill)
+                            .foregroundStyle(JarvisPalette.shared.secondaryColor)
                             .accessibilityHidden(true)
                         Text(text(.editorSaved))
                     case .failed(let failure):
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+                        JarvisIcon(.exclamationmarkTriangleFill)
+                            .foregroundStyle(JarvisStatusRole.failure.color)
                             .accessibilityHidden(true)
                         Text(failureText(failure))
                             .fixedSize(horizontal: false, vertical: true)

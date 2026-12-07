@@ -56,13 +56,13 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
 
     var body: some View {
         let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
-        HStack(spacing: JarvisDesignTokens.chatComposerSpacing) {
+        HStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             composer(compact: compact)
             if compact { compactAccessory }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
-        .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
-        .padding(.bottom, JarvisDesignTokens.chatVerticalInset)
+        .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.bottom, .medium)
     }
 
     private func composer(compact: Bool) -> some View {
@@ -83,9 +83,9 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                         isCompact: compact,
                         onSubmit: onSubmit
                     )
-                    .padding(.horizontal, compact ? JarvisDesignTokens.chatComposerSpacing / 2 : JarvisDesignTokens.chatComposerTextInset)
-                    .padding(.top, compact ? 0 : JarvisDesignTokens.chatComposerTextInset)
-                    .padding(.bottom, compact ? 0 : JarvisDesignTokens.chatComposerSpacing / 2)
+                    .padding(.horizontal, compact ? JarvisChatScreenMetrics.chatComposerSpacing / 2 : JarvisChatScreenMetrics.chatComposerTextInset)
+                    .padding(.top, compact ? 0 : JarvisChatScreenMetrics.chatComposerTextInset)
+                    .padding(.bottom, compact ? 0 : JarvisChatScreenMetrics.chatComposerSpacing / 2)
                     .frame(maxWidth: .infinity)
                 }
                 HStack(spacing: 0) {
@@ -93,7 +93,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                         leading
                         if let waveformLevels {
                             JarvisWaveform(levels: waveformLevels)
-                                .padding(.horizontal, JarvisDesignTokens.chatComposerSpacing)
+                                .padding(.horizontal, JarvisChatScreenMetrics.chatComposerSpacing)
                                 .accessibilityIdentifier("\(inputIdentifier).waveform")
                         } else {
                             Spacer(minLength: 0)
@@ -103,13 +103,13 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                 }
             }
         }
-        .padding(.top, compact ? JarvisDesignTokens.chatComposerSpacing / 2 : 0)
-        .padding(.horizontal, JarvisDesignTokens.chatComposerSpacing / 2)
-        .padding(.bottom, JarvisDesignTokens.chatComposerSpacing / 2)
+        .padding(.top, compact ? JarvisChatScreenMetrics.chatComposerSpacing / 2 : 0)
+        .padding(.horizontal, JarvisChatScreenMetrics.chatComposerSpacing / 2)
+        .padding(.bottom, JarvisChatScreenMetrics.chatComposerSpacing / 2)
         .background {
             Color.clear
-                .jarvisGlassSurface(cornerRadius: JarvisDesignTokens.surfaceRadius)
-                .jarvisRim(cornerRadius: JarvisDesignTokens.surfaceRadius, state: rimState, isAnimated: isRimAnimated)
+                .jarvisComposerGlassSurface()
+                .jarvisRim(state: rimState, isAnimated: isRimAnimated)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }

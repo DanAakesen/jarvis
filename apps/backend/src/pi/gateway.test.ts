@@ -105,10 +105,11 @@ describe('PI gateway', () => {
   });
 
   it('streams one long conversation, sends the persona once, and records tokens and DKK per turn', async () => {
+    const logs: Array<[string, Record<string, unknown>]> = [];
     const { run, calls, store, usage, registry, conversations } = setup([
       () => sse(delta('Hello'), delta(' Dan'), completed(11_000, 9_000, 20)),
       () => sse(delta('Again'), completed(11_100, 11_000, 10)),
-    ]);
+    ], { log: (event, fields) => { logs.push([event, fields]); } });
     expect(await run('hi')).toEqual(['Hello', ' Dan']);
     await run('more');
     expect(conversations()).toBe(1);
@@ -121,12 +122,43 @@ describe('PI gateway', () => {
     expect(first).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]\nCONTEXT BLOCK\n\n\[For this request,[^\]]+\]\n\nhi$/u);
     expect(second).not.toContain('CONTEXT BLOCK');
     expect(second).toContain('conversation_search');
+    const turnLogs = logs.filter(([event]) => event === 'pi.turn').map(([, fields]) => fields);
+    expect(turnLogs.map(({ contextAttached, contextResent }) => [contextAttached, contextResent])).toEqual([[true, false], [false, false]]);
+    expect(turnLogs[0]!.sessionPrefix).toMatch(/^[a-f0-9]{8}$/u);
+    expect(turnLogs[1]!.sessionPrefix).toBe(turnLogs[0]!.sessionPrefix);
+    expect(JSON.stringify(turnLogs)).not.toContain('CONTEXT BLOCK');
     expect(store.turns.map(turn => [turn.kind, turn.outcome, turn.inputTokens, turn.cachedTokens, turn.outputTokens])).toEqual([
       ['chat', 'ok', 11_000, 9_000, 20], ['chat', 'ok', 11_100, 11_000, 10],
     ]);
     expect(store.turns[0]!.costDkk).toBe(0.01713);
     expect(usage[0]).toMatchObject({ model: 'gpt-6.1-terra', inputTokens: 11_000, outputTokens: 20 });
     expect(registry.size).toBe(0);
+  });
+
+  it('does not count an empty context attachment as a resend', async () => {
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    const { run } = setup([() => sse(delta('ok'), completed(1, 0, 1))], {
+      context: async () => '',
+      log: (event, fields) => { logs.push([event, fields]); },
+    });
+    await run('hi');
+    expect(logs.find(([event]) => event === 'pi.turn')![1]).toMatchObject({ contextAttached: false, contextResent: false, sessionPrefix: expect.stringMatching(/^[a-f0-9]{8}$/u) });
+  });
+
+  it.each([['First owner context', true], [' ', false]] as const)('counts a changed attachment after %j only when prior context was sent', async (firstContext, resent) => {
+    let context: string = firstContext;
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    const { run } = setup([
+      () => sse(delta('ok'), completed(1, 0, 1)),
+      () => sse(delta('ok'), completed(1, 0, 1)),
+    ], { context: async () => context, log: (event, fields) => { logs.push([event, fields]); } });
+    await run('First turn');
+    context = 'Updated owner context';
+    await run('Next turn');
+
+    const turns = logs.filter(([event]) => event === 'pi.turn').map(([, fields]) => fields);
+    expect(turns.map(({ contextAttached, contextResent }) => [contextAttached, contextResent])).toEqual([[resent, false], [true, resent]]);
+    expect(turns[1]!.sessionPrefix).toBe(turns[0]!.sessionPrefix);
   });
 
   it('charges a 95% cache hit turn at the Azure cache-read rate in the monthly ledger', async () => {
@@ -1596,6 +1628,43 @@ describe('PI gateway', () => {
       expect(store.turns[0]).toMatchObject({ outcome: 'failed', inputTokens: 800, outputTokens: 80 });
       expect(turnLog(logs)).toMatchObject({ outcome: 'failed', rounds: 8, clientItems: 7, inputTokens: 800 });
       expect(registry.size).toBe(0);
+    });
+
+    it('authorizes a background continuation before the next provider response and bills the stopped response', async () => {
+      const { gateway, calls, store } = setup([
+        () => sse(created('resp_1'), ...functionCall('lookup', 'call_budget_1', '{}'), completed(10_000, 2_000, 50)),
+        () => sse(created('resp_2'), ...message('This response must not be sent.'), completed(11_000, 0, 30)),
+      ]);
+      const authorizeContinuation = vi.fn(async () => false);
+
+      const result = await gateway.runBrain({
+        runId: 'run-budget-denied', body: 'WAKE', authorizeContinuation,
+      }, new AbortController().signal);
+
+      expect(authorizeContinuation).toHaveBeenCalledOnce();
+      expect(authorizeContinuation).toHaveBeenCalledWith({ inputTokens: 10_000, cachedTokens: 2_000, outputTokens: 50 });
+      expect(responsesOf(calls)).toHaveLength(1);
+      expect(result).toMatchObject({ ok: false, outcome: 'failed', error: { code: 'pi_budget_exhausted' } });
+      expect(result.usage).toEqual({ inputTokens: 10_000, cachedTokens: 2_000, outputTokens: 50 });
+      expect(store.turns).toMatchObject([{ kind: 'brain', outcome: 'failed', inputTokens: 10_000, outputTokens: 50 }]);
+    });
+
+    it('keeps allowed background continuations in one wake and passes cumulative usage', async () => {
+      const { gateway, calls } = setup([
+        () => sse(created('resp_1'), ...functionCall('lookup', 'call_budget_2', '{}'), completed(10_000, 2_000, 50)),
+        () => sse(created('resp_2'), ...message('Done.'), completed(11_000, 10_000, 30)),
+      ]);
+      const authorizeContinuation = vi.fn(async () => true);
+
+      const result = await gateway.runBrain({
+        runId: 'run-budget-allowed', body: 'WAKE', authorizeContinuation,
+      }, new AbortController().signal);
+
+      expect(authorizeContinuation).toHaveBeenCalledOnce();
+      expect(authorizeContinuation).toHaveBeenCalledWith({ inputTokens: 10_000, cachedTokens: 2_000, outputTokens: 50 });
+      expect(responsesOf(calls)).toHaveLength(2);
+      expect(result).toMatchObject({ ok: true, outcome: 'ok' });
+      expect(result.usage).toEqual({ inputTokens: 21_000, cachedTokens: 12_000, outputTokens: 80 });
     });
 
     it('ends at once when the turn is cancelled during a follow-up, charging the finished round', async () => {

@@ -111,6 +111,18 @@ export const googleGroup: GroupFactory = (context) => {
           completed(result);
           expect(startsAt(fake.findEvents('Tandlæge: kontrol')[0])).toBe(Date.parse('2026-11-30T08:00:00+01:00'));
         }),
+        named('one recurring Monday series', {
+          subject: 'Studio review', startDateTime: '2027-03-22T10:00:00+01:00', endDateTime: '2027-03-22T11:00:00+01:00',
+          recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4'], location: 'Studio 3', description: 'Bring the latest sketches.',
+        }, 'opret en gennemgang i Studio 3 hver mandag klokken 10, fire gange', (result) => {
+          completed(result);
+          const events = fake.findEvents('Studio review');
+          expect(events).toHaveLength(1);
+          expect(events[0]).toMatchObject({
+            start: { timeZone: TIME_ZONE }, end: { timeZone: TIME_ZONE },
+            recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4'], location: 'Studio 3', description: 'Bring the latest sketches.',
+          });
+        }),
         named('an end before the start', {
           subject: 'Backwards meeting', startDateTime: '2026-11-24T11:00:00+01:00', endDateTime: '2026-11-24T10:00:00+01:00',
         }, 'add a meeting tomorrow from 11 to 10', () => expect(fake.findEvents('Backwards meeting')).toEqual([]), 'refused'),

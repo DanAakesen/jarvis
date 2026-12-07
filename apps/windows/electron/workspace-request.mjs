@@ -5,7 +5,7 @@ const simpleReads = new Map([
   ["draft","/conversation/draft"],["preferences","/notes/preferences"],
   ["noteTree","/notes/tree"],["folderOrder","/notes/folder-order"],
   ["graph","/knowledge/graph"],["homeBrief","/home/brief"],["activity","/now"],
-  ["models","/models"],["owner","/me"],["trainingTargets","/health/training-targets"],["nutritionTargets","/health/nutrition-targets"],["uploadCredential","/api/health/upload-credential"],["routines","/routines"],["status","/status"],["settings","/settings"],["factoryProjects","/factory/projects"]
+  ["models","/models"],["owner","/me"],["trainingTargets","/health/training-targets"],["nutritionTargets","/health/nutrition-targets"],["uploadCredential","/api/health/upload-credential"],["routines","/routines"],["status","/status"],["settings","/settings"],["profileHistory","/settings/profile-history"],["factoryProjects","/factory/projects"]
 ]);
 function factoryId(id) {
   if (typeof id!=="string"||! /^[1-9][0-9]{0,18}$/.test(id)||BigInt(id)>9223372036854775807n) throw new Error("Invalid Factory ID.");
@@ -149,7 +149,7 @@ export function workspaceRequest(operation, input={}) {
       return {method:"PATCH",path:"/proactive/settings",body:input};
     }
     case "saveSettings": {
-      const editable = ["identity","personality","homeBrief","presentation","voice","research","timeouts","memory","jarvis","decisions","roles","codex","copilot","global","newProjects"];
+      const editable = ["identity","aboutMe","personality","homeBrief","presentation","voice","research","timeouts","memory","jarvis","decisions","roles","codex","copilot","global","newProjects"];
       const keys = Object.keys(input);
       if (!keys.length || keys.some(k => !editable.includes(k)) || JSON.stringify(input).length>48000) throw new Error("Unsupported settings change.");
       return {method:"PATCH",path:"/settings",body:{settings:input}};

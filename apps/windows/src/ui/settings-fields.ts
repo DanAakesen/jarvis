@@ -8,8 +8,8 @@ const num=(path:string,label:string,min?:number,max?:number,step=1):Field=>({pat
 const text=(path:string,label:string,limit:number,long=false):Field=>({path,label,limit,kind:long?"long":"text"});
 export const groups:Record<string,Field[]>={
   Instructions:[
-    text("identity.description","Jarvis identity",2000,true),choice("personality.tone","Tone","personalityTones"),choice("personality.responseStyle","Response length","personalityResponseStyles"),
-    text("personality.customInstructions","General instructions",2000,true),text("personality.modeInstructions.present","When present",2000,true),text("personality.modeInstructions.away","When away",2000,true),
+    text("identity.description","Jarvis Soul",3000,true),text("aboutMe.text","About me",3000,true),choice("personality.responseStyle","Response length","personalityResponseStyles"),
+    text("personality.modeInstructions.present","When present",2000,true),text("personality.modeInstructions.away","When away",2000,true),
     text("personality.modeInstructions.on_the_move","On the move",2000,true),text("homeBrief.instruction","Daily brief instructions",2000,true),num("homeBrief.maxVisibleLines","Daily brief lines",1,6),toggle("presentation.showWork","Show work in Chat")],
   Voice:[toggle("voice.minimizeWindowsOnVoiceStart","Minimize windows when voice starts")],
   Research:[choice("research.depth","Research depth","researchDepths"),num("research.maxSources","Maximum sources"),num("research.timeoutSeconds","Research timeout (seconds)")],

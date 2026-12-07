@@ -38,6 +38,8 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'calendar', en: 'what is on my calendar today', da: 'hvad er der i min kalender i dag', tools: ['calendar_today_agenda', 'calendar_list_events'] },
   { intent: 'calendar', en: 'when is my next meeting', da: 'hvornår er mit næste møde', tools: ['calendar_next_event'] },
   { intent: 'calendar', en: 'add a meeting with Anna tomorrow at 10 to my calendar', da: 'opret en aftale med Anna i morgen klokken 10', tools: ['calendar_create_event'] },
+  { intent: 'calendar', en: 'add a recurring calendar event every Monday at 10', da: 'opret en tilbagevendende aftale hver mandag klokken 10', tools: ['calendar_create_event'] },
+  { intent: 'calendar', en: 'change my recurring calendar meeting to every other week', da: 'ændr den tilbagevendende kalenderaftale til hver anden uge', tools: ['calendar_update_event'] },
   { intent: 'calendar', en: 'when am I free on Friday', da: 'hvornår har jeg tid på fredag', tools: ['calendar_find_free_slots'] },
   { intent: 'calendar', en: 'move my dentist appointment to Monday', da: 'flyt min tandlægetid til mandag', tools: ['calendar_move_event', 'calendar_update_event'] },
   { intent: 'calendar', en: 'what is on my calendar next week', da: 'hvad har jeg i kalenderen i næste uge', tools: ['calendar_list_events'] },

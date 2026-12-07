@@ -19,10 +19,10 @@ struct WatchVoiceView: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        JarvisThemeVStack(spacing: .xSmall) {
             WatchOrb(activity: JarvisOrbActivity(watchVoiceStatus: recovery == nil ? model.voiceState : "Reconnecting", isMuted: model.muted), isAnimated: !reduceMotion)
                 .frame(width: 44, height: 44)
-            Text(label).font(.system(.footnote, design: .rounded, weight: .semibold)).foregroundStyle(WatchStyle.accent)
+            Text(label).font(.system(.footnote, design: .rounded, weight: .semibold)).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                 .multilineTextAlignment(.center)
                 .accessibilityLabel("Voice")
                 .accessibilityValue(model.muted ? "Muted, \(recovery ?? model.voiceState)" : label)
@@ -37,18 +37,18 @@ struct WatchVoiceView: View {
                 controls.dynamicTypeSize(...DynamicTypeSize.large)
             }
         }
-        .padding(.horizontal, 6).padding(.bottom, 2)
+        .jarvisPadding(.horizontal, .compact).jarvisPadding(.bottom, .xxSmall)
         // The controls sit at the bottom edge and the transcript takes the space between, as in the approved view.
         .ignoresSafeArea(.container, edges: .bottom)
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
     }
 
     private var controls: some View {
-        HStack(spacing: 6) {
+        JarvisThemeHStack(spacing: .compact) {
             WatchLabelledButton(title: model.muted ? "Unmute" : "Mute", systemName: model.muted ? "mic.slash.fill" : "mic.fill") {
                 Task { await model.setMuted() }
             }
-            WatchLabelledButton(title: "End", systemName: "phone.down.fill", tint: .red) {
+            WatchLabelledButton(title: "End", systemName: "phone.down.fill", tint: JarvisStatusRole.destructive.color) {
                 Task { await model.endVoice() }
             }
         }

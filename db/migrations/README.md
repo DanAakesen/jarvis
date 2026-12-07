@@ -172,3 +172,13 @@ Roll back the dependent backend before running it.
 `0116_factory_issue_workers.sql` stores an explicit Factory CLI, model and reasoning selection by repository and issue before its Jarvis label is applied. Existing issues use their ordinary worker defaults.
 
 `0118_factory_delivery_phases.sql` supports per-task chat and push receipts for delivery milestones.
+
+`0119_profile_history.sql` stores dated Soul and About me snapshots for review and restore. Profile writes append a revision in the same SQL transaction as the settings update; optional message provenance links PI edits to the owner's source message. The down batch drops the history table and therefore loses undo history.
+
+`0120_proactive_digest_windows.sql` adds a durable owner-scoped reservation for each proactive digest window.
+
+`0121_proactive_guidance_profile.sql` copies saved Proactive preferences into an empty About me profile and records a revision. It retains the previous column and preserves the profile on rollback.
+
+`0122_freeform_memory_categories.sql` widens Personal Memory category labels from the original four values to bounded free-form text. It preserves current and historical rows. Its down batch refuses to revert while any free-form category remains.
+
+`0123_profile_reflection.sql` stores the durable last-processed Dan message ID and latest completed review for daily profile reflection. It links each profile revision to all contributing Dan messages. The reverse migration refuses to discard an advanced cursor or source links beyond the previous schema.

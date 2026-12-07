@@ -73,7 +73,11 @@ it('shares appearance through the owner API, preserves concurrent edits, and rev
       effective: { 'app-icon': 'orange', accent: '#FFB45C', 'accent-secondary': '#52DCFA', 'surface-sleep': null,
         gradient: 50, frost: 20, glass: 65, 'background-motion': true, 'opening-screen': true },
       options: { orbPresets: expect.arrayContaining([{ id: 'teal', label: 'Teal', primary: '#14CBA5' }]),
-        fields: { glass: { minimum: 0, maximum: 100 }, 'app-icon': { enum: ['orange', 'red', 'teal', 'violet'] } } },
+        fields: { glass: { minimum: 0, maximum: 100 }, 'app-icon': { enum: ['orange', 'red', 'teal', 'violet'] } },
+        registry: {
+          glass: { group: 'basic', default: 65, schema: { minimum: 0, maximum: 100 } },
+          radius: { group: 'advanced', label: { en: 'Corner radius' }, default: 18, schema: { minimum: 0, maximum: 24 } },
+        } },
     });
     expect(first.json().appearance).not.toHaveProperty('opening-screen');
     const before = String(first.headers.etag);

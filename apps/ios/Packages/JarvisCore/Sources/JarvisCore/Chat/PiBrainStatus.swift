@@ -30,6 +30,25 @@ public struct PiBrainStatus: Codable, Equatable, Sendable {
         public let outcome: String
     }
 
+    public struct DigestDecision: Codable, Equatable, Sendable {
+        public let at: String
+        public let outcome: String
+        public let reason: String?
+    }
+
+    public struct OutreachStatus: Codable, Equatable, Sendable {
+        public let at: String
+        public let outcome: String
+        public let reason: String?
+    }
+
+    public struct ProfileReflection: Codable, Equatable, Sendable {
+        public let at: String
+        public let messages: Int
+        public let profileChanged: Bool
+        public let memoriesSaved: Int
+    }
+
     public struct Queue: Codable, Equatable, Sendable {
         public let pending: Int
         public let leased: Int
@@ -74,6 +93,9 @@ public struct PiBrainStatus: Codable, Equatable, Sendable {
     public let month: Month
     public let today: Today
     public let lastWake: LastWake?
+    public let lastDigest: DigestDecision?
+    public let lastOutreach: OutreachStatus?
+    public let lastReflection: ProfileReflection?
     /// Next queued event or watch check reported by the brain.
     public let nextDueAt: String?
     /// Decision-log entries that are not in the vault yet.

@@ -1,3 +1,4 @@
+import JarvisCore
 import SwiftUI
 import WatchKit
 
@@ -11,11 +12,11 @@ struct WatchTextInput: View {
     @State private var editing = false
     @State private var failure: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
             HStack(alignment: alignment, spacing: 6) {
                 Button { editing = true } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        if !text.isEmpty { Text(title).font(.caption).foregroundStyle(.secondary) }
+                    JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
+                        if !text.isEmpty { Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                         Text(text.isEmpty ? title : text).font(.body).lineLimit(multiline ? nil : 2)
                             .frame(maxWidth: .infinity, minHeight: multiline ? minimumMultilineHeight : 38, alignment: .topLeading)
                     }.contentShape(Rectangle())
@@ -23,7 +24,7 @@ struct WatchTextInput: View {
                     .accessibilityValue(text.isEmpty ? "Empty" : text)
                 WatchDictateButton(title: title, text: $text, failure: $failure)
             }
-            if let failure { Text(failure).font(.caption).foregroundStyle(.secondary) }
+            if let failure { Text(failure).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
         }
         .sheet(isPresented: $editing) { NavigationStack { WatchTextEditor(title: title, text: $text, multiline: multiline) } }
     }
@@ -37,8 +38,8 @@ struct WatchTextEditor: View {
     @State private var failure: String?
     @FocusState private var focused: Bool
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
+        JarvisThemeVStack(spacing: .small) {
+            JarvisThemeHStack(spacing: .compact) {
                 TextField(title, text: $text, axis: multiline ? .vertical : .horizontal)
                     .lineLimit(multiline ? 3...8 : 1...1)
                     .font(.body).focused($focused).accessibilityLabel(title)
@@ -58,8 +59,8 @@ private struct WatchDictateButton: View {
     @State private var presenting = false
     var body: some View {
         Button { beginDictation() } label: {
-            Image(systemName: "mic.fill").frame(width: 32, height: 38)
-        }.buttonStyle(.plain).foregroundStyle(WatchStyle.accent)
+            JarvisIcon(.micFill).frame(width: 32, height: 38)
+        }.buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
             .disabled(presenting).accessibilityLabel("Dictate " + title)
     }
     private func beginDictation() {
@@ -83,7 +84,7 @@ struct WatchCountPicker: View {
     var range: ClosedRange<Int> = 1...100
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(spacing: 8) {
+        JarvisThemeVStack(spacing: .small) {
             Picker(title, selection: $value) {
                 ForEach(range, id: \.self) { number in
                     Text(number.formatted()).font(.title2).tag(number)
@@ -101,7 +102,7 @@ struct WatchWeightEditor: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
     var body: some View {
-        VStack(spacing: 8) {
+        JarvisThemeVStack(spacing: .small) {
             TextField("Weight (kg)", value: $kilograms, format: .number)
                 .font(.body).focused($focused).accessibilityLabel("Weight in kilograms")
             Button("Done") { dismiss() }
@@ -114,12 +115,13 @@ struct WatchAddButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(action: action) { Image(systemName: "plus").font(.title3).frame(width: 44, height: 44) }
-            .buttonStyle(.plain).foregroundStyle(WatchStyle.accent).accessibilityLabel(title)
+        Button(action: action) { JarvisIcon(.plus).font(.title3).frame(width: 44, height: 44) }
+            .buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityLabel(title)
     }
 }
 
 struct WatchChoiceBar<Value: Hashable>: View {
+    @Environment(\.jarvisTheme) private var theme
     let choices: [(Value, String)]
     @Binding var selection: Value
     var compact = false
@@ -127,11 +129,11 @@ struct WatchChoiceBar<Value: Hashable>: View {
     var body: some View {
         if compact {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) { buttons }
-                VStack(spacing: 4) { buttons }
+                JarvisThemeHStack(spacing: .xSmall) { buttons }
+                JarvisThemeVStack(spacing: .xSmall) { buttons }
             }
         } else {
-            HStack(spacing: 4) { buttons }
+            JarvisThemeHStack(spacing: .xSmall) { buttons }
         }
     }
 
@@ -139,7 +141,7 @@ struct WatchChoiceBar<Value: Hashable>: View {
         ForEach(choices.indices, id: \.self) { index in
             let (value, title) = choices[index]
             Button { selection = value } label: {
-                HStack(spacing: 4) {
+                JarvisThemeHStack(spacing: .xSmall) {
                     if compact {
                         Text(title).fixedSize(horizontal: true, vertical: false)
                     } else {
@@ -147,8 +149,8 @@ struct WatchChoiceBar<Value: Hashable>: View {
                     }
                     if let count = counts[value] {
                         Text(count).font(.caption2).monospacedDigit()
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(WatchStyle.accent.opacity(0.18), in: Capsule())
+                            .padding(.horizontal, 5).jarvisPadding(.vertical, .xxSmall)
+                            .background(JarvisPalette.shared.primaryDarkColor.opacity(0.18), in: Capsule())
                     }
                 }
                 .font(.system(compact ? .caption : .body, design: .rounded, weight: .semibold))
@@ -156,10 +158,10 @@ struct WatchChoiceBar<Value: Hashable>: View {
                 .contentShape(Rectangle())
                 .background {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(selection == value ? WatchStyle.surface : .clear)
+                        .fill(selection == value ? theme.material.watchSolidFallback : .clear)
                 }
             }.buttonStyle(.plain)
-                .foregroundStyle(selection == value ? WatchStyle.accent : WatchStyle.secondaryAccent)
+                .foregroundStyle(selection == value ? JarvisPalette.shared.primaryDarkColor : JarvisPalette.shared.secondaryDarkColor)
                 .accessibilityLabel(title)
                 .accessibilityValue(counts[value].map { "\($0) open tasks" } ?? "")
                 .accessibilityAddTraits(selection == value ? .isSelected : [])

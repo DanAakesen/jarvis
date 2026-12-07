@@ -2,8 +2,22 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
+private enum JarvisCalendarTimelineLayout {
+    static func eventCornerRadius(_ theme: JarvisSwiftUITheme) -> CGFloat {
+        5 * theme.radius.surface / JarvisSwiftUITheme.baseline.radius.surface
+    }
+    static let initialScrollHourCount: CGFloat = 10
+    static let hoursInDay = 24
+    static let viewportTrailingClearance: CGFloat = 61
+    static let dayGridTopInset: CGFloat = 6
+    static let hourLabelHeight: CGFloat = 12
+    static let columnRuleWidth: CGFloat = 0.5
+    static let timelineTrailingClearance: CGFloat = 15
+}
+
 /// Day and week share a scrollable clock. Week columns use the same hour scale as the day.
 struct JarvisCalendarTimeline: View {
+    @Environment(\.jarvisTheme) private var theme
     let days: [Date]
     let events: [JarvisTodayCalendarEntry]
     let calendar: Calendar
@@ -33,7 +47,7 @@ struct JarvisCalendarTimeline: View {
                 ScrollView(.horizontal) {
                     clockGrid.frame(width: max(viewport.size.width, gutter + CGFloat(days.count) * 84))
                 }
-            }.frame(height: 10 * hour + 61)
+            }.frame(height: JarvisCalendarTimelineLayout.initialScrollHourCount * hour + JarvisCalendarTimelineLayout.viewportTrailingClearance)
         } else {
             clockGrid
         }
@@ -49,14 +63,15 @@ struct JarvisCalendarTimeline: View {
                             VStack(spacing: 0) {
                                 Text(day, format: .dateTime.weekday(.abbreviated))
                                 Text(day, format: .dateTime.day()).fontWeight(.semibold)
-                            }.font(.caption).frame(maxWidth: .infinity, minHeight: 42)
-                                .foregroundStyle(calendar.isDate(day, inSameDayAs: selectedDay) ? JarvisDesignTokens.primaryAccent : .primary)
+                            }.font(.caption).frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
+                                .foregroundStyle(calendar.isDate(day, inSameDayAs: selectedDay) ? JarvisPalette.shared.primaryColor : .primary)
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         .accessibilityAddTraits(calendar.isDate(day, inSameDayAs: selectedDay) ? .isSelected : [])
                     }
                 }
             }
+            allDayEvents
             ScrollView(.vertical) {
                 GeometryReader { geo in
                     let width = max(1, (geo.size.width - gutter) / CGFloat(days.count))
@@ -65,31 +80,31 @@ struct JarvisCalendarTimeline: View {
                             Path { path in
                                 for column in 1..<days.count {
                                     let x = gutter + CGFloat(column) * width
-                                    path.move(to: CGPoint(x: x, y: 6))
-                                    path.addLine(to: CGPoint(x: x, y: 6 + 24 * hour))
+                                    path.move(to: CGPoint(x: x, y: JarvisCalendarTimelineLayout.dayGridTopInset))
+                                    path.addLine(to: CGPoint(x: x, y: JarvisCalendarTimelineLayout.dayGridTopInset + CGFloat(JarvisCalendarTimelineLayout.hoursInDay) * hour))
                                 }
                             }
-                            .stroke(.secondary.opacity(0.22), lineWidth: 0.5)
+                            .stroke(.secondary.opacity(0.22), lineWidth: JarvisCalendarTimelineLayout.columnRuleWidth)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                         }
-                        ForEach(0..<25) { index in
+                        ForEach(0...JarvisCalendarTimelineLayout.hoursInDay, id: \.self) { index in
                             HStack(spacing: 3) {
                                 Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary).frame(width: gutter - 3, alignment: .leading)
-                                Rectangle().fill(.secondary.opacity(0.22)).frame(height: 0.5)
+                                    .foregroundStyle(JarvisTextTone.secondary.style).frame(width: gutter - 3, alignment: .leading)
+                                Rectangle().fill(.secondary.opacity(0.22)).frame(height: JarvisCalendarTimelineLayout.columnRuleWidth)
                             }
-                            .frame(height: 12).offset(y: CGFloat(index) * hour)
+                            .frame(height: JarvisCalendarTimelineLayout.hourLabelHeight).offset(y: CGFloat(index) * hour)
                         }
                         TimelineView(.periodic(from: .now, by: 60)) { context in
                             if let column = days.firstIndex(where: { calendar.isDate($0, inSameDayAs: context.date) }) {
                                 Path { path in
-                                    let y = 6 + clock(context.date) * hour
+                                    let y = JarvisCalendarTimelineLayout.dayGridTopInset + clock(context.date) * hour
                                     let x = gutter + CGFloat(column) * width
                                     path.move(to: CGPoint(x: x, y: y))
                                     path.addLine(to: CGPoint(x: x + width, y: y))
                                 }
-                                .stroke(JarvisDesignTokens.primaryAccent, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                                .stroke(JarvisPalette.shared.primaryColor, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                                 .allowsHitTesting(false)
                             }
                         }
@@ -101,26 +116,62 @@ struct JarvisCalendarTimeline: View {
                                 block(slot.event, compact: days.count > 1)
                                     .frame(width: max(1, column - 2), height: max(10, (slot.end - slot.start) * hour - 1),
                                            alignment: .topLeading)
-                                    .background(JarvisDesignTokens.primaryAccent.opacity(active ? 0.34 : 0.17),
-                                                in: RoundedRectangle(cornerRadius: 5))
-                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                                    .background(JarvisPalette.shared.primaryColor.opacity(active ? 0.34 : 0.17),
+                                                in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
+                                    .clipShape(RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
                                     .contentShape(Rectangle())
                                     .gesture(moveGesture(slot.event, width: width))
                                     .onTapGesture { onSelect(slot.event) }
+                                    .accessibilityIdentifier("calendar.timeline.event.\(slot.event.id)")
                                     .accessibilityAddTraits(.isButton)
                                     .accessibilityAction { onSelect(slot.event) }
                                     .offset(x: gutter + CGFloat(index) * width + CGFloat(slot.lane) * column + (active ? shift.width : 0),
-                                            y: 6 + slot.start * hour + (active ? shift.height : 0))
+                                            y: JarvisCalendarTimelineLayout.dayGridTopInset + slot.start * hour + (active ? shift.height : 0))
                                     .zIndex(active ? 2 : 1)
                             }
                         }
                     }
-                }.frame(height: 24 * hour + 15)
+                }.frame(height: CGFloat(JarvisCalendarTimelineLayout.hoursInDay) * hour + JarvisCalendarTimelineLayout.timelineTrailingClearance)
             }
-            .frame(height: 10 * hour + 15)
+            .frame(height: JarvisCalendarTimelineLayout.initialScrollHourCount * hour + JarvisCalendarTimelineLayout.timelineTrailingClearance)
             // A 10-hour window centred in the 24-hour sheet starts at 07.00.
             .defaultScrollAnchor(.center, for: .initialOffset)
         }
+    }
+
+    private var allDayEvents: some View {
+        HStack(spacing: 4) {
+            Text("All day")
+                .font(.caption2)
+                .foregroundStyle(JarvisTextTone.secondary.style)
+                .frame(width: gutter - 3, alignment: .leading)
+            ForEach(days, id: \.self) { day in
+                let entries = events.filter { event in
+                    event.allDay == true && event.start < (calendar.date(byAdding: .day, value: 1, to: day) ?? day) &&
+                    event.end > day
+                }
+                VStack(spacing: 3) {
+                    ForEach(entries) { event in
+                        Button { onSelect(event) } label: {
+                            Text(event.title)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
+                                .jarvisPadding(.horizontal, .xxSmall)
+                                .foregroundStyle(JarvisPalette.shared.primaryColor)
+                                .background(JarvisPalette.shared.primaryColor.opacity(0.17),
+                                            in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(event.title), all day")
+                        .accessibilityIdentifier("calendar.timeline.event.\(event.id)")
+                    }
+                    if entries.isEmpty { Color.clear.frame(height: theme.size.touchTarget) }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
@@ -138,7 +189,7 @@ struct JarvisCalendarTimeline: View {
             }
         }
         .frame(width: columnWidth * CGFloat(days.count), height: 24 * hour)
-        .offset(x: gutter, y: 6)
+        .offset(x: gutter, y: JarvisCalendarTimelineLayout.dayGridTopInset)
         .accessibilityHidden(true)
 
         if let start = proposedStart,
@@ -146,12 +197,12 @@ struct JarvisCalendarTimeline: View {
             let time = clock(start)
             Text(start, style: .time)
                 .font(.caption.weight(.semibold)).monospacedDigit()
-                .padding(.horizontal, 4)
+                .jarvisPadding(.horizontal, .xSmall)
                 .frame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
-                .foregroundStyle(JarvisDesignTokens.primaryAccent)
-                .background(JarvisDesignTokens.primaryAccent.opacity(0.25), in: RoundedRectangle(cornerRadius: 5))
-                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(JarvisDesignTokens.primaryAccent) }
-                .offset(x: gutter + CGFloat(column) * columnWidth, y: 6 + time * hour)
+                .foregroundStyle(JarvisPalette.shared.primaryColor)
+                .background(JarvisPalette.shared.primaryColor.opacity(0.25), in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
+                .overlay { RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)).strokeBorder(JarvisPalette.shared.primaryColor) }
+                .offset(x: gutter + CGFloat(column) * columnWidth, y: JarvisCalendarTimelineLayout.dayGridTopInset + time * hour)
                 .zIndex(3)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
@@ -197,8 +248,8 @@ struct JarvisCalendarTimeline: View {
             if !compact {
                 Text(event.start, style: .time).font(.caption2)
             }
-        }.padding(.horizontal, compact ? 2 : 6).padding(.top, 2)
-        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+        }.jarvisPadding(.horizontal, compact ? .xxSmall : .compact).jarvisPadding(.top, .xxSmall)
+        .foregroundStyle(JarvisPalette.shared.primaryColor)
         .accessibilityLabel(Text(event.title) + Text(", ") + Text(event.start, style: .time))
     }
 

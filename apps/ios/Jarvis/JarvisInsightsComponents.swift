@@ -29,7 +29,7 @@ struct JarvisInsightsCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             if title != nil || accessory != nil {
                 JarvisSectionHeadline(title ?? "") {
                     if let accessory { accessory }
@@ -38,7 +38,7 @@ struct JarvisInsightsCard<Content: View>: View {
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(JarvisPageHeaderMetrics.heroInset)
+        .jarvisPadding(.large)
         .jarvisDashboardSurface()
     }
 }
@@ -51,14 +51,14 @@ struct JarvisInsightsDisclosure<Content: View>: View {
     var body: some View {
         JarvisInsightsCard {
             DisclosureGroup {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                     content()
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } label: {
                 Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             }
-            .tint(JarvisDesignTokens.primaryAccent)
+            .tint(JarvisPalette.shared.primaryColor)
         }
     }
 }
@@ -76,7 +76,7 @@ struct JarvisInsightsHeader<Actions: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeHStack(spacing: .medium) {
             Text(title)
                 .font(.title2.weight(.semibold))
                 .lineLimit(1)
@@ -141,41 +141,102 @@ struct JarvisInsightsStateView: View {
         return false
     }
 
+    private var isLoading: Bool {
+        if case .loading = kind { return true }
+        return false
+    }
+
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.healthRowSpacing) {
-            if case .loading = kind {
-                JarvisLoadingView().accessibilityHidden(true)
+        JarvisStateView(
+            title: title,
+            systemImage: systemImage,
+            isLoading: isLoading,
+            identifier: identifier,
+            action: canRetry ? AnyView(JarvisIconButton(
+                title: jarvisInsightsText(.retry, language),
+                systemImage: "arrow.clockwise",
+                identifier: "\(identifier).retry",
+                action: retry ?? {}
+            )) : nil
+        )
+    }
+}
+
+/// Shared loading, empty and failure anatomy for screen and sheet content. Callers supply truthful state text and
+/// keep their own retry or navigation decisions; this view owns the common icon, label and action arrangement.
+struct JarvisStateView: View {
+    @Environment(\.jarvisTheme) private var theme
+    let title: String
+    var detail: String? = nil
+    var systemImage: String? = nil
+    var isLoading = false
+    var loadingSize: JarvisLoadingView.Size = .area
+    /// Some existing sheets place their caption inside the compact shared loader.
+    var loadingTitleInside = false
+    var fillsAvailableHeight = false
+    var identifier: String
+    var action: AnyView? = nil
+    var spacing: CGFloat?
+    var contentPadding: CGFloat?
+    var titleFont: Font = .subheadline.weight(.medium)
+    var titleColor: Color? = nil
+    var systemImageFont: Font = .title2
+    var systemImageColor: Color? = nil
+
+    var body: some View {
+        VStack(spacing: spacing ?? theme.spacing.medium) {
+            if isLoading {
+                JarvisLoadingView(title: loadingTitleInside ? title : nil, size: loadingSize)
+                    .accessibilityHidden(!loadingTitleInside)
+                if !loadingTitleInside {
+                    titleLabel
+                }
             } else {
-                Image(systemName: systemImage)
-                    .font(.title2)
-                    .foregroundStyle(JarvisDesignTokens.secondaryAccent)
-                    .accessibilityHidden(true)
+                if let systemImage {
+                    JarvisIcon(systemName: systemImage)
+                        .font(systemImageFont)
+                        .foregroundStyle(systemImageColor ?? JarvisPalette.shared.secondaryColor)
+                        .accessibilityHidden(true)
+                }
+                titleLabel
             }
-            Text(title)
-                .font(.subheadline.weight(.medium))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-            if canRetry, let retry {
-                JarvisIconButton(
-                    title: jarvisInsightsText(.retry, language),
-                    systemImage: "arrow.clockwise",
-                    identifier: "\(identifier).retry",
-                    action: retry
-                )
+            if let detail {
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            if let action { action }
         }
-        .frame(maxWidth: .infinity)
-        .padding(JarvisDesignTokens.healthSectionSpacing)
+        .frame(maxWidth: .infinity, maxHeight: fillsAvailableHeight ? .infinity : nil)
+        .padding(contentPadding ?? theme.spacing.large)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder private var titleLabel: some View {
+        if let titleColor {
+            Text(title)
+                .font(titleFont)
+                .foregroundStyle(titleColor)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text(title)
+                .font(titleFont)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
 /// A small status pill. Text always carries the meaning; the icon only supports it.
 struct JarvisInsightsBadge: View {
+    @Environment(\.jarvisTheme) private var theme
     let title: String
     var systemImage: String?
-    var tint: Color = JarvisDesignTokens.secondaryAccent
+    var tint: Color = JarvisPalette.shared.secondaryColor
 
     var body: some View {
         HStack(spacing: 4) {
@@ -186,8 +247,8 @@ struct JarvisInsightsBadge: View {
         }
         .font(.caption.weight(.medium))
         .foregroundStyle(tint)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, theme.spacing.medium + theme.spacing.xxSmall)
+        .jarvisPadding(.vertical, .listRowVertical)
         .background(tint.opacity(0.14), in: Capsule())
         .accessibilityElement(children: .combine)
     }

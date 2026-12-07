@@ -114,6 +114,7 @@ export interface PiGatewayOptions {
   readonly memoryContext?: (text: string, signal: AbortSignal) => Promise<{
     readonly count: number; readonly context: string; readonly status: string;
   }>;
+  readonly vaultContext?: (signal: AbortSignal) => Promise<string>;
   /** The environment note (Azure subscription and resource group, GitHub defaults); the smoke sends it on the turn that needs it. */
   readonly environment?: string | undefined;
   readonly recordUsage?: ((usage: { model: string; inputTokens: number; outputTokens: number; eventId: string }) => Promise<void>) | undefined;
@@ -170,6 +171,8 @@ export interface PiGateway extends ConversationAgent {
     readonly activationSource?: string | null;
     readonly slotKey?: string | null;
     readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+    /** Background-only admission for another model response, based on completed response usage. */
+    readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
   }, signal: AbortSignal): Promise<PiBrainRunResult>;
   /** Never spends when over the cap or after failures: it then returns `skipped` instead of calling the model. */
   warm(signal: AbortSignal): Promise<PiWarmResult>;
@@ -1049,12 +1052,21 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
    * Callers see one stream and one `done` with the summed usage, so the turn is billed once; `round_done` reports each
    * response's own usage for a turn that fails part-way.
    */
-  async function* respond(conversationId: string, input: string, signal: AbortSignal, turn?: ResponseTurn): AsyncGenerator<PiEvent> {
+  async function* respond(
+    conversationId: string,
+    input: string,
+    signal: AbortSignal,
+    turn?: ResponseTurn,
+    authorizeContinuation?: (observed: PiUsage) => Promise<boolean>,
+  ): AsyncGenerator<PiEvent> {
     let next: readonly unknown[] = [{ role: 'user', content: input }];
     let answered = 0;
     const resolved = new Set<string>();
     const total = { inputTokens: 0, cachedTokens: 0, outputTokens: 0 };
     for (let round = 1; ; round += 1) {
+      if (round > 1 && authorizeContinuation && !await authorizeContinuation({ ...total })) {
+        throw new PiGatewayError('pi_budget_exhausted', 'allowance_used', { detail: 'background_budget_reservation' });
+      }
       // Delegation also closes the provider response if the consumer stops between chunks.
       const { calls, overflow, usage, phase, attempt } = yield* respondRound(conversationId, next, signal, round, turn);
       total.inputTokens += usage.inputTokens;
@@ -1141,6 +1153,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   const contextHash = (context: string) => createHash('sha256').update(context).digest('hex');
+  const emptyContextHash = contextHash('');
 
   /** Background spend stops after a failure. Derived from the ledger, so a backend restart does not forget it. */
   async function warmPause(signal: AbortSignal): Promise<'paused_after_failures' | 'recent_failure' | undefined> {
@@ -1171,7 +1184,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     if (paused) return { state: 'cold', alreadyWarm: false, ms: 0, skipped: paused };
     // The context a turn sends: persona and situational state. The warm-up sends and records the same text, so a turn after it
     // repeats nothing, and a warm-up right after a turn finds the conversation warm instead of sending it all again.
-    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n');
+    const context = [await options.context(signal), (await options.activations.situation.context(signal)).text].filter(Boolean).join('\n\n').trim();
     const stored = await options.store.getConversation(options.owner, signal);
     const fresh = stored?.agentName === options.agentName && stored.warmedAt !== null && stored.contextHash === contextHash(context) &&
       now().getTime() - stored.warmedAt.getTime() < warmFreshMs;
@@ -1286,17 +1299,25 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     let clientItems = 0;
     let nativeCalls = 0;
     let memoryRecall: { count: number; status: string } | undefined;
+    let contextAttachmentEvaluated = false;
+    let contextAttached = false;
+    let contextResent = false;
+    let conversationPrefix: string | undefined;
     try {
       const conversationId = await ensureConversation(deadline);
       const readMemory = options.memoryContext;
       const memoryDeadline = AbortSignal.any([deadline, AbortSignal.timeout(1_500)]);
-      const [context, recall] = await Promise.all([
+      const [context, recall, vaultContext] = await Promise.all([
         untilAborted(() => options.context(deadline), deadline),
         readMemory
           ? untilAborted(() => readMemory(input.text, memoryDeadline), memoryDeadline)
             .catch(() => ({ count: 0, context: '', status: 'unavailable' }))
           : undefined,
+        options.vaultContext
+          ? untilAborted(() => options.vaultContext!(memoryDeadline), memoryDeadline).catch(() => '')
+          : '',
       ]);
+      if (vaultContext) notes.push(vaultContext);
       if (recall) {
         memoryRecall = { count: recall.count, status: recall.status };
         if (recall.context) notes.push(recall.context);
@@ -1312,13 +1333,18 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       });
       grant = activation.grant;
       turn = responseTurn(grant, deadlineAt, input.requestId);
-      const activationContext = [context, activation.context].filter(Boolean).join('\n\n');
+      const activationContext = [context, activation.context].filter(Boolean).join('\n\n').trim();
       const activationHash = contextHash(activationContext);
+      const attachedContext = stored?.contextHash !== activationHash ? activationContext : undefined;
+      contextAttachmentEvaluated = true;
+      contextAttached = Boolean(attachedContext?.trim());
+      contextResent = contextAttached && Boolean(stored?.contextHash && stored.contextHash !== emptyContextHash);
+      conversationPrefix = contextHash(conversationId).slice(0, 8);
       const overview = overviewFor(conversationId);
       let overviewSent = overview?.sent;
       if (overview) notes.push(overview.text);
       const text = formatTurn({
-        ...(stored?.contextHash === activationHash ? {} : { context: activationContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
+        ...(attachedContext === undefined ? {} : { context: attachedContext }), turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.text, notes,
       });
       let segment = '';
       let boundaries = 0;
@@ -1425,6 +1451,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         estimated: usage === undefined && billed !== undefined, costDkk: billed ? piCostDkk(billed) : 0,
         activationId: grant?.activation?.id ?? null,
         rounds, clientItems, nativeCalls,
+        ...(contextAttachmentEvaluated ? { contextAttached, contextResent, ...(conversationPrefix ? { sessionPrefix: conversationPrefix } : {}) } : {}),
         ...(memoryRecall ? { memoryRecall } : {}),
         personalContextTools: (grant?.results ?? [])
           .filter(result => ['memory_search', 'vault_search', 'vault_read', 'conversation_search'].includes(result.tool)),
@@ -1451,6 +1478,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     readonly activationSource?: string | null;
     readonly slotKey?: string | null;
     readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+    /** Background-only admission for another model response, based on completed response usage. */
+    readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
   }, signal: AbortSignal): Promise<PiBrainRunResult> {
     const started = performance.now();
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
@@ -1492,7 +1521,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         turn: grant.turn, now: now(), timeZone: options.timeZone, text: input.body,
         ...(overview ? { notes: [overview.text] } : {}),
       });
-      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs))) {
+      for await (const event of respond(conversationId, message, deadline, responseTurn(grant, started + timeoutMs), input.authorizeContinuation)) {
         spend.note(event);
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);

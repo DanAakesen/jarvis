@@ -29,6 +29,7 @@ struct JarvisWatchHealthWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: WatchComplicationKind.steps, provider: WatchProvider()) { entry in
             WatchHealthView(entry: entry).containerBackground(.black, for: .widget).widgetURL(WatchAppLink.health.url)
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Daily steps").description("Daily steps and progress toward your goal, read on your Watch.")
             .supportedFamilies([.accessoryRectangular]).contentMarginsDisabled()
     }
@@ -42,6 +43,7 @@ struct JarvisWatchTasksWidget: Widget {
             }.frame(maxWidth: .infinity, maxHeight: .infinity).containerBackground(.clear, for: .widget)
                 .widgetURL(WatchAppLink.tasks.url)
                 .accessibilityLabel(entry.health?.tasksToday.map { "\($0) tasks due today" } ?? "Today's tasks unavailable")
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Tasks Today").description("Remaining tasks due today.").supportedFamilies([.accessoryCircular])
     }
 }
@@ -51,6 +53,7 @@ struct JarvisWatchDictateWidget: Widget {
             WatchGlyph(kind: .dictate).padding(5).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .widgetAccentable().containerBackground(.clear, for: .widget).widgetURL(WatchAppLink.dictate.url)
                 .accessibilityLabel("Dictate a message")
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Dictate").description("Dictate into a draft, then send manually.").supportedFamilies([.accessoryCircular])
     }
 }
@@ -60,6 +63,7 @@ struct JarvisWatchVoiceWidget: Widget {
             WatchVoiceComplicationGlyph().padding(3).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .containerBackground(.clear, for: .widget).widgetURL(WatchAppLink.voice.url)
                 .accessibilityLabel("Start or resume voice")
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Voice Session").description("Start or resume a spoken conversation.").supportedFamilies([.accessoryCircular])
     }
 }
@@ -71,7 +75,7 @@ private struct WatchVoiceComplicationGlyph: View {
         if renderingMode == .fullColor && !isDimmed {
             WatchOrb()
         } else {
-            Image(systemName: "waveform")
+            JarvisIconName.waveform.image
                 .resizable().scaledToFit().padding(3).widgetAccentable()
         }
     }
@@ -83,6 +87,7 @@ struct JarvisWatchNutritionWidget: Widget {
             WatchNutritionComplicationView(entry: entry)
                 .containerBackground(.black, for: .widget)
                 .widgetURL(WatchAppLink.nutrition.url)
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Nutrition").description("Today's carbohydrates, fat and protein against your saved goals.")
             .supportedFamilies([.accessoryRectangular]).contentMarginsDisabled()
     }
@@ -93,6 +98,7 @@ struct JarvisWatchProteinLeftWidget: Widget {
             WatchProteinLeftComplicationView(entry: entry)
                 .containerBackground(.clear, for: .widget)
                 .widgetURL(WatchAppLink.nutrition.url)
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Protein left").description("Grams left to reach today’s protein goal.")
             .supportedFamilies([.accessoryCircular])
     }
@@ -104,6 +110,7 @@ struct JarvisWatchHomeWidget: Widget {
             WatchHomeComplicationView(entry: entry)
                 .containerBackground(.black, for: .widget)
                 .widgetURL(WatchAppLink.home.url)
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Home").description("A short highlight from your iPhone Home brief.")
             .supportedFamilies([.accessoryRectangular]).contentMarginsDisabled()
     }
@@ -114,6 +121,7 @@ struct JarvisWatchTaskListWidget: Widget {
             WatchTasksComplicationView(entry: entry)
                 .containerBackground(.black, for: .widget)
                 .widgetURL(WatchAppLink.tasks.url)
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Tasks").description("Actual task titles due today, including overdue tasks.")
             .supportedFamilies([.accessoryRectangular]).contentMarginsDisabled()
     }
@@ -124,6 +132,7 @@ struct JarvisWatchBodyFatWidget: Widget {
             WatchBodyFatComplicationView(entry: entry)
                 .containerBackground(.black, for: .widget)
                 .widgetURL(WatchAppLink.bodyFat.url)
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Body Fat").description("Your latest body fat percentage and three-month trend.")
             .supportedFamilies([.accessoryRectangular]).contentMarginsDisabled()
     }
@@ -133,6 +142,7 @@ struct JarvisWatchLogLiftWidget: Widget {
         StaticConfiguration(kind: "jarvis.watch.logLift", provider: WatchProvider()) { _ in
             WatchLogLiftComplicationView()
                 .widgetAccentable().containerBackground(.clear, for: .widget).widgetURL(WatchAppLink.logLift.url)
+                .jarvisSharedThemeProfile()
         }.configurationDisplayName("Log lift").description("Type or dictate a lift, then save explicitly.")
             .supportedFamilies([.accessoryCircular])
     }

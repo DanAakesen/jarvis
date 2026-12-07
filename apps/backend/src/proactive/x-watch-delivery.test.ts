@@ -24,8 +24,8 @@ it('archives an Inbox-only post once and uses one Inbox item and one push for re
   const conversations = memoryConversations();
   const push = vi.fn();
   const chat = createBrainComms({ conversations: conversations.store, ownerObjectId: 'o', push, announce: vi.fn(), now: () => new Date() });
-  const service = createXWatchDelivery(inbox, undefined, async (id, text, signal) => {
-    await chat.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+  const service = createXWatchDelivery(inbox, undefined, async (id, text, signal, title) => {
+    await chat.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
   });
   const notice = { id: '12345', title: 'Post from @example', text: 'A qualifying X announcement.', createdAt: '2026-12-03T07:00:00Z', push: false, reset: false };
   const signal = new AbortController().signal;
@@ -39,6 +39,9 @@ it('archives an Inbox-only post once and uses one Inbox item and one push for re
   expect(records.size).toBe(2);
   expect([...records.keys()]).toContain('Inbox/2026-12-03 X post 12346.md');
   expect(push).toHaveBeenCalledOnce();
+  expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+    notificationTitle: 'Post from @example',
+  });
   for (let i = 3; i <= 9; i++) await service({ ...notice, id: String(12344 + i) }, signal);
   expect(records.size).toBe(9);
   expect([...records.values()].every(row => row.content.startsWith('# Post from @example\n'))).toBe(true);
@@ -73,8 +76,8 @@ it('resumes received posts after restart, only pushing after Inbox succeeds and 
   const push = vi.fn();
   const reopen = () => {
     const chat = createBrainComms({ conversations: conversations.store, ownerObjectId: 'owner', push, announce: vi.fn(), now: () => new Date() });
-    const deliver = createXWatchDelivery(createInboxStore({ vault }), undefined, async (id, text, signal) => {
-      await chat.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+    const deliver = createXWatchDelivery(createInboxStore({ vault }), undefined, async (id, text, signal, title) => {
+      await chat.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
     });
     const worker = createXDeliveryWorker(store, deliver, vi.fn());
     post.waitMs = 0;

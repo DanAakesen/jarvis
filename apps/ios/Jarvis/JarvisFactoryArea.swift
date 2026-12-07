@@ -1,6 +1,16 @@
 import JarvisCore
 import SwiftUI
 
+private enum JarvisFactoryViewMetrics {
+    static let factoryIconSize: CGFloat = 18
+    static let factoryStateIconSize: CGFloat = 28
+}
+
+enum JarvisFactoryMetrics {
+    static let multilineMinimumLines = 4
+    static let multilineMaximumLines = 10
+}
+
 struct JarvisFactoryCopy {
     let language: JarvisAppLanguage
 
@@ -71,6 +81,7 @@ enum JarvisFactoryPreviewState: String {
 }
 
 struct JarvisFactoryArea: View {
+    @Environment(\.jarvisTheme) private var theme
     let client: JarvisFactoryClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -149,37 +160,43 @@ struct JarvisFactoryArea: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if previewState == .loading {
-                FactoryLoadingView(copy: copy, releases: segment == .releases)
-            } else if client == nil {
-                FactoryLoadingView(copy: copy, releases: segment == .releases, retry: onRetryConfiguration)
-            } else if projectLoading && projects.isEmpty {
-                FactoryLoadingView(copy: copy, releases: segment == .releases)
-            } else if projectsError && projects.isEmpty {
-                FactoryLoadingView(copy: copy, releases: segment == .releases, retry: { Task { await loadProjects(force: true) } })
-            } else if projects.isEmpty {
-                FactoryStateMessage(title: copy.text(.emptyProjects))
-            } else if segment == .releases {
-                releaseContent
-            } else {
-                boardContent
+        JarvisPageChromeScaffold(
+            hidesNavigationBar: false,
+            header: {
+                VStack(spacing: 0) {
+                    JarvisTaskActivityNotice(language: language)
+                    header
+                }
+            },
+            content: {
+                VStack(spacing: 0) {
+                    if previewState == .loading {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases)
+                    } else if client == nil {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: onRetryConfiguration)
+                    } else if projectLoading && projects.isEmpty {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases)
+                    } else if projectsError && projects.isEmpty {
+                        FactoryLoadingView(copy: copy, releases: segment == .releases, retry: { Task { await loadProjects(force: true) } })
+                    } else if projects.isEmpty {
+                        FactoryStateMessage(title: copy.text(.emptyProjects))
+                    } else if segment == .releases {
+                        releaseContent
+                    } else {
+                        boardContent
+                    }
+                }
+            },
+            decorate: { page in
+                page.environment(\.locale, language.locale)
+            },
+            footer: {
+                VStack(spacing: 0) {
+                    segmentRow
+                    bottomDock
+                }
             }
-        }
-        .jarvisPageHeader {
-            VStack(spacing: 0) {
-                JarvisTaskActivityNotice(language: language)
-                header
-            }
-        }
-        .environment(\.locale, language.locale)
-        .jarvisPageFooter {
-            VStack(spacing: 0) {
-                segmentRow
-                bottomDock
-            }
-        }
-        .jarvisPageBackground()
+        )
         .toolbarBackground(.hidden, for: .bottomBar)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task {
@@ -224,8 +241,7 @@ struct JarvisFactoryArea: View {
                         refreshVersion += 1
                     }
                 )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
             }
         }
         .navigationDestination(isPresented: $taskPresented) {
@@ -282,7 +298,7 @@ struct JarvisFactoryArea: View {
 
     /// The full-width toggle above the search row, below the page's scrolling content.
     private var segmentRow: some View {
-        HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+        JarvisThemeHStack(spacing: .medium) {
             JarvisSegmentedBar(
                 title: copy.text(.title),
                 identifierPrefix: "factory.segment",
@@ -293,8 +309,8 @@ struct JarvisFactoryArea: View {
             )
             filterButton
         }
-        .padding(.horizontal, JarvisDesignTokens.factoryHorizontalInset)
-        .padding(.bottom, JarvisPageHeaderMetrics.actionSpacing)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.bottom, .small)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("factory.segmentRow")
     }
@@ -361,7 +377,7 @@ struct JarvisFactoryArea: View {
         } else if let board {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: JarvisDesignTokens.factorySectionSpacing) {
+                    LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                         if board.stale {
                             FactoryStatusLine(symbol: "tray.full", text: copy.text(.cached))
                         }
@@ -387,18 +403,18 @@ struct JarvisFactoryArea: View {
                         let filtering = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !selectedState.isEmpty || !selectedAgent.isEmpty
                         if filtering {
                             JarvisInsightsCard(title: jarvisInsightsText(.searchResults, language)) {
-                                if filteredCards.isEmpty { Text(copy.text(.noSearchResults)).foregroundStyle(.secondary) }
+                                if filteredCards.isEmpty { Text(copy.text(.noSearchResults)).foregroundStyle(JarvisTextTone.secondary.style) }
                                 boardRows(filteredCards.map(\.card))
                             }
                         } else {
                             let needs = filteredCards.filter { $0.column == .needsDan }.map(\.card)
                             JarvisInsightsCard(title: jarvisInsightsText(.needsYou, language)) {
                                 if needs.isEmpty {
-                                    Text(jarvisInsightsText(.noReview, language)).foregroundStyle(.secondary)
+                                    Text(jarvisInsightsText(.noReview, language)).foregroundStyle(JarvisTextTone.secondary.style)
                                 } else {
                                     HStack(alignment: .firstTextBaseline) {
-                                        Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent)
-                                        Text(jarvisInsightsText(.awaitingReview, language)).font(.subheadline).foregroundStyle(.secondary)
+                                        Text("\(needs.count)").font(.largeTitle.bold()).foregroundStyle(JarvisPalette.shared.primaryColor)
+                                        Text(jarvisInsightsText(.awaitingReview, language)).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
                                     }
                                     boardRows(needs)
                                 }
@@ -414,9 +430,9 @@ struct JarvisFactoryArea: View {
                             }
                         }
                     }
-                    .padding(.horizontal, JarvisDesignTokens.factoryHorizontalInset)
-                    .padding(.top, JarvisDesignTokens.factoryRowSpacing)
-                    .padding(.bottom, JarvisDesignTokens.factorySectionSpacing)
+                    .jarvisPadding(.horizontal, .large)
+                    .jarvisPadding(.top, .small)
+                    .jarvisPadding(.bottom, .medium)
                 }
                 .refreshable { await refresh() }
                 .accessibilityIdentifier("factory.board")
@@ -451,12 +467,12 @@ struct JarvisFactoryArea: View {
             HStack {
                 Text(copy.column(id)).font(.headline)
                 Spacer()
-                Text("\(cards.count)").foregroundStyle(.secondary)
+                Text("\(cards.count)").foregroundStyle(JarvisTextTone.secondary.style)
             }
-            .frame(minHeight: JarvisDesignTokens.chatMinimumTapTarget)
+            .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
             .accessibilityIdentifier("factory.column.\(id.rawValue)")
         }
-        .tint(JarvisDesignTokens.primaryAccent)
+        .tint(JarvisPalette.shared.primaryColor)
     }
 
     private func boardRows(_ cards: [FactoryBoardCard]) -> some View {
@@ -508,7 +524,7 @@ struct JarvisFactoryArea: View {
     @State private var releaseViewForDestination: FactoryReleaseView?
 
     private var bottomDock: some View {
-        HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+        JarvisThemeHStack(spacing: .medium) {
             JarvisSearchField(
                 placeholder: copy.text(segment == .releases ? .searchReleases : .search),
                 text: $searchText,
@@ -520,8 +536,8 @@ struct JarvisFactoryArea: View {
             )
             plusButton
         }
-        .padding(.horizontal, JarvisDesignTokens.factoryHorizontalInset)
-        .padding(.vertical, JarvisPageHeaderMetrics.spacing)
+        .jarvisPadding(.horizontal, .large)
+        .jarvisPadding(.vertical, .medium)
     }
 
     private var emptyBoardTitle: String {
@@ -671,9 +687,9 @@ private struct FactoryStatusLine: View {
     var body: some View {
         Label(text, systemImage: symbol)
             .font(.subheadline)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+            .jarvisPadding(.vertical, .small)
             .accessibilityElement(children: .combine)
     }
 }
@@ -684,21 +700,21 @@ struct FactoryStateMessage: View {
     var action: (() -> Void)? = nil
 
     var body: some View {
-        VStack(spacing: JarvisDesignTokens.factorySectionSpacing) {
-            Image(systemName: action == nil ? "tray" : "exclamationmark.arrow.circlepath")
-                .font(.system(size: JarvisDesignTokens.factoryStateIconSize))
-                .foregroundStyle(.secondary)
+        JarvisThemeVStack(spacing: .medium) {
+            JarvisIcon(action == nil ? .tray : .exclamationmarkArrowCirclepath)
+                .font(.system(size: JarvisFactoryViewMetrics.factoryStateIconSize))
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             Text(title)
                 .font(.body)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .multilineTextAlignment(.center)
             if let actionTitle, let action {
                 JarvisLabelledButton(title: actionTitle, identifier: "factory.retry", action: action)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(JarvisDesignTokens.factoryHorizontalInset)
+        .jarvisPadding(.large)
         .accessibilityElement(children: .combine)
     }
 }
@@ -710,7 +726,7 @@ struct FactoryLoadingView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.factorySectionSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
                 if let retry {
                     FactoryStateMessage(
                         title: copy.text(.actionFailed),
@@ -724,7 +740,7 @@ struct FactoryLoadingView: View {
                     }
                 }
             }
-            .padding(JarvisDesignTokens.factoryHorizontalInset)
+            .jarvisPadding(.large)
             .accessibilityIdentifier("factory.loading")
         }
     }
@@ -744,19 +760,19 @@ private struct JarvisFactoryBoardRow: View {
         return url
     }
     var body: some View {
-        HStack(alignment: .top, spacing: JarvisDesignTokens.factoryRowSpacing) {
+        JarvisThemeHStack(alignment: .top, spacing: .small) {
             rowButton
             if let issueURL {
                 Link(destination: issueURL) {
                     Image("GitHubMark")
                         .resizable()
                         .scaledToFit()
-                        .frame(width: JarvisDesignTokens.factoryIconSize, height: JarvisDesignTokens.factoryIconSize)
-                        .frame(width: JarvisDesignTokens.factoryControlHeight, height: JarvisDesignTokens.factoryControlHeight)
+                        .frame(width: JarvisFactoryViewMetrics.factoryIconSize, height: JarvisFactoryViewMetrics.factoryIconSize)
+                        .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget, height: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityLabel("\(copy.text(.openInGitHub)) #\(card.issue.number)")
                 .accessibilityIdentifier("factory.row.github.\(card.issue.number)")
             }
@@ -779,16 +795,16 @@ private struct JarvisFactoryBoardRow: View {
     }
 
     private var rowContent: some View {
-        HStack(alignment: .top, spacing: JarvisDesignTokens.factoryRowSpacing) {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+        JarvisThemeHStack(alignment: .top, spacing: .small) {
+            JarvisThemeVStack(alignment: .leading, spacing: .small) {
                 Text(card.issue.title)
                     .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: JarvisDesignTokens.factoryRowSpacing) {
+                JarvisThemeHStack(spacing: .small) {
                     Text("#\(card.issue.number)")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                     if let task {
                         Label(copy.agent(task.agent), systemImage: task.agent == .codex ? "terminal" : "sparkles")
                         Label(copy.state(task.state), systemImage: symbol(for: task.state))
@@ -801,9 +817,9 @@ private struct JarvisFactoryBoardRow: View {
                     }
                 }
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(1)
-                HStack(spacing: JarvisDesignTokens.factorySectionSpacing) {
+                JarvisThemeHStack(spacing: .medium) {
                     if let cardPR = card.pr {
                         Label(
                             "#\(cardPR.number)",
@@ -816,14 +832,14 @@ private struct JarvisFactoryBoardRow: View {
                     }
                 }
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             }
             Spacer(minLength: 0)
             if task != nil || issueURL != nil {
-                Image(systemName: task == nil ? "arrow.up.right" : "chevron.right")
+                JarvisIcon(task == nil ? .arrowUpRight : .chevronRight)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 4)
+                    .foregroundStyle(JarvisTextTone.tertiary.style)
+                    .jarvisPadding(.top, .xSmall)
                     .accessibilityHidden(true)
             }
         }
@@ -876,7 +892,7 @@ private struct FactoryChecksStatus: View {
 
     var body: some View {
         Label(copy.text(key), systemImage: symbol)
-            .foregroundStyle(key == .checksPassed ? .green : key == .checksFailed ? .red : .secondary)
+            .foregroundStyle(key == .checksPassed ? JarvisStatusRole.success.color : key == .checksFailed ? JarvisStatusRole.failure.color : .secondary)
             .accessibilityLabel(copy.text(.checks) + ": " + copy.text(key))
     }
 }

@@ -2,6 +2,33 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
+enum JarvisSidebarMetrics {
+    static let sidebarWidthFraction: CGFloat = 0.74
+    static let sidebarMaximumWidth: CGFloat = 320
+    static let sidebarGestureMinimumDistance: CGFloat = 8
+    static let sidebarOpenThreshold: CGFloat = 0.5
+    static let sidebarCloseThreshold: CGFloat = 0.3
+    static let sidebarBrandFontSize: CGFloat = 22
+    /// Blur on the front page when the sidebar is fully open; it grows with the swipe.
+    static let sidebarPageBlurRadius: CGFloat = 8
+    static let sidebarSettingsButtonSize: CGFloat = 44
+    static let sidebarHeaderLeadingInset: CGFloat = 26
+    static let sidebarHeaderTrailingInset: CGFloat = 10
+    static let sidebarHeaderRuleInset: CGFloat = 12
+    static let sidebarHeaderRuleVerticalInset: CGFloat = 8
+    static let sidebarHeaderRuleHeight: CGFloat = 0.5
+    static let sidebarRowHeight: CGFloat = 52
+    static let sidebarRowSpacing: CGFloat = 2
+    static let sidebarRowLabelSpacing: CGFloat = 14
+    static let sidebarHorizontalInset: CGFloat = 26
+    static let sidebarVerticalInset: CGFloat = 16
+    static let sidebarIconSize: CGFloat = 21
+    static let sidebarIconColumnWidth: CGFloat = 25
+    static let sidebarSpringResponse: CGFloat = 0.36
+    static let sidebarSpringDamping: CGFloat = 0.88
+    static let screenDimOpacity: CGFloat = 0.12
+}
+
 /// Reveal container at the app root: the drawer sits behind the page and the page slides sideways to
 /// uncover it. It renders from the root-owned navigation model only (committed state plus the transient
 /// swipe progress), so no screen, sheet, or voice state can leave the page offset or a tap-catcher behind.
@@ -25,15 +52,15 @@ struct JarvisSidebarReveal<Page: View>: View {
     /// starting from the presented progress.
     private var animation: Animation? {
         reduceMotion || navigation.dragProgress != nil ? nil : .spring(
-            response: JarvisDesignTokens.sidebarSpringResponse,
-            dampingFraction: JarvisDesignTokens.sidebarSpringDamping
+            response: JarvisSidebarMetrics.sidebarSpringResponse,
+            dampingFraction: JarvisSidebarMetrics.sidebarSpringDamping
         )
     }
 
     // Translation is read in the global space: the views these gestures sit on move with the page,
     // so a local space would feed the page offset back into the drag and make it jump.
     private func closeSwipe(drawerWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: JarvisDesignTokens.sidebarGestureMinimumDistance, coordinateSpace: .global)
+        DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance, coordinateSpace: .global)
             .updating($isDraggingClosed) { _, state, _ in state = true }
             .onChanged { value in
                 guard abs(value.translation.width) >= abs(value.translation.height) || navigation.dragProgress != nil
@@ -46,7 +73,7 @@ struct JarvisSidebarReveal<Page: View>: View {
                     translationY: Double(value.translation.height),
                     velocityX: Double(value.velocity.width),
                     drawerWidth: Double(drawerWidth),
-                    closeThreshold: Double(JarvisDesignTokens.sidebarCloseThreshold)
+                    closeThreshold: Double(JarvisSidebarMetrics.sidebarCloseThreshold)
                 ) else {
                     navigation.cancelDrag()
                     return
@@ -56,7 +83,7 @@ struct JarvisSidebarReveal<Page: View>: View {
     }
 
     private func openSwipe(drawerWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: JarvisDesignTokens.sidebarGestureMinimumDistance, coordinateSpace: .global)
+        DragGesture(minimumDistance: JarvisSidebarMetrics.sidebarGestureMinimumDistance, coordinateSpace: .global)
             .updating($isDraggingOpen) { _, state, _ in state = true }
             .onChanged { value in
                 guard scenePhase == .active, !navigation.isSidebarOpen,
@@ -71,7 +98,7 @@ struct JarvisSidebarReveal<Page: View>: View {
                         translationY: Double(value.translation.height),
                         velocityX: Double(value.velocity.width),
                         drawerWidth: Double(drawerWidth),
-                        openThreshold: Double(JarvisDesignTokens.sidebarOpenThreshold)
+                        openThreshold: Double(JarvisSidebarMetrics.sidebarOpenThreshold)
                       ) else {
                     navigation.cancelDrag()
                     return
@@ -83,15 +110,15 @@ struct JarvisSidebarReveal<Page: View>: View {
     var body: some View {
         GeometryReader { geometry in
             let drawerWidth = min(
-                geometry.size.width * JarvisDesignTokens.sidebarWidthFraction,
-                JarvisDesignTokens.sidebarMaximumWidth
+                geometry.size.width * JarvisSidebarMetrics.sidebarWidthFraction,
+                JarvisSidebarMetrics.sidebarMaximumWidth
             )
             let progress = isEnabled ? CGFloat(navigation.revealProgress) : 0
             ZStack(alignment: .trailing) {
                 page
                     .frame(width: geometry.size.width, height: geometry.size.height)
                     .allowsHitTesting(progress == 0)
-                    .blur(radius: JarvisDesignTokens.sidebarPageBlurRadius * progress)
+                    .blur(radius: JarvisSidebarMetrics.sidebarPageBlurRadius * progress)
                     .overlay {
                         if progress > 0 {
                             Color.clear
@@ -101,7 +128,7 @@ struct JarvisSidebarReveal<Page: View>: View {
                                 .accessibilityHidden(true)
                         }
                     }
-                    .shadow(color: .black.opacity(JarvisDesignTokens.screenDimOpacity * Double(progress)), radius: 14)
+                    .shadow(color: .black.opacity(JarvisSidebarMetrics.screenDimOpacity * Double(progress)), radius: 14)
                     .offset(x: -drawerWidth * progress)
 
                 // Above the page in z-order and clipped to the strip the page has uncovered: the drawer looks
@@ -123,7 +150,7 @@ struct JarvisSidebarReveal<Page: View>: View {
                 let band = navigation.currentDestination == .voice ? voiceWindowBand : nil
                 let top = min(height, max(0, band?.lowerBound ?? height))
                 let bottom = min(height, max(0, band?.upperBound ?? height))
-                let width = JarvisDesignTokens.sidebarEdgeGestureWidth
+                let width = CGFloat(JarvisSidebarGesturePolicy.edgeWidth)
                 Color.clear
                     .frame(width: width, height: height)
                     .contentShape(Path { path in
@@ -137,7 +164,7 @@ struct JarvisSidebarReveal<Page: View>: View {
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .trailing)
             .coordinateSpace(name: VoiceWindowBand.coordinateSpace)
             .onPreferenceChange(VoiceWindowBand.self) { voiceWindowBand = $0 }
-            .animation(animation, value: progress)
+            .jarvisAnimation(animation, value: progress)
             .onChange(of: isDraggingClosed) { _, dragging in
                 if !dragging { navigation.cancelDrag() }
             }
@@ -168,18 +195,18 @@ struct JarvisSidebar: View {
         VStack(spacing: 0) {
             HStack {
                 Text("Jarvis")
-                    .font(.system(size: JarvisDesignTokens.sidebarBrandFontSize, weight: .bold))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: JarvisSidebarMetrics.sidebarBrandFontSize, weight: .bold))
+                    .foregroundStyle(JarvisTextTone.primary.style)
                 Spacer()
                 Button {
                     onNavigate(.settings)
                 } label: {
                     Image(systemName: JarvisDestination.settings.symbolName)
-                        .font(.system(size: JarvisDesignTokens.sidebarIconSize))
-                        .foregroundStyle(JarvisDesignTokens.primaryAccent)
+                        .font(.system(size: JarvisSidebarMetrics.sidebarIconSize))
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                         .frame(
-                            width: JarvisDesignTokens.sidebarSettingsButtonSize,
-                            height: JarvisDesignTokens.sidebarSettingsButtonSize
+                            width: JarvisSidebarMetrics.sidebarSettingsButtonSize,
+                            height: JarvisSidebarMetrics.sidebarSettingsButtonSize
                         )
                         .contentShape(Rectangle())
                 }
@@ -189,18 +216,18 @@ struct JarvisSidebar: View {
                 .focused($settingsFocused)
                 .onHover { settingsHovered = $0 }
             }
-            .padding(.leading, JarvisDesignTokens.sidebarHeaderLeadingInset)
-            .padding(.trailing, JarvisDesignTokens.sidebarHeaderTrailingInset)
+            .padding(.leading, JarvisSidebarMetrics.sidebarHeaderLeadingInset)
+            .padding(.trailing, JarvisSidebarMetrics.sidebarHeaderTrailingInset)
 
             Rectangle()
                 .fill(Color(uiColor: .separator))
-                .frame(height: JarvisDesignTokens.sidebarHeaderRuleHeight)
-                .padding(.horizontal, JarvisDesignTokens.sidebarHeaderRuleInset)
-                .padding(.vertical, JarvisDesignTokens.sidebarHeaderRuleVerticalInset)
+                .frame(height: JarvisSidebarMetrics.sidebarHeaderRuleHeight)
+                .padding(.horizontal, JarvisSidebarMetrics.sidebarHeaderRuleInset)
+                .padding(.vertical, JarvisSidebarMetrics.sidebarHeaderRuleVerticalInset)
 
             GeometryReader { scrollGeometry in
                 ScrollView {
-                    VStack(spacing: JarvisDesignTokens.sidebarRowSpacing) {
+                    VStack(spacing: JarvisSidebarMetrics.sidebarRowSpacing) {
                         ForEach(JarvisDestination.sidebarItems) { destination in
                             sidebarRow(destination)
                         }
@@ -210,13 +237,13 @@ struct JarvisSidebar: View {
                         minHeight: scrollGeometry.size.height,
                         alignment: .center
                     )
-                    .padding(.horizontal, JarvisDesignTokens.sidebarHorizontalInset)
+                    .padding(.horizontal, JarvisSidebarMetrics.sidebarHorizontalInset)
                 }
                 .scrollIndicators(.hidden)
             }
-            .padding(.bottom, safeAreaInsets.bottom + JarvisDesignTokens.sidebarVerticalInset)
+            .padding(.bottom, safeAreaInsets.bottom + JarvisSidebarMetrics.sidebarVerticalInset)
         }
-        .padding(.top, safeAreaInsets.top + JarvisDesignTokens.sidebarVerticalInset)
+        .padding(.top, safeAreaInsets.top + JarvisSidebarMetrics.sidebarVerticalInset)
         .background(JarvisGlassSurface())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("navigation.sidebar")
@@ -235,21 +262,21 @@ struct JarvisSidebar: View {
         return Button {
             onNavigate(destination)
         } label: {
-            HStack(spacing: JarvisDesignTokens.sidebarRowLabelSpacing) {
+            HStack(spacing: JarvisSidebarMetrics.sidebarRowLabelSpacing) {
                 Image(systemName: destination.symbolName)
-                    .font(.system(size: JarvisDesignTokens.sidebarIconSize))
-                    .foregroundStyle(destination.isNavigable ? JarvisDesignTokens.primaryAccent : Color.secondary)
-                    .frame(width: JarvisDesignTokens.sidebarIconColumnWidth)
+                    .font(.system(size: JarvisSidebarMetrics.sidebarIconSize))
+                    .foregroundStyle(destination.isNavigable ? JarvisPalette.shared.primaryColor : Color.secondary)
+                    .frame(width: JarvisSidebarMetrics.sidebarIconColumnWidth)
                 Text(destination.localizedTitle(language: language))
                     .font(.body.weight(isHighlighted ? .semibold : .regular))
                 Spacer(minLength: 0)
                 if !destination.isNavigable {
                     Text(JarvisNotesLocalization.string(.later, language: language))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.sidebarRowHeight)
+            .frame(maxWidth: .infinity, minHeight: JarvisSidebarMetrics.sidebarRowHeight)
             .foregroundStyle(rowColor(for: destination, selected: isHighlighted))
         }
         .buttonStyle(JarvisPressableRowButtonStyle())
@@ -262,6 +289,6 @@ struct JarvisSidebar: View {
 
     private func rowColor(for destination: JarvisDestination, selected: Bool) -> Color {
         guard destination.isNavigable else { return .secondary }
-        return selected ? JarvisDesignTokens.primaryAccent : Color.primary
+        return selected ? JarvisPalette.shared.primaryColor : Color.primary
     }
 }

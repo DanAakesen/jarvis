@@ -6,6 +6,23 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
+enum JarvisChatScreenMetrics {
+    static let chatMessageMaximumWidth: CGFloat = 360
+    static let chatComposerSpacing: CGFloat = 10
+    static let chatComposerTextInset: CGFloat = 14
+    static let chatUserBubbleBorderOpacity: Double = 0.34
+    static let chatUserBubbleBorderWidth: CGFloat = 1
+    static let chatSheetCornerRadius: CGFloat = 28
+    static let chatGlassOpacity: CGFloat = 0.16
+    static let chatMessageAnimationDuration: Double = 0.18
+    static let chatBubbleVerticalInset: CGFloat = 4
+    static let chatComposerPhotoSize: CGFloat = 76
+    static let chatMessagePhotoSize: CGFloat = 220
+    static let chatVideoTileWidth: CGFloat = 156
+    static let chatVideoTileHeight: CGFloat = 208
+    static let chatPhotoCompressionQuality: CGFloat = 0.88
+}
+
 /// One area for approvals, background work and notifications.
 enum ActivitySheetKind: String, Identifiable {
     case activity
@@ -37,7 +54,7 @@ private struct JarvisChatComposerEditor<Content: View>: View {
 
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: JarvisChatModel
     @State private var presentedSheet: ChatSheet?
@@ -71,6 +88,7 @@ struct JarvisChatScreen: View {
         navigation.cameFromToday ? { navigation.navigate(to: .today) } : nil
     }
     private let runtimeTestClient: JarvisChatClient?
+    private let dictationClient: JarvisClient?
     private let screenShareBridge = VoiceScreenShareBridge()
     @State private var expandedTools = Set<String>()
     @State private var selectedTimestampID: String?
@@ -104,6 +122,7 @@ struct JarvisChatScreen: View {
         )
         _model = StateObject(wrappedValue: chatModel)
         runtimeTestClient = client.map { JarvisChatClient(client: $0) }
+        dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
         self.replyTarget = replyTarget
@@ -133,10 +152,7 @@ struct JarvisChatScreen: View {
     }
 
     private var layout: some View {
-        VStack(spacing: 0) {
-            JarvisTaskActivityNotice(language: appLanguage)
-            conversation
-        }
+        conversation
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composer
         }
@@ -249,14 +265,12 @@ struct JarvisChatScreen: View {
                     pendingActivityTaskID = taskID
                     presentedSheet = nil
                 }
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                    .jarvisSheetChrome(detents: [.medium, .large], dragIndicator: .visible)
+                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             case .runtimeTest:
                 JarvisRuntimeTestSheet(client: runtimeTestClient, appLanguage: appLanguage, fixtureMode: model.fixtureMode)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
-                    .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                    .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
+                    .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             case .camera:
                 // Always built, so the shutter and lens buttons exist even without a capture device.
                 JarvisChatCameraSheet(
@@ -270,9 +284,8 @@ struct JarvisChatScreen: View {
                     onCapture: captureCameraPhoto,
                     onCancel: cancelCameraPhoto
                 )
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(JarvisDesignTokens.chatSheetCornerRadius)
+                .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
+                .presentationCornerRadius(JarvisChatScreenMetrics.chatSheetCornerRadius)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -322,7 +335,7 @@ struct JarvisChatScreen: View {
                 accessibilityLabel: copy(.screenSharePickerLabel),
                 presentationToken: screenSharePickerToken
             )
-            .frame(width: 1, height: 1)
+            .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -335,8 +348,8 @@ struct JarvisChatScreen: View {
             stopVideo()
             if isScreenSharing { stopScreenSharing() }
         }
-        .animation(
-            reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.chatMessageAnimationDuration),
+        .jarvisAnimation(
+            reduceMotion ? nil : .easeOut(duration: JarvisChatScreenMetrics.chatMessageAnimationDuration),
             value: model.messages.count
         )
     }
@@ -381,30 +394,36 @@ struct JarvisChatScreen: View {
     @ViewBuilder
     private var conversation: some View {
         if model.isLoading && model.messages.isEmpty {
-            JarvisLoadingView(title: "Loading")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            JarvisStateView(
+                title: "Loading",
+                isLoading: true,
+                loadingTitleInside: true,
+                fillsAvailableHeight: true,
+                identifier: "chat.history.loading"
+            )
         } else if let error = model.historyError, model.messages.isEmpty {
-            ContentUnavailableView {
-                Label("Chat unavailable", systemImage: "wifi.slash")
-            } description: {
-                Text(error)
-            } actions: {
-                JarvisLabelledButton(
+            JarvisStateView(
+                title: "Chat unavailable",
+                detail: error,
+                systemImage: "wifi.slash",
+                fillsAvailableHeight: true,
+                identifier: "chat.history.error",
+                action: AnyView(JarvisLabelledButton(
                     title: "Retry",
                     isDisabled: model.fixtureMode,
                     hint: model.fixtureMode ? "Retry is unavailable with fixture data." : ""
                 ) { Task { await model.retryHistory() } }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                )
+            )
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
+                    LazyVStack(spacing: theme.spacing.small) {
                         if let error = model.historyError {
                             HStack {
                                 Text(error)
                                     .font(.footnote)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(JarvisStatusRole.failure.color)
                                 Spacer()
                                 JarvisLabelledButton(
                                     title: "Retry",
@@ -421,7 +440,7 @@ struct JarvisChatScreen: View {
                                 Task { await model.loadOlder() }
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.bottom, JarvisDesignTokens.chatVerticalInset)
+                            .jarvisPadding(.bottom, .medium)
                         }
                         ForEach(model.renderedRows) { row in
                             messageRow(row)
@@ -431,7 +450,7 @@ struct JarvisChatScreen: View {
                             }
                         }
                         if model.isSending || !model.streamingText.isEmpty || model.acknowledgment != nil || !model.progressUpdates.isEmpty {
-                            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+                            JarvisThemeVStack(alignment: .leading, spacing: .small) {
                                 if model.isSending, let startedAt = model.turnStartedAt {
                                     JarvisChatWorkHeader(startedAt: startedAt, isReconnecting: model.isReconnecting,
                                                         language: appLanguage, identifier: "chat.turn.elapsed")
@@ -459,8 +478,8 @@ struct JarvisChatScreen: View {
                             }
                         }
                     }
-                    .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
-                    .padding(.vertical, JarvisDesignTokens.chatVerticalInset)
+                    .jarvisPadding(.horizontal, .large)
+                    .jarvisPadding(.vertical, .medium)
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)
@@ -501,11 +520,11 @@ struct JarvisChatScreen: View {
         let hasText = !row.message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let singleResult = row.message.blocks.count == 1 && row.message.role != .dan
         let textBesideMenu = singleResult && row.replyTools.isEmpty && hasText
-        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+        VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.compact) {
             if selectedTimestampID == row.id {
                 Text(timeString(row.message.at))
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                     .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
                     .accessibilityLabel("Message time, \(timeString(row.message.at))")
                     .accessibilityIdentifier("chat.timestamp.\(row.id)")
@@ -515,7 +534,7 @@ struct JarvisChatScreen: View {
             }
             if !singleResult && !row.replyTools.isEmpty { completedTools(row.replyTools, messageID: row.id) }
             if !row.message.blocks.isEmpty {
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .small) {
                     ForEach(row.message.blocks) { block in
                         JarvisChatBlockView(
                             block: block,
@@ -541,11 +560,11 @@ struct JarvisChatScreen: View {
             }
             if !row.message.attachments.isEmpty {
                 VStack(alignment: row.message.role == .dan ? .trailing : .leading,
-                       spacing: JarvisDesignTokens.chatMessageSpacing) {
+                       spacing: theme.spacing.small) {
                     ForEach(images, id: \.id) { attachment in
                         JarvisChatPhotoPreview(
                             name: attachment.name,
-                            size: JarvisDesignTokens.chatMessagePhotoSize,
+                            size: JarvisChatScreenMetrics.chatMessagePhotoSize,
                             language: appLanguage,
                             loadData: {
                                 if let preview = row.message.previewData[attachment.id] { return preview }
@@ -555,7 +574,7 @@ struct JarvisChatScreen: View {
                         .accessibilityIdentifier("chat.attachment.\(attachment.id)")
                     }
                     if !files.isEmpty {
-                        HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
+                        JarvisThemeHStack(spacing: .small) {
                             ForEach(files, id: \.id) { attachment in
                                 Label(attachment.name, systemImage: "doc")
                                     .font(.caption)
@@ -584,18 +603,18 @@ struct JarvisChatScreen: View {
 
     private func completedTools(_ tools: [ChatHistoryToolCall], messageID: String) -> some View {
         let expanded = expandedTools.contains(messageID)
-        return VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
             JarvisRowButton(identifier: "chat.tools.\(messageID)", action: {
                 if expanded { expandedTools.remove(messageID) } else { expandedTools.insert(messageID) }
             }) {
-                HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
-                    Image(systemName: "wrench.and.screwdriver")
+                JarvisThemeHStack(spacing: .small) {
+                    JarvisIcon(.wrenchAndScrewdriver)
                     Text(copy(.toolActivity))
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    JarvisIcon(expanded ? .chevronDown : .chevronRight)
                         .accessibilityHidden(true)
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
             }
             .accessibilityValue(copy(expanded ? .menuExpanded : .menuCollapsed))
             if expanded {
@@ -615,58 +634,53 @@ struct JarvisChatScreen: View {
     ) -> some View {
         let isUser = role == .dan
         let userBubbleShape = RoundedRectangle(
-            cornerRadius: JarvisDesignTokens.chatUserBubbleRadius,
+            cornerRadius: theme.radius.surface,
             style: .continuous
         )
-        let content = VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageSpacing) {
-            HStack(alignment: .center, spacing: JarvisDesignTokens.chatMessageSpacing) {
+        let content = JarvisThemeVStack(alignment: .leading, spacing: .small) {
+            JarvisThemeHStack(alignment: .center, spacing: .small) {
                 messageText(text, role: role, messageID: messageID, onTap: onTap)
                     .font(.body)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(JarvisTextTone.primary.style)
                     .textSelection(.enabled)
                     .frame(maxWidth: isUser ? nil : .infinity, alignment: .leading)
             }
             if let note {
                 Text(note)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         return Group {
             if isUser {
                 content
-                    .padding(JarvisDesignTokens.chatGlassInset)
+                    .jarvisPadding(.medium)
                     .fixedSize(horizontal: false, vertical: true)
-                    .background {
-                        if reduceTransparency {
-                            userBubbleShape
-                                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                        }
-                    }
                     .jarvisGlassSurface(
-                        cornerRadius: JarvisDesignTokens.chatUserBubbleRadius,
-                        tint: JarvisDesignTokens.primaryAccent.opacity(JarvisDesignTokens.chatGlassOpacity)
+                        in: userBubbleShape,
+                        tint: JarvisPalette.shared.primaryColor.opacity(JarvisChatScreenMetrics.chatGlassOpacity),
+                        hasAccentOutline: true
                     )
                     .overlay {
                         userBubbleShape.strokeBorder(
-                            JarvisDesignTokens.primaryAccent.opacity(
-                                JarvisDesignTokens.chatUserBubbleBorderOpacity
+                            JarvisPalette.shared.primaryColor.opacity(
+                                JarvisChatScreenMetrics.chatUserBubbleBorderOpacity
                             ),
-                            lineWidth: JarvisDesignTokens.chatUserBubbleBorderWidth
+                            lineWidth: JarvisChatScreenMetrics.chatUserBubbleBorderWidth
                         )
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("You: \(text)")
                     .accessibilityIdentifier("chat.message.user")
-                    .frame(maxWidth: JarvisDesignTokens.chatMessageMaximumWidth, alignment: .trailing)
+                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .trailing)
             } else {
                 content
-                    .frame(maxWidth: JarvisDesignTokens.chatMessageMaximumWidth, alignment: .leading)
+                    .frame(maxWidth: JarvisChatScreenMetrics.chatMessageMaximumWidth, alignment: .leading)
                     .accessibilityElement(children: .contain)
             }
         }
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-        .padding(.vertical, JarvisDesignTokens.chatBubbleVerticalInset)
+        .padding(.vertical, JarvisChatScreenMetrics.chatBubbleVerticalInset)
     }
 
     private func messageText(_ text: String, role: ConversationRole, messageID: String, onTap: (() -> Void)?) -> some View {
@@ -676,33 +690,33 @@ struct JarvisChatScreen: View {
 
     private var turnStatus: some View {
         JarvisRowButton(identifier: "chat.turn.status", action: { liveToolsExpanded.toggle() }) {
-            HStack(spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+            JarvisThemeHStack(spacing: .compact) {
                 Text(model.isReconnecting ? copy(.thinkingReconnecting) :
                         (model.liveTools.contains(where: { $0.outcome == nil }) ? copy(.turnWorking) :
                             (!model.streamingText.isEmpty ? copy(.turnWriting) : copy(.turnThinking))))
-                Image(systemName: liveToolsExpanded ? "chevron.down" : "chevron.right")
+                JarvisIcon(liveToolsExpanded ? .chevronDown : .chevronRight)
                     .accessibilityHidden(true)
             }
             .font(.footnote)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(JarvisTextTone.secondary.style)
         }
         .accessibilityValue(copy(liveToolsExpanded ? .menuExpanded : .menuCollapsed))
     }
 
     private var composer: some View {
-        VStack(spacing: JarvisDesignTokens.chatComposerSpacing) {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
             if let status = screenShareStatus {
                 Label(status.text, systemImage: status.symbol)
                     .font(.footnote)
-                    .foregroundStyle(status.isError ? Color.red : Color.secondary)
+                    .foregroundStyle(status.isError ? JarvisStatusRole.failure.color : Color.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
+                    .jarvisPadding(.horizontal, .large)
                     .accessibilityAddTraits(.updatesFrequently)
             }
             if let shared = model.sharedDraft, let other = shared.conflict {
                 VStack(alignment: .leading) {
                     Text(other.text.isEmpty ? "The draft was cleared on another device." : "Draft on your other device")
-                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(.secondary) }
+                    if !other.text.isEmpty { Text(other.text).lineLimit(2).foregroundStyle(JarvisTextTone.secondary.style) }
                     HStack {
                         JarvisLabelledButton(title: "Keep mine", isCompact: true) { shared.choose(useLocal: true) }
                         JarvisLabelledButton(title: "Use other draft", isCompact: true) { shared.choose(useLocal: false) }
@@ -712,10 +726,10 @@ struct JarvisChatScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             if let feedback = model.actionError ?? model.turnNotice {
-                HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
+                JarvisThemeHStack(spacing: .small) {
                     Text(feedback)
                         .font(.footnote)
-                        .foregroundStyle(model.actionError == nil ? Color.secondary : Color.red)
+                        .foregroundStyle(model.actionError == nil ? Color.secondary : JarvisStatusRole.failure.color)
                         .accessibilityAddTraits(.isStaticText)
                     Spacer(minLength: 0)
                     if model.actionError != nil && model.failedTurn != nil {
@@ -734,7 +748,7 @@ struct JarvisChatScreen: View {
                         else { model.dismissTurnNotice() }
                     }
                 }
-                .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
+                .jarvisPadding(.horizontal, .large)
                 .accessibilityElement(children: .contain)
             }
             if let voiceModel {
@@ -775,12 +789,12 @@ struct JarvisChatScreen: View {
     private var composerAttachments: some View {
         if !model.pendingAttachments.isEmpty {
             ScrollView(.horizontal) {
-                HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
+                JarvisThemeHStack(spacing: .small) {
                     ForEach(model.pendingAttachments) { attachment in
                         if attachment.contentType.hasPrefix("image/") {
                             JarvisChatPhotoPreview(
                                 name: attachment.name,
-                                size: JarvisDesignTokens.chatComposerPhotoSize,
+                                size: JarvisChatScreenMetrics.chatComposerPhotoSize,
                                 language: appLanguage,
                                 localData: attachment.data
                             )
@@ -789,21 +803,21 @@ struct JarvisChatScreen: View {
                             }
                             .accessibilityIdentifier("chat.pendingPhoto.\(attachment.id)")
                         } else {
-                            HStack(spacing: JarvisDesignTokens.chatMessageSpacing) {
-                                Image(systemName: "doc")
+                            JarvisThemeHStack(spacing: .small) {
+                                JarvisIcon(.doc)
                                     .accessibilityHidden(true)
                                 Text(attachment.name)
                                     .lineLimit(1)
                                 attachmentRemoveButton(attachment)
                             }
                             .font(.caption)
-                            .padding(JarvisDesignTokens.chatMessageSpacing)
+                            .jarvisPadding(.small)
                             .jarvisGlassSurface()
                         }
                     }
                 }
-                .padding(.horizontal, JarvisDesignTokens.chatComposerTextInset)
-                .padding(.top, JarvisDesignTokens.chatComposerSpacing / 2)
+                .padding(.horizontal, JarvisChatScreenMetrics.chatComposerTextInset)
+                .padding(.top, JarvisChatScreenMetrics.chatComposerSpacing / 2)
             }
             .scrollIndicators(.hidden)
         }
@@ -827,33 +841,20 @@ struct JarvisChatScreen: View {
 
     private var dictateButton: some View {
         JarvisComposerIconButton(
-            title: copy(dictation.isListening ? .stopDictation : .dictate),
-            systemImage: dictation.isListening ? "stop.circle.fill" : "mic",
+            title: copy(dictation.buttonTitle),
+            systemImage: dictation.buttonImage,
             identifier: "chat.dictate",
-            isDisabled: model.fixtureMode,
+            isDisabled: model.fixtureMode || dictation.isTranscribing,
             action: toggleDictation
         )
     }
 
     private func toggleDictation() {
-        if dictation.isListening {
-            dictation.stop()
-            return
-        }
-        Task {
-            guard await ChatDictation.requestAccess() else {
-                model.actionError = copy(.dictationUnavailable)
-                return
-            }
-            do {
-                try dictation.start(
-                    locale: .current,
-                    base: model.composerDraft.value.text
-                ) { model.composerDraft.value.replace(with: $0) }
-                model.actionError = nil
-            } catch {
-                model.actionError = copy(.dictationUnavailable)
-            }
+        model.actionError = nil
+        dictation.toggle(client: dictationClient) {
+            model.composerDraft.value.appendDictation($0)
+        } failed: {
+            model.actionError = copy(.dictationUnavailable)
         }
     }
 
@@ -868,7 +869,7 @@ struct JarvisChatScreen: View {
                 hint: model.fixtureMode ? "Cancellation is disabled with fixture data." : "",
                 isDisabled: model.fixtureMode || model.isCancelling || !model.canCancel,
                 isBusy: model.isCancelling,
-                iconSize: JarvisDesignTokens.chatComposerIconSize - 4,
+                iconSize: JarvisSwiftUITheme.baseline.size.icon - 4,
                 action: { Task { await model.cancel() } }
             )
         } else if model.canSend {
@@ -910,17 +911,17 @@ struct JarvisChatScreen: View {
                 VStack {
                     Spacer()
                     JarvisCameraControls(camera: cameraCapture, language: appLanguage, usesTorch: true)
-                        .padding(.bottom, 6)
+                        .jarvisPadding(.bottom, .compact)
                 }
                 .frame(maxWidth: .infinity)
             }
             .frame(
-                width: JarvisDesignTokens.chatVideoTileWidth,
-                height: JarvisDesignTokens.chatVideoTileHeight
+                width: JarvisChatScreenMetrics.chatVideoTileWidth,
+                height: JarvisChatScreenMetrics.chatVideoTileHeight
             )
-            .clipShape(RoundedRectangle(cornerRadius: JarvisDesignTokens.chatVideoTileRadius, style: .continuous))
-            .padding(.trailing, JarvisDesignTokens.chatHorizontalInset)
-            .padding(.top, JarvisDesignTokens.chatMessageSpacing)
+            .clipShape(RoundedRectangle(cornerRadius: theme.radius.surface, style: .continuous))
+            .jarvisPadding(.trailing, .large)
+            .jarvisPadding(.top, .small)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("chat.videoTile")
         }
@@ -1205,7 +1206,7 @@ struct JarvisChatScreen: View {
             presentedSheet = .activity(.activity)
             Task { await model.refreshActivity() }
         }
-        .padding(.horizontal, JarvisDesignTokens.chatHorizontalInset)
+        .jarvisPadding(.horizontal, .large)
     }
 
     private func timeString(_ value: String) -> String {
@@ -1266,7 +1267,7 @@ struct JarvisChatScreen: View {
             do {
                 guard let data = try await item.loadTransferable(type: Data.self),
                       let image = UIImage(data: data),
-                      let jpeg = image.jpegData(compressionQuality: JarvisDesignTokens.chatPhotoCompressionQuality) else {
+                      let jpeg = image.jpegData(compressionQuality: JarvisChatScreenMetrics.chatPhotoCompressionQuality) else {
                     model.actionError = "Jarvis could not read this photo."
                     return
                 }
@@ -1520,9 +1521,9 @@ private struct JarvisChatCameraSheet: View {
                     )
                 }
             }
-            .padding(.bottom, JarvisDesignTokens.voiceControlBottomInset)
+            .padding(.bottom, VoiceScreenMetrics.voiceControlBottomInset)
         }
-        .padding(JarvisDesignTokens.voiceStatusSpacing)
+        .jarvisPadding(.medium)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
@@ -1548,7 +1549,7 @@ private struct JarvisChatCameraSheet: View {
                 .accessibilityValue(model.magnificationTitle(option))
             }
         }
-        .padding(.bottom, 16)
+        .jarvisPadding(.bottom, .large)
     }
 
     @ViewBuilder

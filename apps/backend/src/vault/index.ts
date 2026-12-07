@@ -53,6 +53,7 @@ import { isTodoFileWritable } from '../proactive/todo-lines.js';
 import { parseTodosWithContext, sanitizeFactText, taskLineVersion, taskMetadata } from '../proactive/todo-file.js';
 import { encodeTaskMetadata, inheritedTaskScope, setTaskScopeMetadata, type TaskScope, taskLocalInstant, taskMetadataComment } from './task-metadata.js';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
+import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { createWatchTaskCapture, watchTaskEditInput, type WatchTaskSubmissionStore } from './watch-task-capture.js';
 
 const folderNames = new Set(['People', 'Work', 'Personal', 'General']);
@@ -104,10 +105,38 @@ export interface MemoryEmbeddingLogFields {
 }
 
 type VaultSyncSummary = { readonly added: number; readonly changed: number; readonly removed: number };
+interface VaultSyncOrigin { readonly commit: string; readonly jarvisPaths?: readonly string[] | undefined }
+export interface VaultIndexChange {
+  readonly path: string;
+  readonly kind: 'added' | 'changed' | 'removed';
+  readonly blob: string;
+  readonly triggerCommit?: string | undefined;
+  readonly jarvisMade: boolean;
+  readonly baseline: boolean;
+  readonly priorityEdit?: { readonly before: string; readonly after: string };
+}
+
+/** Strip shared text at both ends so a change late in a long P0 is visible in the wake. */
+export function priorityEdit(previous: string, current: string): VaultIndexChange['priorityEdit'] {
+  const before = previous.replace(/\s+/gu, ' ').trim();
+  const after = current.replace(/\s+/gu, ' ').trim();
+  if (before === after) return undefined;
+  let start = 0;
+  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  let suffix = 0;
+  while (suffix < before.length - start && suffix < after.length - start &&
+    before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix++;
+  // Include adjacent words so pure insertions and deletions still have context.
+  const excerpt = (text: string) => text.slice(Math.max(0, start - 60), Math.min(text.length, text.length - suffix + 60)).slice(0, 360);
+  const edit = { before: excerpt(before), after: excerpt(after) };
+  return hasCredentialMarker(edit.before) || hasCredentialMarker(edit.after) ? undefined : edit;
+}
 
 export interface VaultModule extends BackendModule {
   synchronize(signal: AbortSignal): Promise<VaultSyncSummary>;
-  queueSynchronization(): Promise<VaultSyncSummary>;
+  queueSynchronization(origin?: VaultSyncOrigin): Promise<VaultSyncSummary>;
+  /** Refreshes the fixed private PI map in the SQL search index without paid embeddings or event enqueue. */
+  indexManagedPiNote(content: string, signal: AbortSignal): Promise<void>;
   syncStatus(): {
     readonly outcome: VaultIndexOutcome['outcome'];
     readonly latestAttemptAt: string | null;
@@ -296,6 +325,16 @@ function eligibleMarkdown(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isManagedPiMap(path: string): boolean {
+  return path === MANAGED_VAULT_MAP_PATH;
+}
+
+function indexSections(path: string, content: string): Array<{ heading: string; content: string }> {
+  if (!isManagedPiMap(path)) return chunkMarkdown(content);
+  const { mapChunk, remainingContent } = splitManagedVaultMapForIndex(content);
+  return [...(mapChunk ? [mapChunk] : []), ...chunkMarkdown(remainingContent)];
 }
 
 function visibleDirectorySegment(segment: string): boolean {
@@ -872,6 +911,7 @@ export function createVaultModule(options: {
   readonly apiMemoryStore?: MemoryStore;
   readonly onPreferenceChange?: (operation: VaultPreferenceChange) => Promise<void>;
   readonly onTaskWrite?: () => void;
+  readonly onIndexChange?: (change: VaultIndexChange) => Promise<void>;
   readonly embedder?: MemoryEmbedder;
   readonly getEmbedder?: () => Promise<MemoryEmbedder | undefined>;
   readonly getEmbeddingModel?: () => Promise<string>;
@@ -892,6 +932,7 @@ export function createVaultModule(options: {
   const log = options.log ?? (() => {});
   let synchronization: Promise<VaultSyncSummary> | undefined;
   let queuedSynchronization: Promise<VaultSyncSummary> | undefined;
+  let queuedOrigin: VaultSyncOrigin | undefined;
   let indexStatus: 'pending' | 'ready' | 'failed' = 'pending';
   let appMissing = false;
   let lastVaultSyncAt: string | null = null;
@@ -1032,7 +1073,7 @@ export function createVaultModule(options: {
     return chunks;
   }
 
-  async function performSynchronization(signal: AbortSignal) {
+  async function performSynchronization(signal: AbortSignal, origin?: VaultSyncOrigin) {
     const embedder = await activeEmbedder();
     const embeddingModel = await activeEmbeddingModel(embedder);
     // Snapshot the index first so an old tree cannot retire a note newly indexed by a concurrent write.
@@ -1050,11 +1091,17 @@ export function createVaultModule(options: {
     let remainingBackfillEmbeddings = maxBackfillEmbeddingsPerSync;
     const titlesToBackfill: VaultIndexedFile[] = [];
     const touchedFolders = new Set<string>();
+    const jarvisPaths = new Set(origin?.jarvisPaths);
+    const record = (path: string, kind: VaultIndexChange['kind'], blob: string, jarvisMade: boolean,
+      edit?: VaultIndexChange['priorityEdit']) => options.onIndexChange?.({
+      path, kind, blob, triggerCommit: origin?.commit, jarvisMade, baseline: indexed.length === 0,
+      ...(edit ? { priorityEdit: edit } : {}),
+    });
 
     for (const file of markdown) {
       const previous = oldByPath.get(file.path);
       const unchanged = previous?.blobSha === file.sha;
-      if (unchanged && !previous.titleMissing && !(embedder && previous.embeddingMissing)) continue;
+      if (unchanged && !previous.titleMissing && !(embedder && !isManagedPiMap(file.path) && previous.embeddingMissing)) continue;
       // A note above the size limit stays out of the index, like one that reads as too large; reading it would fail every synchronization.
       if (file.size !== undefined && file.size > MAX_VAULT_FILE_BYTES) {
         remove.push(file.path);
@@ -1065,8 +1112,15 @@ export function createVaultModule(options: {
         continue;
       }
       let note: VaultFile | null;
+      let jarvisMade = false;
       try {
-        note = await options.client.read(file.path, signal);
+        if (origin && jarvisPaths.has(file.path)) {
+          note = await options.client.read(file.path, signal, origin.commit);
+          jarvisMade = note?.sha === file.sha;
+          if (!jarvisMade) note = await options.client.read(file.path, signal);
+        } else {
+          note = await options.client.read(file.path, signal);
+        }
       } catch (error) {
         if (error instanceof VaultFileTooLargeError || (error instanceof Error &&
             (error.message === 'GitHub file content is not a bounded text note' ||
@@ -1081,12 +1135,17 @@ export function createVaultModule(options: {
         continue;
       }
       const sameContent = previous?.blobSha === note.sha;
-      if (sameContent && (previous.titleMissing || !(embedder && previous.embeddingMissing))) continue;
+      if (sameContent && (previous.titleMissing || !(embedder && !isManagedPiMap(file.path) && previous.embeddingMissing))) continue;
       const title = noteTitle(note.path, note.content);
-      const sections = chunkMarkdown(note.content);
-      if (sameContent && sections.length > remainingBackfillEmbeddings) continue;
-      if (sameContent) remainingBackfillEmbeddings -= sections.length;
-      const chunks = await makeChunks(sections, signal, embedder, embeddingModel);
+      const sections = indexSections(note.path, note.content);
+      if (sameContent && !isManagedPiMap(note.path) && sections.length > remainingBackfillEmbeddings) continue;
+      if (sameContent && !isManagedPiMap(note.path)) remainingBackfillEmbeddings -= sections.length;
+      const chunks = await makeChunks(sections, signal, isManagedPiMap(note.path) ? undefined : embedder, embeddingModel);
+      if (!sameContent && options.onIndexChange) {
+        const edit = note.path === 'p0.md' && previous && !jarvisMade
+          ? priorityEdit(await options.client.readBlob(previous.blobSha, signal), note.content) : undefined;
+        await record(note.path, previous ? 'changed' : 'added', note.sha, jarvisMade, edit);
+      }
       await options.indexStore.replaceFile(note.path, note.sha, title, chunks, extractLinkTargets(note.content), signal);
       if (oldByPath.has(note.path)) changed += 1;
       else added += 1;
@@ -1094,6 +1153,10 @@ export function createVaultModule(options: {
     }
 
     const deleted = [...new Set(remove)];
+    for (const path of deleted) {
+      const previous = oldByPath.get(path);
+      if (previous) await record(path, 'removed', previous.blobSha, jarvisPaths.has(path));
+    }
     await options.indexStore.deleteFiles(deleted, signal);
     for (const path of deleted) {
       touchedFolders.add(safeFolder(path));
@@ -1112,8 +1175,8 @@ export function createVaultModule(options: {
         .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || a.path.localeCompare(b.path))
         .slice(0, maxTitleBackfillReadsPerSync),
       async repairEmbeddings(note: VaultFile, title: string, batchSignal: AbortSignal) {
-        if (!embedder || !oldByPath.get(note.path)?.embeddingMissing || remainingBackfillEmbeddings === 0) return;
-        const sections = chunkMarkdown(note.content);
+        if (!embedder || isManagedPiMap(note.path) || !oldByPath.get(note.path)?.embeddingMissing || remainingBackfillEmbeddings === 0) return;
+        const sections = indexSections(note.path, note.content);
         if (sections.length > remainingBackfillEmbeddings) return;
         remainingBackfillEmbeddings -= sections.length;
         const chunks = await makeChunks(sections, batchSignal, embedder, embeddingModel);
@@ -1160,11 +1223,11 @@ export function createVaultModule(options: {
     return titles;
   }
 
-  function synchronize(signal: AbortSignal) {
+  function synchronize(signal: AbortSignal, origin?: VaultSyncOrigin) {
     if (!synchronization) {
       latestSyncAttemptAt = new Date().toISOString();
       lastIndexOutcome = { outcome: 'pending', at: latestSyncAttemptAt };
-      synchronization = performSynchronization(signal)
+      synchronization = performSynchronization(signal, origin)
         .then(async ({ summary, directoryTree: nextDirectoryTree, titlesToBackfill, repairEmbeddings }) => {
           indexStatus = 'ready';
           appMissing = false;
@@ -1187,13 +1250,16 @@ export function createVaultModule(options: {
     return synchronization;
   }
 
-  function queueSynchronization() {
+  function queueSynchronization(origin?: VaultSyncOrigin) {
+    if (!synchronization) return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs), origin);
+    if (origin) queuedOrigin = origin;
     if (queuedSynchronization) return queuedSynchronization;
-    if (!synchronization) return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs));
     // The current tree may predate the push; give the follow-up its own deadline.
     const startNext = () => {
+      const next = queuedOrigin;
+      queuedOrigin = undefined;
       queuedSynchronization = undefined;
-      return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs));
+      return synchronize(AbortSignal.timeout(vaultSyncTimeoutMs), next);
     };
     queuedSynchronization = synchronization.then(startNext, startNext);
     return queuedSynchronization;
@@ -1224,7 +1290,7 @@ export function createVaultModule(options: {
     await progress(1, 'Re-indexing vault in paced batches');
     await synchronize(signal);
     const vaultFiles = await options.indexStore.files(embeddingModel, signal);
-    const vaultPending = vaultFiles.filter(({ embeddingMissing }) => embeddingMissing).length;
+    const vaultPending = vaultFiles.filter(({ path, embeddingMissing }) => embeddingMissing && !isManagedPiMap(path)).length;
     await progress(2, vaultPending
       ? `Vault backfill paced; ${vaultPending} notes remain`
       : 'Vault backfill complete');
@@ -1513,9 +1579,9 @@ export function createVaultModule(options: {
   /** A committed note is browseable before the background sync. Tool writes also try to make it searchable by vector. */
   async function indexWrittenNote(path: string, content: string, signal: AbortSignal, embed = false): Promise<void> {
     try {
-      const sections = chunkMarkdown(content);
+      const sections = indexSections(path, content);
       let chunks: VaultIndexedChunk[] | undefined;
-      if (embed && sections.length > 0) {
+      if (embed && !isManagedPiMap(path) && sections.length > 0) {
         const bounded = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
         const startedAt = performance.now();
         try {
@@ -1541,6 +1607,11 @@ export function createVaultModule(options: {
       // The note is saved either way, and the background sync indexes it if this did not finish.
       log('vault.index', { outcome: 'error', added: 0, changed: 0, removed: 0 });
     }
+  }
+
+  async function indexManagedPiNote(content: string, signal: AbortSignal): Promise<void> {
+    graphCache = undefined;
+    await indexWrittenNote(MANAGED_VAULT_MAP_PATH, content, signal, false);
   }
 
   function indexAfterNoteWrite(): void {
@@ -1938,6 +2009,7 @@ export function createVaultModule(options: {
     tools,
     synchronize,
     queueSynchronization,
+    indexManagedPiNote,
     syncStatus() {
       return {
         outcome: lastIndexOutcome.outcome,

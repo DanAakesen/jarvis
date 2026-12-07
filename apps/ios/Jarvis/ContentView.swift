@@ -217,8 +217,8 @@ struct ContentView: View {
         safeAreaInsets: EdgeInsets
     ) -> some View {
             let drawerWidth = min(
-                size.width * JarvisDesignTokens.sidebarWidthFraction,
-                JarvisDesignTokens.sidebarMaximumWidth
+                size.width * JarvisSidebarMetrics.sidebarWidthFraction,
+                JarvisSidebarMetrics.sidebarMaximumWidth
             )
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
@@ -251,7 +251,7 @@ struct ContentView: View {
                     }
                     .jarvisSwipeBack()
                 }
-                .tint(JarvisDesignTokens.primaryAccent)
+                .tint(JarvisPalette.shared.primaryColor)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -305,7 +305,7 @@ struct ContentView: View {
                         navigate(to: .voice)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, safeAreaInsets.bottom + JarvisDesignTokens.voiceControlBottomInset)
+                    .padding(.bottom, safeAreaInsets.bottom + VoiceScreenMetrics.voiceControlBottomInset)
                     .accessibilityHidden(navigation.isSidebarOpen)
                 }
             }
@@ -376,6 +376,7 @@ struct ContentView: View {
                 model: todayModel,
                 language: language,
                 fixtureMode: fixtureMode,
+                dictationClient: chatClient,
                 onChat: { handoff in
                     chatHandoff = handoff
                     navigate(to: .chat)
@@ -805,7 +806,7 @@ private struct JarvisDestinationHost<Content: View>: View {
         content(current)
             .overlay(alignment: .topLeading) {
                 Color.clear
-                    .frame(width: 1, height: 1)
+                    .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible screen accessibility marker
                     .accessibilityElement()
                     .accessibilityIdentifier("screen.\(current.rawValue)")
             }

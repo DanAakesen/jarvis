@@ -130,8 +130,8 @@ struct JarvisChatFollowLatest: ViewModifier {
                         follow.jumpedToLatest()
                         followBottom()
                     }
-                    .padding(.trailing, JarvisDesignTokens.chatHorizontalInset)
-                    .padding(.bottom, JarvisDesignTokens.chatVerticalInset)
+                    .jarvisPadding(.trailing, .large)
+                    .jarvisPadding(.bottom, .medium)
                 }
             }
     }

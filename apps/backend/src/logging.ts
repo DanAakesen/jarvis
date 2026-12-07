@@ -6,7 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes } from './pi/brain/outcomes.js';
+import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -124,7 +124,7 @@ const events = new Set([
   'conversation.reply_failed', 'voice.connection_failed', 'voice.upstream_closed', 'voice.upstream_error',
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'pi.turn', 'pi.budget_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
-  'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run',
+  'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.smoke_failed', 'pi.watches',
   'weather.phase',
@@ -308,9 +308,11 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       'speech_end_detected', 'first_recognizing', 'first_recognized', 'recognizer_stopped',
       'recognizer_cancelled', 'cleanup_started', 'cleanup_finished', 'deadline_exceeded', 'completed',
       'recognizer_starting', 'recognizer_start_failed', 'recognizer_start_timeout', 'service_connected', 'service_disconnected',
+      'transcription_requested', 'transcription_response',
     ];
     if (typeof input.stage === 'string' && stages.includes(input.stage)) fields.stage = input.stage;
     if (typeof input.lastStage === 'string' && stages.includes(input.lastStage)) fields.lastStage = input.lastStage;
+    if (input.stage === 'first_recognized' && (input.language === 'da' || input.language === 'en')) fields.language = input.language;
     for (const key of ['audioBytes', 'audioMs', 'errorCode'] as const) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) fields[key] = value;
@@ -660,7 +662,8 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (typeof input.host === 'string' && weatherHosts.has(input.host)) fields.host = input.host;
     return fields;
   }
-  if (input.msg === 'pi.brain_tick' || input.msg === 'pi.brain_state' || input.msg === 'pi.brain' || input.msg === 'pi.brain_run') {
+  if (input.msg === 'pi.brain_tick' || input.msg === 'pi.brain_state' || input.msg === 'pi.brain' ||
+      input.msg === 'pi.brain_run' || input.msg === 'pi.reflection') {
     // The brain's fixed words and numbers: never an event, its summary, a message to Dan, a tool argument, a provider message or the id of what it touched.
     const fields: Record<string, unknown> = {};
     const count = (value: unknown, max: number): value is number =>
@@ -673,6 +676,14 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (count(input.wakesToday, 10_000)) fields.wakesToday = input.wakesToday;
       if (count(input.nextDueInSec, 7 * 86_400)) fields.nextDueInSec = input.nextDueInSec;
       if (amount(input.spendMonthDkk, 1_000_000)) fields.spendMonthDkk = input.spendMonthDkk;
+    } else if (input.msg === 'pi.reflection') {
+      if (['completed', 'held', 'failed'].includes(String(input.outcome))) fields.outcome = input.outcome;
+      if (input.outcome === 'failed' && reflectionFailureReasons.has(String(input.reason))) fields.reason = input.reason;
+      if (['paused', 'quiet_hours', 'spaced', 'daily_cap', 'policy_changed', 'budget_exhausted',
+        'spend_record_failed'].includes(String(input.reason))) fields.reason = input.reason;
+      if (count(input.messages, 20)) fields.messages = input.messages;
+      if (count(input.memoriesSaved, 5)) fields.memoriesSaved = input.memoriesSaved;
+      if (typeof input.profileChanged === 'boolean') fields.profileChanged = input.profileChanged;
     } else if (input.msg === 'pi.brain_state') {
       for (const key of ['enabled', 'paused']) if (typeof input[key] === 'boolean') fields[key] = input[key];
       if (input.reason === 'unreadable') fields.reason = input.reason;
@@ -962,6 +973,9 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (Number.isInteger(input.rounds) && Number(input.rounds) >= 1 && Number(input.rounds) <= 8) fields.rounds = input.rounds;
       if (Number.isInteger(input.clientItems) && Number(input.clientItems) >= 0 && Number(input.clientItems) <= 1_000) fields.clientItems = input.clientItems;
       if (Number.isInteger(input.nativeCalls) && Number(input.nativeCalls) >= 0 && Number(input.nativeCalls) <= 10_000) fields.nativeCalls = input.nativeCalls;
+      if (typeof input.contextAttached === 'boolean') fields.contextAttached = input.contextAttached;
+      if (typeof input.contextResent === 'boolean') fields.contextResent = input.contextResent;
+      if (typeof input.sessionPrefix === 'string' && /^[a-f0-9]{8}$/u.test(input.sessionPrefix)) fields.sessionPrefix = input.sessionPrefix;
     }
     if (typeof input.azureCatalogue === 'string' && piAzureCatalogueStates.has(input.azureCatalogue)) fields.azureCatalogue = input.azureCatalogue;
   }

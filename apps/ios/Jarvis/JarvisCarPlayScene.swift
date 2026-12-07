@@ -8,6 +8,8 @@ import SwiftUI
 @available(iOS 26.4, *)
 @MainActor
 final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate, CPInterfaceControllerDelegate, CPTabBarTemplateDelegate {
+    private static let backgroundImageSize = CGSize(width: 800, height: 400)
+
     private weak var carScene: CPTemplateApplicationScene?
     private weak var controller: CPInterfaceController?
     private var dashboard: CPTabBarTemplate?
@@ -303,7 +305,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             let item = row(note.title, previews[note.path]?.first ?? note.directory) { [weak self] in
                 self?.toggleNote(note)
             }
-            item.setAccessoryImage(UIImage(systemName: excerpt == nil ? "chevron.down" : "chevron.up"))
+            item.setAccessoryImage(excerpt == nil ? JarvisIconName.chevronDown.uiImage : JarvisIconName.chevronUp.uiImage)
             noteRows.append(item)
             if let excerpt {
                 for line in excerpt { noteRows.append(row(line)) }
@@ -346,7 +348,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             shortcutOrb = renderer.uiImage?.withRenderingMode(.alwaysOriginal)
         }
         for (tab, list) in lists {
-            let voiceButton = CPGridButton(titleVariants: ["Voice"], image: shortcutOrb ?? UIImage(systemName: "mic.fill")!) { [weak self] _ in
+            let voiceButton = CPGridButton(titleVariants: ["Voice"], image: shortcutOrb ?? JarvisIconName.micFill.uiImage!) { [weak self] _ in
                 self?.startVoice()
             }
             let options: [(String, String, Bool)]
@@ -358,7 +360,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
             let filters = options.enumerated().map { index, option in
                 let (name, symbol, selected) = option
                 let source = UIImage(systemName: selected ? symbol + ".fill" : symbol)!
-                let image = selected ? source.withTintColor(UIColor(JarvisDesignTokens.primaryAccent), renderingMode: .alwaysOriginal) : source
+                let image = selected ? source.withTintColor(UIColor(JarvisPalette.shared.primaryColor), renderingMode: .alwaysOriginal) : source
                 return CPGridButton(titleVariants: [name], image: image) { [weak self] _ in
                     guard let self, !selected else { return }
                     switch tab {
@@ -478,7 +480,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
                 ("Move to tomorrow", { [weak self] in self?.write(task, complete: false) })
             ])
         }
-        item.setImage(UIImage(systemName: "circle"))
+        item.setImage(JarvisIconName.circle.uiImage)
         item.accessoryType = .disclosureIndicator
         return item
     }
@@ -549,7 +551,7 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         guard let controller, voiceTemplate == nil, controller.presentedTemplate == nil, !JarvisComposition.accountAccessSuspended else { return }
         let generation = UUID()
         voiceGeneration = generation
-        let accent = JarvisDesignTokens.primaryAccent
+        let accent = JarvisPalette.shared.primaryColor
         let end = CPButton(image: voiceControlIcon("phone.down", tint: Color.primary.mix(with: Color(uiColor: .systemRed), by: 0.6), width: 18)) { [weak self] _ in self?.endVoice() }
         end.title = "End"
         let mute = CPButton(image: voiceControlIcon("mic", tint: Color.primary.mix(with: accent, by: 0.65))) { [weak self] _ in
@@ -579,7 +581,8 @@ final class JarvisCarPlayScene: UIResponder, CPTemplateApplicationSceneDelegate,
         let background: UIImage?
         if #available(iOS 27.0, *) {
             let renderer = ImageRenderer(content: JarvisNeuralBackground(effects: .still, intensity: 0.35)
-                .frame(width: 800, height: 400).environment(\.colorScheme, .dark))
+                .frame(width: Self.backgroundImageSize.width, height: Self.backgroundImageSize.height)
+                .environment(\.colorScheme, .dark))
             background = renderer.uiImage
         } else { background = nil }
         #endif

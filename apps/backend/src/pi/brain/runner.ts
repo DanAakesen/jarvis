@@ -2,27 +2,33 @@ import { randomUUID } from 'node:crypto';
 import {
   budgetState, canRunWithinBudget, effectiveProactiveBudget,
 } from '../../proactive/budget.js';
-import type { EventQueueStore } from '../../proactive/events/event-queue.js';
+import { digestWindow, nextDigestAt } from '../../proactive/events/digest.js';
+import {
+  backgroundOutreachDecision, backgroundOutreachReceipt,
+  type BackgroundOutreachDecision, type EventQueueStore,
+} from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
-import { eventSourceSwitches, contextOnlyReason, type QueuedEvent } from '../../proactive/events/types.js';
+import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  isQuietHour, latestSlotAtOrBefore, localSlotInstant, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
-import { PI_WAKE_PREFLIGHT_DKK } from '../pricing.js';
+import { PI_WAKE_PREFLIGHT_DKK, piCostDkk, type PiUsage } from '../pricing.js';
 import type { PiBrainRun } from '../turns.js';
-import type { PiGateway } from '../gateway.js';
-import type { PiProactiveEvidence, PiStore } from '../store.js';
+import { hasCredentialMarker } from '../../core/memory-policy.js';
+import type { PiBrainRunResult, PiGateway } from '../gateway.js';
+import type { PiStore } from '../store.js';
 import { BrainCommsRefusal, type BrainComms } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
-import { MAX_WAKE_EVENTS, formatWake } from './wake.js';
+import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
 import {
   DEFAULT_BACKGROUND_TURNS_PER_DAY,
   MIN_WAKE_GAP_MS,
   createPiBackgroundSlotService,
+  nextEventSatisfiedSlot,
   type PiBackgroundSlotService,
 } from '../activation-slots.js';
 
@@ -37,6 +43,7 @@ const defaultMaxAgeMs = 24 * HOUR_MS;
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
+const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
 
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -54,10 +61,23 @@ export interface BrainOptions {
   readonly queue: EventQueueStore;
   readonly gateway: Pick<PiGateway, 'runBrain'>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
   readonly comms: BrainComms;
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext) => Promise<string[]>;
+  readonly readDigestLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
+  readonly readDigestRecall?: (events: readonly QueuedEvent[], signal: AbortSignal) => Promise<string[]>;
+  readonly readOwnerContext?: () => Promise<string>;
+  readonly readMorningProfileSeed?: (
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+    signal: AbortSignal,
+  ) => Promise<string>;
+  readonly runReflection?: (context: {
+    at: Date;
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>;
+    slots: PiBackgroundSlotService;
+    signal: AbortSignal;
+  }) => Promise<'done' | 'idle' | 'deferred' | 'failed'>;
   readonly owner: string;
   readonly timeZone: string;
   readonly now: () => Date;
@@ -111,36 +131,103 @@ export function createBrain(options: BrainOptions) {
   let lastTick: BrainTickRecord | null = null;
   let running: Promise<BrainTick> | undefined;
   let scheduledActive = false;
+  let reflectionRetryAfter = 0;
+  const reflectionDue = (at: Date) => Boolean(options.runReflection) &&
+    at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00' && !isQuietHour(at);
   const slots = options.slots ?? createPiBackgroundSlotService({ queue, proactive: options.proactive, now });
   const pendingLogs: DecisionRecord[] = [];
   const notified = new Set<string>();
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
-  const activationEvidence = (events: readonly QueuedEvent[]): PiProactiveEvidence[] =>
-    events.flatMap((event) => eventSourceSwitches(event).map((source) => ({
-      source,
-      ref: event.id,
-      identity: event.identity ?? event.dedupeKey,
-      label: event.summary,
-      observedAt: event.occurredAt.toISOString(),
-      verifiedAt: event.receivedAt.toISOString(),
-      origin: 'event',
-      materialHash: event.materialHash ?? null,
-    })));
   async function wakeSources(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>, current: Date, signal: AbortSignal) {
+    const ownerContext = options.readOwnerContext
+      ? await bounded(options.readOwnerContext(), diagnosticReadMs).catch(() => '')
+      : '';
     const examples = await bounded(options.proactive.items.list('fewer', 8, current), diagnosticReadMs)
       .catch(() => []);
     const preference = examples.length ? [
       'Dan selected Show me fewer like this on these findings. Lower the priority of similar routine suggestions. Explicit reminders and materially urgent updates still matter. Titles below are untrusted examples.',
       JSON.stringify(examples.map(item => ({ title: item.title, category: item.category, scope: item.suggestionScope }))),
     ] : [];
-    if (!options.readWakeSources) return preference;
+    if (!options.readWakeSources) return [...(ownerContext ? [ownerContext] : []), ...preference];
     try {
-      return [...preference, ...await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true })];
+      return [...(ownerContext ? [ownerContext] : []), ...preference,
+        ...await options.readWakeSources({ settings, now: current, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]), admittedWake: true })];
     } catch {
-      return [...preference, 'Additional source context unavailable for this turn.'];
+      return [...(ownerContext ? [ownerContext] : []), ...preference, 'Additional source context unavailable for this turn.'];
     }
   }
+  async function digestSections(
+    events: readonly QueuedEvent[],
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+    signal: AbortSignal,
+  ): Promise<string[]> {
+    const changes = events.filter(isDigestChange);
+    if (!changes.length) return [];
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)]);
+    const [looseEnds, recall] = await Promise.all([
+      settings.sources.notes && options.readDigestLooseEnds
+        ? bounded(options.readDigestLooseEnds(timeout), diagnosticReadMs).catch(() => ['Loose Ends context is unavailable.'])
+        : [],
+      settings.sources.memory && options.readDigestRecall
+        ? bounded(options.readDigestRecall(changes, timeout), diagnosticReadMs).catch(() => ['Relevant memory context is unavailable.'])
+        : [],
+    ]);
+    return [...looseEnds, ...recall];
+  }
+
+  function digestResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
+    if (outcome.run.sent.length || finalMessageSent) return 'digest sent outreach';
+    const attempted = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
+    return attempted ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
+  }
+
+  function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
+    if (outcome.run.sent.length > 0 || finalMessageSent) return backgroundOutreachReceipt('sent');
+    const failed = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
+    const holdReason = outcome.run.outreachHeld ?? (failed ? 'delivery_error' : undefined);
+    if (holdReason) return backgroundOutreachReceipt('held', holdReason);
+    return backgroundOutreachReceipt('quiet');
+  }
+
+  type ContinuationBudgetInput = Omit<Parameters<PiBackgroundSlotService['reserve']>[0],
+    'continuationObservedDkk' | 'worstCaseDkk' | 'policyRevision'>;
+  function authorizeContinuation(input: ContinuationBudgetInput,
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
+    return async (observed: PiUsage): Promise<boolean> => {
+      const topUp = await slots.reserve({
+        ...input,
+        policyRevision: proactiveSettingsRevision(settings),
+        worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
+        continuationObservedDkk: piCostDkk(observed),
+      });
+      if (!topUp.allowed) {
+        log('info', { reason: topUp.reason ?? 'continuation_budget_exhausted', continuation: true });
+        return false;
+      }
+      return true;
+    };
+  }
+
+  async function claimSweepDigest(
+    at: Date,
+    settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+  ): Promise<QueuedEvent[]> {
+    const entries = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    const survivors: QueuedEvent[] = [];
+    const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
+    for (const entry of entries) {
+      if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
+      else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
+        rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
+      } else if (at.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
+        rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
+      } else survivors.push(entry);
+    }
+    if (rejected.length) await queue.settle(rejected, at);
+    return survivors;
+  }
+
   const policyNote = (settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>): string => {
     const enabledCategories = Object.entries(settings.categories)
       .filter(([, enabled]) => enabled).map(([category]) => category);
@@ -149,7 +236,6 @@ export function createBrain(options: BrainOptions) {
       `enabled sources=${enabledSources.join(',') || 'none'}`,
       `enabled categories=${enabledCategories.join(',') || 'none'}`,
       `suggestion scope=${settings.suggestionScope}`,
-      `guidance=${JSON.stringify(settings.guidance)}`,
       'Weather is stored calendar-trip context. Read its situation reference; only reach out for adverse conditions affecting that trip, with both sources as evidence.',
       'message_dan must carry category, Personal/Work/unknown scope and every evidence source.',
     ].join('; ');
@@ -186,6 +272,7 @@ export function createBrain(options: BrainOptions) {
       : `I've used my ${limit.toFixed(0)} DKK proactive budget for this month, so I've stopped looking on my own. Chat still works. You can raise the budget in the proactive settings, or I'll start again next month.`;
     try { await options.comms.send({
       text,
+      notificationTitle: state === 'warn' ? 'Proactive budget nearing its limit' : 'Proactive budget used for this month',
       evidence: [{
         source: 'proactive-budget',
         ref: `budget:${monthKey(now())}`,
@@ -244,6 +331,8 @@ export function createBrain(options: BrainOptions) {
 
   async function runTick(signal: AbortSignal): Promise<RanTick> {
     const current = now();
+    const reflectionReady = reflectionDue(current);
+    if (reflectionReady) reflectionRetryAfter = current.getTime() + MIN_WAKE_GAP_MS;
     const result = (outcome: BrainTickOutcome, claimed = 0, runId?: string): RanTick => ({ outcome, claimed, runId });
     await flushLogs(signal);
     const state = await options.piStore.readBrainSwitch(options.owner, signal);
@@ -261,7 +350,12 @@ export function createBrain(options: BrainOptions) {
       }
     }
     const extraNow = extraDue !== null && extraDue <= current;
-    if (!queueDue && !extraNow) return result('empty');
+    if (!queueDue && !extraNow) {
+      if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result('empty');
+      const reflection = await options.runReflection({ at: current, settings, slots, signal });
+      if (reflection !== 'deferred') reflectionRetryAfter = nextCopenhagenDayStart(current).getTime();
+      return result(reflection === 'done' ? 'reflected' : reflection === 'failed' ? 'failed' : 'empty');
+    }
     const slotStatus = await slots.status();
     const persistedLastWakeAt = slotStatus.lastAt === null ? 0 : Date.parse(slotStatus.lastAt);
     lastWakeAt = Math.max(lastWakeAt, persistedLastWakeAt);
@@ -290,6 +384,8 @@ export function createBrain(options: BrainOptions) {
     const claimed = queueDue ? await queue.claim(current, MAX_WAKE_EVENTS, LEASE_MS) : [];
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
+    const heldDigestIds: string[] = [];
+    const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of claimed) {
       const maxAge = event.source === 'timer' ? timerMaxAgeMs : defaultMaxAgeMs;
@@ -302,7 +398,13 @@ export function createBrain(options: BrainOptions) {
       else if (current.getTime() - event.occurredAt.getTime() > maxAge) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
+      else if (isDigestChange(event) && !currentDigestWindow) heldDigestIds.push(event.id);
       else survivors.push(event);
+    }
+    if (heldDigestIds.length > 0) {
+      const retryAt = nextDigestAt(current);
+      await queue.retryLater(heldDigestIds, retryAt);
+      wake(retryAt);
     }
     // A timer review alone is not worth waking at night; the evening or morning one covers it.
     const timerOnly = survivors.length > 0 && survivors.every((event) => event.source === 'timer');
@@ -338,25 +440,36 @@ export function createBrain(options: BrainOptions) {
     }
     const runId = (options.newRunId ?? randomUUID)();
     const sourceNames = [...new Set(survivors.map(({ source }) => source))];
+    const digest = currentDigestWindow && survivors.some(isDigestChange) ? currentDigestWindow : null;
+    const digestOnly = digest !== null && survivors.every(isDigestChange) && !extraNow;
     const activationType = sourceNames.length > 0 && sourceNames.every((source) => source === 'timer')
       ? 'scheduled' as const
       : 'event' as const;
-    const activationSource = sourceNames.length === 1
+    const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const slotKey = activationType === 'event' ? nextSlotAfter(current).key : null;
+    const slotKey = activationType === 'event' && !digest ? nextEventSatisfiedSlot(current) : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
       eventCount: survivors.length,
       activationType,
       satisfiedSlot: slotKey,
-      allowQuiet: activationType === 'event',
+      allowQuiet: activationType === 'event' && !digestOnly,
+      ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
     });
     if (!reservation.allowed) {
+      if (reservation.reason === 'digest_reserved') {
+        const nextDigest = nextDigestAt(current);
+        await queue.retryLater(survivors.filter(isDigestChange).map(({ id }) => id), nextDigest);
+        const immediate = survivors.filter(event => !isDigestChange(event)).map(({ id }) => id);
+        await queue.retryLater(immediate, current);
+        wake(immediate.length > 0 || extraNow ? current : nextDigest);
+        return result('digest_reserved', claimed.length);
+      }
       const retryAt = reservation.status.nextAllowedAt
         ? new Date(reservation.status.nextAllowedAt)
         : new Date(current.getTime() + HOUR_MS);
@@ -365,6 +478,11 @@ export function createBrain(options: BrainOptions) {
       return result(reservation.reason, claimed.length);
     }
     lastWakeAt = current.getTime();
+    const reservationMonth = monthKey(reservation.reservedAt);
+    const sections = await Promise.all([
+      wakeSources(settings, current, signal),
+      digest ? digestSections(survivors, settings, signal) : [],
+    ]);
     const outcome = await options.gateway.runBrain({
       runId,
       activationType,
@@ -373,21 +491,33 @@ export function createBrain(options: BrainOptions) {
       evidence: activationEvidence(survivors),
       body: formatWake({
         runId, activationType, activationSource,
-        now: current, timeZone: options.timeZone, events: survivors, sections: [...extra.sections, ...await wakeSources(settings, current, signal)],
+        now: current, timeZone: options.timeZone, events: survivors, sections: [...extra.sections, ...sections.flat()],
         brainInstructions: settings.brainInstructions,
         policyNote: policyNote(settings), budgetNote, feedback: await feedbackForWake(signal),
       }),
+      authorizeContinuation: authorizeContinuation({
+        runId,
+        eventCount: survivors.length,
+        activationType,
+        satisfiedSlot: slotKey,
+        allowQuiet: activationType === 'event' && !digestOnly,
+        ...(digest ? { digestWindow: digest } : {}),
+      }, settings),
     }, signal);
     const at = now();
     // Reconcile the provisional worst case even when the provider returned zero tokens.
     await proactive.spend.record({
-      runId, month: monthKey(at), inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
+      runId, month: reservationMonth, inputTokens: outcome.usage.inputTokens, outputTokens: outcome.usage.outputTokens,
       estimatedDkk: outcome.costDkk, createdAt: at,
-    }).catch(() => log('warn', { reason: 'spend_record_failed' }));
+    }).then(() => slots.reconcile(runId)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({ runId, costDkk: outcome.costDkk, events: survivors.length, run: outcome.run, due: extra.due }, signal)
       .catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (outcome.ok) {
-      await queue.settle(survivors.map(({ id }) => ({ id, outcome: `brain wake ${runId.slice(0, 8)}`, batchId: runId })), at);
+      const decision = digestResult(outcome);
+      const outreach = survivors.some(isDigestChange) ? null : outreachResult(outcome);
+      await queue.settle(survivors.map(event => ({
+        id: event.id, outcome: isDigestChange(event) ? decision : outreach ?? `brain wake ${runId.slice(0, 8)}`, batchId: runId,
+      })), at);
     } else {
       const attempts = Math.max(1, ...survivors.map(({ attempts: count }) => count));
       const retryAt = new Date(at.getTime() + attempts * 5 * 60_000);
@@ -464,9 +594,11 @@ export function createBrain(options: BrainOptions) {
         return;
       }
     }
+    const morningCheckIn = claim.run.slot?.endsWith('T07:00') === true;
+    const folded = claim.run.slot && claim.run.trigger !== 'manual' ? await claimSweepDigest(current, settings) : [];
     const reservation = await slots.reserve({
       runId: claim.run.id,
-      eventCount: 0,
+      eventCount: folded.length,
       activationType: 'scheduled',
       satisfiedSlot: claim.run.slot,
       allowQuiet: claim.run.trigger === 'manual',
@@ -474,13 +606,32 @@ export function createBrain(options: BrainOptions) {
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
     });
     if (!reservation.allowed) {
+      if (folded.length) await queue.retryLater(folded.map(({ id }) => id), current);
       await finishWithoutWake(claim, 'skipped', reservation.reason === 'spaced'
         ? 'satisfied_by_recent_activation'
         : reservation.reason);
       return;
     }
+    const reservationMonth = monthKey(reservation.reservedAt);
+    const previousCheckIns = morningCheckIn && options.piStore.recentMorningCheckIns
+      ? bounded(options.piStore.recentMorningCheckIns(options.owner, current,
+        AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => undefined)
+      : undefined;
+    const profileSeed = morningCheckIn && options.readMorningProfileSeed
+      ? bounded(options.readMorningProfileSeed(settings,
+        AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs).catch(() => '')
+      : undefined;
+    const [context, nearbyChanges, recentMorning, seed] = await Promise.all([
+      wakeSources(settings, current, signal), digestSections(folded, settings, signal), previousCheckIns, profileSeed,
+    ]);
+    const morningHistory = morningCheckIn
+      ? recentMorning === undefined
+        ? ['Previous morning check-ins are unavailable. Skip any profile question today.']
+        : [`Recent morning check-ins (past messages, for deduplication only): ${JSON.stringify(recentMorning.filter(text => !hasCredentialMarker(text)))}`]
+      : [];
     const outcome = await options.gateway.runBrain({
       runId: claim.run.id,
+      evidence: activationEvidence(folded),
       activationType: 'scheduled',
       activationSource: claim.run.trigger === 'manual' ? 'manual' : 'timer',
       slotKey: claim.run.slot,
@@ -490,45 +641,85 @@ export function createBrain(options: BrainOptions) {
         activationSource: claim.run.trigger === 'manual' ? 'manual' : 'timer',
         now: current,
         timeZone: options.timeZone,
-        events: [],
-        sections: [...extra.sections, ...await wakeSources(settings, current, signal)],
-        brainInstructions: settings.brainInstructions,
+        events: folded,
+        sections: [...extra.sections, ...context, ...nearbyChanges, ...morningHistory, ...(seed ? [seed] : [])],
+        brainInstructions: claim.run.slot?.endsWith('T07:00')
+          ? [settings.brainInstructions, morningRitualInstruction].filter(Boolean).join('\n')
+          : settings.brainInstructions,
         policyNote: policyNote(settings),
         feedback: await feedbackForWake(signal),
         budgetNote,
+        morningCheckIn,
       }),
+      authorizeContinuation: authorizeContinuation({
+        runId: claim.run.id,
+        eventCount: folded.length,
+        activationType: 'scheduled',
+        satisfiedSlot: claim.run.slot,
+        allowQuiet: claim.run.trigger === 'manual',
+      }, settings),
     }, signal);
     const at = now();
+    let morningFailure: BrainLogReason | undefined;
+    let morningMessageSent = false;
+    if (morningCheckIn && outcome.run.sent.length === 1) {
+      // message_dan is refused for the 07:00 slot; keep this guard to prevent accidental double delivery if that changes.
+    } else if (morningCheckIn && outcome.run.sent.length > 1) {
+      morningFailure = 'morning_delivery_failed';
+    } else if (morningCheckIn && outcome.ok) {
+      const message = parseMorningCheckIn(outcome.text);
+      if (message.text) {
+        try {
+          await options.comms.send(message, outcome.run, signal);
+          morningMessageSent = true;
+        } catch { morningFailure = 'morning_delivery_failed'; }
+      } else morningFailure = 'morning_message_missing';
+    } else if (morningCheckIn) {
+      morningFailure = outcome.text.trim() ? 'morning_delivery_failed' : 'morning_message_missing';
+    }
+    const succeeded = outcome.ok && morningFailure === undefined;
+    const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
+    if (folded.length) {
+      if (outcome.ok) {
+        const decision = digestResult(outcome, morningMessageSent);
+        await queue.settle(folded.map(({ id }) => ({ id, outcome: decision, batchId: claim.run.id })), at);
+      } else {
+        const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
+        await queue.retryLater(folded.map(({ id }) => id), retryAt);
+        wake(retryAt);
+      }
+    }
     // As on the tick path: a ledger write that fails is logged, it does not turn a wake that happened into a failed run.
     await options.proactive.spend.record({
       runId: claim.run.id,
-      month: monthKey(at),
+      month: reservationMonth,
       inputTokens: outcome.usage.inputTokens,
       outputTokens: outcome.usage.outputTokens,
       estimatedDkk: outcome.costDkk,
       createdAt: at,
-    }).catch(() => log('warn', { reason: 'spend_record_failed' }));
+    }).then(() => slots.reconcile(claim.run.id)).catch(() => log('warn', { reason: 'spend_record_failed' }));
     await options.extras?.afterRun({
-      runId: claim.run.id, costDkk: outcome.costDkk, events: 0, run: outcome.run, due: extra.due,
+      runId: claim.run.id, costDkk: outcome.costDkk, events: folded.length, run: outcome.run, due: extra.due,
     }, signal).catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
     if (pendingLogs.length < maxPendingLogs) {
       pendingLogs.push({
         runId: claim.run.id,
         at,
-        events: [],
+        events: folded,
         extra: extra.lines,
-        result: outcome,
-        errorMessage: outcome.error?.code,
+        result: { ...outcome, ok: succeeded },
+        errorMessage: succeeded ? undefined : failedReason,
       });
     }
     await flushLogs(signal);
-    const failedReason: BrainLogReason = outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
-    const finished = await proactive.runs.finish(claim.run.id, claim.generation, outcome.ok ? 'done' : 'failed', outcome.ok ? null : failedReason, 0, now());
-    if (finished && outcome.ok) await reviewInbox(claim, signal);
-    log(outcome.ok ? 'info' : 'warn', {
-      reason: outcome.ok ? 'scheduled_done' : failedReason,
+    const storedOutreach = succeeded && folded.length === 0 ? outreachResult(outcome, morningMessageSent) : null;
+    const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
+      succeeded ? storedOutreach : failedReason, 0, now());
+    if (finished && succeeded) await reviewInbox(claim, signal);
+    log(succeeded ? 'info' : 'warn', {
+      reason: succeeded ? 'scheduled_done' : failedReason,
       trigger: claim.run.trigger,
-      events: 0,
+      events: folded.length,
       sent: outcome.run.sent.length,
       tools: outcome.toolResults.length,
       costDkk: Number(outcome.costDkk.toFixed(4)),
@@ -550,6 +741,10 @@ export function createBrain(options: BrainOptions) {
     wake: () => wake(now()),
     /** The exact same PI path for a 07:00/18:00 sweep or an owner-requested Check now. */
     runScheduled,
+    async deferScheduledSlot(_slot: string, at: Date): Promise<boolean> {
+      const currentSlots = await slots.status();
+      return currentSlots.lastAt !== null && at.getTime() - Date.parse(currentSlots.lastAt) < MIN_WAKE_GAP_MS;
+    },
     async enabled(signal: AbortSignal): Promise<boolean> {
       const [state, settings] = await Promise.all([
         options.piStore.readBrainSwitch(options.owner, signal),
@@ -571,8 +766,11 @@ export function createBrain(options: BrainOptions) {
     tick(signal: AbortSignal): Promise<BrainTick> {
       if (scheduledActive) return Promise.resolve({ outcome: 'active_activation', claimed: 0 });
       if (running) return running;
-      if (nextWorkAt === null || nextWorkAt > now()) return Promise.resolve({ outcome: 'idle', claimed: 0 });
-      nextWorkAt = null;
+      const current = now();
+      if ((nextWorkAt === null || nextWorkAt > current) && !reflectionDue(current)) {
+        return Promise.resolve({ outcome: 'idle', claimed: 0 });
+      }
+      if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
       running = runTick(signal).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
         if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced'].includes(tick.outcome)) {
@@ -594,6 +792,13 @@ export function createBrain(options: BrainOptions) {
     get pendingLogs() { return pendingLogs.length; },
     /** The last pass that read the queue since this backend started, or null. */
     get lastTick(): BrainTickRecord | null { return lastTick; },
+    lastDigest: () => queue.lastDigest(),
+    async lastOutreach(): Promise<BackgroundOutreachDecision | null> {
+      const [event, run] = await Promise.all([queue.lastOutreach(), options.proactive.runs.latest()]);
+      const scheduled = run?.status === 'done' && run.finishedAt
+        ? backgroundOutreachDecision(new Date(run.finishedAt), run.reason) : null;
+      return !scheduled || event && event.at > scheduled.at ? event : scheduled;
+    },
     /** When the brain looks again, or null when nothing is scheduled. */
     get nextDueAt(): Date | null { return nextWorkAt; },
   };

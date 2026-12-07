@@ -293,23 +293,23 @@ struct JarvisRuntimeTestSheet: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
+                    JarvisThemeVStack(alignment: .leading, spacing: .large) {
                         if model.session?.runtimeTest != nil {
-                            Text(copy(.runtimeHistoryNotice)).foregroundStyle(.secondary)
+                            Text(copy(.runtimeHistoryNotice)).foregroundStyle(JarvisTextTone.secondary.style)
                             transcript
                         } else {
                             selector
                         }
                         if let feedback = model.turnFeedback {
-                            Text(feedback).foregroundStyle(.primary)
+                            Text(feedback).foregroundStyle(JarvisTextTone.primary.style)
                                 .accessibilityIdentifier("runtimeTest.result")
                         }
                         if let error = model.error {
-                            Text(copy(error)).foregroundStyle(.primary)
+                            Text(copy(error)).foregroundStyle(JarvisTextTone.primary.style)
                                 .accessibilityIdentifier("runtimeTest.error")
                         }
                         if model.recovery.sessionBlocked {
-                            Text(copy(.runtimeBlocked)).foregroundStyle(.secondary)
+                            Text(copy(.runtimeBlocked)).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                         if model.session != nil && (model.error != nil || model.recovery.requiresHistoryReview || model.recovery.sessionBlocked) {
                             JarvisLabelledButton(title: copy(.runtimeRefreshHistory), systemImage: "arrow.clockwise",
@@ -318,7 +318,7 @@ struct JarvisRuntimeTestSheet: View {
                             }
                         }
                     }
-                    .padding(JarvisDesignTokens.chatHorizontalInset)
+                    .jarvisPadding(.large)
                 }
                 .safeAreaInset(edge: .bottom) {
                     if model.session != nil { composer }
@@ -356,18 +356,18 @@ struct JarvisRuntimeTestSheet: View {
     }
 
     private var selector: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.contentSpacing) {
-            Text(copy(.runtimeTestIntro)).foregroundStyle(.secondary)
+        JarvisThemeVStack(alignment: .leading, spacing: .large) {
+            Text(copy(.runtimeTestIntro)).foregroundStyle(JarvisTextTone.secondary.style)
             if model.loading { JarvisLoadingView(title: copy(.runtimeChecking)) }
             ForEach(ChatRuntimeTest.allCases, id: \.rawValue) { runtime in
                 let option = model.availability?[runtime]
-                VStack(alignment: .leading, spacing: JarvisDesignTokens.compactSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     JarvisLabelledButton(title: label(runtime), systemImage: model.selection == runtime ? "checkmark.circle.fill" : "circle",
                                          identifier: "runtimeTest.\(runtime.rawValue)", isDisabled: model.loading || option?.available != true,
                                          isFullWidth: true, isLeading: true, isSelected: model.selection == runtime,
                                          usesSelectionFeedback: true) { model.selection = runtime }
                     if let option, !option.available {
-                        Text(copy(reason(option.reason))).font(.footnote).foregroundStyle(.secondary)
+                        Text(copy(reason(option.reason))).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                     }
                 }
             }
@@ -391,14 +391,14 @@ struct JarvisRuntimeTestSheet: View {
             }
         }
         if !model.loading && model.messages.isEmpty && !model.sending {
-            Text(copy(.runtimeEmpty)).foregroundStyle(.secondary)
+            Text(copy(.runtimeEmpty)).foregroundStyle(JarvisTextTone.secondary.style)
         }
         ForEach(model.messages) { message in
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                 Text(message.role == .dan ? copy(.runtimeYou) : "Jarvis").font(.headline)
                 if selectedTimestampID == message.id, let date = ChatWorkProgress.startDate(message.at) {
                     Text(date, format: .dateTime.hour().minute())
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                         .accessibilityIdentifier("runtimeTest.timestamp.\(message.id)")
                 }
                 JarvisSelectableReply(text: message.text, identifier: "runtimeTest.reply.\(message.id)",
@@ -409,7 +409,7 @@ struct JarvisRuntimeTestSheet: View {
                     selectedTimestampID = selectedTimestampID == message.id ? nil : message.id
                 }
                 if message.interrupted {
-                    Text(copy(.turnPartial)).font(.caption).foregroundStyle(.secondary)
+                    Text(copy(.turnPartial)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -427,20 +427,20 @@ struct JarvisRuntimeTestSheet: View {
         }
         if !model.partial.isEmpty {
             JarvisSelectableReply(text: model.partial, identifier: "runtimeTest.reply.streaming")
-            if !model.sending { Text(copy(.turnPartial)).font(.caption).foregroundStyle(.secondary) }
+            if !model.sending { Text(copy(.turnPartial)).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
         }
         if model.sending || !model.tools.isEmpty {
-            VStack(alignment: .leading, spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+            JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                 JarvisRowButton(identifier: model.sending ? "runtimeTest.progress" : "runtimeTest.tools",
                                 action: { toolsExpanded.toggle() }) {
-                    HStack(spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+                    JarvisThemeHStack(spacing: .compact) {
                         Text(copy(model.sending ? (model.isReconnecting ? .thinkingReconnecting :
                                 (model.phase == .tools ? .turnWorking : .turnThinking)) : .toolActivity))
                         if !model.tools.isEmpty { Text("\(model.tools.count)") }
-                        Image(systemName: toolsExpanded ? "chevron.down" : "chevron.right")
+                        JarvisIcon(toolsExpanded ? .chevronDown : .chevronRight)
                             .accessibilityHidden(true)
                     }
-                    .font(.footnote).foregroundStyle(.secondary)
+                    .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if toolsExpanded {
                     JarvisChatToolActivityList(groups: ChatToolActivityGroup.grouping(model.tools),

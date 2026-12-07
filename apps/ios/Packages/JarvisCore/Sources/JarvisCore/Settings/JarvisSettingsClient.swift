@@ -94,6 +94,14 @@ public indirect enum JarvisSettingsValue: Codable, Equatable, Sendable {
         default: nil
         }
     }
+
+    public var numberValue: Double? {
+        switch self {
+        case .integer(let value): Double(value)
+        case .number(let value) where value.isFinite: value
+        default: nil
+        }
+    }
 }
 
 private struct DynamicCodingKey: CodingKey, Hashable {
@@ -332,6 +340,17 @@ public struct JarvisOwnerProfile: Codable, Equatable, Sendable {
     public let name: String
 }
 
+public struct JarvisProfileHistoryEntry: Decodable, Equatable, Sendable, Identifiable {
+    public let field: String
+    public let revision: Int
+    public let content: String
+    public let changedBy: String
+    public let sourceMessageId: String?
+    public let sourceMessageIds: [String]?
+    public let changedAt: String
+    public var id: String { "\(field)-\(revision)" }
+}
+
 public enum JarvisSettingsClientError: Error, Equatable, Sendable {
     case signInRequired
     case notOwner
@@ -356,6 +375,12 @@ public struct JarvisSettingsClient: Sendable {
 
     public func loadSettings() async throws -> JarvisSettingsResponse {
         try await send(.get, path: ["settings"], idempotent: true)
+    }
+
+    public func loadProfileHistory() async throws -> [JarvisProfileHistoryEntry] {
+        struct Response: Decodable { let entries: [JarvisProfileHistoryEntry] }
+        let response: Response = try await send(.get, path: ["settings", "profile-history"], idempotent: true)
+        return response.entries
     }
 
     /// Conditional read for the repository layer.
@@ -395,8 +420,11 @@ public struct JarvisSettingsClient: Sendable {
         return try await send(.patch, path: ["settings"], body: body)
     }
 
-    public func saveSettings(_ patch: JarvisSettingsPatch) async throws -> JarvisSettingsResponse {
-        try JarvisSettingsLogic.validateSettingsPatch(patch)
+    public func saveSettings(
+        _ patch: JarvisSettingsPatch,
+        appearanceRegistry: JarvisSettingsValue? = nil
+    ) async throws -> JarvisSettingsResponse {
+        try JarvisSettingsLogic.validateSettingsPatch(patch, appearanceRegistry: appearanceRegistry)
         let body = try JSONEncoder().encode(patch)
         return try await send(.patch, path: ["settings"], body: body)
     }
@@ -777,7 +805,10 @@ public enum JarvisSettingsLogic {
         }
     }
 
-    public static func validateSettingsPatch(_ patch: JarvisSettingsPatch) throws {
+    public static func validateSettingsPatch(
+        _ patch: JarvisSettingsPatch,
+        appearanceRegistry: JarvisSettingsValue? = nil
+    ) throws {
         guard !patch.areas.isEmpty else { throw JarvisSettingsClientError.invalidRequest }
         let roles: Set<String> = ["chat", "vision", "research", "image", "voice", "embedding", "codex", "copilot"]
         let reasoning: [String] = ["none", "minimal", "low", "medium", "high", "xhigh"]
@@ -804,6 +835,8 @@ public enum JarvisSettingsLogic {
             for (key, value) in fields {
                 let valid: Bool
                 switch (area, key) {
+                case ("appearance", _) where appearanceRegistry != nil:
+                    valid = validAppearanceValue(value, schema: appearanceRegistry?[key]?["schema"])
                 case ("appearance", _) where JarvisMaterialControl(rawValue: key) != nil:
                     valid = value.integerValue.map { (0...100).contains($0) } == true
                 case ("appearance", "app-icon"):
@@ -812,6 +845,12 @@ public enum JarvisSettingsLogic {
                     valid = value.booleanValue != nil
                 case ("appearance", "card-glow"):
                     valid = value.stringValue.flatMap(JarvisCardGlow.init(rawValue:)) != nil
+                case ("appearance", "radius"):
+                    valid = validSettingsFieldValue(value, numericBounds: 0...24)
+                case ("appearance", "density"):
+                    valid = validSettingsFieldValue(value, options: ["comfortable", "compact"], allowEmpty: false)
+                case ("appearance", "motion"):
+                    valid = validSettingsFieldValue(value, options: ["full", "calm", "reduced"], allowEmpty: false)
                 case ("appearance", "theme"):
                     valid = validSettingsFieldValue(value, options: ["light", "dark", "system"])
                 case ("appearance", _) where (["accent", "accent-secondary", "card-glow-color"] + JarvisSurfaceSettings.keys).contains(key):
@@ -822,8 +861,10 @@ public enum JarvisSettingsLogic {
                     valid = validSettingsFieldValue(value, options: ["british_butler", "warm", "direct", "playful"])
                 case ("personality", "responseStyle"):
                     valid = validSettingsFieldValue(value, options: ["concise", "balanced", "detailed"])
-                case ("personality", "customInstructions"), ("identity", "description"), ("homeBrief", "instruction"):
+                case ("personality", "customInstructions"), ("homeBrief", "instruction"):
                     valid = validSettingsFieldValue(value, maximumLength: 2_000)
+                case ("identity", "description"), ("aboutMe", "text"):
+                    valid = validSettingsFieldValue(value, maximumLength: 3_000)
                 case ("personality", "modeInstructions"):
                     if case .object(let modes) = value {
                         valid = !modes.isEmpty && modes.allSatisfy { mode, text in
@@ -887,6 +928,28 @@ public enum JarvisSettingsLogic {
                 }
                 guard valid else { throw JarvisSettingsClientError.invalidRequest }
             }
+        }
+    }
+
+    private static func validAppearanceValue(_ value: JarvisSettingsValue, schema: JarvisSettingsValue?) -> Bool {
+        switch schema?["type"] {
+        case .string("boolean"):
+            return value.booleanValue != nil
+        case .string("string"):
+            guard case .array(let options)? = schema?["enum"] else { return false }
+            return value.stringValue != nil && options.contains(value)
+        case .string("number"), .string("integer"):
+            guard let number = value.numberValue,
+                  let minimum = schema?["minimum"]?.numberValue,
+                  let maximum = schema?["maximum"]?.numberValue else { return false }
+            return number >= minimum && number <= maximum
+                && (schema?["type"] != .string("integer") || value.integerValue != nil)
+        case .array(let types) where types == [.string("string"), .string("null")]:
+            return value == .null || value.stringValue.map {
+                $0.utf8.count == 7 && matches($0, pattern: #"^#[a-fA-F0-9]{6}$"#)
+            } == true
+        default:
+            return false
         }
     }
 

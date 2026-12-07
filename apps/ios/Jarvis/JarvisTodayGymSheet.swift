@@ -13,6 +13,7 @@ struct JarvisTodayGymSheet: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var formHeight: CGFloat = 0
@@ -83,7 +84,7 @@ struct JarvisTodayGymSheet: View {
                         .environment(\.locale, language.locale)
                         .accessibilityIdentifier("today.log.date")
                         .padding(.horizontal)
-                        .padding(.vertical, 8)
+                        .jarvisPadding(.vertical, .small)
                         .jarvisDashboardSurface()
                     if kind == .lift {
                         liftFields
@@ -102,7 +103,7 @@ struct JarvisTodayGymSheet: View {
                     }
                 }
                 .padding(.horizontal)
-                .padding(.vertical, 10)
+                .jarvisPadding(.vertical, .listRowVertical)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { formHeight = $0 }
             }
             .scrollBounceBehavior(.basedOnSize)
@@ -111,8 +112,8 @@ struct JarvisTodayGymSheet: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let message = statusMessage {
                     Label(message.text, systemImage: message.symbol)
-                        .foregroundStyle(message.isError ? Color.red : Color.primary)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .foregroundStyle(message.isError ? JarvisStatusRole.failure.color : Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
                         .padding(.horizontal)
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.updatesFrequently)
@@ -134,12 +135,11 @@ struct JarvisTodayGymSheet: View {
                 )
             }
         }
-        .presentationDetents([.height(formHeight > 0 ? formHeight + 66 + (statusMessage == nil ? 0 : 48) : 390), .large])
-        .presentationDragIndicator(.visible)
+        .jarvisSheetChrome(detents: [.height(formHeight > 0 ? formHeight + 66 + (statusMessage == nil ? 0 : 48) : 390), .large], dragIndicator: .visible)
         .accessibilityIdentifier("\(prefix).sheet")
         .interactiveDismissDisabled(status == .saving)
-        .animation(reduceMotion ? nil : .easeOut(duration: JarvisDesignTokens.filterAnimationDuration), value: status)
-        .sensoryFeedback(.success, trigger: status == .saved) { _, saved in saved }
+        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: JarvisThemeSpec.baseline.motion.short), value: status)
+        .jarvisHaptics(.success, trigger: status == .saved) { _, saved in saved }
     }
 
     private var liftFields: some View {
@@ -153,7 +153,7 @@ struct JarvisTodayGymSheet: View {
             let suggestions = memory.suggestions(matching: liftName, language: language)
             if !suggestions.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack(spacing: JarvisDesignTokens.notesChipSpacing) {
+                    JarvisThemeHStack(spacing: .small) {
                         ForEach(suggestions) { suggestion in
                             JarvisLabelledButton(title: suggestion.name, identifier: "today.lift.suggestion.\(suggestion.id)", isCompact: true) {
                                 liftName = suggestion.name
@@ -189,7 +189,7 @@ struct JarvisTodayGymSheet: View {
 
     private func numberField(_ title: String, text: Binding<String>, keyboard: UIKeyboardType, id: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.subheadline).foregroundStyle(.secondary)
+            Text(title).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
             TextField("—", text: text)
                 .textFieldStyle(.roundedBorder)
                 .keyboardType(keyboard)
@@ -207,13 +207,13 @@ struct JarvisTodayGymSheet: View {
             resetStatus()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isSelected ? JarvisDesignTokens.primaryAccent : Color.secondary)
+                JarvisIcon(isSelected ? .checkmarkCircleFill : .circle)
+                    .foregroundStyle(isSelected ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .accessibilityHidden(true)
                 Text(title).font(.subheadline).multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.chatMinimumTapTarget, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

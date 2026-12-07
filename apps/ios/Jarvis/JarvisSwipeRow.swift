@@ -22,14 +22,57 @@ extension EnvironmentValues {
     @Entry var jarvisOpenSwipeRow: Binding<JarvisOpenSwipeRow?>? = nil
 }
 
+private struct JarvisSwipeTrayBounds: PreferenceKey {
+    static var defaultValue: [Anchor<CGRect>] { [] }
+
+    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private struct JarvisSwipeTrayMask: View {
+    @Environment(\.displayScale) private var displayScale
+    let cutouts: (GeometryProxy) -> [CGRect]
+
+    var body: some View {
+        GeometryReader { proxy in
+            let holes = cutouts(proxy)
+            // Clear the material stroke at the tray's top and bottom, including fractional pixel edges.
+            let edgeClearance = 2 / max(1, displayScale)
+            Canvas { context, size in
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+                context.blendMode = .destinationOut
+                for hole in holes {
+                    context.fill(Path(hole.insetBy(dx: 0, dy: -edgeClearance)), with: .color(.white))
+                }
+            }
+        }
+    }
+}
+
 extension View {
+    /// Keep a group surface visible around its rows and clear the space behind each revealed action tray.
+    func jarvisSwipeAwareBackground<Background: View>(@ViewBuilder _ background: @escaping () -> Background) -> some View {
+        backgroundPreferenceValue(JarvisSwipeTrayBounds.self) { anchors in
+            if anchors.isEmpty {
+                background()
+            } else {
+                background().mask {
+                    JarvisSwipeTrayMask { proxy in anchors.map { proxy[$0] } }
+                }
+            }
+        }
+    }
+
     @ViewBuilder func jarvisSwipeRow(
-        leading: [JarvisSwipeAction] = [], trailing: [JarvisSwipeAction] = [], isEnabled: Bool = true
+        leading: [JarvisSwipeAction] = [], trailing: [JarvisSwipeAction] = [], isEnabled: Bool = true,
+        nativeListInsets: EdgeInsets? = nil
     ) -> some View {
         if leading.isEmpty && trailing.isEmpty {
             self
         } else {
-            modifier(JarvisSwipeRow(leading: leading, trailing: trailing, isEnabled: isEnabled))
+            modifier(JarvisSwipeRow(leading: leading, trailing: trailing, isEnabled: isEnabled,
+                                    nativeListInsets: nativeListInsets))
         }
     }
 }
@@ -38,10 +81,12 @@ private struct JarvisSwipeRow: ViewModifier {
     let leading: [JarvisSwipeAction]
     let trailing: [JarvisSwipeAction]
     let isEnabled: Bool
+    let nativeListInsets: EdgeInsets?
 
     @Environment(\.jarvisOpenSwipeRow) private var openRow
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .caption2) private var actionWidth: CGFloat = 66
     @ScaledMetric(relativeTo: .caption2) private var labelHeight: CGFloat = 14
@@ -67,7 +112,17 @@ private struct JarvisSwipeRow: ViewModifier {
                                               translation: Double(translation)))
     }
 
-    func body(content: Content) -> some View {
+    @ViewBuilder func body(content: Content) -> some View {
+        if let nativeListInsets {
+            row(content)
+                .listRowInsets(nativeListInsets)
+                .listRowBackground(nativeListBackground(insets: nativeListInsets))
+        } else {
+            row(content)
+        }
+    }
+
+    private func row(_ content: Content) -> some View {
         content
             .frame(maxWidth: .infinity, minHeight: minimumRowHeight, alignment: .leading)
             .overlay {
@@ -101,6 +156,32 @@ private struct JarvisSwipeRow: ViewModifier {
             .onDisappear {
                 if reveal != .closed || dragOrigin != nil { close() }
             }
+            #if DEBUG && targetEnvironment(simulator)
+            .task {
+                let arguments = ProcessInfo.processInfo.arguments
+                if arguments.contains("--ui-test-navigation"), arguments.contains("--screenshot-notes-swipe"),
+                   trailing.contains(where: { $0.id == "notes.note.welcome.md.pin" }) {
+                    settle(.trailing)
+                }
+            }
+            #endif
+    }
+
+    @ViewBuilder private func nativeListBackground(insets: EdgeInsets) -> some View {
+        if position == 0 {
+            JarvisGlassRowBackground()
+        } else {
+            let revealsLeftSide = position * direction > 0
+            let revealedInset = position > 0 ? insets.leading : insets.trailing
+            let revealedWidth = abs(position) + revealedInset
+            JarvisGlassRowBackground().mask {
+                JarvisSwipeTrayMask { proxy in
+                    let width = min(revealedWidth, proxy.size.width)
+                    return [CGRect(x: revealsLeftSide ? 0 : proxy.size.width - width,
+                                   y: 0, width: width, height: proxy.size.height)]
+                }
+            }
+        }
     }
 
     private var minimumRowHeight: CGFloat {
@@ -122,12 +203,12 @@ private struct JarvisSwipeRow: ViewModifier {
                         VStack(spacing: captionSpacing) {
                             Image(systemName: action.systemImage)
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(action.isDestructive ? Color.red : JarvisDesignTokens.primaryAccent)
+                                .foregroundStyle(action.isDestructive ? JarvisStatusRole.destructive.color : JarvisPalette.shared.primaryColor)
                                 .frame(width: iconDiameter, height: iconDiameter)
                                 .jarvisGlassSurface(in: Circle())
                             Text(action.title)
                                 .font(.caption2.weight(.medium))
-                                .foregroundStyle(Color.primary)
+                                .foregroundStyle(JarvisTextTone.primary.style)
                                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                                 .minimumScaleFactor(0.8)
                                 .multilineTextAlignment(.center)
@@ -142,7 +223,10 @@ private struct JarvisSwipeRow: ViewModifier {
             }
             .fixedSize(horizontal: true, vertical: false)
             .frame(width: width, alignment: side)
+            // The background cutout follows the row height even when the controls are shorter.
+            .frame(maxHeight: .infinity)
             .clipped()
+            .anchorPreference(key: JarvisSwipeTrayBounds.self, value: .bounds) { [$0] }
             .allowsHitTesting(interactive)
             .accessibilityHidden(!interactive)
         }
@@ -166,7 +250,7 @@ private struct JarvisSwipeRow: ViewModifier {
     private func close() { settle(.closed) }
 
     private func settle(_ target: JarvisSwipeReveal) {
-        withAnimation(reduceMotion ? nil : .snappy) {
+        JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
             if let openRow {
                 if target != .closed {
                     openRow.wrappedValue = JarvisOpenSwipeRow(id: id, reveal: target)
@@ -242,7 +326,7 @@ private struct JarvisSwipePan: UIGestureRecognizerRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let window = touch.window else { return true }
             let x = touch.location(in: window).x
-            let inset = JarvisDesignTokens.sidebarEdgeGestureWidth
+            let inset = CGFloat(JarvisSidebarGesturePolicy.edgeWidth)
             return x > inset && x < window.bounds.width - inset
         }
     }

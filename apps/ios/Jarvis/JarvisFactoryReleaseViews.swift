@@ -2,6 +2,7 @@ import JarvisCore
 import SwiftUI
 
 struct JarvisFactoryReleaseListView: View {
+    @Environment(\.jarvisTheme) private var theme
     let releaseView: FactoryReleaseView
     let language: JarvisAppLanguage
     let searchText: String
@@ -27,20 +28,20 @@ struct JarvisFactoryReleaseListView: View {
                             : .noSearchResults
                     ))
                         .font(.body)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, JarvisDesignTokens.factorySectionSpacing * 2)
+                        .padding(.vertical, theme.spacing.medium * 2)
                 } else {
                     ForEach(releases) { release in
                         Button {
                             onSelect(release)
                         } label: {
-                            HStack(alignment: .center, spacing: JarvisDesignTokens.factoryRowSpacing) {
-                                VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+                            JarvisThemeHStack(alignment: .center, spacing: .small) {
+                                JarvisThemeVStack(alignment: .leading, spacing: .small) {
                                     Text(release.version)
                                         .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    HStack(spacing: JarvisDesignTokens.factoryRowSpacing) {
+                                        .foregroundStyle(JarvisTextTone.primary.style)
+                                    JarvisThemeHStack(spacing: .small) {
                                         Text(copy.releaseStatus(release.status))
                                         Text(String(release.sha.prefix(7)))
                                             .monospaced()
@@ -50,24 +51,24 @@ struct JarvisFactoryReleaseListView: View {
                                         ))
                                     }
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                                 }
                                 Spacer(minLength: 0)
-                                Image(systemName: "chevron.right")
+                                JarvisIcon(.chevronRight)
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(JarvisTextTone.tertiary.style)
                                     .accessibilityHidden(true)
                             }
                             .contentShape(Rectangle())
-                            .padding(.vertical, JarvisDesignTokens.factorySectionSpacing)
+                            .jarvisPadding(.vertical, .medium)
                         }
                         .buttonStyle(.plain)
                         Divider()
                     }
                 }
             }
-            .padding(.horizontal, JarvisDesignTokens.factoryHorizontalInset)
-            .padding(.bottom, JarvisDesignTokens.factorySectionSpacing)
+            .jarvisPadding(.horizontal, .large)
+            .jarvisPadding(.bottom, .medium)
         }
         .accessibilityIdentifier("factory.releases")
     }
@@ -116,20 +117,20 @@ struct JarvisFactoryReleaseDetailView: View {
             Section(copy.text(.workflowRuns)) {
                 if runs.isEmpty {
                     Text(copy.text(.noWorkflowRuns))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else {
                     ForEach(runs) { run in
-                        VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .small) {
                             Text(run.workflow)
                                 .font(.body.weight(.medium))
                             Text(runStatus(run))
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                             Text(String(run.headSha.prefix(12)))
                                 .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                         }
-                        .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+                        .jarvisPadding(.vertical, .small)
                     }
                 }
             }
@@ -137,20 +138,20 @@ struct JarvisFactoryReleaseDetailView: View {
             Section(copy.text(.deployments)) {
                 if deployments.isEmpty {
                     Text(copy.text(.noDeployments))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else {
                     ForEach(deployments) { deployment in
-                        VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .small) {
                             Text(deployment.environment)
                                 .font(.body.weight(.medium))
                             Text(deploymentStatus(deployment.status))
                                 .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                             Text(JarvisFactoryLocalization.formattedDate(deployment.at, language: language))
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(JarvisTextTone.secondary.style)
                         }
-                        .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+                        .jarvisPadding(.vertical, .small)
                     }
                 }
             }
@@ -158,7 +159,7 @@ struct JarvisFactoryReleaseDetailView: View {
             Section(copy.text(.linkedTasks)) {
                 if linkedTaskIDs.isEmpty {
                     Text(copy.text(.noLinkedTasks))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else {
                     ForEach(linkedTaskIDs, id: \.self) { taskID in
                         NavigationLink {
@@ -178,18 +179,18 @@ struct JarvisFactoryReleaseDetailView: View {
                 if releaseView.graph?.truncated == true {
                     Label(copy.text(.historyTruncated), systemImage: "ellipsis.circle")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 if releaseView.graph?.commits.isEmpty != false {
                     Text(copy.text(.noCommits))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(JarvisTextTone.secondary.style)
                 } else {
                     ForEach(releaseView.graph?.commits ?? []) { commit in
-                        VStack(alignment: .leading, spacing: JarvisDesignTokens.factoryRowSpacing) {
+                        JarvisThemeVStack(alignment: .leading, spacing: .small) {
                             Text(commit.message)
                                 .font(.body)
                                 .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: JarvisDesignTokens.factoryRowSpacing) {
+                            JarvisThemeHStack(spacing: .small) {
                                 Text(String(commit.sha.prefix(7)))
                                     .font(.caption.monospaced())
                                 Text(commit.author)
@@ -197,9 +198,9 @@ struct JarvisFactoryReleaseDetailView: View {
                                 Text(JarvisFactoryLocalization.formattedDate(commit.committedAt, language: language))
                                     .font(.caption)
                             }
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         }
-                        .padding(.vertical, JarvisDesignTokens.factoryRowSpacing)
+                        .jarvisPadding(.vertical, .small)
                     }
                 }
             }

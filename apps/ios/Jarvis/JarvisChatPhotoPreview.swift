@@ -3,6 +3,7 @@ import SwiftUI
 
 struct JarvisChatPhotoPreview: View {
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.jarvisTheme) private var theme
     let name: String
     let size: CGFloat
     let language: JarvisAppLanguage
@@ -20,9 +21,9 @@ struct JarvisChatPhotoPreview: View {
                     .accessibilityAddTraits(.isImage)
                     .accessibilityIdentifier("chat.photo.loaded")
             } else if failed {
-                VStack(spacing: JarvisDesignTokens.chatMessageDetailSpacing) {
+                JarvisThemeVStack(spacing: .compact) {
                     if localData != nil {
-                        Image(systemName: "photo.badge.exclamationmark")
+                        JarvisIcon(.photoBadgeExclamationmark)
                             .accessibilityLabel("\(copy(.photoUnavailable)), \(name)")
                     } else {
                         Label(copy(.photoUnavailable), systemImage: "photo.badge.exclamationmark")
@@ -69,7 +70,7 @@ struct JarvisChatPhotoPreview: View {
     @ViewBuilder
     private func photo(_ image: CGImage) -> some View {
         let photo = Image(image, scale: displayScale, label: Text(name)).resizable()
-        let shape = RoundedRectangle(cornerRadius: JarvisDesignTokens.surfaceRadius)
+        let shape = RoundedRectangle(cornerRadius: theme.radius.surface)
         if localData != nil {
             photo.scaledToFill()
                 .frame(width: size, height: size)

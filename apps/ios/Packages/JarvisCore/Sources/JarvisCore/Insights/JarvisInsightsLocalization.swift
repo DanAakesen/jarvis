@@ -177,6 +177,8 @@ public enum JarvisInsightsLocalizationKey: String, CaseIterable, Sendable {
     case statusExpand = "insights.statusExpand"
     case proactiveSettings = "insights.proactiveSettings"
     case proactiveCheckNow = "insights.proactiveCheckNow"
+    case lastReflection = "insights.lastReflection"
+    case lastReflectionChanged = "insights.lastReflectionChanged"
     case proactiveChecking = "insights.proactiveChecking"
     case proactiveTabOpen = "insights.proactiveTabOpen"
     case proactiveTabEarlier = "insights.proactiveTabEarlier"

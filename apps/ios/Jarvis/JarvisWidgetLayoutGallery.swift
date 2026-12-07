@@ -6,6 +6,7 @@ import WidgetKit
 /// Actual extension views at constrained small, medium and large widget sizes. This checks native content layout;
 /// WidgetKit's Xcode previews/device checks still own host margins, tinting and Home Screen rendering.
 struct JarvisWidgetLayoutGallery: View {
+    private static let previewCornerRadius: CGFloat = 22
     @Environment(\.dismiss) private var dismiss
     @State private var appearance: String
 
@@ -37,10 +38,10 @@ struct JarvisWidgetLayoutGallery: View {
                         widget("factory") { JarvisFactoryMediumWidgetView(entry: sample) }
                         widget("notes") { JarvisUpcomingWidgetView(entry: sample, family: .systemMedium) }
                     }
-                    .padding(.bottom, 16)
+                    .jarvisPadding(.bottom, .large)
                 }
             }
-            .padding(.horizontal, 16)
+            .jarvisPadding(.horizontal, .large)
             .navigationTitle("Synthetic widget samples")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -51,7 +52,7 @@ struct JarvisWidgetLayoutGallery: View {
         }
         .preferredColorScheme(appearance == "dark" ? .dark : .light)
         .environment(\.dynamicTypeSize, .large)
-        .presentationDetents([.large])
+        .jarvisSheetChrome(detents: [.large])
     }
 
     private var sample: JarvisWidgetEntry { JarvisWidgetSamples.entry(language: appLanguage) }
@@ -60,10 +61,10 @@ struct JarvisWidgetLayoutGallery: View {
         _ identifier: String, size: CGSize = CGSize(width: 329, height: 155), @ViewBuilder content: () -> Content
     ) -> some View {
         content()
-            .padding(16) // Identical to Jarvis*MediumWidget's existing configuration inset.
+            .jarvisPadding(.large) // Identical to Jarvis*MediumWidget's existing configuration inset.
             .frame(width: size.width, height: size.height)
             .background(Color(uiColor: .systemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 22))
+            .clipShape(RoundedRectangle(cornerRadius: Self.previewCornerRadius))
             // Preserve action geometry while preventing touch and accessibility fixture writes.
             .disabled(true)
             .allowsHitTesting(false)

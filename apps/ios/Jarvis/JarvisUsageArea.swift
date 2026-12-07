@@ -6,6 +6,10 @@ import SwiftUI
 /// retry, refresh or a new period.
 /// HIG: Charting data, Segmented controls, Layout, Accessibility. API: Charts (BarMark, chartXSelection), Picker.
 struct JarvisUsageArea: View {
+    private static let costLegendDotSize: CGFloat = 10
+    private static let costShareBarHeight: CGFloat = 4
+
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     let client: JarvisUsageClient?
@@ -44,13 +48,19 @@ struct JarvisUsageArea: View {
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.spacing) {
+        JarvisScrollPageScaffold(
+            title: JarvisDestination.usage.localizedTitle(language: language),
+            language: language,
+            scrollIdentifier: "usage.scroll",
+            refresh: { forceReload = true; reloadToken += 1 },
+            actions: {}
+        ) {
+            LazyVStack(alignment: .leading, spacing: theme.spacing.medium) {
                 if refreshFailedWithCache, summary != nil {
                     HStack {
                         Text(text(.refreshFailedShowingSaved))
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                         JarvisIconButton(title: text(.retry), systemImage: "arrow.clockwise", identifier: "usage.refreshFailed.retry") {
                             forceReload = true
                             reloadToken += 1
@@ -62,18 +72,8 @@ struct JarvisUsageArea: View {
                 content
             }
             .padding(.horizontal)
-            .padding(.bottom, JarvisDesignTokens.healthSectionSpacing)
+            .jarvisPadding(.bottom, .large)
         }
-        .refreshable { forceReload = true; reloadToken += 1 }
-        .accessibilityIdentifier("usage.scroll")
-        .jarvisPageHeader {
-            JarvisPageHeader(
-                title: JarvisDestination.usage.localizedTitle(language: language),
-                language: language
-            )
-        }
-        .jarvisPageBackground()
-        .toolbar(.hidden, for: .navigationBar)
         .task(id: LoadKey(period: period, token: reloadToken)) { await reload() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, let loadedScope, loadedScope != reportScope { reloadToken += 1 }
@@ -84,7 +84,7 @@ struct JarvisUsageArea: View {
     }
 
     @ViewBuilder private var content: some View {
-        VStack(spacing: JarvisDesignTokens.healthSectionSpacing) {
+        JarvisThemeVStack(spacing: .large) {
             overview(summary)
             if let summary, summary.isEmpty {
                 JarvisInsightsCard {
@@ -201,7 +201,7 @@ struct JarvisUsageArea: View {
         let value = summary.value(in: bucket)
         let amount = summary.usesCost
             ? cost(value) : number(value)
-        return VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.actionSpacing) {
+        return JarvisThemeVStack(alignment: .leading, spacing: .small) {
             (Text(amount + " ") + Text(text(summary.usesCost ? .currencyUnit : .usageRecords)).font(.caption.weight(.semibold)))
                 .font(.largeTitle.weight(.bold))
                 .lineLimit(1)
@@ -225,7 +225,7 @@ struct JarvisUsageArea: View {
                 let stamp = JarvisInsightsDates.format(cutoff, language: language, dateStyle: .medium, timeStyle: .short)
                 let asOf = JarvisInsightsLocalization.format(.usageAsOf, language: language, stamp)
                 Text([summary.hasEstimates ? text(.usageIncludesEstimates) : nil, asOf].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     .accessibilityIdentifier("usage.estimates")
             }
             if summary.truncated {
@@ -235,7 +235,7 @@ struct JarvisUsageArea: View {
                             .usageTruncated, language: language, summary.entries.count, summary.totalEntries
                         ),
                         systemImage: "scissors",
-                        tint: JarvisDesignTokens.primaryAccent
+                        tint: JarvisPalette.shared.primaryColor
                     )
                     JarvisIconButton(
                         title: text(.usageRefreshReport),
@@ -271,7 +271,7 @@ struct JarvisUsageArea: View {
                 )
                 .foregroundStyle(
                     selectedBucketID == nil || selectedBucketID == bucket.id
-                        ? JarvisDesignTokens.primaryAccent
+                        ? JarvisPalette.shared.primaryColor
                         : Color.secondary
                 )
                 .cornerRadius(3)
@@ -279,7 +279,7 @@ struct JarvisUsageArea: View {
             .chartXAxis(.hidden)
             .chartYAxis(.hidden)
             .chartXSelection(value: $chartSelection)
-            .frame(height: JarvisPageHeaderMetrics.compactChartHeight)
+            .frame(height: JarvisSwiftUITheme.baseline.size.compactChartHeight)
             .accessibilityLabel(title)
             .accessibilityHint(text(.usageBarHint))
             .accessibilityIdentifier("usage.chart")
@@ -290,7 +290,7 @@ struct JarvisUsageArea: View {
                     Text(label(for: last) + " UTC")
                 }
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(1)
                 .accessibilityHidden(true)
             }
@@ -340,7 +340,7 @@ struct JarvisUsageArea: View {
                 .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.7)
             Text(title)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(JarvisTextTone.secondary.style)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -351,8 +351,8 @@ struct JarvisUsageArea: View {
     // MARK: Breakdown
 
     private var palette: [Color] {
-        let accent = JarvisDesignTokens.primaryAccent
-        let stone = JarvisDesignTokens.secondaryAccent
+        let accent = JarvisPalette.shared.primaryColor
+        let stone = JarvisPalette.shared.secondaryColor
         return [accent, stone, accent.opacity(0.55), stone.opacity(0.55), accent.opacity(0.3), stone.opacity(0.3)]
     }
 
@@ -387,14 +387,14 @@ struct JarvisUsageArea: View {
             selectedSliceID = selectedSliceID == slice.id ? nil : slice.id
         } label: {
             let layout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing))
-                : AnyLayout(HStackLayout(spacing: JarvisPageHeaderMetrics.actionSpacing))
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xSmall))
+                : AnyLayout(HStackLayout(spacing: theme.spacing.small))
             VStack(alignment: .leading, spacing: 4) {
                 layout {
-                    HStack(spacing: JarvisPageHeaderMetrics.actionSpacing) {
+                    JarvisThemeHStack(spacing: .small) {
                         Circle()
                             .fill(palette[index % palette.count])
-                            .frame(width: 10, height: 10)
+                            .frame(width: Self.costLegendDotSize, height: Self.costLegendDotSize)
                             .accessibilityHidden(true)
                         Text(sliceTitle(slice))
                             .font(.subheadline)
@@ -403,10 +403,10 @@ struct JarvisUsageArea: View {
                             .layoutPriority(1)
                     }
                     if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                    HStack(spacing: JarvisPageHeaderMetrics.spacing) {
+                    JarvisThemeHStack(spacing: .medium) {
                         Text((total > 0 ? slice.value / total : 0).formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale)))
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                             .monospacedDigit()
                         Text(valueText(slice.value, summary: summary))
                             .font(.subheadline.weight(.semibold))
@@ -417,14 +417,14 @@ struct JarvisUsageArea: View {
                 ProgressView(value: total > 0 ? min(1, max(0, slice.value / total)) : 0)
                     .tint(palette[index % palette.count]).accessibilityHidden(true)
             }
-            .foregroundStyle(.primary)
-            .frame(maxWidth: .infinity, minHeight: JarvisDesignTokens.chatMinimumTapTarget, alignment: .leading)
+            .foregroundStyle(JarvisTextTone.primary.style)
+            .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .background(
-            selectedSliceID == slice.id ? JarvisDesignTokens.primaryAccent.opacity(0.1) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            selectedSliceID == slice.id ? JarvisPalette.shared.primaryColor.opacity(0.1) : Color.clear,
+            in: RoundedRectangle(cornerRadius: theme.radius.card / 2, style: .continuous)
         )
         .accessibilityAddTraits(selectedSliceID == slice.id ? .isSelected : [])
         .accessibilityIdentifier("usage.slice.\(slice.id)")
@@ -470,16 +470,16 @@ struct JarvisUsageArea: View {
                                 Spacer(minLength: 8)
                                 Text(valueText(rank.value, summary: summary))
                                     .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.7)
                             }
                             GeometryReader { proxy in
                                 Capsule()
-                                    .fill(JarvisDesignTokens.secondaryAccent.opacity(0.6))
+                                    .fill(JarvisPalette.shared.secondaryColor.opacity(0.6))
                                     .frame(width: maximum > 0 ? proxy.size.width * CGFloat(rank.value / maximum) : 0)
                             }
-                            .frame(height: 4)
+                            .frame(height: Self.costShareBarHeight)
                             .accessibilityHidden(true)
                         }
                         .jarvisListRow()
@@ -517,7 +517,7 @@ struct JarvisUsageArea: View {
                     if summary.toolCalls.isEmpty {
                         Text(text(!summary.toolCallsAvailable ? .usageToolsUnavailable : summary.toolCallsAreDaily ? .usageNoToolCalls : .usageNoToolCallsPeriod))
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(JarvisTextTone.secondary.style)
                     } else {
                         ForEach(summary.toolCalls.prefix(8), id: \.tool) { call in
                             HStack(spacing: 8) {
@@ -540,7 +540,7 @@ struct JarvisUsageArea: View {
                         } ?? text(.usageCodexResearchUnavailable)
                     )
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(JarvisTextTone.secondary.style)
                 }
                 .accessibilityIdentifier("usage.toolCalls")
             } else {

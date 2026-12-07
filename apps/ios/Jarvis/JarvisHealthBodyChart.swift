@@ -3,8 +3,13 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
+private enum JarvisHealthChartMetrics {
+    static let healthChartLineWidth: CGFloat = 2
+}
+
 /// Show the recorded dates and preserve their relative spacing.
 struct JarvisHealthBodyChart: View {
+    @Environment(\.jarvisTheme) private var theme
     let metric: JarvisHealthMetricSeries
     let period: JarvisHealthPeriod
     let client: JarvisHealthClient?
@@ -21,26 +26,26 @@ struct JarvisHealthBodyChart: View {
     private var identifier: String { "health.body.\(metric.metricName)" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: JarvisDesignTokens.healthRowSpacing) {
+        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
             NavigationLink {
                 JarvisHealthDetailView(client: client, capabilities: capabilities,
                     kind: .metric(metric.metricName, metric.title, period), language: language, allBodyMetric: allBodyMetric)
             } label: {
-                VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                     HStack {
                         Text(copy.text(metric.title)).font(.subheadline.weight(.semibold))
-                        Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary).accessibilityHidden(true)
+                        Spacer(minLength: theme.spacing.xSmall)
+                        JarvisIcon(.chevronRight).font(.caption.weight(.semibold))
+                            .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
                     }
                     if let reading {
                         ViewThatFits(in: .horizontal) {
                             HStack(alignment: .firstTextBaseline) {
                                 value(reading)
-                                Spacer(minLength: JarvisDesignTokens.notesInlineSpacing)
+                                Spacer(minLength: theme.spacing.xSmall)
                                 dateLabel(reading)
                             }
-                            VStack(alignment: .leading, spacing: JarvisPageHeaderMetrics.rowLineSpacing) {
+                            JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                                 value(reading)
                                 dateLabel(reading)
                             }
@@ -50,12 +55,12 @@ struct JarvisHealthBodyChart: View {
                             let change = reading.value - previous.value
                             let unit = reading.unit == "%" ? "pp" : reading.unit
                             Text("\(change > 0 ? "+" : "")\(formatBodyMeasurement(change, language: language)) \(unit) since \(JarvisHealthLocalization.formattedDate(previous.day, language: language))")
-                                .font(.footnote).foregroundStyle(.secondary)
+                                .font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
                         }
                     }
                 }
-                .foregroundStyle(.primary)
-                .frame(minHeight: JarvisDesignTokens.controlMinimumHeight)
+                .foregroundStyle(JarvisTextTone.primary.style)
+                .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -77,7 +82,7 @@ struct JarvisHealthBodyChart: View {
                     if metric.read.hasMore || trend.excludesOtherUnits { Text(copy.text(.partial)) }
                     if metric.read.isStale { Text(copy.text(.stale)) }
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             }
         }
         .onChange(of: period) { selectedID = nil }
@@ -90,20 +95,20 @@ struct JarvisHealthBodyChart: View {
 
     private func value(_ reading: JarvisBodyTrend.Reading) -> some View {
         Text("\(formatBodyMeasurement(reading.value, language: language)) \(reading.unit)")
-            .font(.title.bold()).foregroundStyle(JarvisDesignTokens.primaryAccent).monospacedDigit()
+            .font(.title.bold()).foregroundStyle(JarvisPalette.shared.primaryColor).monospacedDigit()
             .fixedSize(horizontal: false, vertical: true)
     }
 
     private func dateLabel(_ reading: JarvisBodyTrend.Reading) -> some View {
         Text(JarvisHealthLocalization.formattedDate(reading.day, language: language))
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
             .fixedSize(horizontal: true, vertical: false)
     }
 }
 
 struct JarvisBodyTrendPlot: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .caption) private var chartHeight = JarvisDesignTokens.healthChartHeight
+    @ScaledMetric(relativeTo: .caption) private var chartHeight = JarvisHealthMetrics.chartHeight
     let trend: JarvisBodyTrend
     let period: JarvisHealthPeriod
     let title: String
@@ -125,17 +130,17 @@ struct JarvisBodyTrendPlot: View {
                 if trend.readings.count > 1 {
                     LineMark(x: .value(copy.text(.date), point.date), y: .value(title, point.value))
                         .interpolationMethod(.linear)
-                        .lineStyle(StrokeStyle(lineWidth: JarvisDesignTokens.healthChartLineWidth,
+                        .lineStyle(StrokeStyle(lineWidth: JarvisHealthChartMetrics.healthChartLineWidth,
                                                lineCap: .round, lineJoin: .round))
-                        .foregroundStyle(JarvisDesignTokens.healthAccent)
+                        .foregroundStyle(JarvisPalette.shared.primaryColor)
                 }
                 PointMark(x: .value(copy.text(.date), point.date), y: .value(title, point.value))
                     .symbolSize(point.id == selectedID ? 64 : 28)
-                    .foregroundStyle(JarvisDesignTokens.healthAccent)
+                    .foregroundStyle(JarvisPalette.shared.primaryColor)
             }
             if let point = trend.readings.first(where: { $0.id == selectedID }) {
                 RuleMark(x: .value(copy.text(.date), point.date))
-                    .foregroundStyle(Color.secondary.opacity(0.5))
+                    .foregroundStyle(JarvisTextTone.mutedSecondary)
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
         }

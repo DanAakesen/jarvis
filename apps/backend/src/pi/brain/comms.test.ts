@@ -44,6 +44,16 @@ describe('the brain\'s chat message', () => {
     expect(conversations.proactiveReceipts.size).toBe(1);
   });
 
+  it('stores the bounded contextual title in the same notification evidence envelope', async () => {
+    const { comms, conversations } = setup();
+    const r = run();
+    await comms.send({ text: 'A train delay affects your trip.', notificationTitle: '  Train delay\nCopenhagen  ' }, r, signal);
+    expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
+      notificationTitle: 'Train delay Copenhagen',
+    });
+    expect(r.sent[0]?.title).toBe('Train delay Copenhagen');
+  });
+
   it('opens a chat session when the owner has none yet', async () => {
     const { comms, conversations } = setup({ empty: true });
     await comms.send({ text: 'Hello.' }, run(), signal);

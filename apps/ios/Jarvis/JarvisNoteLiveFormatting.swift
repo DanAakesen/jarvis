@@ -63,7 +63,7 @@ extension JarvisNoteTextView: NSLayoutManagerDelegate {
                 switch span.style {
                 case .bold: applyTrait(.traitBold, to: inner)
                 case .italic: applyTrait(.traitItalic, to: inner)
-                case .highlight: textStorage.addAttribute(.backgroundColor, value: UIColor(JarvisDesignTokens.notesHighlight), range: inner)
+                case .highlight: textStorage.addAttribute(.backgroundColor, value: UIColor(JarvisNotesMetrics.highlight), range: inner)
                 case .code: applyCode(to: inner, font: baseFont)
                 case .link: textStorage.addAttribute(.foregroundColor, value: tintColor ?? UIColor.link, range: inner)
                 }
