@@ -229,6 +229,56 @@ describe('natural-language Vault export intent', () => {
     expect(vault.files.get('Personal/Budgets.md')).toContain('## Work\n\nAmount: 300');
   });
 
+  it('refuses an approved append when the note changed before the write snapshot is reread', async () => {
+    const path = 'Personal/Budgets.md';
+    const ownerText = 'Add a reminder under the Work budget to review the balance.';
+    const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 0.99 }));
+    const initial = '# Budgets\n\n## Work\n\nAmount: 200\n';
+    const concurrent = `${initial}\n## Personal\n\nAmount: 200\n`;
+    const { call, vault, write } = await fixture(files => files.seed(path, initial), undefined, ownerText);
+    const originalRead = vault.read.bind(vault);
+    let targetReads = 0;
+    vi.spyOn(vault, 'read').mockImplementation(async (readPath, readSignal) => {
+      const snapshot = await originalRead(readPath, readSignal);
+      if (readPath === path && ++targetReads === 2) {
+        vault.files.set(path, concurrent);
+        return originalRead(readPath, readSignal);
+      }
+      return snapshot;
+    });
+
+    await expect(call('vault_write', {
+      path, append: 'Review the balance.', reason: 'review the Work budget', automaticCapture: false,
+    }, requestForOwnerText(ownerText, model))).rejects.toThrow(/changed or its read version is missing/u);
+
+    expect(model).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+    expect(vault.files.get(path)).toBe(concurrent);
+  });
+
+  it('does not rebase an approved append after a commit conflict', async () => {
+    const path = 'Personal/Budgets.md';
+    const ownerText = 'Add a reminder under the Work budget to review the balance.';
+    const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 0.99 }));
+    const initial = '# Budgets\n\n## Work\n\nAmount: 200\n';
+    const concurrent = `${initial}\n## Personal\n\nAmount: 200\n`;
+    const { call, vault, write } = await fixture(files => files.seed(path, initial), undefined, ownerText);
+    const originalWrite = write.getMockImplementation();
+    expect(originalWrite).toBeDefined();
+    write.mockImplementationOnce(async (writePath, content, message, sha, writeSignal) => {
+      if (writePath === path && content.includes('Review the balance.')) vault.files.set(path, concurrent);
+      return originalWrite!(writePath, content, message, sha, writeSignal);
+    });
+
+    await expect(call('vault_write', {
+      path, append: 'Review the balance.', reason: 'review the Work budget', automaticCapture: false,
+    }, requestForOwnerText(ownerText, model))).rejects.toThrow(/changed or its read version is missing/u);
+
+    expect(model).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledOnce();
+    expect(vault.files.get(path)).toBe(concurrent);
+  });
+
   it('refuses a proposal over the verification limit without truncating it', async () => {
     const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 0.99 }));
     const { call, write } = await fixture(undefined, undefined, 'Please save my long note in the Vault.');

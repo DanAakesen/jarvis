@@ -1711,39 +1711,32 @@ export function createVaultModule(options: {
     readonly content?: string;
     readonly append?: string;
     readonly expectedSha?: string;
+    readonly expectedSnapshotSha: string | null;
     readonly reason: string;
-  }, source: string, signal: AbortSignal, requireExisting = false): Promise<{ path: string; commit: string }> {
+  }, source: string, signal: AbortSignal): Promise<{ path: string; commit: string }> {
     path = validateWritePath(path);
-    let current = await options.client.read(path, signal);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (requireExisting && !current) throw new ToolRefusal('The vault note no longer exists. Nothing was written.');
-      if (value.content !== undefined && (current?.sha !== value.expectedSha)) {
-        throw new VaultWriteConflictError();
-      }
-      const draft = value.content !== undefined
-        ? value.content
-        : `${current?.content ?? ''}${current?.content && !current.content.endsWith('\n') ? '\n' : ''}${value.append ?? ''}`;
-      const next = current ? draft : withoutRepeatedNoteHeading(draft);
-      if (Buffer.byteLength(next, 'utf8') > MAX_VAULT_FILE_BYTES) {
-        throw new ToolRefusal('Vault notes are limited to 256 KB per write. Nothing was written.');
-      }
-      assertCaptureIsSafe(source, `${next}\n${value.reason}`);
-      try {
-        const sha = await options.client.write(
-          path,
-          next,
-          `jarvis: ${value.content !== undefined ? 'update' : 'append'} a note\n\nCo-authored-by: Jarvis`,
-          current?.sha,
-          signal,
-        );
-        await indexWrittenNote(path, next, signal, true);
-        return { path, commit: sha };
-      } catch (error) {
-        if (!(error instanceof VaultWriteConflictError) || value.content !== undefined || attempt === 1) throw error;
-        current = await options.client.read(path, signal);
-      }
+    const current = await options.client.read(path, signal);
+    if ((current?.sha ?? null) !== value.expectedSnapshotSha ||
+        (value.content !== undefined && current?.sha !== value.expectedSha)) {
+      throw new VaultWriteConflictError();
     }
-    throw new Error('Vault write did not complete');
+    const draft = value.content !== undefined
+      ? value.content
+      : `${current?.content ?? ''}${current?.content && !current.content.endsWith('\n') ? '\n' : ''}${value.append ?? ''}`;
+    const next = current ? draft : withoutRepeatedNoteHeading(draft);
+    if (Buffer.byteLength(next, 'utf8') > MAX_VAULT_FILE_BYTES) {
+      throw new ToolRefusal('Vault notes are limited to 256 KB per write. Nothing was written.');
+    }
+    assertCaptureIsSafe(source, `${next}\n${value.reason}`);
+    const sha = await options.client.write(
+      path,
+      next,
+      `jarvis: ${value.content !== undefined ? 'update' : 'append'} a note\n\nCo-authored-by: Jarvis`,
+      current?.sha,
+      signal,
+    );
+    await indexWrittenNote(path, next, signal, true);
+    return { path, commit: sha };
   }
 
   function validateNoteWrite(
@@ -2156,9 +2149,11 @@ export function createVaultModule(options: {
           throw new ToolRefusal('The vault write reason must be one line. Nothing was written.');
         }
         let source: VerifiedOwnerSource;
+        let expectedSnapshotSha: string | null;
         try {
           source = await checkSource(request, content, reason, signal, value.automaticCapture);
           const current = await options.client.read(path, signal);
+          expectedSnapshotSha = current?.sha ?? null;
           if (value.content !== undefined && current?.sha !== value.expectedSha) throw new VaultWriteConflictError();
           const draft = value.content !== undefined
             ? content
@@ -2206,6 +2201,7 @@ export function createVaultModule(options: {
           result = await write(path, {
             reason,
             ...(typeof value.expectedSha === 'string' ? { expectedSha: value.expectedSha } : {}),
+            expectedSnapshotSha,
             ...(value.content === undefined ? { append: content } : { content }),
           }, source.text, signal);
         } catch (error) {
