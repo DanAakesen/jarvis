@@ -1,9 +1,10 @@
 # Coding runner
 
-Python Foundry Invocations adapter for Copilot CLI and Codex over ACP.
-Production has no crash-test command. P2-03 implements task-scoped event delivery;
-live Azure identity verification remains a post-merge step. Frequent branch pushes
-remain issue #35.
+Python Foundry Invocations adapter for Copilot CLI and Codex over ACP. It delivers
+task-scoped events to the backend. Every task and steer prompt tells the agent to
+commit small work steps and push them to the task branch, so another agent can
+resume after a sandbox crash. The operations below are the whole contract;
+production has no crash-test command.
 
 ## Develop and check
 
@@ -55,7 +56,7 @@ session as `agent_session_id` to resume, steer, or pause.
 
 | Operation | JSON body |
 | --- | --- |
-| Start or resume | `{"agent":"copilot","task":"...","task_id":"42","repository":"owner/name","defaultBranch":"main","branch":"jarvis/task-42","model":"gpt-5.4","reasoning":"high"}` (model and reasoning are optional for either provider) |
+| Start or resume | `{"agent":"copilot","task":"...","task_id":"42","repository":"owner/name","defaultBranch":"main","branch":"jarvis/task-42","model":"gpt-6.2-sol","reasoning":"high"}` (model and reasoning are optional for either provider) |
 | Steer | `{"agent":"copilot","mode":"steer","message":"...","task_id":"42"}` |
 | Pause | `{"mode":"pause"}` |
 | Credential probe | `{"agent":"copilot","probe":"key-vault"}` |
@@ -82,9 +83,10 @@ When configured with `JARVIS_BACKEND_URL`, real task and steer invocations must
 include the positive SQL task ID as `task_id`. The runner obtains a token for
 `JARVIS_API_SCOPE`, sends each event in order to `/factory/sandbox-events`, and
 waits for delivery before reporting completion. Payloads are bounded to 256 KiB;
-a delivery failure marks the invocation failed. The backend's runner-only app
-role is assigned after Runner deploy using the principal IDs in its evidence
-artifact. Browser streaming remains P1-06.
+a delivery failure marks the invocation failed. The backend accepts these events only
+from identities holding the `Jarvis.Runner.Events` app role. Assign it after each
+Runner deploy with `infra/bootstrap.ps1 -JarvisRunnerPrincipalIds`, passing the
+`principal_id` values from the deployment evidence artifact.
 Task status and its checkpoint remain nonterminal while owned finalization runs.
 Success requires provider, private Codex auth file and event/publisher cleanup.
 A shared 60-second monotonic work deadline bounds asynchronous finalization;
@@ -211,8 +213,8 @@ does not prove it was pushed; the backend still verifies GitHub.
 Question events retain the sanitized provider result, including reported usage,
 so commit-free turns are accounted for like other completed turns.
 Cancel terminates the provider process. A `completed` runner turn is not proof
-of a branch or PR: the backend must verify GitHub before accepting delivery
-(L22). The filesystem persists only at Foundry checkpoints. Metadata is stored per
+of a branch or PR: the backend must verify GitHub before accepting delivery.
+The filesystem persists only at Foundry checkpoints. Metadata is stored per
 invocation, so an idle recreation still permits polling earlier turns in the
 session. Older images' single `task-state.json` records remain readable. Only
 identifiers, status, and timestamps rehydrate for ordinary turns. Renewal
@@ -223,30 +225,44 @@ The hosted identity fetches secrets from `KEY_VAULT_URI`; its writable home is
 under `JARVIS_WORK_ROOT` (default `/files/jarvis`). Codex auth files are private
 and removed after a turn or renewal. Known credential strings are redacted from
 ACP output. Errors and credential probes never return secret-provider details.
-Renew only while no Codex task runs; the backend scheduler in #34 owns that
-coordination across sandboxes.
+Renew only while no Codex task runs. The backend's Codex renewal job enforces this
+across sandboxes with a SQL lease: it starts a renewal only when no Codex task is
+running, and Codex tasks wait to start while the lease is held. The runner stores a
+renewed login only when it is newer than the stored one.
 
 The runner reads Key Vault secrets `jarvis-github`, `jarvis-copilot` and
-`codex-login`; `jarvis-copilot` authenticates the CLI seat, while `jarvis-github`
-is the legacy Git credential path. P3-02 adds GitHub App installation tokens:
-the backend keeps the App private key and mints a one-hour token for the active
-task's repository only when the request's Foundry session matches that task. The
-Git credential helper requests a fresh token on each Git credential lookup. Set
-repository Actions variable
-`JARVIS_GITHUB_APP_TOKEN_ENABLED=true` only after deploying/configuring the backend;
-it defaults to `false`, preserving the legacy path. Actions variable
-`JARVIS_GITHUB_APP_ID` configures the backend's `GITHUB_APP_ID`; neither value is
-sent to the sandbox. Keep the legacy secret and runner
-read grant until the post-merge live push to `DanAakesen/jarvis-test-target`
-succeeds, then remove them and the fallback in a follow-up. The workflow never
-seeds or copies credentials; workspace `GH_TOKEN` comes from the runner's
-task-scoped credential response, not an external runner input.
+`codex-login`; `jarvis-copilot` authenticates the CLI seat. Repository Actions
+variable `JARVIS_GITHUB_APP_TOKEN_ENABLED` (`true` or `false`, default `false`)
+chooses where the workspace `GH_TOKEN` comes from. Runner deploy sets
+`JARVIS_GITHUB_APP_TOKEN_ENABLED=true` in each hosted agent's environment when it
+is `true`.
+
+- **`false`: legacy Git credential path.** The runner reads `jarvis-github` and
+  exports it as `GH_TOKEN`. The Git credential helper hands that token to every
+  `github.com` HTTPS lookup without checking the repository. The deployment's Key
+  Vault probe reads the same secret.
+- **`true`: GitHub App installation tokens.** For a run with a `task_id`, the runner
+  skips `jarvis-github` and requests a token from the backend
+  (`POST /factory/tasks/{task_id}/github-token`, authorized by an Entra token for
+  `JARVIS_API_SCOPE` and the run's Foundry session ID). The backend keeps the App
+  private key and mints a one-hour token for the active task's repository only
+  when that session matches the task. The Git credential helper requests a fresh
+  token on each lookup and answers only for that repository. Deploy requires
+  Actions variable `JARVIS_GITHUB_APP_ID`, the App's numeric ID, which the
+  backend deploy also uses as `GITHUB_APP_ID`; the sandbox never receives it. Set
+  the variable to `true` only after the backend is deployed with the App
+  configured.
+
+The `jarvis-github` secret, the runner's read grant on it and the legacy path all
+remain in the code and deployment. The workflow never seeds or copies credentials;
+workspace `GH_TOKEN` comes from one of the two paths above, not an external runner
+input.
 Dan's own local/personal Codex login must never be copied into a runner. The
 existing `codex-login` Key Vault secret is the authorized Jarvis ChatGPT/Codex
 subscription login used by the runner. See the
 [Codex login rules](../docs/architecture.md#sandbox-credentials).
 
-### Codex tools (P7-14)
+### Codex tools
 
 Image generation uses the Jarvis ChatGPT subscription login and the native
 `image_gen.imagegen` tool. The `model` request field selects the model that calls
@@ -285,12 +301,15 @@ only the .NET SDK and its runtime libraries to that base; .NET never enlarges
 Node/Python sandboxes. Each image has `1x2` (1 vCPU / 2 GiB) and `2x4` (2 vCPU /
 4 GiB) hosted variants named `jarvis-runner-{base|dotnet}-{1x2|2x4}`. Default to
 `base-1x2`; .NET projects normally use `dotnet-2x4`. Full builds run in GitHub
-Actions because sandbox disk is limited (L23).
+Actions because sandbox disk is limited.
 
-`runner-deploy.yml` runs only on `main` with the bootstrap OIDC identity. It
-queues under `jarvis-production-deploy`; #11's infrastructure/backend deploy
-workflow must use that same concurrency group. It builds both images in ACR from the `runner/` context, passing Dockerfile paths from the
-repository root (`runner/Dockerfile` and `runner/Dockerfile.dotnet`, L53), checks their manifests, deploys immutable digest references, selects the active
+`runner-deploy.yml` runs only on `main`, on pushes that change `runner/**` or the
+workflow and on manual dispatch, with the bootstrap OIDC identity. It queues under
+`jarvis-production-deploy`, the concurrency group that `deploy.yml`
+(infrastructure and backend) also uses. It builds both images with `docker build`
+on the GitHub runner (`runner/Dockerfile`, then `runner/Dockerfile.dotnet` on top of
+that base image) and pushes them to ACR. `runner/scripts/deploy.py` then checks
+their manifests, deploys immutable digest references, selects the active
 Invocations version, grants each dedicated agent identity secret-specific read
 access and write access only to `codex-login`, then probes both providers from
 a session it deletes in `finally`. Existing resources, credentials, and task
@@ -298,17 +317,23 @@ sessions are not deleted. The deployment evidence artifact records each variant
 only after its identity probe passes; partial deployment is visible if a later
 variant fails. New versions apply to new sessions, not existing running tasks.
 
-Before the first runner deployment, #11 must:
+Runner deploy needs:
 
-1. Deploy `infra/main.bicep` and retain its deployment name and outputs.
-2. Set Actions variable `JARVIS_INFRA_DEPLOYMENT_NAME` to that successful group
-   deployment. Existing bootstrap variables supply Azure client/tenant/subscription.
-3. Ensure the three credential secrets already exist using the approved credential
-   setup. Missing secrets fail the identity probe; this workflow does not seed them.
-4. Run Runner deploy from `main`. The workflow grants its deploy identity project
-   data-plane roles and the Foundry project identity `Foundry User` on its account.
+1. A successful `infra/main.bicep` group deployment in `rg-jarvis`. Actions
+   variable `JARVIS_INFRA_DEPLOYMENT_NAME` names it, and the workflow reads that
+   deployment's registry, Foundry and backend outputs. No workflow sets the
+   variable; a maintainer keeps it pointing at the deployment to use. While it is
+   empty, the `deploy` job is skipped and the `prerequisite` job only writes a step
+   summary; no Azure work runs.
+2. The bootstrap values: Actions variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`
+   and `AZURE_SUBSCRIPTION_ID`, and the committed `infra/bootstrap.output.json`,
+   which supplies the Jarvis API identifier URI and the deploy identity.
+3. The three credential secrets already in Key Vault, created through the approved
+   credential setup. Missing secrets fail the identity probe; this workflow does
+   not seed them.
+4. A run from `main`. The workflow grants its deploy identity `Foundry Project
+   Manager` and `Foundry User` on the Foundry project, and the Foundry project
+   identity `Foundry User` on its account.
 
-Until the deployment-name variable is set, the workflow explicitly reports the
-pending prerequisite and skips Azure work. Local tests do not establish live
-ACR, Foundry, RBAC, or Key Vault acceptance. Those remain pending #11 and the
-main-branch deployment evidence; issue #28 remains In progress.
+Local tests do not establish live ACR, Foundry, RBAC, or Key Vault behavior. The
+`runner-deployment-<sha>` evidence artifact of a main-branch run is the live record.

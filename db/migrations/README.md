@@ -4,36 +4,38 @@ Append reviewed files as `NNNN_name.sql`, for example `0001_core_tables.sql`.
 Use four unique digits and lowercase letters/underscores in the name. Each file
 is one executable SQL Server batch without `GO`, at most 1 MiB. The backend reads
 at most 1,000 migration files, in ordinal sequence order. `0001_core_tables.sql`
-creates data-model groups 1–3 (issue #15); `0002_sandbox_operations.sql` creates
-groups 4 and 6 (issue #27); `0009_github_release_records.sql` creates group 5
-(issue #42). `0010_idle_expired_sessions.sql` adds the `idle_expired`
-session end reason (P2-14, #226).
-`0011_alert_deduplication.sql` adds unique alert activity keys (P6-02, #63).
+creates the `dbo` tables `settings`, `jarvis_sessions`, `messages`, `activity`,
+`projects`, `tasks`, `tool_calls` and `task_events`;
+`0002_sandbox_operations.sql` creates `sandbox_sessions`, `sandbox_turns`,
+`artifacts`, `webhook_deliveries` and `credential_status`;
+`0009_github_release_records.sql` creates `pull_requests`, `releases`,
+`workflow_runs` and `deployments`. `0010_idle_expired_sessions.sql` adds the
+`idle_expired` session end reason.
+`0011_alert_deduplication.sql` adds unique alert activity keys.
 `0014_teams_notifications.sql` adds the personal Teams conversation and
-expiring confirmation records (P7-03, #201).
-`0015_screen_frame_usage.sql` adds the screen-frame usage metric and index
-(P7-05, #203).
+expiring confirmation records.
+`0015_screen_frame_usage.sql` adds the screen-frame usage metric and index.
 `0017_phone_call_sessions.sql` adds persistent session and confirmation
-references for P7-01 phone calls.
+references for phone calls.
 `0018_tool_call_refused_outcome.sql` records refused Jarvis tool calls so daily
 usage counts include all outcomes. Its down migration refuses to remove the
 constraint while refused rows exist, preserving their truthful outcomes.
-`0019_workspace_artifacts.sql` adds owner-scoped image artifact metadata for
-P7-15; private image bytes remain in the existing `artifacts` Blob container.
+`0019_workspace_artifacts.sql` adds owner-scoped image artifact metadata;
+private image bytes remain in the existing `artifacts` Blob container.
 `0020_chat_message_steering.sql` adds per-message language overrides and the
-persisted interrupted-reply marker (P8-35).
+persisted interrupted-reply marker.
 `0024_dismiss_board_deployment_failures.sql` adds deployment failure receipts
 for permanent replay protection, including collapsed failures without a release,
 and dismisses historical board-sync
-deployment failure activity (P6-20). It retains rows and existing owner dismissal
+deployment failure activity. It retains rows and existing owner dismissal
 timestamps. Its down batch drops the receipts but never resurrects dismissals;
 restoring pre-cleanup visibility requires a reviewed backup restore.
 `0027_vault_knowledge_graph.sql` adds index timestamps to vault chunks and
-persists parsed note-link targets for the P7-43 knowledge graph.
+persists parsed note-link targets for the vault knowledge graph.
 `0028_json_embeddings_without_vector.sql` stores nullable JSON embeddings for
 memories and vault chunks only when SQL Server does not expose the `vector` type.
 `0030_foundry_usage_cost_coverage.sql` adds model/role attribution and USD cost
-estimates to usage rows; migration 0029 is reserved for P9-14.
+estimates to usage rows.
 `0031_embedding_model_identity.sql` records the deployment name for memory and
 vault embeddings and permits durable embedding-reindex background jobs.
 `0032_conversation_search.sql` indexes conversation message timestamps for
@@ -60,13 +62,15 @@ approval first, and the backend revision that expects the reverted schema must
 not be running.
 
 `setup/*.sql` contains idempotent, non-ledger setup batches that run after the
-numbered migrations commit. For example, P7-13's `setup/0016_long_term_memory.sql`
-creates the optional full-text catalog/index when supported. This must run outside
-the migration transaction because Azure SQL does not allow `CREATE FULLTEXT INDEX`
-inside an explicit user transaction. Reverting P7-13 drops the memory table and its
-index; the now-empty full-text catalog remains available for a later setup run.
+numbered migrations commit. For example, `setup/0016_long_term_memory.sql`
+creates the optional full-text catalog and index on `dbo.memories` when
+full-text search is installed. This must run outside the migration transaction
+because Azure SQL does not allow `CREATE FULLTEXT INDEX` inside an explicit user
+transaction. Reverting `0016_long_term_memory.sql` drops the memory tables,
+which removes that index; the now-empty full-text catalog remains available for
+a later setup run.
 
-`0036_folio_lowercase_ids.sql` lower-cases Folio item ids that 0035 built from upper-case uniqueidentifier text (L124); its down script is a no-op.
+`0036_folio_lowercase_ids.sql` lower-cases Folio item ids that 0035 built from upper-case uniqueidentifier text; its down script is a no-op.
 
 `0040_message_visual_context.sql` adds nullable, size-bounded JSON metadata to
 messages for visual observations (source, capture time, bounded answered
