@@ -521,10 +521,14 @@ struct JarvisPageStatGrid: View {
     }
 }
 
-/// The one page scaffold: a transparent top bar with the bold left-aligned title level with trailing glass actions
-/// (`JarvisPageHeader`), then a data-phrase headline slot, a hero slot and a sections slot, on the shared ambient
-/// background. Without a title (Home) there is no top bar and the headline sits at the very top. Chat, Settings and
-/// Voice keep their own patterns. HIG: Navigation bars, Toolbars, Layout. API: ScrollView, ViewBuilder.
+enum JarvisPageContainer {
+    case scroll
+    case list
+    case form
+}
+
+/// A shared page recipe with scroll, native list and native form containers. It owns the shared title and page
+/// chrome; callers supply page content and retain their own selection, refresh and navigation decisions.
 struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: View>: View {
     @Environment(\.jarvisTheme) private var theme
     let title: String?
@@ -533,6 +537,10 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
     let headline: Headline
     let hero: Hero
     let sections: Sections
+    var container: JarvisPageContainer = .scroll
+    var leading: AnyView? = nil
+    var scrollIdentifier: String? = nil
+    var refresh: (() async -> Void)? = nil
 
     init(
         title: String?,
@@ -540,7 +548,11 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
         @ViewBuilder actions: () -> Actions,
         @ViewBuilder headline: () -> Headline,
         @ViewBuilder hero: () -> Hero,
-        @ViewBuilder sections: () -> Sections
+        @ViewBuilder sections: () -> Sections,
+        container: JarvisPageContainer = .scroll,
+        leading: AnyView? = nil,
+        scrollIdentifier: String? = nil,
+        refresh: (() async -> Void)? = nil
     ) {
         self.title = title
         self.language = language
@@ -548,27 +560,72 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
         self.headline = headline()
         self.hero = hero()
         self.sections = sections()
+        self.container = container
+        self.leading = leading
+        self.scrollIdentifier = scrollIdentifier
+        self.refresh = refresh
+    }
+
+    @ViewBuilder private var pageContainer: some View {
+        switch container {
+        case .scroll:
+            identified(refreshable(ScrollView { contentStack }))
+        case .list:
+            identified(refreshable(JarvisList(head: { listHeader }, content: { sections })))
+        case .form:
+            identified(refreshable(JarvisForm {
+                headline
+                hero
+                sections
+            }))
+        }
+    }
+
+    private var contentStack: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            headline
+            hero
+            sections
+        }
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.top, title == nil ? theme.spacing.medium : 0)
+        .padding(.bottom, theme.spacing.medium)
+    }
+
+    private var listHeader: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            headline
+            hero
+        }
+        .padding(.horizontal, theme.spacing.large)
+        .padding(.top, theme.spacing.medium)
+        .padding(.bottom, theme.spacing.medium)
+    }
+
+    @ViewBuilder private func refreshable<Content: View>(_ content: Content) -> some View {
+        if let refresh {
+            content.refreshable { await refresh() }
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder private func identified<Content: View>(_ content: Content) -> some View {
+        if let scrollIdentifier {
+            content.accessibilityIdentifier(scrollIdentifier)
+        } else {
+            content
+        }
     }
 
     var body: some View {
         JarvisPageChromeScaffold(
             header: {
                 if let title {
-                    JarvisPageHeader(title: title, language: language) { actions }
+                    JarvisPageHeader(title: title, language: language, leading: leading) { actions }
                 }
             },
-            content: {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: theme.spacing.medium) {
-                        headline
-                        hero
-                        sections
-                    }
-                    .padding(.horizontal, theme.spacing.large)
-                    .padding(.top, title == nil ? theme.spacing.medium : 0)
-                    .padding(.bottom, theme.spacing.medium)
-                }
-            }
+            content: { pageContainer }
         )
     }
 }

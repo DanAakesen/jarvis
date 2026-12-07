@@ -34,6 +34,10 @@ struct JarvisComponentGallery: View {
     @State private var showingWidgets = false
     #endif
 
+    private func pageContainer(for preview: ContainerPreview) -> JarvisPageContainer {
+        preview == .list ? .list : .form
+    }
+
     private static var launchThemeProfile: JarvisThemeProfile {
         switch ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--theme-profile=") }) {
         case "--theme-profile=compact": .init(density: .compact, radius: 0, motionScale: 0)
@@ -86,6 +90,12 @@ struct JarvisComponentGallery: View {
         .environmentObject(JarvisNavigationModel())
         .sheet(item: $containerPreview) { preview in
             previewContainer(preview).jarvisSheetChrome()
+        }
+        .task {
+            let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("--gallery-container=list") { containerPreview = .list }
+            if arguments.contains("--gallery-container=form") { containerPreview = .form }
+            if arguments.contains("--gallery-container=scroll") { containerPreview = .scroll }
         }
         #if targetEnvironment(simulator)
         .sheet(isPresented: $showingWidgets) { JarvisWidgetLayoutGallery() }
@@ -351,27 +361,23 @@ struct JarvisComponentGallery: View {
                     .jarvisPadding(.horizontal, .large)
             }
         } else {
-            NavigationStack {
-                Group {
+            JarvisPageScaffold(
+                title: preview.title,
+                language: .en,
+                actions: { JarvisSheetCloseButton(title: "Close") { containerPreview = nil } },
+                headline: { EmptyView() },
+                hero: { EmptyView() },
+                sections: {
                     if preview == .list {
-                        JarvisList {
-                            JarvisRowButton(identifier: "gallery.container.list.open", action: { sectionActionCount += 1 }) {
-                                Label("Saved note", systemImage: "note.text")
-                            }
+                        JarvisRowButton(identifier: "gallery.container.list.open", action: { sectionActionCount += 1 }) {
+                            Label("Saved note", systemImage: "note.text")
                         }
                     } else {
-                        JarvisForm {
-                            JarvisSettingsSwitch(title: "Example setting", isOn: $gallerySetting)
-                        }
+                        JarvisSettingsSwitch(title: "Example setting", isOn: $gallerySetting)
                     }
-                }
-                .navigationTitle(preview.title)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        JarvisSheetCloseButton(title: "Close") { containerPreview = nil }
-                    }
-                }
-            }
+                },
+                container: pageContainer(for: preview)
+            )
         }
     }
 }

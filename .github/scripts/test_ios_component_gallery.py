@@ -17,7 +17,7 @@ VISIBLE_COMPONENTS = (
     "JarvisLabelledMenu", "JarvisPanelGrabber", "JarvisSettingsSwitch", "JarvisShutterButton",
     "JarvisSheetConfirmButton", "JarvisSheetCloseButton", "JarvisOrb", "JarvisOrbButton",
     "JarvisComposerIconButton", "JarvisComposerMenuButton", "JarvisWaveform",
-    "JarvisList", "JarvisForm", "JarvisScrollPageScaffold", "JarvisStateView",
+    "JarvisPageContainer", "JarvisStateView",
 )
 
 
@@ -42,6 +42,17 @@ class ComponentGalleryTests(unittest.TestCase):
         self.assertIn("--gallery-appearance=dark", source)
         self.assertIn("--gallery-reduce-transparency", source)
         self.assertIn("--gallery-accessibility-size", source)
+
+    def test_gallery_has_list_and_form_page_previews_for_appearance_audits(self):
+        gallery = GALLERY.read_text(encoding="utf-8")
+        workflow = (ROOT / ".github" / "workflows" / "watch-build.yml").read_text(encoding="utf-8")
+        for container in ("scroll", "list", "form"):
+            with self.subTest(container=container):
+                self.assertIn(f"--gallery-container={container}", gallery)
+        self.assertIn("preview == .scroll", gallery)
+        self.assertIn("preview == .list ? .list : .form", gallery)
+        self.assertIn("--gallery-container=list", workflow)
+        self.assertIn("--gallery-container=form", workflow)
 
 
 if __name__ == "__main__":

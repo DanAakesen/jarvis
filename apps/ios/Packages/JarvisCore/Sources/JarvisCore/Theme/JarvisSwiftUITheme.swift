@@ -368,9 +368,10 @@ private struct JarvisThemeMetricFrame: ViewModifier {
     }
 }
 
-public struct JarvisThemeRoundedRectangle: Shape {
+public struct JarvisThemeRoundedRectangle: InsettableShape {
     @Environment(\.jarvisTheme) private var theme
     private var radius: CGFloat
+    private var insetAmount: CGFloat = 0
     private let style: RoundedCornerStyle
 
     public init(cornerRadius: CGFloat, style: RoundedCornerStyle = .continuous) {
@@ -383,8 +384,16 @@ public struct JarvisThemeRoundedRectangle: Shape {
         set { radius = newValue }
     }
 
+    public func inset(by amount: CGFloat) -> some InsettableShape {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
     public func path(in rect: CGRect) -> Path {
-        RoundedRectangle(cornerRadius: radius * theme.radiusScale, style: style).path(in: rect)
+        RoundedRectangle(cornerRadius: radius * theme.radiusScale, style: style)
+            .inset(by: insetAmount)
+            .path(in: rect)
     }
 }
 
