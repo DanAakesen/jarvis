@@ -239,6 +239,8 @@ export interface MemorySettings {
   searchTopK: number;
   graphTextSimilarityThreshold: number;
   automaticCapture: boolean;
+  /** Omitted by previously installed clients. The server defaults this opt-in to false. */
+  captureHealthAndFinance?: boolean;
 }
 export const memorySettingsBounds: Readonly<{
   similarityThreshold: Readonly<{ minimum: 0; maximum: 1 }>;

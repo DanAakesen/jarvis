@@ -188,6 +188,7 @@ export const memorySettingsSchema = Object.freeze({
       type: 'number', ...memorySettingsBounds.graphTextSimilarityThreshold,
     }),
     automaticCapture: Object.freeze({ type: 'boolean' }),
+    captureHealthAndFinance: Object.freeze({ type: 'boolean' }),
   }),
 });
 export const homeLocationSettingsSchema = Object.freeze({

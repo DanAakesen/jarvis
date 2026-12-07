@@ -716,9 +716,7 @@ try {
       store: memoryStore,
       getEmbedder: getMemoryEmbedder,
       getEmbeddingModel: embeddingModel,
-      automaticCapture: async () => settingsStore
-        ? (await readSettings(settingsStore)).memory.automaticCapture
-        : false,
+      ...(settingsStore ? { captureSettings: async () => (await readSettings(settingsStore)).memory } : {}),
       ...(usageStore ? { usageStore } : {}),
     })
     : undefined;
@@ -1867,7 +1865,7 @@ try {
           onStage: stage => { reflectionStage = stage; },
           messages: { readAfter: readReflectionMessages },
           cursor: reflectionCursor,
-          automaticCapture: async () => (await readSettings(settingsStore)).memory.automaticCapture,
+          captureSettings: async () => (await readSettings(settingsStore)).memory,
           profile: {
             read: async () => (await readSettings(settingsStore)).aboutMe.text,
             write: async (content, sourceMessageIds, previousContent) => {

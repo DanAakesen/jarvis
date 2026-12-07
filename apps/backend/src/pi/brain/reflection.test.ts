@@ -45,7 +45,7 @@ describe('daily PI profile reflection', () => {
       });
     });
     const job = createProfileReflectionJob({
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       onStage: stage => stages.push(stage),
       messages: { async readAfter(after, limit) { return messages.filter(row => BigInt(row.id) > BigInt(after)).slice(0, limit); } },
       cursor,
@@ -74,7 +74,7 @@ describe('daily PI profile reflection', () => {
     const generate = vi.fn(async () => '{}');
     const cursor = createMemoryProfileReflectionCursorStore('4');
     const job = createProfileReflectionJob({
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return []; } }, cursor,
       profile: { async read() { return ''; }, async write() {} },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -90,7 +90,7 @@ describe('daily PI profile reflection', () => {
     const save = vi.fn(async () => { throw new Error('unexpected memory write'); });
     const embed = vi.fn(async () => [0]);
     const job = createProfileReflectionJob({
-      automaticCapture: async () => enabled,
+      captureSettings: async () => ({ automaticCapture: enabled }),
       messages: { readAfter: async () => messages },
       cursor: createMemoryProfileReflectionCursorStore('2'),
       profile: { read: async () => '', write: async () => {} },
@@ -128,7 +128,7 @@ describe('daily PI profile reflection', () => {
       });
     });
     const job = createProfileReflectionJob({
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return 'Dan builds Jarvis.'; }, async write() {} },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -149,6 +149,32 @@ describe('daily PI profile reflection', () => {
     expect(await cursor.read()).toBe('3');
   });
 
+  it('stores a consented, source-cited private fact only in the runtime store', async () => {
+    const fact = 'My medical exercise plan includes pool sessions on Tuesdays.';
+    const save = vi.fn(async () => ({ changed: true, created: true, memory: {} as never }));
+    const update = vi.fn(async () => ({ changed: true, content: 'unexpected' }));
+    const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true, captureHealthAndFinance: true }),
+      messages: { readAfter: async () => [{ id: '18', text: fact, at: new Date('2026-01-03T00:00:00Z') }] },
+      cursor: createMemoryProfileReflectionCursorStore('17'),
+      profile: { read: async () => '', write: async () => {} },
+      memory: { supportsVectorSearch: () => false, save }, embeddingModel: 'fixture',
+      vaultMap: {
+        readSources: async () => [{ path: 'Projects/Demo.md', blobSha: 'b', title: 'Demo', updatedAt: new Date() }],
+        readCurrent: async () => null, update, indexWritten: async () => {},
+      },
+      generate: async () => JSON.stringify({
+        memories: [{ category: 'exercise', key: 'pool', content: fact, sourceMessageId: '18' }], vaultMap: [0],
+      }),
+      now: () => new Date('2026-01-03T21:00:00Z'),
+    });
+    await expect(job.run(new AbortController().signal)).resolves.toMatchObject({ memoriesSaved: 1 });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ content: fact, source: { kind: 'conversation', messageId: '18' } }), expect.any(AbortSignal));
+    expect(update).toHaveBeenCalledOnce();
+    expect(update.mock.calls[0]?.[3]).toContain('Projects/Demo.md');
+    expect(update.mock.calls[0]?.[3]).not.toContain(fact);
+  });
+
   it('keeps reflection working when the SQL Vault inventory is unavailable', async () => {
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const update = vi.fn(async () => ({ changed: true, content: 'unexpected' }));
@@ -157,7 +183,7 @@ describe('daily PI profile reflection', () => {
       return JSON.stringify({ aboutMe: null, memories: [] });
     });
     const job = createProfileReflectionJob({
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return 'Dan builds Jarvis.'; }, async write() {} },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -179,7 +205,7 @@ describe('daily PI profile reflection', () => {
     const update = vi.fn(async () => ({ changed: true, content: 'unexpected' }));
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const job = createProfileReflectionJob({
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return profile; }, async write(content) { profile = content; } },
       memory: {
@@ -210,7 +236,7 @@ describe('daily PI profile reflection', () => {
     const write = vi.fn(async () => {});
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const job = createProfileReflectionJob({
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return ''; }, write },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -229,7 +255,7 @@ describe('daily PI profile reflection', () => {
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const write = vi.fn(async () => {});
     const job = createProfileReflectionJob({
-      automaticCapture: async () => true,
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return ''; }, write },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
