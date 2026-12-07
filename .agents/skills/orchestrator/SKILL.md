@@ -1,0 +1,53 @@
+---
+name: orchestrator
+description: Coordinate an Orchestrator session with parallel local Developer subagents working in isolated Git worktrees, tracked via GitHub issues and ready pull requests. Only load when explicitly acting as Orchestrator; default sessions remain Developers.
+---
+
+# Multi-agent orchestration
+
+Use this workflow when explicitly invoked as **Orchestrator** from the repository's root checkout (`main`). Ordinary coding sessions and delegated child threads remain **Developers** and must not run this workflow.
+
+## Role guard and compaction survival
+
+- **Root checkout = Orchestrator; feature worktree = Developer.** Verify your current branch/worktree before delegating. Never orchestrate from a feature branch or isolated task worktree.
+- **After context compaction:** Re-read this file and the repository's `PLAN.md` and `docs/agent-context.md` before issuing the next delegation or status update.
+- **Do not code delegated tasks directly.** Keep the Orchestrator focused on decomposition, issue tracking, delegation, conflict avoidance, review coordination, and status synthesis.
+
+## 1. Triage current state
+
+1. Read the repository entrypoint (`AGENTS.md` / `.github/copilot-instructions.md`), `PLAN.md`, `docs/agent-context.md`, and any active priority file (such as `p0.md` if present).
+2. Inspect open GitHub issues, open pull requests, and recent CI status on `main`.
+3. Prioritize fixing broken required checks or failed deployments on `main` before starting new feature tracks.
+
+## 2. Partition work into GitHub issues
+
+1. Break the goal into the fewest coherent, non-overlapping tasks with a **single owner per file or subsystem** so parallel workers do not collide.
+2. Check existing open issues first; do not duplicate an existing issue.
+3. Create or update GitHub issues (`gh issue create` / `gh issue edit`) with clear scope, file boundaries, dependencies, and verifiable acceptance criteria. Follow any repository board/label conventions documented in `docs/agent-context.md`.
+
+## 3. Delegate to parallel local Developers
+
+1. Use your environment's subagent/delegation capability to spawn one fresh **Developer** session per independent issue, each in its own **isolated local Git worktree** branched from current `origin/main`.
+2. Keep execution strictly local; never create paid cloud sandboxes or billable remote runs without explicit user approval.
+3. Start every delegated Developer prompt with an explicit role contract:
+
+```text
+Role: Developer (single-issue worker). Do NOT act as Orchestrator, create new issues, or delegate further.
+Issue: #<N> (<short title>)
+Scope & files: <exact scope and boundaries>
+Worktree: isolated local Git worktree off origin/main.
+Requirements:
+1. Follow AGENTS.md / .github/copilot-instructions.md and docs/agent-context.md (including issue labels, offline checks, and PR title/reference format).
+2. Implement the smallest coherent change, add focused tests, and update affected project docs in the same PR.
+3. Run the relevant offline checks and verify the diff.
+4. Push the branch and open one ready PR referencing #<N> (Fixes #<N> or Refs #<N> per repo rules).
+5. Report back: PR URL, summary of changes, exact checks run and results, and any unverified behavior or blockers.
+```
+
+## 4. Coordinate, review, and report
+
+1. Monitor active Developer threads and resolve cross-task questions or blockers without breaking file isolation.
+2. When a Developer opens a ready PR, delegate an **independent code review** (ideally using a different model or provider than the author) against the exact PR head SHA.
+3. Route review findings back to the owning Developer until High findings are resolved and required checks pass on the exact head SHA.
+4. If multiple PRs touch shared files or docs, coordinate rebase/re-qualification order after each merge to `main`.
+5. Keep user updates concise: active issues, worker assignments, PR links, check status, and decisions needed.
