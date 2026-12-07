@@ -41,6 +41,11 @@ const pool = new sql.ConnectionPool({ ...configuration, database });
 function migration(name: string, text: string): Migration {
   return { name, sql: text, checksum: createHash('sha256').update(text).digest('hex') };
 }
+async function cleanupSoulStyleMigrationFixture() {
+  await pool.request().batch(`DROP TABLE IF EXISTS dbo.soul_style_retirement_0128, dbo.profile_history;
+    DROP TABLE IF EXISTS dbo.task_events, dbo.tool_calls, dbo.tasks, dbo.projects, dbo.activity,
+      dbo.messages, dbo.jarvis_sessions, dbo.settings;`);
+}
 const first = migration('0001_fixture.sql', `CREATE TABLE dbo.migration_fixture (id int NOT NULL PRIMARY KEY, value nvarchar(32) NOT NULL);
   INSERT dbo.migration_fixture VALUES (1, N'original');`);
 
@@ -110,7 +115,7 @@ describe('real SQL Server migration contract', () => {
         { key: 'personality.tone', value: tone },
       ]);
     } finally {
-      await pool.request().batch('DROP TABLE IF EXISTS dbo.soul_style_retirement_0128, dbo.profile_history, dbo.settings;');
+      await cleanupSoulStyleMigrationFixture();
     }
   });
 
@@ -142,7 +147,7 @@ describe('real SQL Server migration contract', () => {
         `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'personality.custom_instructions';`,
       )).recordset[0]?.value).toBe(JSON.stringify('Keep this exact legacy text.'));
     } finally {
-      await pool.request().batch('DROP TABLE IF EXISTS dbo.soul_style_retirement_0128, dbo.profile_history, dbo.settings;');
+      await cleanupSoulStyleMigrationFixture();
     }
   });
 
