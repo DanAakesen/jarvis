@@ -23,6 +23,18 @@ PI can use `read_backend_logs` for retained, filtered backend events and `checks
 3. Run `npm ci` in the root to restore locked dependencies; this may fetch packages. For cache-only checks without install hooks, use `npm ci --offline --ignore-scripts --no-audit --no-fund`. Report missing dependencies rather than changing the lockfile.
 4. Do not copy `.env` files, shell history, signing files or credentials. Deploy uses the repository's `main` OIDC identity; Apple signing lives in the TestFlight workflow environment. Ask the owner for the appropriate production access.
 
+### Operational document cutover
+
+The one-time Vault-to-SQL import is an operator action. It reads the configured Vault GitHub App with Contents **read** permission and uses the backend SQL Managed Identity. Run it only inside the deployed backend container after old backend revisions have drained:
+
+1. Build the backend image that includes the cutover CLI and SQL migrations, then deploy it normally. Health readiness does not run or require the cutover.
+2. Before any cleanup, run `npm run cutover:operational-documents --workspace @jarvis/backend -- --verify` to inspect aggregate status. Run `--list-paths` only in a local non-production environment when privately reviewing the exact included and excluded source paths and Git blob SHAs. Do not copy path output into the repository, CI, or public logs.
+3. Review any ambiguous or owner-authored records in the private inventory before source cleanup. The importer accepts only paths already accepted by the Inbox and PI stores; it skips unrelated Vault files, including nested or malformed operational paths, `PI/Notes/Vault map.md`, and task inboxes under Work or Personal.
+4. Run `npm run cutover:operational-documents --workspace @jarvis/backend -- --apply`. The runner pins the complete `master` tree, validates each Git blob SHA, activates SQL atomically, and re-reads `master` and the SQL manifest. A concurrent or repeated same-manifest run is safe; a changed source or different manifest stops with an error.
+5. Run `--verify` again. It compares current operational source files with the persisted import manifest. After an explicitly reviewed legacy cleanup, deleted source paths are allowed; changed or newly added operational files are reported as conflicts and must not be deleted to force a match.
+
+The command writes only aggregate counts and hashes to stdout in production. It never writes to the Vault or stores source bodies in temporary files. Do not remove legacy source records until the private pre-removal audit is complete and SQL readback is verified.
+
 ### Offline checks
 
 Run from the repository root unless noted. These checks are declared in scripts or CI; no production authentication is needed.
