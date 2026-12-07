@@ -5,7 +5,7 @@ description: Implement or assess business logic, APIs, persistence, authenticati
 
 # Engineering
 
-Use this as the single detailed software workflow. Follow the mandatory engineering baseline in the project entrypoint. Work directly within the requested scope; no PR, extra agent, recurring audit, or fixed architecture is required. Read the sections that affect the change.
+Use this as the single detailed software workflow. Follow the mandatory engineering baseline in the project entrypoint. Work directly within the requested scope; no extra agent, recurring audit, or fixed architecture is required. Anything that lands on `main` goes through one ready PR with a green CI result on its exact head ([merge and release procedure](../../../docs/agent-context.md#merge-and-release-procedure)). Read the sections that affect the change.
 
 ## Trace and bound the change
 

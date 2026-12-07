@@ -15,7 +15,7 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 
 ## 1. Triage current state
 
-1. Read the repository entrypoint (`AGENTS.md` / `.github/copilot-instructions.md`), `PLAN.md`, `docs/agent-context.md`, and `p0.md`.
+1. Read `p0.md` first, then the repository entrypoint (`AGENTS.md` / `.github/copilot-instructions.md`), `PLAN.md` and `docs/agent-context.md`.
 2. Inspect open GitHub issues, open pull requests, and recent CI status on `main`.
 3. Prioritize fixing broken required checks or failed deployments on `main` before starting new feature tracks, as `docs/agent-context.md` (Start a task) describes. A queued Deploy is not a failure.
 
@@ -27,15 +27,17 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 
 ## 3. Delegate to parallel local Developers
 
-1. Use your environment's subagent/delegation capability to spawn one fresh **Developer** session per independent issue, each in its own **isolated local Git worktree** branched from current `origin/main`.
+1. Use your environment's subagent/delegation capability to spawn one fresh **Developer** session per independent issue, each in its own **isolated local Git worktree** branched from current `origin/main`. Create every worktree under one dedicated worktree root outside the root checkout, and never write a machine-specific absolute path into repository documents.
 2. Keep execution strictly local; never create paid cloud sandboxes or billable remote runs without explicit user approval.
-3. Start every delegated Developer prompt with an explicit role contract:
+3. Apply the `CopilotLocal` worker label to the issue when you delegate it; the Developer treats that label as its own claim, not as "taken". Do not apply `Copilot` by hand: it is the cloud agent's label, and [worker_label.py](../../../.github/scripts/worker_label.py) removes it unless an open Copilot PR links the issue, or the `Copilot` user is assigned and no Copilot PR for the issue was closed unmerged. Do not assign the `Copilot` user either: that starts a billed cloud session and needs the owner's explicit approval.
+4. Start every delegated Developer prompt with an explicit role contract:
 
 ```text
-Role: Developer (single-issue worker). Do NOT act as Orchestrator, create new issues, or delegate further.
+Role: Developer (single-issue worker). Do NOT act as Orchestrator, create new issues, delegate further, or merge. The Orchestrator merges your PR.
 Issue: #<N> (<short title>)
 Scope & files: <exact scope and boundaries>
-Worktree: isolated local Git worktree off origin/main.
+Worktree: isolated local Git worktree off origin/main, under the dedicated worktree root.
+Labels: the issue already carries the `CopilotLocal` worker label. That label is YOUR claim, not another worker's, so do not stop on it. Do not change labels or assignees.
 Requirements:
 1. Follow AGENTS.md / .github/copilot-instructions.md and docs/agent-context.md (including issue labels, offline checks, and PR title/reference format).
 2. Implement the smallest coherent change, add focused tests, and update affected project docs in the same PR.
@@ -47,7 +49,8 @@ Requirements:
 ## 4. Coordinate, review, and report
 
 1. Monitor active Developer threads and resolve cross-task questions or blockers without breaking file isolation.
-2. When a Developer opens a ready PR, delegate an **independent code review** (ideally using a different model or provider than the author) against the exact PR head SHA. The Reviewer is read-only: no edits, commits, merges or GitHub comments. It reports the head SHA reviewed, a verdict and findings by severity.
-3. Route review findings back to the owning Developer until review threads are resolved, High findings are fixed, Mediums are fixed or tracked, and **CI result** is green on the exact head SHA. `docs/agent-context.md` (Merge and release procedure) owns the merge gate.
-4. If multiple PRs touch shared files or docs, coordinate rebase/re-qualification order after each merge to `main`. Batch coordinated merges instead of repeatedly updating native PRs.
-5. Keep user updates concise: active issues, worker assignments, PR links, check status, and decisions needed.
+2. When a Developer opens a ready PR, delegate an **independent code review** (ideally using a different model or provider than the author) against the exact PR head SHA. Every PR gets this review. The Reviewer is read-only: no edits, commits, merges or GitHub comments. It reports the head SHA reviewed, a verdict and findings by severity.
+3. Route review findings back to the owning Developer until review threads are resolved, High findings are fixed, Mediums are fixed or tracked, and **CI result** is green on the exact head SHA. `docs/agent-context.md` (Merge and release procedure) owns the merge gate. Once it is met on the exact head SHA, you merge the PR. A Developer or Reviewer never merges.
+4. If multiple PRs touch shared files or docs, coordinate rebase/re-qualification order after each merge to `main`. Batch coordinated merges instead of repeatedly updating iOS PRs, whose macOS checks restart on each update.
+5. After a Developer's PR has merged to `main` (confirm with `gh pr view <N> --json state`), remove that Developer's worktree with `git worktree remove <path>` and its local branch with `git branch -D <branch>`. Leave the worktree and branch of any PR that has not merged.
+6. Keep user updates concise: active issues, worker assignments, PR links, check status, and decisions needed.

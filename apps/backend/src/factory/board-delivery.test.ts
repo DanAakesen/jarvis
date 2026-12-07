@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
-import { createGitHubFactoryBoardReader } from './board.js';
+import { isFactoryBoard } from '@jarvis/contracts';
+import { createFactoryBoard, createGitHubFactoryBoardReader } from './board.js';
 
 const head = 'a'.repeat(40);
 function response(value: unknown): Response {
@@ -86,4 +87,32 @@ it('does not claim a merged head when GraphQL evidence belongs to a different co
   expect(pull.rulesVerified).toBeUndefined();
   expect(pull.reviewDecision).toBeUndefined();
   expect(pull.inMergeQueue).toBeUndefined();
+});
+
+it('places every worker-claimed issue in In progress, including CopilotLocal, on a valid board', async () => {
+  const issue = (number: number, labels: string[]) => ({
+    number, html_url: `https://github.com/acme/app/issues/${number}`, title: `Issue ${number}`,
+    labels: labels.map((name) => ({ name })), state: 'open', updated_at: '2026-01-01T00:00:00Z',
+    closed_at: null, body: null,
+  });
+  const reader = createGitHubFactoryBoardReader(async (input) => {
+    const url = String(input);
+    if (url.includes('/issues?state=open')) return response([
+      issue(1, ['CopilotLocal']), issue(2, ['Codex']), issue(3, ['Copilot']), issue(4, []),
+    ]);
+    if (url.includes('/issues?state=closed') || url.includes('/pulls?state=open')) return response([]);
+    throw new Error(`Unexpected GitHub request: ${url}`);
+  });
+
+  const source = await reader.read('acme/app', 'token', '2025-12-01T00:00:00Z');
+  const board = createFactoryBoard('1', 'acme/app', source, [], [], Date.parse('2026-01-02T00:00:00Z'));
+
+  expect(isFactoryBoard(board)).toBe(true);
+  const column = (id: string) => board.columns.find((candidate) => candidate.id === id)!.cards
+    .map((card) => card.issue.number).sort();
+  expect(column('in_progress')).toEqual([1, 2, 3]);
+  expect(column('ready')).toEqual([4]);
+  const cards = board.columns.flatMap(({ cards: columnCards }) => columnCards);
+  expect(cards.find((card) => card.issue.number === 1)!.issue).toMatchObject({ worker: null, labels: ['CopilotLocal'] });
+  expect(cards.find((card) => card.issue.number === 3)!.issue.worker).toBe('Copilot');
 });

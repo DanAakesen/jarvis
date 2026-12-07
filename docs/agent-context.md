@@ -19,7 +19,7 @@ PI can use `read_backend_logs` for retained, filtered backend events and `checks
 ### Work from another machine
 
 1. Install Git and the GitHub CLI. Clone `https://github.com/DanAakesen/jarvis.git`, fetch `origin/main` and work in a local worktree. Sign in with your own GitHub account. Use collaborator access or push to your fork and target `DanAakesen/jarvis:main`. Offline checks need no Azure or Apple credentials.
-2. Install Node **22** (exact version in [`.nvmrc`](../.nvmrc)), npm **10** (exact version in [`package.json`](../package.json)), and Python **3.12** ([`.python-version`](../.python-version)). Check `node --version`, `npm --version`, and `python --version`; on Windows `py -3.12 --version` selects the right interpreter even if `python` points elsewhere.
+2. Install Node **22** (exact version in [`.nvmrc`](../.nvmrc)), npm **10** (exact version in [`package.json`](../package.json)), and Python **3.12** ([`.python-version`](../.python-version)). Check `node --version`, `npm --version`, and `python --version`; on Windows `py -3.12 --version` selects the right interpreter even if `python` points elsewhere. Install the .NET SDK **10** (exact version in the `pc-bridge` job of [backend-ci.yml](../.github/workflows/backend-ci.yml)) only to run the PC bridge checks; check it with `dotnet --version`.
 3. Run `npm ci` in the root to restore locked dependencies; this may fetch packages. For cache-only checks without install hooks, use `npm ci --offline --ignore-scripts --no-audit --no-fund`. Report missing dependencies rather than changing the lockfile.
 4. Do not copy `.env` files, shell history, signing files or credentials. Deploy uses the repository's `main` OIDC identity; Apple signing lives in the TestFlight workflow environment. Ask the owner for the appropriate production access.
 
@@ -51,6 +51,7 @@ Run from the repository root unless noted. These checks are declared in scripts 
 | SQL integration | `npm run test:database --workspace @jarvis/backend`, with the disposable SQL Server 2022 loopback fixture in [database-ci.yml](../.github/workflows/database-ci.yml). Set only its fixture variables. Never point the integration test runner at a real database. The normal backend test command excludes these tests. |
 | Python workflow scripts | Set `PYTHONPATH` to `.github/scripts`. On Windows PowerShell: `$env:PYTHONPATH = '.github\scripts'; py -3.12 -X utf8 -m unittest discover -s .github\scripts\tests`. On Bash: `PYTHONPATH=.github/scripts python -X utf8 -m unittest discover -s .github/scripts/tests`. The suites mock transport; running the scripts themselves may not be offline. |
 | Python components | CI calls [`python-ci.sh`](../.github/scripts/python-ci.sh) for Ruff, pytest and byte-compilation. It creates venvs and installs hash-pinned requirements. For an offline run, activate an already provisioned component venv, then run `python -m ruff check .`, `python -m pytest -q`, and `python -m compileall -q .` in `runner` or `agents/jarvis`. |
+| PC bridge (.NET) | With the .NET SDK 10 installed ([setup](#work-from-another-machine)), run `dotnet test pc-bridge/Jarvis.PcBridge.Core.Tests/Jarvis.PcBridge.Core.Tests.csproj --configuration Release` and `dotnet build pc-bridge/Jarvis.PcBridge/Jarvis.PcBridge.csproj --configuration Release`, as the `pc-bridge` job in [backend-ci.yml](../.github/workflows/backend-ci.yml) does on Ubuntu. The Windows-targeted app builds there through `EnableWindowsTargeting`. Restore fetches NuGet packages, so an offline run needs a warm package cache. |
 | Bicep | `az bicep build --file infra/main.bicep` and `az bicep lint --file infra/main.bicep` with the CLI/compiler already installed. No `az login` or resource call for the build/lint. |
 | JarvisCore | In `apps/ios/Packages/JarvisCore`, `swift build` and `swift test` under Swift 6.2. CI uses the `swift:6.2` Linux image for this portable package. Use a cached image or installed toolchain for an offline run. |
 | iPhone and Watch apps | The native SwiftUI targets need macOS and Xcode, not a Windows or Linux checkout. [Apple Watch build](../.github/workflows/watch-build.yml) generates the Xcode project with XcodeGen and builds the Watch simulator/device and iPhone simulator targets. Signed install and physical tests are separate. |
@@ -67,13 +68,13 @@ For a Notes change, run `swift test --filter 'JarvisNotesRedesignTests|JarvisCli
 
 ## Development workflow
 
-Run the iOS SwiftUI design ratchet and its seeded checks locally with `python3 .github/scripts/ios_design_guard.py` and `python3 .github/scripts/test_ios_design_guard.py`. The baseline is `.github/scripts/ios_design_guard_baseline.json`; shared controls and renderers own glass and button styles.
+Run the iOS SwiftUI design guard and its checks locally with `python3 .github/scripts/ios_design_guard.py`, `python3 .github/scripts/test_ios_design_guard.py` and `python3 .github/scripts/test_ios_component_gallery.py`; Linux iOS CI runs all three. The `RULES` table in the guard lists every rejected pattern. The baseline, `.github/scripts/ios_design_guard_baseline.json`, is empty, so any match in a screen file fails. A construct that must stay carries an inline `// design-guard: allow <rule> — <reason>` comment on its line; the reason is required. Shared controls and renderers own glass and button styles.
 
-Start from [.github/copilot-instructions.md](../.github/copilot-instructions.md), the source of truth (`AGENTS.md` only points to it), and read only the project context needed for the change. Use local worktrees. Bundle related work into fewer, larger issues and PRs; do not bundle unrelated changes or open placeholders. Keep a single owner per file or feature until handoff.
+Start from [.github/copilot-instructions.md](../.github/copilot-instructions.md), the source of truth (`AGENTS.md` only points to it), and read only the project context needed for the change. Use local worktrees. In an orchestrated flow each Developer works in a worktree under the one dedicated worktree root outside the root checkout, and the Orchestrator removes that worktree and its local branch once the PR has merged to `main` (see the [Orchestration requirements](../.github/copilot-instructions.md#orchestration-requirements)). Bundle related work into fewer, larger issues and PRs; do not bundle unrelated changes or open placeholders. Keep a single owner per file or feature until handoff.
 
 ### Start a task
 
-1. Locate the GitHub issue and read its dependencies, acceptance criteria and current PR. Claim it with the appropriate worker label (`Codex`, `Copilot`, `Dan` or `Jarvis` for the existing board automation). If another worker owns it, stop and coordinate. Do not assign Copilot unless the owner explicitly wants a cloud agent. Do not claim unrelated work or create an issue to duplicate an existing one.
+1. Locate the GitHub issue and read its dependencies, acceptance criteria and current PR. Claim it with your own worker label: `Codex`, `CopilotLocal` (a local GitHub Copilot session), `Dan` or `Jarvis`. If the issue already has a worker label that is not yours, stop and coordinate. In an orchestrated flow the Orchestrator applies `CopilotLocal` when it delegates the issue, and the Developer treats that label as its own claim, not as taken. `Copilot` means the GitHub-hosted cloud agent only. [worker_label.py](../.github/scripts/worker_label.py) adds and removes it to match Copilot's PRs and assignments, which strips a hand-set label, and [Factory's Copilot executor](../apps/backend/src/factory/issues.ts) sets it itself, so never set it by hand. Assigning the `Copilot` user starts a billed cloud session and needs the owner's explicit approval. Do not claim unrelated work or create an issue to duplicate an existing one.
 2. Check the [plan](../PLAN.md) and open PRs for overlapping work and claimed task IDs. Fix failed required checks on `main` or a failed Deploy before other work; a queued Deploy is not a failure. Start a local worktree on current `origin/main`.
 3. Trace the affected code and checks. Plan the smallest coherent change, include negative cases and a recovery path, and use offline fixtures. For a substantial design decision ask Astra if available and approved. Astra's `CopilotAndCodex.md` exists only on Dan's machine. Never commit it or require it on another machine.
 
@@ -99,8 +100,8 @@ A new `P##-##` row in a `PLAN.md` task table creates a GitHub issue if none matc
 
 | Column | What it means |
 | --- | --- |
-| In review | An open, ready PR whose body says `Fixes #N`, `Closes #N` or `Resolves #N`. `Refs #N` keeps acceptance open and does not create a board link. |
-| In progress | Worker label, or an open linked draft that is not parked for a decision. Draft support is not permission to open a placeholder. |
+| In review | An open, ready PR whose body says `Fixes #N`. Use `Fixes`: it is the one keyword that moves both the board card and the `PLAN.md` task row. The board also reads `Closes #N` and `Resolves #N`, but the plan sync ignores them. `Refs #N` keeps acceptance open and links neither. |
+| In progress | A worker label (`Codex`, `Copilot`, `CopilotLocal`, `Dan` or `Jarvis`), or an open linked draft that is not parked for a decision. Draft support is not permission to open a placeholder. |
 | Needs Dan | Unclaimed `needs-decision` issue. |
 | Backlog / Ready | An unclaimed, unlinked issue is Ready unless deferred or blocked by an open dependency. |
 | Done | Issue closed. A previously merged PR alone does not finish a reopened issue. |
@@ -112,9 +113,9 @@ The board workflow uses `PROJECT_TOKEN` from the `project-board` environment; it
 
 ## Merge and release procedure
 
-1. Require green **CI result** and any GitHub-required checks on the PR's **exact head**. `gh pr checks --required` can report none; this does not waive CI. Match the independent review to that SHA, including when it arrives as a review-bot comment. Resolve threads and High findings; fix or track Mediums. The author may then merge. Unqualified Deploy changes fail with `exact_qualification_missing`.
+1. Require green **CI result** and any GitHub-required checks on the PR's **exact head**. `gh pr checks --required` can report none; this does not waive CI. Every PR needs an independent review matched to that SHA, including when it arrives as a review-bot comment. Resolve threads and High findings; fix or track Mediums. Once this gate is met on the exact head, the PR may merge. In an orchestrated flow the Orchestrator merges; a Developer or Reviewer never does. A solo author may merge their own PR after the same gate. Unqualified Deploy changes fail with `exact_qualification_missing`.
 2. Bring the branch up to `origin/main` before qualifying it. Keep both sides of additive docs conflicts and take main's version for untouched content. Recheck the new head after any update. The merged tree must equal the tree tested in CI; see [CI receipts](../.github/scripts/pipeline_evidence.py) and [Deploy qualification](../.github/scripts/release_state.py).
-3. After each merge to `main`, refresh and requalify other affected PRs. Updating another open iOS PR triggers `synchronize` and restarts its macOS checks. The update, not the push to `main` on its own, is the trigger. Batch coordinated merges instead of repeatedly updating native PRs.
+3. After each merge to `main`, refresh and requalify other affected PRs. Updating another open iOS PR triggers `synchronize` and restarts its macOS checks. The update, not the push to `main` on its own, is the trigger. Batch coordinated merges instead of repeatedly updating iOS PRs.
 
 ### TestFlight build
 
@@ -149,7 +150,7 @@ For Voice changes, test event shapes seen in real logs using sanitised, syntheti
 - **Do not commit working material.** Per-build or per-task notes, handoffs, review write-ups, evidence JSON, screenshots, captures, prototypes and exported chats belong in the pull request body or CI artifacts. Design references may sit in `docs/ui/` only until implemented. When the feature ships, move the lasting rules into [the style guide](ui/style-guide.md) or [DESIGN.md](../DESIGN.md) and delete the images.
 - **Delete, do not archive.** Git history keeps removed files; `docs/archive/` holds only decision indexes.
 - **Template sync.** Keep the customised working agreement, its `AGENTS.md` pointer and the existing `.template-state.json` hashes.
-- **Fixed paths.** `docs/features.md`, `docs/github-app-manifest.json` and `docs/tool-conformance.md` are read by code, the Docker build or CI. Moving or editing them is a code change.
+- **Fixed paths.** Only `docs/features.md` enters the backend image and selects backend checks and Deploy. Backend tests read `docs/tool-conformance.md` and `docs/github-app-manifest.json`, but [the impact rules](../.github/scripts/pipeline_impact.py) select no job for either, so after editing one, run its test by hand with `npm test --workspace @jarvis/backend -- <test file>`: `src/pi/tool-conformance.test.ts` for the first (the whole file, as in [Offline checks](#offline-checks)) or `src/github/webhook.test.ts` for the second. Moving any of the three is a code change.
 - **Large files.** Do not commit files over 1 MB without a reason recorded in the pull request.
 
 ## Azure
@@ -204,3 +205,5 @@ Proactive X search requires a server-side `JARVIS_X_BEARER_TOKEN`, the X source 
 ## Windows app
 
 Run `npm ci`, `npm run setup:electron`, `npm test` and `npm run package:windows` inside `apps/windows`. See the [Windows run instructions](../apps/windows/README.md). Browser previews use fixtures. Native builds use the live owner API. Verify owner reads separately from edits and device acceptance.
+
+No workflow builds or tests the app. [The impact rules](../.github/scripts/pipeline_impact.py) do not special-case `apps/windows/`, so a non-Markdown change there selects every CI check and all Deploy parts, while a Markdown change selects no Deploy part (only the baseline Python check runs). Run the package's own commands yourself; CI does not cover them.

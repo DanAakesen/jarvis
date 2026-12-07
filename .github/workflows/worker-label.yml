@@ -1,7 +1,8 @@
 # Keeps the "Copilot" worker label on open task issues in step with Copilot's work.
-# A worker label (Codex, Copilot, Dan, Jarvis) means that worker has taken the task.
-# Codex, Dan and Jarvis set their own label; Copilot can't edit labels, so this
-# workflow sets its label. Rules: .github/scripts/worker_label.py. Part of P0-13.
+# A worker label (Codex, Copilot, CopilotLocal, Dan, Jarvis) means that worker has
+# taken the task. Codex, CopilotLocal, Dan and Jarvis set their own label, which this
+# workflow never touches; Copilot can't edit labels, so this workflow sets its label.
+# Rules: .github/scripts/worker_label.py. Part of P0-13.
 #
 # Every run recomputes all open issues from current state, so one shared queue
 # that replaces a waiting run is safe: the newest run is always correct. Event-by-

@@ -24,6 +24,8 @@ const boardColumns: readonly { id: FactoryBoardColumnId; label: string }[] = [
   { id: 'done', label: 'Done' },
 ];
 const workerLabels = ['Jarvis', 'Copilot', 'Codex', 'Dan'] as const;
+// `CopilotLocal` claims an issue like a worker label, but the board contract's `worker` field does not list it, so its cards keep `worker: null`.
+const claimLabels: readonly string[] = [...workerLabels, 'CopilotLocal'];
 const linkedIssuePattern = /\b(?:fixes|closes|resolves)\s+(?:#(\d+)|([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\b/giu;
 const decisionLabel = 'needs-decision';
 const deferredLabel = 'deferred';
@@ -917,7 +919,7 @@ export function desiredFactoryBoardStatus(
   const linked = linkedPullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
-  if (issue.labels.some((label) => workerLabels.includes(label as typeof workerLabels[number]))) return 'In progress';
+  if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
   if (linked.length > 0 && !labels.has(decisionLabel)) return 'In progress';
   if (labels.has(decisionLabel)) return 'Needs Dan';
   if (labels.has(deferredLabel) ||

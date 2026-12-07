@@ -2,7 +2,8 @@
 
 Copilot cloud agent can't edit labels, so this script sets its claim label from current
 GitHub state. Every run recomputes all open issues, so overlapping runs can't undo each
-other: the latest run is always correct.
+other: the latest run is always correct. It manages only "Copilot"; "CopilotLocal" is a
+worker's own claim for a local Copilot session and is never added or removed here.
 
 An open issue carries "Copilot" exactly when
   - an open Copilot PR links it (Fixes/Closes/Resolves #n), or
