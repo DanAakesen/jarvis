@@ -79,7 +79,7 @@ async function parseSettingsPatch(
       : { error: 'unsupported_preference' };
   }
   if (Object.keys(body).some((key) =>
-    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'categories', 'suggestionScope', 'newsFeeds', 'guidance', 'brainInstructions',
+    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
       'expectedRevision'].includes(key))) {
     return undefined;
   }
@@ -149,10 +149,6 @@ async function parseSettingsPatch(
         !body.brainInstructions.trim() || body.brainInstructions.length > maxBrainInstructionLength) return undefined;
     patch.brainInstructions = body.brainInstructions;
   }
-  if (Object.hasOwn(body, 'guidance')) {
-    if (typeof body.guidance !== 'string' || body.guidance.length > 1000) return undefined;
-    patch.guidance = body.guidance;
-  }
   return {
     patch,
     ...(typeof body.expectedRevision === 'string' ? { expectedRevision: body.expectedRevision } : {}),
@@ -168,7 +164,8 @@ function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings'
     categories: findingCategories.map((id) => ({ id, enabled: settings.categories[id] })),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
-    guidance: settings.guidance,
+    // Older iPhone builds require this key to decode settings. About me lives in /settings.
+    guidance: '',
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
     revision: proactiveSettingsRevision(settings),
     preferences: understoodProactivePreferences(settings),

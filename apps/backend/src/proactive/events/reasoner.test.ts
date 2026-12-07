@@ -42,7 +42,7 @@ describe('Foundry event reasoner', () => {
   } as unknown as ModelCatalogue);
   const endpoint = 'https://acct.services.ai.azure.com/api/projects/jarvis';
   const input = {
-    now: NOW, guidance: '', facts: [], feedback: [],
+    now: NOW, aboutMe: '', facts: [], feedback: [],
     events: [{ id: 'e1', source: 'github', kind: 'workflow_run.failure', dedupeKey: 'k', summary: 'Deploy failed', detail: {}, occurredAt: NOW, receivedAt: NOW, attempts: 1 }],
   } satisfies Parameters<ReturnType<typeof createFoundryEventReasoner>['reason']>[0];
   const answer = (content: unknown) => new Response(JSON.stringify({

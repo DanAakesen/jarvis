@@ -1026,7 +1026,7 @@ describe('real SQL Server migration contract', () => {
           observations: [],
         }, signal)).rejects.toMatchObject({ code: 'conflict' });
         await proactive.settings.patch({ brainInstructions: 'Check upcoming deadlines.' });
-        await proactive.settings.patch({ guidance: 'changed after the situation was read' });
+        await proactive.settings.patch({ suggestionScope: 'work' });
         expect((await proactive.settings.read()).brainInstructions).toBe('Check upcoming deadlines.');
         await expect(situations.commit({
           owner,

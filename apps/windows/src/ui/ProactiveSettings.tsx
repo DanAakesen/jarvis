@@ -7,7 +7,7 @@ type Switch = {id:string; enabled:boolean};
 type Preferences = {
   revision:string; paused:boolean; monthlyBudgetDkk:number; backgroundTurnsPerDay:number;
   sources:Switch[]; categories:Switch[]; suggestionScope:string; newsFeeds:string[];
-  guidance:string; brainInstructions:string;
+  brainInstructions:string;
 };
 type Status = {
   paused:boolean; quietNow:boolean; nextSlotAt:string|null;
@@ -23,7 +23,7 @@ let sample:Preferences={
   revision:"preview",paused:false,monthlyBudgetDkk:30,backgroundTurnsPerDay:backgroundTurnAllowance.defaultValue,
   sources:switches("todos calendar mail weather factory news travel x health nutrition notes memory location"),
   categories:switches("deadline clash travel todo prep news weather status suggestion"),
-  suggestionScope:"all",newsFeeds:[],guidance:"",brainInstructions:"Prioritize timely, actionable updates."
+  suggestionScope:"all",newsFeeds:[],brainInstructions:"Prioritize timely, actionable updates."
 };
 const preview=()=>sample;
 const previewStatus=()=>({paused:sample.paused,quietNow:false,nextSlotAt:null,budget:{estimatedSpendDkk:4.8,monthlyLimitDkk:sample.monthlyBudgetDkk}});

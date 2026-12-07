@@ -55,7 +55,6 @@ export function proactiveSettingsRevision(settings: ProactiveSettings): string {
     categories: findingCategories.map((id) => [id, settings.categories[id]]),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
-    guidance: settings.guidance,
     brainInstructions: settings.brainInstructions ?? defaultBrainInstructions,
   };
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');

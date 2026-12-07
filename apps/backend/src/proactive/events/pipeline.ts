@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { UsageStore } from '../../core/usage.js';
+import { hasCredentialMarker } from '../../core/memory-policy.js';
+import { readSettings, type SettingsStore } from '../../core/settings.js';
 import { canRunWithinBudget, effectiveProactiveBudget, estimateCost } from '../budget.js';
 import { automaticProactiveWorkAllowed } from '../policy.js';
 import type { ProactiveStore } from '../store.js';
@@ -36,6 +38,7 @@ export interface EventPipelineOptions {
   queue: EventQueueStore;
   outreach: OutreachStore;
   store: Pick<ProactiveStore, 'settings' | 'items' | 'spend'>;
+  settingsStore?: SettingsStore | undefined;
   reasoner: EventReasoner;
   contextSources: readonly ProactiveSource[];
   channels: readonly OutreachChannel[];
@@ -139,11 +142,16 @@ export function createEventPipeline(options: EventPipelineOptions) {
     if (settled.length) await queue.settle(settled, current);
     if (survivors.length === 0) return result('filtered', claimed.length, dropped);
 
-    const facts = await readContext(settings, signal);
+    const [facts, profile] = await Promise.all([
+      readContext(settings, signal),
+      options.settingsStore ? readSettings(options.settingsStore) : undefined,
+    ]);
+    const aboutMe = profile?.aboutMe.text ?? '';
+    const ownerContext = hasCredentialMarker(aboutMe) ? '' : aboutMe;
     let reviewedFingerprint: string | undefined;
     if (survivors.every((event) => event.source === 'timer')) {
-      const fingerprint = digest(JSON.stringify(facts
-        .filter(({ source }) => !volatileSourceIds.includes(source)).map(({ source, text }) => [source, text]).sort()));
+      const fingerprint = digest(JSON.stringify([ownerContext, facts
+        .filter(({ source }) => !volatileSourceIds.includes(source)).map(({ source, text }) => [source, text]).sort()]));
       if (fingerprint === lastTimerFingerprint) {
         await queue.settle(survivors.map(({ id }) => ({ id, outcome: 'rule: context_unchanged' })), now());
         return result('filtered', claimed.length, dropped + survivors.length);
@@ -168,7 +176,7 @@ export function createEventPipeline(options: EventPipelineOptions) {
     // Counted before the call, so a failing or crashing model call still uses up the daily allowance.
     await queue.startBatch(batchId, now(), survivors.length);
     const response = await reasoner.reason({
-      now: current, guidance: settings.guidance, events: survivors, facts, feedback,
+      now: current, aboutMe: ownerContext, events: survivors, facts, feedback,
     }, signal);
     if (response.usage) {
       const at = now();

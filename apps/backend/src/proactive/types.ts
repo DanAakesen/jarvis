@@ -86,7 +86,6 @@ export interface ProactiveSettings {
   categories: Record<FindingCategory, boolean>;
   suggestionScope: SuggestionScopePreference;
   newsFeeds: string[];
-  guidance: string;
   brainInstructions?: string;
 }
 
