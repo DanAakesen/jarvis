@@ -6,11 +6,11 @@ session using Windows encryption. The browser preview uses sample records and si
 
 ## Run
 
-Use Node 22.12 or newer within Node 22. Run commands **inside this folder**;
+Use Node 22.12 or newer within Node 22. Run commands **inside `apps/windows`**;
 the package and lockfile are independent from the root workspace.
 
 ```powershell
-cd C:\Repo\jarvis-windows\apps\windows
+cd apps\windows
 npm ci
 npm run setup:electron
 npm run build
@@ -25,8 +25,8 @@ For development, run `npm run dev` in one terminal and `npm run start:dev` in
 another. The same renderer is also reviewable at http://127.0.0.1:5178. That
 browser preview adds edge, motion and surface controls around the widget.
 
-Run `npm run package:windows` to build the portable x64 distribution under
-`release/Jarvis-win32-arm64/` on Snapdragon PCs and `release/Jarvis-win32-x64/` on x64 PCs. Packaging, private installation and installed-build checks use the native Windows architecture. Set `JARVIS_WINDOWS_ARCH` to select a different target. Keep the folder together and launch `Jarvis.exe`.
+Run `npm run package:windows` to build the portable distribution under
+`release/Jarvis-win32-arm64/` on Snapdragon PCs and `release/Jarvis-win32-x64/` on x64 PCs. Packaging, private installation and installed-build checks use the native Windows architecture. Set `JARVIS_WINDOWS_ARCH` (`x64` or `arm64`) to select a different target. Keep the folder together and launch `Jarvis.exe`.
 The portable and checkout builds share the same Windows profile. For the private
 signed installation, run `pwsh -File scripts/install-private.ps1` after packaging.
 The stable launcher verifies the local update signature, checks the archive hash
@@ -119,8 +119,7 @@ use the originating Windows tab. An explicitly shared tab supports reading, foll
 links and scrolling through the server Decision provider.
 Native dock placement is remembered in the app's local settings, with primary-monitor fallback if its previous monitor is missing. The display-mode preference is saved in renderer
 local storage; unavailable storage leaves the choice active for this session
-and shows a notice in the mode menu. No installer, auto-start or update service
-is added.
+and shows a notice in the mode menu.
 
 ```powershell
 npm test
@@ -128,13 +127,12 @@ npm run check:orb
 npm run build
 ```
 
+The Electron scripts in `scripts/` need a preview, a build or the backend source. The [parity inventory](desktop-parity.md#checks) lists each one with its setup.
+
 The orb uses unchanged copies of four existing web renderer modules, verified
 by `check:orb`. See [orb provenance](src/orb/README.md). Geometry tests include
 negative monitor coordinates and narrow work areas; physical multi-monitor and
 mixed-DPI drag behavior still require hands-on acceptance.
-
-See [design QA](design-qa.md) for observed browser/native results and limitations.
-
 
 The resting rim and attachment form one continuous surface. The translucent row
 matches the orb rim's full height and places it in the center, with two options
@@ -151,7 +149,7 @@ until Send samples one frame for the current turn. **Stop sharing** releases
 the stream. Windows can display its capture indicator during a preview.
 Use renderer screenshots and simulated devices for automated checks.
 
-The attachment retracts once the row expands, leaving a closed floating frame. Thin orange border fronts travel from both sides of the orb and meet opposite the header (at the top for bottom docking), then fade completely. Opening or changing views replays this finite cue; reduced motion skips it. The selected option uses label weight without a filled tile. Collapsing in Orb only mode restores the resting attachment; Mini bar retains its floating header at the dock.
+The attachment retracts once the row expands, leaving a closed floating frame. Thin orange border fronts travel from both sides of the orb and meet opposite the header (at the top for bottom docking), then fade completely. Opening or changing views replays this finite cue; reduced motion draws the fronts at once instead of travelling. The selected option uses label weight without a filled tile. Collapsing in Orb only mode restores the resting attachment; Mini bar retains its floating header at the dock.
 
 Resize an expanded view by dragging its free edges or corners. The docked side stays anchored; top/bottom docks grow symmetrically around the orb. A focused resize edge also accepts arrow keys (Shift for larger steps), and Escape cancels a pointer resize. The app remembers the expanded size locally, retaining drafts and conversation when resized or collapsed. Resting Orb/Mini sizes are unchanged.
 

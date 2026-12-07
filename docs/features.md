@@ -10,42 +10,17 @@ Ask Jarvis to show Foundry agents, read a version, prepare new instructions or s
 
 ## Jarvis Inbox
 
-Capture a loose end in Chat or Voice and find it in **Proactive → Inbox** on iPhone, the desktop app and web. All three read the same Azure SQL records. **Work** and **Personal** filter explicitly classified items. **All** also includes older items without a scope. Obsidian’s Work and Personal task lists continue to hold your dated tasks.
+Capture a loose end in Chat or Voice and find it in **Proactive → Inbox** on iPhone, the desktop app and web. All three read the same Azure SQL records once the one-time [SQL cutover](agent-context.md#operational-document-cutover) is activated; until then Inbox reads and writes are refused. **Work** and **Personal** filter explicitly classified items. **All** also includes older items without a scope. Obsidian’s Work and Personal task lists continue to hold your dated tasks.
 
-## Watch startup connection feedback — 9 November 2026
+## Home brief
 
-The Watch startup fix keeps transient activation/idle reachability changes quiet and history refresh failures inline. Real interrupted chat/voice actions retain feedback and draft recovery. Implementation is separate from deployment/device acceptance; primary owns delivery.
-
-## Home brief and daily activity implementation — 9 November 2026
-
-Home brief instructions and max visible lines are available from a single native/web Instructions destination, with existing chat/voice settings tools. Home and Health share all-day active kcal and exercise minutes for Today/7d/14d/30d; workout count remains separate. Qualification and device limitations are tracked in PR #1689.
-
-## Notification conversation continuity — 9 November 2026
-
-Implemented on the secondary branch, with CI tracked in PR #1686: proactive pushes open
-normal Chat with the finding/evidence behind the scenes for typed, dictated and voice
-follow-ups. No duplicate message or visual chat change. Durable owner selection and
-duplicate-tap reuse are included. Primary integration and physical-device/model
-acceptance remain.
-
-## Main chat managed harness (#1350; 29 October 2026)
-
-**In progress:** baseline investigation and fixed failure diagnostics.
-**Planned:** switchable managed main-chat path, identical automated comparisons
-and the approved separate runtime-test conversation through the existing chat
-menu. Manual comparison questions and evidence limits are in the
-[migration notes](pi/cutover.md). No live parity, UI delivery or
-production cutover is claimed.
+Set the Home brief instruction (up to 2,000 characters) and the maximum number of visible lines (1 to 6) in the Instructions settings on iPhone and web, or ask Jarvis in Chat or Voice to change them. The instruction guides only the Home brief and does not change Chat, Voice, identity or permissions.
 
 # Features
 
 The complete list of what Jarvis does or will do, for UI design and planning. Each row names where Dan uses the feature and how far it has got. Requirements live in [PRODUCT.md](../PRODUCT.md) and tasks in [PLAN.md](../PLAN.md); this file is the index.
 
-**Keep it current:** every task PR that adds, changes, removes or verifies a feature updates its row here (see [Finish a task](agent-context.md#finish-a-task)). New planned tasks add their rows as Planned.
-
-## Review follow-up (#1343; 28 October 2026)
-
-Issue-label pickup retains a durable delivery ID and conversation origin. Completion messages and receipts commit atomically. Gmail receipts distinguish approval/cancellation/uncertainty, oversized startup has a Now alert, and Settings approvals show proposed values. Mobile Settings keeps the heading and explicit Save at the top; desktop keeps footer Save. These changes are local draft implementation, not deployed acceptance.
+**Keep it current:** every task PR that adds, changes, removes or verifies a feature updates its row here (see [Finish a task](agent-context.md#finish-a-task)).
 
 ## Legend
 
@@ -55,7 +30,7 @@ Issue-label pickup retains a durable delivery ID and conversation origin. Comple
 | **Built, not verified live** | Implementation exists, but the complete feature lacks production confirmation; this includes rows described as built/implemented offline or with live sub-capabilities still unverified |
 | **Offline only** | No user-visible capability is available in production because a required configuration or surface is absent |
 | **In progress** | A task is being implemented |
-| **Planned** | A task exists in PLAN.md; not started or waiting for a decision |
+| **Planned** | Tracked in a GitHub issue listed in PLAN.md; not started or waiting for a decision |
 | **Gap** | Described in the docs but missing in the code; a task is linked |
 | **Not planned** | Cancelled or out of scope; kept in the index so the decision stays visible |
 
@@ -67,35 +42,15 @@ Issue-label pickup retains a durable delivery ID and conversation origin. Comple
 | **Phone** | Away from the browser: call Jarvis's Teams resource account or phone |
 | **Background** | Runs without Dan; shows only its effects |
 
-Status as of 14 October 2026.
-`Verified live` records the date of coordinator-confirmed production acceptance; blank means no live confirmation is recorded.
-Counts cover the 137 feature rows in the seven-column tables below; partial verification does not make the complete feature Live. Live: 11 · Built, not verified live: 122 · Offline only: 1 · Planned: 2 · In progress: 1
-
-## Mobile composer focus hotfix (16 October 2026)
-
-P11-06 / #860 suspends saved desktop placement during phone layout and
-uses the existing viewport dock for both chat halves. Drafts and desktop
-preferences are retained. Focused checks, web lint/types/build and controlled
-rendered phone/desktop cases pass. #863 passed exact-head full CI/CodeQL and
-shipped as `6192574e` through successful normal web Deploy `38953446877`.
-The public JavaScript entry matches that build. Physical-phone acceptance
-remains open on #860; existing complete-feature rows below are not upgraded by
-this bounded correction.
-
-## Deadline notification correction (#1335; 27 October 2026)
-
-Deadline pushes use bounded task names and due times for single and bundled
-alerts. This corrects the existing detail path without changing deduplication,
-delivery policy or iOS preview behavior. Built with passing synthetic pipeline
-and privacy tests; production and physical-phone acceptance remain unverified.
+`Verified live` records the date of coordinator-confirmed production acceptance; blank means no live confirmation is recorded. Partial verification does not make the complete feature Live.
 
 ## Jarvis: conversation and voice
 
 | Feature | What Dan can do | Surface | Where | Status | Verified live | Tasks |
+| --- | --- | --- | --- | --- | --- | --- |
 | First-person identity and own-code awareness | Talk with Jarvis as a first-person assistant; when discussing `DanAakesen/jarvis`, Jarvis recognizes its code, PRs, issues, deployments and Factory tasks as his own implementation | Voice/chat | Chat and realtime voice prompts | Built offline; production wording acceptance pending |  | P9-86 |
 | Read workspace windows | Ask Jarvis to read a chart, timeline, list/table or HTML report by window title/focus; bounded untrusted text prefers page content and falls back to owner-scoped generated views | Voice/chat | Workspace | Built backend/contracts offline; page content reporting depends on #640; live acceptance unverified | | P9-52 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Sign-in | Sign in with his Microsoft account; everyone else is refused | Screen | All pages | Live; first production sign-in is recorded in `docs/decisions.md` (L63) | 2026-10-06 | P0-08, P0-09 |
+| Sign-in | Sign in with his Microsoft account; everyone else is refused | Screen | All pages | Live; first production sign-in is recorded as learning L63 in the [October decision archive](archive/decisions-index-2026-10.md) | 2026-10-06 | P0-08, P0-09 |
 | Chat | Open at the latest messages with typing focus; Enter/Send adds each follow-up to the active chat in order. PI handles each after the current response on the same conversation, keeps completed replies and tool results, and runs tools against the owner message that requested them; Ctrl+Enter adds to the removable FIFO queue, whose bubbles show Queued and captured language with an accessible count; queued turns advance after success or error; failed-turn feedback and next drafts survive; thinking precedes open-surface Markdown streaming; history refresh dedupes saved messages by ID. Send, language and voice entry remain available during replies; starting voice leaves the chat reply streaming into history. Queue drafts and terminal warnings now survive reload in backend/account-scoped tab storage; restored queued requests wait for explicit Send queued messages (#1343, synthetic regression evidence; live/device acceptance pending). Backend uses owner-scoped hosted-agent session affinity with a single no-affinity rejection fallback and content-free session/phase latency events; verified history is reloaded on every invocation. | Screen | Main page | Live; chat/composer refinements deployed and verified on 13 October (#787); P9-84 latency improvement still awaits post-deploy verification | 2026-10-13 | P4-03, P4-06, P4-09, P8-05, P8-21, P8-24, P8-25, P8-26, P8-35, P9-84 |
 | Conversation search | Search saved messages by keywords and UTC date range, optionally narrowed to chat, voice or phone; receive message IDs and concise excerpts as evidence | Voice/chat | Authenticated `/conversation/search` and `conversation_search` tool | Built offline; production SQL full-text availability unverified |  | P9-24 |
 | Conversation attachments | Upload a screenshot or supported document, attach up to five files to a chat turn, and ask Jarvis questions; image descriptions and bounded document text are available through untrusted context and read tools | Voice/chat | Owner-only `/conversation/attachments` routes and `attachment_list`/`attachment_read` tools | Built offline; live Foundry and Blob acceptance unverified |  | P9-66 |
@@ -129,8 +84,8 @@ and privacy tests; production and physical-phone acceptance remain unverified.
 | Vault Notes API | Give the signed-in owner full safe-Markdown access across the vault root and all directories, with bounded listing/search, first-folder and exact-directory filters, cached directory tree, reads, creates and SHA-guarded edits | Backend API | Owner-only `GET /notes`, `GET /notes/tree`, `GET /notes/note`, `POST /notes`, `PUT /notes/note`, knowledge graph/search | Implemented and tested offline; all dot-prefixed write paths remain excluded; live vault access remains unverified |  | P9-49, P9-80 |
 | Notes editor | Keep the graph as default; centred-search plus opens an immediately writable draft; choose root/arbitrary vault folders or add a child destination inline; see inventory freshness and explicitly Save with revision/conflict safeguards | Web; rail/mobile Notes | `/notes`; legacy `/knowledge` redirect; Notes API and `/notes/tree` | Live; refinements deployed and verified on 13 October (#787); real-vault/device review remains separate | 2026-10-13 | P9-77 |
 | Continuous screen/camera watching | Independently share screen/camera and ask “tell me when…”; Jarvis comments only on useful observations, dedupes repeats, and stops at the shared USD 1/day budget | Both | Main conversation; backend `/vision/watch` and watch tools | Backend and web Watch/Stop watching in the More menu built and tested offline with fixtures; live model/delivery and real-device acceptance pending |  | P7-38 (#440), P9-21 (#515) |
-| Long-term memory | Recall relevant stated preferences, project facts, decisions and unfinished tasks with Dan's source; inspect, correct or forget them | Voice/chat | — | Built, not verified live; P7-13's SQL capture is superseded by P7-40's GitHub vault, whose live App access remains pending (`PLAN.md` P7-13, P7-40) |  | P7-13 |
-| Live voice test | Dan's verdict on Danish and English voice | Voice/chat | — | Live; Dan's live test and resulting voice correction are recorded in `docs/decisions.md` (L103) | 2026-10-06 | P5-07 |
+| Long-term memory | Recall relevant stated preferences, project facts, decisions and unfinished tasks with Dan's source; inspect, correct or forget them | Voice/chat | — | Built, not verified live; durable memories are stored in Azure SQL, separate from Dan's GitHub Vault notes (see [Memory vs Vault Knowledge](../PRODUCT.md#memory-vs-vault-knowledge)) |  | P7-13 |
+| Live voice test | Dan's verdict on Danish and English voice | Voice/chat | — | Live; Dan's live test and resulting voice correction are recorded as learning L103 in the [October decision archive](archive/decisions-index-2026-10.md) | 2026-10-06 | P5-07 |
 | Reflex layer | Jev classifies stable voice clauses early with a per-turn ledger; only complete, high-confidence reversible actions execute on partials, and contradictions are undone where supported. Calibrated Choice confidence gates actions at 0.9; typed provider failures are logged without keys or transcripts. | Voice/chat | Main page | Built offline; live verification pending |  | P7-04, P7-20, P5-12 |
 
 ## Main page overview
@@ -198,7 +153,7 @@ and privacy tests; production and physical-phone acceptance remain unverified.
 | Jarvis model per session | Model and reasoning for new Jarvis sessions | Both | Settings; by voice with P7-11 | Built |  | P4-07 |
 | Model catalogue, per-role settings and deployments | List live Foundry deployments; configure model/reasoning effort for chat, vision, image prompts, research, voice, transcription, embeddings, Codex and Copilot; request confirmed deployment creation or deletion by Dan through Now or `manage_model_deployment` in chat/voice. Deletion is refused while a role uses the deployment. | Backend API and chat/voice | `/models`, `/models/deployments`; `manage_model_deployment`; Settings API and model-backed jobs | Built, not verified live; ARM catalogue was verified live, but model selection and deployment operations remain unverified | 2026-10-08 | P9-01, P9-02, P9-04, P9-07 |
 | Embedding model changes | Select `text-embedding-3-small` or `text-embedding-3-large`; re-embed mismatched memory and vault vectors with background progress | Backend API + background | Settings API; memory and vault indexes | Built, not verified live; embeddings were verified live, but model-switch re-embedding remains unverified | 2026-10-08 | P9-03 |
-| Personality preferences | Choose a tone and response style, and add bounded instructions for new chat and voice sessions | Both | Settings, chat and voice | Built offline; live Azure behavior unverified |  | P7-16, P8-19 |
+| Personality preferences | Edit the Soul (Jarvis's single character field, up to 3,000 characters), choose a response length, and add bounded Present, Away and On the move instructions; the retired Tone and Style settings no longer exist. History restores an earlier Soul or About me | Both | iPhone Settings → Instructions; web Settings → Instructions (“Jarvis's Soul”); Windows Settings; Chat and Voice settings tools | Built offline; live Azure behavior unverified |  | P7-16, P8-19 |
 | Credentials status | See credential expiry and renewal status (never values) | Screen | Settings | Built |  | P2-08 |
 | System status | Inspect reported database, Foundry, vault, GitHub App, Google and runner checks, PC connection/pause state, backend image commit, historical last error and retained smoke results; see check times, stale evidence, safe details and explicit failure/retry | Both | `/status`; rail/phone/voice/chat navigation; authenticated `GET /status`. Refresh never invokes `/status/smoke` | Built, not verified live; #799 UI has local tests and desktop/320px synthetic browser acceptance; release and authenticated acceptance pending. Smoke has no deployment/commit association and cannot certify the latest release |  | P9-20, P9-39, P9-101 |
 | Self-diagnosis | Ask “what's broken?” or “are you healthy?” for component status, fixed failure reasons, evidence timestamps and available recovery actions; missing or stale checks remain unknown | Voice/chat | `get_system_health`; cached probes only, no automatic repairs | Built and tested offline; live acceptance pending |  | P9-62 |
@@ -236,7 +191,7 @@ and privacy tests; production and physical-phone acceptance remain unverified.
 
 | Feature | What Dan can do | Surface | Where | Status | Verified live | Tasks |
 | --- | --- | --- | --- | --- | --- | --- |
-| Complete Jarvis front end | One designed UI for all features above | Screen | All pages | Planned |  | P8-01, P8-04–P8-13 |
+| Complete Jarvis front end | One designed UI for all features above | Screen | All pages | Built offline; the rows below carry each area's live status |  | P8-01, P8-04–P8-13 |
 | Shared app shell and area navigation | Navigate areas from the rail/sidebar; show Jarvis once on home and the area/page on deeper routes; open Settings from the top-right; toggle the camera with an accessible on/off state | Screen | All pages | Built |  | P8-04, P7-08, P8-22 |
 | Conversation opening and voice entry | See the conversation on arrival, type from the bottom-centred composer, and explicitly start voice from the small orb; separately enable the microphone, and restore the draft and typing focus on exit | Both | Main page | Built (offline/browser fixtures) |  | P8-05 |
 | Workspace composition | Arrange temporary tiles or layers; drag titles, resize edges, or use Move/Resize arrow keys from the per-window overflow; reflow on narrow screens with reduced-motion-safe lifecycle feedback | Screen | Main workspace | Built (client; generated/agent-delivered views remain separate) |  | P8-06, P8-07, P8-21, P8-22 |
@@ -248,7 +203,7 @@ and privacy tests; production and physical-phone acceptance remain unverified.
 | Phone workspace | Show one foreground view, switch by swipe, named/keyboard controls or client request, and dock active voice below content; return the orb to the main space with no content | Phone | Jarvis on phone; compact typing top bar and composer | Built offline; real components verified with labelled fixtures, authenticated agent delivery remains P8-15 and physical-phone acceptance unverified |  | P8-11, P8-23 |
 | Manual voice-end affordance | Use the selected manual end control and Escape-key behavior without changing natural spoken ending | Both | Voice workspace | Implemented in P8-10 per the P8-12 decision; P8-23 groups End voice with the orb actions |  | P8-10, P8-12, P8-23 |
 | Cross-device drafts and Notes preferences | Continue an unsent Chat text draft; synchronise ordered note and task pins, recent note opens and sorting. | API, iPhone, CarPlay (Notes) | Conversation and Notes | Local contract and SQL tests. Physical cross-device acceptance pending. |  |  |
-| Shared iPhone and Windows Appearance profile | Read the saved and effective profile, including orb presets, two accents, shared material, card colours and motion. Save individual fields from either client. | API, iPhone | Owner Settings | Local implementation. Windows UI integration and two-device acceptance pending. |  |  |
+| Shared iPhone and Windows Appearance profile | Read the saved and effective profile, including orb presets, two accents, shared material, card colours and motion. Save individual fields from either client. | API, iPhone, Windows | Owner Settings | Local implementation, including the Windows Appearance editor. Two-device acceptance pending. |  |  |
 | Theme controls and client persistence | Choose and persist light/dark/system appearance across visits; system follows the OS, semantic theme variables update across the app, and the same Jarvis room is re-lit without remounting. Approved theme tokens remain on the existing P8-17/P8-18 allowlist. | Screen | Shared shell, Settings and Jarvis stage | Built offline; local Chromium confirms same-canvas OS updates; live settings remain unverified |  | P8-13, P8-32 |
 | Shared visual and motion system | Use Concept B's living aurora in dark mode and Concept C's daylight surfaces in light mode; see readable, responsive feedback tied only to real chat/voice state and playback audio | Screen/voice | Current shell, conversation, tasks, projects, settings and usage | Built offline; live auth/settings/voice remain unverified |  | P8-20 |
 | Conversation and workspace concept polish | Start from a calm greeting and compact floating composer; read divider-free messages, live caret and quiet metadata; operate translucent windows and Now cards with purposeful, reduced-motion-safe feedback | Screen | Main page and client workspace | Built offline; local screenshot fixtures, not live agent delivery |  | P8-21 |
@@ -258,34 +213,34 @@ and privacy tests; production and physical-phone acceptance remain unverified.
 | Generated data views | Inspect accessible information in temporary, typed views using registered renderers | Screen | Now feed and temporary workspace | Built offline; live data/tool acceptance unverified |  | P8-14, P8-06, P8-15 |
 | Runtime activity | See actual listening, thinking, tool-call start/outcome, speaking, interruption, reconnect and failure states; keep activity transient and free of conversation/tool data | Both | Main page and voice workspace | Backend SSE names and payloads now use shared typed contracts; UI parser migration remains a separate session. Live Entra/Foundry and physical voice remain unverified |  | P8-16, P8-20, P9-18 |
 | Persisted UI preferences and themes | Change light/dark/system appearance, approved theme tokens, and whether windows minimise when voice starts (off by default) | Screen | Settings and shell | Theme and voice-window preferences persist through P8-17; generated views remain transient |  | P8-10, P8-13, P8-17 |
-| Generated-view and theme capabilities | Use the initial safe renderer/action and adjustable theme-token allowlists | — | UI planning | Planned; implementation remains with P8-14/P8-15/P8-17 |  | P8-18 |
+| Generated-view and theme capabilities | Generated views are limited to 13 renderers (`table`, `list`, `detail`, `text`, `timeline`, `chart`, `task-card`, `status`, `image`, `html-app`, `knowledge-graph`, `code`, `map`) and four action types (`open-route`, `open-link`, `call-tool`, `window`). The settings contract validates the appearance theme, motion and density options, and sandboxed HTML apps receive the host's light or dark scheme and six named colour tokens | Screen | Shared contracts (`generatedViewRenderers`, `generatedViewActionTypes`) and Settings | Built offline; live agent delivery unverified |  | P8-18 |
 
 ### Enabling-logic coverage
 
-This coverage is for backend-enabling requirements in [ui.md](../ui.md); shell composition and client-only interactions belong to the companion P8-02 breakdown. P8-02 allocated P8-04 through P8-13 to frontend tasks in PR #233. P8-10 is implemented on the client without waiting for future contracts; P8-14/15/16 now provide the data, commands, and activity consumed by the related views. P8-11's phone workspace is complete offline, and P8-13 consumes P8-17's preference path.
+This coverage is for backend-enabling requirements of the Jarvis UI; shell composition and client-only interactions belong to the companion P8-02 breakdown. P8-02 allocated P8-04 through P8-13 to frontend tasks in PR #233. P8-10 is implemented on the client without waiting for future contracts; P8-14/15/16 now provide the data, commands, and activity consumed by the related views. P8-11's phone workspace is complete offline, and P8-13 consumes P8-17's preference path.
 
 | Confirmed UI requirement in scope | Existing capability or issue | Coverage and owner |
 | --- | --- | --- |
 | Agent-callable view operations, layout changes and contextual-panel open/close | P4-02 (#49) supplies the authenticated tool registry and dispatch; P4-05 (#52) supplies honest confirmations; P4-10 (#219) registers Factory tools over existing services. | **Implemented offline: P8-15.** One validated, session-scoped tool delivers commands over the authenticated Now event stream and waits for client acknowledgement; bounded pending work, command IDs, timeout and cancellation handling preserve honest outcomes. The browser owns geometry and presentation. |
 | Typed visual views over accessible data, including safe renderer capabilities and bounded detail | P1-03 (#17), P1-04 (#18), P1-13 (#136), P2-12 (#38), P3-07 (#45) and P6-03 (#64) provide bounded project, task, activity, usage, release and archived-event data; P4-10 (#219) exposes selected Factory data to Jarvis. | **Implemented offline: P8-14/P8-06.** Shared versioned schemas validate and bound view data; fixed React renderers display typed payloads in temporary workspace windows and the contextual panel. The separately approved `html-app` artifact renderer runs research reports and HTML apps only in a sandboxed iframe (web renderer added 8 October); it is not part of ordinary generated-view payloads. Live acceptance remains unverified. |
 | Listening, thinking, tool-call and speaking activity reflects actual runtime state | P5-03 (#57) and P5-04 (#58) provide the English/voice relay; chat streams user/delta/done/error; P4-05 records ok/refused/error tool outcomes. P7-12 announcements use the same observed voice output path. | **Implemented offline: P8-16/P8-20.** The backend publishes typed ephemeral events on authenticated `/now/events`; chat tools publish their recorded outcome, voice uses observed relay events, and shared speaking activity includes P7-12 announcements without duplicating them. The client shows actual activity in the orb/top bar and shimmers only the window Jarvis updates. Payloads exclude transcript text, tool arguments/results and secrets; live delivery remains unverified. |
-| Voice/typing transitions preserve the active workspace; window create/close/minimise/restore/focus/move/resize and layout remain transient | `ui.md` confirms these workspace lifecycle rules. No backend view store or state-persistence task exists or is needed; P4-03/P5-06 retain conversation history/transcripts independently. | **Client behavior: P8-10/P8-11.** P8-15 carries agent-directed commands only. Ending voice or closing a view must not delete saved conversation or source data. |
+| Voice/typing transitions preserve the active workspace; window create/close/minimise/restore/focus/move/resize and layout remain transient | No backend view store or state-persistence task exists or is needed; P4-03/P5-06 retain conversation history/transcripts independently. | **Client behavior: P8-10/P8-11.** P8-15 carries agent-directed commands only. Ending voice or closing a view must not delete saved conversation or source data. |
 | Generated views are unsaved while theme preferences persist and can change dynamically | P1-11 (#25) provides the existing persistent, validated settings store and API, but its schema has no UI theme or voice-window preference. | **Gap: P8-17.** Extend the existing settings/tool path for confirmed preferences; the frontend applies updates dynamically under P8-13. Do not persist generated views. |
-| Data available through Jarvis is inspectable without duplicating integrations | Existing issues own feature data and integrations: P3-08 (#46) releases; P7-05/06/07 (#203–205) screen share and PC capability; P7-08 (#206) camera; P7-09/10 (#207–208) calendar/mail and notes. Banking and Fitness/Health details are deferred. | **Covered by those features plus P8-14's bounded data contract.** No new PC vendor issue; no Banking or Fitness/Health integration work is authorized here. |
+| Data available through Jarvis is inspectable without duplicating integrations | Existing issues own feature data and integrations: P3-08 (#46) releases; P7-05/06/07 (#203–205) screen share and PC capability; P7-08 (#206) camera; P7-09/10 (#207–208) calendar/mail and notes. Banking is deferred until Dan sets the approval rules; Health is built (see [Daily](#daily-p12)). | **Covered by those features plus P8-14's bounded data contract.** No new PC vendor issue; no Banking integration work is authorized here. |
 
 #### Deferred decisions (needs-decision)
 
-- P8-18 records the initial generated-view renderer/action and theme-token allowlists in `ui.md`; P8-14, P8-15, and P8-17 implement them. The five-theme example is not a requirement.
+- The initial generated-view renderer and action allowlists are `generatedViewRenderers` and `generatedViewActionTypes` in `packages/contracts/src/index.js`; the theme options come from the appearance registry in the same file. P8-14, P8-15, and P8-17 implement them. The five-theme example is not a requirement.
 - P8-20 completes the shared orb styling and page motion system; desktop voice mode transitions are implemented in P8-10 and phone view switching remains P8-11. P8-12's manual voice-end/Escape decision is recorded in DESIGN.md and implemented by P8-10.
-- Banking and Fitness/Health integration detail remains deferred. Dan withdrew the proposed PC vendor integration; do not create an issue for it.
+- Banking is deferred until Dan sets the approval rules; Health is built (see [Daily](#daily-p12)). Dan withdrew the proposed PC vendor integration; do not create an issue for it.
 
-## Additional accepted Jarvis capabilities (planned)
+## Additional accepted Jarvis capabilities
 
 | Feature | What Dan can do | Surface | Where | Status | Verified live | Tasks |
 | --- | --- | --- | --- | --- | --- | --- |
 | Web research | Use the existing ChatGPT/Codex subscription for bounded, source-linked research in chat/voice and dynamic views | Both | Conversation and dynamic workspace | Built offline; live Codex/Foundry acceptance pending |  | P7-14; existing P8-06/P8-14/P8-15 consumers |
 | Interactive research report | Start quick, standard or deep research with an immediate progress window, replace it with a cited self-contained HTML report, and receive a brief spoken findings or failure update; configure default depth, maximum sources and per-invocation timeout through `/settings` | Both | Conversation/voice, workspace and backend Settings API | Built, not verified live; progress windows were verified live, but final HTML renderer/browser acceptance depends on open P8-41 | 2026-10-08 | P7-37, P8-41, P9-06 |
-| Editable personality | Set tone/response-style and custom-instruction defaults for new sessions; reset to the current default | Screen | Settings → Jarvis → Personality | Built offline; live Azure behavior unverified |  | P7-16, P8-19 |
+| Editable personality | Set the Soul, response length and per-mode instructions; a blank mode instruction uses the built-in default | Screen | Settings → Instructions | Built offline; live Azure behavior unverified |  | P7-16, P8-19 |
 
 Web research and image generation use the Codex subscription. Video is deferred
 to a separate issue, and artifact retention remains unresolved.
@@ -349,7 +304,7 @@ These accepted changes are implemented offline together in P8-40 [#417](https://
 | Projected status and living dormancy | White text without badge/dot; gentle dormant cyan pulse and stirring amber core, stronger awake movement; preserve wake and real state/audio responses | Under orb and existing Jarvis stage | Local implementation; hardware motion acceptance pending |  | P8-43 (#435) |
 ## Daily (P12)
 
-Daily reuses Jarvis's existing backend, SQL Server (a separate `daily` schema), owner authentication and tool confirmation flow, with no new database service, API, auth service or Azure resource ([boundary](architecture.md#daily-integration-boundary-p12-01)). On 18 October 2026 the owner cancelled the database export/import route; data now reaches Daily directly from the owner's phone through the health upload endpoint, including bounded historical batches (#1005, #1008). The original Daily is untouched, and retiring it (#734) has not started. [Source mapping](reference/daily/schema-mapping.md) is implementation evidence, not an import plan.
+Daily reuses Jarvis's existing backend, SQL Server (a separate `daily` schema), owner authentication and tool confirmation flow, with no new database service, API, auth service or Azure resource ([boundary](architecture.md#daily-integration-boundary-p12-01)). On 18 October 2026 the owner cancelled the database export/import route; data now reaches Daily directly from the owner's phone through the health upload endpoint, including bounded historical batches (#1005, #1008). The original Daily is untouched, and retiring it (#734) is not planned. [Source mapping](reference/daily/schema-mapping.md) is implementation evidence, not an import plan.
 
 Daily rows are current as of 18 October 2026. Daily is switched on for the owner's production by `JARVIS_DAILY_ENABLED` and `VITE_DAILY_ENABLED`, and health upload by `JARVIS_HEALTH_UPLOAD_ENABLED`. No owner acceptance is recorded yet, so no Daily row is Live. The page opens on a today dashboard and has Workouts, Nutrition, Body & sleep, Briefs and Data sections.
 
@@ -367,7 +322,7 @@ Daily rows are current as of 18 October 2026. Daily is switched on for the owner
 | Google feeds: Gmail and calendar attention snapshots | Both | Offline only; services built but unregistered and default-off, waiting for the owner's Google confirmation | P12-10 (#725) |
 | Apple Health nutrition export through an iPhone Shortcut | Phone | Offline only; claim/complete protocol, store and phone guide shipped inactive (#758). The Shortcut itself, a device credential and physical acceptance remain, and the write-back is deferred | P12-12 (#727) |
 | iPhone widget and football table | Phone | Not planned; both tasks are closed as not planned | P12-11 (#726), P12-13 (#728) |
-| Parity, physical-phone acceptance, cutover/rollback and legacy retirement | Background/Phone | Planned; not started. Each issue carries a revised-direction note because the export/import route is cancelled | P12-17–P12-19 (#732–#734) |
+| Parity, physical-phone acceptance, cutover/rollback and legacy retirement | Background/Phone | Not planned; all three issues are closed as not planned because the export/import route is cancelled | P12-17–P12-19 (#732–#734) |
 
 [Approved scope and existing issue URLs](reference/daily/migration.md). No TickTick integration or original Daily repository/data deletion.
 

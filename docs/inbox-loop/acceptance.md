@@ -13,9 +13,10 @@ Production overrides both template defaults in `infra/main.parameters.json`. Rev
 
 ## Deployment and acceptance
 
-1. **Switch-on:** read the deployed revision and `GET /inbox/status`. Confirm both flags before testing.
-2. **External assistants:** Use a client that can supply an Inbox bearer credential; see the [MCP contract](mcp.md).
-3. **Device acceptance:** Run the checklist after approved switch-on.
+1. **SQL cutover:** Inbox reads and writes fail with `Operational storage has not been activated.` until the one-time Vault-to-SQL import has run. Follow [Operational document cutover](../agent-context.md#operational-document-cutover) and confirm `--verify` passes.
+2. **Switch-on:** read the deployed revision and `GET /inbox/status`. Confirm both flags before testing.
+3. **External assistants:** Use a client that can supply an Inbox bearer credential; see the [MCP contract](mcp.md).
+4. **Device acceptance:** Run the checklist after approved switch-on.
 
 The owner-only `GET /inbox/items` route powers a separate Inbox section in Proactive on iPhone, Windows desktop and web. All includes old unscoped items; Work and Personal show only items with that explicit classification.
 
