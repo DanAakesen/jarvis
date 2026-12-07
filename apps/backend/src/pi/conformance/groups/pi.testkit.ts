@@ -5,6 +5,7 @@ import { createSituationTools } from '../../situation-tools.js';
 import { createMemoryPiStore } from '../../store.js';
 import { createWatchTools } from '../../watch/tools.js';
 import { createStorageQueueTools } from '../../storage-queue-tools.js';
+import { createPiAreaTools } from '../../area-tools.js';
 import { ownerMessageSource } from '../shared.testkit.js';
 import type { ConformanceContext, ConformanceGroup, GroupFactory, ToolCase } from '../types.testkit.js';
 import { createBrainFixture, seededInboxItemId, seededWatches } from './pi-brain.testkit.js';
@@ -65,6 +66,18 @@ export function createPiGroup(context: ConformanceContext) {
   });
 
   const cases: Record<string, readonly ToolCase[]> = {
+    pi_notes_list: [
+      {
+        label: 'lists PI watches from the operational store', arguments: { area: 'Watches', limit: 100 },
+        check: (result) => expect(result).toMatchObject({ paths: expect.arrayContaining([`PI/Watches/${seededWatches.lookInWake}.md`]), total: Object.keys(seededWatches).length }),
+      },
+    ],
+    pi_note_read: [
+      {
+        label: 'reads a page from an exact PI record path', arguments: { path: `PI/Watches/${seededWatches.lookInWake}.md`, limit: 80 },
+        check: (result) => expect(result).toMatchObject({ path: `PI/Watches/${seededWatches.lookInWake}.md`, content: expect.stringContaining('Keep an eye on'), truncated: true, offset: 0 }),
+      },
+    ],
     azure_storage_queue_names: [{ label: 'one bounded page of Jarvis queues', arguments: {}, check: (result) => expect(result).toMatchObject({ queues: ['events'] }) }],
     azure_storage_queue_properties: [{ label: 'queue count', arguments: { queue: 'events' }, check: (result) => expect(result).toMatchObject({ approximateMessagesCount: 1 }) }],
     azure_storage_queue_create: [{ label: 'create a Jarvis queue', arguments: { queue: 'events' }, check: (result) => expect(result).toMatchObject({ created: true }) }],
@@ -181,6 +194,7 @@ export function createPiGroup(context: ConformanceContext) {
       id: 'pi',
       registerRoutes: async () => {},
       tools: [
+        ...createPiAreaTools(brain.area, context.owner),
         ...createSituationTools({ registry, service: situation.service, now }),
         ...createBrainTools({
           registry, comms: brain.comms, proactive: wakeSituation.proactive, area: brain.area, inbox: brain.inbox,
