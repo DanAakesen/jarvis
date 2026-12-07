@@ -19,6 +19,7 @@ export interface InboxListItem {
 
 type InboxResponse = { items: InboxListItem[]; truncated: boolean };
 type LoadState = 'loading' | 'loaded' | 'error';
+type InboxLoad = { key: string; state: LoadState; items: InboxListItem[]; truncated: boolean };
 
 function isInboxResponse(value: unknown): value is InboxResponse {
   if (!value || typeof value !== 'object') return false;
@@ -35,13 +36,11 @@ function isInboxResponse(value: unknown): value is InboxResponse {
 
 export function InboxSection({ backendUrl, getAccessToken }: ScopeProps) {
   const [scope, setScope] = useState<'all' | InboxScope>('all');
-  const [items, setItems] = useState<InboxListItem[]>([]);
-  const [truncated, setTruncated] = useState(false);
-  const [state, setState] = useState<LoadState>('loading');
   const [requestId, setRequestId] = useState(0);
+  const [loaded, setLoaded] = useState<InboxLoad | null>(null);
+  const queryKey = JSON.stringify([backendUrl, scope, requestId]);
 
   const load = useCallback(async (signal: AbortSignal) => {
-    setState('loading');
     const query = scope === 'all' ? '?limit=200' : `?scope=${scope}&limit=200`;
     try {
       const response = await proactiveRequest(backendUrl, getAccessToken, `/inbox/items${query}`, { signal });
@@ -49,17 +48,22 @@ export function InboxSection({ backendUrl, getAccessToken }: ScopeProps) {
       const value: unknown = await proactiveJson(response);
       if (!isInboxResponse(value)) throw new Error('Invalid inbox response.');
       if (signal.aborted) return;
-      setItems(value.items);
-      setTruncated(value.truncated);
-      setState('loaded');
+      setLoaded({ key: queryKey, state: 'loaded', items: value.items, truncated: value.truncated });
     } catch {
-      if (!signal.aborted) setState('error');
+      if (!signal.aborted) setLoaded({ key: queryKey, state: 'error', items: [], truncated: false });
     }
-  }, [backendUrl, getAccessToken, scope]);
+  }, [backendUrl, getAccessToken, queryKey, scope]);
+
+  const current = loaded?.key === queryKey ? loaded : null;
+  const state = current?.state ?? 'loading';
+  const items = current?.items ?? [];
+  const truncated = current?.truncated ?? false;
 
   useEffect(() => {
     const controller = new AbortController();
-    void load(controller.signal);
+    queueMicrotask(() => {
+      if (!controller.signal.aborted) void load(controller.signal);
+    });
     return () => controller.abort();
   }, [load, requestId]);
 
