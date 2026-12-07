@@ -240,7 +240,16 @@ export function createBrainTools(options: {
         } else {
           return refuse('missing_evidence', 'Exact source evidence is required for a proactive message. Nothing was sent.');
         }
-        const needsSituation = followUpIds.length > 0 || submittedEvidence.length > 0;
+        const findEvidence = (pool: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence) =>
+          pool.find((candidate) =>
+            candidate.source === claimed.source &&
+            (candidate.observedAt !== null && claimed.observedAt !== null &&
+              Date.parse(candidate.observedAt) === Date.parse(claimed.observedAt)) &&
+            Date.parse(candidate.verifiedAt) === Date.parse(claimed.verifiedAt) &&
+            (claimed.ref === null || candidate.ref === claimed.ref) &&
+            (claimed.identity === null || candidate.identity === claimed.identity));
+        const wakeEvidence = brain.evidence ?? [];
+        const needsSituation = followUpIds.length > 0 || evidence.some(claimed => !findEvidence(wakeEvidence, claimed));
         const view = needsSituation
           ? options.situation
             ? await options.situation.read(signal)
@@ -251,7 +260,7 @@ export function createBrainTools(options: {
         }
         const statusBySource = new Map(sourceStatuses.map((status) => [status.id, status]));
         const offeredEvidence: PiProactiveEvidence[] = [
-          ...(brain.evidence ?? []),
+          ...wakeEvidence,
           ...(view?.state?.refs.map((ref) => ({
             source: ref.source,
             ref: ref.id,
@@ -268,14 +277,6 @@ export function createBrainTools(options: {
           return !invalidatedAt ||
             Date.parse(entry.verifiedAt) > Date.parse(invalidatedAt);
         });
-        const findEvidence = (pool: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence) =>
-          pool.find((candidate) =>
-            candidate.source === claimed.source &&
-            (candidate.observedAt !== null && claimed.observedAt !== null &&
-              Date.parse(candidate.observedAt) === Date.parse(claimed.observedAt)) &&
-            Date.parse(candidate.verifiedAt) === Date.parse(claimed.verifiedAt) &&
-            (claimed.ref === null || candidate.ref === claimed.ref) &&
-            (claimed.identity === null || candidate.identity === claimed.identity));
         const canonicalEvidence = evidence.map((claimed) => {
           const known = findEvidence(authoritativeEvidence, claimed);
           if (!known) {

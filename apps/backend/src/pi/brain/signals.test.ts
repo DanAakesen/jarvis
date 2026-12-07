@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
 import { createInboxStore } from '../../inbox/store.js';
 import { buildApp } from '../../app.js';
@@ -68,7 +68,8 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   const comms = createBrainComms({
     conversations: conversations.store, ownerObjectId: owner, push: (message) => pushes.push(message), announce: () => {}, now: () => NOW,
   });
-  const situation = { async read() { return emptySituation(); } } as never;
+  const readSituation = vi.fn(async () => emptySituation());
+  const situation = { read: readSituation } as never;
   const app = buildApp(config, undefined, {
     modules: [coreModule, {
       id: 'pi',
@@ -112,7 +113,7 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   const tick = async () => { await ready; return brain.tick(signal()); };
   // What the queue's entrance does after an insert: tell the loop there is work.
   const offer = async (event: ProactiveEventInput) => { await queue.enqueue(event, NOW); brain.wake(); };
-  return { queue, proactive, conversations, pushes, gateway, vault, tick, offer };
+  return { queue, proactive, conversations, pushes, gateway, vault, tick, offer, readSituation };
 }
 
 /** What a model can read off a wake: the event's ID, both printed instants, its summary and the detail. Nothing else. */
@@ -192,6 +193,7 @@ describe('a wake about each new signal can tell Dan through the real message_dan
     await t.offer(post);
     expect(await t.tick()).toMatchObject({ outcome: 'done' });
     expect(outcomes).toEqual(['refused', delivery === 'inbox_only' ? 'refused' : 'ok']);
+    expect(t.readSituation).not.toHaveBeenCalled();
     await t.offer(post);
     await t.tick();
     expect(t.gateway.wakes).toHaveLength(1);
