@@ -8,6 +8,7 @@ describe('managed PI Vault map', () => {
     expect(vaultMapSources([
       { path: 'Projects/Jarvis.md', blobSha: 'a', title: 'Jarvis', updatedAt: at },
       { path: 'PI/Notes/Private.md', blobSha: 'b', title: 'Private', updatedAt: at },
+      { path: 'Inbox/Closed/Previous record.md', blobSha: 'e', title: 'Operational', updatedAt: at },
       { path: '.obsidian/secret.md', blobSha: 'c', title: 'Hidden', updatedAt: at },
       { path: 'Personal/password vault.md', blobSha: 'd', title: 'Credentials', updatedAt: at },
     ])).toEqual([{ path: 'Projects/Jarvis.md', title: 'Jarvis' }]);
