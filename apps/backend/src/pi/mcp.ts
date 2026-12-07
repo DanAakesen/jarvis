@@ -25,7 +25,7 @@ const maxResultCharacters = 24_000;
 const resultShortenedNote = 'Result shortened; narrow the query by limit, date range or path and call again.';
 const firstItemOmittedNote = 'Result shortened; the first array item did not fit, so narrow the query.';
 const resultMetadataKeys = new Set([
-  'confirmation', 'receipt', 'receipts', 'verifiedRef',
+  'confirmation', 'receipt', 'receipts', 'verifiedRef', 'evidence',
   'next', 'nextCursor', 'nextPageToken', 'nextOffset', 'nextLink', 'hasMore', 'pageInfo', 'page', 'perPage', 'offset', 'limit',
   'coverage', 'incompleteResults', 'partial', 'status', 'truncated', 'warning', 'warnings',
 ]);

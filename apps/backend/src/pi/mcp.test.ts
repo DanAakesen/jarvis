@@ -448,8 +448,14 @@ describe('PI MCP server', () => {
       if (path === '/calendars/primary/events/evt') return { id: 'evt', status: 'cancelled' };
       throw new Error('Unexpected Google read');
     } };
-    const tools = createGoogleModule(google, { timeZone: 'Europe/Copenhagen' }).tools
-      .filter(t => t.name === 'mail_search' || t.name === 'calendar_list_events');
+    const longNote = { path: 'Loose Ends.md', sha: 'a'.repeat(40), content: 'x'.repeat(24_100) };
+    const vaultRead: JarvisTool = {
+      name: 'vault_read', description: 'Read one Vault note. Keyword: note.',
+      inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+      execution: { defaultEffect: 'read' }, execute: async () => longNote,
+    };
+    const tools = [...createGoogleModule(google, { timeZone: 'Europe/Copenhagen' }).tools
+      .filter(t => t.name === 'mail_search' || t.name === 'calendar_list_events'), vaultRead];
     const { registry, tool } = setup([], { tools });
     const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
       brain: { runId: '00000000-0000-4000-8000-000000000001', sent: [], wrote: [], looked: [] },
@@ -463,11 +469,17 @@ describe('PI MCP server', () => {
       const read = await tool('call_tool', { turn: grant.turn, name, arguments: args });
       expect(read.body).toMatchObject({ outcome: 'ok', result: expected });
     }
+    await tool('find_tools', { turn: grant.turn, query: 'vault_read' });
+    const noteRead = await tool('call_tool', { turn: grant.turn, name: 'vault_read', arguments: { path: longNote.path } });
+    expect(noteRead.body).toMatchObject({ outcome: 'ok', result: {
+      truncated: true, evidence: { source: 'notes', ref: expect.stringMatching(/^vault-revision:/u) },
+    } });
     expect(grant.brain?.evidence).toMatchObject([
       { source: 'mail', ref: 'gmail-message:m1', origin: 'direct' },
       { source: 'calendar', ref: 'calendar-event:evt', origin: 'direct' },
+      { source: 'notes', ref: expect.stringMatching(/^vault-revision:/u), origin: 'direct' },
     ]);
-  });
+  }, 30_000);
 
   it('hides and refuses automatic mail tools when Mail is disabled', async () => {
     const mail: JarvisTool = {
