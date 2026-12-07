@@ -58,6 +58,7 @@ struct JarvisNotesArea: View {
     @Environment(\.jarvisTheme) var theme
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dynamicTypeSize) var libraryTypeSize
+    @ScaledMetric(relativeTo: .body) var noteIconFrameSize: CGFloat = JarvisNotesMetrics.iconSize + 6
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void

@@ -91,7 +91,8 @@ struct JarvisCalendarTimeline: View {
                         ForEach(0...JarvisCalendarTimelineLayout.hoursInDay, id: \.self) { index in
                             HStack(spacing: 3) {
                                 Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
-                                    .foregroundStyle(JarvisTextTone.secondary.style).jarvisThemeFrame(width: gutter - 3, alignment: .leading)
+                                    .foregroundStyle(JarvisTextTone.secondary.style)
+                                    .frame(width: gutter - 3, alignment: .leading) // design-guard: allow numericFrame — hour label column aligns to the resolved grid gutter
                                 Rectangle().fill(.secondary.opacity(0.22)).frame(height: JarvisCalendarTimelineLayout.columnRuleWidth)
                             }
                             .frame(height: JarvisCalendarTimelineLayout.hourLabelHeight).offset(y: CGFloat(index) * hour)
@@ -145,7 +146,7 @@ struct JarvisCalendarTimeline: View {
             Text("All day")
                 .font(.caption2)
                 .foregroundStyle(JarvisTextTone.secondary.style)
-                .jarvisThemeFrame(width: gutter - 3, alignment: .leading)
+                .frame(width: gutter - 3, alignment: .leading) // design-guard: allow numericFrame — all-day label column aligns to the resolved grid gutter
             ForEach(days, id: \.self) { day in
                 let entries = events.filter { event in
                     event.allDay == true && event.start < (calendar.date(byAdding: .day, value: 1, to: day) ?? day) &&
