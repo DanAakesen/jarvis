@@ -5,7 +5,7 @@ import {
 import {
   InboxError, appendTrail, assertSavable, blobSha, closedPathFor, composeNote, datePrefix, inboxDate, inboxPath,
   isClosedInboxPath, isInboxId, isInboxPath, isLiveInboxPath, newInboxId, noteExcerpt, noteId, noteTitle,
-  pathItemId, withId, type NoteDraft,
+  pathItemId, withId, noteScope, withoutInboxScopeMetadata, type InboxScope, type NoteDraft,
 } from './note.js';
 
 type VaultClient = ReturnType<typeof createGitHubVaultClient>;
@@ -18,6 +18,7 @@ export interface InboxItem {
   readonly sha: string;
   readonly title: string;
   readonly closed: boolean;
+  readonly scope?: InboxScope;
   /** Date from the file name (Copenhagen), when present. */
   readonly date?: string;
   readonly excerpt: string;
@@ -31,6 +32,7 @@ export interface InboxEntry {
 }
 
 export interface InboxListOptions {
+  readonly scope?: InboxScope;
   readonly includeClosed?: boolean;
   readonly query?: string;
   readonly limit?: number;
@@ -52,9 +54,11 @@ const defaultListLimit = 100;
 const maxListLimit = 200;
 const readConcurrency = 6;
 
-function toItem(file: VaultFile): InboxItem {
+function toItem(file: VaultFile & { scope?: InboxScope }): InboxItem {
   const id = noteId(file.content) ?? pathItemId(file.path);
   const date = datePrefix(file.path);
+  const scope = file.scope ?? noteScope(file.content);
+  const visible = withoutInboxScopeMetadata(file.content);
   return {
     id,
     path: file.path,
@@ -62,8 +66,9 @@ function toItem(file: VaultFile): InboxItem {
     title: noteTitle(file.content, file.path),
     closed: isClosedInboxPath(file.path),
     ...(date === undefined ? {} : { date }),
-    excerpt: noteExcerpt(file.content),
-    content: file.content,
+    ...(scope ? { scope } : {}),
+    excerpt: noteExcerpt(visible),
+    content: visible,
   };
 }
 
@@ -87,12 +92,15 @@ async function mapLimited<T, R>(values: readonly T[], limit: number, task: (valu
 }
 
 /**
- * The only code that writes the vault's Inbox/ folder. Every path is confined to
- * Inbox/*.md and Inbox/Closed/*.md, notes are free text with a hidden id, and a note
- * is live because of where it sits: closing it is a move, never a delete.
+ * Production uses SQL. The existing logical paths, versions and IDs remain valid
+ * for older clients and for references captured before the import.
  */
 export function createInboxStore(options: {
   readonly vault: InboxVault;
+  readonly lookup?: {
+    listInbox(options: InboxListOptions, signal: AbortSignal): Promise<VaultFile[]>;
+    findInboxItems(ids: readonly string[], signal: AbortSignal): Promise<VaultFile[]>;
+  };
   readonly now?: () => Date;
   readonly log?: (fields: InboxLogFields) => void;
 }) {
@@ -112,6 +120,11 @@ export function createInboxStore(options: {
 
   async function list(listOptions: InboxListOptions, signal: AbortSignal): Promise<InboxListResult> {
     const limit = Math.min(Math.max(Math.trunc(listOptions.limit ?? defaultListLimit), 1), maxListLimit);
+    // CHARINDEX supports at most 8,000 search characters. Longer pasted text uses the same content matcher below.
+    if (options.lookup && (listOptions.query?.length ?? 0) <= 8_000) {
+      const rows = await options.lookup.listInbox({ ...listOptions, limit }, signal);
+      return { items: rows.slice(0, limit).map(toItem), truncated: rows.length > limit };
+    }
     const wanted = entries(await vault.tree(signal))
       .filter((entry) => listOptions.includeClosed === true || !entry.closed)
       .sort((left, right) => left.closed === right.closed
@@ -127,9 +140,10 @@ export function createInboxStore(options: {
         throw error;
       }
     };
-    if (query) {
+    if (query || listOptions.scope) {
       const matches = (await mapLimited(wanted, readConcurrency, read))
-        .filter((item): item is InboxItem => item !== null && `${item.title}\n${item.content}`.toLowerCase().includes(query));
+        .filter((item): item is InboxItem => item !== null && (!listOptions.scope || item.scope === listOptions.scope) &&
+          (!query || `${item.title}\n${item.content}`.toLowerCase().includes(query)));
       return { items: matches.slice(0, limit), truncated: matches.length > limit };
     }
     const window = wanted.slice(0, limit);
@@ -141,6 +155,7 @@ export function createInboxStore(options: {
   async function findMany(wanted: readonly string[], signal: AbortSignal): Promise<InboxItem[]> {
     const ids = new Set(wanted);
     for (const id of ids) if (!/^[0-9a-f]{8,32}$/u.test(id)) throw new InboxError('invalid', 'The inbox id is invalid.');
+    if (options.lookup) return (await options.lookup.findInboxItems([...ids], signal)).map(toItem);
     const all = entries(await vault.tree(signal));
     const identity = async (entry: InboxEntry): Promise<string | null> => {
       const cached = idBySha.get(entry.sha);
@@ -215,6 +230,10 @@ export function createInboxStore(options: {
           log({ action: 'create', outcome: 'existing' });
           return { item: toItem(existing), created: false };
         }
+        if (draft.id !== undefined && options.lookup) {
+          const concurrent = await find(id, signal);
+          if (concurrent) return { item: concurrent, created: false };
+        }
       }
     }
     log({ action: 'create', outcome: 'conflict' });
@@ -238,7 +257,7 @@ export function createInboxStore(options: {
     }
     // The identity is the stored one, or for a note from another tool the path-derived one the index already uses, so
     // adding the marker keeps its nudge clock and thumbs. A marker in the caller's text is never adopted (withId strips it).
-    const next = withId(content, noteId(current.content) ?? pathItemId(path));
+    const next = withId(content, noteId(current.content) ?? pathItemId(path), noteScope(current.content));
     assertSavable(next);
     try {
       await vault.write(path, next, 'jarvis: update an inbox item\n\nCo-authored-by: Jarvis', current.sha, signal);
