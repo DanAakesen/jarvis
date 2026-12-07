@@ -1,8 +1,10 @@
-# Attached spring reveal
+# Widget motion
 
-The owner requested a persistent edge attachment and an expressive, nonlinear
-rest-to-hover transition. These choices refine the selected Seamless Fold;
-they do not add window content or service integration.
+How the Windows widget moves and the sources behind the tuning. Live hover and
+click animation uses Motion springs and CSS so input can interrupt it
+immediately. The values are local tuning choices, not values the sources
+prescribe. The code is in `apps/windows`: `src/App.tsx`, `src/DockAttachment.tsx`,
+`src/WidgetBorder.tsx`, `src/styles.css` and `shared/state.mjs`.
 
 ## Research applied
 
@@ -15,79 +17,102 @@ they do not add window content or service integration.
 - [Material motion](https://m3.material.io/styles/motion/overview/how-it-works):
   spatial springs can overshoot; effects such as opacity should stay bounded.
 
-## Implementation
+## States
 
-The row uses stiffness 540, damping 32 and mass 0.85. This gives quick pickup,
-a modest overshoot, then a controlled settle. Collapse uses 620 / 42 / 0.85
-to return promptly without a second bounce. These are local tuning choices,
-not values prescribed by the sources.
+| Mode | Shows |
+| --- | --- |
+| `rest` | The orb alone, retracted 32 px toward the screen edge. |
+| `hover` | The option row (Notes, Tasks, Chat, More) without a panel body. |
+| `open` | The row and a panel body for the selected section. |
 
-Options appear individually from nearest to farthest from the orb, 140 ms
-apart after a 60 ms lead-in. Each 110 ms opacity reveal completes before the
-next starts, replacing the earlier nearly simultaneous 30 ms ripple. Their
-translation/scale spring remains 650 / 31 / 0.65. Keyboard focus reveals its
-option immediately; reduced motion removes travel and delay.
+Clicking the orb opens Chat. Clicking it again collapses the widget to `rest` in
+Orb only mode or to `hover` in Mini bar mode. Escape closes the More menu, then
+the panel body, then the row in Orb only mode. Choosing the open section again
+closes its body. Pointer hover does not reveal the row, and pointer exit,
+outside clicks and window blur do not collapse it.
 
-A shared width MotionValue drives the row and its SVG chrome. CSS anchors the
-orb-facing edge independently of row overshoot; a separate spring now moves the
-orb 32 px from its recessed rest position into the previous expanded position.
-The outline is the union of
-the row and the curved attachment, painted once with a matching inset mask.
-No opacity animation hides the attachment. Top/bottom reach follows the header
-position, including the existing bottom-edge lift on click.
+## Row
 
-Earlier, before the recessed-orb change, headless Chrome at 1000 x 800 measured
-width growing from 64 toward 412 px,
-peaked at 422.11 px, and settled at 412 px by about 515 ms. Orb displacement
-was 0 px on all four edges, and attachment opacity stayed 1. These are renderer
-measurements, not native monitor or GPU performance guarantees.
+The row is 64 px high. Its width is 64 px at rest and 412 px with the options
+shown; the open panel is 484 px wide unless the user has resized it. The work
+area can reduce any of these. One `surfaceWidth` value drives the row, the
+options, the orb's centring and the SVG outline, so they stay in step.
 
-See [QA](../design-qa.md) and the actual
-[interaction recording](qa/2026-11-16/attached-spring-reveal.webm).
+- Expansion springs with stiffness 540, damping 32 and mass 0.85: a quick
+  pickup, a modest overshoot, then a controlled settle. `surfaceWidth` clamps
+  the overshoot to 16 px past the target and to the room the work area leaves.
+- Collapse to 64 px uses 620 / 42 / 0.85 to return promptly without a second
+  bounce.
+- The orb's retraction (32 px at rest, 0 when the row shows or while dragging)
+  and the row's vertical position use a nearly critically damped spring,
+  440 / 39 / 0.9, so they settle without overshoot.
+
+## Options
+
+Options appear one at a time from the inner pair outward: Tasks, Chat, Notes,
+then More. Each starts 16 px toward the orb at 86% scale and springs into place
+(650 / 31 / 0.65). Opacity has its own 110 ms ease-out transition (90 ms when
+hiding) so it never overshoots. The first option waits 45 ms on side docks and
+115 ms on top and bottom docks, and each later one 55 ms more. Springs overlap
+their tails, yet the controls still arrive in sequence. Keyboard focus reveals
+an option immediately.
+
+## Panel
+
+Opening the panel commits its final layout once. A 360 ms translate and
+clip-path animation (`cubic-bezier(.18, .84, .24, 1)`) then reveals it from the
+row's footprint, so text and glass are not resized every frame. Panel content
+activates after the opening frame has painted. The reveal is skipped while
+resizing or dragging.
+
+Inside the panel, a section change fades the content in over 260 ms
+(`cubic-bezier(.16, 1, .3, 1)`) from 16 px above, or 16 px below for a bottom
+dock, and out 6 px upward. The More menu fades in over 160 ms from 6 px above at
+97% scale.
+
+## Glass, attachment and border
+
+The row's glass fill runs from 44% to 56% opacity over a local readability
+gradient, and is fully opaque while the panel is open; the stops change over
+260 ms. This is alpha transparency, not desktop blur.
+
+The row and the attachment share one fill and rim, so overlapping shapes never
+leave a seam. When the row shows, the attachment retracts over 240 ms
+(`cubic-bezier(.22, 1, .36, 1)`) after a 280 ms lead-in, leaving a closed
+floating frame. It returns over the same 240 ms, without the lead-in, when the
+widget rests.
+
+Two mirrored orange border fronts (`WidgetBorder`) start at the centre of the
+header-side edge, run around both sides and meet at the centre of the opposite
+edge over 550 ms (`cubic-bezier(.2, .7, .3, 1)`). Their opacity holds at 75%
+until 65% of 900 ms, then fades to nothing. The cue is finite and replays when
+the mode, the section or the voice state changes.
 
 ## Individual option feedback
 
-Each action uses its own finite response: a pencil tilt and ink stroke, a check
-reveal, or a short dot ripple. Icons grow 12% and lift 1 px; labels lift 1 px.
-Pressing compresses the icon to 95% and lowers the contents 1 px. The ink stroke
-belongs inside the note icon, not under the label. Hover does not add a block
-background; selected views retain their existing selection surface.
+Each option has its own finite response on hover and visible keyboard focus:
 
-These effects live on children, so they cannot override the sequential entrance
-on the button. Hover and visible keyboard focus share the same treatment.
-Fast crossings cancel/reset the effects, with no queues or perpetual animation.
-Both reduced-motion controls remove travel and drawing delays, showing static
-artwork with a subtle surface response. See the actual
-[hover recording](qa/2026-11-16/action-hover-microinteractions.webm).
+- Every icon grows 12% and lifts 1 px, and its label lifts 1 px. Pressing
+  shrinks the icon to 95% and lowers the icon and label 1 px (80 ms).
+- Notes: the pencil tilts 9° and an ink stroke draws inside the icon (320 ms
+  after a 70 ms delay).
+- Tasks: the check mark draws (380 ms).
+- Chat and More: three dots ripple in turn (420 ms each, 65 ms apart).
 
-## Recessed orb and default Chat
+Hover adds no background block; the selected option uses label weight only.
+These effects live on child elements, so they cannot override the sequential
+entrance on the button. Fast crossings reset them, and nothing queues or loops.
 
-The full 64px row height now matches the orb's structural rim, superseding the
-52px inset rail. Its horizontal edges continue directly into the orb; tangent
-bridges remove intersection notches at top/bottom docking. Rest retracts 32px
-toward the edge, exposing approximately two thirds of the orb. Hover restores
-the old expanded position. A fixed edge trigger retains hover while it moves.
+## Reduced motion
 
-A fresh reveal defaults to Chat. After the 620ms option sequence, the body grows
-from the header and its contents move down from a clipped -16px offset. An
-explicit orb click opens immediately or closes the whole widget. Pending default
-opening is cancelled on leaving, dismissal, section choice, More or drag; closing
-the body alone does not schedule another reveal. Explicit close suppresses hover
-reopening until pointer exit. Reduced motion removes travel and sequencing, and
-the renderer subscribes to live OS preference changes.
+Reduced motion applies when the OS preference or the app's Reduce motion device
+setting is on, and in the browser preview when its review toggle is set. The
+renderer subscribes to live OS preference changes. It removes spring travel,
+option delays, the panel reveal and the attachment retraction. Section and menu
+transitions take no time or travel. The border fronts are drawn at once and fade
+over 120 ms. Option feedback shows static artwork without tilt, drawing or dots.
 
-Glass stops are 44–56% opaque, with a soft local readability gradient under header
-content. Text/icons retain their opacity. This is alpha transparency, not desktop
-blur. [Current interaction recording](qa/2026-11-16/orb-toggle-auto-chat.webm).
+## Authored motion graphics
 
-## Centered orb and persistent reveal (owner correction)
-
-This supersedes the stacked top/bottom header and all end-mounted orbs. The orb remains the center of the row throughout expansion; on side docks its center moves inward with the growing surface. Top/bottom width expansion follows the initial 180ms orb travel. The four actions appear individually, 140ms apart, from the inner pair outward (Tasks, Chat, Notes, More). Chat follows the sequence at 620ms on side docks and 820ms at top/bottom.
-
-Pointer exit and outside clicks no longer cancel or collapse a reveal; native blur no longer dismisses it. Explicit selection, More, close, Escape or dragging can interrupt the sequence. The bottom body grows upward from its row, with mirrored content entrance. PanelBorder draws a complete neutral rounded outline over 850ms with easing [0.22, 1, 0.36, 1], settling to 32% opacity by 1050ms. The stroke follows actual animated dimensions and stops after opening. Reduced motion uses a complete static outline.
-
-For authored motion graphics and video deliverables, follow the owner-requested [Remotion skill](https://www.remotion.dev/docs/ai/skills). Live hover/click animation uses Motion/CSS so input can interrupt it immediately.
-
-## Detached frame and paired border fronts
-
-The expanded attachment now retracts over 240ms after a 280ms lead-in. WidgetBorder uses two mirrored angular reveals clipped to the complete outer rim. The fronts begin after 450ms, travel for 950ms and meet opposite the header; bottom docking mirrors the direction. The orange line settles to 80% opacity. Reduced motion removes detachment travel and drawing delays. This supersedes the inner neutral outline and persistent expanded attachment. Selection retains label weight and aria-selected without a tile fill.
+For authored motion graphics and video deliverables, follow the owner-requested
+[Remotion skill](https://www.remotion.dev/docs/ai/skills).

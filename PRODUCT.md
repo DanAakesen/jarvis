@@ -6,7 +6,7 @@ Jarvis is Dan's personal assistant and a way to run the Jarvis project. It is si
 
 ## North star
 
-Dan, 21 November 2026 (excerpt; tracked in [#2012](https://github.com/DanAakesen/jarvis/issues/2012) and [#2011](https://github.com/DanAakesen/jarvis/issues/2011)):
+Dan, 21 November 2026 (excerpt; P1 is tracked in [#2182](https://github.com/DanAakesen/jarvis/issues/2182)):
 
 > "the goal with PI was to get a dots / duet / muse / grok bot experience, that is always on, … and can be proactive, and know me super well when i manually reach out."
 
@@ -95,6 +95,7 @@ Choose a title that fits the message's subject. PI can supply it in the same `me
 | Layer | Source and contract |
 | --- | --- |
 | **Session context** | Current conversation, active work and tool receipts. Use these first when they answer the request. |
+| **Soul** | The owner-editable character field for Chat and Voice through PI, wakes and the Home brief. Response length and the per-mode instructions stay separate. History can restore an earlier Soul. It never grants tool permissions or changes tool rules. |
 | **About me** | The owner-editable profile used by Chat, Voice, proactive reviews and Home. History can restore an earlier profile. |
 | **Personal Memory** | Durable owner facts, preferences, corrections and commitments in Azure SQL, with source attribution and history. A clear “remember this” in Chat or Voice writes here, not to the Vault. Confirm only after commit. Corrections update the same identity; forget resolves an exact memory before deletion. Do not infer sensitive facts or save credentials. |
 | **Vault Knowledge** | Authoritative Obsidian/GitHub notes, tasks, plans and research. Indices are retrieval aids. Retrieval from the Vault does not turn a note into a memory. Chat and Voice recall matching saved memory for the current request and look up Vault notes or past conversations when they carry the answer. |
@@ -124,7 +125,7 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 
 - **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions.
 - **One path.** Build the new path, test it, then delete the old path as an explicit last phase. No fallback, parallel compatibility path or shim. A short deliberate break during cutover is acceptable only when called out.
-- **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests. Workers use `gpt-6.2-sol` at the highest reasoning effort.
+- **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests. Development workers run locally on GitHub Copilot with Claude Sonnet 5.5 at the highest reasoning effort.
 - **Few, substantial issues and PRs.** Open a PR only when ready for review. Independent exact-head review and green exact-head CI are required; High findings block, Mediums become fixes or follow-ups.
 - **Use Astra for real decisions.** Astra's advice file, `CopilotAndCodex.md`, exists only on Dan's machine. Never commit it.
 - **Ask for a device test after delivery.** State the build and exactly what to test in daily-core order. Do not ask for a retest during an in-flight fix. Lead with the answer and keep replies short; put a legend on diagrams.

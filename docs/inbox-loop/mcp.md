@@ -1,6 +1,6 @@
 # Connect an AI assistant to the inbox (MCP)
 
-The MCP protocol has automated coverage. A connection from an external assistant still needs verification. Enable `JARVIS_INBOX_ENABLED=true` and activate SQL Inbox storage before connecting.
+The MCP protocol has automated coverage. A connection from an external assistant still needs verification. Enable `JARVIS_INBOX_ENABLED=true` and activate SQL Inbox storage with the [operational document cutover](../agent-context.md#operational-document-cutover) before connecting.
 
 The inbox is an MCP server at `https://<your Jarvis backend host>/inbox/mcp` (Streamable HTTP, stateless). It runs the same store as Jarvis itself, so the path guard (only `Inbox/`), secret refusal, size limits and idempotent create are identical. The assistant's own model writes the note, so Jarvis spends nothing on structuring.
 

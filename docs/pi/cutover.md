@@ -19,7 +19,7 @@ Watch and web follow the same PI route. Camera and screen sharing in web Voice r
 
 ## Retirement gates
 
-Broader retirement is **not approved**. [#1972](https://github.com/DanAakesen/jarvis/issues/1972) covers verified dead backend code, not blanket approval to remove the parked runtime.
+Broader retirement is **not approved**. The completed backend dead-code cleanup ([#1972](https://github.com/DanAakesen/jarvis/issues/1972)) does not authorise removing the parked runtime.
 
 1. Confirm at least two weeks on PI by default without a revert or unplanned outage. The owner must accept Chat, Voice, Proactive, Inbox and standing watches in normal use. Compare latency, cost and quality with the acceptance targets above using existing evidence; live tests require approval.
 2. Obtain the owner's written acceptance of harness preview risk (or verify general availability) and approval of the exact removal scope. Before removing anything, tag the last good release with the old path and record rollback steps. Rollback is a reviewed revert and redeploy, not an engine switch.
