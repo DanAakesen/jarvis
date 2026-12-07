@@ -77,7 +77,8 @@ function validAgentSettings(value: unknown): boolean {
   const identity = value.identity;
   if (identity !== undefined &&
       (!isRecord(identity) || Object.keys(identity).length !== 1 ||
-       !safeText(identity.description, 2_000))) return false;
+       typeof identity.description !== 'string' || Array.from(identity.description).length > 3_000 ||
+       hasControlCharacters(identity.description, true))) return false;
   if (value.identityContractVersion !== undefined &&
       value.identityContractVersion !== identityContract.version) return false;
   if (value.compositionRevision !== undefined &&

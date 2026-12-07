@@ -304,7 +304,7 @@ def _model_settings(value: Any) -> ModelSettings:
         or not isinstance(identity, dict)
         or set(identity) != {"description"}
         or not isinstance(identity_description, str)
-        or len(identity_description) > 2_000
+        or len(identity_description) > 3_000
         or any(
             ord(character) < 32 and character not in "\n\r\t"
             for character in identity_description
