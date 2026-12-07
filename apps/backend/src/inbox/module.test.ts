@@ -85,11 +85,24 @@ describe('inbox tools', () => {
     const { tool, request, files, indexStore } = fixture();
     const result = await tool('inbox_capture').execute({ title: 'Padel night before Christmas', note: 'What: team evening.' }, request(), signal) as
       { id: string; path: string; created: boolean; confirmation: string };
-    expect(result).toMatchObject({ created: true, confirmation: 'Saved to the inbox: Padel night before Christmas.' });
+    expect(result).toMatchObject({ created: true, confirmation: 'Saved to Jarvis Inbox: Padel night before Christmas.' });
     const content = files.get(result.path)!;
     expect(content).toContain('> Dan, 14 Nov 22:41: "we should do a padel night, maybe before Christmas? Also look at the tax thing."');
     expect(noteId(content)).toBe(result.id);
     expect(indexStore.rows.get(result.id)).toMatchObject({ path: result.path });
+  });
+
+  it('stores only an explicitly supplied Work or Personal scope and filters without classifying legacy notes', async () => {
+    const { tool, request, files, store } = fixture({
+      files: { 'Inbox/Old idea.md': '# Old idea\n\nlegacy\n\n<!-- jarvis-inbox:bbbbbbbb -->\n' },
+    });
+    const created = await tool('inbox_capture').execute({ title: 'Work idea', note: 'plan', scope: 'work' }, request(), signal) as { path: string };
+    expect(files.get(created.path)).toContain('<!-- jarvis-inbox-scope:work -->');
+    const all = await tool('inbox_items').execute({}, request(), signal) as { items: Array<Record<string, unknown>> };
+    expect(all.items.find(({ title }) => title === 'Work idea')).toMatchObject({ scope: 'work' });
+    expect(all.items.find(({ title }) => title === 'Old idea')).not.toHaveProperty('scope');
+    const work = await store.list({ scope: 'work' }, signal);
+    expect(work.items.map(({ title }) => title)).toEqual(['Work idea']);
   });
 
   it('quotes only a passage that is really in the owner\'s message', async () => {
@@ -219,7 +232,7 @@ describe('inbox tools', () => {
     await expect(close.execute({ id: '11111111', reason: 'binned' }, request({}, null), signal)).rejects.toThrow(/no stored Dan message/u);
     expect(files.has('Inbox/2026-11-12 Older.md')).toBe(true);
     const byId = await close.execute({ id: '11111111', reason: 'binned: not this year' }, request(), signal) as { confirmation: string };
-    expect(byId.confirmation).toBe('Closed in the inbox: Older.');
+    expect(byId.confirmation).toBe('Closed in Jarvis Inbox: Older.');
     expect(files.get('Inbox/Closed/2026-11-12 Older.md')).toContain('closed: binned: not this year');
     expect(indexStore.rows.has('11111111')).toBe(false);
     await close.execute({ path: 'Inbox/2026-11-13 Tax.md', reason: 'became an issue' }, request(), signal);
@@ -267,7 +280,8 @@ describe('inbox tools', () => {
     const { tool } = fixture();
     const registry = createToolRegistry([{ id: 'inbox', tools: ['inbox_capture', 'inbox_items', 'inbox_close'].map(tool) }]);
     const index = capabilityIndex(registry);
-    expect(index).toContain("Inbox for Dan's ideas, asks and loose thoughts that are not dated tasks or facts about him: inbox_capture, inbox_items, inbox_close");
+    expect(index).toContain("Jarvis Inbox");
+    expect(index).toContain("inbox_capture, inbox_items, inbox_close");
     expect(capabilityIndex(createToolRegistry([]))).not.toContain('Inbox');
   });
 });

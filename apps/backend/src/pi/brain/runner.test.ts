@@ -507,6 +507,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     }]);
     expect(t.conversations.messages.at(-1)).toMatchObject({ role: 'jarvis', model: 'pi', sessionId: '7' });
     expect(t.log()).toContain('Told Dan: "The Deploy of main failed.');
+    expect(t.log()).toContain(`run ${t.gateway.wakes[0]!.runId} · done`);
+    expect(t.log()).toContain(`Chat message IDs: ${t.pushes[0]!.messageId}.`);
   });
 
   it('spaces wakes and picks up events that arrive in between on the next one, with no event lost or repeated', async () => {

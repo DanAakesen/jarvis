@@ -11,6 +11,8 @@ describe('shared PI Vault context', () => {
       { path: 'p0.md', blobSha: 'b', title: 'P0', updatedAt: at },
       { path: '.obsidian/plugins/secrets.md', blobSha: 'c', title: 'Hidden', updatedAt: at },
       { path: 'PI/Log/current.md', blobSha: 'd', title: 'Decision log', updatedAt: at },
+      { path: 'PI/Watches/deploy.md', blobSha: 'e', title: 'Deploy watch', updatedAt: at },
+      { path: 'PI/Notes/Personal/owner.md', blobSha: 'f', title: 'Owner-authored nested note', updatedAt: at },
     ] satisfies VaultGraphFile[]);
     const searchByPath = vi.fn(async (path: string) => path === 'PI/Notes/Vault map.md' ? [
       { path, heading: 'Vault map > Curated map', content: '<!-- jarvis-managed-vault-map:start -->\n## Repositories\nProjects/Jarvis.md is the active project.\n<!-- jarvis-managed-vault-map:end -->' },
@@ -35,6 +37,8 @@ describe('shared PI Vault context', () => {
     expect(rendered).not.toContain('Wrong path');
     expect(rendered).not.toContain('.obsidian');
     expect(rendered).not.toContain('Decision log');
+    expect(rendered).not.toContain('Deploy watch');
+    expect(rendered).not.toContain('Owner-authored nested note');
   });
 
   it('excludes credential-shaped indexed content and never performs a Vault write or embedding', async () => {

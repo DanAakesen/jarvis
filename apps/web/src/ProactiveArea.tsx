@@ -7,6 +7,7 @@ import { Loader } from './Loader';
 import { StateMessage } from './StateMessage';
 import { saveSignInReturnPath } from './auth';
 import { ItemActionControls } from './ProactiveItemActions';
+import { InboxSection } from './InboxSection';
 import { ProactiveItemPage as LegacyProactiveItemPage } from './ProactiveItemPage';
 import {
   copenhagenClock, formatTime, isProactiveItem, isProactiveStatus, isRecord, isRun,
@@ -526,11 +527,11 @@ export function ProactiveArea({ backendUrl, getAccessToken, signIn, now: injecte
       </section>
 
       <section className="proactive-block" aria-labelledby="proactive-items-heading">
-        <h2 id="proactive-items-heading" ref={itemHeading} tabIndex={-1}>Open items</h2>
-        {items.state === 'loading' && <StateMessage variant="loading" loaderVariant="rows" message="Loading open items" />}
+        <h2 id="proactive-items-heading" ref={itemHeading} tabIndex={-1}>Findings</h2>
+        {items.state === 'loading' && <StateMessage variant="loading" loaderVariant="rows" message="Loading findings" />}
         {items.state === 'error' && <StateMessage variant="error" message={items.message}
           actionLabel="Retry" onAction={() => { void loadItems(); }} />}
-        {items.state === 'loaded' && items.value.length === 0 && <StateMessage variant="empty" message="No open items" />}
+        {items.state === 'loaded' && items.value.length === 0 && <StateMessage variant="empty" message="No open findings" />}
         {items.state === 'loaded' && items.value.length > 0 && <ul className="proactive-item-list">
           {items.value.map((item) => <li key={item.id} className="proactive-item-row">
             <ItemLink item={item} />
@@ -552,6 +553,8 @@ export function ProactiveArea({ backendUrl, getAccessToken, signIn, now: injecte
           </ul>}
         </details>
       </section>
+
+      <InboxSection backendUrl={backendUrl} getAccessToken={getAccessToken} />
 
       <section className="proactive-block" aria-labelledby="proactive-sources-heading">
         <h2 id="proactive-sources-heading">Sources</h2>

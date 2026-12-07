@@ -41,6 +41,33 @@ const outreachReason=(reason:string|null|undefined)=>{
   return outcome==="held"&&hold&&Object.hasOwn(reasons,hold)?`Delivery held. ${reasons[hold]}`:undefined;
 };
 
+type InboxItem={id:string;title:string;excerpt:string;scope?:"work"|"personal";closed:boolean};
+const emptyInbox=()=>({items:[] as InboxItem[],truncated:false});
+const validInbox=(value:ReturnType<typeof emptyInbox>)=>Array.isArray(value?.items)&&typeof value?.truncated==="boolean"&&value.items.every(item=>
+  typeof item?.id==="string"&&typeof item.title==="string"&&typeof item.excerpt==="string"&&
+  (item.scope===undefined||item.scope==="work"||item.scope==="personal")&&typeof item.closed==="boolean");
+function InboxSection({account}:{account:string|null}){
+  const [scope,setScope]=useState<"all"|"work"|"personal">("all");
+  const page=useWorkspaceRead(account,"inboxItems",scope==="all"?{}:{scope},emptyInbox,validInbox);
+  const refresh=()=>page.refresh();
+  return <section className="insight-card" aria-labelledby="desktop-proactive-inbox-heading">
+    <div className="insight-pair"><h3 id="desktop-proactive-inbox-heading">Inbox</h3>
+      <SelectField label="Scope" value={scope} onChange={value=>setScope(value as typeof scope)}>
+        <option value="all">All</option><option value="work">Work</option><option value="personal">Personal</option>
+      </SelectField>
+      <Button disabled={page.loading} onClick={refresh}>Refresh</Button>
+    </div>
+    {page.loading&&!page.data&&<p role="status">Loading Inbox…</p>}
+    {page.error&&<p role="alert">Inbox could not be loaded. <Button onClick={refresh}>Retry</Button></p>}
+    {page.data?.items.length===0&&!page.error&&<p>No open Inbox items in this scope.</p>}
+    {page.data?.items.map(item=><div className="insight-pair" key={item.id}>
+      <span>{item.title}<small>{item.scope?item.scope==="work"?"Work":"Personal":"Unscoped"}{item.excerpt?` · ${item.excerpt}`:""}</small></span>
+      <strong>{item.closed?"Closed":"Open"}</strong>
+    </div>)}
+    {page.data?.truncated&&<p>Showing the first page of Inbox items.</p>}
+  </section>;
+}
+
 type Run={id:string;startedAt:string;status:string;findingCount:number;reason?:string};
 const demoRuns=()=>({runs:[] as Run[]});
 const validRuns=(v:ReturnType<typeof demoRuns>)=>Array.isArray(v?.runs);
@@ -125,7 +152,8 @@ export function ProactiveSettings({account}:{account:string|null}) {
       setError(message.includes("409")?"Another device updated these settings. Your edits are still here. Copy any text you need before discarding and reloading.":message);
     }finally{setBusy(false);}
   }
-  return <form onSubmit={save}>
+  return <>
+  <form onSubmit={save}>
     {live&&<section className="insight-card">
       <div className="insight-pair"><strong>{live.paused?"Paused":live.quietNow?"Quiet hours":"Active"}</strong>
         {live.nextSlotAt&&<span>Next check · {new Date(live.nextSlotAt).toLocaleString()}</span>}</div>
@@ -164,5 +192,7 @@ export function ProactiveSettings({account}:{account:string|null}) {
     <div className="settings-save"><Button disabled={busy} onClick={refresh}>{dirty?"Discard and reload":"Refresh"}</Button>
       {dirty&&<Button disabled={busy||!values.brainInstructions.trim()} variant="primary" type="submit">{busy?"Saving…":"Save changes"}</Button>}
     </div>
-  </form>;
+  </form>
+  <InboxSection account={account}/>
+  </>;
 }

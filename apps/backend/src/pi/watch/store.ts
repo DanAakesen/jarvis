@@ -37,7 +37,7 @@ function unavailable(error: unknown): never {
 }
 
 /**
- * Standing watches: free-text notes in `PI/Watches`, the source of truth, with an in-memory index rebuilt from the vault. The
+ * Standing watches: free-text operational records under the logical `PI/Watches` paths, with an in-memory index rebuilt from SQL. The
  * index only makes "what is due next" cheap; nothing about a watch lives only here. Looks, their spacing, their daily cap and
  * what each watch costs are recorded in the PI ledger.
  */
