@@ -66,9 +66,8 @@ function validAgentSettings(value: unknown): boolean {
   const personality = value.personality;
   const modeInstructions = isRecord(personality) ? personality.modeInstructions : undefined;
   if (!isRecord(personality) ||
-      !['british_butler', 'warm', 'direct', 'playful'].includes(personality.tone as string) ||
+      Object.keys(personality).sort().join(',') !== 'modeInstructions,responseStyle' ||
       !['concise', 'balanced', 'detailed'].includes(personality.responseStyle as string) ||
-      !safeText(personality.customInstructions, 2_000) ||
       !isRecord(modeInstructions) ||
       Object.keys(modeInstructions).length !== 3 ||
       ['present', 'away', 'on_the_move'].some((key) =>
@@ -77,7 +76,8 @@ function validAgentSettings(value: unknown): boolean {
   const identity = value.identity;
   if (identity !== undefined &&
       (!isRecord(identity) || Object.keys(identity).length !== 1 ||
-       !safeText(identity.description, 2_000))) return false;
+       typeof identity.description !== 'string' || Array.from(identity.description).length > 3_000 ||
+       hasControlCharacters(identity.description, true))) return false;
   if (value.identityContractVersion !== undefined &&
       value.identityContractVersion !== identityContract.version) return false;
   if (value.compositionRevision !== undefined &&

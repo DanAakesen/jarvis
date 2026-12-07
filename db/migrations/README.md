@@ -190,3 +190,5 @@ Roll back the dependent backend before running it.
 `0126_proactive_turn_allowance.sql` allows 1–30 combined background turns per day. Existing settings and the default of 12 are preserved. Before rolling back, reduce any saved allowance above 12.
 
 `0127_operational_documents.sql` creates the owner-scoped store for Inbox items and PI working records. It creates no Inbox items, wakes or delivery receipts. The cutover imports and verifies the legacy content in one transaction. Imported paths and hashes remain available for cleanup verification after items are edited or closed. The reverse migration refuses to discard an activated store.
+
+`0128_retire_legacy_soul_style.sql` folds explicitly saved legacy tone and Style notes into Soul, then removes those obsolete settings. An unstored built-in tone is not treated as an owner preference. It retains a migration-only snapshot so the down batch can restore exact previous key values and remove only the unchanged folded text, preserving later Soul edits. The migration refuses to truncate guidance that exceeds the new Soul limit.

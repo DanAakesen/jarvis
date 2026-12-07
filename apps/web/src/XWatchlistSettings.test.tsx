@@ -6,14 +6,14 @@ import { ThemePreferenceProvider } from './theme-preference';
 
 const baseSettings = {
   identity: { description: '' }, appearance: { theme: 'system' }, jarvis: { model: 'test', reasoning: 'low' },
-  personality: { tone: 'direct', responseStyle: 'concise', customInstructions: '' },
+  personality: { responseStyle: 'concise', modeInstructions: { present: '', away: '', on_the_move: '' } },
   voice: { minimizeWindowsOnVoiceStart: false }, codex: { model: 'test', reasoning: 'low' }, copilot: { model: 'test' },
   global: { maxParallelTasks: 1, screenShareDailyFrameCap: 10 },
   newProjects: { owner: '', visibility: 'private', templatesRepository: '', defaultAgent: 'codex',
     policy: 'deliver_pr', maxParallelTasks: 1, defaultBranch: 'main' },
 };
 const options = {
-  themes: ['system'], jarvisModels: ['test'], reasoningEfforts: ['low'], personalityTones: ['direct'],
+  themes: ['system'], jarvisModels: ['test'], reasoningEfforts: ['low'],
   personalityResponseStyles: ['concise'], codexModels: ['test'], codexReasoningEfforts: ['low'], copilotModels: ['test'],
   projectVisibilities: ['private'], projectAgents: ['codex'], projectPolicies: ['deliver_pr'],
 };

@@ -37,6 +37,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-07 · Retire legacy Tone and Style settings
+
+Soul is the single editable character field for PI and Home. Response length and per-mode instructions remain separate. Migration 0128 folds only explicitly saved legacy tone/style values into Soul, rejects overflow instead of truncating, and keeps a migration-only snapshot for rollback; down removes only the unchanged folded segment so later Soul edits survive. Web Settings accepts older server responses without retired fields, and the native Settings screens already omitted those controls. Chat, Voice and morning/proactive device acceptance was confirmed by Dan on 7 December. GPT-Live still uses Foundry-owned text; its separate instruction update remains a manual owner action. This records repository behavior and owner-reported device acceptance, not a new provider smoke.
+
 ### 2026-12-07 · Investigate changes across connected sources
 
 When a paid turn must wait, retain the underlying events. At the next eligible turn, refresh the evidence and evaluate related changes together. An earlier snapshot or an undelivered suggestion is never the decision for the new turn.
@@ -46,6 +50,7 @@ Capture provider changes independently of paid PI turns. Group pending changes u
 ### 2026-12-06 · Load one shared Soul on PI and Home
 
 PI now receives the owner's character guidance as a plain-text `jarvis_soul` context block. Existing tone and style notes remain inside that block; response length and mode instructions remain separate. The default Soul gives PI a warm, direct companion voice when no owner text is saved. The Home brief uses the same saved character and style notes. This guidance cannot grant tool permissions; the kernel and tool rules remain authoritative. Chat, Voice through PI, and wakes use the shared PI context. The separate GPT-Live voice front end still needs Dan's Foundry text update. This is local implementation evidence only; no provider call or live verification was performed.
+
 
 ### 2026-12-06 · Collect changed facts for PI digests
 
