@@ -329,7 +329,7 @@ describe('natural-language Vault export intent', () => {
     const ownerText = 'Tilføj en opgave om at ringe til tandlægen på tirsdag.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
       expect(prompt.user).toContain(ownerText);
-      expect(prompt.system).toContain('directly asks Jarvis to create a task');
+      expect(prompt.system).toContain('asks Jarvis to create a task');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
     });
     const { call, vault } = await fixture(undefined, undefined, ownerText);
@@ -361,6 +361,38 @@ describe('natural-language Vault export intent', () => {
       .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Task inbox.md' });
     expect(model).toHaveBeenCalledOnce();
     expect(vault.files.get('Personal/Task inbox.md')).toContain('Call the dentist');
+  });
+
+  it('accepts a clear undated actionable intention as an ordinary task', async () => {
+    const ownerText = 'I need to arrange my annual eye exam soon.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      expect(prompt.user).toContain(ownerText);
+      expect(prompt.user).toContain('"text":"Arrange my annual eye exam"');
+      expect(prompt.system).toContain('clearly states a concrete actionable intention');
+      expect(prompt.system).toContain('A due date is optional and must not be invented');
+      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+    });
+    const { call, vault } = await fixture(undefined, undefined, ownerText);
+
+    await expect(call('vault_task_create', { text: 'Arrange my annual eye exam' }, requestForOwnerText(ownerText, model)))
+      .resolves.toMatchObject({ text: 'Arrange my annual eye exam', path: 'Personal/Task inbox.md', dueDate: null });
+    expect(vault.files.get('Personal/Task inbox.md')).toContain('Arrange my annual eye exam');
+    expect(vault.files.get('Personal/Task inbox.md')).not.toContain('📅');
+  });
+
+  it('does not save a conversational observation as a task when intent is unclear', async () => {
+    const ownerText = 'That was a nice cabin trip last weekend.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      expect(prompt.user).toContain(ownerText);
+      expect(prompt.system).toContain('casual observation');
+      return JSON.stringify({ verdict: 'neither', confidence: 0.99 });
+    });
+    const { call, vault, write } = await fixture(undefined, undefined, ownerText);
+
+    await expect(call('vault_task_create', { text: 'Plan another cabin trip' }, requestForOwnerText(ownerText, model)))
+      .rejects.toThrow(/does not request this Vault destination/u);
+    expect(write).not.toHaveBeenCalled();
+    expect(vault.files.has('Personal/Task inbox.md')).toBe(false);
   });
 
   it('uses only bounded same-session history to resolve a referenced Vault export', async () => {

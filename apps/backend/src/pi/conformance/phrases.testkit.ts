@@ -53,6 +53,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'mail', en: 'show my email drafts', da: 'vis mine mailudkast', tools: ['mail_list_drafts'] },
   // Tasks
   { intent: 'tasks', en: 'add a task to buy milk', da: 'tilføj en opgave om at købe mælk', tools: ['vault_task_create'] },
+  { intent: 'tasks', en: 'I need to arrange a padel game sometime', da: 'jeg skal arrangere en padelkamp en dag', tools: ['vault_task_create'] },
   { intent: 'tasks', en: 'mark the milk task as done', da: 'marker mælk-opgaven som færdig', tools: ['vault_task_complete'] },
   { intent: 'tasks', en: 'move the milk task to Friday', da: 'flyt mælk-opgaven til fredag', tools: ['vault_task_edit'] },
   { intent: 'tasks', en: 'what tasks are due today', da: 'hvilke opgaver skal jeg have lavet i dag', tools: ['vault_search'] },
@@ -260,7 +261,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'watch', en: 'stop the watch on the price', da: 'afslut overvågningen af prisen', tools: ['watch_stop'] },
   { intent: 'settings', en: 'switch the chat model', da: 'skift chatmodel', tools: ['update_settings', 'set_jarvis_model'] },
   { intent: 'settings', en: 'set Jarvis to away mode', da: 'sæt Jarvis i fraværstilstand', tools: ['set_presence_mode', 'set_away_mode'] },
-  { intent: 'inbox', en: 'put this with my loose ends', da: 'læg det her i mine løse ender', tools: ['inbox_capture'] },
+  { intent: 'tasks', en: 'put this with my loose ends', da: 'læg det her i mine løse ender', tools: ['vault_task_create'] },
   { intent: 'proactive', en: 'that finding was not useful', da: 'den observation var ikke nyttig', tools: ['proactive_item_feedback', 'proactive_recent_items', 'proactive_preferences'] },
   { intent: 'proactive', en: 'Find the company on X and follow their product launches', da: 'Find virksomheden på X og følg deres produktlanceringer', tools: ['proactive_x_watch'] },
   { intent: 'workspace', en: 'rename the browser routine', da: 'omdøb browserrutinen', tools: ['task_routines', 'task_recipes'] },
