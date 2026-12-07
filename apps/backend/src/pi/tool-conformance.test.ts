@@ -9,6 +9,7 @@ import { allGroups, buildConformanceWorld } from './conformance/world.testkit.js
 import { coreGroup } from './conformance/groups/core.testkit.js';
 import { hours } from './conformance/groups/notes-cases.testkit.js';
 import { notesGroup } from './conformance/groups/notes.testkit.js';
+import { piClock } from './conformance/groups/pi-situation.testkit.js';
 import { goldenIntents, phraseTable } from './conformance/phrases.testkit.js';
 import { descriptionViolations, harnessManagedNames, nameViolations, schemaViolations, tokensOf } from './conformance/schema.testkit.js';
 import type { ConformanceTurn } from './conformance/mcp-client.testkit.js';
@@ -23,6 +24,30 @@ import { largestSchemas, renderReport, renderTextTable, summarize, type ToolRow 
  */
 const world = await buildConformanceWorld();
 afterAll(async () => { await world.close(); });
+
+it('can cite an original email, a primary calendar event, a Vault note and public research together in one background finding', async () => {
+  const personal = await buildConformanceWorld();
+  const wake = personal.client.openTurn({ wake: true });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(piClock);
+  try {
+    const read = async (name: string, args: Record<string, unknown>) => {
+      await personal.client.find(wake, name);
+      const answer = await personal.client.call(wake, name, args);
+      expect(answer.outcome, answer.raw).toBe('ok');
+      return answer.result;
+    };
+    const note = await read('vault_read', { path: 'Personal/Reading list.md' }) as { evidence: object };
+    const mail = await read('mail_search', { query: 'from:anna invoice' }) as { messages: { evidence: object }[] };
+    const calendar = await read('calendar_list_events', { start: '2026-11-23', end: '2026-11-27' }) as { events: { evidence: object }[] };
+    const news = await read('web_research', { query: 'public library opening hours' }) as { sources: { evidence: object }[] };
+    const evidence = [note.evidence, mail.messages[0]!.evidence, calendar.events[0]!.evidence, news.sources[0]!.evidence];
+    expect(evidence).toMatchObject([{ source: 'notes' }, { source: 'mail' }, { source: 'calendar' }, { source: 'news' }]);
+    expect(JSON.stringify(wake.grant.brain!.evidence)).not.toContain('DKK 12,450');
+    await read('message_dan', { text: 'I checked the original invoice and the calendar entry for your review.',
+      category: 'prep', suggestionScope: 'unknown', evidenceSources: ['notes', 'mail', 'calendar', 'news'], evidence });
+  } finally { vi.useRealTimers(); wake.close(); await personal.close(); }
+}, testTimeoutMs);
 
 type Visibility = 'chat' | 'activation' | 'wake' | 'legacy';
 const visibilityOf = (name: string): Visibility => isCurrentAssistantTool(name) ? 'chat'

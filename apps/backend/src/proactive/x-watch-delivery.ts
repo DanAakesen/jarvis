@@ -1,24 +1,71 @@
 import { createHash } from 'node:crypto';
+import type { XWatchlist } from '@jarvis/contracts';
 import type { InboxStore } from '../inbox/store.js';
 import type { InboxIndex } from '../inbox/item-index.js';
-import type { WatchNotice } from './x-watch-rules.js';
+import { withoutIdComment } from '../inbox/note.js';
+import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS } from '../pi/brain/comms.js';
+import { watchAlertText, type WatchNotice } from './x-watch-rules.js';
+import type { ProactiveEventSink } from './events/types.js';
+import type { PiProactiveEvidence } from '../pi/store.js';
+
+export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?: Pick<InboxIndex, 'complete'>,
+  readWatchlist?: () => Promise<XWatchlist>) {
+  return async (evidence: readonly PiProactiveEvidence[], title: string, text: string, signal: AbortSignal) => {
+    const ids = [...new Set(evidence.map(entry => entry.xPostId))].sort();
+    if (!ids.length || ids.some(id => !id || !/^[1-9]\d{0,19}$/u.test(id))) throw new Error('Unverified X reference');
+    const id = createHash('sha256').update('x-finding:' + ids.join(',')).digest('hex').slice(0, 32);
+    const links = ids.map(postId => 'https://x.com/i/web/status/' + postId);
+    const message = [text, ...links.filter(link => !text.includes(link))].join('\n\n');
+    let inboxOnly = evidence.some(entry => entry.xDelivery === 'inbox');
+    if (readWatchlist) {
+      const { watches } = await readWatchlist();
+      const matches = evidence.map(entry => watches.filter(watch => watch.enabled && entry.xWatchIds?.includes(watch.id)));
+      if (matches.some(group => !group.length)) throw new BrainCommsRefusal('This X finding no longer has an active watch.');
+      inboxOnly = matches.some(group => group.every(watch => watch.delivery === 'inbox'));
+    }
+    if (!inboxOnly && Array.from(message).length > MAX_BRAIN_MESSAGE_CHARACTERS) {
+      throw new BrainCommsRefusal('Shorten the finding so the message and its source links fit in the notification.');
+    }
+    const { item } = await inbox.create({ id, title, note: message, fileTitle: 'Watch finding ' + id,
+      source: 'Jarvis', at: new Date(evidence[0]!.observedAt!) }, signal);
+    if (!item.closed) await index?.complete(id, item.path, item.sha, signal);
+    // A replay after an Inbox write must deliver the same saved finding, even if PI rephrased it.
+    const savedBody = withoutIdComment(item.content).replace(/^# [^\n]*\n+/u, '').split('\n## Trail\n')[0]!.trim();
+    return { id, path: item.path, title: item.title, text: savedBody, inboxOnly: item.closed || inboxOnly };
+  };
+}
 
 export function createXWatchDelivery(
   inbox: Pick<InboxStore, 'create'>,
   index: Pick<InboxIndex, 'complete'> | undefined,
   pushMessage: (id: string, text: string, signal: AbortSignal, title?: string) => Promise<void>,
+  review?: ProactiveEventSink,
 ) {
   return async (notice: DeliveryNotice, signal: AbortSignal) => {
-    const id = createHash('sha256').update('x-watch-post:' + notice.id).digest('hex').slice(0, 32);
-    const { item } = await inbox.create({
-      id, title: notice.title, fileTitle: 'X post ' + notice.id, note: notice.text, source: 'People and topics on X', at: new Date(notice.createdAt),
-    }, signal);
-    if (!item.closed) await index?.complete(id, item.path, item.sha, signal);
-    if (notice.push) await pushMessage(notice.id, notice.text, signal, notice.title);
+    const url = 'https://x.com/i/web/status/' + notice.id;
+    let itemDetail: Record<string, string> = {};
+    let delivery = notice.push ? 'push' : 'inbox';
+    if (notice.reset) {
+      // The owner's immediate reset alert contains the derived Copenhagen time and source link.
+      const id = createHash('sha256').update('x-watch-post:' + notice.id).digest('hex').slice(0, 32);
+      const text = watchAlertText(notice);
+      const { item } = await inbox.create({ id, title: notice.title, fileTitle: 'X post ' + notice.id,
+        note: text, source: 'People and topics on X', at: new Date(notice.createdAt) }, signal);
+      if (!item.closed) await index?.complete(id, item.path, item.sha, signal);
+      if (notice.push) await pushMessage(notice.id, text, signal, notice.title);
+      if (item.closed) return;
+      itemDetail = { inboxId: id, path: item.path };
+      delivery = notice.push ? 'already_notified' : 'inbox_only';
+    }
+    await review?.enqueue({
+      source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + notice.id, material: notice.id,
+      occurredAt: new Date(notice.createdAt), summary: notice.title,
+      detail: { postId: notice.id, url, watchIds: notice.watchIds ?? [], delivery, ...itemDetail },
+    });
   };
 }
 
-type DeliveryNotice = Omit<WatchNotice, 'reset'>;
+type DeliveryNotice = WatchNotice;
 export interface PendingXPost { day: string; notice: DeliveryNotice; waitMs: number }
 export interface XPostDeliveryStore {
   next(): Promise<PendingXPost | null>;

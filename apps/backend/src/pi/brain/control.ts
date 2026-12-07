@@ -81,7 +81,7 @@ export function createBrainControl(options: {
     const now = options.now();
     const brain = options.brain();
     const dayStart = copenhagenDayStart(now);
-    const [state, settings, spent, month, ledgerToday, last, today, situation, slots, digest, outreach, reflection] = await Promise.all([
+    const [state, settings, spent, month, ledgerToday, last, today, situation, currentSlots, digest, outreach, reflection] = await Promise.all([
       options.store.readBrainSwitch(options.owner, signal),
       options.proactive.settings.read(),
       options.proactive.spend.monthTotal(monthKey(now)),
@@ -90,15 +90,16 @@ export function createBrainControl(options: {
       options.store.lastTurn(brainTurnKinds, signal),
       options.store.messagesSince(dayStart, signal, options.owner),
       options.situation.read(signal),
-      brain ? brain.status() : Promise.resolve({
-        used: 0, allowed: 12, remaining: 12, lastAt: null, lastActivationType: null,
-        lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false,
-        queue: { pending: 0, leased: 0, retrying: 0 },
-      } as const),
+      brain?.status(),
       brain?.lastDigest?.() ?? Promise.resolve(null),
       brain?.lastOutreach?.() ?? Promise.resolve(null),
       options.lastReflection?.().catch(() => null) ?? Promise.resolve(null),
     ]);
+    const slots = currentSlots ?? {
+      used: 0, allowed: settings.backgroundTurnsPerDay, remaining: settings.backgroundTurnsPerDay,
+      lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false,
+      queue: { pending: 0, leased: 0, retrying: 0 },
+    };
     return {
       available: brain !== undefined, enabled: state.enabled, updatedAt: state.updatedAt?.toISOString() ?? null, paused: settings.paused,
       budget: {

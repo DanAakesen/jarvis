@@ -126,6 +126,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
   });
   const events = createEventPath({
     enabled: options.eventsEnabled === true,
+    googleApiClient: options.googleApiClient,
     brain: brain && ((queue) => brain(queue, afterScheduledWake)),
     ownerObjectId: options.ownerObjectId,
     pool: options.pool,

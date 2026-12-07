@@ -77,7 +77,7 @@ function fixture(options: { model?: (prompt: { system: string; user: string }, s
     store,
     memoryStore: { getSourceMessage: async () => null },
     credentials: creds.credentials,
-    routes: [createInboxRoutes({ capture, credentials: creds.credentials, ownerObjectId: config.auth.ownerObjectId })],
+    routes: [createInboxRoutes({ capture, store, credentials: creds.credentials, ownerObjectId: config.auth.ownerObjectId })],
   });
   const owner = options.owner === false
     ? { objectId: 'someone-else', tenantId: config.auth.tenantId, displayName: 'Other' }
@@ -96,13 +96,31 @@ function fixture(options: { model?: (prompt: { system: string; user: string }, s
 }
 
 describe('inbox capture endpoint', () => {
+  it('lists only owner inbox items, filters by explicit scope, and leaves legacy scope unknown', async () => {
+    const { app, files, creds } = fixture();
+    const { credential } = await creds.credentials.issue('Shortcut');
+    files.set('Inbox/2026-11-14 Work item.md', '# Work item\n\nwork body\n\n<!-- jarvis-inbox-scope:work -->\n\n<!-- jarvis-inbox:11111111 -->\n');
+    files.set('Inbox/2026-11-14 Old item.md', '# Old item\n\nlegacy body\n\n<!-- jarvis-inbox:22222222 -->\n');
+    const listed = await app.inject({ method: 'GET', url: '/inbox/items', headers: { authorization: ownerToken } });
+    expect(listed.statusCode).toBe(200);
+    expect(listed.json().items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ title: 'Work item', scope: 'work' }),
+      expect.objectContaining({ title: 'Old item' }),
+    ]));
+    expect(listed.json().items.find((item: { title: string }) => item.title === 'Old item')).not.toHaveProperty('scope');
+    const filtered = await app.inject({ method: 'GET', url: '/inbox/items?scope=work', headers: { authorization: ownerToken } });
+    expect(filtered.json().items.map((item: { title: string }) => item.title)).toEqual(['Work item']);
+    expect(JSON.stringify(filtered.json())).not.toContain('jarvis-inbox-scope');
+    expect((await app.inject({ method: 'GET', url: '/inbox/items', headers: { authorization: bearer(credential) } })).statusCode).toBe(403);
+  });
+
   it('saves raw text from a Shortcut with a write-only credential and keeps the words verbatim', async () => {
     const { post, creds, files } = fixture();
     const { credential } = await creds.credentials.issue('iPhone Shortcut');
     const response = await post('/inbox/capture', { captureId, text: 'we should do a padel night before Christmas', source: 'shortcut' }, bearer(credential));
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ repeated: false, triaged: false, saved: [{ title: 'we should do a padel night before Christmas' }] });
-    expect(response.json().confirmation).toBe('Saved to the inbox: we should do a padel night before Christmas.');
+    expect(response.json().confirmation).toBe('Saved to Jarvis Inbox: we should do a padel night before Christmas.');
     const [content] = [...files.values()];
     expect(content).toContain('> Dan, 14 Nov 22:41, Shortcut: "we should do a padel night before Christmas"');
     expect(JSON.stringify(response.json())).not.toContain('Inbox/');

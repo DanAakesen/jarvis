@@ -28,6 +28,7 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   calendar_confirm_change: action,
   calendar_create_event: action,
   calendar_create_events: action,
+  calendar_add_travel_buffer: action,
   calendar_delete_event: action,
   calendar_move_event: action,
   calendar_update_event: action,

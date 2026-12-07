@@ -113,6 +113,31 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(object["operations"] as? [[String: String]], [["op": "pinNote", "path": "Sample.md"]])
     }
 
+    func testInboxItemsReadSupportsScopeFilterAndUnknownLegacyScope() async throws {
+        let body: [String: Any] = [
+            "items": [
+                ["id": "11111111", "path": "Inbox/2026-12-01 Work idea.md", "title": "Work idea",
+                 "excerpt": "Plan", "scope": "work", "date": "2026-12-01", "closed": false],
+                ["id": "22222222", "path": "Inbox/Old idea.md", "title": "Old idea", "excerpt": "", "closed": false],
+            ],
+            "truncated": false,
+        ]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: body)),
+            .response(jsonResponse(status: 200, body: body)),
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let all = try await notes.inboxItems()
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(all[0].scope, .work)
+        XCTAssertNil(all[1].scope)
+        _ = try await notes.inboxItems(scope: .personal)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), ["/api/inbox/items", "/api/inbox/items"])
+        XCTAssertEqual(requests[0].url.query, "limit=200")
+        XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
+    }
+
     func testTodayBudgetKeepsVisibleTargetsWhenActiveEnergyIsUnknown() throws {
         let data = Data(#"{"localDate":"2026-05-02","kcal":{"restingKcal":1950,"activeKcal":null,"deficitKcal":0,"remainingKcal":null}}"#.utf8)
         let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: data)

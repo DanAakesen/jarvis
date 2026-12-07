@@ -3,14 +3,36 @@ import type { VaultIndexStore } from '../database/memory-store.js';
 import { MAX_VAULT_FILE_BYTES } from './github-client.js';
 import { createVaultModule } from './index.js';
 import { mapGithubWebhook } from '../github/webhook-mapping.js';
-import { vaultDigestChange } from '../proactive/events/digest.js';
+import { vaultChangeEvent } from '../proactive/events/digest.js';
 import { contextOnlyReason } from '../proactive/events/types.js';
+import { defaultBrainInstructions } from '../proactive/brain-instructions.js';
 import { formatWake } from '../pi/brain/wake.js';
 import type { VaultIndexChange } from './index.js';
 
 const sha = (digit: string) => digit.repeat(40);
 
 describe('vault index synchronization', () => {
+  it('retires operational index copies without reading them again or waking PI', async () => {
+    const retired = ['PI/Log/Decisions.md', 'Inbox/Example.md', 'PI/Watches/Closed/Example.md'];
+    const retained = ['Personal/Task inbox.md', 'Work/Task inbox.md', 'PI/Notes/Vault map.md', 'PI/Notes/PrivateFolder/Document.md'];
+    const paths = [...retired, ...retained];
+    const client = {
+      tree: async () => paths.map(path => ({ path, sha: sha('b') })),
+      read: vi.fn(async (path: string) => ({ path, sha: sha('b'), content: '# Example' })),
+    };
+    const index = {
+      files: async () => paths.map(path => ({ path, blobSha: sha('b') })),
+      deleteFiles: vi.fn(async () => {}), supportsVectorSearch: () => false,
+    };
+    const onIndexChange = vi.fn(async () => {});
+    const module = createVaultModule({ client: client as never, indexStore: index as unknown as VaultIndexStore,
+      memoryStore: { getSourceMessage: vi.fn() }, onIndexChange });
+    await expect(module.synchronize(AbortSignal.timeout(5_000))).resolves.toEqual({ added: 0, changed: 0, removed: 3 });
+    expect(index.deleteFiles).toHaveBeenCalledWith(retired, expect.any(AbortSignal));
+    expect(client.read).not.toHaveBeenCalled();
+    expect(onIndexChange).not.toHaveBeenCalled();
+  });
+
   it('wakes on a mirrored owner edit using the previous Git blob, even during startup catch-up', async () => {
     const now = new Date('2026-12-06T16:20:00Z');
     const commit = sha('e');
@@ -40,7 +62,7 @@ describe('vault index synchronization', () => {
     await module.queueSynchronization({ commit });
     expect(changes).toHaveLength(1);
     expect(client.readBlob).toHaveBeenCalledWith(sha('a'), expect.any(AbortSignal));
-    const event = vaultDigestChange(changes[0]!, now);
+    const event = vaultChangeEvent(changes[0]!, now);
     expect(event.detail?.after).toContain('Prefer a direct train.');
     expect(event.detail?.before).not.toContain('direct train');
     expect(event).toMatchObject({ source: 'notes', kind: 'vault.priority_changed' });
@@ -49,12 +71,14 @@ describe('vault index synchronization', () => {
     const queued = { ...event, detail: event.detail!, id: 'priority-event', receivedAt: now, attempts: 0 };
     const wake = { runId: 'fixture', now, timeZone: 'Europe/Copenhagen', events: [queued] };
     const prompt = formatWake(wake);
-    expect(prompt).toContain(JSON.stringify({ source: 'notes', ref: queued.id, identity: event.identity,
-      label: event.summary, observedAt: now.toISOString(), verifiedAt: now.toISOString() }));
+    expect(prompt).toContain(`- ${queued.id} | notes:vault.priority_changed`);
     expect(prompt).toContain('Prefer a direct train.');
-    expect(prompt).toContain('current first-party documentation');
-    expect(prompt).toContain('Lead with the result of that work');
-    expect(formatWake({ ...wake, morningCheckIn: true })).toContain('Include it in the single morning update.');
+    expect(prompt).toContain(defaultBrainInstructions);
+    const morning = formatWake({ ...wake, morningCheckIn: true, brainInstructions: 'Investigate the updated priority.' });
+    expect(morning).toContain('Investigate the updated priority.');
+    expect(morning).toContain('Prefer a direct train.');
+    expect(morning).toContain('The server delivers your final answer once.');
+    expect(morning).not.toContain(defaultBrainInstructions);
   });
   it('records each changed note and verifies the Jarvis write against its signed push commit', async () => {
     const first = 'Projects/Example.md';

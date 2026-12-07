@@ -4,7 +4,9 @@ import {
   type InboxCaptureCredentials,
 } from '../auth/inbox-capture-credential.js';
 import { createInboxCapture, MAX_RAW_CAPTURE_CHARACTERS, captureSources } from './capture.js';
-import { InboxError } from './note.js';
+import { InboxError, type InboxScope } from './note.js';
+import { itemSummary } from './module.js';
+import type { InboxStore } from './store.js';
 
 const apiError = { type: 'object', properties: { error: { type: 'string' } }, required: ['error'], additionalProperties: false };
 const savedItems = {
@@ -24,6 +26,7 @@ function titleList(items: ReadonlyArray<{ title: string }>): string {
 
 export function createInboxRoutes(options: {
   readonly capture: ReturnType<typeof createInboxCapture>;
+  readonly store: InboxStore;
   readonly credentials?: InboxCaptureCredentials | undefined;
   readonly ownerObjectId: string;
 }): FastifyPluginAsync {
@@ -34,6 +37,58 @@ export function createInboxRoutes(options: {
   };
 
   return async (app) => {
+    app.get<{ Querystring: { scope?: InboxScope; includeClosed?: boolean; query?: string; limit?: number } }>('/inbox/items', {
+      schema: {
+        querystring: {
+          type: 'object',
+          properties: {
+            scope: { type: 'string', enum: ['work', 'personal'] },
+            includeClosed: { type: 'boolean', default: false },
+            query: { type: 'string', maxLength: 300 },
+            limit: { type: 'integer', minimum: 1, maximum: 200, default: 100 },
+          },
+          additionalProperties: false,
+        },
+        response: {
+          200: {
+            type: 'object',
+            properties: {
+              items: { type: 'array', items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' }, path: { type: 'string' }, title: { type: 'string' },
+                  scope: { type: 'string', enum: ['work', 'personal'] }, excerpt: { type: 'string' },
+                  date: { type: 'string' }, closed: { type: 'boolean' },
+                },
+                required: ['id', 'path', 'title', 'excerpt', 'closed'],
+                additionalProperties: false,
+              } },
+              truncated: { type: 'boolean' },
+            },
+            required: ['items', 'truncated'],
+            additionalProperties: false,
+          },
+          400: apiError, 403: apiError, 503: apiError,
+        },
+      },
+    }, async (request, reply) => {
+      if (!ownerOnly(request, reply)) return;
+      try {
+        const { items, truncated } = await options.store.list({
+          ...(request.query.scope ? { scope: request.query.scope } : {}),
+          ...(request.query.includeClosed ? { includeClosed: true } : {}),
+          ...(request.query.query ? { query: request.query.query } : {}),
+          ...(request.query.limit ? { limit: request.query.limit } : {}),
+        }, AbortSignal.timeout(20_000));
+        reply.header('Cache-Control', 'no-store');
+        return { items: items.map((item) => itemSummary(item)), truncated };
+      } catch (error) {
+        if (error instanceof InboxError && error.code === 'invalid') return reply.code(400).send({ error: error.message });
+        request.log.warn({ msg: 'inbox.tool', tool: 'inbox_items', outcome: 'error' }, 'inbox.tool');
+        return reply.code(503).send({ error: 'Inbox is unavailable.' });
+      }
+    });
+
     app.post<{ Body: unknown }>(inboxCapturePath, {
       bodyLimit: 16 * 1024,
       schema: {
@@ -43,6 +98,7 @@ export function createInboxRoutes(options: {
             captureId: { type: 'string', minLength: 16, maxLength: 64 },
             text: { type: 'string', minLength: 1, maxLength: MAX_RAW_CAPTURE_CHARACTERS },
             source: { type: 'string', enum: [...captureSources] },
+            scope: { type: 'string', enum: ['work', 'personal'] },
           },
           required: ['captureId', 'text'],
           additionalProperties: false,
@@ -72,7 +128,7 @@ export function createInboxRoutes(options: {
           saved: result.items.map(({ id, title }) => ({ id, title })),
           repeated: result.repeated,
           triaged: result.repeated ? false : result.triaged,
-          confirmation: `${result.repeated ? 'Already in the inbox' : 'Saved to the inbox'}: ${titleList(result.items)}.`,
+          confirmation: `${result.repeated ? 'Already in Jarvis Inbox' : 'Saved to Jarvis Inbox'}: ${titleList(result.items)}.`,
         };
       } catch (error) {
         if (error instanceof InboxError) {

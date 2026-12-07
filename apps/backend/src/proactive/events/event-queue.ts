@@ -115,12 +115,13 @@ export interface EventQueueStore {
   /** Cancels one stable identity without deleting its evidence. */
   cancel(identity: string, now: Date, reason: string): Promise<boolean>;
   hasWork(now: Date): Promise<boolean>;
+  peekDue(now: Date, limit: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   /** When the earliest unprocessed event becomes due, or null when none is waiting. */
   nextDueAt(): Promise<Date | null>;
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
-  retryLater(ids: readonly string[], retryAt: Date): Promise<void>;
+  retryLater(ids: readonly string[], retryAt: Date, reason?: 'deferred'): Promise<void>;
   /** Records a model call before it is made; every call counts toward the daily limit, whatever its outcome. */
   startBatch(
     batchId: string,
@@ -335,6 +336,10 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         ));
       return times.length ? new Date(Math.min(...times)) : null;
     },
+    async peekDue(now, limit, digestBefore) {
+      return [...rows.values()].filter(row => due(row, now, digestBefore))
+        .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit).map(view);
+    },
     async claim(now, limit, leaseMs, digestBefore) {
       const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
         .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit);
@@ -355,10 +360,11 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         row.reopenable = reopenable === true;
       }
     },
-    async retryLater(ids, retryAt) {
+    async retryLater(ids, retryAt, reason) {
       for (const id of ids) {
         const row = rows.get(id);
         if (!row || row.processedAt) continue;
+        if (reason === 'deferred' && row.claimedUntil) row.attempts = Math.max(0, row.attempts - 1);
         row.claimedUntil = null;
         row.retryAt = retryAt;
       }

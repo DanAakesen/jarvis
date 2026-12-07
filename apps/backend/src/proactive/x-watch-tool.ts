@@ -27,7 +27,7 @@ export const proactiveXWatchTool: JarvisTool = {
     additionalProperties: false,
   },
   async execute(raw, request, signal) {
-    if (!isPiCall(request) || request.jarvisPi !== 'turn') {
+    if (!isPiCall(request)) {
       throw new ToolRefusal('Manage people and topics on X in a Chat or Voice turn.');
     }
     const store = request.server.settingsStore;
@@ -39,6 +39,7 @@ export const proactiveXWatchTool: JarvisTool = {
       if (Object.keys(input).length !== 1) throw new ToolRefusal('List only takes the operation field.');
       return (await readSettings(store)).xWatchlist;
     }
+    if (request.jarvisPi !== 'turn') throw new ToolRefusal('Add people and topics on X in a Chat or Voice turn.');
     const candidate = parseWatch(input);
     const matchingInterest = (interest: string) => interest.toLowerCase().replace(/\s+/gu, ' ');
     const candidateInterest = matchingInterest(candidate.interest);

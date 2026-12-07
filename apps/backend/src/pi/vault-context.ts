@@ -1,6 +1,7 @@
 import type { VaultGraphFile, VaultIndexStore, VaultSearchHit } from '../database/memory-store.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { indexedManagedVaultMap, MANAGED_VAULT_MAP_PATH } from './managed-vault-map.js';
+import { isOperationalDocumentPath } from '../database/operational-paths.js';
 
 const MAP_MAX_FILES = 80;
 const MAP_MAX_CHARACTERS = 3_000;
@@ -11,6 +12,7 @@ const MAP_RETRY_MS = 60_000;
 function safeMetadata(file: VaultGraphFile): boolean {
   return !file.path.startsWith('.') && !/(?:^|\/)\.(?:github|obsidian|codex|vscode)(?:\/|$)/iu.test(file.path) &&
     !file.path.startsWith('PI/Log/') && !file.path.startsWith('PI/Notes/') &&
+    file.path !== MANAGED_VAULT_MAP_PATH && !isOperationalDocumentPath(file.path) &&
     !hasCredentialMarker(file.path) && !hasCredentialMarker(file.title ?? '');
 }
 

@@ -4,6 +4,11 @@
 
 | Date | Decision |
 | --- | --- |
+| 2026-12-07 — Jarvis Inbox scope and Proactive access | Keep owner Inbox notes separate from Proactive Findings. Show Inbox inside existing Proactive areas on iPhone, Windows desktop and web, with All, Work and Personal filters. Store only explicitly known scope; omit scope for legacy notes and keep metadata out of visible content. |
+| 2026-12-07 — #2185 operational document SQL cutover | Import only paths accepted by the shared Inbox and PI operational path guards. The admin runner uses the Vault GitHub App's read-only Contents permission, validates Git blob SHAs, pins and rechecks the full `master` tree around a transactional SQL activation, and records a stable path/SHA manifest. Same-manifest retries are safe; a changed manifest stops. Verification allows reviewed source deletions after cleanup but flags changed or new operational files. The cutover is a separate operator action; health and deployment do not run it. |
+| 2026-12-07 — Proactive calendar and research | Use corroborating mail or Vault details to fill a missing appointment address on the primary calendar. Reserve 30 minutes as estimated travel on either side when the corresponding location is unknown. An open choice in the owner's priorities can justify a comparison and a standing watch for material changes. |
+| 2026-12-07 — Direct provider evidence | PI can cite a record it retrieved during an active wake, including an archived email outside the recent situation sample. At message commit, recheck source enablement and invalidation. Citations from the situation sample retain their generation checks. |
+| 2026-12-07 — Background turn allowance | The owner can select 1–30 combined event and scheduled turns per Copenhagen day. The default stays at 12, and widening the range preserves saved preferences and the monthly spending limit. |
 | 2026-12-06 — Vault priority updates | Compare the previously indexed Git blob with the current root `p0.md`. A material owner edit, including one delivered by the Vault mirror, queues a budgeted wake with both excerpts. Initial indexing and verified Jarvis writes do not notify. |
 | 2026-12-06 — Calendar recurrence and editing | Use native Google repeat rules and open one iPhone editor from a timed or all-day Day/Week event or an agenda row. **This event** targets that occurrence. **Entire series** loads the master, its dates and its ETag. Keep unrecognized rules until the owner selects a new pattern. |
 | 2026-12-06 — proactive APNs reply text | Use a concise, contextual title from the same PI turn or deterministic sender and the full persisted PI message as the alert body, preserving multiline text and truncating only at the serialized 4,096-byte APNs limit. Older pending rows derive title from run type or evidence category. Keep ordinary Chat reply previews unchanged and reuse the existing outbox identity and retry path. |
@@ -28,6 +33,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 | 2026-11-21 — [#2011](https://github.com/DanAakesen/jarvis/issues/2011), [#2012](https://github.com/DanAakesen/jarvis/issues/2012) | Prefer model judgement and deterministic checks for exact results. No new PI approvals, confirmations or guardrails except for DELETE. Banking is outside this rule. |
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
+
+### 2026-12-07 · Investigate changes across connected sources
+
+When a paid turn must wait, retain the underlying events. At the next eligible turn, refresh the evidence and evaluate related changes together. An earlier snapshot or an undelivered suggestion is never the decision for the new turn.
+
+Capture provider changes independently of paid PI turns. Group pending changes under the existing wake and spend budgets. Use the same investigation instructions for Gmail, the primary Google Calendar, GitHub, Vault, permissioned location and watched X posts. PI uses the editable Proactive routine to judge live news against current priorities. Ordinary X matches only deliver a finding with its source link when useful. Preserve each watch’s delivery choice. Keep source posts out of durable storage. A question from any personal source can prompt budgeted public research on the web or a one-time X search beyond saved watches. Personal facts are reconciled against Gmail, the primary calendar and the Vault. Tibo reset alerts remain immediate. A notification should contribute a verified consequence, completed preparation or a concrete decision. The daily PI log records what was checked and why a group was sent, deferred or left quiet. This changes the December 6 digest routing for external Vault and GitHub changes.
 
 ### 2026-12-06 · Load one shared Soul on PI and Home
 
@@ -70,7 +81,7 @@ Dan selected a single subscription-backed image route. GPT-6 Luna handles image 
 
 ### 2026-12-03 · Share X interests and delivery settings
 
-Require a description of what matters for each handle or topic. Use a single filtered X stream for all entries. Save matching posts to Inbox and let the owner enable phone notifications per entry.
+Require a description of what matters for each handle or topic. Use a single filtered X stream for all entries. The December 7 decision supersedes the original Inbox storage policy. Inbox now contains Jarvis's finding and the source link.
 
 ### 2026-12-02 · Route Windows actions to their origin
 

@@ -17,6 +17,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'location', en: 'where am I', da: 'hvor er jeg', tools: ['get_current_location'] },
   { intent: 'weather', en: 'what is the weather in Aarhus tomorrow', da: 'hvordan er vejret i Aarhus i morgen', tools: ['weather'] },
   { intent: 'weather', en: 'will it rain this weekend', da: 'bliver det regnvejr i weekenden', tools: ['weather'] },
+  { intent: 'X news', en: 'search recent public posts on X for model releases', da: 'søg efter offentlige opslag på X om nye modeller', tools: ['search_x'] },
   // Memory
   { intent: 'remember', en: 'remember that I prefer my coffee black', da: 'husk at jeg helst vil have sort kaffe', tools: ['memory_remember'] },
   { intent: 'remember', en: 'do not forget that my sister’s birthday is on 3 March', da: 'glem ikke at min søsters fødselsdag er den 3. marts', tools: ['memory_remember'] },
@@ -39,6 +40,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'calendar', en: 'when is my next meeting', da: 'hvornår er mit næste møde', tools: ['calendar_next_event'] },
   { intent: 'calendar', en: 'add a meeting with Anna tomorrow at 10 to my calendar', da: 'opret en aftale med Anna i morgen klokken 10', tools: ['calendar_create_event'] },
   { intent: 'calendar', en: 'add a recurring calendar event every Monday at 10', da: 'opret en tilbagevendende aftale hver mandag klokken 10', tools: ['calendar_create_event'] },
+  { intent: 'calendar', en: 'add an 18 minute travel buffer from my office to the clinic before my meeting', da: 'tilføj 18 minutters transporttid fra kontoret til klinikken før mit møde', tools: ['calendar_add_travel_buffer'] },
   { intent: 'calendar', en: 'change my recurring calendar meeting to every other week', da: 'ændr den tilbagevendende kalenderaftale til hver anden uge', tools: ['calendar_update_event'] },
   { intent: 'calendar', en: 'when am I free on Friday', da: 'hvornår har jeg tid på fredag', tools: ['calendar_find_free_slots'] },
   { intent: 'calendar', en: 'move my dentist appointment to Monday', da: 'flyt min tandlægetid til mandag', tools: ['calendar_move_event', 'calendar_update_event'] },

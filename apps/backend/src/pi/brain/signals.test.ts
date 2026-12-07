@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
+import { createInboxStore } from '../../inbox/store.js';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
@@ -20,6 +22,7 @@ import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { createBrain } from './runner.js';
 import { createBrainTools } from './tools.js';
+import { readWakeSources } from './wake-sources.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const owner = config.auth.ownerObjectId;
@@ -53,7 +56,7 @@ const emptySituation = (): Awaited<ReturnType<PiSituationService['read']>> => ({
 });
 
 /** The real brain loop and the real `message_dan` behind the real `/pi/mcp` door, with a scripted stand-in for the model. */
-function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, unknown>) => Promise<{ outcome: string; result: Record<string, unknown> }>) => Promise<void> = async () => {}) {
+function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, unknown>) => Promise<{ outcome: string; result: Record<string, unknown> }>) => Promise<void> = async () => {}, priority?: string) {
   const queue = createMemoryEventQueueStore();
   const piStore = createMemoryPiStore(() => NOW);
   const proactive = createMemoryProactiveStore(owner);
@@ -65,11 +68,12 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   const comms = createBrainComms({
     conversations: conversations.store, ownerObjectId: owner, push: (message) => pushes.push(message), announce: () => {}, now: () => NOW,
   });
-  const situation = { async read() { return emptySituation(); } } as never;
+  const readSituation = vi.fn(async () => emptySituation());
+  const situation = { read: readSituation } as never;
   const app = buildApp(config, undefined, {
     modules: [coreModule, {
       id: 'pi',
-      tools: createBrainTools({ registry, comms, proactive, situation, area: createPiArea({ vault }), now: () => NOW }),
+      tools: createBrainTools({ registry, comms, proactive, situation, deliverXFinding: createXFindingDelivery(createInboxStore({ vault })), area: createPiArea({ vault }), now: () => NOW }),
       registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges: [] }),
     }],
     auth: async () => { throw new Error('rejected'); },
@@ -100,13 +104,16 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   });
   const brain = createBrain({
     queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner,
+    ...(priority ? { readWakeSources: (context, recordPriority) => readWakeSources([], context, {
+      read: async path => ({ path, sha: 'b'.repeat(40), content: priority }),
+    }, recordPriority) } : {}),
     timeZone: 'Europe/Copenhagen', now: () => NOW,
   });
   const ready = piStore.writeBrainSwitch(owner, true, NOW, signal());
   const tick = async () => { await ready; return brain.tick(signal()); };
   // What the queue's entrance does after an insert: tell the loop there is work.
   const offer = async (event: ProactiveEventInput) => { await queue.enqueue(event, NOW); brain.wake(); };
-  return { queue, proactive, conversations, pushes, gateway, tick, offer };
+  return { queue, proactive, conversations, pushes, gateway, vault, tick, offer, readSituation };
 }
 
 /** What a model can read off a wake: the event's ID, both printed instants, its summary and the detail. Nothing else. */
@@ -125,11 +132,17 @@ describe('a wake about each new signal can tell Dan through the real message_dan
     ['reminder.delivery_failed', failedReminder, 'todos', 'todo'],
   ];
 
-  it.each(Object.keys(queuedWebhooks) as Array<keyof typeof queuedWebhooks>)('skips queued GitHub activity: %s', async (name) => {
-    const t = setup();
-    await t.offer(githubSignal(name));
-    expect(await t.tick()).toMatchObject({ outcome: 'filtered', claimed: 1 });
-    expect(t.gateway.wakes).toHaveLength(0);
+  it.each(Object.keys(queuedWebhooks) as Array<keyof typeof queuedWebhooks>)('reviews queued GitHub activity promptly: %s', async (name) => {
+    const t = setup(async wake => {
+      expect(wake.run.evidence).toContainEqual(expect.objectContaining({ source: 'factory' }));
+      expect(wake.body).toContain(githubSignal(name).summary);
+    });
+    const event = githubSignal(name);
+    await t.offer(event);
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]?.body).toContain('Activation: type=event source=github.');
+    expect(t.gateway.wakes[0]?.run.evidence).toContainEqual(expect.objectContaining({ source: 'factory' }));
     expect(t.pushes).toHaveLength(0);
   });
 
@@ -163,6 +176,92 @@ describe('a wake about each new signal can tell Dan through the real message_dan
     await t.offer(failedReminder);
     await t.tick();
     expect(printedEvent(t.gateway.wakes[0]!.body, 'reminder.delivery_failed').line).toContain('detail={"evidenceSources":["todos"]');
+  });
+
+  it.each(['inbox_only', 'already_notified'])('checks a watched post against the current priority and honors %s', async delivery => {
+    const outcomes: string[] = [];
+    const t = setup(async (wake, tell) => {
+      const eventIds = [printedEvent(wake.body, 'watch.matched').id];
+      const message = { category: 'news', suggestionScope: 'personal', text: 'Desktop handoffs are available. Mobile support remains unverified.', eventIds };
+      outcomes.push((await tell({ ...message, evidenceSources: ['x'] })).outcome);
+      const tuple = JSON.parse(wake.body.split('Priority evidence for message_dan: ')[1]!.split('\n')[0]!);
+      outcomes.push((await tell({ ...message, evidenceSources: ['x', 'notes'], evidence: [tuple] })).outcome);
+    }, 'Shortlist a tool with both desktop and mobile handoffs.');
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const post = { source: 'x', kind: 'watch.matched', dedupeKey: 'post:100', summary: 'Desktop handoffs released',
+      detail: { delivery, watchIds: ['p1', 't2'] }, occurredAt: NOW };
+    await t.offer(post);
+    expect(await t.tick()).toMatchObject({ outcome: 'done' });
+    expect(outcomes).toEqual(['refused', delivery === 'inbox_only' ? 'refused' : 'ok']);
+    expect(t.readSituation).not.toHaveBeenCalled();
+    await t.offer(post);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.pushes).toHaveLength(delivery === 'inbox_only' ? 0 : 1);
+  });
+
+  it('creates no Inbox item or push when an ordinary watched post has no useful finding', async () => {
+    const t = setup(async () => {});
+    await t.proactive.settings.patch({ sources: { x: true } });
+    await t.offer({ source: 'x', kind: 'watch.matched', dedupeKey: 'post:101', summary: 'Watch match',
+      detail: { postId: '101', delivery: 'push' }, occurredAt: NOW });
+    expect(await t.tick()).toMatchObject({ outcome: 'done' });
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toEqual([]);
+    expect(t.pushes).toEqual([]);
+  });
+
+  it.each(['push', 'inbox'])('delivers the finding and source link under the %s policy', async delivery => {
+    const t = setup(async (wake, tell) => {
+      const id = printedEvent(wake.body, 'watch.matched').id;
+      expect((await tell({ category: 'news', suggestionScope: 'personal', text: 'Your desktop handoff test can proceed.',
+        title: 'Desktop handoffs available', evidenceSources: ['x'], eventIds: [id] })).outcome).toBe('ok');
+    });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const post = { source: 'x', kind: 'watch.matched', dedupeKey: 'post:100', summary: 'Watch match',
+      detail: { postId: '100', delivery }, occurredAt: NOW };
+    await t.offer(post);
+    expect(await t.tick()).toMatchObject({ outcome: 'done' });
+    const cards = [...t.vault.files].filter(([path]) => path.startsWith('Inbox/'));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]![1]).toContain('Your desktop handoff test can proceed.');
+    expect(cards[0]![1]).toContain('https://x.com/i/web/status/100');
+    await t.offer(post);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.pushes).toHaveLength(delivery === 'push' ? 1 : 0);
+  });
+
+  it('joins a changed venue, calendar and location into one evidenced chat delivery and ignores replay', async () => {
+    const records: ProactiveEventInput[] = [
+      { source: 'mail', kind: 'message.new', dedupeKey: 'mail-17', summary: 'Organizer moved workshop to Hall B',
+        detail: { threadId: 'thread-17' }, occurredAt: NOW },
+      { source: 'calendar', kind: 'event.updated', dedupeKey: 'cal-21', summary: 'Workshop still lists Hall A',
+        detail: { calendarId: 'primary', eventId: 'workshop', location: 'Hall A' }, occurredAt: NOW },
+      { source: 'location', kind: 'observation.changed', dedupeKey: 'loc-4', summary: 'Near Hall A',
+        detail: { city: 'Hall A district' }, occurredAt: NOW },
+    ];
+    const t = setup(async (wake, tell) => {
+      const eventIds = records.map(record => printedEvent(wake.body, record.kind).id);
+      const message = {
+        title: 'Workshop venue changed', text: 'The organizer moved the workshop to Hall B. Your calendar still says Hall A, near your last reported location.',
+        category: 'prep', suggestionScope: 'work', evidenceSources: ['mail', 'calendar', 'location'],
+      };
+      expect((await tell({ ...message, eventIds: [eventIds[0], eventIds[1], 'unrelated-record'] })).outcome).toBe('refused');
+      expect((await tell({ ...message, eventIds })).outcome).toBe('ok');
+    });
+    for (const record of records) await t.offer(record);
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 3 });
+    const receipts = [...t.conversations.proactiveReceipts.values()];
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]!.evidence.map(item => item.source).sort()).toEqual(['calendar', 'location', 'mail']);
+    const log = [...t.vault.files].find(([path]) => path.startsWith('PI/Log/'))?.[1];
+    expect(log).toContain(`Chat message ${receipts[0]!.messageId} cites:`);
+    for (const item of receipts[0]!.evidence) expect(log).toContain(item.ref);
+    for (const record of records) await t.offer(record);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.pushes).toHaveLength(1);
   });
 });
 

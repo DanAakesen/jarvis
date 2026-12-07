@@ -96,6 +96,55 @@ final class PiRuntimeTests: XCTestCase {
         }
     }
 
+    func testBackgroundMovementRequiresExplicitOptInAndAlwaysForColdStart() {
+        typealias Authorization = DeviceLocationSettings.Authorization
+
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .always, enabled: false, sourceEnabled: true
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .denied, enabled: true, sourceEnabled: true
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .notDetermined, enabled: true, sourceEnabled: true
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .always, enabled: true, sourceEnabled: false
+        ))
+        XCTAssertTrue(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .whenInUse, enabled: true, sourceEnabled: true
+        ))
+        XCTAssertTrue(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .always, enabled: true, sourceEnabled: true
+        ))
+
+        XCTAssertTrue(DeviceLocationSettings.shouldHoldBackgroundSession(authorization: .whenInUse, enabled: true))
+        XCTAssertFalse(DeviceLocationSettings.shouldHoldBackgroundSession(authorization: .always, enabled: true))
+        XCTAssertFalse(DeviceLocationSettings.shouldHoldBackgroundSession(authorization: .whenInUse, enabled: false))
+
+        XCTAssertFalse(DeviceLocationSettings.canRelaunchForSignificantChanges(authorization: .whenInUse, enabled: true))
+        XCTAssertTrue(DeviceLocationSettings.canRelaunchForSignificantChanges(authorization: .always, enabled: true))
+        XCTAssertFalse(DeviceLocationSettings.canRelaunchForSignificantChanges(authorization: Authorization.always, enabled: false))
+    }
+
+    func testLocationWriteOrderRejectsOlderFixesAndAlreadyPersistedObservations() {
+        XCTAssertFalse(DeviceLocationSettings.shouldWriteLatestObservation(
+            observedAt: 100, newestRequestedAt: 101, latestPersistedAt: 99
+        ))
+        XCTAssertTrue(DeviceLocationSettings.shouldWriteLatestObservation(
+            observedAt: 101, newestRequestedAt: 101, latestPersistedAt: 99
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldWriteLatestObservation(
+            observedAt: 100, newestRequestedAt: 101, latestPersistedAt: 101
+        ))
+    }
+
+    func testBackgroundLocationWriteRequiresCurrentOwnerSourceConfirmation() {
+        XCTAssertTrue(DeviceLocationSettings.allowsBackgroundWrite(sourceEnabled: true))
+        XCTAssertFalse(DeviceLocationSettings.allowsBackgroundWrite(sourceEnabled: false))
+        XCTAssertFalse(DeviceLocationSettings.allowsBackgroundWrite(sourceEnabled: nil))
+    }
+
     func testBackgroundInstructionsUseTheSavedRevisionAndSurviveRebase() throws {
         let initial = JarvisProactiveConfig(brainInstructions: "Default procedure")
         var editor = JarvisProactiveSettingsEditor(settings: initial)
@@ -112,11 +161,15 @@ final class PiRuntimeTests: XCTestCase {
     }
 
     func testProactiveEditorPatchesTheCombinedBackgroundTurnAllowance() throws {
-        let config = JarvisProactiveConfig(monthlyBudgetDkk: 100, backgroundTurnsPerDay: 12)
+        let config = JarvisProactiveConfig(monthlyBudgetDkk: 100)
+        XCTAssertEqual(config.backgroundTurnsPerDay, 12)
+        XCTAssertEqual(JarvisProactiveLimits.backgroundTurnsRange, 1...30)
+        XCTAssertTrue(JarvisProactiveConfig(backgroundTurnsPerDay: 30).isValid)
+        XCTAssertFalse(JarvisProactiveConfig(backgroundTurnsPerDay: 31).isValid)
         var editor = JarvisProactiveSettingsEditor(settings: config)
-        editor.draft.backgroundTurnsPerDay = 4
+        editor.draft.backgroundTurnsPerDay = 30
         let patch = try XCTUnwrap(editor.beginSave())
-        XCTAssertEqual(patch.backgroundTurnsPerDay, 4)
+        XCTAssertEqual(patch.backgroundTurnsPerDay, 30)
         XCTAssertNil(patch.monthlyBudgetDkk)
         XCTAssertFalse(patch.isEmpty)
     }

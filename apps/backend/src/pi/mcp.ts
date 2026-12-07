@@ -16,6 +16,7 @@ import {
   noteRequest, piTurnPattern, type PiActionRun, type PiReplayCheck, type PiToolAnswer, type PiTurnGrant, type PiTurnRegistry,
 } from './turns.js';
 import type { PiSituationService } from './situation.js';
+import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
 
 const maxFullResults = 3;
@@ -24,7 +25,7 @@ const maxResultCharacters = 24_000;
 const resultShortenedNote = 'Result shortened; narrow the query by limit, date range or path and call again.';
 const firstItemOmittedNote = 'Result shortened; the first array item did not fit, so narrow the query.';
 const resultMetadataKeys = new Set([
-  'confirmation', 'receipt', 'receipts', 'verifiedRef',
+  'confirmation', 'receipt', 'receipts', 'verifiedRef', 'evidence',
   'next', 'nextCursor', 'nextPageToken', 'nextOffset', 'nextLink', 'hasMore', 'pageInfo', 'page', 'perPage', 'offset', 'limit',
   'coverage', 'incompleteResults', 'partial', 'status', 'truncated', 'warning', 'warnings',
 ]);
@@ -273,6 +274,8 @@ export function createPiMcpRoutes(options: {
   function automaticSources(name: string, args: Record<string, unknown>): readonly SourceId[] {
     if (name.startsWith('calendar_')) return ['calendar'];
     if (name.startsWith('mail_')) return ['mail'];
+    if (name === 'search_x') return ['x'];
+    if (name === 'web_research') return ['news'];
     if (name === 'weather') return ['weather'];
     if (name === 'get_settings' && args.area === 'location') return ['location'];
     if (name.startsWith('memory_')) return ['memory'];
@@ -543,10 +546,13 @@ export function createPiMcpRoutes(options: {
             grant.receipts.push({ confirmation: parsed.confirmation, action: effect === 'action' });
           }
           // The capability catalogue has no page or range selector, so keep every tool and feature visible.
-          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(parsed.result) : undefined;
+          const result = grant.brain && outcome === 'ok' && readOnly
+            ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
+          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(result) : undefined;
           return {
             outcome, isError: parsed.outcome === 'error', truncated: shortened !== undefined,
-            text: shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` }) : serialized,
+            text: shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
+              : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result }),
             ...(outcomeUnknown ? { outcomeUnknown } : {}),
           };
         } catch {

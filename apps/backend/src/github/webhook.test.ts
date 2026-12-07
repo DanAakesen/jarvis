@@ -4,6 +4,7 @@ import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
 import { githubEvent } from '../proactive/events/producers.js';
+import { mapGithubWebhook } from './webhook-mapping.js';
 import { createGithubWebhookModule, githubWebhookEvents } from './webhook.js';
 import {
   WEBHOOK_FIXTURE_NOW as NOW, WEBHOOK_REPO as REPO, ignoredWebhooks as notQueued, issue, pullRequest,
@@ -60,6 +61,43 @@ async function build() {
 }
 
 describe('GitHub webhook signals for the proactive queue', () => {
+  it('carries only a same-repository GitHub URL as a direct event reference', () => {
+    const fixture = queued.issueOpened!.payload;
+    const issueValue = fixture.issue as Record<string, unknown>;
+    const valid = mapGithubWebhook('issues', {
+      ...fixture, issue: { ...issueValue, html_url: `https://github.com/${REPO}/issues/7?tab=details` },
+    });
+    expect(valid).toMatchObject({ kind: 'issue', url: `https://github.com/${REPO}/issues/7` });
+    expect(githubEvent(valid!, NOW)?.detail?.url).toBe(`https://github.com/${REPO}/issues/7`);
+
+    const external = mapGithubWebhook('issues', {
+      ...fixture, issue: { ...issueValue, html_url: 'https://evil.example/issue/7' },
+    });
+    expect(external).not.toHaveProperty('url');
+    expect(githubEvent(external!, NOW)?.detail).not.toHaveProperty('url');
+  });
+
+  it('preserves comment and review anchors in their source evidence', () => {
+    const commentUrl = `https://github.com/${REPO}/issues/42#issuecomment-123`;
+    const comment = mapGithubWebhook('issue_comment', {
+      action: 'created', repository, sender: anna, issue: issue({ number: 42 }),
+      comment: { id: 123, body: 'The exact comment', created_at: NOW.toISOString(), user: anna, html_url: commentUrl },
+    });
+    expect(comment).toMatchObject({ kind: 'issue_comment', url: commentUrl });
+    expect(githubEvent(comment!, NOW)?.detail?.url).toBe(commentUrl);
+
+    const reviewUrl = `https://github.com/${REPO}/pull/21#pullrequestreview-456`;
+    const review = mapGithubWebhook('pull_request_review', {
+      action: 'submitted', repository, sender: anna, pull_request: pullRequest({ number: 21 }),
+      review: {
+        id: 456, state: 'commented', submitted_at: NOW.toISOString(), user: anna,
+        body: 'The exact review', html_url: reviewUrl,
+      },
+    });
+    expect(review).toMatchObject({ kind: 'pull_request', activity: { reviewUrl } });
+    expect(githubEvent(review!, NOW)?.detail?.url).toBe(reviewUrl);
+  });
+
   it.each(Object.entries(queued))('queues %s once, with a stable key and a summary the queue accepts', async (name, fixture) => {
     const { app, queue, results, post } = await build();
     expect(await post(fixture.event, fixture.payload, `${name}-1`)).toEqual({ statusCode: 202, status: 'accepted' });
@@ -78,6 +116,7 @@ describe('GitHub webhook signals for the proactive queue', () => {
 
   it('queues every kind side by side and leaves every other payload out', async () => {
     const { app, queue, results, post } = await build();
+    expect(githubEvent(mapGithubWebhook(queued.pullRequestClosed!.event, queued.pullRequestClosed!.payload)!, NOW)?.kind).toBe('pull_request.closed_unmerged');
     for (const [name, fixture] of Object.entries(queued)) await post(fixture.event, fixture.payload, name);
     const before = results.length;
     for (const [index, [, { event, payload }]] of Object.entries(notQueued).entries()) {
@@ -152,7 +191,7 @@ describe('GitHub webhook signals for the proactive queue', () => {
     await post('issues', queued.issueOpened!.payload, 'board-1');
     expect(publishBoard).toHaveBeenCalledTimes(1);
     expect(publishBoard).toHaveBeenCalledWith('project-1', 'github_webhook', expect.any(String));
-    await post('issues', notQueued['an issue edit']!.payload, 'board-2');
+    await post('issues', notQueued['an issue label-only edit']!.payload, 'board-2');
     expect(publishBoard).toHaveBeenCalledTimes(2);
     await app.close();
   });
