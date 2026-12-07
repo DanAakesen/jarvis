@@ -10,6 +10,8 @@
 | **P1** | Proactive intelligence: Jarvis reaches out when a signal needs attention, with the context that makes it relevant. See [#2182](https://github.com/DanAakesen/jarvis/issues/2182). |
 | **P2** | Polish and everything else. |
 
+The Jarvis Inbox and PI working records share the existing Azure SQL database. The importer and owner isolation have passed a disposable SQL Server test. Production cutover and cleanup require the deployed importer’s verification receipt. Obsidian’s Personal and Work task lists continue to back the Tasks feature.
+
 [#2181](https://github.com/DanAakesen/jarvis/issues/2181) adds the iOS style guard, theme spec, shared UI consumers
 and component gallery. The owner Appearance registry supplies Basic and Advanced fields. The iPhone app resolves
 native spacing, corners and motion, with the shared profile applied to supported Watch, widget and Live Activity
