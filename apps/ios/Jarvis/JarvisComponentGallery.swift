@@ -244,10 +244,12 @@ struct JarvisComponentGallery: View {
                             themeProfile = .init(density: .compact, radius: 0, motionScale: 0)
                         }
                         .accessibilityIdentifier("gallery.themeProfile.compact")
+                        .accessibilityValue(themeProfile.density == .compact ? "Selected" : "Not selected")
                         Button("Spacious · round · full motion") {
                             themeProfile = .init(density: .spacious, radius: 24, motionScale: 2)
                         }
                         .accessibilityIdentifier("gallery.themeProfile.spacious")
+                        .accessibilityValue(themeProfile.density == .spacious ? "Selected" : "Not selected")
                     }
                     Button("Reset profile") { themeProfile = .init() }
                         .accessibilityIdentifier("gallery.themeProfile.reset")

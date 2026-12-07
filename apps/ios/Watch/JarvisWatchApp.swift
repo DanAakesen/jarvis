@@ -10,9 +10,21 @@ struct JarvisWatchApp: App {
     @StateObject private var model = WatchModel()
     var body: some Scene {
         WindowGroup {
-            WatchRoot().environmentObject(model).environmentObject(model.connection)
-                .tint(JarvisPalette.shared.primaryDarkColor)
+            rootView.tint(JarvisPalette.shared.primaryDarkColor)
         }
+    }
+
+    @ViewBuilder private var rootView: some View {
+        let root = WatchRoot().environmentObject(model).environmentObject(model.connection)
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--watch-accessibility-size") {
+            root.environment(\.dynamicTypeSize, .accessibility2)
+        } else {
+            root
+        }
+        #else
+        root
+        #endif
     }
 }
 

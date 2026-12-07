@@ -30,9 +30,13 @@ jobs:
           ruby -ryaml -e '
             project = YAML.safe_load_file("apps/ios/project.yml")
             abort "unexpected iOS target" unless project.dig("targets", "Jarvis", "platform") == "iOS"
-            abort "unexpected iOS targets" unless project["targets"].keys == ["Jarvis", "JarvisWatch", "JarvisWatchWidgets", "JarvisBroadcast", "JarvisVoiceActivity", "JarvisWidgets"]
+            abort "unexpected iOS targets" unless project["targets"].keys == ["Jarvis", "JarvisWatch", "JarvisWatchWidgets", "JarvisBroadcast", "JarvisVoiceActivity", "JarvisWidgets", "JarvisUITests", "JarvisWatchUITests"]
             abort "iPhone application target is required" unless project.dig("targets", "Jarvis", "type") == "application"
             abort "paired Watch app target is required" unless project.dig("targets", "JarvisWatch", "platform") == "watchOS" && project.dig("targets", "JarvisWatch", "type") == "application"
+            abort "iPhone UI test target must test Jarvis" unless project.dig("targets", "JarvisUITests", "type") == "bundle.ui-testing" && project.dig("targets", "JarvisUITests", "dependencies").any? { |dependency| dependency["target"] == "Jarvis" }
+            abort "Watch UI test target must test JarvisWatch" unless project.dig("targets", "JarvisWatchUITests", "platform") == "watchOS" && project.dig("targets", "JarvisWatchUITests", "type") == "bundle.ui-testing" && project.dig("targets", "JarvisWatchUITests", "dependencies").any? { |dependency| dependency["target"] == "JarvisWatch" }
+            abort "iPhone interaction tests must be in the app scheme" unless project.dig("schemes", "Jarvis", "test", "targets") == ["JarvisUITests"]
+            abort "Watch interaction tests must be in the Watch scheme" unless project.dig("schemes", "JarvisWatch", "test", "targets") == ["JarvisWatchUITests"]
             abort "Watch complications target is required" unless project.dig("targets", "JarvisWatchWidgets", "platform") == "watchOS" && project.dig("targets", "JarvisWatchWidgets", "type") == "app-extension"
             abort "broadcast extension target is required" unless project.dig("targets", "JarvisBroadcast", "type") == "app-extension"
             abort "WidgetKit extension target is required" unless project.dig("targets", "JarvisWidgets", "type") == "app-extension"

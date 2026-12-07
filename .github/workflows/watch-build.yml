@@ -32,6 +32,17 @@ jobs:
           xcodebuild -project Jarvis.xcodeproj -scheme JarvisWatch -destination 'generic/platform=watchOS Simulator' -derivedDataPath "$RUNNER_TEMP/WatchBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/watch-build.log"
           PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
           if [[ -n "$PHONE_ID" ]]; then xcrun simctl boot "$PHONE_ID" || true; fi
+      - name: Exercise Watch navigation and composer in simulator
+        working-directory: apps/ios
+        run: |
+          set -o pipefail
+          WATCH_ID="$(xcrun simctl list devices available --json | jq -r '[.devices | to_entries[] | select(.key | contains("watchOS-26-")) | .value[] | select(.name | contains("Apple Watch"))] | sort_by(.name | (capture("(?<mm>[0-9]+)mm").mm | tonumber) // 99) | .[0].udid // empty')"
+          if [[ -z "$WATCH_ID" ]]; then echo "No Watch simulator is available" >&2; exit 1; fi
+          xcrun simctl boot "$WATCH_ID" || true
+          xcrun simctl bootstatus "$WATCH_ID" -b
+          xcodebuild -project Jarvis.xcodeproj -scheme JarvisWatch -destination "platform=watchOS Simulator,id=$WATCH_ID" \
+            -derivedDataPath "$RUNNER_TEMP/WatchUITestBuild" -resultBundlePath "$RUNNER_TEMP/WatchUITests.xcresult" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test | tee "$RUNNER_TEMP/watch-ui-test.log"
       - name: Compile release for physical Watch architectures
         working-directory: apps/ios
         run: |
@@ -99,6 +110,18 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/PhoneBuild" CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/phone-build.log"
+      - name: Exercise iPhone theme and accessibility controls in simulator
+        if: ${{ !cancelled() }}
+        working-directory: apps/ios
+        run: |
+          set -o pipefail
+          PHONE_ID="$(xcrun simctl list devices available --json | jq -r '[.devices[][] | select(.name | startswith("iPhone")) | select(.name | contains("Pro")) | select(.name | contains("Max") | not)][0].udid // empty')"
+          if [[ -z "$PHONE_ID" ]]; then echo "No iPhone Pro simulator is available" >&2; exit 1; fi
+          xcrun simctl boot "$PHONE_ID" || true
+          xcrun simctl bootstatus "$PHONE_ID" -b
+          xcodebuild -project Jarvis.xcodeproj -scheme Jarvis -destination "platform=iOS Simulator,id=$PHONE_ID" \
+            -derivedDataPath "$RUNNER_TEMP/PhoneUITestBuild" -resultBundlePath "$RUNNER_TEMP/PhoneUITests.xcresult" \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test | tee "$RUNNER_TEMP/iphone-ui-test.log"
       - name: Capture iPhone opening screen
         if: ${{ !cancelled() }}
         # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
@@ -341,3 +364,5 @@ jobs:
             ${{ runner.temp }}/phone-build.log
             ${{ runner.temp }}/watch-screenshots
             ${{ runner.temp }}/iphone-screenshots
+            ${{ runner.temp }}/*UITests.xcresult
+            ${{ runner.temp }}/*ui-test.log
