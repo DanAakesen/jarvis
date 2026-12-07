@@ -453,6 +453,7 @@ private struct JarvisMealCamera: UIViewControllerRepresentable {
 
 /// Four fixed lanes keep brief awakenings visible even when the night spans many hours.
 private struct JarvisNightChart: View {
+    @Environment(\.jarvisTheme) private var theme
     let timeline: JarvisSleepTimeline
     private let stages = ["Awake", "REM", "Core", "Deep"]
 
