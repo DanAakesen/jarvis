@@ -106,6 +106,6 @@ export function formatWake(input: WakeInput): string {
   }
   lines.push('', input.morningCheckIn
     ? morningCheckInInstructions
-    : 'In the decision log, account for every change or group of related changes. Name what you checked, each useful finding, what you did, and the specific reason for any silence or follow-up. Record failed lookups as failures.');
+    : 'In your final response, account for every change or group of related changes. Name what you checked, each useful finding, what you did, and the specific reason for any silence or follow-up. Record failed lookups as failures. Keep this account in the private runtime.');
   return lines.join('\n');
 }

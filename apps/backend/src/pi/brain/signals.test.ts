@@ -256,8 +256,8 @@ describe('a wake about each new signal can tell Dan through the real message_dan
     expect(receipts).toHaveLength(1);
     expect(receipts[0]!.evidence.map(item => item.source).sort()).toEqual(['calendar', 'location', 'mail']);
     const log = [...t.vault.files].find(([path]) => path.startsWith('PI/Log/'))?.[1];
-    expect(log).toContain(`Chat message ${receipts[0]!.messageId} cites:`);
-    for (const item of receipts[0]!.evidence) expect(log).toContain(item.ref);
+    expect(log).toContain('Messages sent: 1.');
+    for (const item of receipts[0]!.evidence) expect(log).not.toContain(item.ref);
     for (const record of records) await t.offer(record);
     await t.tick();
     expect(t.gateway.wakes).toHaveLength(1);

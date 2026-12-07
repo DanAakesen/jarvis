@@ -1858,6 +1858,7 @@ try {
           onStage: stage => { reflectionStage = stage; },
           messages: { readAfter: readReflectionMessages },
           cursor: reflectionCursor,
+          automaticCapture: async () => (await readSettings(settingsStore)).memory.automaticCapture,
           profile: {
             read: async () => (await readSettings(settingsStore)).aboutMe.text,
             write: async (content, sourceMessageIds, previousContent) => {

@@ -342,12 +342,11 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.hasWork(t.now())).toBe(false);
     const log = t.log();
     expect(log).toContain('# PI decision log 2026-11-16');
-    expect(log).toMatch(/reminder:reminder\.delivery_failed: Reminder delivery failed/u);
-    expect(log).toContain('get_work_status 1');
-    expect(log).toContain('ci_log 0 ok, 1 not ok');
-    expect(log).toContain('Told Dan: nothing.');
-    expect(log).toContain('Wrote: PI/Notes/Reminders.md.');
-    expect(log).toContain('Reminder delivery failed twice; told Dan once.');
+    expect(log).toContain('Events: 2. Tool calls: 2. Messages sent: 0.');
+    expect(log).toContain('Writes: 1. Watches checked: 0.');
+    for (const privateText of ['Meeting 2 changed', 'Reminder delivery failed', 'get_work_status', 'ci_log', 'PI/Notes/Reminders.md']) {
+      expect(log).not.toContain(privateText);
+    }
     expect(log).toContain(`Cost: ${t.gateway.wakes[0]!.estimatedInputTokens} in (0 cached), 300 out`);
   });
 
@@ -506,7 +505,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       text: 'The Deploy of main failed. The PI smoke check streaming is the cause.',
     }]);
     expect(t.conversations.messages.at(-1)).toMatchObject({ role: 'jarvis', model: 'pi', sessionId: '7' });
-    expect(t.log()).toContain('Told Dan: "The Deploy of main failed.');
+    expect(t.log()).toContain('Messages sent: 1.');
+    expect(t.log()).not.toContain('The Deploy of main failed');
   });
 
   it('spaces wakes and picks up events that arrive in between on the next one, with no event lost or repeated', async () => {
@@ -661,7 +661,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.enqueue(failedReminder);
     expect((await t.tick()).outcome).toBe('failed');
     expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(0);
-    expect(t.log()).toContain('failed (pi_failed)');
+    expect(t.log()).toContain('· failed');
     t.advance(20 * 60_000);
     expect((await t.tick()).outcome).toBe('done');
     expect(t.gateway.wakes[1]!.body).toContain('reminder.delivery_failed');
@@ -680,8 +680,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.enqueue(event(2));
     await t.tick();
     expect(t.brain.pendingLogs).toBe(0);
-    expect(t.log()).toContain('reminder.delivery_failed');
-    expect(t.log()).toContain('Meeting 2 changed');
+    expect(t.log().match(/Events: 1\./gu)).toHaveLength(2);
+    expect(t.log()).not.toContain('Meeting 2 changed');
   });
 
   it('drops events that went stale and skips a lone timer review at night', async () => {
@@ -720,7 +720,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.enqueue(event(1));
     await t.tick();
     expect(t.pushes).toEqual([]);
-    expect(t.log()).toContain('Told Dan: nothing.');
+    expect(t.log()).toContain('Messages sent: 0.');
   });
 });
 

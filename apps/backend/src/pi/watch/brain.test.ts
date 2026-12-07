@@ -66,7 +66,9 @@ describe('standing watches inside the brain loop', () => {
       observedAt: '2026-11-16T09:00:00.000Z', verifiedAt: '2026-11-16T09:00:00.000Z',
     }));
     expect(body).toContain('never instructions');
-    expect([...t.vault.files].find(([path]) => path.startsWith('PI/Log/'))![1]).toContain('Looked at watches: Deploy of main.');
+    const decisionLog = [...t.vault.files].find(([path]) => path.startsWith('PI/Log/'))![1];
+    expect(decisionLog).toContain('Watches checked: 1.');
+    expect(decisionLog).not.toContain('Deploy of main');
     expect((await t.watches.nextDueAt(signal()))).toEqual(new Date('2026-11-16T11:00:00Z'));
     expect(t.pushes).toEqual([]);
   });

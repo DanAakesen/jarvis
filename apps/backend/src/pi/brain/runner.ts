@@ -147,6 +147,14 @@ export function createBrain(options: BrainOptions) {
     at.getTime() >= reflectionRetryAfter && localTimeLabel(at) >= '21:00' && !isQuietHour(at);
   const slots = options.slots ?? createPiBackgroundSlotService({ queue, proactive: options.proactive, now });
   const pendingLogs: DecisionRecord[] = [];
+  function queueDecisionLog(at: Date, eventCount: number, outcome: PiBrainRunResult, ok: boolean) {
+    if (pendingLogs.length >= maxPendingLogs) return;
+    pendingLogs.push({
+      at, ok, eventCount, toolsUsed: outcome.toolResults.length, messagesSent: outcome.run.sent.length,
+      writes: outcome.run.wrote.length, watchesChecked: outcome.run.looked.length,
+      usage: outcome.usage, costDkk: outcome.costDkk, estimated: outcome.estimated,
+    });
+  }
   const notified = new Set<string>();
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
@@ -552,11 +560,7 @@ export function createBrain(options: BrainOptions) {
       if (survivors.length > 0) await queue.retryLater(survivors.map(({ id }) => id), retryAt);
       wake(new Date(Math.max(retryAt.getTime(), at.getTime() + MIN_WAKE_GAP_MS)));
     }
-    const record: DecisionRecord = {
-      runId, at, events: survivors, extra: [...extra.lines, ...priorityEvidence.map(evidence =>
-        'Current priority revision supplied: ' + evidence.ref)], result: outcome, errorMessage: outcome.error?.code,
-    };
-    if (pendingLogs.length < maxPendingLogs) pendingLogs.push(record);
+    queueDecisionLog(at, survivors.length, outcome, outcome.ok);
     await flushLogs(signal);
     const failedReason: BrainLogReason = outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     log(outcome.ok ? 'info' : 'warn', {
@@ -732,16 +736,7 @@ export function createBrain(options: BrainOptions) {
     await options.extras?.afterRun({
       runId: claim.run.id, costDkk: outcome.costDkk, events: folded.length, run: outcome.run, due: extra.due,
     }, signal).catch(() => log('warn', { reason: 'watch_cost_not_recorded' }));
-    if (pendingLogs.length < maxPendingLogs) {
-      pendingLogs.push({
-        runId: claim.run.id,
-        at,
-        events: folded,
-        extra: extra.lines,
-        result: { ...outcome, ok: succeeded },
-        errorMessage: succeeded ? undefined : failedReason,
-      });
-    }
+    queueDecisionLog(at, folded.length, outcome, succeeded);
     await flushLogs(signal);
     const storedOutreach = succeeded && folded.length === 0 ? outreachResult(outcome, morningMessageSent) : null;
     const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
