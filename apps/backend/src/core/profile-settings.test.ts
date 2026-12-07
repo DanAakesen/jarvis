@@ -37,4 +37,23 @@ describe('shared profile settings', () => {
     expect(isWakeTool(updateProfileTool.name)).toBe(false);
     expect(isWakeTool('vault_write')).toBe(false);
   });
+
+  it('keeps response length and mode instructions but rejects retired tone and Style fields', async () => {
+    expect(validateSettingsPatch({ personality: { responseStyle: 'balanced' } })).toEqual({
+      personality: { responseStyle: 'balanced' },
+    });
+    expect(validateSettingsPatch({ personality: { tone: 'warm' } })).toBeNull();
+    expect(validateSettingsPatch({ personality: { customInstructions: 'Old Style notes' } })).toBeNull();
+    const settings = await readSettings({
+      read: async () => ({
+        'personality.tone': JSON.stringify('playful'),
+        'personality.custom_instructions': JSON.stringify('Old Style notes'),
+      }),
+      write: async () => {},
+    });
+    expect(settings.personality).toEqual({
+      responseStyle: 'concise',
+      modeInstructions: expect.any(Object),
+    });
+  });
 });

@@ -707,10 +707,6 @@ struct JarvisSettingsArea: View {
         case "light": .light
         case "dark": .dark
         case "system": .system
-        case "british_butler": .personalityButler
-        case "warm": .personalityWarm
-        case "direct": .personalityDirect
-        case "playful": .personalityPlayful
         case "concise": .concise
         case "balanced": .balanced
         case "detailed": .detailed
