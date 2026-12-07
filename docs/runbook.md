@@ -54,7 +54,7 @@ Determine which agent serves the affected path before changing a pin. Normal Cha
 
 ## X reset alerts
 
-Use an X developer app with [Filtered Stream access](https://docs.x.com/x-api/posts/filtered-stream/quickstart). Store its app-only bearer token as `x-tibo-stream-bearer-token` in the backend’s configured Key Vault. The backend reads the secret on connection and retries while it is missing. A replacement version takes effect on reconnect. Keep the backend awake for live coverage.
+Use an X developer app with [Filtered Stream access](https://docs.x.com/x-api/posts/filtered-stream/quickstart). For on-demand research the same app also needs recent-search access. Research reads use one page of up to ten posts and share the X balance with the stream. Monthly usage attributes first reads made by search to `research:recent`. Store its app-only bearer token as `x-tibo-stream-bearer-token` in the backend’s configured Key Vault. The backend reads the secret on connection and retries while it is missing. A replacement version takes effect on reconnect. Keep the backend awake for live coverage.
 
 Dedicate the app’s stream rules to Jarvis. Edit handles, interests, delivery and pause state in **Proactive → People and topics on X**. The backend requests post fields only and reconciles its managed rules with those settings. If diagnostics show `mixed_rules`, check for other rules on the developer app. X bills for [resources returned](https://docs.x.com/x-api/getting-started/pricing), including candidate posts that Jarvis subsequently filters out. The estimate covers recorded candidate reads at $0.005 each. The developer console provides the actual bill.
 

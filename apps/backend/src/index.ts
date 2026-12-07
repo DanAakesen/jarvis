@@ -224,7 +224,8 @@ import { composeHealth } from './health/composition.js';
 import { registerProactive } from './proactive/composition.js';
 import { createProactiveConversationContext } from './proactive/conversation-context.js';
 import { createSqlConversationSelectionStore } from './database/proactive-conversation-context.js';
-import { createXSource } from './proactive/sources/x.js';
+import { createXSearchTool } from './pi/x-search-tool.js';
+import { createXSource, searchRecentX } from './proactive/sources/x.js';
 import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
@@ -1259,6 +1260,17 @@ try {
       logger.warn({ reason: 'watch_index_refresh_failed' }, 'pi.watches');
     });
   };
+  const xSecrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
+  const xPosts = database ? createXPostStore(database.pool) : undefined;
+  const readXToken = async (signal: AbortSignal) => {
+    const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
+    if (local) return local;
+    try { return (await xSecrets?.getSecret('x-tibo-stream-bearer-token', { abortSignal: signal }))?.value; }
+    catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 404) return undefined;
+      throw error;
+    }
+  };
   const xSource = createXSource(config.xBearerToken, vaultClient);
   piSources = buildSourceRegistry({
     xSource,
@@ -1285,6 +1297,15 @@ try {
   const piModule = {
     id: 'pi',
     tools: [
+      ...(proactiveStore && xPosts ? [createXSearchTool({
+        registry: piRegistry, settings: proactiveStore.settings,
+        search: async (query, now, signal) => {
+          const token = await readXToken(signal);
+          if (!token) return { source: 'x', state: 'unavailable', reason: 'no_provider', observedAt: now.toISOString(), facts: [] };
+          return searchRecentX(query, token, { now, signal }, fetch, xPosts.recordResearchReads);
+        },
+        now: () => new Date(),
+      })] : []),
       ...(piSituationService ? createSituationTools({ registry: piRegistry, service: piSituationService, now: () => new Date() }) : []),
       ...(brainComms && proactiveStore ? createBrainTools({
         registry: piRegistry,
@@ -1945,9 +1966,8 @@ try {
     : undefined;
   const liveXContext = createLiveXContext();
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
-  if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && database) {
-    const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
-    const posts = createXPostStore(database.pool);
+  if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && xPosts) {
+    const posts = xPosts;
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
       await chatDelivery.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
@@ -1962,15 +1982,7 @@ try {
         await posts.receive(postId, watchIds, receivedAt, notice);
         if (notice) delivery.wake();
       },
-      token: async signal => {
-        const local = process.env['JARVIS_X_TIBO_STREAM_BEARER_TOKEN']?.trim();
-        if (local) return local;
-        try { return (await secrets?.getSecret('x-tibo-stream-bearer-token', { abortSignal: signal }))?.value; }
-        catch (error) {
-          if ((error as { statusCode?: number }).statusCode === 404) return undefined;
-          throw error;
-        }
-      },
+      token: readXToken,
       log: state => logger.info({ state }, 'proactive.tibo_stream'),
     });
     const unsubscribe = nowEventHub.subscribe(event => { if (event.type === 'settings_changed') void stream.refresh(); });

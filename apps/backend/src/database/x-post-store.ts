@@ -3,12 +3,23 @@ import type { WatchNotice } from '../proactive/x-watch-rules.js';
 import type { PendingXPost, XPostDeliveryStore } from '../proactive/x-watch-delivery.js';
 
 export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore & {
+  recordResearchReads(ids: string[], at: Date): Promise<void>;
   receive(postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null): Promise<void>;
 } {
   function byPost(post: PendingXPost) {
     return pool.request().input('day', sql.Char(10), post.day).input('post', sql.VarChar(20), post.notice.id);
   }
   return {
+    async recordResearchReads(ids, at) {
+      // Attribute each unique daily read to the first consumer, including posts also seen by the stream.
+      await pool.request().input('day', sql.Char(10), at.toISOString().slice(0, 10))
+        .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+        .query(`MERGE dbo.x_watch_reads WITH (HOLDLOCK) AS target
+          USING (SELECT DISTINCT CONVERT(date,@day,23) AS utc_day, value AS post_id FROM OPENJSON(@ids)) AS source
+          ON target.utc_day=source.utc_day AND target.post_id=source.post_id
+          WHEN NOT MATCHED THEN INSERT (utc_day,post_id,watch_ids,matched)
+            VALUES (source.utc_day,source.post_id,'["research:recent"]',0);`);
+    },
     async receive(postId, watchIds, receivedAt, notice) {
       const ids = [...new Set(watchIds)];
       if (!ids.length) return;

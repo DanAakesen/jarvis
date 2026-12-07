@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 172 |
-| Visible to chat and voice | 158 |
+| Registered tools | 173 |
+| Visible to chat and voice | 159 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 4 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 6 |
-| Static contract ok | 172 |
-| Discoverable, top 3 | 166 |
+| Static contract ok | 173 |
+| Discoverable, top 3 | 167 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 164 |
+| Callable: ok | 165 |
 | Callable: refusal | 0 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -198,6 +198,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `resume_task` | factory | chat and voice | action | ok | "Continue an existing Software Factory task" (derived, #3) | ok | 39 |  |
 | `retry_job` | workspace | chat and voice | action | ok | "try the research again" (en, #3) | ok | 50 |  |
 | `retry_task` | factory | chat and voice | action | ok | "Retry an eligible task that failed before sandbox work began" (derived, #1) | ok | 39 |  |
+| `search_x` | pi | chat and voice | read | ok | "search recent public posts on X for model releases" (en, #1) | ok | 53 |  |
 | `set_away_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #1) | ok (2 calls) | 32 |  |
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
 | `set_presence_mode` | core | chat and voice | action | ok | "switch to away mode" (en, #2) | ok (3 calls) | 37 |  |

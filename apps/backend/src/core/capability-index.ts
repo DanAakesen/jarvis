@@ -43,7 +43,7 @@ const categories: readonly Category[] = [
   { label: 'Memory and conversation', matches: prefix('memory_', 'conversation_', 'attachment_'),
     examples: ['memory_search', 'memory_remember', 'conversation_search', 'attachment_read'] },
   { label: 'Research and jobs',
-    matches: exact('research', 'web_research', 'weather', 'image_generation', 'list_jobs', 'get_job',
+    matches: exact('research', 'search_x', 'web_research', 'weather', 'image_generation', 'list_jobs', 'get_job',
       'cancel_job', 'retry_job'),
     examples: ['research', 'web_research', 'list_jobs', 'weather'] },
   { label: 'Camera', matches: exact('watch_for', 'stop_watching_for'),

@@ -17,6 +17,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'location', en: 'where am I', da: 'hvor er jeg', tools: ['get_current_location'] },
   { intent: 'weather', en: 'what is the weather in Aarhus tomorrow', da: 'hvordan er vejret i Aarhus i morgen', tools: ['weather'] },
   { intent: 'weather', en: 'will it rain this weekend', da: 'bliver det regnvejr i weekenden', tools: ['weather'] },
+  { intent: 'X news', en: 'search recent public posts on X for model releases', da: 'søg efter offentlige opslag på X om nye modeller', tools: ['search_x'] },
   // Memory
   { intent: 'remember', en: 'remember that I prefer my coffee black', da: 'husk at jeg helst vil have sort kaffe', tools: ['memory_remember'] },
   { intent: 'remember', en: 'do not forget that my sister’s birthday is on 3 March', da: 'glem ikke at min søsters fødselsdag er den 3. marts', tools: ['memory_remember'] },

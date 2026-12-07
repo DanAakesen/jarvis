@@ -5,6 +5,7 @@ import { createVaultModule } from './index.js';
 import { mapGithubWebhook } from '../github/webhook-mapping.js';
 import { vaultChangeEvent } from '../proactive/events/digest.js';
 import { contextOnlyReason } from '../proactive/events/types.js';
+import { defaultBrainInstructions } from '../proactive/brain-instructions.js';
 import { formatWake } from '../pi/brain/wake.js';
 import type { VaultIndexChange } from './index.js';
 
@@ -51,9 +52,12 @@ describe('vault index synchronization', () => {
     const prompt = formatWake(wake);
     expect(prompt).toContain(`- ${queued.id} | notes:vault.priority_changed`);
     expect(prompt).toContain('Prefer a direct train.');
-    expect(prompt).toContain('current first-party documentation');
-    expect(prompt).toContain('Lead with the result of that work');
-    expect(formatWake({ ...wake, morningCheckIn: true })).toContain('Include it in the single morning update.');
+    expect(prompt).toContain(defaultBrainInstructions);
+    const morning = formatWake({ ...wake, morningCheckIn: true, brainInstructions: 'Investigate the updated priority.' });
+    expect(morning).toContain('Investigate the updated priority.');
+    expect(morning).toContain('Prefer a direct train.');
+    expect(morning).toContain('The server delivers your final answer once.');
+    expect(morning).not.toContain(defaultBrainInstructions);
   });
   it('records each changed note and verifies the Jarvis write against its signed push commit', async () => {
     const first = 'Projects/Example.md';

@@ -1,5 +1,6 @@
 import { expect } from 'vitest';
 import { createProactiveMessageFeedbackTool } from '../../../proactive/feedback-tool.js';
+import { createXSearchTool } from '../../x-search-tool.js';
 import { createBrainTools } from '../../brain/tools.js';
 import { createSituationTools } from '../../situation-tools.js';
 import { createMemoryPiStore } from '../../store.js';
@@ -71,6 +72,8 @@ export function createPiGroup(context: ConformanceContext) {
     azure_storage_queue_send: [{ label: 'send a short message', arguments: { queue: 'events', message: 'status' }, check: (result) => expect(result).toMatchObject({ queued: true, messageId: expect.any(String) }) }],
     azure_storage_queue_peek: [{ label: 'peek without consuming', arguments: { queue: 'events' }, check: (result) => expect(result).toMatchObject({ messages: [{ messageText: 'status' }] }) }],
     azure_storage_queue_receive: [{ label: 'explicitly receive and temporarily hide a message', arguments: { queue: 'events' }, check: (result) => expect(result).toMatchObject({ messages: [{ messageId: 'queue-message-1', popReceipt: 'receipt-1' }] }) }],
+    search_x: [{ label: 'recent public news outside saved X watches', turn: 'chat', arguments: { query: 'open model releases' },
+      check: result => expect(result).toMatchObject({ posts: [{ url: 'https://x.com/i/status/321', evidence: { source: 'x', ref: 'x:post:321' } }] }) }],
     situation_read: [
       { label: 'the current situational state', arguments: {}, check: (result) => expect(result).toMatchObject({ revision: expect.any(Number), hash: expect.any(String), state: expect.objectContaining({ version: 1 }) }) },
     ],
@@ -181,6 +184,10 @@ export function createPiGroup(context: ConformanceContext) {
       id: 'pi',
       registerRoutes: async () => {},
       tools: [
+        createXSearchTool({ registry, settings: wakeSituation.proactive.settings, now, search: async () => ({
+          source: 'x', state: 'ok', reason: null, observedAt: clockIso, facts: [{ ref: 'x:post:321', kind: 'news',
+            label: 'X post 321', text: 'Example public release.', observedAt: clockIso }],
+        }) }),
         ...createSituationTools({ registry, service: situation.service, now }),
         ...createBrainTools({
           registry, comms: brain.comms, proactive: wakeSituation.proactive, area: brain.area, inbox: brain.inbox,

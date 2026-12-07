@@ -24,6 +24,38 @@ const tool = (name: string) => world.app.jarvisTools.get(name)!;
 const argumentsFor = (name: string) => sampleArgumentSets(tool(name).inputSchema as Record<string, unknown>)[0]!.arguments;
 const firstCase = (name: string) => fixtures.group.cases![name]![0]!;
 
+it('checks the X switch before a background search, redacts the audit and delivers a finding citing the returned evidence', async () => {
+  const wake = world.client.openTurn({ wake: true });
+  const settings = fixtures.wakeSituation.proactive.settings;
+  const previous = await settings.read();
+  try {
+    await world.client.find(wake, 'search_x');
+    const args = { query: 'open model releases' };
+    expect((await world.client.call(wake, 'search_x', args)).outcome).toBe('refused');
+    await settings.patch({ sources: { x: true } });
+    const found = await world.client.call(wake, 'search_x', args);
+    expect(found.outcome).toBe('ok');
+    expect(world.recorded.some(entry => entry.tool === 'search_x')).toBe(false);
+    const { posts: [post] } = found.result as { posts: [{ url: string; evidence: Record<string, unknown> }] };
+    expect(wake.grant.brain!.evidence).toHaveLength(1);
+    await world.client.find(wake, 'message_dan');
+    const finding = await world.client.call(wake, 'message_dan', {
+      text: 'The new release supports the integration in your evaluation. ' + post.url,
+      category: 'news', suggestionScope: 'unknown', evidenceSources: ['x'], evidence: [post.evidence],
+    });
+    expect(finding.result).toMatchObject({ sent: true });
+  } finally { wake.close(); await settings.patch({ sources: { x: previous.sources.x } }); }
+});
+
+it('keeps X research terms and post text out of the interactive tool audit', async () => {
+  const chat = world.client.openTurn();
+  try {
+    await world.client.find(chat, 'search_x');
+    expect((await world.client.call(chat, 'search_x', { query: 'public product news' })).outcome).toBe('ok');
+    expect(world.recorded.at(-1)).toMatchObject({ tool: 'search_x', arguments: { redacted: true }, result: { redacted: true } });
+  } finally { chat.close(); }
+});
+
 describe('calls that must be refused or fail in plain English', () => {
   const probes = Object.entries(fixtures.probes).flatMap(([name, list]) => list.map((probe) => [name, probe] as const));
   it.each(probes.map(([name, probe]) => [`${name}: ${probe.label}`, name, probe] as const))('%s', async (_title, name, probe) => {

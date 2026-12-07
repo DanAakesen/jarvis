@@ -1,0 +1,45 @@
+import { createHash } from 'node:crypto';
+import type { PiBrainRun } from '../turns.js';
+import type { PiProactiveEvidence } from '../store.js';
+
+/** Issue citations for records read directly during a wake, including mail outside the recent situation sample. */
+export function withWakeReadEvidence(brain: PiBrainRun, tool: string, value: unknown, now: Date): unknown {
+  if (!['mail_search', 'calendar_list_events', 'vault_read', 'web_research'].includes(tool) || !value || typeof value !== 'object') return value;
+  const result = value as Record<string, unknown>;
+  const verifiedAt = now.toISOString();
+  function cite(row: Record<string, unknown>, source: string, ref: string, label: string, observedAt: string) {
+    const receipt: PiProactiveEvidence = { source, ref, identity: ref, label, observedAt, verifiedAt };
+    const existing = (brain.evidence ??= []);
+    const index = existing.findIndex(entry => entry.origin === 'situation' && entry.source === source && entry.ref === ref);
+    const evidence = { ...receipt, origin: 'situation' as const };
+    if (index >= 0) existing[index] = evidence;
+    else existing.push(evidence);
+    return { evidence: receipt, ...row };
+  }
+  if (tool === 'vault_read') {
+    if (typeof result.sha !== 'string' || typeof result.path !== 'string' || typeof result.content !== 'string') return value;
+    const ref = 'vault-revision:' + createHash('sha256').update(result.path + '\n' + result.sha).digest('hex');
+    return cite(result, 'notes', ref, 'Vault note revision', verifiedAt);
+  }
+  if (tool === 'web_research') {
+    if (!Array.isArray(result.sources)) return value;
+    return { ...result, sources: result.sources.map((row: Record<string, unknown>) => {
+      if (typeof row?.url !== 'string' || !/^https?:\/\//iu.test(row.url)) return row;
+      const ref = 'web-source:' + createHash('sha256').update(row.url).digest('hex');
+      return cite(row, 'news', ref, 'Web research source', verifiedAt);
+    }) };
+  }
+  const mail = tool === 'mail_search';
+  const attach = (item: unknown) => {
+    if (!item || typeof item !== 'object') return item;
+    const row = item as Record<string, unknown>;
+    if (typeof row.id !== 'string' || !row.id || row.id.length > 1024) return item;
+    const id = /^[\w-]{1,120}$/u.test(row.id) ? row.id : createHash('sha256').update(row.id).digest('hex');
+    if (!mail) return cite(row, 'calendar', 'calendar-event:' + id, 'Primary calendar event', verifiedAt);
+    if (typeof row.receivedDateTime !== 'string' || !Number.isFinite(Date.parse(row.receivedDateTime))) return item;
+    return cite(row, 'mail', 'gmail-message:' + id, 'Gmail message', row.receivedDateTime);
+  };
+  if (!mail && result.event) return { ...result, event: attach(result.event) };
+  const key = mail ? 'messages' : 'events';
+  return Array.isArray(result[key]) ? { ...result, [key]: result[key].map(attach) } : value;
+}
