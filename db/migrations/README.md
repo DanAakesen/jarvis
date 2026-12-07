@@ -191,4 +191,6 @@ Roll back the dependent backend before running it.
 
 `0127_operational_documents.sql` creates the owner-scoped store for Inbox items and PI working records. It creates no Inbox items, wakes or delivery receipts. The cutover imports and verifies the legacy content in one transaction. Imported paths and hashes remain available for cleanup verification after items are edited or closed. The reverse migration refuses to discard an activated store.
 
+`0128_retire_legacy_soul_style.sql` folds explicitly saved legacy tone and Style notes into Soul, then removes those obsolete settings. An unstored built-in tone is not treated as an owner preference. It retains a migration-only snapshot so the down batch can restore exact previous key values and remove only the unchanged folded text, preserving later Soul edits. The migration refuses to truncate guidance that exceeds the new Soul limit.
+
 `0129_retire_proactive_guidance.sql` removes the former preference from Proactive settings after the backend has stopped selecting the column. Its migration-only snapshot preserves each nonempty original value for rollback. Neither migration changes the owner’s current About me or its history. Restore the column before rolling back to a backend that reads it.

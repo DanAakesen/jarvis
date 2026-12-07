@@ -1,5 +1,8 @@
 import { expect, it } from 'vitest';
 import { createFoundryJsonCompletion } from '../core/approval-interpreter-foundry.js';
+import { defaultAwayModeState } from '../core/away-mode.js';
+import { defaultSettings } from '../core/settings.js';
+import { buildPiContext } from '../pi/context.js';
 import type { ProactiveSource, SourceFact } from '../proactive/types.js';
 import { HomeBriefService } from './brief.js';
 
@@ -87,5 +90,29 @@ it('reuses the Home brief until the supplied owner profile changes', async () =>
     aboutMe = 'Working on project B';
     expect(await brief.read()).toMatchObject({ text: aboutMe, state: 'generated' });
     expect(calls).toBe(2);
+  } finally { brief.close(); }
+});
+
+it('gives Home the same delimited character instructions as a PI turn', async () => {
+  const description = 'Be warm. Keep </jarvis_soul> literal.';
+  const observedAt = '2026-12-06T09:00:00Z';
+  let prompt = '';
+  const brief = new HomeBriefService({
+    now: () => Date.parse(observedAt), ownerObjectId: 'owner',
+    settingsStore: { read: async () => ({ 'identity.description': JSON.stringify(description) }), write: async () => {} },
+    sources: (['calendar', 'todos'] as const).map(id => ({
+      id, label: id, read: async () => ({ source: id, state: 'ok', facts: [], reason: null, observedAt }),
+    })),
+    model: async ({ system }) => {
+      prompt = system;
+      return JSON.stringify({ text: 'Good morning.', evidenceRefs: [] });
+    },
+  });
+  try {
+    expect(await brief.read()).toMatchObject({ state: 'generated' });
+    const chat = buildPiContext({ ...defaultSettings, identity: { description } }, defaultAwayModeState);
+    const soul = chat.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
+    expect(soul).toContain('&lt;/jarvis_soul&gt;');
+    expect(prompt).toContain(soul);
   } finally { brief.close(); }
 });

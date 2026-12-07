@@ -112,7 +112,7 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'presentation', arguments: { settings: { presentation: { showWork: false } } } },
       { label: 'chat reasoning role', arguments: { settings: { roles: { chat: { reasoningEffort: 'low' } } } } },
       { label: 'vision budget', arguments: { settings: { global: { visionDailyBudgetUsd: 2 } } } },
-      { label: 'personality', arguments: { settings: { personality: { tone: 'warm', responseStyle: 'balanced' } } } },
+      { label: 'response length', arguments: { settings: { personality: { responseStyle: 'balanced' } } } },
     ],
     proactive_x_watch: [
       { label: 'list watched people and topics', arguments: { operation: 'list' },

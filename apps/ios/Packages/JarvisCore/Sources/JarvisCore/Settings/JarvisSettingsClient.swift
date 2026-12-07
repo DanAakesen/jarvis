@@ -857,11 +857,9 @@ public enum JarvisSettingsLogic {
                     valid = value == .null || value.stringValue.map {
                         $0.utf8.count == 7 && matches($0, pattern: #"^#[a-fA-F0-9]{6}$"#)
                     } == true
-                case ("personality", "tone"):
-                    valid = validSettingsFieldValue(value, options: ["british_butler", "warm", "direct", "playful"])
                 case ("personality", "responseStyle"):
                     valid = validSettingsFieldValue(value, options: ["concise", "balanced", "detailed"])
-                case ("personality", "customInstructions"), ("homeBrief", "instruction"):
+                case ("homeBrief", "instruction"):
                     valid = validSettingsFieldValue(value, maximumLength: 2_000)
                 case ("identity", "description"), ("aboutMe", "text"):
                     valid = validSettingsFieldValue(value, maximumLength: 3_000)

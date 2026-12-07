@@ -25,9 +25,7 @@ interface Settings {
   appearance: { theme: 'light' | 'dark' | 'system' };
   jarvis: { model: string; reasoning: string };
   personality: {
-    tone: 'british_butler' | 'warm' | 'direct' | 'playful';
     responseStyle: 'concise' | 'balanced' | 'detailed';
-    customInstructions: string;
     modeInstructions?: Record<'present' | 'away' | 'on_the_move', string>;
   };
   homeBrief?: { instruction: string; maxVisibleLines: number };
@@ -61,7 +59,6 @@ interface SettingsOptions {
   themes: string[];
   jarvisModels: string[];
   reasoningEfforts: string[];
-  personalityTones: Settings['personality']['tone'][];
   personalityResponseStyles: Settings['personality']['responseStyle'][];
   codexModels: string[];
   codexReasoningEfforts: string[];
@@ -90,10 +87,6 @@ const optionLabels: Record<string, string> = {
   'azure-speech': 'Azure Speech',
   jev: 'Jev',
   microsoft: 'Microsoft Decision-1',
-  british_butler: 'British butler',
-  warm: 'Warm',
-  direct: 'Direct',
-  playful: 'Playful',
   concise: 'Concise',
   balanced: 'Balanced',
   detailed: 'Detailed',
@@ -177,7 +170,7 @@ function isSettingsResponse(value: unknown): value is SettingsResponse {
   const options = value.options;
   const credentials = value.credentials;
   const optionKeys: (keyof SettingsOptions)[] = [
-    'themes', 'jarvisModels', 'reasoningEfforts', 'personalityTones', 'personalityResponseStyles',
+    'themes', 'jarvisModels', 'reasoningEfforts', 'personalityResponseStyles',
     'codexModels',
     'codexReasoningEfforts', 'copilotModels', 'projectVisibilities', 'projectAgents',
     'projectPolicies',
@@ -202,13 +195,8 @@ function isSettingsResponse(value: unknown): value is SettingsResponse {
     isObject(settings.jarvis) && isObject(settings.personality) && isObject(settings.voice) && isObject(settings.codex) &&
     isObject(settings.copilot) && isObject(settings.global) && isObject(settings.newProjects) &&
     typeof settings.jarvis.model === 'string' && typeof settings.jarvis.reasoning === 'string' &&
-    typeof settings.personality.tone === 'string' &&
-    (options.personalityTones as string[]).includes(settings.personality.tone) &&
     typeof settings.personality.responseStyle === 'string' &&
     (options.personalityResponseStyles as string[]).includes(settings.personality.responseStyle) &&
-    typeof settings.personality.customInstructions === 'string' &&
-    settings.personality.customInstructions.length <= 2_000 &&
-    !hasUnsupportedControlCharacters(settings.personality.customInstructions) &&
     typeof settings.voice.minimizeWindowsOnVoiceStart === 'boolean' &&
     typeof settings.codex.model === 'string' && typeof settings.codex.reasoning === 'string' &&
     typeof settings.copilot.model === 'string' && typeof settings.global.maxParallelTasks === 'number' &&

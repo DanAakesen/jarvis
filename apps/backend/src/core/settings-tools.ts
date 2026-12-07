@@ -115,7 +115,7 @@ export const getSettingsTool: JarvisTool = {
       memory: ['memorySettings'],
       timeouts: ['timeoutSettings'],
       appearance: ['themes', 'backgrounds', 'themeMotions', 'themeDensities'],
-      personality: ['personalityTones', 'personalityResponseStyles'],
+      personality: ['personalityResponseStyles'],
       identity: [],
       aboutMe: [],
       homeBrief: [],
