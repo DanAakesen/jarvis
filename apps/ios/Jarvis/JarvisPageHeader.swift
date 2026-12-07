@@ -735,7 +735,7 @@ private struct JarvisLoadingShimmer: ViewModifier {
                         let travel = layoutDirection == .rightToLeft ? 1 - phase : phase
                         LinearGradient(colors: [.clear, .primary.opacity(0.14), .clear],
                                        startPoint: .leading, endPoint: .trailing)
-                            .jarvisThemeFrame(width: geometry.size.width * 0.35)
+                            .frame(width: geometry.size.width * 0.35) // design-guard: allow numericFrame — proportional shimmer width follows resolved container geometry
                             .offset(x: geometry.size.width * (travel * 1.35 - 0.35))
                     }
                 }

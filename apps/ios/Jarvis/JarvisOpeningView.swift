@@ -50,7 +50,7 @@ struct JarvisOpeningView: View {
                     colors: [JarvisPalette.shared.secondaryDarkColor.opacity(0.1), .clear],
                     center: .center, startRadius: layout.orbDiameter * 0.45, endRadius: layout.orbDiameter * 0.85
                 )
-                .jarvisThemeFrame(width: layout.orbDiameter * 1.8, height: layout.orbDiameter * 1.8)
+                .frame(width: layout.orbDiameter * 1.8, height: layout.orbDiameter * 1.8) // design-guard: allow numericFrame — halo tracks the resolved orb geometry
                 .position(x: center, y: layout.orbCenterY)
                 .accessibilityHidden(true)
                 JarvisOrb(activity: .calm, size: layout.orbDiameter, isPaused: isPaused)

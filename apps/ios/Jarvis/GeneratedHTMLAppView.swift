@@ -57,9 +57,11 @@ struct HTMLAppRenderer: View {
                     }
                 } else if fullScreen {
                     app.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let voiceHeight {
+                    // This height is resolved by the voice panel layout; density scaling would change its contract.
+                    app.frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, maxHeight: voiceHeight)
                 } else {
-                    app.jarvisThemeFrame(minHeight: voiceHeight == nil ? 560 : JarvisSwiftUITheme.baseline.size.touchTarget,
-                              maxHeight: voiceHeight ?? 560)
+                    app.jarvisThemeFrame(minHeight: 560, maxHeight: 560)
                 }
             }
             if failedArtifactID == artifactId {
