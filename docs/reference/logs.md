@@ -45,6 +45,8 @@ For the [daily Azure cost report](../../infra/README.md#daily-azure-cost-report)
 
 For [People and topics on X](../runbook.md#x-reset-alerts), `proactive.tibo_stream` reports the connection, billing and delivery state. Check `received_reset` for a Tibo reset or `received_post` for another match. Check the notification outbox for the push outcome.
 
+For a PI wake, follow the full run ID from the private SQL decision record to `proactive_events.batch_id` and `pi_message.run_id`. Scheduled wakes can have zero source events. A decision to stay quiet can have zero Chat messages. For outreach, join `pi_message` to `reply_notification_deliveries` by owner, session and message ID to inspect each delivery attempt. Provider acceptance and confirmation from the device are separate observations. Keep decision text and message content out of console logs.
+
 The reader queries retained Container Apps console rows in the configured Log Analytics workspace, not Application Insights, live console streams or other apps. It serves one query at a time per backend process; a throttled or denied read is unavailable, not an empty observation. The [metadata preflight](../../.github/scripts/backend_log_sources.py) inventories named resources and candidate tables without reading rows or granting access.
 
 ## Native device diagnostics
