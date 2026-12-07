@@ -1,7 +1,5 @@
 # SQL migration format
 
-`0129_operational_documents.sql` creates the owner-scoped store for Inbox items and PI working records. It creates no Inbox items, wakes or delivery receipts. The cutover imports and verifies the legacy content in one transaction. Imported paths and hashes remain available for cleanup verification after items are edited or closed. The reverse migration refuses to discard an activated store.
-
 Append reviewed files as `NNNN_name.sql`, for example `0001_core_tables.sql`.
 Use four unique digits and lowercase letters/underscores in the name. Each file
 is one executable SQL Server batch without `GO`, at most 1 MiB. The backend reads
@@ -190,3 +188,5 @@ Roll back the dependent backend before running it.
 `0125_pi_batch_evidence.sql` keeps the full verified source references for a finding that connects several events. The down migration preserves existing receipts and refuses to reinstate the former size limit if a receipt exceeds it.
 
 `0126_proactive_turn_allowance.sql` allows 1–30 combined background turns per day. Existing settings and the default of 12 are preserved. Before rolling back, reduce any saved allowance above 12.
+
+`0127_operational_documents.sql` creates the owner-scoped store for Inbox items and PI working records. It creates no Inbox items, wakes or delivery receipts. The cutover imports and verifies the legacy content in one transaction. Imported paths and hashes remain available for cleanup verification after items are edited or closed. The reverse migration refuses to discard an activated store.
