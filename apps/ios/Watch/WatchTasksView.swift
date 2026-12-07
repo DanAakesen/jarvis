@@ -156,7 +156,7 @@ struct WatchPersonalTaskRow: View {
             Spacer(minLength: 0)
             JarvisIcon(.chevronRight).font(.caption)
                 .foregroundStyle(JarvisTextTone.secondary.style).accessibilityHidden(true)
-        }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        }.jarvisThemeFrame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .jarvisPadding(.vertical, .xSmall).contentShape(Rectangle())
             .accessibilityElement(children: .combine)
     }
@@ -179,7 +179,7 @@ struct WatchTaskDetailView: View {
                 Spacer(minLength: 0)
                 Button("Edit") { showEdit = true }
                     .buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
-                    .frame(minHeight: 40).disabled(busy || needsRefresh)
+                    .jarvisThemeFrame(minHeight: 40).disabled(busy || needsRefresh)
             }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
             Text(task.text).font(.system(.title3, design: .rounded, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true).listRowBackground(Color.clear)

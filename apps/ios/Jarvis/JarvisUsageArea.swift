@@ -477,7 +477,7 @@ struct JarvisUsageArea: View {
                             GeometryReader { proxy in
                                 Capsule()
                                     .fill(JarvisPalette.shared.secondaryColor.opacity(0.6))
-                                    .frame(width: maximum > 0 ? proxy.size.width * CGFloat(rank.value / maximum) : 0)
+                                    .jarvisThemeFrame(width: maximum > 0 ? proxy.size.width * CGFloat(rank.value / maximum) : 0)
                             }
                             .frame(height: Self.costShareBarHeight)
                             .accessibilityHidden(true)

@@ -122,7 +122,7 @@ struct JarvisFactoryTaskDetailView: View {
                         JarvisProgressIndicator(controlSize: .small)
                     } else {
                         JarvisIcon(.arrowClockwise)
-                            .font(.system(size: theme.typography.small, weight: .semibold))
+                            .jarvisThemeFont(points: theme.typography.small, weight: .semibold)
                     }
                 }
                 .buttonStyle(.plain)
@@ -155,7 +155,7 @@ struct JarvisFactoryTaskDetailView: View {
                                     .frame(height: railThickness).frame(maxWidth: .infinity)
                             }
                         }
-                        .padding(.horizontal, itemWidth / 2)
+                        .jarvisThemePadding(.horizontal, itemWidth / 2)
                         .padding(.top, ((touchTarget - railThickness) / 2).rounded())
                         HStack(spacing: 0) {
                             ForEach(stages) { stage in
@@ -169,7 +169,7 @@ struct JarvisFactoryTaskDetailView: View {
                                             Circle().strokeBorder(stageColor(stage.state).opacity(0.7), lineWidth: 1)
                                                 .frame(width: JarvisFactoryTaskDetailMetrics.stageDotSize, height: JarvisFactoryTaskDetailMetrics.stageDotSize)
                                             Image(systemName: stageSymbol(stage.state))
-                                                .font(.system(size: JarvisFactoryTaskDetailMetrics.stageSymbolSize, weight: .bold))
+                                                .jarvisThemeFont(points: JarvisFactoryTaskDetailMetrics.stageSymbolSize, weight: .bold)
                                                 .foregroundStyle(stageColor(stage.state))
                                         }
                                     }

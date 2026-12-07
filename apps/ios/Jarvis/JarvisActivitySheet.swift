@@ -117,7 +117,7 @@ struct JarvisActivitySheet: View {
     private var header: some View {
         JarvisThemeHStack(alignment: .center, spacing: .medium) {
             Text(copy(.activityTitle))
-                .font(.system(size: JarvisSwiftUITheme.baseline.typography.title, weight: .bold))
+                .jarvisThemeFont(points: JarvisSwiftUITheme.baseline.typography.title, weight: .bold)
                 .foregroundStyle(JarvisTextTone.primary.style)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, minHeight: JarvisSwiftUITheme.baseline.size.touchTarget, alignment: .leading)

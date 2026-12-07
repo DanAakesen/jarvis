@@ -593,6 +593,6 @@ private struct ChatBlockChartPanelView: View {
             }
         }
         .chartXAxisLabel(isLast ? chart.xLabel : "", alignment: .center)
-        .frame(height: dynamicTypeSize.isAccessibilitySize ? 200 : 150)
+        .jarvisThemeFrame(height: dynamicTypeSize.isAccessibilitySize ? 200 : 150)
     }
 }

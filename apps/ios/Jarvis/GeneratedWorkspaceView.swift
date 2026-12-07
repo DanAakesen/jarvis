@@ -331,7 +331,7 @@ private struct TimelineRenderer: View {
             ForEach(Array(data.events.enumerated()), id: \.offset) { _, event in
                 JarvisThemeHStack(alignment: .top, spacing: .medium) {
                     JarvisIcon(.circleFill)
-                        .font(.system(size: GeneratedWorkspaceMetrics.timelineMarkerSize))
+                        .jarvisThemeFont(points: GeneratedWorkspaceMetrics.timelineMarkerSize)
                         .foregroundStyle(Color.accentColor)
                         .padding(.top, GeneratedWorkspaceMetrics.timelineMarkerTopInset)
                         .accessibilityHidden(true)
@@ -637,7 +637,7 @@ private struct StatusRenderer: View {
     var body: some View {
         JarvisThemeHStack(alignment: .top, spacing: .medium) {
             Image(systemName: symbol(for: data.state))
-                .font(.system(size: JarvisSwiftUITheme.baseline.size.icon))
+                .jarvisThemeFont(points: JarvisSwiftUITheme.baseline.size.icon)
                 .foregroundStyle(color(for: data.state))
                 .accessibilityHidden(true)
             JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {

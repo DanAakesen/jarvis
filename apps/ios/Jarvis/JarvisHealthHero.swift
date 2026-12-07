@@ -176,7 +176,7 @@ struct JarvisHealthBarChart: View {
                         Text("\(copy.text(.targetLabel)) \(format(target))")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(JarvisPalette.shared.primaryColor)
-                            .padding(.horizontal, JarvisHealthHeroMetrics.healthMenuSpacing + 2)
+                            .jarvisThemePadding(.horizontal, JarvisHealthHeroMetrics.healthMenuSpacing + 2)
                             .jarvisPadding(.vertical, .xSmall)
                             .background(JarvisPalette.shared.primaryColor.opacity(0.15), in: Capsule())
                             .accessibilityLabel("\(copy.text(.targetLabel)) \(format(target)) \(unit)")

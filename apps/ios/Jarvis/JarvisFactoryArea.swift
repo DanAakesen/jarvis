@@ -702,7 +702,7 @@ struct FactoryStateMessage: View {
     var body: some View {
         JarvisThemeVStack(spacing: .medium) {
             JarvisIcon(action == nil ? .tray : .exclamationmarkArrowCirclepath)
-                .font(.system(size: JarvisFactoryViewMetrics.factoryStateIconSize))
+                .jarvisThemeFont(points: JarvisFactoryViewMetrics.factoryStateIconSize)
                 .foregroundStyle(JarvisTextTone.secondary.style)
                 .accessibilityHidden(true)
             Text(title)

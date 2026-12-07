@@ -58,7 +58,7 @@ struct HTMLAppRenderer: View {
                 } else if fullScreen {
                     app.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    app.frame(minHeight: voiceHeight == nil ? 560 : JarvisSwiftUITheme.baseline.size.touchTarget,
+                    app.jarvisThemeFrame(minHeight: voiceHeight == nil ? 560 : JarvisSwiftUITheme.baseline.size.touchTarget,
                               maxHeight: voiceHeight ?? 560)
                 }
             }

@@ -75,6 +75,8 @@ public struct JarvisSwiftUITheme: Sendable {
     public let motion: Motion
     public let material: Material
     public let colors: Colors
+    public let densityScale: CGFloat
+    public let radiusScale: CGFloat
 
     public static let baseline = JarvisSwiftUITheme(spec: .baseline)
 
@@ -83,6 +85,8 @@ public struct JarvisSwiftUITheme: Sendable {
     }
 
     public init(resolved spec: JarvisResolvedTheme) {
+        densityScale = CGFloat(spec.densityScale)
+        radiusScale = CGFloat(spec.radiusScale)
         spacing = .init(
             xSmall: CGFloat(spec.spacing.xSmall), xxSmall: CGFloat(spec.spacing.xxSmall), compact: CGFloat(spec.spacing.compact),
             small: CGFloat(spec.spacing.small), medium: CGFloat(spec.spacing.medium),
@@ -263,6 +267,108 @@ public extension View {
 
     func jarvisPadding(_ edges: Edge.Set, _ role: JarvisSpacingRole) -> some View {
         modifier(JarvisThemePadding(edges: edges, role: role))
+    }
+
+    /// Scales a feature-local inset with the shared density preference.
+    func jarvisThemePadding(_ edges: Edge.Set = .all, points: CGFloat) -> some View {
+        modifier(JarvisThemeMetricPadding(edges: edges, points: points))
+    }
+
+    func jarvisThemePadding(_ points: CGFloat) -> some View {
+        modifier(JarvisThemeMetricPadding(edges: .all, points: points))
+    }
+
+    func jarvisThemePadding(_ edges: Edge.Set, _ points: CGFloat) -> some View {
+        modifier(JarvisThemeMetricPadding(edges: edges, points: points))
+    }
+
+    /// Scales feature-local fixed geometry with the shared density preference.
+    func jarvisThemeFrame(
+        width: CGFloat? = nil,
+        height: CGFloat? = nil,
+        minWidth: CGFloat? = nil,
+        maxWidth: CGFloat? = nil,
+        minHeight: CGFloat? = nil,
+        maxHeight: CGFloat? = nil,
+        alignment: Alignment = .center
+    ) -> some View {
+        modifier(JarvisThemeMetricFrame(width: width, height: height, minWidth: minWidth,
+                                        maxWidth: maxWidth, minHeight: minHeight,
+                                        maxHeight: maxHeight, alignment: alignment))
+    }
+
+    /// Keeps existing compact labels legible while allowing Dynamic Type to enlarge them.
+    func jarvisThemeFont(
+        points: CGFloat,
+        weight: Font.Weight = .regular,
+        design: Font.Design = .default,
+        relativeTo style: Font.TextStyle = .body
+    ) -> some View {
+        font(.system(size: points, weight: weight, design: design, relativeTo: style))
+    }
+}
+
+private struct JarvisThemeMetricPadding: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
+    let edges: Edge.Set
+    let points: CGFloat
+
+    func body(content: Content) -> some View {
+        content.padding(edges, points * theme.densityScale)
+    }
+}
+
+private struct JarvisThemeMetricFrame: ViewModifier {
+    @Environment(\.jarvisTheme) private var theme
+    let width: CGFloat?
+    let height: CGFloat?
+    let minWidth: CGFloat?
+    let maxWidth: CGFloat?
+    let minHeight: CGFloat?
+    let maxHeight: CGFloat?
+    let alignment: Alignment
+
+    private func scaled(_ value: CGFloat?, keepsTouchTarget: Bool = false) -> CGFloat? {
+        value.map { points in
+            let scaledPoints = points * theme.densityScale
+            return keepsTouchTarget && points >= theme.size.touchTarget
+                ? max(theme.size.touchTarget, scaledPoints)
+                : scaledPoints
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let exactWidth = scaled(width, keepsTouchTarget: true)
+        let exactHeight = scaled(height, keepsTouchTarget: true)
+        return content.frame(
+            minWidth: exactWidth ?? scaled(minWidth, keepsTouchTarget: true),
+            idealWidth: exactWidth,
+            maxWidth: exactWidth ?? scaled(maxWidth),
+            minHeight: exactHeight ?? scaled(minHeight, keepsTouchTarget: true),
+            idealHeight: exactHeight,
+            maxHeight: exactHeight ?? scaled(maxHeight),
+            alignment: alignment
+        )
+    }
+}
+
+public struct JarvisThemeRoundedRectangle: Shape {
+    @Environment(\.jarvisTheme) private var theme
+    private var radius: CGFloat
+    private let style: RoundedCornerStyle
+
+    public init(cornerRadius: CGFloat, style: RoundedCornerStyle = .continuous) {
+        radius = cornerRadius
+        self.style = style
+    }
+
+    public var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        RoundedRectangle(cornerRadius: radius * theme.radiusScale, style: style).path(in: rect)
     }
 }
 

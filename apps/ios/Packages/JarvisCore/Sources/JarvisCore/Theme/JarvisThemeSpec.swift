@@ -242,9 +242,12 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
     public let motion: Motion
     public let material: JarvisThemeSpec.Material
     public let colors: JarvisThemeSpec.Colors
+    public let densityScale: Double
+    public let radiusScale: Double
 
     public init(spec: JarvisThemeSpec = .baseline, profile: JarvisThemeProfile = .init()) {
         let density = profile.density.scale
+        densityScale = density
         spacing = .init(
             xSmall: spec.spacing.xSmall * density, xxSmall: spec.spacing.xxSmall * density,
             compact: spec.spacing.compact * density, small: spec.spacing.small * density,
@@ -255,11 +258,13 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
         )
         if let radius = profile.radius {
             let radiusScale = spec.radius.surface > 0 ? radius / spec.radius.surface : 0
+            self.radiusScale = radiusScale
             self.radius = .init(tiny: spec.radius.tiny * radiusScale,
                                 control: spec.radius.control * radiusScale,
                                 card: spec.radius.card * radiusScale,
                                 surface: radius, pill: spec.radius.pill)
         } else {
+            radiusScale = 1
             self.radius = spec.radius
         }
         size = .init(touchTarget: max(44, spec.size.touchTarget), icon: spec.size.icon,

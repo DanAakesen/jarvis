@@ -489,7 +489,7 @@ private struct JarvisNightChart: View {
                                 context.stroke(connector, with: .color(secondary.opacity(0.55)), lineWidth: 1)
                             }
                             let rect = CGRect(x: x, y: y - 5, width: max(1, width), height: 10)
-                            context.fill(Path(roundedRect: rect, cornerRadius: min(2, width / 2)), with: .color(colors[lane]))
+                            context.fill(Path(roundedRect: rect, cornerRadius: min(theme.radius.tiny / 2, width / 2)), with: .color(colors[lane]))
                             previous = (segment.end, y)
                         }
                     }.frame(height: JarvisHealthChartLayout.sleepStagesHeight)

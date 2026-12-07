@@ -45,7 +45,7 @@ struct JarvisLockScreenTasksPreview: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(JarvisTextTone.primary.style)
                 Text(Date.now, style: .time)
-                    .font(.system(size: JarvisLockScreenPreviewMetrics.clockFontSize, weight: .light, design: .rounded))
+                    .jarvisThemeFont(points: JarvisLockScreenPreviewMetrics.clockFontSize, weight: .light, design: .rounded)
                     .monospacedDigit()
                     .foregroundStyle(JarvisTextTone.primary.style)
                     .jarvisPadding(.bottom, .xLarge)

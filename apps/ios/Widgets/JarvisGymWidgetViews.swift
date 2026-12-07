@@ -145,6 +145,7 @@ struct JarvisGymMediumWidgetView: View {
 
 /// One bar per calendar day. The last slot is today; a missing reading leaves its slot blank.
 private struct GymDailyStepChart: View {
+    @Environment(\.jarvisTheme) private var theme
     let values: [Int?]
 
     var body: some View {
@@ -159,7 +160,7 @@ private struct GymDailyStepChart: View {
                 let rect = CGRect(x: (CGFloat(index) + 0.5) * slot - width / 2,
                                   y: size.height - height - 1, width: width, height: height)
                 let color = JarvisPalette.shared.secondaryColor.opacity(index == values.count - 1 ? 1 : 0.6)
-                context.fill(Path(roundedRect: rect, cornerRadius: min(height / 2, 2)), with: .color(color))
+                context.fill(Path(roundedRect: rect, cornerRadius: min(height / 2, theme.radius.tiny / 2)), with: .color(color))
             }
         }
         .accessibilityLabel("Daily steps, last seven days")
@@ -266,7 +267,7 @@ struct JarvisGymLargeWidgetView: View {
 
     private func headline(_ copy: JarvisWidgetCopy, _ value: String, _ color: Color) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
+            Circle().fill(color).jarvisThemeFrame(width: 7, height: 7).accessibilityHidden(true)
             Text(copy.text(language: entry.language)).font(.caption).foregroundStyle(JarvisWidgetPalette.secondaryText)
             Text(value).font(.title2.weight(.bold))
         }

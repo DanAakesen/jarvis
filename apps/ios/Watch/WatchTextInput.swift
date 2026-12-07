@@ -18,7 +18,7 @@ struct WatchTextInput: View {
                     JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         if !text.isEmpty { Text(title).font(.caption).foregroundStyle(JarvisTextTone.secondary.style) }
                         Text(text.isEmpty ? title : text).font(.body).lineLimit(multiline ? nil : 2)
-                            .frame(maxWidth: .infinity, minHeight: multiline ? minimumMultilineHeight : 38, alignment: .topLeading)
+                            .jarvisThemeFrame(maxWidth: .infinity, minHeight: multiline ? minimumMultilineHeight : 38, alignment: .topLeading)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel(title)
                     .accessibilityValue(text.isEmpty ? "Empty" : text)
@@ -59,7 +59,7 @@ private struct WatchDictateButton: View {
     @State private var presenting = false
     var body: some View {
         Button { beginDictation() } label: {
-            JarvisIcon(.micFill).frame(width: 32, height: 38)
+            JarvisIcon(.micFill).jarvisThemeFrame(width: 32, height: 38)
         }.buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
             .disabled(presenting).accessibilityLabel("Dictate " + title)
     }
@@ -89,7 +89,7 @@ struct WatchCountPicker: View {
                 ForEach(range, id: \.self) { number in
                     Text(number.formatted()).font(.title2).tag(number)
                 }
-            }.pickerStyle(.wheel).labelsHidden().frame(height: 110)
+            }.pickerStyle(.wheel).labelsHidden().jarvisThemeFrame(height: 110)
                 .accessibilityLabel(title)
             Button("Done") { dismiss() }
         }.navigationTitle(title)
@@ -115,7 +115,7 @@ struct WatchAddButton: View {
     var title: String
     var action: () -> Void
     var body: some View {
-        Button(action: action) { JarvisIcon(.plus).font(.title3).frame(width: 44, height: 44) }
+        Button(action: action) { JarvisIcon(.plus).font(.title3).jarvisThemeFrame(width: 44, height: 44) }
             .buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityLabel(title)
     }
 }
@@ -149,15 +149,15 @@ struct WatchChoiceBar<Value: Hashable>: View {
                     }
                     if let count = counts[value] {
                         Text(count).font(.caption2).monospacedDigit()
-                            .padding(.horizontal, 5).jarvisPadding(.vertical, .xxSmall)
+                            .jarvisThemePadding(.horizontal, points: 5).jarvisPadding(.vertical, .xxSmall)
                             .background(JarvisPalette.shared.primaryDarkColor.opacity(0.18), in: Capsule())
                     }
                 }
                 .font(.system(compact ? .caption : .body, design: .rounded, weight: .semibold))
-                .frame(maxWidth: .infinity, minHeight: compact ? 44 : 40)
+                .jarvisThemeFrame(maxWidth: .infinity, minHeight: compact ? 44 : 40)
                 .contentShape(Rectangle())
                 .background {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    JarvisThemeRoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(selection == value ? theme.material.watchSolidFallback : .clear)
                 }
             }.buttonStyle(.plain)

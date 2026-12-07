@@ -167,9 +167,9 @@ struct JarvisNotesGraphView: View {
                     .lineLimit(2)
                     .jarvisPadding(.horizontal, .medium)
                     .padding(.vertical, theme.spacing.small - 2)
-                    .background(RoundedRectangle(cornerRadius: JarvisGraphPillMetrics.cornerRadius).fill(Color.black.opacity(0.55)))
+                    .background(JarvisThemeRoundedRectangle(cornerRadius: JarvisGraphPillMetrics.cornerRadius).fill(Color.black.opacity(0.55)))
                     .overlay(
-                        RoundedRectangle(cornerRadius: JarvisGraphPillMetrics.cornerRadius)
+                        JarvisThemeRoundedRectangle(cornerRadius: JarvisGraphPillMetrics.cornerRadius)
                             .strokeBorder(style.accent.opacity(0.6), lineWidth: 1)
                     )
             }
@@ -344,7 +344,7 @@ struct JarvisNotesGraphView: View {
         return JarvisRowButton(identifier: "notes.graph.title", action: { Task { await onOpen(node) } }) {
             JarvisThemeHStack(spacing: .medium) {
                 JarvisIcon(.docText)
-                    .font(.system(size: JarvisNotesMetrics.iconSize + 4))
+                    .jarvisThemeFont(points: JarvisNotesMetrics.iconSize + 4)
                     .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .accessibilityHidden(true)
                 JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {

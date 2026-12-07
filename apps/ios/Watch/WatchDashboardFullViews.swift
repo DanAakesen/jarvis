@@ -114,7 +114,7 @@ struct WatchBodyFatView: View {
                         .font(.system(.largeTitle, design: .rounded, weight: .semibold))
                     Text("Measured \(latest.date)").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                     WatchBodyFatChart(dates: points.compactMap { WatchDashboardFormatting.day($0.date) },
-                                      percentages: points.map(\.percent)).frame(height: 126)
+                                      percentages: points.map(\.percent)).jarvisThemeFrame(height: 126)
                     Text(WatchBodyFatSummary.trend(points)).font(.caption)
                     Text("\(points.count) measurements in the last three calendar months.")
                         .font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
@@ -168,7 +168,7 @@ struct WatchNoteLinks: View {
                         if !note.folder.isEmpty { Text(note.folder).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style) }
                         if let date { Text(date, style: .time).font(.caption2).foregroundStyle(JarvisTextTone.secondary.style) }
                     }
-                }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                }.jarvisThemeFrame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
         }
     }

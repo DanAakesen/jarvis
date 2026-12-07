@@ -71,7 +71,7 @@ struct JarvisPageHeader<Actions: View>: View {
 
     private var titleView: some View {
         Text(title)
-            .font(.system(size: titleSize, weight: .bold))
+            .jarvisThemeFont(points: titleSize, weight: .bold)
             .foregroundStyle(JarvisTextTone.primary.style)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget, alignment: .leading)
@@ -702,7 +702,7 @@ private struct JarvisLoadingShimmer: ViewModifier {
                         let travel = layoutDirection == .rightToLeft ? 1 - phase : phase
                         LinearGradient(colors: [.clear, .primary.opacity(0.14), .clear],
                                        startPoint: .leading, endPoint: .trailing)
-                            .frame(width: geometry.size.width * 0.35)
+                            .jarvisThemeFrame(width: geometry.size.width * 0.35)
                             .offset(x: geometry.size.width * (travel * 1.35 - 0.35))
                     }
                 }

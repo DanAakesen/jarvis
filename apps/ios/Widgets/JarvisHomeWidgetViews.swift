@@ -31,7 +31,7 @@ private struct JarvisHomeTile: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(title)
-                .font(.system(size: 9))
+                .jarvisThemeFont(points: 9)
                 .foregroundStyle(JarvisWidgetPalette.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -39,7 +39,7 @@ private struct JarvisHomeTile: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .jarvisPadding(.vertical, .compact)
         .overlay {
-            RoundedRectangle(cornerRadius: 8)
+            JarvisThemeRoundedRectangle(cornerRadius: 8)
                 .strokeBorder(isAccent ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.35), lineWidth: 1)
         }
         .accessibilityElement(children: .combine)

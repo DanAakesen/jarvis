@@ -335,7 +335,7 @@ struct JarvisChatScreen: View {
                 accessibilityLabel: copy(.screenSharePickerLabel),
                 presentationToken: screenSharePickerToken
             )
-            .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
+            .jarvisThemeFrame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -817,7 +817,7 @@ struct JarvisChatScreen: View {
                     }
                 }
                 .padding(.horizontal, JarvisChatScreenMetrics.chatComposerTextInset)
-                .padding(.top, JarvisChatScreenMetrics.chatComposerSpacing / 2)
+                .jarvisThemePadding(.top, JarvisChatScreenMetrics.chatComposerSpacing / 2)
             }
             .scrollIndicators(.hidden)
         }

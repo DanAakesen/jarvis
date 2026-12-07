@@ -19,8 +19,10 @@ records the component catalogue and 58 preserved feature-local metrics. Shared s
 and 20 pt glyph size. Chat, Voice, Health, Factory, Notes, Settings and Workspaces use profile spacing in their standard
 stacks and insets. Watch, Home Screen widgets and the Live Activity also use the shared layout components for
 the corresponding spacing roles. Shared theme roles and feature-owned metrics replace the global iOS design token enum.
-The design guard has no remaining baseline allowances in its current scope. Remaining role, list/form and custom loading
-layout migrations, the full appearance comparison, and physical iPhone and Watch acceptance stay open.
+The design guard has no remaining baseline allowances and now covers Watch, WatchWidgets, Widgets, Shared and
+VoiceActivity geometry through the shared theme adapters. Remaining U3 list/form and loading migrations, U4's legacy
+catalogue and golden comparison, the full appearance leak review, U7 cleanup, and physical iPhone and Watch acceptance
+stay open.
 The Watch build workflow captures ten iPhone destinations with the same synthetic data at the light, compact,
 zero-radius and dark, spacious, 24 pt radius extremes. The light captures also exercise accessibility text and
 Reduce Transparency.

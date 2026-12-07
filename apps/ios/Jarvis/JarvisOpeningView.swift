@@ -50,13 +50,13 @@ struct JarvisOpeningView: View {
                     colors: [JarvisPalette.shared.secondaryDarkColor.opacity(0.1), .clear],
                     center: .center, startRadius: layout.orbDiameter * 0.45, endRadius: layout.orbDiameter * 0.85
                 )
-                .frame(width: layout.orbDiameter * 1.8, height: layout.orbDiameter * 1.8)
+                .jarvisThemeFrame(width: layout.orbDiameter * 1.8, height: layout.orbDiameter * 1.8)
                 .position(x: center, y: layout.orbCenterY)
                 .accessibilityHidden(true)
                 JarvisOrb(activity: .calm, size: layout.orbDiameter, isPaused: isPaused)
                     .position(x: center, y: layout.orbCenterY)
                 Text("Jarvis")
-                    .font(.system(size: layout.wordmarkFontSize, weight: .medium))
+                    .jarvisThemeFont(points: layout.wordmarkFontSize, weight: .medium)
                     .foregroundStyle(.white)
                     .position(x: center, y: layout.wordmarkCenterY)
                 JarvisActivityBar(progress: isFinishing && progress.fraction != nil ? .measured(1) : progress, isPaused: isPaused || isFinishing)

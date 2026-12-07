@@ -76,11 +76,11 @@ struct WatchChatView: View {
                         HStack {
                             if message.user { Spacer(minLength: 12) }
                             Text(message.text).font(.body)
-                                .padding(message.user ? 7 : 0)
+                                .jarvisThemePadding(message.user ? 7 : 0)
                                 .background {
                                     if message.user {
-                                        RoundedRectangle(cornerRadius: 15).fill(JarvisPalette.shared.primaryDarkColor.opacity(0.12))
-                                            .overlay { RoundedRectangle(cornerRadius: 15).stroke(JarvisPalette.shared.primaryDarkColor.opacity(0.34), lineWidth: 0.5) }
+                                        JarvisThemeRoundedRectangle(cornerRadius: 15).fill(JarvisPalette.shared.primaryDarkColor.opacity(0.12))
+                                            .overlay { JarvisThemeRoundedRectangle(cornerRadius: 15).stroke(JarvisPalette.shared.primaryDarkColor.opacity(0.34), lineWidth: 0.5) }
                                     }
                                 }
                                 .accessibilityLabel("\(message.user ? "You" : "Jarvis"): \(message.text)")
@@ -185,7 +185,7 @@ struct WatchChatView: View {
                     }
                 }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
-                    .background(alignment: .bottom) { WatchEdgeFade(edge: .bottom).frame(height: composerHeight + 24).offset(y: 8) }
+                    .background(alignment: .bottom) { WatchEdgeFade(edge: .bottom).jarvisThemeFrame(height: composerHeight + 24).offset(y: 8) }
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9, anchor: .bottomTrailing)))
             } else {
                 HStack {
@@ -202,8 +202,8 @@ struct WatchChatView: View {
         return JarvisThemeVStack(spacing: .xSmall) {
             if model.startingVoice {
                 voiceStartStatus
-                    .padding(.horizontal, 10).jarvisPadding(.vertical, .xSmall)
-                    .watchGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .jarvisThemePadding(.horizontal, points: 10).jarvisPadding(.vertical, .xSmall)
+                    .watchGlass(in: JarvisThemeRoundedRectangle(cornerRadius: 18, style: .continuous))
                     .jarvisPadding(.horizontal, .xSmall)
             }
             HStack(alignment: .bottom, spacing: 0) {
@@ -215,7 +215,7 @@ struct WatchChatView: View {
                     .minimumScaleFactor(model.draft.isEmpty ? 0.8 : 1)
                     .fixedSize(horizontal: false, vertical: true)
                     .jarvisPadding(.vertical, .xSmall)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .jarvisThemeFrame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .accessibilityHidden(true)
                     .overlay {
                         TextField("Message", text: $model.draft, axis: .vertical)
@@ -232,7 +232,7 @@ struct WatchChatView: View {
                 if hasDraft {
                     Button { Task { await model.send() } } label: {
                         JarvisIcon(.arrowUpCircleFill)
-                            .frame(width: 44, height: 44)
+                            .jarvisThemeFrame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
@@ -241,20 +241,20 @@ struct WatchChatView: View {
                 } else {
                     Button(action: dictate) {
                         JarvisIcon(.micFill)
-                            .frame(width: 44, height: 44)
+                            .jarvisThemeFrame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                     .disabled(composerDisabled).accessibilityLabel("Dictate")
                     Button { Task { await model.startVoice() } } label: {
-                        WatchOrb().frame(width: 26, height: 26)
-                            .frame(width: 44, height: 44)
+                        WatchOrb().jarvisThemeFrame(width: 26, height: 26)
+                            .jarvisThemeFrame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }
                     .disabled(composerDisabled).accessibilityLabel("Start voice")
                 }
             }.buttonStyle(.plain).jarvisPadding(.leading, .compact)
-                .watchGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .watchGlass(in: JarvisThemeRoundedRectangle(cornerRadius: 22, style: .continuous))
                 .jarvisPadding(.horizontal, .xSmall)
         }
     }
@@ -265,7 +265,7 @@ struct WatchChatView: View {
                 .foregroundStyle(JarvisTextTone.secondary.style)
             Spacer()
             Button("Cancel") { Task { await model.cancelVoiceStart() } }
-                .frame(minHeight: 32)
+                .jarvisThemeFrame(minHeight: 32)
                 .accessibilityLabel("Cancel voice start")
         }.font(.caption2).buttonStyle(.plain)
     }

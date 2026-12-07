@@ -11,6 +11,10 @@ SPEC.loader.exec_module(guard)
 
 
 class DesignGuardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.repository_counts = guard.scan(guard.ROOT)
+
     def test_seeded_glass_violation_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -75,8 +79,7 @@ class DesignGuardTests(unittest.TestCase):
             self.assertEqual(guard.scan(root)["apps/ios/Jarvis/Feature.swift"]["rawStatusColor"], 2)
 
     def test_status_color_guard_is_zero_in_the_repository(self):
-        counts = guard.scan(guard.ROOT)
-        self.assertEqual(sum(rules.get("rawStatusColor", 0) for rules in counts.values()), 0)
+        self.assertEqual(sum(rules.get("rawStatusColor", 0) for rules in self.repository_counts.values()), 0)
 
     def test_sheet_and_state_recipes_block_new_private_implementations(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -162,16 +165,44 @@ class DesignGuardTests(unittest.TestCase):
             file.parent.mkdir(parents=True)
             file.write_text(
                 "Text(\"x\").font(.system(\nsize: 16))\n"
+                "Text(\"y\").font(.system(size: resolvedFontSize))\n"
                 ".padding(.vertical,\n8)\n"
+                ".padding(.horizontal, compact ? 4 : 0)\n"
                 ".frame(\nminHeight: 44)\n"
+                ".frame(height: compact ? 44 : 52)\n"
                 "RoundedRectangle(cornerRadius: 12)\n",
                 encoding="utf-8",
             )
             counts = guard.scan(root)["apps/ios/Jarvis/Feature.swift"]
-            self.assertEqual(counts["fixedSystemFont"], 1)
-            self.assertEqual(counts["numericPadding"], 1)
-            self.assertEqual(counts["numericFrame"], 1)
+            self.assertEqual(counts["fixedSystemFont"], 2)
+            self.assertEqual(counts["numericPadding"], 2)
+            self.assertEqual(counts["numericFrame"], 2)
             self.assertEqual(counts["numericCornerRadius"], 1)
+
+    def test_platform_layout_violations_are_guarded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            watch = root / "apps/ios/Watch/Feature.swift"
+            widget = root / "apps/ios/Widgets/Feature.swift"
+            watch.parent.mkdir(parents=True)
+            widget.parent.mkdir(parents=True)
+            watch.write_text('Text("x").padding(8).frame(height: 44)\n', encoding="utf-8")
+            widget.write_text('Text("x").font(.system(size: 12))\n', encoding="utf-8")
+
+            counts = guard.scan(root)
+            self.assertEqual(counts["apps/ios/Watch/Feature.swift"]["numericPadding"], 1)
+            self.assertEqual(counts["apps/ios/Watch/Feature.swift"]["numericFrame"], 1)
+            self.assertEqual(counts["apps/ios/Widgets/Feature.swift"]["fixedSystemFont"], 1)
+
+    def test_platform_layout_rules_are_zero(self):
+        roots = {"Watch", "WatchWidgets", "Widgets", "Shared", "VoiceActivity"}
+        rules = {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"}
+        violations = {
+            path: {rule: count for rule, count in values.items() if rule in rules and count}
+            for path, values in self.repository_counts.items()
+            if Path(path).parts[2] in roots
+        }
+        self.assertEqual(violations, {})
 
     def test_numeric_frame_includes_fixed_and_ideal_dimensions(self):
         with tempfile.TemporaryDirectory() as temporary:

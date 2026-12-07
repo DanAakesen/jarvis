@@ -163,7 +163,7 @@ struct JarvisNoteEditorSheet: View {
                                     else if focus == .body(block.id) { focus = nil }
                                 }), label: copy.contentField)
                             .focused($focus, equals: .body(block.id))
-                            .frame(minHeight: blocks.count == 1 ? 150 : 44, alignment: .top)
+                            .jarvisThemeFrame(minHeight: blocks.count == 1 ? 150 : 44, alignment: .top)
                         }
                     }
                 }

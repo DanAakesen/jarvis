@@ -64,7 +64,7 @@ struct JarvisWidgetLayoutGallery: View {
             .jarvisPadding(.large) // Identical to Jarvis*MediumWidget's existing configuration inset.
             .frame(width: size.width, height: size.height)
             .background(Color(uiColor: .systemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: Self.previewCornerRadius))
+            .clipShape(JarvisThemeRoundedRectangle(cornerRadius: Self.previewCornerRadius))
             // Preserve action geometry while preventing touch and accessibility fixture writes.
             .disabled(true)
             .allowsHitTesting(false)

@@ -195,7 +195,7 @@ struct JarvisSettingsEditorView: View {
                     VStack {
                         Image("Theme" + theme.rawValue).resizable().scaledToFit()
                             .frame(width: Self.themeThumbnailSize, height: Self.themeThumbnailSize)
-                            .clipShape(RoundedRectangle(cornerRadius: Self.themeThumbnailCornerRadius)).accessibilityHidden(true)
+                            .clipShape(JarvisThemeRoundedRectangle(cornerRadius: Self.themeThumbnailCornerRadius)).accessibilityHidden(true)
                         HStack(spacing: 2) {
                             if selected { JarvisIcon(.checkmark) }
                             Text(label)

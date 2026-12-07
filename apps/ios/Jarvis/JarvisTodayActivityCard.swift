@@ -149,7 +149,7 @@ struct JarvisTodayActivityCard: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(value)
                 .foregroundStyle(tint)
-                .font(.system(size: isLargeText ? summaryValueSize : 34, weight: .bold, design: .rounded))
+                .jarvisThemeFont(points: isLargeText ? summaryValueSize : 34, weight: .bold, design: .rounded)
                 .monospacedDigit()
                 .minimumScaleFactor(0.5)
                 .lineLimit(1)
@@ -188,7 +188,7 @@ struct JarvisTodayActivityCard: View {
                     Spacer()
                     Text(stepTotal(display)).fontWeight(.semibold).foregroundStyle(JarvisPalette.shared.primaryColor)
                 }.font(.subheadline)
-                bars(display).frame(height: isLargeText ? 96 : 54)
+                bars(display).jarvisThemeFrame(height: isLargeText ? 96 : 54)
                 Text(display.caption)
                     .font(.caption)
                     .foregroundStyle(JarvisTextTone.secondary.style)
@@ -249,7 +249,7 @@ struct JarvisTodayActivityCard: View {
                 RoundedRectangle(cornerRadius: theme.radius.tiny / 2, style: .continuous)
                     .fill((selected ? JarvisPalette.shared.primaryColor : JarvisPalette.shared.secondaryColor).gradient)
                     .opacity(bar.isEnabled ? (selected || model.activity.selectedBar == nil ? 1 : 0.45) : 0.15)
-                    .frame(height: max(2, fill))
+                    .jarvisThemeFrame(height: max(2, fill))
             }
             .frame(maxWidth: .infinity, minHeight: .zero)
             .contentShape(Rectangle())

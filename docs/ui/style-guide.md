@@ -96,6 +96,9 @@ Use the JarvisCore stack and padding components for shared spacing on iPhone, Wa
   together, including the composer rim, joined row corners, photo masks, and the Voice panel overlay.
 - **Token:** control height 44px (`--control-size`), 36px inside a bar (`--control-size-inset`), pill 28px. Compact 36px
   only for fine pointers; restore 44px on touch.
+- **Native platform geometry.** Watch, widget, Watch complication and Live Activity feature metrics use the
+  JarvisCore theme adapters. Density scales spacing and layout dimensions, radius scales shape corners, compact
+  labels use Dynamic Type, and shared interactive controls retain the 44 pt minimum.
 - Breakpoints: phone ≤700px, tablet >700–900px, desktop >900px, wide ≥1200px.
 
 ## 5. The orb and the neural background

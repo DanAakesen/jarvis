@@ -11,7 +11,7 @@ struct JarvisWidgetListRow: View {
 
     var body: some View {
         HStack(spacing: theme.spacing.small) {
-            Circle().fill(dot).frame(width: 7, height: 7)
+            Circle().fill(dot).jarvisThemeFrame(width: 7, height: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: theme.spacing.xxSmall / 2) {
                 Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
@@ -111,7 +111,7 @@ struct JarvisUpcomingWidgetView: View {
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     JarvisIcon(future ? .circle : .circleFill)
-                        .font(.system(size: 6)).foregroundStyle(JarvisPalette.shared.primaryColor)
+                        .jarvisThemeFont(points: 6).foregroundStyle(JarvisPalette.shared.primaryColor)
                         .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
                         .accessibilityHidden(true)
                     title.frame(maxWidth: .infinity, alignment: .leading)

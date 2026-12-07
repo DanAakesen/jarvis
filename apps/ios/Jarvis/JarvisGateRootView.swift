@@ -712,7 +712,7 @@ private struct JarvisGateSurface: View {
                         )
 
                     Text("Jarvis")
-                        .font(.system(size: JarvisGateRootMetrics.signInBrandFontSize, weight: .bold))
+                        .jarvisThemeFont(points: JarvisGateRootMetrics.signInBrandFontSize, weight: .bold)
                         .tracking(-1.2)
                         .foregroundStyle(JarvisTextTone.primary.style)
                         .position(
@@ -739,7 +739,7 @@ private struct JarvisGateSurface: View {
 
                     if isLocked {
                         JarvisIcon(.faceID)
-                            .font(.system(size: JarvisGateRootMetrics.gateFaceIDSymbolSize, weight: .regular))
+                            .jarvisThemeFont(points: JarvisGateRootMetrics.gateFaceIDSymbolSize, weight: .regular)
                             .foregroundStyle(JarvisTextTone.primary.style)
                             .accessibilityLabel(language.faceIDLabel)
                     }

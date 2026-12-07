@@ -189,7 +189,7 @@ private struct VoiceVisualCarousel: View {
 
     private var resizeControl: some View {
         JarvisPanelGrabber(title: text(isExpanded ? .voicePanelCollapse : .voicePanelExpand), action: toggleExpanded)
-            .frame(width: JarvisSwiftUITheme.baseline.size.touchTarget * 1.5)
+            .jarvisThemeFrame(width: JarvisSwiftUITheme.baseline.size.touchTarget * 1.5)
             .offset(y: -VoiceScreenMetrics.voicePanelEdgeInset)
             .onTapGesture(perform: toggleExpanded)
 
@@ -390,7 +390,7 @@ private struct VoiceVisualPage: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, inset)
-        .padding(.vertical, usesWebScrolling ? 0 : VoiceScreenMetrics.voicePanelEdgeInset)
+        .jarvisThemePadding(.vertical, usesWebScrolling ? 0 : VoiceScreenMetrics.voicePanelEdgeInset)
         .background {
             if fitsSummary {
                 GeometryReader { proxy in

@@ -25,7 +25,7 @@ struct JarvisSettingsTextField: View {
                         label.fixedSize()
                         Spacer(minLength: 0)
                         input(alignment: .trailing)
-                            .frame(minWidth: numeric ? numberWidth : 120,
+                            .jarvisThemeFrame(minWidth: numeric ? numberWidth : 120,
                                    maxWidth: numeric ? numberWidth : .infinity)
                     }
                     stacked

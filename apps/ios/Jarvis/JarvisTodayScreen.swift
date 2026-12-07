@@ -825,7 +825,7 @@ private struct JarvisTodayShimmer<Content: View>: View {
                             startPoint: .leading,
                             endPoint: .trailing
                         )
-                        .frame(width: geometry.size.width * 0.5)
+                        .jarvisThemeFrame(width: geometry.size.width * 0.5)
                         .offset(x: -geometry.size.width * 0.5 + phase * geometry.size.width * 1.5)
                     }
                     .mask(content)

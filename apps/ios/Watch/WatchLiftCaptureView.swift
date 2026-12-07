@@ -134,7 +134,7 @@ struct WatchLiftCaptureView: View {
                         get: { capture.draft.text },
                         set: { capture.updateText($0) }
                     ), multiline: true, alignment: .bottom, minimumMultilineHeight: 54)
-                    .padding(10).modifier(WatchSurface())
+                    .jarvisThemePadding(points: 10).modifier(WatchSurface())
                     .disabled(!capture.draft.canEdit || !capture.storageAvailable)
                     if capture.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text("Enter exercise, weight and reps. Sets are optional.").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
@@ -183,7 +183,7 @@ struct WatchLiftCaptureView: View {
 struct WatchLogLiftShortcut: View {
     var body: some View {
         NavigationLink(value: WatchRoute.logLift) {
-            Label("Log lift", systemImage: "plus").frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            Label("Log lift", systemImage: "plus").jarvisThemeFrame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
         }.buttonStyle(.plain).foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityIdentifier("watch.logLift")
     }
 }

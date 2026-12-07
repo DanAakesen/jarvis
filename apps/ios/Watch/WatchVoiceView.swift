@@ -21,7 +21,7 @@ struct WatchVoiceView: View {
     var body: some View {
         JarvisThemeVStack(spacing: .xSmall) {
             WatchOrb(activity: JarvisOrbActivity(watchVoiceStatus: recovery == nil ? model.voiceState : "Reconnecting", isMuted: model.muted), isAnimated: !reduceMotion)
-                .frame(width: 44, height: 44)
+                .jarvisThemeFrame(width: 44, height: 44)
             Text(label).font(.system(.footnote, design: .rounded, weight: .semibold)).foregroundStyle(JarvisPalette.shared.primaryDarkColor)
                 .multilineTextAlignment(.center)
                 .accessibilityLabel("Voice")

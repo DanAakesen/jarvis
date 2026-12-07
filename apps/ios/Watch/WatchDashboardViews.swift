@@ -5,7 +5,7 @@ struct WatchSnapshotAge: View {
     let date: Date
     var body: some View {
         (Text("Saved") + Text(" ") + Text(date, style: .relative))
-            .font(.system(size: 9)).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
+            .jarvisThemeFont(points: 9).foregroundStyle(JarvisTextTone.secondary.style).lineLimit(1)
     }
 }
 
@@ -79,7 +79,7 @@ struct WatchDashboardView: View {
                             } else { missing(loading ? "Loading recent notes…" : "Recent notes unavailable") }
                         }.id("notes")
                     }
-                }.jarvisPadding(.horizontal, .xSmall).padding(.bottom, 22)
+                }.jarvisPadding(.horizontal, .xSmall).jarvisThemePadding(.bottom, points: 22)
             }
             .coordinateSpace(name: "watch-dashboard")
             .onPreferenceChange(DashboardScrolledHeading.self) { scrolledHeading = $0 }
@@ -124,7 +124,7 @@ struct WatchDashboardView: View {
         return layout {
             NavigationLink(value: WatchRoute.chat) {
                 JarvisThemeHStack(spacing: .xSmall) {
-                    WatchOrb().frame(width: 22, height: 22)
+                    WatchOrb().jarvisThemeFrame(width: 22, height: 22)
                     Text(voiceActive ? "Resume" : "Chat")
                 }
                 .frame(maxWidth: .infinity, minHeight: theme.size.touchTarget)
@@ -133,7 +133,7 @@ struct WatchDashboardView: View {
             .accessibilityLabel(voiceActive ? "Resume voice" : "Chat")
             Rectangle()
                 .fill(.secondary.opacity(0.35))
-                .frame(width: stacked ? nil : 1, height: stacked ? 1 : 18)
+                .jarvisThemeFrame(width: stacked ? nil : 1, height: stacked ? 1 : 18)
                 .accessibilityHidden(true)
             NavigationLink(value: WatchRoute.menu) {
                 JarvisThemeHStack(spacing: .xSmall) {
@@ -253,7 +253,7 @@ struct WatchDashboardView: View {
                     .font(.system(.title2, design: .rounded, weight: .semibold))
                 WatchBodyFatChart(dates: points.compactMap { WatchDashboardFormatting.day($0.date) },
                                   percentages: points.map(\.percent), showDates: false)
-                    .frame(height: 76)
+                    .jarvisThemeFrame(height: 76)
             } else { missing(points == nil ? (loading ? "Loading body fat…" : "Body fat unavailable") : "No body fat measurements") }
         }
     }
@@ -368,7 +368,7 @@ struct WatchComplicationPreviewView: View {
                         WatchNutritionComplicationView(entry: entry).frame(width: width, height: height)
                     }
                     if kind == nil || kind == "protein-left" {
-                        WatchProteinLeftComplicationView(entry: entry).frame(width: 48, height: 48)
+                        WatchProteinLeftComplicationView(entry: entry).jarvisThemeFrame(width: 48, height: 48)
                     }
                     if kind == nil || kind == "home" {
                         WatchHomeComplicationView(entry: entry).frame(width: width, height: height)
@@ -387,6 +387,7 @@ struct WatchComplicationPreviewView: View {
 #endif
 
 struct WatchAgendaTimeline: View {
+    @Environment(\.jarvisTheme) private var theme
     let intervals: [DateInterval]
     let now: Date
     private var start: Date {
@@ -395,7 +396,9 @@ struct WatchAgendaTimeline: View {
     private var end: Date { start.addingTimeInterval(3 * 3600) }
     var body: some View {
         JarvisThemeVStack(spacing: .xSmall) {
-            Canvas { [accent = JarvisPalette.shared.primaryDarkColor, markerColor = JarvisPalette.shared.secondaryDarkColor] context, size in
+            Canvas { [accent = JarvisPalette.shared.primaryDarkColor,
+                      markerColor = JarvisPalette.shared.secondaryDarkColor,
+                      radiusScale = theme.radiusScale] context, size in
                 let width = max(0, size.width)
                 let height = max(0, size.height)
                 let total = end.timeIntervalSince(start)
@@ -410,7 +413,7 @@ struct WatchAgendaTimeline: View {
                     let left = max(0, min(1, interval.start.timeIntervalSince(start) / total))
                     let right = max(0, min(1, interval.end.timeIntervalSince(start) / total))
                     let rect = CGRect(x: width * CGFloat(left), y: 1, width: max(2, width * CGFloat(right - left)), height: max(1, height - 7))
-                    context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(accent))
+                    context.fill(Path(roundedRect: rect, cornerRadius: 2 * radiusScale), with: .color(accent))
                 }
                 let fraction = now.timeIntervalSince(start) / total
                 var marker = Path()
@@ -418,7 +421,7 @@ struct WatchAgendaTimeline: View {
                 marker.move(to: CGPoint(x: x, y: 0))
                 marker.addLine(to: CGPoint(x: x, y: height))
                 context.stroke(marker, with: .color(markerColor), lineWidth: 1)
-            }.frame(height: 17)
+            }.jarvisThemeFrame(height: 17)
             HStack {
                 ForEach(0..<4) { hour in
                     if hour > 0 { Spacer(minLength: 0) }

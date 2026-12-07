@@ -501,7 +501,7 @@ struct JarvisSettingsArea: View {
             : AnyLayout(HStackLayout(spacing: theme.spacing.medium))
         JarvisThemeHStack(spacing: .medium) {
             Image(systemName: symbol(for: row.id))
-                .font(.system(size: JarvisSettingsMetrics.iconSize))
+                .jarvisThemeFont(points: JarvisSettingsMetrics.iconSize)
                 .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisPalette.shared.primaryColor)
                 .frame(width: JarvisSettingsMetrics.iconSize)
                 .accessibilityHidden(true)
@@ -523,7 +523,7 @@ struct JarvisSettingsArea: View {
                 }
             }
         }
-        .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget - JarvisSwiftUITheme.baseline.spacing.listRowVertical * 2)
+        .jarvisThemeFrame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget - JarvisSwiftUITheme.baseline.spacing.listRowVertical * 2)
         .contentShape(Rectangle())
     }
 

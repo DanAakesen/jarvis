@@ -53,7 +53,7 @@ For a Notes change, run `swift test --filter 'JarvisNotesRedesignTests|JarvisCli
 
 ## Development workflow
 
-Run the iOS SwiftUI design ratchet and its seeded checks locally with `python3 .github/scripts/ios_design_guard.py` and `python3 .github/scripts/test_ios_design_guard.py`. The baseline is `.github/scripts/ios_design_guard_baseline.json`; shared controls and renderers own glass and button styles.
+Run the iOS SwiftUI design ratchet and its seeded checks locally with `python3 .github/scripts/ios_design_guard.py` and `python3 .github/scripts/test_ios_design_guard.py`. Geometry checks include Watch, WatchWidgets, Widgets, Shared and VoiceActivity; the baseline is `.github/scripts/ios_design_guard_baseline.json` until U7 removes it. Shared controls and platform adapters own glass and low-level native geometry.
 
 Start from [.github/copilot-instructions.md](../.github/copilot-instructions.md), the source of truth (`AGENTS.md` only points to it), and read only the project context needed for the change. Use local worktrees. Bundle related work into fewer, larger issues and PRs; do not bundle unrelated changes or open placeholders. Keep a single owner per file or feature until handoff.
 

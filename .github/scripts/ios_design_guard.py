@@ -15,13 +15,18 @@ RULES = {
     "glassEffect": re.compile(r"\.glassEffect\s*\("),
     "ButtonStyle": re.compile(r"\b(?:struct|enum|class)\s+\w+\s*:\s*ButtonStyle\b"),
     "JarvisPageHeaderMetrics": re.compile(r"\bJarvisPageHeaderMetrics\b"),
-    "fixedSystemFont": re.compile(r"\.font\s*\(\s*\.system\s*\(\s*size\s*:\s*-?\d+(?:\.\d+)?", re.DOTALL),
-    "numericPadding": re.compile(r"\.padding\s*\(\s*(?:\.[A-Za-z]+\s*,\s*)?-?\d+(?:\.\d+)?", re.DOTALL),
+    "fixedSystemFont": re.compile(r"\.font\s*\(\s*\.system\s*\(\s*size\s*:", re.DOTALL),
+    "numericPadding": re.compile(r"\.padding\s*\((?![^)]*\btheme\b)[^)]*?\b-?\d+(?:\.\d+)?", re.DOTALL),
     "numericFrame": re.compile(
-        r"\.frame\s*\([^)]*?\b(?:width|height|(?:min|ideal|max)(?:Width|Height))\s*:\s*-?\d+(?:\.\d+)?",
+        r"\.frame\s*\((?![^)]*\btheme\b)[^)]*?\b(?:width|height|(?:min|ideal|max)(?:Width|Height))\s*:\s*[^,)]*?-?\d+(?:\.\d+)?",
         re.DOTALL,
     ),
-    "numericCornerRadius": re.compile(r"\bcornerRadius\s*:\s*-?\d+(?:\.\d+)?"),
+    # Theme-scaled shapes accept feature-owned base radii; raw native shapes may not.
+    "numericCornerRadius": re.compile(
+        r"\bRoundedRectangle\s*\(\s*cornerRadius\s*:\s*-?\d+(?:\.\d+)?(?=\s*[,)])"
+        r"|\bPath\s*\([^)]*?cornerRadius\s*:\s*-?\d+(?:\.\d+)?(?=\s*[,)])",
+        re.DOTALL,
+    ),
     "literalIcon": re.compile(r"(?<![A-Za-z])(?:UI)?Image\s*\(\s*systemName\s*:\s*[\w.$?:\s\"'-]*?\"[^\"]+\"", re.DOTALL),
     "sheetChrome": re.compile(r"\.presentation(?:Detents|DragIndicator|Background)\s*(?:\(|\{)"),
     "unavailableState": re.compile(r"\bContentUnavailableView\s*\("),
@@ -42,6 +47,14 @@ CENTRAL_COMPONENTS = {
     "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Settings/JarvisMaterialSurface.swift",
     "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisProgressIndicator.swift",
     "apps/ios/Packages/JarvisCore/Sources/JarvisCore/Theme/JarvisSwiftUITheme.swift",
+    # One adapter per non-iPhone platform owns the remaining native geometry.
+    "apps/ios/Watch/WatchDesign.swift",
+    "apps/ios/Widgets/JarvisWidgetComponents.swift",
+    "apps/ios/Shared/FactoryTaskActivitySurface.swift",
+}
+
+PLATFORM_DESIGN_ROOTS = {
+    "Watch", "WatchWidgets", "Widgets", "Shared", "VoiceActivity",
 }
 
 
@@ -67,8 +80,10 @@ def scan(root: Path) -> dict[str, dict[str, int]]:
                 continue
             if rule == "nativeListForm" and not path.is_relative_to(iphone_screens):
                 continue
-            if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"} and not path.is_relative_to(iphone_screens):
-                continue
+            if rule in {"fixedSystemFont", "numericPadding", "numericFrame", "numericCornerRadius"}:
+                parts = path.relative_to(platform_root).parts
+                if not path.is_relative_to(iphone_screens) and parts[0] not in PLATFORM_DESIGN_ROOTS:
+                    continue
             # Scan the full file so multiline Swift call formatting cannot bypass the ratchet.
             unexcepted = "\n".join(
                 line for line in lines

@@ -76,7 +76,7 @@ struct WatchRoot: View {
                             WatchSnapshotAge(date: health.stepsAsOf)
                         }
                     }
-                    .frame(height: 100).navigationTitle("Health")
+                    .jarvisThemeFrame(height: 100).navigationTitle("Health")
                     .task { await connection.refresh() }
                     .watchCaptureReady("health")
                 case .tasks: WatchTasksView()
@@ -95,7 +95,7 @@ struct WatchRoot: View {
                 #if DEBUG
                 case .complications: WatchComplicationPreviewView().watchCaptureReady("complications")
                 case .logLiftComplication:
-                    WatchLogLiftComplicationView().frame(width: 52, height: 52)
+                    WatchLogLiftComplicationView().jarvisThemeFrame(width: 52, height: 52)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .navigationTitle("Log lift")
                         .watchCaptureReady("log-lift-complication")
@@ -228,7 +228,7 @@ struct WatchRoot: View {
                     menuLink("Health summary", "heart", .health)
                 }
                 menuLink("Factory", "chevron.left.forwardslash.chevron.right", .factory)
-            }.padding(.horizontal, 3)
+            }.jarvisThemePadding(.horizontal, points: 3)
         }
         .navigationTitle("Menu")
     }
@@ -254,7 +254,7 @@ struct WatchRoot: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .jarvisPadding(.compact)
-            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .jarvisThemeFrame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             .modifier(WatchSurface(radius: 14))
         }.buttonStyle(.plain)
     }

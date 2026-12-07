@@ -24,7 +24,7 @@ struct JarvisFactoryStatusWidgetView: View {
             JarvisThemeVStack(alignment: .leading, spacing: .compact) {
                 ForEach(statusOrder, id: \.self) { status in
                     JarvisThemeHStack(spacing: .compact) {
-                        Circle().fill(JarvisWidgetPalette.status(status)).frame(width: 8, height: 8)
+                        Circle().fill(JarvisWidgetPalette.status(status)).jarvisThemeFrame(width: 8, height: 8)
                             .accessibilityHidden(true)
                         Text(title(status).text(language: language))
                             .font(.caption)
@@ -89,11 +89,11 @@ private struct JarvisFactoryCountCells: View {
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .frame(height: compact ? 22 : nil)
-                .padding(.horizontal, compact ? 4 : 0)
-                .padding(.vertical, compact ? 3 : 6)
+                .jarvisThemeFrame(height: compact ? 22 : nil)
+                .jarvisThemePadding(.horizontal, compact ? 4 : 0)
+                .jarvisThemePadding(.vertical, compact ? 3 : 6)
                 .overlay {
-                    RoundedRectangle(cornerRadius: 8)
+                    JarvisThemeRoundedRectangle(cornerRadius: 8)
                         .strokeBorder(failed ? JarvisWidgetPalette.status(.failed) : Color.secondary.opacity(0.35), lineWidth: 1)
                 }
                 .accessibilityElement(children: .combine)
@@ -111,7 +111,7 @@ private struct JarvisFactoryCountCells: View {
 
     private func label(_ status: JarvisFactoryWidgetData.Status) -> some View {
         Text(title(status).text(language: language))
-            .font(.system(size: 9))
+            .jarvisThemeFont(points: 9)
             .foregroundStyle(JarvisWidgetPalette.secondaryText)
             .minimumScaleFactor(0.8)
     }
@@ -125,7 +125,7 @@ private struct JarvisFactoryTaskRow: View {
 
     var body: some View {
         JarvisThemeHStack(spacing: .small) {
-            Circle().fill(JarvisWidgetPalette.status(task.status)).frame(width: 7, height: 7)
+            Circle().fill(JarvisWidgetPalette.status(task.status)).jarvisThemeFrame(width: 7, height: 7)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(task.title).font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold)).lineLimit(1)
@@ -161,7 +161,7 @@ private struct JarvisFactoryTaskRow: View {
             .font(.body.weight(.semibold))
             .foregroundStyle(JarvisPalette.shared.primaryColor)
             .widgetAccentable()
-            .frame(width: 32, height: 32)
+            .jarvisThemeFrame(width: 32, height: 32)
             .accessibilityLabel("\(copy.text(language: language)), \(task.title)")
     }
 }

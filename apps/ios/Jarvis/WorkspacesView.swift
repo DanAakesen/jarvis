@@ -132,7 +132,7 @@ struct WorkspacesView: View {
             }
         }
         .padding(.leading, WorkspacesMetrics.contentInset)
-        .padding(.trailing, query.isEmpty ? WorkspacesMetrics.contentInset : 4)
+        .jarvisThemePadding(.trailing, query.isEmpty ? WorkspacesMetrics.contentInset : 4)
         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
         .jarvisGlassSurface()
         .padding(.horizontal, WorkspacesMetrics.contentInset)
@@ -270,7 +270,7 @@ struct WorkspacesView: View {
             } label: {
                 JarvisThemeHStack(alignment: .top, spacing: .medium) {
                     Image(systemName: symbol(for: item.kind))
-                        .font(.system(size: JarvisSwiftUITheme.baseline.size.icon))
+                        .jarvisThemeFont(points: JarvisSwiftUITheme.baseline.size.icon)
                         .foregroundStyle(JarvisTextTone.secondary.style)
                         .frame(width: JarvisSwiftUITheme.baseline.size.icon, height: JarvisSwiftUITheme.baseline.size.icon)
                         .accessibilityHidden(true)

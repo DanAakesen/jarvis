@@ -91,7 +91,7 @@ struct JarvisCalendarTimeline: View {
                         ForEach(0...JarvisCalendarTimelineLayout.hoursInDay, id: \.self) { index in
                             HStack(spacing: 3) {
                                 Text(String(format: "%02d.00", index)).font(.caption2.monospacedDigit())
-                                    .foregroundStyle(JarvisTextTone.secondary.style).frame(width: gutter - 3, alignment: .leading)
+                                    .foregroundStyle(JarvisTextTone.secondary.style).jarvisThemeFrame(width: gutter - 3, alignment: .leading)
                                 Rectangle().fill(.secondary.opacity(0.22)).frame(height: JarvisCalendarTimelineLayout.columnRuleWidth)
                             }
                             .frame(height: JarvisCalendarTimelineLayout.hourLabelHeight).offset(y: CGFloat(index) * hour)
@@ -114,7 +114,7 @@ struct JarvisCalendarTimeline: View {
                                 let column = width / CGFloat(slot.lanes)
                                 let active = dragging == slot.id
                                 block(slot.event, compact: days.count > 1)
-                                    .frame(width: max(1, column - 2), height: max(10, (slot.end - slot.start) * hour - 1),
+                                    .jarvisThemeFrame(width: max(1, column - 2), height: max(10, (slot.end - slot.start) * hour - 1),
                                            alignment: .topLeading)
                                     .background(JarvisPalette.shared.primaryColor.opacity(active ? 0.34 : 0.17),
                                                 in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
@@ -144,7 +144,7 @@ struct JarvisCalendarTimeline: View {
             Text("All day")
                 .font(.caption2)
                 .foregroundStyle(JarvisTextTone.secondary.style)
-                .frame(width: gutter - 3, alignment: .leading)
+                .jarvisThemeFrame(width: gutter - 3, alignment: .leading)
             ForEach(days, id: \.self) { day in
                 let entries = events.filter { event in
                     event.allDay == true && event.start < (calendar.date(byAdding: .day, value: 1, to: day) ?? day) &&
@@ -198,7 +198,7 @@ struct JarvisCalendarTimeline: View {
             Text(start, style: .time)
                 .font(.caption.weight(.semibold)).monospacedDigit()
                 .jarvisPadding(.horizontal, .xSmall)
-                .frame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
+                .jarvisThemeFrame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
                 .foregroundStyle(JarvisPalette.shared.primaryColor)
                 .background(JarvisPalette.shared.primaryColor.opacity(0.25), in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
                 .overlay { RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)).strokeBorder(JarvisPalette.shared.primaryColor) }

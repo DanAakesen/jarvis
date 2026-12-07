@@ -36,8 +36,8 @@ struct WatchMacroBar: View {
     }
     var body: some View {
         HStack(spacing: compact ? 4 : 7) {
-            Text(label + (partial ? "*" : "")).font(.system(size: compact ? 10 : 12, weight: .semibold, design: .rounded))
-                .frame(width: compact ? 31 : 39, alignment: .leading)
+            Text(label + (partial ? "*" : "")).jarvisThemeFont(points: compact ? 10 : 12, weight: .semibold, design: .rounded)
+                .jarvisThemeFrame(width: compact ? 31 : 39, alignment: .leading)
             if let consumed = validConsumed {
                 if let validGoal {
                     GeometryReader { proxy in
@@ -48,22 +48,22 @@ struct WatchMacroBar: View {
                         HStack(spacing: gap) {
                             ForEach(0..<count, id: \.self) { index in
                                 let fill = min(1, max(0, fraction * Double(count) - Double(index)))
-                                RoundedRectangle(cornerRadius: 1)
+                                JarvisThemeRoundedRectangle(cornerRadius: 1)
                                     .fill(.white.opacity(0.18))
                                     .overlay(alignment: .leading) {
-                                        RoundedRectangle(cornerRadius: 1).fill(JarvisPalette.shared.primaryDarkColor)
+                                        JarvisThemeRoundedRectangle(cornerRadius: 1).fill(JarvisPalette.shared.primaryDarkColor)
                                             .frame(width: width * CGFloat(fill))
                                     }
                                     .frame(width: width)
                             }
                         }
-                    }.frame(height: compact ? 9 : 13)
+                    }.jarvisThemeFrame(height: compact ? 9 : 13)
                 } else {
                     Text("No goal").font(.caption2).foregroundStyle(JarvisTextTone.secondary.style)
                     Spacer(minLength: 0)
                 }
                 Text("\(partial ? "≥" : "")\((partial ? floor(consumed) : consumed).formatted(.number.precision(.fractionLength(0))))g")
-                    .font(.system(size: compact ? 10 : 12, weight: .medium, design: .rounded))
+                    .jarvisThemeFont(points: compact ? 10 : 12, weight: .medium, design: .rounded)
                     .lineLimit(1).minimumScaleFactor(0.7)
             } else {
                 Text("—").foregroundStyle(JarvisTextTone.secondary.style)
@@ -104,9 +104,9 @@ struct WatchTaskPreviewRows: View {
         VStack(alignment: .leading, spacing: compact ? 5 : 8) {
             ForEach(Array(titles.enumerated()), id: \.offset) { _, title in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    JarvisIcon(.square).font(.system(size: compact ? 10 : 12, weight: .medium))
+                    JarvisIcon(.square).jarvisThemeFont(points: compact ? 10 : 12, weight: .medium)
                         .foregroundStyle(JarvisPalette.shared.primaryDarkColor).accessibilityHidden(true)
-                    Text(title).font(.system(size: compact ? 12 : 14, weight: .medium, design: .rounded))
+                    Text(title).jarvisThemeFont(points: compact ? 12 : 14, weight: .medium, design: .rounded)
                         .foregroundStyle(.white).lineLimit(compact ? 1 : 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -134,7 +134,7 @@ struct WatchBodyFatChart: View {
                         Spacer(minLength: 0)
                     }
                     Text(percent(lower))
-                }.font(.system(size: 9, weight: .medium, design: .rounded)).foregroundStyle(JarvisTextTone.secondary.style)
+                }.jarvisThemeFont(points: 9, weight: .medium, design: .rounded).foregroundStyle(JarvisTextTone.secondary.style)
                 Canvas { [accent = JarvisPalette.shared.primaryDarkColor] context, size in
                     let inset: CGFloat = 3
                     let width = max(0, size.width - 2 * inset)
@@ -234,7 +234,7 @@ struct WatchNutritionComplicationView: View {
                 WatchMacroBar(label: "PROT", consumed: nutrition.proteinGrams, goal: nutrition.proteinGoalGrams, compact: true,
                               partial: WatchDashboardFormatting.isPartialNutrient("PROT", in: nutrition.partialNutrients))
                 if !nutrition.partialNutrients.isEmpty {
-                    Text("* Lower-bound intake").font(.system(size: 9)).foregroundStyle(JarvisTextTone.secondary.style)
+                    Text("* Lower-bound intake").jarvisThemeFont(points: 9).foregroundStyle(JarvisTextTone.secondary.style)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         } else {
@@ -259,7 +259,7 @@ struct WatchProteinLeftComplicationView: View {
             }
             Text(remaining.map { ($0.isUpperBound ? "≤" : "") + $0.grams.formatted() + "g" } ?? "—")
                 .font(.system(.headline, design: .rounded, weight: .semibold)).monospacedDigit()
-                .lineLimit(1).minimumScaleFactor(0.55).padding(5)
+                .lineLimit(1).minimumScaleFactor(0.55).jarvisThemePadding(points: 5)
         }
         .aspectRatio(1, contentMode: .fit)
         .accessibilityElement(children: .ignore)
@@ -315,10 +315,10 @@ struct WatchBodyFatComplicationView: View {
             GeometryReader { proxy in
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text("Body Fat").font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Text("Body Fat").jarvisThemeFont(points: 12, weight: .semibold, design: .rounded)
                         Spacer(minLength: 3)
                         Text(WatchDashboardFormatting.percentage(latest.percent))
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
+                            .jarvisThemeFont(points: 22, weight: .bold, design: .rounded)
                             .lineLimit(1).minimumScaleFactor(0.7)
                     }
                     WatchBodyFatChart(dates: points.compactMap { WatchDashboardFormatting.day($0.date) },
@@ -346,7 +346,7 @@ struct WatchHealthView: View {
     var body: some View {
         JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
             Text(number(health?.steps))
-                .font(.system(size: 34, weight: .bold, design: .rounded))
+                .jarvisThemeFont(points: 34, weight: .bold, design: .rounded)
                 .minimumScaleFactor(0.75).lineLimit(1)
             WatchStepsChart(
                 values: health?.steps == nil ? [] : health?.cumulativeSteps ?? [],
@@ -360,10 +360,13 @@ struct WatchHealthView: View {
     }
 }
 struct WatchStepsChart: View {
+    @Environment(\.jarvisTheme) private var theme
     var values: [Int]
     var goal: Int? = nil
     var body: some View {
-        Canvas { [accent = JarvisPalette.shared.primaryDarkColor, goalColor = JarvisPalette.shared.secondaryDarkColor] context, size in
+        Canvas { [accent = JarvisPalette.shared.primaryDarkColor,
+                  goalColor = JarvisPalette.shared.secondaryDarkColor,
+                  radiusScale = theme.radiusScale] context, size in
             let plot = WatchStepsPlot(values: values, goal: goal)
             let inset: CGFloat = 1
             let width = max(0, size.width - 2 * inset)
@@ -390,7 +393,7 @@ struct WatchStepsChart: View {
                 guard x <= lastX, let value = plot.height(at: Double((x - inset) / width * 23)) else { continue }
                 let y = baseline - height * value
                 let rect = CGRect(x: x, y: y, width: 1.8, height: max(0, baseline - y))
-                context.fill(Path(roundedRect: rect, cornerRadius: 0.9),
+                context.fill(Path(roundedRect: rect, cornerRadius: 0.9 * radiusScale),
                              with: .linearGradient(
                                 Gradient(colors: [accent, accent.opacity(0.03)]),
                                 startPoint: CGPoint(x: x, y: y), endPoint: CGPoint(x: x, y: baseline)))

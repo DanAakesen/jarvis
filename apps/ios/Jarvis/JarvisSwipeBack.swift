@@ -80,7 +80,7 @@ extension View {
     func jarvisSwipeBack() -> some View {
         background {
             JarvisSwipeBackEnabler()
-                .frame(width: 0, height: 0) // design-guard: allow numericFrame — invisible navigation controller bridge
+                .jarvisThemeFrame(width: 0, height: 0) // design-guard: allow numericFrame — invisible navigation controller bridge
                 .accessibilityHidden(true)
         }
     }

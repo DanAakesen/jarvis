@@ -72,7 +72,7 @@ struct JarvisTaskListRow: View {
         JarvisRowButton(identifier: "\(accessibilityPrefix).open", action: onOpen) {
             JarvisThemeHStack(alignment: .center, spacing: .medium) {
                 JarvisIcon(.checklist)
-                    .font(.system(size: iconSize, weight: .regular))
+                    .jarvisThemeFont(points: iconSize, weight: .regular)
                     .foregroundStyle(JarvisPalette.shared.primaryColor)
                     .frame(width: iconSize + theme.spacing.xSmall,
                            height: iconSize + theme.spacing.xSmall)

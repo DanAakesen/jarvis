@@ -4,6 +4,7 @@
 
 | Date | Decision |
 | --- | --- |
+| 2026-12-07 — [#2181](https://github.com/DanAakesen/jarvis/issues/2181) | Extend the iOS geometry guard across Watch, WatchWidgets, Widgets, Shared and VoiceActivity. Feature-specific platform metrics pass through shared theme adapters: density scales padding and layout sizes, radius scales rounded shapes, and compact labels support Dynamic Type. Baseline dimensions remain unchanged at the default profile; U3 migration, catalogue/golden comparison, leak review and U7 cleanup remain open. |
 | 2026-12-06 — Vault priority updates | Compare the previously indexed Git blob with the current root `p0.md`. A material owner edit, including one delivered by the Vault mirror, queues a budgeted wake with both excerpts. Initial indexing and verified Jarvis writes do not notify. |
 | 2026-12-06 — Calendar recurrence and editing | Use native Google repeat rules and open one iPhone editor from a timed or all-day Day/Week event or an agenda row. **This event** targets that occurrence. **Entire series** loads the master, its dates and its ETag. Keep unrecognized rules until the owner selects a new pattern. |
 | 2026-12-06 — proactive APNs reply text | Use a concise, contextual title from the same PI turn or deterministic sender and the full persisted PI message as the alert body, preserving multiline text and truncating only at the serialized 4,096-byte APNs limit. Older pending rows derive title from run type or evidence category. Keep ordinary Chat reply previews unchanged and reuse the existing outbox identity and retry path. |

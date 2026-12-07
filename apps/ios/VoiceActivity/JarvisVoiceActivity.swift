@@ -55,7 +55,7 @@ struct JarvisVoiceActivity: Widget {
                         .monospacedDigit()
                         .font(.caption2)
                         .foregroundStyle(context.state.appearance.secondaryDarkColor)
-                        .frame(minWidth: 42, alignment: .trailing)
+                        .jarvisThemeFrame(minWidth: 42, alignment: .trailing)
                         .accessibilityLabel(
                             VoiceLiveActivityCopy.elapsed.text(language: context.attributes.appLanguage)
                         )
@@ -82,7 +82,7 @@ struct JarvisVoiceActivity: Widget {
                     height: 12,
                     language: context.attributes.appLanguage
                 )
-                .frame(width: 22, height: 14)
+                .jarvisThemeFrame(width: 22, height: 14)
             } minimal: {
                 VoiceActivityMark(
                     palette: context.state.appearance,
@@ -149,7 +149,7 @@ private struct VoiceActivityExpandedControls: View {
                     .font(.caption)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .jarvisThemeFrame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(state.appearance.primaryDarkColor)
@@ -159,7 +159,7 @@ private struct VoiceActivityExpandedControls: View {
                     Label(VoiceLiveActivityCopy.end.text(language: attributes.appLanguage), systemImage: "stop.fill")
                         .font(.caption)
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .jarvisThemeFrame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(state.appearance.primaryDarkColor)
@@ -206,9 +206,9 @@ private struct VoiceActivityWaveformView: View {
                 let sample = levels.isEmpty
                     ? 0
                     : levels[min(index * levels.count / barCount, levels.count - 1)]
-                RoundedRectangle(cornerRadius: 2)
+                JarvisThemeRoundedRectangle(cornerRadius: 2)
                     .fill(color)
-                    .frame(width: barWidth, height: max(2, height * CGFloat(min(1, max(0, sample)))))
+                    .jarvisThemeFrame(width: barWidth, height: max(2, height * CGFloat(min(1, max(0, sample)))))
             }
         }
         .frame(maxWidth: .infinity)
@@ -247,16 +247,16 @@ struct VoiceLockScreenView: View {
                     .font(.subheadline)
                     .multilineTextAlignment(.trailing)
                     .foregroundStyle(state.appearance.secondaryDarkColor)
-                    .frame(maxWidth: 72)
+                    .jarvisThemeFrame(maxWidth: 72)
                     .accessibilityLabel(text(.elapsed))
             }
             GeometryReader { geometry in
                 HStack(spacing: 3) {
                     ForEach(0..<VoiceWaveform.sampleCount, id: \.self) { index in
                         let level = state.waveform.indices.contains(index) ? state.waveform[index] : 0
-                        RoundedRectangle(cornerRadius: 2)
+                        JarvisThemeRoundedRectangle(cornerRadius: 2)
                             .fill(state.appearance.primaryDarkColor)
-                            .frame(
+                            .jarvisThemeFrame(
                                 maxWidth: .infinity,
                                 minHeight: 2,
                                 maxHeight: max(2, geometry.size.height * min(1, max(0, level)))

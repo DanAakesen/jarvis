@@ -83,9 +83,9 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                         isCompact: compact,
                         onSubmit: onSubmit
                     )
-                    .padding(.horizontal, compact ? JarvisChatScreenMetrics.chatComposerSpacing / 2 : JarvisChatScreenMetrics.chatComposerTextInset)
-                    .padding(.top, compact ? 0 : JarvisChatScreenMetrics.chatComposerTextInset)
-                    .padding(.bottom, compact ? 0 : JarvisChatScreenMetrics.chatComposerSpacing / 2)
+                    .jarvisThemePadding(.horizontal, compact ? JarvisChatScreenMetrics.chatComposerSpacing / 2 : JarvisChatScreenMetrics.chatComposerTextInset)
+                    .jarvisThemePadding(.top, compact ? 0 : JarvisChatScreenMetrics.chatComposerTextInset)
+                    .jarvisThemePadding(.bottom, compact ? 0 : JarvisChatScreenMetrics.chatComposerSpacing / 2)
                     .frame(maxWidth: .infinity)
                 }
                 HStack(spacing: 0) {
@@ -103,9 +103,9 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                 }
             }
         }
-        .padding(.top, compact ? JarvisChatScreenMetrics.chatComposerSpacing / 2 : 0)
-        .padding(.horizontal, JarvisChatScreenMetrics.chatComposerSpacing / 2)
-        .padding(.bottom, JarvisChatScreenMetrics.chatComposerSpacing / 2)
+        .jarvisThemePadding(.top, compact ? JarvisChatScreenMetrics.chatComposerSpacing / 2 : 0)
+        .jarvisThemePadding(.horizontal, JarvisChatScreenMetrics.chatComposerSpacing / 2)
+        .jarvisThemePadding(.bottom, JarvisChatScreenMetrics.chatComposerSpacing / 2)
         .background {
             Color.clear
                 .jarvisComposerGlassSurface()

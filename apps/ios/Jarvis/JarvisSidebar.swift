@@ -195,14 +195,14 @@ struct JarvisSidebar: View {
         VStack(spacing: 0) {
             HStack {
                 Text("Jarvis")
-                    .font(.system(size: JarvisSidebarMetrics.sidebarBrandFontSize, weight: .bold))
+                    .jarvisThemeFont(points: JarvisSidebarMetrics.sidebarBrandFontSize, weight: .bold)
                     .foregroundStyle(JarvisTextTone.primary.style)
                 Spacer()
                 Button {
                     onNavigate(.settings)
                 } label: {
                     Image(systemName: JarvisDestination.settings.symbolName)
-                        .font(.system(size: JarvisSidebarMetrics.sidebarIconSize))
+                        .jarvisThemeFont(points: JarvisSidebarMetrics.sidebarIconSize)
                         .foregroundStyle(JarvisPalette.shared.primaryColor)
                         .frame(
                             width: JarvisSidebarMetrics.sidebarSettingsButtonSize,
@@ -264,7 +264,7 @@ struct JarvisSidebar: View {
         } label: {
             HStack(spacing: JarvisSidebarMetrics.sidebarRowLabelSpacing) {
                 Image(systemName: destination.symbolName)
-                    .font(.system(size: JarvisSidebarMetrics.sidebarIconSize))
+                    .jarvisThemeFont(points: JarvisSidebarMetrics.sidebarIconSize)
                     .foregroundStyle(destination.isNavigable ? JarvisPalette.shared.primaryColor : Color.secondary)
                     .frame(width: JarvisSidebarMetrics.sidebarIconColumnWidth)
                 Text(destination.localizedTitle(language: language))

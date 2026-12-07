@@ -122,7 +122,7 @@ struct WatchLiftEditor: View {
                     JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         Text("Reps").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         Text(reps.formatted()).font(.title3)
-                    }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
+                    }.jarvisThemeFrame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
                 }.accessibilityLabel("Reps").accessibilityValue(reps.formatted())
                 NavigationLink {
                     WatchCountPicker(title: "Sets", value: $sets)
@@ -130,7 +130,7 @@ struct WatchLiftEditor: View {
                     JarvisThemeVStack(alignment: .leading, spacing: .xxSmall) {
                         Text("Sets").font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
                         Text(sets.formatted()).font(.title3)
-                    }.frame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
+                    }.jarvisThemeFrame(maxWidth: .infinity, minHeight: 38, alignment: .leading).contentShape(Rectangle())
                 }.accessibilityLabel("Sets").accessibilityValue(sets.formatted())
             }.buttonStyle(.plain).disabled(busy || unsupportedRecord)
             if let failure { Text(failure).font(.caption) }

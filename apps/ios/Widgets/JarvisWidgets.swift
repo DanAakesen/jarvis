@@ -47,12 +47,12 @@ struct JarvisFactoryLiveActivityWidget: Widget {
                                     .fill(stage.state == "complete" ? JarvisPalette.shared.secondaryColor :
                                           stage.state == "current" ? JarvisPalette.shared.primaryColor :
                                           stage.state == "blocked" ? JarvisStatusRole.failure.color : .white.opacity(0.35))
-                                    .frame(width: 3, height: 3)
+                                    .jarvisThemeFrame(width: 3, height: 3)
                             }
                         }
                         if context.state.phase == "running", let startedAt = context.attributes.startedAt {
                             Text(startedAt, style: .timer)
-                                .font(.system(size: 8, weight: .medium, design: .rounded))
+                                .jarvisThemeFont(points: 8, weight: .medium, design: .rounded)
                                 .monospacedDigit()
                         }
                     }

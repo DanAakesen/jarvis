@@ -141,7 +141,7 @@ struct VoiceScreenView: View {
                 accessibilityLabel: JarvisVoiceLocalization.string(.broadcastPicker),
                 presentationToken: screenSharePickerToken
             )
-            .frame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
+            .jarvisThemeFrame(width: 1, height: 1) // design-guard: allow numericFrame — hidden system screen-sharing picker
             .opacity(0.01)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -173,7 +173,7 @@ struct VoiceScreenView: View {
                         .frame(maxHeight: .infinity, alignment: .center)
                 }
             }
-            .padding(.top, fitsBelowOrb ? belowOrb : 0)
+            .jarvisThemePadding(.top, fitsBelowOrb ? belowOrb : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: fitsBelowOrb)
         }
@@ -184,7 +184,7 @@ struct VoiceScreenView: View {
         let speaking = model.voiceState == .speaking
         let animate = !fixtureMode && connectionTitle == nil && (model.voiceState == .thinking || speaking)
         return Text(connectionTitle ?? model.statusText)
-            .font(.system(size: VoiceScreenMetrics.voiceStatusFontSize, weight: .semibold))
+            .jarvisThemeFont(points: VoiceScreenMetrics.voiceStatusFontSize, weight: .semibold)
             .jarvisShimmer(isActive: animate, duration: speaking ? 2.1 : 3.2)
             .foregroundStyle(.primary.opacity(0.82))
             .contentTransition(.opacity)

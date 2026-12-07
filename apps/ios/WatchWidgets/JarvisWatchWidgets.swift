@@ -38,8 +38,8 @@ struct JarvisWatchTasksWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "jarvis.watch.tasks", provider: WatchProvider()) { entry in
             HStack(spacing: 5) {
-                WatchGlyph(kind: .tasks).frame(width: 16, height: 20).widgetAccentable()
-                Text(entry.health?.tasksToday.map(String.init) ?? "—").font(.system(size: 25, weight: .semibold, design: .rounded)).minimumScaleFactor(0.5)
+                WatchGlyph(kind: .tasks).jarvisThemeFrame(width: 16, height: 20).widgetAccentable()
+                Text(entry.health?.tasksToday.map(String.init) ?? "—").jarvisThemeFont(points: 25, weight: .semibold, design: .rounded).minimumScaleFactor(0.5)
             }.frame(maxWidth: .infinity, maxHeight: .infinity).containerBackground(.clear, for: .widget)
                 .widgetURL(WatchAppLink.tasks.url)
                 .accessibilityLabel(entry.health?.tasksToday.map { "\($0) tasks due today" } ?? "Today's tasks unavailable")
@@ -50,7 +50,7 @@ struct JarvisWatchTasksWidget: Widget {
 struct JarvisWatchDictateWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "jarvis.watch.dictate", provider: WatchProvider()) { _ in
-            WatchGlyph(kind: .dictate).padding(5).frame(maxWidth: .infinity, maxHeight: .infinity)
+            WatchGlyph(kind: .dictate).jarvisThemePadding(points: 5).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .widgetAccentable().containerBackground(.clear, for: .widget).widgetURL(WatchAppLink.dictate.url)
                 .accessibilityLabel("Dictate a message")
                 .jarvisSharedThemeProfile()
@@ -60,7 +60,7 @@ struct JarvisWatchDictateWidget: Widget {
 struct JarvisWatchVoiceWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "jarvis.watch.voice", provider: WatchProvider()) { _ in
-            WatchVoiceComplicationGlyph().padding(3).frame(maxWidth: .infinity, maxHeight: .infinity)
+            WatchVoiceComplicationGlyph().jarvisThemePadding(points: 3).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .containerBackground(.clear, for: .widget).widgetURL(WatchAppLink.voice.url)
                 .accessibilityLabel("Start or resume voice")
                 .jarvisSharedThemeProfile()
@@ -76,7 +76,7 @@ private struct WatchVoiceComplicationGlyph: View {
             WatchOrb()
         } else {
             JarvisIconName.waveform.image
-                .resizable().scaledToFit().padding(3).widgetAccentable()
+                .resizable().scaledToFit().jarvisThemePadding(points: 3).widgetAccentable()
         }
     }
 }

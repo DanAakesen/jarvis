@@ -218,12 +218,12 @@ extension JarvisNotesArea {
                 JarvisThemeHStack(spacing: .medium) {
                     if openingNotePaths.contains(note.path) {
                         JarvisLoadingView(size: .inline)
-                            .frame(width: JarvisNotesMetrics.iconSize + 6, height: JarvisNotesMetrics.iconSize + 6)
+                            .jarvisThemeFrame(width: JarvisNotesMetrics.iconSize + 6, height: JarvisNotesMetrics.iconSize + 6)
                     } else {
                         JarvisIcon(.docText)
-                            .font(.system(size: JarvisNotesMetrics.iconSize + 4))
+                            .jarvisThemeFont(points: JarvisNotesMetrics.iconSize + 4)
                             .foregroundStyle(JarvisPalette.shared.primaryColor)
-                            .frame(width: JarvisNotesMetrics.iconSize + 6)
+                            .jarvisThemeFrame(width: JarvisNotesMetrics.iconSize + 6)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(note.title).font(.headline).lineLimit(2).foregroundStyle(JarvisTextTone.primary.style)
@@ -236,7 +236,7 @@ extension JarvisNotesArea {
                         .foregroundStyle(isPinned ? JarvisPalette.shared.primaryColor : Color.secondary.opacity(0.7))
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: JarvisNotesMetrics.rowMinimumHeight - 20)
+                .jarvisThemeFrame(minHeight: JarvisNotesMetrics.rowMinimumHeight - 20)
                 .jarvisPadding(.horizontal, .large)
                 .jarvisPadding(.vertical, .listRowVertical)
                 .overlay(alignment: .bottom) { rowDivider(last) }
@@ -256,9 +256,9 @@ extension JarvisNotesArea {
         JarvisRowButton(identifier: "notes.folder.\(folder.path)", action: { navigateToFolder(folder.path) }) {
             HStack(spacing: 8) {
                 JarvisIcon(.folder)
-                    .font(.system(size: JarvisNotesMetrics.iconSize + 4))
+                    .jarvisThemeFont(points: JarvisNotesMetrics.iconSize + 4)
                     .foregroundStyle(JarvisNotesFolderPalette.color(folder.path))
-                    .frame(width: JarvisNotesMetrics.iconSize + 6)
+                    .jarvisThemeFrame(width: JarvisNotesMetrics.iconSize + 6)
                     .accessibilityHidden(true)
                 Text(folder.name).font(.body.weight(.semibold)).foregroundStyle(JarvisTextTone.primary.style).lineLimit(2).layoutPriority(1)
                 Spacer(minLength: 0)
@@ -474,7 +474,7 @@ extension JarvisNotesArea {
                             JarvisRowButton(identifier: "notes.search.note.\(node.path)", action: { Task { await openNote(path: node.path) } }) {
                                 JarvisThemeHStack(spacing: .medium) {
                                     JarvisIcon(.docText)
-                                        .font(.system(size: JarvisNotesMetrics.iconSize + 4))
+                                        .jarvisThemeFont(points: JarvisNotesMetrics.iconSize + 4)
                                         .foregroundStyle(JarvisPalette.shared.primaryColor)
                                         .accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 2) {
