@@ -41,21 +41,20 @@ startup. The pool has minimum zero, 30-second idle eviction, and socket-only
 connection validation; no idle SQL poll is added. The ledger/schema lock exist
 only during startup. Driver errors and SQL text are not logged or returned.
 
-Run offline tests with `npm test --workspace @jarvis/backend`. Aggregate CI calls
-`database-ci.yml`, starts disposable SQL Server and runs
-`npm run test:database --workspace @jarvis/backend`. This integration check
-`database.integration.test.ts` is the only integration check kept in this
-package. It covers
-repeat and concurrent application, rollback, immutable history, app-lock
-contention and request cancellation. Down migrations are covered offline by
+Run offline tests with `npm test --workspace @jarvis/backend`; they exclude
+`*.integration.test.ts`. Aggregate CI calls `database-ci.yml`, starts disposable
+SQL Server and runs `npm run test:database --workspace @jarvis/backend`, which
+runs every `src/database/**/*.integration.test.ts` file one after another against
+that server. `database.integration.test.ts` covers the migration runner (repeat
+and concurrent application, rollback, immutable history, app-lock contention and
+request cancellation) and schema behaviour on real SQL Server; the other
+integration files cover individual stores. Down migrations are covered offline by
 `migrations.test.ts`, which requires a same-named down script for every migration. Test-password authentication is allowed
 only with `NODE_ENV=test` on `127.0.0.1`; CI generates and deletes unique isolated
 databases. Neither agents nor Actions tests connect to Azure SQL.
 
-The Docker image includes committed `db/migrations`; compiled and source code
-resolve the same repository-relative directory. `tool_calls` and the conversation
-store use the group-one schema in `0001_core_tables.sql` (#15);
-`0002_sandbox_operations.sql` adds sandbox and operations data-model groups 4 and 6
-(#27), `0003_sandbox_agent_name.sql` adds the heartbeat routing field, and
-`0005_task_event_archives.sql` indexes committed task-event blobs. Real Azure
-identity connectivity and new-revision/restart acceptance remain issue #11.
+The Docker image includes the committed `db/migrations` folder; compiled and
+source code resolve the same repository-relative directory. The migrations in it
+define the schema: see [db/README.md](../../../../db/README.md) for how they are
+applied and the [data model](../../../../docs/reference/data-model.md) for table
+ownership.

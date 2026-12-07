@@ -1,6 +1,6 @@
 # Foundry backend client
 
-`client.ts` ports the prototype driver's Invocations contract. It has no runtime package dependency and uses Node 22's native fetch. Construction requires two explicit HTTPS project endpoints for the same account/project:
+`client.ts` is the backend's client for the runner's Invocations API. It has no runtime package dependency and uses Node 22's native fetch. Construction requires two explicit HTTPS project endpoints for the same account/project:
 
 - `runtimeEndpoint`: `https://<account>.cognitiveservices.azure.com/api/projects/<project>`
 - `adminEndpoint`: `https://<account>.services.ai.azure.com/api/projects/<project>`
@@ -19,9 +19,7 @@ There are no retries in this client. The dispatcher owns retry policy and sessio
 
 The session owner calls `deleteSession` after delivery or cancellation and cleans probe sessions in `finally`. This client deliberately does not delete a paused session, so its files and conversation can survive idle shutdown.
 
-P7-14's web-research module owns a 305-second overall deadline and bounded polling
-of the isolated Codex-tool invocation. It cancels active work and deletes the
-temporary session on success, failure, timeout or caller cancellation.
+The [web-research module](../core/web-research.ts) owns a 305-second overall deadline and bounded polling of the isolated Codex-tool invocation. It deletes the temporary session on success, failure, timeout or caller cancellation, and first cancels the invocation if it has not finished.
 
 ## Offline verification
 
@@ -32,6 +30,4 @@ npm run build --workspace @jarvis/backend
 npx --no-install eslint --config apps/backend/src/foundry/lint.config.mjs apps/backend/src/foundry --max-warnings 0
 ```
 
-The dedicated Foundry contract CI workflow runs the lint and the build independently of the server skeleton. The contract tests and the recorded runner responses were removed when the backend suite was cut to a minimal safety set.
-
-Live Azure routing, authorization, response envelopes and end-to-end ACP behavior remain unverified until deployment and task-control validation.
+The [Foundry contract workflow](../../../../.github/workflows/foundry-contract.yml) runs the lint and the backend build. The client has no test file of its own. Offline checks do not cover live Azure routing, authorization, response envelopes or end-to-end ACP behavior; only a deployed task exercises them.

@@ -40,10 +40,20 @@ expiry, deployment failures or sandbox crashes.
 ## Required deployment inputs
 
 `main.bicep` requires `backendIdentityResourceId`, `sqlAdminGroupObjectId`,
-`foundryNameTimestamp`, `budgetContactEmails`, and `terraChatCapacity`. The Deploy workflow reads
+`piAgentConfiguration`, `foundryNameTimestamp`, `budgetContactEmails`, and
+`terraChatCapacity`. The Deploy workflow reads
 the comma-separated addresses from the `JARVIS_BUDGET_CONTACT_EMAILS` GitHub
 secret and writes a protected temporary parameters file; do not put addresses
 in the repository. These addresses are used for budget notifications.
+`piAgentConfiguration` is a secure object with the PI agent name, MCP secret,
+GitHub token and fingerprint, Azure MCP URL and client ID, and monthly cap.
+[`deploy_bicep.sh`](../.github/scripts/deploy_bicep.sh) builds it with
+[`pi_backend_configuration.py`](../.github/scripts/pi_backend_configuration.py)
+from the running backend app's PI environment and Container App secrets, so an
+ordinary revision keeps PI. The script fails when that configuration is
+incomplete or invalid, and the object is empty before the first backend app
+exists. It goes into a protected temporary parameters file; never put its values
+in the repository, in `main.parameters.json` or in logs.
 `backendImage` is optional: empty skips the backend app,
 which the Deploy workflow uses only before ACR holds the first backend image.
 The workflow takes the IDs from `bootstrap.output.json` and deploys as
@@ -91,6 +101,16 @@ Foundry resource names use the 14-digit UTC timestamp (`yyyyMMddHHmmss`) in
 [`main.parameters.json`](main.parameters.json). Keep it pinned in normal Deploy:
 a new value creates a different account and project. Change it only for an
 authorised rebuild after the previous account is removed.
+
+### Decision-1 deployment
+
+[`main.bicep`](main.bicep) also deploys `Microsoft-Decision-1` version `1` as
+the Foundry deployment `decision-1` (GlobalStandard, capacity 60). The backend
+uses it when Settings select the Microsoft [Decision](../docs/architecture.md#stack-overview)
+provider; Jev is the default. The deployment name cannot contain "microsoft", a
+reserved word. The Bicep comment records the model's quota as 60 requests per
+minute. As with Terra, Deploy validates Azure's current limits, not offline
+Bicep CI.
 
 ## GitHub vault setup
 

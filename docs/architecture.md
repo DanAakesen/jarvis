@@ -4,7 +4,7 @@ System map from source. See the [plan](../PLAN.md) for release status and the [o
 
 ## Stack overview
 
-Image generation sends the prompt to the hosted Codex runner with a single-use artifact upload key. The runner signs in with the Jarvis ChatGPT subscription login. The configured Codex model handles the prompt, and CLI 0.157.0’s image tool requests `gpt-image-2`. The backend validates the uploaded artifact receipt before delivering it to Chat or the voice workspace.
+Image generation sends the prompt to the hosted Codex runner with a single-use artifact upload key. The runner signs in with the Jarvis ChatGPT subscription login. The configured Codex model handles the prompt and calls the native `image_gen.imagegen` tool of the Codex CLI pinned in [`runner/tools/package.json`](../runner/tools/package.json); the CLI chooses the rendering model, and the repository does not set it. The backend validates the uploaded artifact receipt before delivering it to Chat or the voice workspace.
 
 | Component | Where it lives | Responsibility |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ Image generation sends the prompt to the hosted Codex runner with a single-use a
 | `jarvis-pi` | [agents/pi](../agents/pi), managed Copilot harness in Azure Foundry | Foreground reasoning and tool use; background wakes use the same agent in scratch conversations. |
 | `jarvis-pi-live` | [Voice definition](../agents/pi/voice-definition.json), GPT-Live in Azure Foundry | Listens and speaks. It delegates tool work to its client, the backend Voice relay, which calls PI. The device does not run the tools. |
 | Tool dispatcher | [PI MCP door](../apps/backend/src/pi/mcp.ts), [core routes](../apps/backend/src/core/index.ts) | Turn-scoped discovery and execution. GitHub (`gh_`) and Azure (`az_`) are backend bridges; the managed harness runs its own built-ins. |
+| Decision | [Decision provider](../apps/backend/src/core/decision-provider.ts) | The backend's scoring service for reflex classification, browser steps, task recipes and PC actions. It sends the state and typed questions to the provider chosen in Settings and reads back answers. Jev is the default; the alternative is the Foundry deployment `decision-1` ([infra](../infra/README.md#decision-1-deployment)). A Decision call is not a PI turn. When the selected provider cannot produce a target, the caller acts as if no decision was made. |
 | Proactive and push | [PI brain](../apps/backend/src/pi/brain), [scheduler](../apps/backend/src/proactive), [push](../apps/backend/src/push) | Ingest signals, wake PI, and durably send owner-visible outcomes via APNs. Not every event should wake the brain or send a push. |
 | Software Factory | [Backend Factory](../apps/backend/src/factory), [runner](../runner), [PC bridge](../pc-bridge) | Durable coding work, GitHub status and worker events. PC actions run through the separately authenticated bridge, not in the Foundry session. |
 | Service status | [Status reader](../apps/backend/src/system-status.ts) | Authenticated `GET /status` reruns the subsystem checks, bypasses cached provider results and returns `Cache-Control: no-store`. Overlapping reads share in-flight checks. SQL retains conclusive runtime or smoke results across replicas. Configuration failures, missing deployments and unreadable status history remain visible. Status reads retrieve that evidence without running a model or starting a runner. |
@@ -71,7 +72,7 @@ Without a pin, the [provisioner](../.github/scripts/provision_pi_agent.py) reads
 
 ## Chat and Voice
 
-- **Windows turn routing.** Bind Chat, steering and delegated Voice to the authenticated app and tab. A Voice grant goes on the first audio frame; PI gets a hint, not the grant. Decision verifies the original tab, not the focused tab. See the [wire contract](ios/integration-contract.md#windows-turns-and-embedded-tabs).
+- **Windows turn routing.** Bind Chat, steering and delegated Voice to the authenticated app and tab. A Voice grant goes on the first audio frame; PI gets a hint, not the grant. [Decision](#stack-overview) verifies the original tab, not the focused tab. See the [wire contract](ios/integration-contract.md#windows-turns-and-embedded-tabs).
 - **One foreground PI conversation.** Chat and delegated Voice share `dbo.pi_conversation` and the gateway's FIFO claim, with a separate grant per turn. Waiting counts against the deadline (180 seconds by default; 90 for Voice). A Foundry 404 before any text can clear the provider binding for the next turn without replaying work or deleting Chat history. Wakes use separate conversations.
 - **Chat.** Store the owner message, add [agent context](agent-context.md#agent-context) and stream text, tools and the terminal result. iPhone can follow an active turn or reconcile its committed reply without resending. App history, Foundry history and [logs](reference/logs.md) are separate.
 - **Voice.** GPT-Live answers directly or delegates. After 1.5 seconds of quiet (at most 3 seconds), the audio-only relay stores the whole request and starts PI once, ignoring the delegation offset. It relays PI commentary. Near-silent PCM cannot start a response group or clear a pending lookup. New delegation, session end or timeout can stop PI; backchannels cannot. Chat history upserts delivered windows by ID without live actions.
@@ -144,7 +145,9 @@ Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths
 
 An iPhone edit and folder move use the original blob SHA and one Vault commit. The filename stays the same; a stale source or occupied destination leaves the draft unsaved.
 
-### Daily integration boundary (P12-01)
+<a name="daily-integration-boundary-p12-01"></a>
+
+### Daily integration boundary
 
 Health uses SQL `daily`. Foreground Chat, Voice and Health on iPhone sync permitted active energy. Nutrition uses one Copenhagen-day meal ledger and one eligible energy total, not both phone and exporter data. Clear-label logging uses an owner-message receipt; an estimate stays in SQL as a proposal until a later reply confirms the stored values. Training counts workout energy separately and retains coverage. Body All pages by metric and year. Home logs lifts to the Vault; Training edits SQL and Vault lifts, and `gym_lifts` reads both. See the [data model](reference/data-model.md).
 
