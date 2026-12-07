@@ -35,10 +35,14 @@ export function createXSearchTool(options: {
       }
       let cache = grant && searches.get(grant);
       if (grant && !cache) { cache = new Map(); searches.set(grant, cache); }
-      let lookup = cache?.get(terms);
+      const cacheKey = terms.replace(/\s+/gu, ' ').toLocaleLowerCase('en');
+      let lookup = cache?.get(cacheKey);
+      if (wake && grant && cache && !lookup && cache.size > 0) {
+        throw new ToolRefusal('This background review can use one recent X page. Combine public search terms or use web research and official public sources for another angle.');
+      }
       if (!lookup) {
         lookup = options.search(terms, options.now(), signal);
-        cache?.set(terms, lookup);
+        cache?.set(cacheKey, lookup);
       }
       const result = await lookup;
       if (result.state !== 'ok') {
