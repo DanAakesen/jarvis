@@ -136,15 +136,20 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(history);
       const transaction = new sql.Transaction(pool);
       await transaction.begin();
+      let migrationError: unknown;
       try {
-        await expect(transaction.request().batch(up)).rejects.toThrow('exceeds the 3000-character limit');
-      } finally {
-        try {
-          await transaction.rollback();
-        } catch (error) {
-          if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EABORT') throw error;
-        }
+        await transaction.request().batch(up);
+      } catch (error) {
+        migrationError = error;
       }
+      try {
+        await transaction.rollback();
+      } catch (error) {
+        if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EABORT') throw error;
+      }
+      expect(migrationError).toMatchObject({
+        message: expect.stringContaining('exceeds the 3000-character limit'),
+      });
       const soulJson = (await pool.request().query<{ value: string }>(
         `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'identity.description';`,
       )).recordset[0]?.value;
