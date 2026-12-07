@@ -133,6 +133,7 @@ describe('natural-language Vault export intent', () => {
     const unrelatedPrivateFact = 'My savings balance is 48,000 kroner.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
       expect(prompt.user).toContain('"destinationPath":"Personal/Groceries.md"');
+      expect(prompt.system).toContain('every substantive addition/replacement match that request');
       if (prompt.user.includes(unrelatedPrivateFact)) return JSON.stringify({ verdict: 'neither', confidence: 0.99 });
       expect(prompt.user).toContain('Milk and apples');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
@@ -185,6 +186,19 @@ describe('natural-language Vault export intent', () => {
       reason: 'long note', automaticCapture: false,
     }, requestForOwnerText('Please save my long note in the Vault.', model)))
       .rejects.toThrow(/too long to verify in one request/u);
+
+    expect(model).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('refuses oversized UTF-8 owner evidence before calling the verifier', async () => {
+    const ownerText = '😀'.repeat(6_000);
+    const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 0.99 }));
+    const { call, write } = await fixture(undefined, undefined, ownerText);
+
+    await expect(call('vault_write', {
+      path: 'Personal/Note.md', append: 'Small change.', reason: 'note', automaticCapture: false,
+    }, requestForOwnerText(ownerText, model))).rejects.toThrow(/too long to verify in one request/u);
 
     expect(model).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();

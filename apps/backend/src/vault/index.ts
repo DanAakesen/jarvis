@@ -2,7 +2,7 @@ import type { VaultPreferenceChange } from './notes-preferences.js';
 import type { FastifyRequest } from 'fastify';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
-import { approvalDeciderFor, MAX_VAULT_EXPORT_SUMMARY_CHARS } from '../core/approval-interpreter.js';
+import { approvalDeciderFor, MAX_VAULT_EXPORT_EVIDENCE_BYTES, MAX_VAULT_EXPORT_SUMMARY_CHARS } from '../core/approval-interpreter.js';
 import {
   createTaskWriter, TaskWriteError, type TaskCreateInput, type TaskEditInput,
   taskCreateSchema, taskCompleteSchema, taskDeleteSchema, taskEditSchema,
@@ -1650,7 +1650,8 @@ export function createVaultModule(options: {
     proposal: string,
     signal: AbortSignal,
   ): Promise<void> {
-    if (proposal.length > MAX_VAULT_EXPORT_SUMMARY_CHARS) {
+    if (proposal.length > MAX_VAULT_EXPORT_SUMMARY_CHARS ||
+        Buffer.byteLength(proposal, 'utf8') + Buffer.byteLength(source.text, 'utf8') > MAX_VAULT_EXPORT_EVIDENCE_BYTES) {
       throw new ToolRefusal('This Vault change is too long to verify in one request. Nothing was written; use the Notes or Tasks editor for the full content.');
     }
     const verdict = await approvalDeciderFor(request)({
@@ -1910,9 +1911,16 @@ export function createVaultModule(options: {
           })
           : JSON.stringify({
             destinationPath: editArgs!.input.path,
+            taskLine: editArgs!.input.line,
+            currentTaskText: editArgs!.input.text,
             scope: editArgs!.input.scope ?? 'unchanged',
-            text: editArgs!.input.newText,
-            notes: editArgs!.input.notes ?? null,
+            requestedChanges: {
+              text: editArgs!.input.newText,
+              notes: editArgs!.input.notes ?? null,
+              due: editArgs!.input.due ?? null,
+              time: editArgs!.input.time ?? null,
+              priority: editArgs!.input.priority ?? null,
+            },
           });
         await verifyVaultExportIntent(
           request,
