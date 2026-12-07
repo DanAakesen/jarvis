@@ -2,7 +2,7 @@ import type { VaultPreferenceChange } from './notes-preferences.js';
 import type { FastifyRequest } from 'fastify';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
-import { approvalDeciderFor } from '../core/approval-interpreter.js';
+import { approvalDeciderFor, MAX_VAULT_EXPORT_SUMMARY_CHARS } from '../core/approval-interpreter.js';
 import {
   createTaskWriter, TaskWriteError, type TaskCreateInput, type TaskEditInput,
   taskCreateSchema, taskCompleteSchema, taskDeleteSchema, taskEditSchema,
@@ -295,6 +295,21 @@ function hasControlCharacters(value: string): boolean {
     const code = character.charCodeAt(0);
     return code < 32 || code === 127;
   });
+}
+
+function markdownChange(before: string, after: string): { readonly removed: string; readonly added: string } {
+  const lines = (text: string) => text.match(/[^\n]*(?:\n|$)/gu)?.filter((line) => line.length > 0) ?? [];
+  const oldLines = lines(before);
+  const newLines = lines(after);
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - suffix - 1] === newLines[newLines.length - suffix - 1]) suffix += 1;
+  return {
+    removed: oldLines.slice(prefix, oldLines.length - suffix).join(''),
+    added: newLines.slice(prefix, newLines.length - suffix).join(''),
+  };
 }
 
 function safeFolder(path: string): string {
@@ -1617,20 +1632,20 @@ export function createVaultModule(options: {
     request: FastifyRequest,
     source: VerifiedOwnerSource,
     kind: 'note' | 'task_create' | 'task_edit',
+    proposal: string,
     signal: AbortSignal,
   ): Promise<void> {
+    if (proposal.length > MAX_VAULT_EXPORT_SUMMARY_CHARS) {
+      throw new ToolRefusal('This Vault change is too long to verify in one request. Nothing was written; use the Notes or Tasks editor for the full content.');
+    }
     const verdict = await approvalDeciderFor(request)({
       family: 'vault_export',
       intent: kind === 'note' ? 'vault_note_request' : kind === 'task_create' ? 'vault_task_request' : 'vault_task_edit_request',
       reply: source.text,
-      summary: kind === 'note'
-        ? 'Create or update a Markdown note in Dan’s GitHub Vault.'
-        : kind === 'task_create'
-          ? 'Create a task in Dan’s Personal or Work GitHub Vault task list.'
-          : 'Change freeform task text or notes in Dan’s Personal or Work GitHub Vault task list.',
+      summary: proposal,
       messageId: source.id,
       sessionId: source.sessionId,
-      actionKey: `vault-export:${kind}`,
+      actionKey: `vault-export:${kind}:${createHash('sha256').update(proposal).digest('hex')}`,
     }, signal);
     if (verdict !== 'approve') {
       throw new ToolRefusal('The verified owner message does not request this Vault destination and action. Nothing was written.');
@@ -1662,7 +1677,7 @@ export function createVaultModule(options: {
         const sha = await options.client.write(
           path,
           next,
-          `jarvis: ${value.reason}\n\nCo-authored-by: Jarvis`,
+          `jarvis: ${value.content !== undefined ? 'update' : 'append'} a note\n\nCo-authored-by: Jarvis`,
           current?.sha,
           signal,
         );
@@ -1863,10 +1878,24 @@ export function createVaultModule(options: {
           if (!('sessionId' in source)) throw new ToolRefusal('A verified owner task request is unavailable. Nothing was written.');
           intentSource = source;
         }
+        const proposal = createArgs
+          ? JSON.stringify({
+            destinationPath: createArgs.input.scope === 'work' ? 'Work/Task inbox.md' : 'Personal/Task inbox.md',
+            scope: createArgs.input.scope ?? 'personal',
+            text: createArgs.input.text,
+            notes: createArgs.input.notes ?? null,
+          })
+          : JSON.stringify({
+            destinationPath: editArgs!.input.path,
+            scope: editArgs!.input.scope ?? 'unchanged',
+            text: editArgs!.input.newText,
+            notes: editArgs!.input.notes ?? null,
+          });
         await verifyVaultExportIntent(
           request,
           intentSource,
           definition.name === 'vault_task_create' ? 'task_create' : 'task_edit',
+          proposal,
           signal,
         );
         actionSourceId = intentSource.id;
@@ -2057,8 +2086,28 @@ export function createVaultModule(options: {
         let source: Awaited<ReturnType<typeof checkSource>>;
         try {
           source = await checkSource(request, content, reason, signal, value.automaticCapture);
-          await verifyVaultExportIntent(request, source, 'note', signal);
+          const current = await options.client.read(path, signal);
+          if (value.content !== undefined && current?.sha !== value.expectedSha) throw new VaultWriteConflictError();
+          const draft = value.content !== undefined
+            ? content
+            : `${current?.content ?? ''}${current?.content && !current.content.endsWith('\n') ? '\n' : ''}${content}`;
+          const next = current ? draft : withoutRepeatedNoteHeading(draft);
+          const changes = value.content !== undefined && current
+            ? markdownChange(current.content, next)
+            : { removed: '', added: current ? draft.slice(current.content.length) : next };
+          const proposal = JSON.stringify({
+            destinationPath: path,
+            operation: value.content !== undefined
+              ? current ? 'replace note content' : 'create note'
+              : current ? 'append to note' : 'create note from appended content',
+            changes,
+          });
+          await verifyVaultExportIntent(request, source, 'note', proposal, signal);
         } catch (error) {
+          if (error instanceof VaultWriteConflictError) {
+            logWrite('error');
+            throw new ToolRefusal('The note changed or its read version is missing. Reread with vault_read, reapply the intended changes, and supply expectedSha. Nothing was committed by this attempt.');
+          }
           logWrite(error instanceof ToolRefusal ? 'refused' : 'error');
           throw error;
         }

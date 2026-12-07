@@ -128,6 +128,68 @@ describe('natural-language Vault export intent', () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  it('binds owner intent to the exact note path and proposed additions', async () => {
+    const ownerText = 'Please write my grocery list in Personal/Groceries.md.';
+    const unrelatedPrivateFact = 'My savings balance is 48,000 kroner.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      expect(prompt.user).toContain('"destinationPath":"Personal/Groceries.md"');
+      if (prompt.user.includes(unrelatedPrivateFact)) return JSON.stringify({ verdict: 'neither', confidence: 0.99 });
+      expect(prompt.user).toContain('Milk and apples');
+      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+    });
+    const { call, vault, write } = await fixture(undefined, undefined, ownerText);
+    const authorizedRequest = requestForOwnerText(ownerText, model);
+
+    await expect(call('vault_write', {
+      path: 'Personal/Groceries.md', content: '# Groceries\n\n- Milk and apples',
+      reason: 'model supplied reason', automaticCapture: false,
+    }, authorizedRequest)).resolves.toMatchObject({ path: 'Personal/Groceries.md' });
+
+    await expect(call('vault_write', {
+      path: 'Personal/Groceries.md', append: `\n${unrelatedPrivateFact}`,
+      reason: 'owner authorized groceries', automaticCapture: false,
+    }, authorizedRequest)).rejects.toThrow(/does not request this Vault destination/u);
+
+    expect(model).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenCalledOnce();
+    expect(vault.files.get('Personal/Groceries.md')).not.toContain(unrelatedPrivateFact);
+  });
+
+  it('verifies a server-derived diff when replacing a note', async () => {
+    const ownerText = 'Add milk to my grocery note.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      expect(prompt.user).toContain('"destinationPath":"Personal/Groceries.md"');
+      expect(prompt.user).toContain('"removed":""');
+      expect(prompt.user).toContain('"added":"- Milk"');
+      expect(prompt.user).not.toContain('- Bread');
+      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+    });
+    const { call, vault } = await fixture((files) => files.seed('Personal/Groceries.md', '# Groceries\n- Bread\n'), undefined, ownerText);
+    const current = await vault.read('Personal/Groceries.md', signal);
+
+    await expect(call('vault_write', {
+      path: 'Personal/Groceries.md', content: '# Groceries\n- Bread\n- Milk', expectedSha: current!.sha,
+      reason: 'replace note', automaticCapture: false,
+    }, requestForOwnerText(ownerText, model))).resolves.toMatchObject({ path: 'Personal/Groceries.md' });
+
+    expect(model).toHaveBeenCalledOnce();
+    expect(vault.files.get('Personal/Groceries.md')).toBe('# Groceries\n- Bread\n- Milk');
+  });
+
+  it('refuses a proposal over the verification limit without truncating it', async () => {
+    const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 0.99 }));
+    const { call, write } = await fixture(undefined, undefined, 'Please save my long note in the Vault.');
+
+    await expect(call('vault_write', {
+      path: 'Personal/Long note.md', append: 'a'.repeat(60_100),
+      reason: 'long note', automaticCapture: false,
+    }, requestForOwnerText('Please save my long note in the Vault.', model)))
+      .rejects.toThrow(/too long to verify in one request/u);
+
+    expect(model).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it('allows an owner-directed Danish note request without requiring sensitive keywords', async () => {
     const ownerText = 'Når jeg går op ad trappen, bliver jeg forpustet. Skriv det som en note i min Vault.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
@@ -172,6 +234,8 @@ describe('natural-language Vault export intent', () => {
     const ownerText = 'Could you add a task to call the dentist on Tuesday?';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
       expect(prompt.user).toContain(ownerText);
+      expect(prompt.user).toContain('"destinationPath":"Personal/Task inbox.md"');
+      expect(prompt.user).toContain('"text":"Call the dentist"');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
     });
     const { call, vault } = await fixture(undefined, undefined, ownerText);
