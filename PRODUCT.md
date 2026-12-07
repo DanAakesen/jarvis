@@ -38,7 +38,7 @@ Dan, 21 November 2026 (excerpt; P1 is tracked in [#2182](https://github.com/DanA
 - Dan can inspect Foundry agents and model deployments, edit instructions or an agent model in a new version, and select the serving version from Chat or Voice. Preserve the protected backend tool contract.
 - Ordinary Chat and Voice use PI. `find_tools` and `call_tool` reach Jarvis tools and `gh_`/`az_` operations through the same MCP connection. Native harness work runs in Foundry; durable code changes use Factory workers. GPT-Live handles voice, not a second tool engine.
 - Discover daily-core tools on the first search in Danish or English. Distinguish empty, stale, partial and unavailable data. Preserve paging and receipts; report a write only with evidence.
-- Use model judgement for routing and answers. Keep deterministic checks where the exact result matters: access boundaries, identity, persistence, idempotency and receipts. The PI approval exception is DELETE; do not create an app-wide policy change from that product rule.
+- Use model judgement for routing and answers. Keep deterministic checks where the exact result matters: access boundaries, identity, persistence, idempotency and receipts. The PI approval exceptions are DELETE and the approvals listed under Model first in [Standing rules](#standing-rules); do not create an app-wide policy change from that product rule.
 
 ### Software Factory — task view
 
@@ -110,7 +110,7 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 
 ## Success criteria
 
-- The current daily core succeeds in order in Chat and Voice, with matching tool outcomes, no duplicate effects and no extra approval on a non-DELETE PI action. A complete reply or a truthful partial-result receipt reaches Dan once.
+- The current daily core succeeds in order in Chat and Voice, with matching tool outcomes, no duplicate effects and no approval on a PI action other than DELETE and the exceptions in [Standing rules](#standing-rules). A complete reply or a truthful partial-result receipt reaches Dan once.
 - A saved note is findable right away; task and workout changes are readable on the other surface; nutrition totals reflect actual logged data. Memory and Vault writes go to the intended stores.
 - A useful proactive alert explains its signal, opens the right message and supports “do that” against the same evidence. A dismissed, paused or disabled source does not disturb the owner by accident.
 - Offline replay proves declared contracts, not a working phone or a live provider. Use the recorded TestFlight build and explicit device checks in [PLAN.md](PLAN.md) before marking them accepted.
@@ -123,9 +123,9 @@ Start dictation and Voice on the first press, recover the route when it drops, a
 
 ## Standing rules
 
-- **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions.
+- **Model first.** Leave choices to PI unless an exact result is needed. Do not add PI approvals, confirmations or guardrails except for DELETE actions and the approvals Dan keeps: changing the calendar, controlling the Windows PC, changing a Foundry model deployment and saving a nutrition estimate. A nutrition estimate is stored as a proposal and saved only after Dan confirms it.
 - **One path.** Build the new path, test it, then delete the old path as an explicit last phase. No fallback, parallel compatibility path or shim. A short deliberate break during cutover is acceptable only when called out.
-- **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests. Development workers run locally on GitHub Copilot with Claude Sonnet 5.5 at the highest reasoning effort.
+- **No unapproved cost.** Work locally. Dan must approve new costs and the exact command for live or paid tests. Development workers run locally on GitHub Copilot with Claude Sonnet 5.5 at extra-high reasoning effort.
 - **Few, substantial issues and PRs.** Open a PR only when ready for review. Independent exact-head review and green exact-head CI are required; High findings block, Mediums become fixes or follow-ups.
 - **Use Astra for real decisions.** Astra's advice file, `CopilotAndCodex.md`, exists only on Dan's machine. Never commit it.
 - **Ask for a device test after delivery.** State the build and exactly what to test in daily-core order. Do not ask for a retest during an in-flight fix. Lead with the answer and keep replies short; put a legend on diagrams.
