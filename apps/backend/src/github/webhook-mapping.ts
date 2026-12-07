@@ -222,7 +222,8 @@ function githubHtmlUrl(value: unknown, repo: string): string | undefined {
     const prefix = `/${repo}/`.toLowerCase();
     if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password ||
         !url.pathname.toLowerCase().startsWith(prefix)) return undefined;
-    return `https://github.com${url.pathname}`;
+    const anchor = /^#[A-Za-z0-9_-]{1,160}$/u.test(url.hash) ? url.hash : '';
+    return `https://github.com${url.pathname}${anchor}`;
   } catch {
     return undefined;
   }

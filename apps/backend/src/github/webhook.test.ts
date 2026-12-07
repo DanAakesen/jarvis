@@ -77,6 +77,27 @@ describe('GitHub webhook signals for the proactive queue', () => {
     expect(githubEvent(external!, NOW)?.detail).not.toHaveProperty('url');
   });
 
+  it('preserves comment and review anchors in their source evidence', () => {
+    const commentUrl = `https://github.com/${REPO}/issues/42#issuecomment-123`;
+    const comment = mapGithubWebhook('issue_comment', {
+      action: 'created', repository, sender: anna, issue: issue({ number: 42 }),
+      comment: { id: 123, body: 'The exact comment', created_at: NOW.toISOString(), user: anna, html_url: commentUrl },
+    });
+    expect(comment).toMatchObject({ kind: 'issue_comment', url: commentUrl });
+    expect(githubEvent(comment!, NOW)?.detail?.url).toBe(commentUrl);
+
+    const reviewUrl = `https://github.com/${REPO}/pull/21#pullrequestreview-456`;
+    const review = mapGithubWebhook('pull_request_review', {
+      action: 'submitted', repository, sender: anna, pull_request: pullRequest({ number: 21 }),
+      review: {
+        id: 456, state: 'commented', submitted_at: NOW.toISOString(), user: anna,
+        body: 'The exact review', html_url: reviewUrl,
+      },
+    });
+    expect(review).toMatchObject({ kind: 'pull_request', activity: { reviewUrl } });
+    expect(githubEvent(review!, NOW)?.detail?.url).toBe(reviewUrl);
+  });
+
   it.each(Object.entries(queued))('queues %s once, with a stable key and a summary the queue accepts', async (name, fixture) => {
     const { app, queue, results, post } = await build();
     expect(await post(fixture.event, fixture.payload, `${name}-1`)).toEqual({ statusCode: 202, status: 'accepted' });
