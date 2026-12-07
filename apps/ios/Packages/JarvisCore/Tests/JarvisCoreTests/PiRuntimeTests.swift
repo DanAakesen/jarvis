@@ -565,15 +565,28 @@ final class PiRuntimeTests: XCTestCase {
         return HTTPResponse(statusCode: 200, body: Data(body.utf8))
     }
 
-    private func proactiveConfigResponse(paused: Bool) throws -> HTTPResponse {
-        let config: [String: Any] = [
+    private func proactiveConfigResponse(paused: Bool, legacyGuidance: String? = nil) throws -> HTTPResponse {
+        var config: [String: Any] = [
             "paused": paused, "monthlyBudgetDkk": 50, "backgroundTurnsPerDay": 12,
             "sources": JarvisProactiveSourceID.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
             "categories": JarvisProactiveCategory.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
             "suggestionScope": "all", "newsFeeds": [], "preferences": [],
             "revision": String(repeating: "a", count: 64),
         ]
+        if let legacyGuidance { config["guidance"] = legacyGuidance }
         return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: config))
+    }
+
+    func testProactiveSettingsDecodeAcrossServerVersions() async throws {
+        let transport = RecordingTransport([
+            try proactiveConfigResponse(paused: false, legacyGuidance: "A previous preference"),
+            try proactiveConfigResponse(paused: false)
+        ])
+        let client = JarvisProactiveClient(client: try makeClient(transport: transport))
+        let olderServer = try await client.settings()
+        let newerServer = try await client.settings()
+        XCTAssertEqual(olderServer, newerServer)
+        XCTAssertEqual(newerServer.backgroundTurnsPerDay, 12)
     }
 
     func testProactiveOffWritesOnlyTheBrainFlagAndReopensOff() async throws {
