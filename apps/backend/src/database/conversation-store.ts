@@ -5,6 +5,7 @@ import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { databaseReadRequest } from './wake-retry.js';
+import { defaultProactiveSettings } from '../proactive/store.js';
 import { consumeDraft, readDraft, writeDraft } from './conversation-drafts.js';
 import type {
   ConversationChannel,
@@ -498,6 +499,11 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
     async addProactiveMessage(input): Promise<AddProactiveMessageResult> {
       input.signal?.throwIfAborted();
+      // Event labels come from proactive_events.summary (nvarchar(400)). A receipt may
+      // cite many records, but a label must never become a second copy of a document.
+      if (Array.isArray(input.evidence) && input.evidence.some(entry => entry.label.length > 400)) {
+        throw new TypeError('Invalid proactive evidence label');
+      }
       const delivery = input.replyNotification;
       if (delivery &&
           (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(delivery.ownerObjectId) ||
@@ -572,6 +578,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         }
         activeRequest = new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+          .input('defaultSources', sql.NVarChar(sql.MAX), JSON.stringify(defaultProactiveSettings().sources))
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence));
         await activeRequest.query(`IF EXISTS (
             SELECT 1
@@ -618,7 +625,25 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
                   AND (status.invalidated_at IS NULL
                     OR status.verified_at > status.invalidated_at)
               )
-          ) THROW 51002, 'Proactive situation evidence generation changed before delivery', 1;`);
+          ) THROW 51002, 'Proactive situation evidence generation changed before delivery', 1;
+          -- Direct reads are authenticated by the active wake. They can come from outside the
+          -- situation sample. Recheck their source permission and last invalidation at delivery.
+          IF EXISTS (
+            SELECT 1 FROM OPENJSON(@evidence)
+              WITH (origin varchar(16), source nvarchar(32), verifiedAt datetime2(7)) AS evidence
+            LEFT JOIN dbo.proactive_settings AS settings WITH (UPDLOCK, HOLDLOCK)
+              ON settings.owner_object_id = @owner
+            LEFT JOIN dbo.proactive_source_status AS status WITH (UPDLOCK, HOLDLOCK)
+              ON status.owner_object_id = @owner AND status.source_id = evidence.source
+            WHERE evidence.origin = 'direct' AND (
+              settings.paused = 1 OR evidence.verifiedAt IS NULL OR status.invalidated_at >= evidence.verifiedAt
+              OR NOT EXISTS (
+                SELECT 1 FROM OPENJSON(@defaultSources) AS defaults
+                LEFT JOIN OPENJSON(settings.sources_json) AS flags ON flags.[key] = defaults.[key]
+                WHERE defaults.[key] = evidence.source AND COALESCE(flags.value, defaults.value) = 'true'
+              )
+            )
+          ) THROW 51002, 'Proactive source permission changed before delivery', 1;`);
         activeRequest = new sql.Request(transaction)
           .input('sessionId', sql.BigInt, BigInt(input.sessionId))
           .input('text', sql.NVarChar(sql.MAX), input.text)

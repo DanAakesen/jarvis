@@ -463,6 +463,10 @@ describe('PI MCP server', () => {
       const read = await tool('call_tool', { turn: grant.turn, name, arguments: args });
       expect(read.body).toMatchObject({ outcome: 'ok', result: expected });
     }
+    expect(grant.brain?.evidence).toMatchObject([
+      { source: 'mail', ref: 'gmail-message:m1', origin: 'direct' },
+      { source: 'calendar', ref: 'calendar-event:evt', origin: 'direct' },
+    ]);
   });
 
   it('hides and refuses automatic mail tools when Mail is disabled', async () => {

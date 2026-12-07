@@ -10,11 +10,11 @@ export function withWakeReadEvidence(brain: PiBrainRun, tool: string, value: unk
   function cite(row: Record<string, unknown>, source: string, ref: string, label: string, observedAt: string) {
     const receipt: PiProactiveEvidence = { source, ref, identity: ref, label, observedAt, verifiedAt };
     const existing = (brain.evidence ??= []);
-    const index = existing.findIndex(entry => entry.origin === 'situation' && entry.source === source && entry.ref === ref);
-    const evidence = { ...receipt, origin: 'situation' as const };
+    const index = existing.findIndex(entry => entry.origin === 'direct' && entry.source === source && entry.ref === ref);
+    const evidence = { ...receipt, origin: 'direct' as const };
     if (index >= 0) existing[index] = evidence;
     else existing.push(evidence);
-    return { evidence: receipt, ...row };
+    return { ...row, evidence: receipt };
   }
   if (tool === 'vault_read') {
     if (typeof result.sha !== 'string' || typeof result.path !== 'string' || typeof result.content !== 'string') return value;

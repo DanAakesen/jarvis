@@ -51,7 +51,7 @@ export function createXSearchTool(options: {
         const id = fact.ref.slice('x:post:'.length);
         const existing = grant?.brain?.evidence?.find(item => item.source === 'x' && (item.xPostId === id || item.ref === fact.ref));
         const evidence: PiProactiveEvidence = existing ?? { source: 'x', ref: fact.ref, identity: fact.ref,
-          label: fact.label, observedAt: fact.observedAt, verifiedAt: result.observedAt, origin: 'situation' };
+          label: fact.label, observedAt: fact.observedAt, verifiedAt: result.observedAt, origin: 'direct' };
         if (grant?.brain && !existing) (grant.brain.evidence ??= []).push(evidence);
         const { source, ref, identity, label, observedAt, verifiedAt } = evidence;
         return { url: `https://x.com/i/status/${id}`, text: fact.text, postedAt: fact.observedAt,

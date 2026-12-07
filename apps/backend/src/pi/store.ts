@@ -56,7 +56,7 @@ export interface PiProactiveEvidence {
   readonly label: string;
   readonly observedAt: string | null;
   readonly verifiedAt: string;
-  readonly origin?: 'event' | 'situation';
+  readonly origin?: 'event' | 'situation' | 'direct';
   readonly materialHash?: string | null;
   /** Delivery already chosen for this matched X post. Set by the provider event only. */
   readonly xDelivery?: 'inbox_only' | 'already_notified' | 'inbox' | 'push';

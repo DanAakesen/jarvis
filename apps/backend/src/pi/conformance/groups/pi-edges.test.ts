@@ -37,7 +37,7 @@ it('checks the X switch before a background search, redacts the audit and delive
     expect(found.outcome).toBe('ok');
     expect(world.recorded.some(entry => entry.tool === 'search_x')).toBe(false);
     const { posts: [post] } = found.result as { posts: [{ url: string; evidence: Record<string, unknown> }] };
-    expect(wake.grant.brain!.evidence).toHaveLength(1);
+    expect(wake.grant.brain!.evidence).toMatchObject([{ source: 'x', origin: 'direct' }]);
     await world.client.find(wake, 'message_dan');
     const finding = await world.client.call(wake, 'message_dan', {
       text: 'The new release supports the integration in your evaluation. ' + post.url,
