@@ -190,3 +190,5 @@ Roll back the dependent backend before running it.
 `0126_proactive_turn_allowance.sql` allows 1–30 combined background turns per day. Existing settings and the default of 12 are preserved. Before rolling back, reduce any saved allowance above 12.
 
 `0127_operational_documents.sql` creates the owner-scoped store for Inbox items and PI working records. It creates no Inbox items, wakes or delivery receipts. The cutover imports and verifies the legacy content in one transaction. Imported paths and hashes remain available for cleanup verification after items are edited or closed. The reverse migration refuses to discard an activated store.
+
+`0129_retire_proactive_guidance.sql` removes the former preference from Proactive settings after the backend has stopped selecting the column. Its migration-only snapshot preserves each nonempty original value for rollback. Neither migration changes the owner’s current About me or its history. Restore the column before rolling back to a backend that reads it.
