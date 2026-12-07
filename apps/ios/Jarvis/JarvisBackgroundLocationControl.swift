@@ -16,7 +16,7 @@ struct JarvisBackgroundLocationControl: View {
 
     private var statusText: String {
         guard isLocationSourceEnabled else { return text(.proactiveBackgroundLocationSourceOffStatus) }
-        switch location.authorizationStatus {
+        return switch location.authorizationStatus {
         case .denied, .restricted:
             text(.proactiveBackgroundLocationPermissionStatus)
         case .authorizedAlways where location.backgroundUpdatesEnabled:
