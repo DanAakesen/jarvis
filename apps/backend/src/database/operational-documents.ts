@@ -3,6 +3,7 @@ import { blobSha, isClosedInboxPath, noteId, noteScope, pathItemId } from '../in
 import type { InboxVault } from '../inbox/store.js';
 import { VaultWriteConflictError, type VaultFile } from '../vault/github-client.js';
 import { operationalDocumentKind } from './operational-paths.js';
+import { operationalDocumentManifestHash } from './operational-documents-cutover.js';
 import { databaseReadRequest } from './wake-retry.js';
 
 type Kind = 'inbox' | 'pi';
@@ -136,7 +137,6 @@ export function createSqlOperationalDocuments(pool: sql.ConnectionPool, owner: s
         return result.recordset;
       },
       async activate(files: readonly VaultFile[], manifestHash: string, signal: AbortSignal): Promise<void> {
-        if (!/^[a-f0-9]{64}$/u.test(manifestHash)) throw new Error('Invalid operational import manifest');
         const docs = files.map(item => {
           const value = metadata(item.path, item.content);
           if (value.sha !== item.sha) throw new Error('Operational source content differs from its manifest.');
@@ -145,6 +145,7 @@ export function createSqlOperationalDocuments(pool: sql.ConnectionPool, owner: s
         if (new Set(docs.map(doc => doc.path)).size !== docs.length) throw new Error('Duplicate operational path.');
         const ids = docs.flatMap(doc => doc.itemId ? [doc.itemId] : []);
         if (new Set(ids).size !== ids.length) throw new Error('Duplicate operational Inbox identity; import stopped.');
+        if (operationalDocumentManifestHash(docs) !== manifestHash) throw new Error('Operational manifest checksum mismatch.');
         await query(request(false).input('docs', sql.NVarChar(sql.MAX), JSON.stringify(docs))
           .input('manifest', sql.Char(64), manifestHash).input('count', sql.Int, docs.length), `
           SET XACT_ABORT ON;

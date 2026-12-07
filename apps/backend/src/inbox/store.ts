@@ -204,7 +204,7 @@ export function createInboxStore(options: {
     const at = draft.at ?? now();
     const content = composeNote(draft, id, at);
     const date = inboxDate(at);
-    // The id is the idempotency key: resolve it in the vault before any create-only write, because a retry may land
+    // The id is the idempotency key. Resolve it before creating an item because a retry may land
     // on another day, with another title spelling, or after the note was renamed or closed.
     if (draft.id !== undefined) {
       const existing = await find(id, signal);

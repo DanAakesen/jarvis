@@ -7,6 +7,7 @@ import { VaultWriteConflictError } from '../vault/github-client.js';
 import { loadDatabaseConfig } from './config.js';
 import { applyMigrations, readMigrations } from './migrations.js';
 import { createSqlOperationalDocuments } from './operational-documents.js';
+import { operationalDocumentManifestHash, activateOperationalDocuments, verifyOperationalDocuments } from './operational-documents-cutover.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -42,7 +43,7 @@ it('imports legacy identities and exact Unicode content once, atomically, withou
     { path: 'Inbox/Closed/2025-01-02 Closed.md', content: withId('# Closed', 'aaaa1002') },
     { path: 'PI/Notes/Example.md', content: '# 示例\r\n\r\nExample 👋  \r\n' },
   ].map(item => ({ ...item, sha: blobSha(item.content) }));
-  const hash = 'a'.repeat(64);
+  const hash = operationalDocumentManifestHash(old);
   await pool.request().query(`INSERT dbo.inbox_items(item_id,last_nudged_at,last_feedback,last_feedback_at)
     VALUES('aaaa1001','2025-01-03T08:30:00','up','2025-01-03T08:31:00')`);
   const duplicate = { ...old[0]!, path: 'Inbox/Another.md' };
@@ -68,7 +69,8 @@ it('imports legacy identities and exact Unicode content once, atomically, withou
   await storage.cutover.activate(old, hash, signal);
   expect((await inbox.find('aaaa1001', signal))?.path).toBe(changed.path);
   expect(await storage.cutover.manifest(signal)).toEqual(expect.arrayContaining(old.map(({ path, sha }) => ({ path, sha }))));
-  await expect(storage.cutover.activate(old, 'b'.repeat(64), signal)).rejects.toThrow(/another manifest/);
+  await expect(storage.cutover.activate(old, 'b'.repeat(64), signal)).rejects.toThrow(/checksum mismatch/);
+  await expect(storage.cutover.activate([], operationalDocumentManifestHash([]), signal)).rejects.toThrow(/another manifest/);
   expect(await storage.pi.tree(signal)).toHaveLength(1);
   await expect(storage.pi.write('PI/Notes/Vault map.md', 'test', '', undefined, signal)).rejects.toThrow(/Invalid/);
   await expect(storage.inbox.read('Work/Task inbox.md', signal)).rejects.toThrow(/Invalid/);
@@ -77,7 +79,7 @@ it('imports legacy identities and exact Unicode content once, atomically, withou
 it('keeps owner isolation, exact-version concurrency, scope and retried capture under normal entry points', async () => {
   const one = createSqlOperationalDocuments(pool, randomUUID());
   const two = createSqlOperationalDocuments(pool, randomUUID());
-  await Promise.all([one, two].map(store => store.cutover.activate([], '0'.repeat(64), signal)));
+  await Promise.all([one, two].map(store => store.cutover.activate([], operationalDocumentManifestHash([]), signal)));
   const inbox = createInboxStore({ vault: one.inbox, lookup: one });
   const draft = { id: 'bbbb2001', title: 'Planning', note: 'Synthetic note', scope: 'work' as const };
   const writes = await Promise.all([inbox.create(draft, signal), inbox.create({ ...draft, title: 'Alternate' }, signal)]);
@@ -95,4 +97,29 @@ it('keeps owner isolation, exact-version concurrency, scope and retried capture 
   expect(closed.scope).toBe('work');
   expect((await inbox.list({}, signal)).items).toEqual([]);
   expect((await inbox.list({ includeClosed: true, scope: 'work' }, signal)).items[0]?.id).toBe(draft.id);
+});
+
+it('imports from a pinned source to SQL and keeps the owner task lists in Obsidian', async () => {
+  const store = createSqlOperationalDocuments(pool, randomUUID());
+  const sourceFiles = [
+    { path: 'PI/Notes/Example.md', content: '# Example private working note\r\n' },
+    { path: 'Inbox/2025-01-03 Captured.md', content: '# Older loose end\n' },
+    { path: 'Personal/Task inbox.md', content: '# Personal tasks\n' },
+    { path: 'Work/Task inbox.md', content: '# Work tasks\n' },
+    { path: 'PI/Notes/Vault map.md', content: '# Document navigation\n' },
+  ].map(item => ({ ...item, sha: blobSha(item.content) }));
+  const blobs = new Map(sourceFiles.slice(0, 2).map(item => [item.sha, item.content]));
+  const source = {
+    snapshot: async () => ({ treeSha: '7'.repeat(40), files: sourceFiles }),
+    readBlob: async (sha: string) => {
+      const body = blobs.get(sha);
+      if (body === undefined) throw new Error('Attempted to import owner-authored material');
+      return body;
+    },
+  };
+  expect(await activateOperationalDocuments({ store, source, signal })).toMatchObject({ outcome: 'activated', fileCount: 2 });
+  expect(await verifyOperationalDocuments({ store, source, signal })).toMatchObject({ outcome: 'verified', fileCount: 2 });
+  const inbox = createInboxStore({ vault: store.inbox, lookup: store });
+  expect((await inbox.list({}, signal)).items[0]?.title).toBe('Older loose end');
+  expect(await store.pi.read(sourceFiles[0]!.path, signal)).toEqual(sourceFiles[0]);
 });
