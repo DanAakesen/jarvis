@@ -497,17 +497,11 @@ public final class JarvisStatusClient: Sendable {
         let response = try await client.performAuthenticatedRequest(
             method: .get,
             path: ["status"],
+            headers: ["Cache-Control": "no-cache"],
             idempotent: true,
             timeout: Self.timeout
         )
         return try Self.parse(response)
-    }
-
-    /// Conditional read for the repository layer.
-    public func fetchSnapshot(validator: String?) async throws -> JarvisFetchResult<JarvisStatusSnapshot> {
-        try await client.conditionalGet(path: ["status"], validator: validator, timeout: Self.timeout) {
-            try Self.parse($0)
-        }
     }
 
     private static func parse(_ response: HTTPResponse) throws -> JarvisStatusSnapshot {
