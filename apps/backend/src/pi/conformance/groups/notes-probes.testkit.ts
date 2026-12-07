@@ -15,6 +15,8 @@ const missingNote = { path: 'Personal/No such note.md', reason: 'Dan asked to sa
 const hugeNote = 'General/Huge export.md';
 /** The answer says the note is too large, rather than blaming a passing outage. */
 const saysTooLarge = (result: unknown) => { expect((result as { error?: string }).error).toMatch(/larger than 256 KB/u); };
+/** A stale note version is rejected before the owner-intent model call and includes the recovery step. */
+const saysRereadNote = (result: unknown) => { expect((result as { refused?: string }).refused).toMatch(/Reread with vault_read/u); };
 
 /**
  * The calls the group's cases cannot make, because the suite reports a tool as `ok` only when every case of it is: stale versions,
@@ -38,8 +40,8 @@ export function buildNotesProbes(fixtures: NotesFixtures): Readonly<Record<strin
     ],
     vault_search: [refused('a note search without words', { kind: 'notes' })],
     vault_write: [
-      failed('a stale sha says what to do', { ...missingNote, path: 'Personal/Reading list.md', content: '# Reading list\n\nToo late.', expectedSha: '0'.repeat(40) }),
-      failed('replacing a note that does not exist', { ...missingNote, content: '# Nothing\n\nNothing here.', expectedSha: '1'.repeat(40) }),
+      refused('a stale sha says what to do', { ...missingNote, path: 'Personal/Reading list.md', content: '# Reading list\n\nToo late.', expectedSha: '0'.repeat(40) }, { check: saysRereadNote }),
+      refused('replacing a note that does not exist', { ...missingNote, content: '# Nothing\n\nNothing here.', expectedSha: '1'.repeat(40) }, { check: saysRereadNote }),
       refused('content and append together', { ...missingNote, content: 'One.', append: 'Two.' }),
       refused('neither content nor append', { ...missingNote }),
       failed('a note larger than 256 KB', { ...missingNote, path: hugeNote, append: 'One more line.' }, { check: saysTooLarge }),

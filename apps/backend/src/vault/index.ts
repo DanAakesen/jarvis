@@ -1571,6 +1571,21 @@ export function createVaultModule(options: {
     return path === MANAGED_VAULT_MAP_PATH || isOperationalDocumentPath(path);
   }
 
+  function checkSource(
+    request: FastifyRequest,
+    content: string,
+    reason: string,
+    signal: AbortSignal,
+    automaticCapture?: boolean,
+  ): Promise<VerifiedOwnerSource>;
+  function checkSource(
+    request: FastifyRequest,
+    content: string,
+    reason: string,
+    signal: AbortSignal,
+    automaticCapture: boolean,
+    allowWakeTask: true,
+  ): Promise<Pick<VerifiedOwnerSource, 'id' | 'text'>>;
   async function checkSource(
     request: FastifyRequest,
     content: string,
@@ -1578,7 +1593,7 @@ export function createVaultModule(options: {
     signal: AbortSignal,
     automaticCapture = false,
     allowWakeTask = false,
-  ) {
+  ): Promise<VerifiedOwnerSource | Pick<VerifiedOwnerSource, 'id' | 'text'>> {
     if (!request.principal && !request.agentPrincipal) throw new ToolRefusal('Vault access is not authorized.');
     if (isPiWake(request)) {
       if (allowWakeTask) {
@@ -1875,8 +1890,16 @@ export function createVaultModule(options: {
           if (ownerMessageId !== undefined && ownerMessageId !== source.id) {
             throw new ToolRefusal('The task ownerMessageId must match the current owner message. Nothing was written.');
           }
-          if (!('sessionId' in source)) throw new ToolRefusal('A verified owner task request is unavailable. Nothing was written.');
-          intentSource = source;
+          if (!('sessionId' in source) || typeof source.sessionId !== 'string' ||
+              !('messageId' in source) || typeof source.messageId !== 'string') {
+            throw new ToolRefusal('A verified owner task request is unavailable. Nothing was written.');
+          }
+          intentSource = {
+            id: source.id,
+            messageId: source.messageId,
+            sessionId: source.sessionId,
+            text: source.text,
+          };
         }
         const proposal = createArgs
           ? JSON.stringify({
@@ -2083,7 +2106,7 @@ export function createVaultModule(options: {
         if (hasControlCharacters(reason)) {
           throw new ToolRefusal('The vault write reason must be one line. Nothing was written.');
         }
-        let source: Awaited<ReturnType<typeof checkSource>>;
+        let source: VerifiedOwnerSource;
         try {
           source = await checkSource(request, content, reason, signal, value.automaticCapture);
           const current = await options.client.read(path, signal);
@@ -2107,6 +2130,10 @@ export function createVaultModule(options: {
           if (error instanceof VaultWriteConflictError) {
             logWrite('error');
             throw new ToolRefusal('The note changed or its read version is missing. Reread with vault_read, reapply the intended changes, and supply expectedSha. Nothing was committed by this attempt.');
+          }
+          if (error instanceof VaultFileTooLargeError) {
+            logWrite('error');
+            throw new ToolFailure('That note is larger than 256 KB, so it cannot be changed here. Nothing was written.');
           }
           logWrite(error instanceof ToolRefusal ? 'refused' : 'error');
           throw error;
