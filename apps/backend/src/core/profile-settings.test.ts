@@ -21,5 +21,6 @@ describe('shared profile settings', () => {
   it('keeps profile edits interactive-only and rejects them through update_settings', async () => {
     expect(updateProfileTool.name).toBe('update_profile');
     expect(isWakeTool(updateProfileTool.name)).toBe(false);
+    expect(isWakeTool('vault_write')).toBe(false);
   });
 });

@@ -132,6 +132,7 @@ import { createPiActivationService } from './pi/activation.js';
 import { createPiSituationService } from './pi/situation.js';
 import { createSituationTools } from './pi/situation-tools.js';
 import { createPiArea } from './pi/area.js';
+import { createPiAreaTools } from './pi/area-tools.js';
 import { createBrain, type Brain, type BrainOptions } from './pi/brain/runner.js';
 import { createProfileReflectionJob, reflectionResponseSchema } from './pi/brain/reflection.js';
 import { reflectionFailureReasons } from './pi/brain/outcomes.js';
@@ -1242,8 +1243,8 @@ try {
       onReminderScheduled: (fireAt: Date) => scheduleOwnerReminderWake(fireAt),
     } : {}),
   });
-  // The PI brain: its own tools (message to Dan, notes in PI's corner of the vault, an inbox trail line), its Proactive switch and its
-  // status. The brain itself is built when the event queue exists (registerProactive below); it needs the vault for its decision log.
+  // The PI brain: its own tools (message to Dan, private operational notes, an inbox trail line), its Proactive switch and its
+  // status. The brain itself is built when the event queue exists (registerProactive below); its decision log uses operational storage.
   // PI operational records have one authoritative store. A missing or inactive SQL cutover reports unavailable;
   // silently falling back to the Git mirror could read stale notes and split writes across stores.
   const piArea = operationalDocuments?.pi ? createPiArea({ vault: operationalDocuments.pi }) : undefined;
@@ -1256,7 +1257,7 @@ try {
       push: (message) => notifyReply?.(message), announce: () => announceSharedMessage(), now: () => new Date(),
     }) : undefined;
   const brainComms = piGateway && piStore && piArea ? chatDelivery : undefined;
-  // Standing watches: free-text notes in PI's corner of the vault, woken by the same ticker, listed and stopped from chat.
+  // Standing watches: private free-text operational records, woken by the same ticker, listed and stopped from chat.
   const watches = piArea && piStore ? createWatches({ area: piArea, store: piStore, now: () => new Date(), changed: () => brainHandle?.wake() }) : undefined;
   vaultWatchRefreshHandler = () => {
     if (!watches) return;
@@ -1290,6 +1291,7 @@ try {
   const piModule = {
     id: 'pi',
     tools: [
+      ...(piArea ? createPiAreaTools(piArea, config.auth.ownerObjectId) : []),
       ...(piSituationService ? createSituationTools({ registry: piRegistry, service: piSituationService, now: () => new Date() }) : []),
       ...(brainComms && proactiveStore ? createBrainTools({
         registry: piRegistry,

@@ -20,6 +20,7 @@ import { brainOnlyTools } from './brain/policy.js';
 import { createBrainTools } from './brain/tools.js';
 import { createSituationTools } from './situation-tools.js';
 import { createWatchTools } from './watch/tools.js';
+import { createPiAreaTools } from './area-tools.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const secret = 'A'.repeat(43);
@@ -42,7 +43,7 @@ const probe: JarvisTool = {
 
 function setup(
   bridges: RemoteMcpBridge[] = [],
-  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean } = {},
+  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore } = {},
 ) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -74,6 +75,7 @@ function setup(
       if (options.auditDown === true) throw new Error('audit store is down');
       recorded.push({ messageId: call.messageId, tool: call.tool });
     } },
+    ...(options.conversationStore ? { conversationStore: options.conversationStore } : {}),
     piAuth: auth,
   });
   apps.push(app);
@@ -110,6 +112,27 @@ const initialize = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo
 const live = () => new AbortController().signal;
 
 describe('PI MCP server', () => {
+  it('discovers the SQL PI note reader in interactive turns and wakes', async () => {
+    const area = { list: async () => [], read: async () => null };
+    const { registry, tool } = setup([], {
+      tools: createPiAreaTools(area as never, config.auth.ownerObjectId),
+    });
+    const chat = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: live() });
+    const wake = registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000033', sent: [], wrote: [], looked: [] },
+    });
+    const discovered = async (turn: string, name: string) => {
+      const { result } = (await tool('find_tools', { turn, query: name })).body!;
+      return [...result.tools, ...result.otherMatches].some((entry: { name: string }) => entry.name === name);
+    };
+
+    for (const name of ['pi_notes_list', 'pi_note_read']) {
+      expect(await discovered(chat.turn, name)).toBe(true);
+      expect(await discovered(wake.turn, name)).toBe(true);
+    }
+  });
+
   it('opens only to the static PI credential, and only on its own route', async () => {
     const { rpc, app } = setup();
     expect((await rpc(undefined, 'initialize', initialize)).status).toBe(401);
@@ -977,7 +1000,15 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       indexStore: { supportsVectorSearch: () => false } as never,
       memoryStore: { getSourceMessage: async (messageId: string) => ({ messageId, text: 'Add to my pergola note.' }) } as never,
     });
-    const { registry, tool } = setup([], { tools: vault.tools.filter(({ name }) => name === 'vault_write') });
+    const conversations = {
+      getSession: async () => ({ id: '7', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getHistory: async () => ({ messages: [{
+        id: '42', sessionId: '7', role: 'dan', text: 'Add to my pergola note.', model: null, at: new Date(),
+      }] }),
+    } as unknown as ConversationStore;
+    const { registry, tool } = setup([], {
+      tools: vault.tools.filter(({ name }) => name === 'vault_write'), conversationStore: conversations,
+    });
     const grant = open(registry);
     grant.discovered.add('vault_write');
     const append = { path: 'Personal/Pergola.md', append: 'Build the pergola.', reason: 'Dan asked for it', automaticCapture: false };
