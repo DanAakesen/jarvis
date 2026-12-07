@@ -20,21 +20,31 @@ function harness(wake = true, search = vi.fn(async () => result)) {
   return { tool, request, search };
 }
 
-describe('background X research budget', () => {
-  it('reuses the same page for a normalized identical query and its retry', async () => {
+describe('X research query reuse', () => {
+  it('reuses the same page for a normalized identical query', async () => {
     const h = harness();
     const first = await h.tool.execute({ query: 'Open   Model Releases' }, h.request, new AbortController().signal);
-    const retry = await h.tool.execute({ query: ' open model releases ' }, h.request, new AbortController().signal);
-    expect(retry).toEqual(first);
+    const sameQuery = await h.tool.execute({ query: ' open model releases ' }, h.request, new AbortController().signal);
+    expect(sameQuery).toEqual(first);
     expect(h.search).toHaveBeenCalledTimes(1);
   });
 
-  it('declines a second distinct page before calling the provider', async () => {
+  it('allows two distinct searches in one ordinary background wake', async () => {
     const h = harness();
     await h.tool.execute({ query: 'first public topic' }, h.request, new AbortController().signal);
-    await expect(h.tool.execute({ query: 'second public topic' }, h.request, new AbortController().signal))
-      .rejects.toThrow('one recent X page');
-    expect(h.search).toHaveBeenCalledTimes(1);
+    await h.tool.execute({ query: 'second public topic' }, h.request, new AbortController().signal);
+    expect(h.search).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a failed provider lookup when the identical query is repeated', async () => {
+    const failed: SourceResult = { source: 'x', state: 'unavailable', reason: 'rate_limited', observedAt: now.toISOString(), facts: [] };
+    const search = vi.fn(async () => failed);
+    const h = harness(true, search);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(h.tool.execute({ query: 'same public topic' }, h.request, new AbortController().signal))
+        .rejects.toThrow('rate-limited');
+    }
+    expect(search).toHaveBeenCalledTimes(1);
   });
 
   it('shares one in-flight request between concurrent identical calls', async () => {
@@ -47,20 +57,6 @@ describe('background X research budget', () => {
     await vi.waitFor(() => expect(search).toHaveBeenCalledTimes(1));
     release(result);
     await expect(Promise.all([first, retry])).resolves.toEqual([{ posts: expect.any(Array) }, { posts: expect.any(Array) }]);
-  });
-
-  it('reserves the page slot before concurrent distinct calls can reach the provider', async () => {
-    let release!: (value: SourceResult) => void;
-    const search = vi.fn(() => new Promise<SourceResult>(resolve => { release = resolve; }));
-    const h = harness(true, search);
-    const signal = new AbortController().signal;
-    const first = h.tool.execute({ query: 'first public topic' }, h.request, signal);
-    const second = h.tool.execute({ query: 'second public topic' }, h.request, signal);
-    const refused = expect(second).rejects.toThrow('one recent X page');
-    await vi.waitFor(() => expect(search).toHaveBeenCalledTimes(1));
-    await refused;
-    release(result);
-    await expect(first).resolves.toMatchObject({ posts: expect.any(Array) });
   });
 
   it('allows interactive owner research to make distinct searches', async () => {
