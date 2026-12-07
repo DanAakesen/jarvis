@@ -48,7 +48,7 @@ struct JarvisUsageArea: View {
     }
 
     var body: some View {
-        JarvisScrollPageScaffold(
+        JarvisPageScaffold(
             title: JarvisDestination.usage.localizedTitle(language: language),
             language: language,
             scrollIdentifier: "usage.scroll",

@@ -88,7 +88,7 @@ struct JarvisProactiveArea: View {
     }
 
     var body: some View {
-        JarvisScrollPageScaffold(
+        JarvisPageScaffold(
             title: JarvisDestination.proactive.localizedTitle(language: language),
             language: language,
             scrollIdentifier: "proactive.scroll",

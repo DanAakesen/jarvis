@@ -354,7 +354,7 @@ struct JarvisComponentGallery: View {
 
     @ViewBuilder private func previewContainer(_ preview: ContainerPreview) -> some View {
         if preview == .scroll {
-            JarvisScrollPageScaffold(title: "Scroll page", language: .en, actions: {
+            JarvisPageScaffold(title: "Scroll page", language: .en, actions: {
                 JarvisSheetCloseButton(title: "Close") { containerPreview = nil }
             }) {
                 JarvisPageHeroCard(title: "Notes") { Text("Saved items").font(.body) }

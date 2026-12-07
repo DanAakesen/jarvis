@@ -15,7 +15,7 @@ struct JarvisXWatchView: View {
     @State private var refreshID = 0
 
     var body: some View {
-        JarvisScrollPageScaffold(
+        JarvisPageScaffold(
             title: "X updates",
             language: language,
             leading: AnyView(JarvisIconButton(

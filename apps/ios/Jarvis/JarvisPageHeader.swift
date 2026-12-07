@@ -541,6 +541,7 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
     var leading: AnyView? = nil
     var scrollIdentifier: String? = nil
     var refresh: (() async -> Void)? = nil
+    private let usesDirectScrollContent: Bool
 
     init(
         title: String?,
@@ -552,7 +553,8 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
         container: JarvisPageContainer = .scroll,
         leading: AnyView? = nil,
         scrollIdentifier: String? = nil,
-        refresh: (() async -> Void)? = nil
+        refresh: (() async -> Void)? = nil,
+        usesDirectScrollContent: Bool = false
     ) {
         self.title = title
         self.language = language
@@ -564,6 +566,7 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
         self.leading = leading
         self.scrollIdentifier = scrollIdentifier
         self.refresh = refresh
+        self.usesDirectScrollContent = usesDirectScrollContent
     }
 
     @ViewBuilder private var pageContainer: some View {
@@ -581,15 +584,19 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
         }
     }
 
-    private var contentStack: some View {
-        VStack(alignment: .leading, spacing: theme.spacing.medium) {
-            headline
-            hero
+    @ViewBuilder private var contentStack: some View {
+        if usesDirectScrollContent {
             sections
+        } else {
+            VStack(alignment: .leading, spacing: theme.spacing.medium) {
+                headline
+                hero
+                sections
+            }
+            .padding(.horizontal, theme.spacing.large)
+            .padding(.top, title == nil ? theme.spacing.medium : 0)
+            .padding(.bottom, theme.spacing.medium)
         }
-        .padding(.horizontal, theme.spacing.large)
-        .padding(.top, title == nil ? theme.spacing.medium : 0)
-        .padding(.bottom, theme.spacing.medium)
     }
 
     private var listHeader: some View {
@@ -630,59 +637,29 @@ struct JarvisPageScaffold<Actions: View, Headline: View, Hero: View, Sections: V
     }
 }
 
-/// Shared recipe for top-level pages whose content is a native scrolling stack. The caller keeps its existing
-/// content hierarchy and owns refresh behavior, selection and navigation; this recipe owns the common title,
-/// safe-area header, page background and navigation-bar treatment.
-struct JarvisScrollPageScaffold<Actions: View, Content: View>: View {
-    let title: String
-    let language: JarvisAppLanguage
-    let leading: AnyView?
-    let scrollIdentifier: String?
-    let actions: Actions
-    let content: Content
-    let refresh: (() async -> Void)?
-
+extension JarvisPageScaffold where Headline == EmptyView, Hero == EmptyView {
+    /// Direct-content pages keep their existing scroll content and insets while sharing the same page recipe.
     init(
-        title: String,
+        title: String?,
         language: JarvisAppLanguage,
         leading: AnyView? = nil,
         scrollIdentifier: String? = nil,
         refresh: (() async -> Void)? = nil,
         @ViewBuilder actions: () -> Actions,
-        @ViewBuilder content: () -> Content
+        @ViewBuilder content: () -> Sections
     ) {
-        self.title = title
-        self.language = language
-        self.leading = leading
-        self.scrollIdentifier = scrollIdentifier
-        self.refresh = refresh
-        self.actions = actions()
-        self.content = content()
-    }
-
-    @ViewBuilder private var scrollView: some View {
-        if let refresh {
-            ScrollView { content }
-                .refreshable { await refresh() }
-        } else {
-            ScrollView { content }
-        }
-    }
-
-    var body: some View {
-        JarvisPageChromeScaffold(
-            header: {
-                JarvisPageHeader(title: title, language: language, leading: leading) { actions }
-            },
-            content: {
-                Group {
-                    if let scrollIdentifier {
-                        scrollView.accessibilityIdentifier(scrollIdentifier)
-                    } else {
-                        scrollView
-                    }
-                }
-            }
+        self.init(
+            title: title,
+            language: language,
+            actions: actions,
+            headline: { EmptyView() },
+            hero: { EmptyView() },
+            sections: content,
+            container: .scroll,
+            leading: leading,
+            scrollIdentifier: scrollIdentifier,
+            refresh: refresh,
+            usesDirectScrollContent: true
         )
     }
 }

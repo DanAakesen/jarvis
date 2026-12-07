@@ -22,9 +22,10 @@ and 20 pt glyph size. Chat, Voice, Health, Factory, Notes, Settings and Workspac
 stacks and insets. Watch, Home Screen widgets and the Live Activity also use the shared layout components for
 the corresponding spacing roles. Shared theme roles and feature-owned metrics replace the global iOS design token enum.
 The design guard has no remaining baseline allowances and now covers Watch, WatchWidgets, Widgets, Shared and
-VoiceActivity geometry through the shared theme adapters. Remaining U3 list/form and loading migrations, U4's legacy
-catalogue and golden comparison, the full appearance leak review, U7 cleanup, and physical iPhone and Watch acceptance
-stay open.
+VoiceActivity geometry through the shared theme adapters. iPhone pages share `JarvisPageScaffold`, including direct-scroll
+pages that preserve their existing content and insets; all native iPhone `List` and `Form` containers use shared wrappers,
+and page, form and row states use shared loading components. U4's legacy catalogue and golden comparison, the full
+appearance leak review, U7 cleanup, and physical iPhone and Watch acceptance stay open.
 The Watch build workflow captures ten iPhone destinations with the same synthetic data at the light, compact,
 zero-radius and dark, spacious, 24 pt radius extremes. The light captures also exercise accessibility text and
 Reduce Transparency.
@@ -102,7 +103,7 @@ This table tracks open GitHub issues. Device checks for previously closed issues
 
 | Issue | What remains |
 | --- | --- |
-| [#2181](https://github.com/DanAakesen/jarvis/issues/2181) — shared iOS theme and components | Complete the remaining token, role, list/form and loading migrations. Compare Appearance extremes across screens and verify on iPhone and Watch. |
+| [#2181](https://github.com/DanAakesen/jarvis/issues/2181) — shared iOS theme and components | Finish U4's full legacy catalogue and golden comparison, run the Appearance leak matrix and complete U7 cleanup. Compare Appearance extremes across screens; physical iPhone and Watch acceptance remains Dan's. |
 | [#2182](https://github.com/DanAakesen/jarvis/issues/2182) — personal and proactive Jarvis | The 6 December 07:00 Copenhagen routine saved one Chat message. APNs accepted the push and Dan confirmed receipt on his iPhone. The revised notification and morning preparation need verification after release. Voice acceptance remains open. The synced path index is live. The curated Vault map is part of daily reflection; first note creation and context delivery still need ordinary-run verification. Post-acceptance legacy cleanup also remains open. The related issues cover [Soul](https://github.com/DanAakesen/jarvis/issues/2183), [About me and recall](https://github.com/DanAakesen/jarvis/issues/2184), and [proactive delivery](https://github.com/DanAakesen/jarvis/issues/2185). |
 
 ## Phase task tracking

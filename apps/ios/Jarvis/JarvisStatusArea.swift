@@ -25,7 +25,7 @@ struct JarvisStatusArea: View {
     }
 
     var body: some View {
-        JarvisScrollPageScaffold(
+        JarvisPageScaffold(
             title: JarvisDestination.status.localizedTitle(language: language),
             language: language,
             scrollIdentifier: "status.scroll",
