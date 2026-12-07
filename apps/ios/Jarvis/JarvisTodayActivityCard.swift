@@ -12,7 +12,7 @@ struct JarvisTodayActivityCard: View {
 
     @State private var expanded = false
     @State private var showAll = false
-    @ScaledMetric(relativeTo: .title) private var summaryValueSize: CGFloat = 34
+    private let summaryValueSize: CGFloat = 34
 
     private var isLargeText: Bool { dynamicTypeSize.isAccessibilitySize }
 
@@ -249,7 +249,7 @@ struct JarvisTodayActivityCard: View {
                 RoundedRectangle(cornerRadius: theme.radius.tiny / 2, style: .continuous)
                     .fill((selected ? JarvisPalette.shared.primaryColor : JarvisPalette.shared.secondaryColor).gradient)
                     .opacity(bar.isEnabled ? (selected || model.activity.selectedBar == nil ? 1 : 0.45) : 0.15)
-                    .jarvisThemeFrame(height: max(2, fill))
+                    .frame(height: max(2, fill)) // design-guard: allow numericFrame — fill is derived from resolved chart values
             }
             .frame(maxWidth: .infinity, minHeight: .zero)
             .contentShape(Rectangle())

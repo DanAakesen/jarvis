@@ -114,8 +114,9 @@ struct JarvisCalendarTimeline: View {
                                 let column = width / CGFloat(slot.lanes)
                                 let active = dragging == slot.id
                                 block(slot.event, compact: days.count > 1)
-                                    .jarvisThemeFrame(width: max(1, column - 2), height: max(10, (slot.end - slot.start) * hour - 1),
-                                           alignment: .topLeading)
+                                    // Event geometry is expressed in the same resolved coordinates as the
+                                    // grid, lane offsets and drag gesture calculations below.
+                                    .frame(width: max(1, column - 2), height: max(10, (slot.end - slot.start) * hour - 1), alignment: .topLeading) // design-guard: allow numericFrame — geometry matches the resolved timeline grid
                                     .background(JarvisPalette.shared.primaryColor.opacity(active ? 0.34 : 0.17),
                                                 in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
                                     .clipShape(RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
@@ -198,7 +199,7 @@ struct JarvisCalendarTimeline: View {
             Text(start, style: .time)
                 .font(.caption.weight(.semibold)).monospacedDigit()
                 .jarvisPadding(.horizontal, .xSmall)
-                .jarvisThemeFrame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading)
+                .frame(width: max(1, columnWidth - 2), height: min(1, 24 - time) * hour, alignment: .topLeading) // design-guard: allow numericFrame — preview follows resolved timeline grid geometry
                 .foregroundStyle(JarvisPalette.shared.primaryColor)
                 .background(JarvisPalette.shared.primaryColor.opacity(0.25), in: RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)))
                 .overlay { RoundedRectangle(cornerRadius: JarvisCalendarTimelineLayout.eventCornerRadius(theme)).strokeBorder(JarvisPalette.shared.primaryColor) }

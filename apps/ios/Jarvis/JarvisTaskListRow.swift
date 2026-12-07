@@ -8,7 +8,7 @@ struct JarvisTaskListRow: View {
 
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 20
+    private let iconSize: CGFloat = 20
     @ScaledMetric(relativeTo: .subheadline) private var maximumDueWidth: CGFloat = 120
     let task: VaultTask
     let copy: JarvisNotesCopy
