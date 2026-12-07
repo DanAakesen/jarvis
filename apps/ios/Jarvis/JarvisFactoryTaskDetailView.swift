@@ -155,7 +155,7 @@ struct JarvisFactoryTaskDetailView: View {
                                     .frame(height: railThickness).frame(maxWidth: .infinity)
                             }
                         }
-                        .jarvisThemePadding(.horizontal, itemWidth / 2)
+                        .padding(.horizontal, itemWidth / 2) // design-guard: allow numericPadding — rail inset follows resolved stage width
                         .padding(.top, ((touchTarget - railThickness) / 2).rounded())
                         HStack(spacing: 0) {
                             ForEach(stages) { stage in
