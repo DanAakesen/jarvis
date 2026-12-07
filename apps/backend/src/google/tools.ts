@@ -344,7 +344,8 @@ function eventTimes(event: Record<string, unknown>, timeZone: string): { start: 
     endDate = new Date(end.dateTime);
   } else if (typeof start?.date === 'string' && typeof end?.date === 'string') {
     startDate = calendarDateBoundary(start.date, 'event start', false, timeZone);
-    endDate = calendarDateBoundary(end.date, 'event end', true, timeZone);
+    // Google Calendar's all-day end date is already exclusive; only user-provided range ends need advancing.
+    endDate = calendarDateBoundary(end.date, 'event end', false, timeZone);
   } else return undefined;
   return Number.isFinite(startDate.getTime()) && Number.isFinite(endDate.getTime()) && endDate > startDate
     ? { start: startDate, end: endDate } : undefined;
