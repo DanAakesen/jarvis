@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultTiboResetWatch, type XWatchlist } from '@jarvis/contracts';
+import { watchAlertText } from './x-watch-rules.js';
 import { createTiboResetStream } from './tibo-reset-stream.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 import { memoryConversations } from '../pi/brain/brain.testkit.js';
@@ -62,8 +63,8 @@ describe('direct X reset watch', () => {
       .mockResolvedValueOnce(Response.json({ data: [rule] }))
       .mockResolvedValueOnce(new Response(feed));
     const log = vi.fn();
-    const stream = start({ token: async () => 'x', fetcher, log, deliver: async ({ id, text }, signal) => {
-      await comms.send({ text }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
+    const stream = start({ token: async () => 'x', fetcher, log, deliver: async (notice, signal) => {
+      await comms.send({ text: watchAlertText(notice) }, { runId: 'tibo-reset:' + notice.id, sent: [], wrote: [], looked: [] }, signal);
     } });
     await vi.waitFor(() => expect(log.mock.calls.filter(([state]) => state === 'received_reset')).toHaveLength(2));
     expect(fetcher.mock.calls[1]?.[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ add: [{ value: rule.value, tag: rule.tag }] }) });

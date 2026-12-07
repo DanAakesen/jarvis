@@ -9,7 +9,7 @@ export const EVENT_DETAIL_MAX_BYTES = 4_096;
 export const EVENT_SOURCE_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/u;
 export const EVENT_KIND_PATTERN = /^[a-z][a-z0-9_.:-]{0,95}$/u;
 
-// GitHub is project context. A failed deployment also arrives as an activity alert.
+// Non-GitHub signals can mirror GitHub activity without opening another review wake.
 export function isGitHubActivity(event: Pick<ProactiveEventInput, 'source' | 'kind'>): boolean {
   return event.source === 'github' || (event.source === 'alert' && event.kind === 'deployment_failure') ||
     (event.source === 'worker' && event.kind === 'task.pull_request_opened');
@@ -23,8 +23,9 @@ export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'k
   if (event.source === 'location' && event.kind === 'observation.unavailable' &&
       event.detail?.reason === 'location_observation_stale') return 'location_expired_context_only';
   if (isDigestChange(event) && event.source !== 'weather') return undefined;
-  if (event.source === 'notes' && event.kind === 'vault.priority_changed') return undefined;
-  if (isGitHubActivity(event)) return 'github_context_only';
+  if (event.source === 'notes' && event.kind.startsWith('vault.')) return undefined;
+  if (event.source === 'x' && event.kind === 'watch.matched') return undefined;
+  if (isGitHubActivity(event) && event.source !== 'github') return 'github_context_only';
   if (event.source === 'notes' || event.source === 'todos' || event.source === 'x') return event.source + '_context_only';
   return event.source === 'weather' ? 'weather_context_only' : undefined;
 }

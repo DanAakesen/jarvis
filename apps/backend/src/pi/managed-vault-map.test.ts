@@ -1,13 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { indexedManagedVaultMap, parseManagedVaultMap, splitManagedVaultMapForIndex, updateManagedVaultMap, vaultMapSourceHash, vaultMapSources } from './managed-vault-map.js';
+import { createManagedVaultMapStore, indexedManagedVaultMap, MANAGED_VAULT_MAP_PATH, parseManagedVaultMap, splitManagedVaultMapForIndex, updateManagedVaultMap, vaultMapSourceHash, vaultMapSources } from './managed-vault-map.js';
+import { memoryVault } from './brain/brain.testkit.js';
 
 const at = new Date('2026-12-06T12:00:00Z');
 
 describe('managed PI Vault map', () => {
+  it('updates only the navigation file through the dedicated Vault connection', async () => {
+    const vault = memoryVault();
+    const signal = new AbortController().signal;
+    const map = createManagedVaultMapStore(vault);
+    const note = '# Navigation\n\nOwner text.';
+    vault.files.set(MANAGED_VAULT_MAP_PATH, note);
+    expect(await map.readCurrent(signal)).toBe(note);
+    await map.update('', true, 'e'.repeat(64), '- [Project](../../Work/Project.md)', signal);
+    expect([...vault.files.keys()]).toEqual([MANAGED_VAULT_MAP_PATH]);
+    expect(await map.readCurrent(signal)).toContain(note);
+    expect(parseManagedVaultMap((await map.readCurrent(signal))!)).toContain('../../Work/Project.md');
+  });
   it('curates bounded safe SQL metadata and ignores PI-private and credential-shaped paths', () => {
     expect(vaultMapSources([
       { path: 'Projects/Jarvis.md', blobSha: 'a', title: 'Jarvis', updatedAt: at },
       { path: 'PI/Notes/Private.md', blobSha: 'b', title: 'Private', updatedAt: at },
+      { path: 'Inbox/Closed/Previous record.md', blobSha: 'e', title: 'Operational', updatedAt: at },
       { path: '.obsidian/secret.md', blobSha: 'c', title: 'Hidden', updatedAt: at },
       { path: 'Personal/password vault.md', blobSha: 'd', title: 'Credentials', updatedAt: at },
     ])).toEqual([{ path: 'Projects/Jarvis.md', title: 'Jarvis' }]);

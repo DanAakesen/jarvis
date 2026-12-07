@@ -11,7 +11,8 @@ import {
 import { embeddingFailureStatus, type MemoryEmbedder } from './memory-embeddings.js';
 import {
   hasCredentialMarker,
-  hasSensitiveMarker,
+  blocksAutomaticMemory,
+  type PersonalMemoryCaptureSettings,
   memoryContainsCredential, normalizeMemoryCategory, normalizeMemoryKey,
 } from './memory-policy.js';
 import type { UsageStore } from './usage.js';
@@ -50,7 +51,7 @@ export interface MemoryModuleOptions {
   readonly getEmbedder?: () => Promise<MemoryEmbedder | undefined>;
   readonly embeddingModel?: string;
   readonly getEmbeddingModel?: () => Promise<string>;
-  readonly automaticCapture?: () => Promise<boolean>;
+  readonly captureSettings?: () => Promise<PersonalMemoryCaptureSettings>;
   readonly usageStore?: Pick<UsageStore, 'recordFoundryUsage'>;
 }
 
@@ -224,13 +225,14 @@ function validateMemoryWrite(
   sourceText: string,
   content: string,
   automatic: boolean,
+  captureHealthAndFinance = false,
 ): void {
   const combined = `${categoryName}\n${key}\n${sourceText}\n${content}`;
   if (hasCredentialMarker(combined)) {
     throw new ToolRefusal('Secrets and credentials cannot be saved in memory. Nothing changed.');
   }
-  if (automatic && hasSensitiveMarker(combined)) {
-    throw new ToolRefusal('Sensitive details are not saved by automatic capture. Dan must explicitly ask to remember them.');
+  if (automatic && blocksAutomaticMemory(combined, captureHealthAndFinance)) {
+    throw new ToolRefusal('These personal details are outside the current automatic capture preference.');
   }
 }
 
@@ -255,10 +257,6 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
       throw new Error('Embedding model setting is invalid');
     }
     return model;
-  }
-
-  async function automaticCaptureEnabled(): Promise<boolean> {
-    return options.automaticCapture ? options.automaticCapture() : false;
   }
 
   async function embed(content: string, signal: AbortSignal, request: FastifyRequest): Promise<{
@@ -357,7 +355,7 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
   const tools = [
     {
       name: 'memory_remember',
-      description: 'Save a clearly stated fact using a concise, model-selected category label. Explicit remember, don’t forget, remember this and equivalent English or Danish requests always use Personal Memory, never Vault. sourceIntent labels the model’s interpretation but the stored Dan message proves authority. Never save a secret or credential. Automatic capture saves only clearly stated durable facts while automatic capture is enabled, and never sensitive health or financial details. Use a stable key; search first and preserve corrections under the same key.',
+      description: 'Save a clearly stated fact using a concise, model-selected category label. Explicit remember, don’t forget, remember this and equivalent English or Danish requests always use Personal Memory, never Vault. sourceIntent labels the model’s interpretation but the stored Dan message proves authority. Never save a secret or credential. Automatic capture saves durable facts the owner clearly states about himself. Follow the current capture settings for health and financial information. Store personal facts only in private SQL memory. Never copy them into Git-backed notes or external research. Use a stable key; search first and preserve corrections under the same key.',
       execution: { defaultEffect: 'action' },
       inputSchema: {
         type: 'object',
@@ -377,10 +375,11 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
         const content = requiredString(input.content, 'content', 2000);
         const source = await sourceForWrite(store, request, signal, content);
         const directRequest = isExplicitMemoryRequest(source.text);
-        if (!directRequest && !await automaticCaptureEnabled()) {
+        const capture = directRequest ? undefined : await options.captureSettings?.();
+        if (!directRequest && !capture?.automaticCapture) {
           throw new ToolRefusal('Automatic Personal Memory capture is off. Nothing changed.');
         }
-        validateMemoryWrite(kind, key, source.text, content, !directRequest);
+        validateMemoryWrite(kind, key, source.text, content, !directRequest, capture?.captureHealthAndFinance);
         const embedding = await embed(content, signal, request);
         const saved = await store.save({
           category: kind, key, content,

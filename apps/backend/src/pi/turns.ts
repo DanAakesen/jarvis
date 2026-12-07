@@ -17,7 +17,12 @@ import type { OutreachHoldReason } from '../proactive/events/event-queue.js';
 export interface PiBrainRun {
   readonly runId: string;
   /** Chat messages sent to Dan in this run. */
-  readonly sent: { readonly title: string | null; readonly text: string; readonly messageId: string }[];
+  readonly sent: {
+    readonly title: string | null;
+    readonly text: string;
+    readonly messageId: string;
+    readonly eventRefs?: readonly string[];
+  }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */

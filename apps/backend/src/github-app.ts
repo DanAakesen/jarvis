@@ -15,6 +15,7 @@ export interface GitHubAppTokenIssuer {
   issueForIssuesWrite(repository: string): Promise<string>;
   readInstallationPermissions?(
     repository: string,
+    options?: { fresh?: boolean },
   ): Promise<Readonly<Record<string, 'read' | 'write' | 'admin'>>>;
 }
 
@@ -368,13 +369,14 @@ export function createGitHubAppTokenIssuer({
   >();
   const readInstallationPermissions = async (
     repository: string,
+    { fresh = false }: { fresh?: boolean } = {},
   ): Promise<Readonly<Record<string, 'read' | 'write' | 'admin'>>> => {
     if (!validRepositoryName(repository)) {
       throw new Error('GitHub repository is invalid');
     }
     const cacheKey = repository.toLowerCase();
     const cached = permissionCache.get(cacheKey);
-    if (cached && cached.expiresAt > now()) return cached.permissions;
+    if (!fresh && cached && cached.expiresAt > now()) return cached.permissions;
     const pending = pendingPermissions.get(cacheKey);
     if (pending) return pending;
     const [owner, name] = repository.split('/');

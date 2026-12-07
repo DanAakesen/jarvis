@@ -96,6 +96,55 @@ final class PiRuntimeTests: XCTestCase {
         }
     }
 
+    func testBackgroundMovementRequiresExplicitOptInAndAlwaysForColdStart() {
+        typealias Authorization = DeviceLocationSettings.Authorization
+
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .always, enabled: false, sourceEnabled: true
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .denied, enabled: true, sourceEnabled: true
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .notDetermined, enabled: true, sourceEnabled: true
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .always, enabled: true, sourceEnabled: false
+        ))
+        XCTAssertTrue(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .whenInUse, enabled: true, sourceEnabled: true
+        ))
+        XCTAssertTrue(DeviceLocationSettings.shouldMonitorSignificantChanges(
+            authorization: .always, enabled: true, sourceEnabled: true
+        ))
+
+        XCTAssertTrue(DeviceLocationSettings.shouldHoldBackgroundSession(authorization: .whenInUse, enabled: true))
+        XCTAssertFalse(DeviceLocationSettings.shouldHoldBackgroundSession(authorization: .always, enabled: true))
+        XCTAssertFalse(DeviceLocationSettings.shouldHoldBackgroundSession(authorization: .whenInUse, enabled: false))
+
+        XCTAssertFalse(DeviceLocationSettings.canRelaunchForSignificantChanges(authorization: .whenInUse, enabled: true))
+        XCTAssertTrue(DeviceLocationSettings.canRelaunchForSignificantChanges(authorization: .always, enabled: true))
+        XCTAssertFalse(DeviceLocationSettings.canRelaunchForSignificantChanges(authorization: Authorization.always, enabled: false))
+    }
+
+    func testLocationWriteOrderRejectsOlderFixesAndAlreadyPersistedObservations() {
+        XCTAssertFalse(DeviceLocationSettings.shouldWriteLatestObservation(
+            observedAt: 100, newestRequestedAt: 101, latestPersistedAt: 99
+        ))
+        XCTAssertTrue(DeviceLocationSettings.shouldWriteLatestObservation(
+            observedAt: 101, newestRequestedAt: 101, latestPersistedAt: 99
+        ))
+        XCTAssertFalse(DeviceLocationSettings.shouldWriteLatestObservation(
+            observedAt: 100, newestRequestedAt: 101, latestPersistedAt: 101
+        ))
+    }
+
+    func testBackgroundLocationWriteRequiresCurrentOwnerSourceConfirmation() {
+        XCTAssertTrue(DeviceLocationSettings.allowsBackgroundWrite(sourceEnabled: true))
+        XCTAssertFalse(DeviceLocationSettings.allowsBackgroundWrite(sourceEnabled: false))
+        XCTAssertFalse(DeviceLocationSettings.allowsBackgroundWrite(sourceEnabled: nil))
+    }
+
     func testBackgroundInstructionsUseTheSavedRevisionAndSurviveRebase() throws {
         let initial = JarvisProactiveConfig(brainInstructions: "Default procedure")
         var editor = JarvisProactiveSettingsEditor(settings: initial)
@@ -103,33 +152,37 @@ final class PiRuntimeTests: XCTestCase {
         editor.draft.brainInstructions = " "
         XCTAssertFalse(editor.canConfirm)
         editor.draft.brainInstructions = "Read my calendar.\nFlag conflicts."
-        let newer = JarvisProactiveConfig(guidance: "Travel", brainInstructions: "Default procedure", revision: String(repeating: "b", count: 64))
+        let newer = JarvisProactiveConfig(monthlyBudgetDkk: 60, brainInstructions: "Default procedure", revision: String(repeating: "b", count: 64))
         editor.rebase(onto: newer)
         let patch = try XCTUnwrap(editor.beginSave())
         XCTAssertEqual(patch.expectedRevision, newer.revision)
         XCTAssertEqual(patch.brainInstructions, "Read my calendar.\nFlag conflicts.")
-        XCTAssertNil(patch.guidance)
+        XCTAssertNil(patch.monthlyBudgetDkk)
     }
 
     func testProactiveEditorPatchesTheCombinedBackgroundTurnAllowance() throws {
-        let config = JarvisProactiveConfig(monthlyBudgetDkk: 100, backgroundTurnsPerDay: 12)
+        let config = JarvisProactiveConfig(monthlyBudgetDkk: 100)
+        XCTAssertEqual(config.backgroundTurnsPerDay, 12)
+        XCTAssertEqual(JarvisProactiveLimits.backgroundTurnsRange, 1...30)
+        XCTAssertTrue(JarvisProactiveConfig(backgroundTurnsPerDay: 30).isValid)
+        XCTAssertFalse(JarvisProactiveConfig(backgroundTurnsPerDay: 31).isValid)
         var editor = JarvisProactiveSettingsEditor(settings: config)
-        editor.draft.backgroundTurnsPerDay = 4
+        editor.draft.backgroundTurnsPerDay = 30
         let patch = try XCTUnwrap(editor.beginSave())
-        XCTAssertEqual(patch.backgroundTurnsPerDay, 4)
+        XCTAssertEqual(patch.backgroundTurnsPerDay, 30)
         XCTAssertNil(patch.monthlyBudgetDkk)
         XCTAssertFalse(patch.isEmpty)
     }
 
     func testProactiveRetryPreservesOtherDeviceEdits() throws {
         var editor = JarvisProactiveSettingsEditor(settings: JarvisProactiveConfig(monthlyBudgetDkk: 100))
-        editor.draft.guidance = "Review open tasks"
+        editor.draft.backgroundTurnsPerDay = 15
         _ = try XCTUnwrap(editor.beginSave())
         editor.rebase(onto: JarvisProactiveConfig(monthlyBudgetDkk: 50))
         let retry = try XCTUnwrap(editor.draft.patch(from: editor.saved))
         XCTAssertEqual(editor.draft.budget, 50)
         XCTAssertNil(retry.monthlyBudgetDkk)
-        XCTAssertEqual(retry.guidance, "Review open tasks")
+        XCTAssertEqual(retry.backgroundTurnsPerDay, 15)
     }
 
     func testVoiceEndpointAlwaysUsesTheSinglePiRoute() throws {
@@ -512,15 +565,28 @@ final class PiRuntimeTests: XCTestCase {
         return HTTPResponse(statusCode: 200, body: Data(body.utf8))
     }
 
-    private func proactiveConfigResponse(paused: Bool) throws -> HTTPResponse {
-        let config: [String: Any] = [
+    private func proactiveConfigResponse(paused: Bool, legacyGuidance: String? = nil) throws -> HTTPResponse {
+        var config: [String: Any] = [
             "paused": paused, "monthlyBudgetDkk": 50, "backgroundTurnsPerDay": 12,
             "sources": JarvisProactiveSourceID.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
             "categories": JarvisProactiveCategory.allCases.map { ["id": $0.rawValue, "enabled": true] as [String: Any] },
-            "suggestionScope": "all", "newsFeeds": [], "guidance": "", "preferences": [],
+            "suggestionScope": "all", "newsFeeds": [], "preferences": [],
             "revision": String(repeating: "a", count: 64),
         ]
+        if let legacyGuidance { config["guidance"] = legacyGuidance }
         return HTTPResponse(statusCode: 200, body: try JSONSerialization.data(withJSONObject: config))
+    }
+
+    func testProactiveSettingsDecodeAcrossServerVersions() async throws {
+        let transport = RecordingTransport([
+            try proactiveConfigResponse(paused: false, legacyGuidance: "A previous preference"),
+            try proactiveConfigResponse(paused: false)
+        ])
+        let client = JarvisProactiveClient(client: try makeClient(transport: transport))
+        let olderServer = try await client.settings()
+        let newerServer = try await client.settings()
+        XCTAssertEqual(olderServer, newerServer)
+        XCTAssertEqual(newerServer.backgroundTurnsPerDay, 12)
     }
 
     func testProactiveOffWritesOnlyTheBrainFlagAndReopensOff() async throws {

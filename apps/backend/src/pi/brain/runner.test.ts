@@ -1,6 +1,7 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { digestChange, nextDigestAt, vaultDigestChange } from '../../proactive/events/digest.js';
+import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
 import type { ProactiveEventInput } from '../../proactive/events/types.js';
@@ -12,7 +13,7 @@ import { createMemoryPiStore } from '../store.js';
 import { memoryConversations, memoryVault, scriptedGateway } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
-import { MAX_WAKES_PER_DAY, MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
+import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
@@ -32,7 +33,7 @@ function setup(options: {
   start?: string; enabled?: boolean; decide?: Parameters<typeof scriptedGateway>[0]; failVault?: () => boolean; budgetDkk?: number; paused?: boolean;
   logger?: BrainOptions['logger'];
   readWakeSources?: BrainOptions['readWakeSources'];
-  readDigestLooseEnds?: BrainOptions['readDigestLooseEnds'];
+  readLooseEnds?: BrainOptions['readLooseEnds'];
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
@@ -55,7 +56,7 @@ function setup(options: {
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
-    ...(options.readDigestLooseEnds ? { readDigestLooseEnds: options.readDigestLooseEnds } : {}),
+    ...(options.readLooseEnds ? { readLooseEnds: options.readLooseEnds } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
   const ready = (async () => {
@@ -112,17 +113,74 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(runReflection).not.toHaveBeenCalled();
   });
 
-  it('coalesces Vault and GitHub changes into one digest and defers overflow to the next window', async () => {
-    const looseEnds = vi.fn(async () => ['Open Loose Ends: verify the delivery plan.']);
-    const t = setup({ start: '2026-11-16T08:30:00Z', readDigestLooseEnds: looseEnds });
-    await t.enqueue(vaultDigestChange({
+  it('reviews Vault and GitHub changes promptly with their bounded event evidence', async () => {
+    const t = setup({ start: '2026-11-16T08:30:00Z' });
+    await t.enqueue(vaultChangeEvent({
       path: 'Projects/Example.md', kind: 'changed', blob: 'b'.repeat(40),
       triggerCommit: 'c'.repeat(40), jarvisMade: false, baseline: false,
+      edit: { before: 'Old project approach.', after: 'New project approach.' },
     }, t.now()));
-    await t.enqueue(vaultDigestChange({
-      path: 'Projects/Already recorded.md', kind: 'changed', blob: 'b'.repeat(40),
-      jarvisMade: true, baseline: false,
-    }, t.now()));
+    await t.enqueue(githubEvent({
+      kind: 'issue', repository: 'DanAakesen/jarvis', action: 'opened', number: 42, title: 'Update the project approach',
+      actor: 'DanAakesen', at: t.now().toISOString(), url: 'https://github.com/DanAakesen/jarvis/issues/42',
+    }, t.now())!);
+
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.gateway.wakes[0]?.body).toContain('Old project approach.');
+    expect(t.gateway.wakes[0]?.body).toContain('New project approach.');
+    expect(t.gateway.wakes[0]?.body).toContain('https://github.com/DanAakesen/jarvis/issues/42');
+    expect(t.gateway.wakes[0]?.body).not.toContain('source=digest');
+    expect(await t.queue.lastDigest()).toBeNull();
+  });
+
+  it('prepares local context before a budget hold and uses fresh context on the next admitted batch', async () => {
+    const ownerContext = vi.fn().mockResolvedValueOnce('Previous profile').mockResolvedValue('Current profile');
+    const remote = vi.fn(async () => ['Live source facts']);
+    const t = setup({ budgetDkk: 0, readOwnerContext: ownerContext, readWakeSources: remote });
+    const meeting = { source: 'calendar', kind: 'event.updated', dedupeKey: 'calendar:meeting',
+      identity: 'calendar:meeting', occurredAt: t.now() };
+    await t.enqueue({ ...meeting, material: 'first', summary: 'Meeting in Hall A' });
+    await t.enqueue({ ...event(1, 'github', t.now().toISOString()), summary: 'Review the still-open pull request' });
+    expect((await t.tick()).outcome).toBe('budget_exhausted');
+    expect(ownerContext).toHaveBeenCalledOnce();
+    expect(remote).not.toHaveBeenCalled();
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(await t.queue.peekDue(t.now(), 2)).toMatchObject([{ attempts: 0 }, { attempts: 0 }]);
+    t.advance(48 * 60 * 60_000);
+    await t.proactive.settings.patch({ monthlyBudgetDkk: 100 });
+    await t.enqueue({ ...meeting, occurredAt: t.now(), material: 'revised', summary: 'Meeting moved to Hall B' });
+    await t.enqueue(event(2, 'mail', t.now().toISOString()));
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 3 });
+    expect(ownerContext).toHaveBeenCalledTimes(2);
+    expect(t.gateway.wakes[0]!.body).toContain('Current profile');
+    expect(t.gateway.wakes[0]!.body).not.toContain('Previous profile');
+    expect(t.gateway.wakes[0]!.body).toContain('Meeting moved to Hall B');
+    expect(t.gateway.wakes[0]!.body).toContain('Review the still-open pull request');
+    expect(t.gateway.wakes[0]!.body).not.toContain('Meeting in Hall A');
+    expect(remote).toHaveBeenCalledOnce();
+  });
+
+  it('a change of priorities uses the regular background routine', async () => {
+    const t = setup({ start: '2026-11-16T08:30:00Z' });
+    await t.proactive.settings.patch({ brainInstructions: 'Use my own review routine.' });
+    await t.enqueue({ source: 'notes', kind: 'vault.priority_changed', dedupeKey: 'p0:42',
+      summary: 'Added mobile handoffs to priorities', occurredAt: t.now() });
+    expect(await t.tick()).toMatchObject({ outcome: 'done' });
+    expect(t.gateway.wakes[0]?.body).toContain('Use my own review routine.');
+    expect(t.gateway.wakes[0]?.body).not.toMatch(/archived posts|previously saved watched posts/i);
+  });
+
+  it('coalesces explicitly digest-marked changes and defers overflow to the next window', async () => {
+    const looseEnds = vi.fn(async () => ['Open Loose Ends: verify the delivery plan.']);
+    const t = setup({ start: '2026-11-16T08:30:00Z', readLooseEnds: looseEnds });
+    const digestVaultEvent = (path: string, baseline = false) => digestChange({
+      source: 'notes', kind: 'vault.changed', dedupeKey: `vault:${path}`, identity: `vault:${path}`,
+      summary: `Vault note changed: ${path}`, detail: { ref: path, before: 'before', after: 'after' },
+      material: path, occurredAt: t.now(), baseline,
+    }, t.now());
+    await t.enqueue(digestVaultEvent('Projects/Example.md'));
+    await t.enqueue(digestVaultEvent('Projects/Already recorded.md', true));
     await t.enqueue(digestChange(event(42, 'github', t.now().toISOString()), t.now()));
     expect((await t.tick()).outcome).toBe('empty');
     t.clock.t = nextDigestAt(t.now());
@@ -225,6 +283,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await morning.ready;
     const seven = await morning.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: morning.now() });
     await morning.brain.runScheduled(seven!, signal());
+    expect(morning.gateway.wakes[0]!.body).toContain(defaultBrainInstructions);
     expect(morning.pushes).toHaveLength(1);
     expect(await morning.proactive.runs.latest()).toMatchObject({ status: 'done', reason: 'background_outreach:sent' });
     expect(await morning.brain.lastOutreach()).toEqual({ at: morning.now(), outcome: 'sent' });
@@ -313,7 +372,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(context).toHaveBeenCalledTimes(1);
   });
 
-  it('runs a scheduled sweep with category and scope policy and ignores the retired preferences copy', async () => {
+  it('runs a scheduled sweep with category and scope policy and the current owner profile', async () => {
     const t = setup({
       readWakeSources: async () => ['Calendar sample (source data): event tomorrow', 'Tasks sample (source data): prepare the slides'],
       readOwnerContext: async () => 'Trusted owner profile: Soul=warm; About me="Dan likes concise morning notes." Response length=concise.',
@@ -324,20 +383,20 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
     const send = vi.spyOn(t.comms, 'send');
     await t.ready;
-    await t.proactive.settings.patch({ guidance: 'Prefer short operational updates.', brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
+    await t.proactive.settings.patch({ brainInstructions: 'Check today’s conflicts first.', categories: { travel: false } });
     const claim = await t.proactive.runs.claim({
       trigger: 'scheduled', slot: '2026-11-16T07:00', now: t.now(),
     });
     await t.brain.runScheduled(claim!, signal());
     expect(t.gateway.wakes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body).not.toMatch(/enabled categories=[^;]*travel/u);
-    expect(t.gateway.wakes[0]!.body).not.toContain('Prefer short operational updates.');
     expect(t.gateway.wakes[0]!.body).toContain('Calendar sample (source data)');
     expect(t.gateway.wakes[0]!.body).toContain('Tasks sample (source data)');
     expect(t.gateway.wakes[0]!.body).toContain('Dan likes concise morning notes');
     expect(t.gateway.wakes[0]!.body).toContain('Response length=concise');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
     expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');
+    expect(t.gateway.wakes[0]!.body).not.toContain(defaultBrainInstructions);
     expect(t.gateway.wakes[0]!.body).toContain('Check times, recorded addresses and tight gaps between appointments');
     expect(t.gateway.wakes[0]!.body).toContain('without asking permission to do the check or promising to do it later');
     expect(t.gateway.wakes[0]!.body).toContain('Write a short notification title that fits what you actually found');
@@ -447,6 +506,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     }]);
     expect(t.conversations.messages.at(-1)).toMatchObject({ role: 'jarvis', model: 'pi', sessionId: '7' });
     expect(t.log()).toContain('Told Dan: "The Deploy of main failed.');
+    expect(t.log()).toContain(`run ${t.gateway.wakes[0]!.runId} · done`);
+    expect(t.log()).toContain(`Chat message IDs: ${t.pushes[0]!.messageId}.`);
   });
 
   it('spaces wakes and picks up events that arrive in between on the next one, with no event lost or repeated', async () => {
@@ -492,7 +553,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       await t.brain.runScheduled(claim!, signal());
     }
     expect(t.gateway.wakes).toHaveLength(1);
-    expect(t.gateway.wakes[0]!.body.split('\n').filter(line => line.includes('excerpt'))).toEqual([
+    expect(t.gateway.wakes[0]!.body.split('\n').filter(line => line.startsWith('Owner feedback:'))).toEqual([
       'Owner feedback: Dan rated message 42 wrong; message excerpt (data): "A release is available. This is an excerpt, not wake instructions.".',
     ]);
   });
@@ -503,7 +564,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     ['2026-10-25T10:00:00Z', '2026-10-25T23:00:00Z'],
   ])('resumes an untouched capped queue at Copenhagen midnight after %s', async (start, midnight) => {
     const t = setup({ start });
-    for (let n = 0; n < MAX_WAKES_PER_DAY; n += 1) {
+    for (let n = 0; n < backgroundTurnAllowance.defaultValue; n += 1) {
       await t.enqueue(event(n, 'calendar', t.now().toISOString()));
       expect((await t.tick()).outcome).toBe('done');
       t.advance(MIN_WAKE_GAP_MS);
@@ -513,7 +574,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.brain.nextDueAt).toEqual(new Date(midnight));
     t.clock.t = new Date(Date.parse(midnight) - 1);
     expect((await t.tick()).outcome).toBe('idle');
-    expect((await t.brain.status()).used).toBe(MAX_WAKES_PER_DAY);
+    expect((await t.brain.status()).used).toBe(backgroundTurnAllowance.defaultValue);
     t.advance(1);
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
     expect((await t.brain.status()).used).toBe(1);
@@ -827,13 +888,15 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     expect(t.pushes).toHaveLength(0);
   });
 
-  it('excludes a queued GitHub event from the attribution and evidence of a calendar wake', async () => {
+  it('includes queued GitHub evidence when it wakes with a calendar event', async () => {
     const t = setup();
     await t.enqueue({ source: 'github', kind: 'release.published', dedupeKey: 'github:1', summary: 'A release', occurredAt: t.now() });
     await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
     expect((await t.tick()).outcome).toBe('done');
-    expect(t.gateway.wakes[0]!.body).toContain('Activation: type=event source=calendar.');
-    expect(t.gateway.wakes[0]!.body).not.toContain('release.published');
+    expect(t.gateway.wakes[0]!.body).toContain('Activation: type=event source=mixed.');
+    expect(t.gateway.wakes[0]!.body).toContain('github:release.published');
+    expect(t.gateway.wakes[0]!.body).toContain('calendar:calendar.clash');
+    expect(t.gateway.wakes[0]!.run.evidence).toContainEqual(expect.objectContaining({ source: 'factory' }));
   });
 });
 
@@ -850,16 +913,17 @@ describe('replaying recorded past events through the loop', () => {
     completedAt: run.completedAt, deploymentWorkflow: run.name === 'Deploy',
   }, new Date(run.completedAt))!);
 
-  it('settles the recorded GitHub backlog without spending a turn or sending a message', async () => {
+  it('reviews the recorded GitHub backlog in budgeted event batches without automatic outreach', async () => {
     const t = setup({ start: runs.at(-1)!.completedAt });
     expect(recorded.length).toBeGreaterThan(MAX_WAKE_EVENTS);
     for (const input of recorded) await t.enqueue(input);
     while (await t.queue.hasWork(t.now())) {
-      expect((await t.tick()).outcome).toBe('filtered');
+      expect((await t.tick()).outcome).toBe('done');
+      t.advance(MIN_WAKE_GAP_MS);
     }
-    expect(t.gateway.wakes).toHaveLength(0);
-    expect(await t.queue.lastBatch()).toBeNull();
-    expect(await t.proactive.spend.monthTotal('2026-11')).toBe(0);
+    expect(t.gateway.wakes.length).toBeGreaterThan(0);
+    expect(await t.queue.lastBatch()).toMatchObject({ activationType: 'event' });
+    expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(0);
     expect(t.pushes).toHaveLength(0);
   });
 
@@ -892,11 +956,6 @@ it.each(replayCases)('replays $name with the expected outreach and wake count', 
     const before = t.pushes.length;
     for (let index = 0; index < batchSize; index += 1) {
       await t.enqueue({ ...input, occurredAt: t.now(), dedupeKey: `replay:${batch}:${index}` });
-    }
-    if (input.source === 'github') {
-      expect(await t.tick()).toMatchObject({ outcome: 'filtered', claimed: batchSize });
-      expect(t.gateway.wakes).toHaveLength(0);
-      continue;
     }
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: batchSize });
     expect(t.pushes.length - before).toBe(expected);

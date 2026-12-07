@@ -57,7 +57,7 @@ describe('the event queue entrance and the Proactive source switches', () => {
     expect(wake).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps GitHub context-only when Factory is on and wakes for a calendar change', async () => {
+  it('reviews GitHub changes as ordinary events when Factory is on, while suppressing duplicate event sources', async () => {
     const { sink, store, wake, queue } = build();
     await store.settings.patch({ sources: { factory: false, calendar: false } });
     await sink.enqueue(release);
@@ -68,10 +68,10 @@ describe('the event queue entrance and the Proactive source switches', () => {
     await sink.enqueue(clash);
     await sink.enqueue({ ...release, source: 'alert', kind: 'deployment_failure' });
     await sink.enqueue({ ...workerDone, kind: 'task.pull_request_opened' });
-    expect(await queue.hasSource('github')).toBe(false);
+    expect(await queue.hasSource('github')).toBe(true);
     expect(await queue.hasSource('calendar')).toBe(true);
-    expect(wake).toHaveBeenCalledTimes(1);
-    expect((await queue.claim(NOW, 10, 60_000)).map(({ kind }) => kind).sort()).toEqual(['calendar.clash']);
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect((await queue.claim(NOW, 10, 60_000)).map(({ kind }) => kind).sort()).toEqual(['calendar.clash', 'release.published']);
   });
 
   it('treats a source an event declares as evidence like its own: a failed reminder follows Todos, nothing else does', async () => {

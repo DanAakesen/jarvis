@@ -1,7 +1,7 @@
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { SlidingWindowRateLimiter } from '../auth/session/rate-limit.js';
 import type { InboxIndex } from './item-index.js';
-import { InboxError, cleanText, captureNoteId, inboxDate, MAX_INBOX_QUOTE_BYTES } from './note.js';
+import { InboxError, cleanText, captureNoteId, inboxDate, MAX_INBOX_QUOTE_BYTES, type InboxScope } from './note.js';
 import { shouldRedact } from '../vault/index.js';
 import type { InboxStore } from './store.js';
 import { maxTriagedNotes, triageCapture } from './triage.js';
@@ -14,6 +14,8 @@ export interface RawCapture {
   readonly captureId: string;
   readonly text: string;
   readonly source?: CaptureSource;
+  /** Explicit optional classification; no inference is made when omitted. */
+  readonly scope?: InboxScope;
 }
 
 export interface CaptureResult {
@@ -39,10 +41,11 @@ const inFlightMs = 45_000;
 export function validRawCapture(value: unknown): value is RawCapture {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const body = value as Record<string, unknown>;
-  return Object.keys(body).every((key) => ['captureId', 'text', 'source'].includes(key)) &&
+  return Object.keys(body).every((key) => ['captureId', 'text', 'source', 'scope'].includes(key)) &&
     typeof body.captureId === 'string' && captureKey.test(body.captureId) &&
     typeof body.text === 'string' && body.text.trim().length > 0 && Array.from(body.text).length <= MAX_RAW_CAPTURE_CHARACTERS &&
-    (body.source === undefined || captureSources.includes(body.source as CaptureSource));
+    (body.source === undefined || captureSources.includes(body.source as CaptureSource)) &&
+    (body.scope === undefined || body.scope === 'work' || body.scope === 'personal');
 }
 
 /**
@@ -113,7 +116,7 @@ export function createInboxCapture(options: {
     const text = cleanText(value.text, 'text', MAX_INBOX_QUOTE_BYTES);
     if (!text) throw new InboxError('invalid', 'There is nothing to capture.');
     if (shouldRedact(text)) {
-      throw new InboxError('refused', 'Secrets and credentials can never be saved to the vault. Nothing was written.');
+      throw new InboxError('refused', 'Secrets and credentials cannot be saved to the Inbox.');
     }
     const at = now();
     const firstId = captureNoteId(value.captureId, 0);
@@ -127,7 +130,7 @@ export function createInboxCapture(options: {
         throw new InboxError('conflict', 'This capture is already being saved. Retry in a moment; it will not be saved twice.');
       }
     }
-    // Without a fresh reservation (no index, a lost row, or an unknown earlier outcome) the vault is the judge: a capture
+    // Without a fresh reservation, check the stored Inbox item before triaging or creating it again. A capture
     // that already landed is returned before the model is asked again.
     if (!reserved?.inserted) {
       const found = await options.store.findMany(
@@ -166,6 +169,7 @@ export function createInboxCapture(options: {
         ...(draft.note ? { note: draft.note } : {}),
         quote: text,
         ...(source === undefined ? {} : { source }),
+        ...(value.scope === undefined ? {} : { scope: value.scope }),
         id,
         at,
       }, signal);

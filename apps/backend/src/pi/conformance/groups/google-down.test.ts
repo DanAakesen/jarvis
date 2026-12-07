@@ -28,8 +28,15 @@ describe('the google tools with Google down', () => {
     const group = googleGroup({ down } as unknown as ConformanceContext);
     const tools = new Map(group.modules.flatMap((module) => module.tools).map((tool) => [tool.name, tool]));
     const names = Object.keys(group.cases ?? {});
-    expect(names).toHaveLength(17);
-    const run = (name: string) => tools.get(name)!.execute(group.cases![name]![0]!.arguments, wake, new AbortController().signal);
+    expect(names).toHaveLength(18);
+    const run = (name: string) => {
+      const args = group.cases![name]![0]!.arguments;
+      // Guest-list edits are intentionally unavailable to wakes; keep the outage probe focused on Google I/O.
+      const wakeArgs = name === 'calendar_update_event'
+        ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'attendees'))
+        : args;
+      return tools.get(name)!.execute(wakeArgs, wake, new AbortController().signal);
+    };
     if (variant.warm) await run('calendar_today_agenda');
     down.add(variant.token);
 

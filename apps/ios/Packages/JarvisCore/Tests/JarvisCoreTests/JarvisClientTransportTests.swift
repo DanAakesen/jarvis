@@ -113,6 +113,31 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(object["operations"] as? [[String: String]], [["op": "pinNote", "path": "Sample.md"]])
     }
 
+    func testInboxItemsReadSupportsScopeFilterAndUnknownLegacyScope() async throws {
+        let body: [String: Any] = [
+            "items": [
+                ["id": "11111111", "path": "Inbox/2026-12-01 Work idea.md", "title": "Work idea",
+                 "excerpt": "Plan", "scope": "work", "date": "2026-12-01", "closed": false],
+                ["id": "22222222", "path": "Inbox/Old idea.md", "title": "Old idea", "excerpt": "", "closed": false],
+            ],
+            "truncated": false,
+        ]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: body)),
+            .response(jsonResponse(status: 200, body: body)),
+        ])
+        let notes = JarvisNotesClient(client: try makeClient(transport: transport))
+        let all = try await notes.inboxItems()
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(all[0].scope, .work)
+        XCTAssertNil(all[1].scope)
+        _ = try await notes.inboxItems(scope: .personal)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), ["/api/inbox/items", "/api/inbox/items"])
+        XCTAssertEqual(requests[0].url.query, "limit=200")
+        XCTAssertEqual(requests[1].url.query, "limit=200&scope=personal")
+    }
+
     func testTodayBudgetKeepsVisibleTargetsWhenActiveEnergyIsUnknown() throws {
         let data = Data(#"{"localDate":"2026-05-02","kcal":{"restingKcal":1950,"activeKcal":null,"deficitKcal":0,"remainingKcal":null}}"#.utf8)
         let budget = try JSONDecoder().decode(JarvisTodayNutritionBudget.self, from: data)
@@ -556,6 +581,35 @@ final class JarvisClientTransportTests: XCTestCase {
         let requests = await transport.recordedRequests()
         XCTAssertEqual(requests.count, 1)
         XCTAssertEqual(requests.first?.method, .delete)
+    }
+
+    func testReopeningStatusWithAWarmSnapshotReadsCurrentHealth() async throws {
+        let checkedAt = "2026-11-22T10:00:00.000Z"
+        func response(_ databaseStatus: JarvisStatusValue) throws -> HTTPResponse {
+            let entries = JarvisStatusCheckID.allCases.map { check in
+                JarvisStatusEntry(id: check.rawValue, status: check == .database ? databaseStatus : .ok,
+                                  checkedAt: checkedAt)
+            }
+            let snapshot = JarvisStatusSnapshot(checkedAt: checkedAt, entries: entries)
+            return HTTPResponse(statusCode: 200, body: try JSONEncoder().encode(snapshot))
+        }
+        let transport = FakeHTTPTransport([.response(try response(.ok)), .response(try response(.down))])
+        let client = JarvisStatusClient(client: try makeClient(transport: transport))
+        let now = Date(timeIntervalSince1970: 1_795_344_000)
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { now })
+        await cache.bind(account: "fixture-owner")
+        let repository = JarvisRepository<JarvisStatusSnapshot>(cache: cache, kind: .status) { _ in
+            .modified(try await client.snapshot(), validator: nil)
+        }
+
+        let before = await repository.resolve()
+        let after = await repository.resolve()
+        XCTAssertEqual(before.value?.entries.first(where: { $0.check == .database })?.status, .ok)
+        XCTAssertEqual(after.value?.entries.first(where: { $0.check == .database })?.status, .down)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.url.path), ["/api/status", "/api/status"])
+        XCTAssertTrue(requests.allSatisfy { $0.headers["Cache-Control"] == "no-cache" })
+        XCTAssertTrue(requests.allSatisfy { $0.headers["If-None-Match"] == nil })
     }
 
     func testReopeningWarmPersonalFolderShowsAnOutsideWriteWithoutPullToRefresh() async throws {

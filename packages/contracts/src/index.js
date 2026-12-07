@@ -188,6 +188,7 @@ export const memorySettingsSchema = Object.freeze({
       type: 'number', ...memorySettingsBounds.graphTextSimilarityThreshold,
     }),
     automaticCapture: Object.freeze({ type: 'boolean' }),
+    captureHealthAndFinance: Object.freeze({ type: 'boolean' }),
   }),
 });
 export const homeLocationSettingsSchema = Object.freeze({
@@ -1762,6 +1763,7 @@ export function isJarvisVoiceWakeEvent(value) {
     Number.isFinite(Date.parse(value.at)) && new Date(value.at).toISOString() === value.at;
 }
 
+export const backgroundTurnAllowance = Object.freeze({ minimum: 1, maximum: 30, defaultValue: 12 });
 export const backgroundJobKinds = Object.freeze(['research', 'image', 'html_app', 'embedding', 'proactive']);
 export const backgroundJobStatuses = Object.freeze(['running', 'done', 'failed', 'cancelled']);
 const jobIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

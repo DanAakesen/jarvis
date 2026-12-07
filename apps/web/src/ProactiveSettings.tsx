@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useJarvisActivity } from './activity-context';
 import { CollapsibleSection } from './CollapsibleSection';
@@ -53,7 +54,7 @@ export function ProactiveSettings({ backendUrl, getAccessToken, signIn }: {
   const [background, setBackground] = useState<PiBackgroundStatus | null>(null);
   const [backgroundUnavailable, setBackgroundUnavailable] = useState(false);
   const [backgroundSaving, setBackgroundSaving] = useState(false);
-  const [turnsDraft, setTurnsDraft] = useState(12);
+  const [turnsDraft, setTurnsDraft] = useState<number>(backgroundTurnAllowance.defaultValue);
   const savedRef = useRef(saved);
   const instructionRef = useRef(instruction);
   const turnsDraftRef = useRef(turnsDraft);
@@ -304,8 +305,8 @@ export function ProactiveSettings({ backendUrl, getAccessToken, signIn }: {
         <input
           id="proactive-background-turns"
           type="range"
-          min={1}
-          max={12}
+          min={backgroundTurnAllowance.minimum}
+          max={backgroundTurnAllowance.maximum}
           step={1}
           value={turnsDraft}
           disabled={saving || pauseSaving || backgroundSaving}

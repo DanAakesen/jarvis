@@ -12,6 +12,18 @@ final class JarvisAppDelegate: NSObject, UIApplicationDelegate {
         JarvisTaskActivityBackgroundRefresh.shared.register()
         JarvisWatchBridge.shared.activate()
         JarvisApprovalNotificationCoordinator.shared.activate()
+        let locationWake = launchOptions?[.location] != nil
+        let locationHTTPClient = try? JarvisComposition.makeClient(
+            accessTokenProvider: JarvisBackgroundAccessTokenProvider(),
+            requestTimeout: .seconds(5),
+            retryPolicy: RetryPolicy(maximumRetries: 0)
+        )
+        JarvisDeviceLocation.shared.activateAtLaunch(
+            using: locationHTTPClient.map { JarvisSettingsClient(client: $0) },
+            proactive: locationHTTPClient.map { JarvisProactiveClient(client: $0) },
+            locationWake: locationWake,
+            allowWhenInUseBackgroundSession: application.applicationState != .background
+        )
         return true
     }
 
@@ -26,7 +38,7 @@ final class JarvisAppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-private struct JarvisBackgroundAccessTokenProvider: AccessTokenProvider {
+struct JarvisBackgroundAccessTokenProvider: AccessTokenProvider {
     func currentToken(for request: HTTPRequest) async throws -> String {
         throw JarvisClientError.signInRequired
     }

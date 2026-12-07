@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { GithubWebhookMapping } from '../../github/webhook-mapping.js';
 import type { ProactiveSource, SourceFact } from '../types.js';
-import { createMemoryEventQueueStore, normalizeEvent } from './event-queue.js';
+import { createMemoryEventQueueStore } from './event-queue.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
 import { createSourceChangePoller, createTimerProducer, detectCostSpike } from './scheduled-producers.js';
-import type { ProactiveEventInput } from './types.js';
+import { EVENT_DETAIL_MAX_BYTES, type ProactiveEventInput } from './types.js';
 import { defaultProactiveSettings } from '../store.js';
+import { formatWake } from '../../pi/brain/wake.js';
+import { renderDecision } from '../../pi/brain/decision-log.js';
+import { normalizeEvent } from './event-queue.js';
 
 const NOW = new Date('2026-11-15T10:00:00.000Z');
 
@@ -54,12 +57,76 @@ describe('GitHub and alert producers', () => {
   it('maps deployment results and ignores pushes, issue labels and a pull request Jarvis recorded itself', () => {
     expect(githubEvent({ kind: 'deployment_status', repository: 'DanAakesen/jarvis', id: 9, sha: 'b'.repeat(40), environment: 'production', status: 'failure', at: NOW.toISOString() }, NOW))
       .toMatchObject({ kind: 'deployment_status.failure' });
-    expect(githubEvent({ kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/main', sha: 'c'.repeat(40), at: NOW.toISOString() }, NOW)).toBeUndefined();
+    expect(githubEvent({ kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/main', sha: 'c'.repeat(40), at: NOW.toISOString(), commits: [], actor: null }, NOW)).toBeUndefined();
     expect(githubEvent({ kind: 'issue_labeled', repository: 'DanAakesen/jarvis', number: 1, label: 'Jarvis' }, NOW)).toBeUndefined();
     expect(githubEvent({
       kind: 'pull_request', repository: 'DanAakesen/jarvis', number: 3, branch: 'jarvis/task-3', headSha: 'd'.repeat(40),
       state: 'open', openedAt: NOW.toISOString(), mergedAt: null,
     }, NOW)).toBeUndefined();
+  });
+
+  it('keeps bounded push evidence instead of letting the queue discard the whole detail', () => {
+    const changedPaths = (category: string, commit: number) => Array.from({ length: 4 }, (_, index) =>
+      `${category}/${commit}/${index}/`.padEnd(80, 'x'));
+    const mapping: GithubWebhookMapping = {
+      kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/main',
+      sha: 'f'.repeat(40), before: 'e'.repeat(40), at: NOW.toISOString(), actor: 'dan',
+      url: 'https://github.com/DanAakesen/jarvis/compare/before...after',
+      commits: Array.from({ length: 3 }, (_, index) => ({
+        sha: `${index}`.repeat(40), message: `Commit ${index} `.padEnd(80, 'm'),
+        author: 'dan', at: NOW.toISOString(), added: changedPaths('added', index),
+        modified: changedPaths('modified', index), removed: changedPaths('removed', index),
+      })),
+    };
+    const input = githubEvent(mapping, NOW)!;
+    const normalized = normalizeEvent(input);
+    const detail = normalized.detail;
+    expect(Buffer.byteLength(JSON.stringify(detail), 'utf8')).toBeLessThanOrEqual(EVENT_DETAIL_MAX_BYTES);
+    expect(detail).toMatchObject({
+      repository: 'DanAakesen/jarvis', sha: 'ffffffffffff',
+      url: 'https://github.com/DanAakesen/jarvis/compare/before...after',
+    });
+    expect(detail).not.toEqual({ truncated: true });
+    expect(detail.commits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sha: '000000000000', added: expect.arrayContaining([expect.stringContaining('added/0/')]) }),
+    ]));
+  });
+
+  it('withholds credential-marked issue text, comments and commit messages from events and wake text', () => {
+    const secret = 'api key: abcdefghijklmnopqrstuvwxyz';
+    const inputs = [
+      githubEvent({
+        kind: 'issue', repository: 'DanAakesen/jarvis', action: 'edited', number: 9, title: secret,
+        beforeTitle: 'Old title', body: secret, beforeBody: 'Old body', actor: 'dan', at: NOW.toISOString(),
+      }, NOW)!,
+      githubEvent({
+        kind: 'issue_comment', repository: 'DanAakesen/jarvis', id: 11, number: 9, title: secret,
+        pullRequest: false, commenter: 'dan', excerpt: secret, at: NOW.toISOString(),
+      }, NOW)!,
+      githubEvent({
+        kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/topic', sha: 'b'.repeat(40),
+        at: NOW.toISOString(), actor: 'dan', commits: [{ sha: 'b'.repeat(40), message: secret, author: 'dan', at: NOW.toISOString(),
+          added: [], modified: [], removed: [] }],
+      }, NOW)!,
+    ];
+    for (const [index, input] of inputs.entries()) {
+      expect(JSON.stringify(input)).not.toContain(secret);
+      const event = normalizeEvent(input);
+      const decisionLog = renderDecision({
+        runId: `secret-test-${index}`, at: NOW, events: [{ id: `event-${index}`, source: event.source, kind: event.kind, summary: event.summary }],
+        result: {
+          ok: true, text: 'Handled.', usage: { inputTokens: 10, cachedTokens: 0, outputTokens: 1 }, costDkk: 0.01,
+          estimated: false, outcome: 'ok', toolResults: [],
+          run: { runId: `secret-test-${index}`, sent: [], wrote: [], looked: [] },
+        },
+      });
+      expect(decisionLog).not.toContain(secret);
+      const wake = formatWake({
+        runId: `secret-test-${index}`, now: NOW, timeZone: 'Europe/Copenhagen',
+        events: [{ ...event, id: `event-${index}`, receivedAt: NOW, attempts: 0 }],
+      });
+      expect(wake).not.toContain(secret);
+    }
   });
 
   it('queues activity alerts but never its own outreach cards', () => {

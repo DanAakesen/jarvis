@@ -283,7 +283,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
     public let categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public let suggestionScope: JarvisProactiveScope
     public let newsFeeds: [String]
-    public let guidance: String
     public let brainInstructions: String?
     public let revision: String
     public let preferences: [String]
@@ -296,7 +295,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         categories: [JarvisProactiveToggle<JarvisProactiveCategory>]? = nil,
         suggestionScope: JarvisProactiveScope = .all,
         newsFeeds: [String] = [],
-        guidance: String = "",
         brainInstructions: String? = nil,
         revision: String = String(repeating: "a", count: 64),
         preferences: [String] = []
@@ -308,7 +306,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
         self.categories = categories ?? JarvisProactiveCategory.allCases.map { JarvisProactiveToggle(id: $0, enabled: true) }
         self.suggestionScope = suggestionScope
         self.newsFeeds = newsFeeds
-        self.guidance = guidance
         self.brainInstructions = brainInstructions
         self.revision = revision
         self.preferences = preferences
@@ -322,7 +319,6 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
             && categories.count == JarvisProactiveCategory.allCases.count
             && Set(categories.map(\.id)).count == categories.count
             && newsFeeds.allSatisfy { $0.count <= JarvisProactiveLimits.feedLength }
-            && guidance.count <= JarvisProactiveLimits.guidanceLength
             && revision.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil
             && preferences.count <= JarvisProactiveLimits.preferenceCount
             && preferences.allSatisfy { $0.count <= JarvisProactiveLimits.preferenceLength }
@@ -332,12 +328,11 @@ public struct JarvisProactiveConfig: Decodable, Equatable, Sendable {
 public enum JarvisProactiveLimits {
     public static let budgetRange = 0...100
     public static let brainInstructionsLength = 16_000
-    public static let guidanceLength = 1_000
     public static let preferenceCount = 12
     public static let preferenceLength = 300
     public static let feedCount = 10
     public static let feedLength = 300
-    public static let backgroundTurnsRange = 1...12
+    public static let backgroundTurnsRange = 1...30
 }
 
 /// Only the fields that changed. Fields left `nil` are not sent, so the backend keeps its values.
@@ -349,19 +344,17 @@ public struct JarvisProactiveSettingsPatch: Encodable, Equatable, Sendable {
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]?
     public var suggestionScope: JarvisProactiveScope?
     public var newsFeeds: [String]?
-    public var guidance: String?
     public var brainInstructions: String?
     public let expectedRevision: String
 
     public var isEmpty: Bool {
         paused == nil && monthlyBudgetDkk == nil && sources == nil && categories == nil
-            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && guidance == nil && brainInstructions == nil
+            && backgroundTurnsPerDay == nil && suggestionScope == nil && newsFeeds == nil && brainInstructions == nil
     }
 }
 
 public enum JarvisProactiveIssue: Equatable, Sendable {
     case budgetOutOfRange
-    case guidanceTooLong
     case invalidBrainInstructions
     case invalidFeed
     case tooManyFeeds
@@ -371,7 +364,6 @@ public enum JarvisProactiveIssue: Equatable, Sendable {
         switch self {
         case .budgetOutOfRange: .editorIssueBudget
         case .invalidBrainInstructions: .editorIssueBrainInstructions
-        case .guidanceTooLong: .editorIssueGuidance
         case .invalidFeed, .tooManyFeeds: .editorIssueFeeds
         case .tooManyPreferences: .editorIssuePreferences
         }
@@ -386,7 +378,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
     public var categories: [JarvisProactiveToggle<JarvisProactiveCategory>]
     public var scope: JarvisProactiveScope
     public var feedsText: String
-    public var guidance: String
     public var brainInstructions: String?
     public var preferences: [String]
 
@@ -397,7 +388,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         categories = settings.categories
         scope = settings.suggestionScope
         feedsText = settings.newsFeeds.joined(separator: "\n")
-        guidance = settings.guidance
         brainInstructions = settings.brainInstructions
         preferences = settings.preferences
     }
@@ -428,7 +418,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if budget == nil { result.append(.budgetOutOfRange) }
         if let brainInstructions, brainInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || brainInstructions.utf16.count > JarvisProactiveLimits.brainInstructionsLength { result.append(.invalidBrainInstructions) }
-        if guidance.count > JarvisProactiveLimits.guidanceLength { result.append(.guidanceTooLong) }
         let feeds = feeds
         if feeds.count > JarvisProactiveLimits.feedCount { result.append(.tooManyFeeds) }
         if !feeds.allSatisfy(Self.isValidFeed) { result.append(.invalidFeed) }
@@ -457,7 +446,6 @@ public struct JarvisProactiveSettingsDraft: Equatable, Sendable {
         if scope != settings.suggestionScope { patch.suggestionScope = scope }
         if feeds != settings.newsFeeds { patch.newsFeeds = feeds }
         if brainInstructions != settings.brainInstructions { patch.brainInstructions = brainInstructions }
-        if guidance != settings.guidance { patch.guidance = guidance }
         return patch
     }
 }
@@ -513,7 +501,6 @@ public struct JarvisProactiveSettingsEditor: Equatable, Sendable {
         if draft.scope != prior.scope { merged.scope = draft.scope }
         if draft.feedsText != prior.feedsText { merged.feedsText = draft.feedsText }
         if draft.brainInstructions != prior.brainInstructions { merged.brainInstructions = draft.brainInstructions }
-        if draft.guidance != prior.guidance { merged.guidance = draft.guidance }
         for index in merged.sources.indices {
             let id = merged.sources[index].id
             if let edited = draft.sources.first(where: { $0.id == id }),

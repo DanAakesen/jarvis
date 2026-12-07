@@ -37,7 +37,7 @@ async function query<T>(request: sql.Request, statement: string, signal: AbortSi
   finally { signal.removeEventListener('abort', cancel); }
 }
 
-/** Azure SQL implementation of the rebuildable inbox index (migration 0081). */
+/** SQL reservations, nudge state and feedback keyed by the stable Inbox item ID. */
 export function createInboxIndexStore(pool: sql.ConnectionPool): InboxIndexStore {
   return {
     async all(signal) {

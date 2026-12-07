@@ -10,7 +10,7 @@ describe('PI background web contracts', () => {
     expect(runReason('background_outreach:held:missing_evidence:extra')).toBeNull();
   });
 
-  it('accepts the combined 1-12 allowance and independent location source', () => {
+  it('accepts the combined 1-30 allowance and independent location source', () => {
     const settings = {
       paused: false,
       monthlyBudgetDkk: 100,
@@ -29,7 +29,8 @@ describe('PI background web contracts', () => {
       capabilities: { title: 'Examples', examples: [] },
     };
     expect(isProactiveSettings(settings)).toBe(true);
-    expect(isProactiveSettings({ ...settings, backgroundTurnsPerDay: 13 })).toBe(false);
+    expect(isProactiveSettings({ ...settings, backgroundTurnsPerDay: 30 })).toBe(true);
+    expect(isProactiveSettings({ ...settings, backgroundTurnsPerDay: 31 })).toBe(false);
   });
 
   it('accepts content-free background status, freshness and queue recovery', () => {

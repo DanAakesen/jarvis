@@ -239,6 +239,8 @@ export interface MemorySettings {
   searchTopK: number;
   graphTextSimilarityThreshold: number;
   automaticCapture: boolean;
+  /** Omitted by previously installed clients. The server defaults this opt-in to false. */
+  captureHealthAndFinance?: boolean;
 }
 export const memorySettingsBounds: Readonly<{
   similarityThreshold: Readonly<{ minimum: 0; maximum: 1 }>;
@@ -921,6 +923,7 @@ export interface BackgroundJobEvent {
   type: 'job';
   job: BackgroundJob;
 }
+export const backgroundTurnAllowance: Readonly<{ minimum: 1; maximum: 30; defaultValue: 12 }>;
 export const backgroundJobKinds: readonly BackgroundJobKind[];
 export const backgroundJobStatuses: readonly BackgroundJobStatus[];
 export function isBackgroundJob(value: unknown): value is BackgroundJob;

@@ -55,6 +55,7 @@ Keep one Voice screen without provider or speech settings. Show the real connect
 
 ## Proactive and notification opening
 
+- Keep **Findings** and the owner **Inbox** as separate sections inside Proactive. Inbox lists open notes and provides an accessible All, Work and Personal scope filter on iPhone, Windows desktop and web. Legacy notes without an explicit scope remain unclassified and appear only in All. The scope is returned separately from note text and never appears in excerpts.
 - On iPhone, the **People and topics on X** card below Findings opens **X updates**. Add from the header. Each row previews the handle or topic and its delivery or pause state. Long matching instructions open in the editor. **Monthly X usage** shows post reads and estimated spend for each entry.
 - The editor groups the Person or Topic match in one card and **Inbox only**, **Inbox + phone notification**, and the follow switch in another. **What matters** starts at ten lines and grows with the text. Expand gives it at least twenty lines.
 - Findings precede Reviews, which show the next check, last outcome and expandable history. Swipe left to reveal Dismiss. Tap Dismiss or × to move a finding to Earlier. Show three initially and up to five more per tap. Accent-filled thumbs mark saved feedback: Useful or fewer similar findings; tap the latter again to undo. Web uses Useful/Wrong. Edit My preferences inline and keep the routine under collapsed Advanced. Preserve drafts on conflict; reload saved values and offer Retry.

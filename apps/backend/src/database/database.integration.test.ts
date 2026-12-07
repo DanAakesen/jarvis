@@ -157,13 +157,13 @@ describe('real SQL Server migration contract', () => {
     await pool.request().batch(await readFile(migrationPath, 'utf8'));
     const store = createSettingsStore(pool);
     const events = createXPostStore(pool);
-    const notice = { id: '123', title: 'An X announcement', text: 'Content', createdAt: '2026-12-01T00:00:00Z', push: true, reset: false };
+    const notice = { id: '123', title: 'An X announcement', createdAt: '2026-12-01T00:00:00Z', push: true, reset: false };
     const at = new Date('2026-12-01T00:00:00Z');
     await Promise.all([events.receive('123', ['alpha', 'beta'], at, notice), events.receive('123', ['alpha', 'beta'], at, notice)]);
     await events.receive('124', ['alpha'], at, null);
     await events.receive('123', ['alpha'], new Date('2026-11-30T23:59:59Z'), null);
     const pending = await createXPostStore(pool).next();
-    expect(pending).toMatchObject({ day: '2026-12-01', waitMs: 0, notice: { id: '123', text: 'Content', push: true } });
+    expect(pending).toMatchObject({ day: '2026-12-01', waitMs: 0, notice: { id: '123', title: 'An X announcement', push: true } });
     await events.defer(pending!);
     expect((await events.next())!.waitMs).toBeGreaterThan(0);
     await events.receive('124', ['alpha'], at, { ...notice, id: '124', push: false });
@@ -174,9 +174,15 @@ describe('real SQL Server migration contract', () => {
     await events.receive('123', ['alpha', 'beta'], at, notice);
     expect(await events.next()).toBeNull();
     expect((await pool.request().query('SELECT COUNT(*) AS n FROM dbo.x_watch_reads WHERE pending_notice IS NOT NULL')).recordset[0].n).toBe(0);
+    await events.recordResearchReads(['123', '125', '125'], at);
+    await events.recordResearchReads(['125'], at);
+    expect(await events.next()).toBeNull();
+    await events.receive('125', ['alpha'], at, { ...notice, id: '125', watchIds: ['alpha'] });
+    expect((await events.next())?.notice).toMatchObject({ id: '125', watchIds: ['alpha'] });
     expect(await store.readXUsage!('2026-12')).toEqual([
       { id: 'alpha', postReads: 2, estimatedUsd: 0.0075 },
       { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
+      { id: 'research:recent', postReads: 1, estimatedUsd: 0.005 },
     ]);
   });
   it('serializes concurrent backend replicas and applies the same migration exactly once', async () => {
@@ -1020,7 +1026,7 @@ describe('real SQL Server migration contract', () => {
           observations: [],
         }, signal)).rejects.toMatchObject({ code: 'conflict' });
         await proactive.settings.patch({ brainInstructions: 'Check upcoming deadlines.' });
-        await proactive.settings.patch({ guidance: 'changed after the situation was read' });
+        await proactive.settings.patch({ suggestionScope: 'work' });
         expect((await proactive.settings.read()).brainInstructions).toBe('Check upcoming deadlines.');
         await expect(situations.commit({
           owner,

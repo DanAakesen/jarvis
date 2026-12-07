@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { VaultFileTooLargeError, VaultWriteConflictError, createGitHubVaultClient } from './github-client.js';
+import { blobSha } from '../inbox/note.js';
+import { VaultFileTooLargeError, VaultWriteConflictError, createGitHubVaultClient, createGitHubVaultReadClient } from './github-client.js';
 
 const head = '1'.repeat(40);
 const baseTree = '2'.repeat(40);
@@ -85,5 +86,60 @@ describe('vault client read', () => {
       fetcher: (async () => response()) as typeof fetch,
     });
     await expect(client.read('General/huge.md', signal)).rejects.toBeInstanceOf(VaultFileTooLargeError);
+  });
+});
+
+describe('read-only vault source client', () => {
+  it('uses the read-only Contents token and reads the complete tree and exact blob with GET only', async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    let readScope = 0;
+    const content = '\uFEFF# Private note\r\n';
+    const sha = blobSha(content);
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ method, url });
+      if (url.includes('/git/trees/')) return json({
+        sha: head, truncated: false, tree: [
+          { path: 'PI/Notes/Example.md', sha, size: Buffer.byteLength(content), type: 'blob', mode: '100644' },
+          { path: 'Inbox', sha: baseTree, type: 'tree', mode: '040000' },
+        ],
+      });
+      if (url.endsWith(`/git/blobs/${sha}`)) return json({ sha, encoding: 'base64', content: Buffer.from(content).toString('base64') });
+      return json({}, 404);
+    }) as typeof fetch;
+    const client = createGitHubVaultReadClient({
+      tokenIssuer: { issueForContents: async () => { readScope += 1; return 'read-token'; } },
+      fetcher,
+    });
+    const snapshot = await client.snapshot(signal);
+    expect(snapshot).toEqual({ treeSha: head, files: [{ path: 'PI/Notes/Example.md', sha, size: Buffer.byteLength(content) }] });
+    await expect(client.readBlob(sha, signal)).resolves.toBe(content);
+    expect(readScope).toBe(1);
+    expect(calls.every(call => call.method === 'GET')).toBe(true);
+    expect(calls.every(call => call.url.includes('/repos/DanAakesen/vault/'))).toBe(true);
+  });
+
+  it('refuses truncated trees and non-regular files in operational folders', async () => {
+    const response = (value: unknown) => createGitHubVaultReadClient({
+      tokenIssuer: { issueForContents: async () => 'read-token' },
+      fetcher: (async () => json(value)) as typeof fetch,
+    });
+    await expect(response({ sha: head, truncated: true, tree: [] }).snapshot(signal)).rejects.toThrow(/incomplete or invalid/);
+    await expect(response({ sha: head, tree: [] }).snapshot(signal)).rejects.toThrow(/incomplete or invalid/);
+    await expect(response({ sha: head, truncated: false, tree: [
+      { path: 'PI/Notes/Example.md', sha: sourceSha, mode: '100644' },
+    ] }).snapshot(signal)).rejects.toThrow(/incomplete entry/);
+    await expect(response({ sha: head, truncated: false, tree: [
+      { path: 'Inbox/link.md', sha: sourceSha, type: 'blob', mode: '120000' },
+    ] }).snapshot(signal)).rejects.toThrow(/non-regular operational file/);
+  });
+
+  it('rejects a blob response with a different SHA', async () => {
+    const client = createGitHubVaultReadClient({
+      tokenIssuer: { issueForContents: async () => 'read-token' },
+      fetcher: (async () => json({ sha: sourceSha, encoding: 'base64', content: Buffer.from('wrong').toString('base64') })) as typeof fetch,
+    });
+    await expect(client.readBlob(baseTree, signal)).rejects.toThrow(/Could not read the previous Vault revision/);
   });
 });
