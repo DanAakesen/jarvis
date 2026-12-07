@@ -36,6 +36,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-07 · Route actionable intentions to ordinary Tasks
+
+An actionable intention expressed in Chat or Voice belongs in the existing Personal or Work Tasks flow even when no due date is provided. PI can review, edit and complete that same task by its stable task identity. A casual remark creates no record. Jarvis Inbox remains for ideas or loose thoughts the owner explicitly asks to save there; existing Inbox storage and client surfaces are unchanged.
+
 ### 2026-12-07 · Retire legacy Tone and Style settings
 
 Soul is the single editable character field for PI and Home. Response length and per-mode instructions remain separate. Migration 0128 folds only explicitly saved legacy tone/style values into Soul, rejects overflow instead of truncating, and keeps a migration-only snapshot for rollback; down removes only the unchanged folded segment so later Soul edits survive. Web Settings accepts older server responses without retired fields, and the native Settings screens already omitted those controls. Chat, Voice and morning/proactive device acceptance was confirmed by Dan on 7 December. GPT-Live still uses Foundry-owned text; its separate instruction update remains a manual owner action. This records repository behavior and owner-reported device acceptance, not a new provider smoke.

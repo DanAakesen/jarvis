@@ -58,7 +58,7 @@ The Vault owns notes. Chat and Voice find them by title or content. List saved n
 
 ### Tasks
 
-List Tasks by their current state, not by stale chat text. Dan can create, find, update or complete a task from either conversation channel, then see the same outcome in Tasks. Keep general tasks distinct from Factory issues and workers. Preserve the reminder's time and target; distinguish saved, failed delivery and confirmed delivery.
+List Tasks by their current state, not by stale chat text. Dan can create, find, update or complete a task from either conversation channel, then see the same outcome in Tasks. An actionable intention is a Task even when Dan gives no due date; casual remarks do not create records. Keep general tasks distinct from Factory issues and workers. Preserve the reminder's time and target; distinguish saved, failed delivery and confirmed delivery.
 
 ### Calendar
 

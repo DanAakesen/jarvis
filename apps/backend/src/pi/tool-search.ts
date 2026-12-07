@@ -228,7 +228,7 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: ['*model*'], terms: ['model', 'settings'] },
   { stems: ['skift*', 'switch'], light: true, terms: ['update', 'set'] },
   { stems: ['fravær*', 'fraevaer*'], phrases: ['back at my desk', 'at my desk', 'i am back', 'away mode'], terms: ['presence', 'away', 'mode'] },
-  { stems: [], phrases: ['løse ender', 'løse tanker', 'loose ends'], terms: ['inbox', 'capture'] },
+  { stems: [], phrases: ['løse ender', 'løse tanker', 'loose ends', 'i need to', 'we need to', 'i should', 'we should', 'jeg skal', 'vi skal', 'jeg burde', 'vi burde'], terms: ['vault', 'task', 'create'] },
   { stems: ['proactive*', 'proaktiv*', 'finding*', 'fund', 'observation*'], terms: ['proactive'] },
   { stems: [], phrases: ['not useful', 'ikke nyttig', 'was wrong', 'var forkert', 'not helpful', 'ikke hjælpsom'], also: ['finding*', 'fund', 'observation*', 'proactive*', 'proaktiv*', 'suggestion*', 'forslag*', 'item*'], terms: ['proactive', 'item', 'feedback'] },
   { stems: [], phrases: ['var nyttig', 'var forkert', 'til ingen nytte'], also: ['besked*', 'notifikation*', 'advarsel*'], terms: ['proactive', 'message', 'feedback'] },
