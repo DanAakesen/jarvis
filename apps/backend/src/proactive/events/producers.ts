@@ -7,7 +7,7 @@ import { VAULT_REPOSITORY } from '../../vault/github-client.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { dayKey, localTimeLabel } from '../time.js';
 import type { SourceFact } from '../types.js';
-import { EVENT_SUMMARY_MAX, type ProactiveEventInput } from './types.js';
+import { EVENT_DETAIL_MAX_BYTES, EVENT_SUMMARY_MAX, type ProactiveEventInput } from './types.js';
 
 /**
  * One line of free text that came from outside. Control, format (zero-width, bidirectional, tag) and line or paragraph
@@ -21,6 +21,16 @@ function oneLine(value: string, max: number): string {
 function safeExternalText(value: string, max: number): string {
   const cleaned = oneLine(value, max);
   return hasCredentialMarker(value) || hasCredentialMarker(cleaned) ? '[redacted content]' : cleaned;
+}
+
+function safeExternalBytes(value: string, maxBytes: number): string {
+  const cleaned = safeExternalText(value, maxBytes);
+  let result = '';
+  for (const character of cleaned) {
+    if (Buffer.byteLength(result + character, 'utf8') > maxBytes) break;
+    result += character;
+  }
+  return result;
 }
 
 /** The summary column counts UTF-16 units, so clip by units and never split a surrogate pair. */
@@ -63,29 +73,50 @@ export function githubEvent(mapping: GithubWebhookMapping, now: Date): Proactive
   if (mapping.kind === 'push') {
     // Vault pushes are reviewed from the indexed note changes below, so they must not create a second GitHub wake.
     if (mapping.repository.toLowerCase() === VAULT_REPOSITORY.toLowerCase() || mapping.commits.length === 0) return undefined;
-    const commits = mapping.commits.map(commit => ({
+    const commits = mapping.commits.slice(-3).map(commit => ({
       sha: commit.sha.slice(0, 12),
-      message: safeExternalText(commit.message, 140),
-      ...(commit.author ? { author: commit.author } : {}),
-      ...(commit.at ? { at: commit.at } : {}),
-      ...(commit.url ? { url: commit.url } : {}),
-      ...(commit.added.length ? { added: commit.added.map(path => safeExternalText(path, 80)) } : {}),
-      ...(commit.modified.length ? { modified: commit.modified.map(path => safeExternalText(path, 80)) } : {}),
-      ...(commit.removed.length ? { removed: commit.removed.map(path => safeExternalText(path, 80)) } : {}),
+      message: safeExternalBytes(commit.message, 80),
+      ...(commit.added.length ? { added: commit.added.slice(0, 4).map(path => safeExternalBytes(path, 60)) } : {}),
+      ...(commit.modified.length ? { modified: commit.modified.slice(0, 4).map(path => safeExternalBytes(path, 60)) } : {}),
+      ...(commit.removed.length ? { removed: commit.removed.slice(0, 4).map(path => safeExternalBytes(path, 60)) } : {}),
     }));
     const lead = commits.map(commit => commit.message).filter(message => message !== '[redacted content]').slice(0, 2).join('; ');
     const branch = mapping.ref.startsWith('refs/heads/') ? mapping.ref.slice('refs/heads/'.length) : mapping.ref;
+    const detail: Record<string, unknown> = {
+      repository: safeExternalBytes(mapping.repository, 100), branch: safeExternalBytes(branch, 60), sha: mapping.sha.slice(0, 12),
+      commits, ...(mapping.before ? { before: mapping.before.slice(0, 12) } : {}),
+      ...(mapping.url ? { url: safeExternalBytes(mapping.url, 300) } : {}),
+      ...(mapping.actor ? { actor: safeExternalBytes(mapping.actor, 60) } : {}),
+    };
+    let droppedCommit = mapping.commits.length > commits.length;
+    while (Buffer.byteLength(JSON.stringify(detail), 'utf8') > EVENT_DETAIL_MAX_BYTES && commits.length > 1) {
+      commits.shift();
+      droppedCommit = true;
+    }
+    if (droppedCommit) detail.truncated = true;
+    while (Buffer.byteLength(JSON.stringify(detail), 'utf8') > EVENT_DETAIL_MAX_BYTES) {
+      const last = commits.at(-1);
+      if (!last) break;
+      const paths = ['added', 'modified', 'removed'] as const;
+      const category = paths.find(key => Array.isArray(last[key]) && last[key]!.length > 0);
+      if (category) {
+        (last[category] as string[]).pop();
+        detail.truncated = true;
+      } else if (last.message) {
+        last.message = safeExternalBytes(last.message, Math.max(0, Buffer.byteLength(last.message, 'utf8') - 32));
+        detail.truncated = true;
+      } else if (commits.length > 0) {
+        commits.pop();
+        detail.truncated = true;
+      } else break;
+    }
     return {
       source: 'github', kind: 'push.commits',
       dedupeKey: `github:push:${mapping.repository}:${mapping.ref}`,
       identity: `github:push:${mapping.repository}:${mapping.ref}`,
       material: mapping.sha,
       summary: summaryLine(`Push to ${oneLine(branch, 80)} on ${mapping.repository}: ${lead || `${commits.length} commit${commits.length === 1 ? '' : 's'}`}${by(mapping.actor)}`),
-      detail: {
-        repository: mapping.repository, branch: oneLine(branch, 80), sha: mapping.sha.slice(0, 12),
-        commits, ...(mapping.before ? { before: mapping.before.slice(0, 12) } : {}),
-        ...(mapping.url ? { url: mapping.url } : {}), ...(mapping.actor ? { actor: mapping.actor } : {}),
-      },
+      detail,
       occurredAt: new Date(mapping.at),
     };
   }

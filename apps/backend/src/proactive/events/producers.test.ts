@@ -4,7 +4,7 @@ import type { ProactiveSource, SourceFact } from '../types.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
 import { createSourceChangePoller, createTimerProducer, detectCostSpike } from './scheduled-producers.js';
-import type { ProactiveEventInput } from './types.js';
+import { EVENT_DETAIL_MAX_BYTES, type ProactiveEventInput } from './types.js';
 import { defaultProactiveSettings } from '../store.js';
 import { formatWake } from '../../pi/brain/wake.js';
 import { renderDecision } from '../../pi/brain/decision-log.js';
@@ -63,6 +63,33 @@ describe('GitHub and alert producers', () => {
       kind: 'pull_request', repository: 'DanAakesen/jarvis', number: 3, branch: 'jarvis/task-3', headSha: 'd'.repeat(40),
       state: 'open', openedAt: NOW.toISOString(), mergedAt: null,
     }, NOW)).toBeUndefined();
+  });
+
+  it('keeps bounded push evidence instead of letting the queue discard the whole detail', () => {
+    const changedPaths = (category: string, commit: number) => Array.from({ length: 4 }, (_, index) =>
+      `${category}/${commit}/${index}/`.padEnd(80, 'x'));
+    const mapping: GithubWebhookMapping = {
+      kind: 'push', repository: 'DanAakesen/jarvis', ref: 'refs/heads/main',
+      sha: 'f'.repeat(40), before: 'e'.repeat(40), at: NOW.toISOString(), actor: 'dan',
+      url: 'https://github.com/DanAakesen/jarvis/compare/before...after',
+      commits: Array.from({ length: 3 }, (_, index) => ({
+        sha: `${index}`.repeat(40), message: `Commit ${index} `.padEnd(80, 'm'),
+        author: 'dan', at: NOW.toISOString(), added: changedPaths('added', index),
+        modified: changedPaths('modified', index), removed: changedPaths('removed', index),
+      })),
+    };
+    const input = githubEvent(mapping, NOW)!;
+    const normalized = normalizeEvent(input);
+    const detail = normalized.detail;
+    expect(Buffer.byteLength(JSON.stringify(detail), 'utf8')).toBeLessThanOrEqual(EVENT_DETAIL_MAX_BYTES);
+    expect(detail).toMatchObject({
+      repository: 'DanAakesen/jarvis', sha: 'ffffffffffff',
+      url: 'https://github.com/DanAakesen/jarvis/compare/before...after',
+    });
+    expect(detail).not.toEqual({ truncated: true });
+    expect(detail.commits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sha: '000000000000', added: expect.arrayContaining([expect.stringContaining('added/0/')]) }),
+    ]));
   });
 
   it('withholds credential-marked issue text, comments and commit messages from events and wake text', () => {

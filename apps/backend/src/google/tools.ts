@@ -351,8 +351,18 @@ function eventTimes(event: Record<string, unknown>, timeZone: string): { start: 
 }
 
 function sameTravelBody(event: Record<string, unknown>, body: Record<string, unknown>): boolean {
+  const sameDateTime = (actualValue: unknown, expectedValue: unknown): boolean => {
+    const actual = object(actualValue);
+    const expected = object(expectedValue);
+    if (typeof actual?.dateTime !== 'string' || typeof expected?.dateTime !== 'string') return false;
+    const actualInstant = new Date(actual.dateTime).getTime();
+    const expectedInstant = new Date(expected.dateTime).getTime();
+    if (!Number.isFinite(actualInstant) || actualInstant !== expectedInstant) return false;
+    // The instant may use a different RFC3339 offset, while an explicitly requested IANA zone still matters.
+    return actual.timeZone === expected.timeZone;
+  };
   return event.summary === body.summary &&
-    isDeepStrictEqual(event.start, body.start) && isDeepStrictEqual(event.end, body.end) &&
+    sameDateTime(event.start, body.start) && sameDateTime(event.end, body.end) &&
     (body.description === undefined || event.description === body.description) &&
     (body.location === undefined || event.location === body.location);
 }

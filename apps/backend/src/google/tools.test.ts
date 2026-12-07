@@ -26,6 +26,7 @@ function scriptedGoogle(options: {
   events?: Json[];
   calendarPage?: (query: URLSearchParams) => Json;
   fail?: (call: Call, nth: number) => GoogleApiError | undefined;
+  normalizeCalendarWrite?: (event: Json) => Json;
 } = {}) {
   const events = options.events ?? [];
   const calls: Call[] = [];
@@ -36,7 +37,7 @@ function scriptedGoogle(options: {
       const failure = options.fail?.(call, calls.filter((other) => other.method === method && other.path === call.path).length);
       if (failure) throw failure;
       if (method === 'POST' && call.path === '/calendars/primary/events' && call.body && typeof call.body === 'object') {
-        const inserted = { ...(call.body as Json), etag: '"written-v1"' } as Json;
+        const inserted = { ...(options.normalizeCalendarWrite?.(call.body as Json) ?? call.body as Json), etag: '"written-v1"' } as Json;
         if (typeof inserted.id === 'string') events.push(inserted);
         return inserted;
       }
@@ -250,6 +251,27 @@ describe('repeating a write', () => {
 });
 
 describe('travel calendar buffers', () => {
+  it('verifies a saved event when Google returns the same instant with a different RFC3339 offset', async () => {
+    const normalizeOffset = (value: unknown) => {
+      const time = value as Json;
+      const instant = Date.parse(String(time.dateTime));
+      return { ...time, dateTime: `${new Date(instant + 60 * 60_000).toISOString().replace('.000Z', '')}+01:00` };
+    };
+    const { call, events } = tools({ normalizeCalendarWrite: saved => ({
+      ...saved,
+      start: normalizeOffset(saved.start) as Json,
+      end: normalizeOffset(saved.end) as Json,
+    }) });
+    const args = {
+      legKey: 'same-instant-offset-readback', summary: 'Travel from the office',
+      startDateTime: '2026-11-23T10:42:00.000Z', endDateTime: '2026-11-23T11:00:00.000Z',
+    };
+    expect(await call('calendar_add_travel_buffer', args)).toMatchObject({
+      outcome: 'ok', result: { status: 'completed', start: args.startDateTime, end: args.endDateTime },
+    });
+    expect(events[0]?.start).toMatchObject({ dateTime: '2026-11-23T11:42:00+01:00', timeZone: 'Europe/Copenhagen' });
+  });
+
   it('uses the PI-selected interval and one stable event for the same A-to-B pair from either side', async () => {
     const first = event('appointment-a', 'Client review', '10:00', '11:00', { etag: '"a-v1"', location: 'Office A' });
     const second = event('appointment-b', 'Dentist', '12:00', '13:00', { etag: '"b-v1"', location: 'Clinic B' });
