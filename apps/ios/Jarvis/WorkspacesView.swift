@@ -12,6 +12,7 @@ struct WorkspacesView: View {
     @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
+    @ScaledMetric(relativeTo: .body) private var iconFrameSize: CGFloat = JarvisSwiftUITheme.baseline.size.icon
     @State private var loadState: LoadState = .loading
     @State private var signInRequired = false
     @State private var items: [SavedWorkspaceItem] = []
@@ -272,7 +273,7 @@ struct WorkspacesView: View {
                     Image(systemName: symbol(for: item.kind))
                         .jarvisThemeFont(points: JarvisSwiftUITheme.baseline.size.icon)
                         .foregroundStyle(JarvisTextTone.secondary.style)
-                        .frame(width: JarvisSwiftUITheme.baseline.size.icon, height: JarvisSwiftUITheme.baseline.size.icon)
+                        .frame(width: iconFrameSize, height: iconFrameSize)
                         .accessibilityHidden(true)
                     JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {

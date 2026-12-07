@@ -98,6 +98,7 @@ private struct JarvisSettingsGroup: Identifiable {
 struct JarvisSettingsArea: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
+    @ScaledMetric(relativeTo: .body) private var iconFrameSize: CGFloat = JarvisSettingsMetrics.iconSize
     @AppStorage(JarvisOpening.enabledKey) private var openingEnabled = true
     @AppStorage(JarvisNeuralEffects.motionEnabledKey) private var backgroundMotion = true
 
@@ -503,7 +504,7 @@ struct JarvisSettingsArea: View {
             Image(systemName: symbol(for: row.id))
                 .jarvisThemeFont(points: JarvisSettingsMetrics.iconSize)
                 .foregroundStyle(row.id.hasPrefix("signOut") ? Color.red : JarvisPalette.shared.primaryColor)
-                .frame(width: JarvisSettingsMetrics.iconSize)
+                .frame(width: iconFrameSize)
                 .accessibilityHidden(true)
             layout {
                 Text(copy(row.title))
