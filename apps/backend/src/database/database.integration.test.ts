@@ -204,6 +204,18 @@ describe('real SQL Server migration contract', () => {
       const saved = await transaction.request().query<{ value: string }>(`SELECT value FROM dbo.settings
         WHERE scope=N'global' AND [key]=N'profile.about_me';`);
       expect(JSON.parse(saved.recordset[0]!.value)).toBe(guidance);
+
+      await applyFile('0129_retire_proactive_guidance.sql');
+      const readColumn = () => transaction.request().query("SELECT COL_LENGTH('dbo.proactive_settings','guidance') AS bytes");
+      expect((await readColumn()).recordset[0]?.bytes).toBeNull();
+      await transaction.request().input('edited', sql.NVarChar(sql.MAX), JSON.stringify(aboutMe))
+        .query("UPDATE dbo.settings SET value=@edited WHERE scope=N'global' AND [key]=N'profile.about_me';");
+      await applyFile('down/0129_retire_proactive_guidance.sql');
+      expect((await readColumn()).recordset[0]?.bytes).toBe(2000);
+      const restored = await transaction.request().query(`SELECT guidance FROM dbo.proactive_settings;
+        SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'profile.about_me';`);
+      expect(restored.recordsets[0]).toEqual([{ guidance }]);
+      expect(restored.recordsets[1]).toEqual([{ value: JSON.stringify(aboutMe) }]);
     } finally {
       await transaction.rollback();
     }
