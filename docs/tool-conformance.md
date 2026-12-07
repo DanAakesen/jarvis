@@ -226,8 +226,8 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `vault_read` | notes | chat and voice | unclassified | ok | "read my garden plan note" (en, #1) | ok | 34 |  |
 | `vault_search` | notes | chat and voice | unclassified | ok | "what tasks are due today" (en, #2) | ok (5 calls) | 87 |  |
 | `vault_task_complete` | notes | chat and voice | action | ok | "mark the milk task as done" (en, #1) | ok (2 calls) | 90 |  |
-| `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (3 calls) | 201 |  |
-| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #2) | ok (2 calls) | 220 |  |
+| `vault_task_create` | notes | chat and voice | action | ok | "add a task to buy milk" (en, #1) | ok (2 calls) | 252 |  |
+| `vault_task_edit` | notes | chat and voice | action | ok | "move the milk task to Friday" (en, #2) | ok (2 calls) | 271 |  |
 | `vault_write` | notes | chat and voice | action | ok | "save a note about the garden plan" (en, #1) | ok (5 calls, 1 typed refusals or failures proven) | 110 |  |
 | `watch_create` | pi | chat and voice | action | ok | "keep me updated on the deploy of main" (en, #1) | ok (2 calls) | 123 |  |
 | `watch_for` | pc | chat and voice | action | ok | "watch my camera and tell me when a package arrives" (en, #1) | ok (3 calls) | 59 |  |
