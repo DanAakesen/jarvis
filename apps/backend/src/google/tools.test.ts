@@ -186,6 +186,23 @@ describe('repeating a write', () => {
     });
   });
 
+  it('converts an all-day event when a wake explicitly requests timed midnight boundaries', async () => {
+    const allDay = {
+      id: 'all-day-midnight', summary: 'Conference', start: { date: '2026-12-07' }, end: { date: '2026-12-08' }, etag: '"all-day-v1"',
+    };
+    const { call, calls } = tools({ events: [allDay] });
+    expect(await call('calendar_update_event', {
+      eventId: 'all-day-midnight', startDateTime: '2026-12-07T00:00:00+01:00', endDateTime: '2026-12-08T00:00:00+01:00',
+    }, null, '00000000-0000-4000-8000-000000000704')).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    expect(calls.find(item => item.method === 'PATCH')).toMatchObject({
+      path: '/calendars/primary/events/all-day-midnight', sendUpdates: 'none', ifMatch: '"all-day-v1"',
+      body: {
+        start: { dateTime: '2026-12-06T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+        end: { dateTime: '2026-12-07T23:00:00.000Z', timeZone: 'Europe/Copenhagen' },
+      },
+    });
+  });
+
   it('keeps explicitly supplied guests on a wake-created event without sending Google updates', async () => {
     const { call, calls } = tools();
     expect(await call('calendar_create_event', {

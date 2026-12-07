@@ -1195,7 +1195,7 @@ export function createGoogleModule(
           if (recurrence !== undefined) patch.recurrence = recurrence;
           const currentTimes = eventTimes(event, timeZone);
           const requestedTimesMatch = start && end
-            ? Boolean(currentTimes && currentTimes.start.getTime() === start.getTime() && currentTimes.end.getTime() === end.getTime())
+            ? Boolean(timedEvent && currentTimes && currentTimes.start.getTime() === start.getTime() && currentTimes.end.getTime() === end.getTime())
             : true;
           const requestedRecurrenceMatch = recurrence === undefined
             ? true
