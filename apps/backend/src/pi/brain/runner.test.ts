@@ -283,6 +283,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await morning.ready;
     const seven = await morning.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: morning.now() });
     await morning.brain.runScheduled(seven!, signal());
+    expect(morning.gateway.wakes[0]!.body).toContain(defaultBrainInstructions);
     expect(morning.pushes).toHaveLength(1);
     expect(await morning.proactive.runs.latest()).toMatchObject({ status: 'done', reason: 'background_outreach:sent' });
     expect(await morning.brain.lastOutreach()).toEqual({ at: morning.now(), outcome: 'sent' });
@@ -396,6 +397,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[0]!.body).toContain('Response length=concise');
     expect(t.gateway.wakes[0]!.body).toContain('Check today’s conflicts first.');
     expect(t.gateway.wakes[0]!.body).toContain('send exactly one short, personal update during the 07:00 Copenhagen sweep');
+    expect(t.gateway.wakes[0]!.body).not.toContain(defaultBrainInstructions);
     expect(t.gateway.wakes[0]!.body).toContain('Check times, recorded addresses and tight gaps between appointments');
     expect(t.gateway.wakes[0]!.body).toContain('without asking permission to do the check or promising to do it later');
     expect(t.gateway.wakes[0]!.body).toContain('Write a short notification title that fits what you actually found');
