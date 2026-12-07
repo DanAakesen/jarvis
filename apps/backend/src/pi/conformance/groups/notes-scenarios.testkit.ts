@@ -1,5 +1,6 @@
 import { expect } from 'vitest';
 import type { Scenario } from '../types.testkit.js';
+import { parseTodosWithContext } from '../../../proactive/todo-file.js';
 import { hours, live, taskIdentity } from './notes-cases.testkit.js';
 import { calendarDay, nextWeekday, personalTasks, type NotesFixtures } from './notes-fixtures.testkit.js';
 
@@ -14,6 +15,14 @@ const gardenNote = 'Personal/Garden plan.md';
  */
 export function buildNotesScenarios(fixtures: NotesFixtures): readonly Scenario[] {
   const { vault } = fixtures;
+  const initialIntentionText = 'Arrange a padel game';
+  const extendedIntentionText = 'Arrange a padel game and book a court';
+  let createdIntentionId: string | undefined;
+  const openPadelTask = () => {
+    const todos = parseTodosWithContext(vault.files.get(personalTasks) ?? '', personalTasks);
+    const todo = [...todos].reverse().find((candidate) => candidate.text === extendedIntentionText && !candidate.done);
+    return todo ? { path: personalTasks, line: todo.line, text: todo.text, version: todo.version } : taskIdentity(fixtures, personalTasks, extendedIntentionText);
+  };
   const read = (path: string) => vault.files.get(path) ?? '';
   return [
     {
@@ -65,6 +74,51 @@ export function buildNotesScenarios(fixtures: NotesFixtures): readonly Scenario[
       id: 'tasks',
       title: 'Tasks: create, complete, edit, what is due today and a reminder',
       steps: [
+        {
+          say: { en: 'we should arrange a padel game sometime', da: 'vi burde arrangere en padelkamp en dag' },
+          tool: 'vault_task_create',
+          call: {
+            label: 'saves an undated actionable intention as an ordinary task',
+            arguments: { text: initialIntentionText },
+            check: (result) => {
+              const saved = record(result);
+              expect(saved).toMatchObject({ text: initialIntentionText, path: personalTasks, dueDate: null });
+              createdIntentionId = String(saved.id);
+              expect(createdIntentionId).not.toBe('');
+            },
+          },
+        },
+        {
+          say: { en: 'update that task to include booking a court', da: 'opdater den opgave med at booke en bane' },
+          tool: 'vault_task_edit',
+          call: {
+            label: 'extends the task instead of creating a duplicate',
+            arguments: live(() => ({ ...taskIdentity(fixtures, personalTasks, initialIntentionText), newText: extendedIntentionText })),
+            check: (result) => {
+              const updated = record(result);
+              expect(updated).toMatchObject({ text: extendedIntentionText, dueDate: null });
+              expect(String(updated.id)).not.toBe('');
+              expect(updated.id).toBe(createdIntentionId);
+              const openMatches = parseTodosWithContext(vault.files.get(personalTasks) ?? '', personalTasks)
+                .filter((todo) => todo.text === extendedIntentionText && !todo.done);
+              expect(openMatches).toHaveLength(1);
+            },
+          },
+        },
+        {
+          say: { en: 'mark that padel arrangement task complete', da: 'markér padelopgaven som færdig' },
+          tool: 'vault_task_complete',
+          call: {
+            label: 'completes the same ordinary task by its identity',
+            arguments: live(() => ({ ...openPadelTask(), done: true })),
+            check: (result) => {
+              const completed = record(result);
+              expect(completed).toMatchObject({ text: extendedIntentionText, done: true });
+              expect(String(completed.id)).not.toBe('');
+              expect(completed.id).toBe(createdIntentionId);
+            },
+          },
+        },
         {
           say: { en: 'add a task to buy milk tomorrow', da: 'tilføj en opgave om at købe mælk i morgen' },
           tool: 'vault_task_create',

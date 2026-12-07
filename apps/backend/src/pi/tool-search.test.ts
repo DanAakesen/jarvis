@@ -27,6 +27,8 @@ describe('tool search wording', () => {
     ['read my email', 'mail_search'],
     ['mine opgaver', 'vault_task_create'],
     ['show my tasks', 'vault_task_create'],
+    ['I need to book a cabin sometime', 'vault_task_create'],
+    ['jeg burde ordne en gave til min søster', 'vault_task_create'],
     ['mine noter om haven', 'vault_search'],
     ['sundhed i dag', 'health_query'],
     ['open pull request', 'gh_list_pull_requests'],
@@ -70,6 +72,12 @@ describe('tool search wording', () => {
     expect(top('hvad er det')).toEqual([]);
     expect(top('what is it')).toEqual([]);
     expect(top('12')).toEqual([]);
+  });
+
+  it('does not turn a casual remark into an Inbox capture or task', () => {
+    const matches = top('that was a nice padel game yesterday');
+    expect(matches).not.toContain('vault_task_create');
+    expect(matches).not.toContain('inbox_capture');
   });
 
   it('ranks a tool named exactly in the query first', () => {
