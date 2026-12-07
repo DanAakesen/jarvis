@@ -195,6 +195,40 @@ describe('natural-language Vault export intent', () => {
     expect(vault.files.get('Personal/Groceries.md')).toBe('# Groceries\n- Bread\n- Milk');
   });
 
+  it('keeps section context in otherwise identical note edit proposals', async () => {
+    const ownerText = 'Change the amount under Personal to 300 and the amount under Work to 300.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      const expectedSection = model.mock.calls.length === 1 ? 'Personal' : 'Work';
+      expect(prompt.user).toContain(`"beforeSectionPath":["Budgets","${expectedSection}"]`);
+      expect(prompt.user).toContain(`"afterSectionPath":["Budgets","${expectedSection}"]`);
+      expect(prompt.user).toContain('"removed":"Amount: 200');
+      expect(prompt.user).toContain('"added":"Amount: 300');
+      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+    });
+    const { call, vault } = await fixture(files => files.seed(
+      'Personal/Budgets.md', '# Budgets\n\n## Personal\n\nAmount: 200\n\n## Work\n\nAmount: 200\n',
+    ), undefined, ownerText);
+    const ownerRequest = requestForOwnerText(ownerText, model);
+    const personalVersion = await vault.read('Personal/Budgets.md', signal);
+
+    await call('vault_write', {
+      path: 'Personal/Budgets.md',
+      content: '# Budgets\n\n## Personal\n\nAmount: 300\n\n## Work\n\nAmount: 200\n',
+      expectedSha: personalVersion!.sha, reason: 'edit Personal budget', automaticCapture: false,
+    }, ownerRequest);
+    const workVersion = await vault.read('Personal/Budgets.md', signal);
+
+    await call('vault_write', {
+      path: 'Personal/Budgets.md',
+      content: '# Budgets\n\n## Personal\n\nAmount: 300\n\n## Work\n\nAmount: 300\n',
+      expectedSha: workVersion!.sha, reason: 'edit Work budget', automaticCapture: false,
+    }, ownerRequest);
+
+    expect(model).toHaveBeenCalledTimes(2);
+    expect(vault.files.get('Personal/Budgets.md')).toContain('## Personal\n\nAmount: 300');
+    expect(vault.files.get('Personal/Budgets.md')).toContain('## Work\n\nAmount: 300');
+  });
+
   it('refuses a proposal over the verification limit without truncating it', async () => {
     const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 0.99 }));
     const { call, write } = await fixture(undefined, undefined, 'Please save my long note in the Vault.');

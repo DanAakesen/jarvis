@@ -297,7 +297,12 @@ function hasControlCharacters(value: string): boolean {
   });
 }
 
-function markdownChange(before: string, after: string): { readonly removed: string; readonly added: string } {
+function markdownChange(before: string, after: string): {
+  readonly removed: string;
+  readonly added: string;
+  readonly beforeSectionPath: readonly string[];
+  readonly afterSectionPath: readonly string[];
+} {
   const lines = (text: string) => text.match(/[^\n]*(?:\n|$)/gu)?.filter((line) => line.length > 0) ?? [];
   const oldLines = lines(before);
   const newLines = lines(after);
@@ -306,9 +311,22 @@ function markdownChange(before: string, after: string): { readonly removed: stri
   let suffix = 0;
   while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix &&
     oldLines[oldLines.length - suffix - 1] === newLines[newLines.length - suffix - 1]) suffix += 1;
+  const sectionPath = (source: readonly string[], beforeLine: number): readonly string[] => {
+    const headings: { readonly level: number; readonly title: string }[] = [];
+    for (const line of source.slice(0, beforeLine)) {
+      const match = /^(#{1,6})\s+(.+?)\s*#*\s*$/u.exec(line.trim());
+      if (!match) continue;
+      const level = match[1]!.length;
+      while (headings.length > 0 && headings.at(-1)!.level >= level) headings.pop();
+      headings.push({ level, title: match[2]!.trim() });
+    }
+    return headings.map(({ title }) => title);
+  };
   return {
     removed: oldLines.slice(prefix, oldLines.length - suffix).join(''),
     added: newLines.slice(prefix, newLines.length - suffix).join(''),
+    beforeSectionPath: sectionPath(oldLines, prefix),
+    afterSectionPath: sectionPath(newLines, prefix),
   };
 }
 
@@ -2146,9 +2164,7 @@ export function createVaultModule(options: {
             ? content
             : `${current?.content ?? ''}${current?.content && !current.content.endsWith('\n') ? '\n' : ''}${content}`;
           const next = current ? draft : withoutRepeatedNoteHeading(draft);
-          const changes = value.content !== undefined && current
-            ? markdownChange(current.content, next)
-            : { removed: '', added: current ? draft.slice(current.content.length) : next };
+          const changes = markdownChange(current?.content ?? '', next);
           const proposal = JSON.stringify({
             destinationPath: path,
             operation: value.content !== undefined
