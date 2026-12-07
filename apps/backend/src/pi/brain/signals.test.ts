@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
+import { createInboxStore } from '../../inbox/store.js';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
@@ -70,7 +72,7 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   const app = buildApp(config, undefined, {
     modules: [coreModule, {
       id: 'pi',
-      tools: createBrainTools({ registry, comms, proactive, situation, area: createPiArea({ vault }), now: () => NOW }),
+      tools: createBrainTools({ registry, comms, proactive, situation, deliverXFinding: createXFindingDelivery(createInboxStore({ vault })), area: createPiArea({ vault }), now: () => NOW }),
       registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges: [] }),
     }],
     auth: async () => { throw new Error('rejected'); },
@@ -194,6 +196,38 @@ describe('a wake about each new signal can tell Dan through the real message_dan
     await t.tick();
     expect(t.gateway.wakes).toHaveLength(1);
     expect(t.pushes).toHaveLength(delivery === 'inbox_only' ? 0 : 1);
+  });
+
+  it('creates no Inbox item or push when an ordinary watched post has no useful finding', async () => {
+    const t = setup(async () => {});
+    await t.proactive.settings.patch({ sources: { x: true } });
+    await t.offer({ source: 'x', kind: 'watch.matched', dedupeKey: 'post:101', summary: 'Watch match',
+      detail: { postId: '101', delivery: 'push' }, occurredAt: NOW });
+    expect(await t.tick()).toMatchObject({ outcome: 'done' });
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toEqual([]);
+    expect(t.pushes).toEqual([]);
+  });
+
+  it.each(['push', 'inbox'])('delivers the finding and source link under the %s policy', async delivery => {
+    const t = setup(async (wake, tell) => {
+      const id = printedEvent(wake.body, 'watch.matched').id;
+      expect((await tell({ category: 'news', suggestionScope: 'personal', text: 'Your desktop handoff test can proceed.',
+        title: 'Desktop handoffs available', evidenceSources: ['x'], eventIds: [id] })).outcome).toBe('ok');
+    });
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const post = { source: 'x', kind: 'watch.matched', dedupeKey: 'post:100', summary: 'Watch match',
+      detail: { postId: '100', delivery }, occurredAt: NOW };
+    await t.offer(post);
+    expect(await t.tick()).toMatchObject({ outcome: 'done' });
+    const cards = [...t.vault.files].filter(([path]) => path.startsWith('Inbox/'));
+    expect(cards).toHaveLength(1);
+    expect(cards[0]![1]).toContain('Your desktop handoff test can proceed.');
+    expect(cards[0]![1]).toContain('https://x.com/i/web/status/100');
+    await t.offer(post);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect(t.pushes).toHaveLength(delivery === 'push' ? 1 : 0);
   });
 
   it('joins a changed venue, calendar and location into one evidenced chat delivery and ignores replay', async () => {

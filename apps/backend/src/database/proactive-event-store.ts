@@ -215,6 +215,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
   const availableClause = `processed_at IS NULL AND (retry_at IS NULL OR retry_at <= @now)
     AND (claimed_until IS NULL OR claimed_until <= @now)`;
   const dueClause = `${availableClause} AND (not_before_at IS NULL OR not_before_at <= @now)`;
+  const dueForReview = (digestBefore?: Date) => digestBefore
+        ? `${availableClause} AND (not_before_at IS NULL OR not_before_at <= @digestBefore)
+          AND JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, '$.digest') = N'true'`
+        : dueClause;
   return {
     supportsSituationOutbox: true,
     async reconcileSituationOutbox(at, signal) {
@@ -524,11 +528,18 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset[0] ? date(recordset[0].due_at) : null;
     },
 
+    async peekDue(now, limit, digestBefore) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
+        .input('limit', sql.Int, limit).input('digestBefore', sql.DateTime2, digestBefore ?? null)
+        .query<EventRow>(`SELECT TOP (@limit) id, source, kind, dedupe_key, summary, detail_json, occurred_at,
+          received_at, attempts, identity_key, material_hash, not_before_at FROM dbo.proactive_events
+          WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ORDER BY received_at, id;`);
+      return recordset.map(mapRow);
+    },
+
     async claim(now, limit, leaseMs, digestBefore) {
-      const eligible = digestBefore
-        ? `${availableClause} AND (not_before_at IS NULL OR not_before_at <= @digestBefore)
-          AND JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, '$.digest') = N'true'`
-        : dueClause;
+      const eligible = dueForReview(digestBefore);
       const { recordset } = await pool.request()
         .input('owner', sql.UniqueIdentifier, owner)
         .input('now', sql.DateTime2, now)
@@ -561,13 +572,14 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }
     },
 
-    async retryLater(ids, retryAt) {
+    async retryLater(ids, retryAt, reason) {
       for (const id of ids) {
         await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
-          .input('retryAt', sql.DateTime2, retryAt)
-          .query(`UPDATE dbo.proactive_events SET claimed_until = NULL, retry_at = @retryAt
+          .input('retryAt', sql.DateTime2, retryAt).input('deferred', sql.Bit, reason === 'deferred')
+          .query(`UPDATE dbo.proactive_events SET attempts = CASE WHEN @deferred=1 AND claimed_until IS NOT NULL AND attempts>0 THEN attempts-1 ELSE attempts END,
+            claimed_until = NULL, retry_at = @retryAt
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
       }
     },

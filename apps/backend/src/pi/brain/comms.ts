@@ -73,7 +73,8 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (shouldRedact(text)) throw new BrainCommsRefusal('Secrets and credentials are never sent. Nothing was sent.');
     // Owner subscriptions have stable event IDs. A replay or updated wording must reuse the receipt.
     const subscription = /^(?:azure-cost:\d{4}-\d{2}-\d{2}|tibo-reset:[1-9]\d{0,19})$/u.test(run.runId);
-    const textHash = hash(subscription ? run.runId : text);
+    const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
+    const textHash = hash(subscription || watchFinding ? run.runId : text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',

@@ -134,16 +134,41 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await t.queue.lastDigest()).toBeNull();
   });
 
-  it.each([true, false])('revisits saved X posts on a P0 change according to the X source switch (%s)', async x => {
-    const inbox = vi.fn(async (_signal: AbortSignal, includeWatchedPosts: boolean) =>
-      includeWatchedPosts ? ['Archived post on desktop handoffs'] : []);
-    const t = setup({ start: '2026-11-16T08:30:00Z', readLooseEnds: inbox });
-    await t.proactive.settings.patch({ sources: { x } });
+  it('prepares local context before a budget hold and uses fresh context on the next admitted batch', async () => {
+    const ownerContext = vi.fn().mockResolvedValueOnce('Previous profile').mockResolvedValue('Current profile');
+    const remote = vi.fn(async () => ['Live source facts']);
+    const t = setup({ budgetDkk: 0, readOwnerContext: ownerContext, readWakeSources: remote });
+    const meeting = { source: 'calendar', kind: 'event.updated', dedupeKey: 'calendar:meeting',
+      identity: 'calendar:meeting', occurredAt: t.now() };
+    await t.enqueue({ ...meeting, material: 'first', summary: 'Meeting in Hall A' });
+    await t.enqueue({ ...event(1, 'github', t.now().toISOString()), summary: 'Review the still-open pull request' });
+    expect((await t.tick()).outcome).toBe('budget_exhausted');
+    expect(ownerContext).toHaveBeenCalledOnce();
+    expect(remote).not.toHaveBeenCalled();
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(await t.queue.peekDue(t.now(), 2)).toMatchObject([{ attempts: 0 }, { attempts: 0 }]);
+    t.advance(48 * 60 * 60_000);
+    await t.proactive.settings.patch({ monthlyBudgetDkk: 100 });
+    await t.enqueue({ ...meeting, occurredAt: t.now(), material: 'revised', summary: 'Meeting moved to Hall B' });
+    await t.enqueue(event(2, 'mail', t.now().toISOString()));
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 3 });
+    expect(ownerContext).toHaveBeenCalledTimes(2);
+    expect(t.gateway.wakes[0]!.body).toContain('Current profile');
+    expect(t.gateway.wakes[0]!.body).not.toContain('Previous profile');
+    expect(t.gateway.wakes[0]!.body).toContain('Meeting moved to Hall B');
+    expect(t.gateway.wakes[0]!.body).toContain('Review the still-open pull request');
+    expect(t.gateway.wakes[0]!.body).not.toContain('Meeting in Hall A');
+    expect(remote).toHaveBeenCalledOnce();
+  });
+
+  it('a change of priorities uses the regular background routine', async () => {
+    const t = setup({ start: '2026-11-16T08:30:00Z' });
+    await t.proactive.settings.patch({ brainInstructions: 'Use my own review routine.' });
     await t.enqueue({ source: 'notes', kind: 'vault.priority_changed', dedupeKey: 'p0:42',
       summary: 'Added mobile handoffs to priorities', occurredAt: t.now() });
     expect(await t.tick()).toMatchObject({ outcome: 'done' });
-    expect(inbox).toHaveBeenCalledWith(expect.any(AbortSignal), x);
-    expect(t.gateway.wakes[0]?.body.includes('Archived post on desktop handoffs')).toBe(x);
+    expect(t.gateway.wakes[0]?.body).toContain('Use my own review routine.');
+    expect(t.gateway.wakes[0]?.body).not.toMatch(/archived posts|previously saved watched posts/i);
   });
 
   it('coalesces explicitly digest-marked changes and defers overflow to the next window', async () => {

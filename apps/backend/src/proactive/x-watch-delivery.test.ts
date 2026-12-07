@@ -1,64 +1,52 @@
 import { expect, it, vi } from 'vitest';
-import { createXDeliveryWorker, createXWatchDelivery, type XPostDeliveryStore } from './x-watch-delivery.js';
+import { createXDeliveryWorker, createXFindingDelivery, createXWatchDelivery, type XPostDeliveryStore } from './x-watch-delivery.js';
 import { createInboxStore } from '../inbox/store.js';
-import { memoryConversations } from '../pi/brain/brain.testkit.js';
+import { memoryConversations, memoryVault } from '../pi/brain/brain.testkit.js';
 import { createBrainComms } from '../pi/brain/comms.js';
 import type { InboxVault } from '../inbox/store.js';
-import { VaultWriteConflictError, type VaultFile } from '../vault/github-client.js';
+import { type VaultFile } from '../vault/github-client.js';
 import { blobSha } from '../inbox/note.js';
+import type { XWatch } from '@jarvis/contracts';
 
-it('archives an Inbox-only post once and uses one Inbox item and one push for replayed push delivery', async () => {
-  const records = new Map<string, VaultFile>();
-  const vault: InboxVault = {
-    tree: async () => [...records.values()].map(({ path, sha }) => ({ path, sha })),
-    read: async path => records.get(path) ?? null,
-    write: vi.fn(async (path, content) => {
-      if (records.has(path)) throw new VaultWriteConflictError();
-      const sha = blobSha(content);
-      records.set(path, { path, content, sha });
-      return sha;
-    }),
-    move: vi.fn(),
-  };
-  const inbox = createInboxStore({ vault });
-  const conversations = memoryConversations();
-  const push = vi.fn();
-  const chat = createBrainComms({ conversations: conversations.store, ownerObjectId: 'o', push, announce: vi.fn(), now: () => new Date() });
-  const enqueue = vi.fn(async () => {});
-  const service = createXWatchDelivery(inbox, undefined, async (id, text, signal, title) => {
-    await chat.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
-  }, { enqueue });
-  const notice = { id: '12345', title: 'Post from @example', text: 'A qualifying X announcement.', createdAt: '2026-12-03T07:00:00Z', push: false, reset: false, watchIds: ['person', 'topic'] };
+it('honours the current watch on delayed delivery and preserves the original finding on replay', async () => {
+  const vault = memoryVault();
+  const watch: XWatch = { id: 'updates', handle: 'example', interest: 'Model launches', delivery: 'inbox', enabled: true };
+  const deliver = createXFindingDelivery(createInboxStore({ vault }), undefined, async () => ({ watches: [watch] }));
+  const at = '2026-12-03T07:00:00Z';
+  const evidence = [{ source: 'x', ref: 'event-1', identity: 'updates', label: 'Watch', observedAt: at, verifiedAt: at,
+    xWatchIds: ['updates'], xDelivery: 'push' as const, xPostId: '123' }];
   const signal = new AbortController().signal;
-  await service(notice, signal);
-  await service(notice, signal);
-  expect(records.size).toBe(1);
-  expect(push).not.toHaveBeenCalled();
-  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: 'watch.matched', detail: expect.objectContaining({
-    delivery: 'inbox_only', watchIds: ['person', 'topic'], path: 'Inbox/2026-12-03 X post 12345.md',
-  }) }));
-  const pushNotice = { ...notice, id: '12346', push: true,
-    sourceText: 'The release supports desktop. '.repeat(60) + 'Mobile handoffs ship later.' };
-  enqueue.mockRejectedValueOnce(new Error('review queue offline'));
-  await expect(service(pushNotice, signal)).rejects.toThrow('review queue offline');
-  await service(pushNotice, signal);
-  expect(records.size).toBe(2);
-  expect([...records.keys()]).toContain('Inbox/2026-12-03 X post 12346.md');
-  expect(push).toHaveBeenCalledOnce();
-  expect(records.get('Inbox/2026-12-03 X post 12346.md')?.content).toContain('Watch delivery: Inbox and notification.');
-  expect(records.get('Inbox/2026-12-03 X post 12346.md')?.content).toContain('Mobile handoffs ship later.');
-  expect(conversations.addMessageInputs.at(-1)?.replyNotification?.evidence).toMatchObject({
-    notificationTitle: 'Post from @example',
+  expect(await deliver(evidence, 'Announcement', 'A new model is available.', signal)).toMatchObject({ inboxOnly: true });
+  expect(await deliver(evidence, 'Changed wording', 'A second summary.', signal)).toMatchObject({
+    title: 'Announcement', text: 'A new model is available.\n\nhttps://x.com/i/web/status/123',
   });
-  for (let i = 3; i <= 9; i++) await service({ ...notice, id: String(12344 + i) }, signal);
-  expect(records.size).toBe(9);
-  expect([...records.values()].every(row => row.content.startsWith('# Post from @example\n'))).toBe(true);
-  await service({ ...notice, id: '12353' }, signal);
-  expect(records.size).toBe(9);
+  watch.enabled = false;
+  await expect(deliver(evidence, 'Title', 'Finding', signal)).rejects.toThrow('active watch');
+  expect(vault.files.size).toBe(1);
+});
+
+it('queues only the metadata of an ordinary match and never bookmarks it or sends a raw alert', async () => {
+  const create = vi.fn();
+  const push = vi.fn();
+  const enqueue = vi.fn(async () => {});
+  const service = createXWatchDelivery({ create }, undefined, push, { enqueue });
+  const notice = { id: '12345', title: 'Post from @example', createdAt: '2026-12-03T07:00:00Z',
+    push: false, reset: false, watchIds: ['person', 'topic'],
+    text: 'Old payload with copied words', sourceText: 'Legacy full text that must never escape' };
+  const signal = AbortSignal.timeout(1_000);
+  await service(notice, signal);
+  await service({ ...notice, push: true }, signal);
+  expect(create).not.toHaveBeenCalled();
+  expect(push).not.toHaveBeenCalled();
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: 'watch.matched', detail: {
+    postId: '12345', url: 'https://x.com/i/web/status/12345', watchIds: ['person', 'topic'], delivery: 'inbox',
+  } }));
+  expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ detail: expect.objectContaining({ delivery: 'push' }) }));
+  expect(JSON.stringify(enqueue.mock.calls)).not.toMatch(/copied words|Legacy full text/);
 });
 
 it('resumes received posts after restart, only pushing after Inbox succeeds and reusing the chat receipt after a lost acknowledgement', async () => {
-  const post = { day: '2026-12-03', waitMs: 0, notice: { id: '456', title: 'X update', text: 'A launch', createdAt: '2026-12-03T07:00:00Z', push: true } };
+  const post = { day: '2026-12-03', waitMs: 0, notice: { id: '456', title: 'X update', reset: true, text: 'An old quoted post must disappear', createdAt: '2026-12-03T07:00:00Z', push: true } };
   let pending = true;
   let acknowledgements = 0;
   const store: XPostDeliveryStore = {
@@ -108,5 +96,7 @@ it('resumes received posts after restart, only pushing after Inbox succeeds and 
     await vi.waitFor(() => expect(pending).toBe(false));
     expect(push).toHaveBeenCalledOnce();
     expect(vaultFiles.size).toBe(1);
+    expect([...vaultFiles.values()][0]!.content).not.toContain('An old quoted post');
+    expect(conversations.messages.at(-1)?.text).not.toContain('An old quoted post');
   } finally { await third.stop(); }
 });

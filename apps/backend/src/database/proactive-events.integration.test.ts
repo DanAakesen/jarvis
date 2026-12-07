@@ -94,6 +94,19 @@ const event = (key: string, extra: Record<string, unknown> = {}) => ({
 describe('proactive event queue on SQL Server', () => {
   const queue = createProactiveEventStore(pool, owner);
 
+  it('can read pending context before admission and defers a held turn without spending a retry', async () => {
+    const isolated = createProactiveEventStore(pool, randomUUID());
+    const { id } = await isolated.enqueue(event('deferred-change'), now);
+    expect(await isolated.peekDue(now, 1)).toMatchObject([{ id, attempts: 0 }]);
+    expect(await isolated.claim(now, 1, 60_000)).toMatchObject([{ id, attempts: 1 }]);
+    expect(await isolated.peekDue(now, 1)).toEqual([]);
+    const later = new Date(now.getTime() + 2 * 86_400_000);
+    await isolated.retryLater([id], later, 'deferred');
+    expect(await isolated.peekDue(now, 1)).toEqual([]);
+    expect(await isolated.peekDue(later, 1)).toMatchObject([{ id, attempts: 0 }]);
+    expect(await isolated.claim(later, 1, 60_000)).toMatchObject([{ id, attempts: 1 }]);
+  });
+
   it('stores an event once per dedupe key, also under concurrent producers', async () => {
     const results = await Promise.all(Array.from({ length: 6 }, () => queue.enqueue(event('same'), now)));
     expect(results.filter(({ inserted }) => inserted)).toHaveLength(1);

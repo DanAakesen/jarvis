@@ -14,7 +14,7 @@ function context(): SourceContext {
 function file(path: string, content: string) { return { path, sha: 'a'.repeat(40), content }; }
 
 describe('sources on an admitted review', () => {
-  it('uses the current P0 revision and local watched posts without querying the X provider', async () => {
+  it('reads the current priorities without searching X or resurfacing legacy post copies', async () => {
     const ctx = context();
     const source = createXSource('test-token', { read: async path => file(path, 'query: handoffs') },
       vi.fn(() => { throw Error('unexpected network request'); }));
@@ -28,11 +28,7 @@ describe('sources on an admitted review', () => {
     const path = 'Inbox/2026-12-03 X post 123.md';
     const inbox = { rows: async () => [{ path, itemId: '23', sha: null, lastNudgedAt: null, lastNudgeItemId: null,
       lastFeedback: null, lastFeedbackAt: null, createdAt: ctx.now }] };
-    const index = { searchByPath: vi.fn(async () => [{ path, heading: 'Release notes', content: 'Desktop handoffs' }]) };
-    expect(await readLooseEnds(inbox, ctx.signal, false, index)).toEqual([]);
-    expect(index.searchByPath).not.toHaveBeenCalled();
-    expect((await readLooseEnds(inbox, ctx.signal, true, index)).join(' ')).toContain('Desktop handoffs');
-    expect(index.searchByPath).toHaveBeenCalledWith(path, 1, ctx.signal);
+    expect(await readLooseEnds(inbox, ctx.signal)).toEqual([]);
   });
   it('includes active-vault tasks and current priorities only when their switches allow it', async () => {
     const ctx = context();

@@ -95,7 +95,7 @@ import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
 import { vaultChangeEvent } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
-import { isDigestChange, type ProactiveEventSink } from './proactive/events/types.js';
+import type { ProactiveEventSink } from './proactive/events/types.js';
 import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
@@ -139,8 +139,9 @@ import { MANAGED_VAULT_MAP_PATH, updateManagedVaultMap } from './pi/managed-vaul
 import { PI_WAKE_PREFLIGHT_DKK } from './pi/pricing.js';
 import { createDailyCostReport } from './proactive/daily-cost.js';
 import { createTiboResetStream } from './proactive/tibo-reset-stream.js';
+import { createLiveXContext } from './proactive/x-live-context.js';
 import { createXPostStore } from './database/x-post-store.js';
-import { createXDeliveryWorker, createXWatchDelivery } from './proactive/x-watch-delivery.js';
+import { createXDeliveryWorker, createXFindingDelivery, createXWatchDelivery } from './proactive/x-watch-delivery.js';
 import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
@@ -315,6 +316,7 @@ try {
   const usageStore = database ? createUsageStore(database.pool) : undefined;
   const memoryStore = database ? createMemoryStore(database.pool) : undefined;
   const settingsStore = database ? createSettingsStore(database.pool) : undefined;
+  const readXWatchlist = settingsStore ? async () => (await readSettings(settingsStore)).xWatchlist : undefined;
   const reflectionCursor = database ? createProfileReflectionCursorStore(database.pool, config.auth.ownerObjectId) : undefined;
   const htmlArtifactStore = database ? new HtmlArtifactStore(database.pool) : undefined;
   const workspaceHtmlArtifactStore = database ? new WorkspaceHtmlArtifactStore(database.pool) : undefined;
@@ -1291,6 +1293,7 @@ try {
         proactive: proactiveStore,
         area: piArea,
         inbox: inboxStore,
+        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
         now: () => new Date(),
       }) : []),
@@ -1940,19 +1943,22 @@ try {
       ].filter(Boolean).join('\n');
     }
     : undefined;
+  const liveXContext = createLiveXContext();
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
-  if (config.proactiveEnabled && inboxStore && settingsStore && chatDelivery && database) {
+  if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && database) {
     const secrets = config.keyVaultUri && credential ? new SecretClient(config.keyVaultUri, credential) : undefined;
     const posts = createXPostStore(database.pool);
     const delivery = createXDeliveryWorker(posts, createXWatchDelivery(inboxStore, inboxIndex, async (id, text, signal, title) => {
       // Replays reuse the same chat message and native notification outbox receipt.
       await chatDelivery.send({ text, ...(title ? { notificationTitle: title } : {}) }, { runId: 'tibo-reset:' + id, sent: [], wrote: [], looked: [] }, signal);
     }, { enqueue: async event => {
-      await proactiveEventSink?.enqueue(event);
+      if (!proactiveEventSink) throw new Error('PI event queue unavailable');
+      await proactiveEventSink.enqueue(event);
     } }), () => logger.warn({ state: 'delivery_retry' }, 'proactive.tibo_stream'));
     const stream = createTiboResetStream({
-      getWatchlist: async () => (await readSettings(settingsStore)).xWatchlist,
-      receive: async (postId, watchIds, receivedAt, notice) => {
+      getWatchlist: readXWatchlist,
+      receive: async (postId, watchIds, receivedAt, notice, _signal, liveText) => {
+        if (notice) liveXContext.offer(postId, liveText);
         await posts.receive(postId, watchIds, receivedAt, notice);
         if (notice) delivery.wake();
       },
@@ -1973,7 +1979,7 @@ try {
       delivery.start();
       if (xStatus) stream.start();
     });
-    app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); });
+    app.addHook('onClose', async () => { unsubscribe(); await Promise.all([stream.stop(), delivery.stop()]); liveXContext.clear(); });
   }
   const billingSubscription = process.env['JARVIS_BILLING_SUBSCRIPTION'];
   const billingGroup = process.env['JARVIS_BILLING_RESOURCE_GROUP'];
@@ -2031,13 +2037,13 @@ try {
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
           readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),
-          ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal, includeWatchedPosts) =>
-            readLooseEnds(inboxIndex, signal, includeWatchedPosts, vaultIndexStore) } : {}),
-          ...(piRecall && memoryStore ? { readChangeRecall: async (events, signal) => {
+          takeLiveSourceContext: liveXContext.take,
+          ...(readXWatchlist ? { readXWatchlist } : {}),
+          ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: signal => readLooseEnds(inboxIndex, signal) } : {}),
+          ...(vaultPiContext ? { readIndexedContext: vaultPiContext.read } : {}),
+          ...(memoryStore ? { readChangeRecall: async (events, signal) => {
             const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
-            const result = events.some(isDigestChange)
-              ? await piRecall(text, signal, false)
-              : await readFusedRecallContext(memoryStore, '', text, signal);
+            const result = await readFusedRecallContext(memoryStore, '', text, signal);
             return result.count ? [result.context] : [];
           } } : {}),
           readOwnerContext: async () => settingsStore

@@ -32,7 +32,9 @@ Add confirmed decisions here, newest first. When an entry is older than 14 days,
 
 ### 2026-12-07 · Investigate changes across connected sources
 
-Capture provider changes independently of paid PI turns. Group pending changes under the existing wake and spend budgets. Use the same investigation instructions for Gmail, the primary Google Calendar, GitHub, Vault, permissioned location and watched X posts. Match X news against current priorities in both directions. Preserve each watch’s delivery choice and use the local archive when a priority changes. A notification should contribute a verified consequence, completed preparation or a concrete decision. The daily PI log records what was checked and why a group was sent, deferred or left quiet. This changes the December 6 digest routing for external Vault and GitHub changes.
+When a paid turn must wait, retain the underlying events. At the next eligible turn, refresh the evidence and evaluate related changes together. An earlier snapshot or an undelivered suggestion is never the decision for the new turn.
+
+Capture provider changes independently of paid PI turns. Group pending changes under the existing wake and spend budgets. Use the same investigation instructions for Gmail, the primary Google Calendar, GitHub, Vault, permissioned location and watched X posts. PI uses the editable Proactive routine to judge live news against current priorities. Ordinary X matches only deliver a finding with its source link when useful. Preserve each watch’s delivery choice. Keep source posts out of durable storage. A P0 change can prompt budgeted public research. Tibo reset alerts remain immediate. A notification should contribute a verified consequence, completed preparation or a concrete decision. The daily PI log records what was checked and why a group was sent, deferred or left quiet. This changes the December 6 digest routing for external Vault and GitHub changes.
 
 ### 2026-12-06 · Load one shared Soul on PI and Home
 

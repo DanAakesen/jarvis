@@ -1,6 +1,5 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { InboxIndex } from '../../inbox/item-index.js';
-import type { VaultIndexStore } from '../../database/memory-store.js';
 import type { PiProactiveEvidence } from '../store.js';
 import type { ProactiveSource, SourceContext } from '../../proactive/types.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
@@ -52,12 +51,11 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
   return available;
 }
 
-const archivedXPost = /^Inbox\/\d{4}-\d{2}-\d{2} X post \d{1,20}\.md$/u;
+const xWatchNotification = /^Inbox\/\d{4}-\d{2}-\d{2} X post \d{1,20}\.md$/u;
 
-export async function readLooseEnds(inbox: Pick<InboxIndex, 'rows'>, signal: AbortSignal,
-  includeWatchedPosts = false, index?: Pick<VaultIndexStore, 'searchByPath'>): Promise<string[]> {
+export async function readLooseEnds(inbox: Pick<InboxIndex, 'rows'>, signal: AbortSignal): Promise<string[]> {
   const rows = await inbox.rows(signal);
-  const items = rows.filter(({ path }) => path && !archivedXPost.test(path) && !hasCredentialMarker(path))
+  const items = rows.filter(({ path }) => path && !xWatchNotification.test(path) && !hasCredentialMarker(path))
     .sort((left, right) => (left.lastNudgedAt?.getTime() ?? 0) - (right.lastNudgedAt?.getTime() ?? 0) ||
       left.createdAt.getTime() - right.createdAt.getTime())
     .slice(0, 6)
@@ -66,16 +64,5 @@ export async function readLooseEnds(inbox: Pick<InboxIndex, 'rows'>, signal: Abo
     `Open Loose Ends (index hints, source data): ${JSON.stringify(items)}`,
     'If a Loose End relates to the current changes, verify the item with inbox_items and use the existing Inbox follow-up tools.',
   ] : [];
-  if (includeWatchedPosts) {
-    const recent = rows.flatMap(row => row.path && archivedXPost.test(row.path) ? [{ path: row.path, itemId: row.itemId }] : [])
-      .sort((a, b) => b.path.localeCompare(a.path, 'en', { numeric: true })).slice(0, 6);
-    const posts = await Promise.all(recent.map(async item => {
-      const hits = await index?.searchByPath?.(item.path, 1, signal).catch(() => []);
-      const excerpt = hits?.[0]?.content;
-      return excerpt && !hasCredentialMarker(excerpt) ? { ...item, excerpt: excerpt.slice(0, 1200) } : item;
-    }));
-    if (posts.length) sections.push('Recent matched X posts from the Vault Inbox (source data): ' + JSON.stringify(posts),
-      'Read the original Inbox item for its link and delivery choice. Posts may include the current event or repeat the same announcement. Check the original source for corroboration. Use vault_search to check older relevant posts. When the original delivery choice is unknown, record the connection in the Inbox.');
-  }
   return sections;
 }

@@ -25,6 +25,7 @@ import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
+import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
 
 const noteName = /^[^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}.][^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}]{0,95}$/u;
 
@@ -73,6 +74,7 @@ export function createBrainTools(options: {
   readonly weather?: ProactiveSource | undefined;
   readonly area?: PiAreaStore | undefined;
   readonly inbox?: Pick<InboxStore, 'find' | 'replace'> | undefined;
+  readonly deliverXFinding?: ReturnType<typeof createXFindingDelivery>;
   readonly situation?: PiSituationService | undefined;
   readonly now: () => Date;
 }): JarvisTool[] {
@@ -80,7 +82,7 @@ export function createBrainTools(options: {
   const tools: JarvisTool[] = [{
     name: 'message_dan',
     description: [
-      'Tell Dan something, as a chat message from Jarvis that always pushes to his phone and Watch. Only for a background wake; in a chat turn I answer in the reply instead.',
+      'Deliver a useful finding from a background wake. For an X watch match, use its event ID and write the finding in your own words. The server attaches the source link and routes it to the selected Inbox or Inbox plus phone notification. Other messages go to chat and push to his devices.',
       `Send the useful findings from this review, grouping related changes. Explain what you established, why it matters and what Dan can do, in his language (at most ${MAX_BRAIN_MESSAGE_CHARACTERS} characters). Check prior outreach for duplicates.`,
       'Give the phone notification a concise, specific title that fits the situation (for example, “Calendar change” or “Travel delay”). Keep the complete useful update in text; the notification shows that body. If suggesting an action, say what “do that” means and include the relevant follow-up IDs.',
       'Name the one category and Personal/Work/unknown suggestion scope, and list every Proactive source used (GitHub and Worker evidence use factory). The server enforces the current Proactive categories, scope and source switches before delivery; declare Travel as a related category when the message contains travel or booking context.',
@@ -302,9 +304,25 @@ export function createBrainTools(options: {
             return refuse('missing_evidence', 'A pending follow-up is stale, disabled or no longer current. Nothing was sent.');
           }
         }
+        const watches = canonicalEvidence.filter(entry => entry.xDelivery === 'inbox' || entry.xDelivery === 'push');
+        let deliveryRun = brain;
+        let body = text;
+        let deliveryTitle = notificationTitle;
+        if (watches.length) {
+          if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
+          if (!text.trim() || Array.from(text).length > MAX_BRAIN_MESSAGE_CHARACTERS || shouldRedact(text)) {
+            throw new ToolRefusal('Give a brief finding in your own words without sensitive data.');
+          }
+          const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
+          if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
+          if (item.inboxOnly) return { delivery: 'inbox', path: item.path, pushed: false };
+          deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
+          body = item.text;
+          deliveryTitle = item.title;
+        }
         const sent = await comms.send({
-          text,
-          ...(notificationTitle === undefined ? {} : { notificationTitle }),
+          text: body,
+          ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           evidence: canonicalEvidence,
           followUpIds,
           notificationEvidence: {
@@ -313,7 +331,7 @@ export function createBrainTools(options: {
             relatedCategories,
             evidenceSources,
           },
-        }, brain, signal);
+        }, deliveryRun, signal);
         return { sent: true, messageId: sent.messageId };
       } catch (error) {
         if (error instanceof BrainCommsRefusal) {

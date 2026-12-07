@@ -160,32 +160,39 @@ The [owner Appearance profile](ios/integration-contract.md#shared-appearance-on-
 
 People and topics on X share the global settings store with the iPhone and web editors. The foreground PI tool `proactive_x_watch` appends one specific interest at a time through the existing compare-and-write contract and deduplicates by handle and interest. Public handle discovery uses web research. One filtered X stream consumes the saved entries and applies their delivery choices.
 
-The owner's global X settings drive one direct Filtered Stream. Every person or topic has a relevance description. The backend reconciles the associated X rules, checks matching posts locally and stores relevant posts in the Jarvis inbox. The selected delivery setting can also request a phone notification. X post IDs deduplicate overlapping matches and replays. The existing Tibo reset subscription is the initial entry. The Proactive Sources row reads the connection state from the active stream worker. [Setup and diagnostics](runbook.md#x-reset-alerts)
+The owner's global X settings drive one direct Filtered Stream. Every person or topic has a relevance description. The backend reconciles X rules and offers ordinary matches to PI for review. A useful finding and source link go to the selected Inbox or Inbox plus phone notification destination. X post IDs deduplicate overlapping matches and replays. The existing Tibo reset subscription is the initial entry. The Proactive Sources row reads the connection state from the active stream worker. [Setup and diagnostics](runbook.md#x-reset-alerts)
 
-After admission, event and sweep wakes get up to six items per enabled context source (Calendar, Factory tasks, Vault notes, open tasks and X). Owner Soul, About me, response-length and mode preferences are loaded from Settings for each wake. Notes adds up to 2,000 characters from Vault `p0.md`. **Show me fewer like this** lowers the priority of similar routine suggestions, not reminders. These additional reads are only made after wake admission.
+On an event or scheduled review, PI first assembles available context from owner settings, the synced Vault index, related memories, Inbox references and prior feedback according to enabled sources. These reads use no model tokens or new X reads. A budget or spacing hold leaves events pending. At the next eligible review the runner reads context again, groups pending changes and asks PI for a fresh judgment. A hold consumes no event retry attempt. A later source revision can supersede an earlier one.
+
+After admission, enabled providers can supply current facts and the current Vault `p0.md`. PI checks what still holds before contacting the owner. Its editable Proactive routine governs whether further research or outreach is useful. Ordinary X matches carry source links and watch delivery choices. The incoming post body is available briefly in process memory. After expiry or restart PI must verify a finding before sending it.
 
 Weather cannot wake PI. With Calendar and Weather on, the calendar poll picks the earliest qualifying trip within 24 hours with a destination: a drive of at least an hour, an explicitly long drive or a recognised outdoor activity. SQL reserves once per Copenhagen day, even on failure. Reuse requires the same event, start and destination that day. Outreach requires calendar and adverse-weather evidence for that trip. Manual requests use the normal tool.
 
 ```mermaid
 flowchart LR
-    EVENTS["Worker updates, calendar clashes, failed reminders"]
+    EVENTS["Changes from enabled sources"]
     QUEUE[("Deduplicated event queue and future follow-ups")]
     SCHED["Scheduler: tick, slots and Check now"]
-    BRAIN["PI brain and activation"]
-    WAKE["PI gateway: scratch conversation"]
+    CONTEXT["Read current settings, priorities and available records"]
+    BRAIN{"Budget, spacing and turns allow a review?"}
+    WAKE["PI verifies evidence and evaluates it afresh"]
     INBOX["Inbox review and eligible follow-up"]
     DELIVERY["message_dan: evidence, stored Chat reply and push"]
-    EVENTS -->|enabled sources| QUEUE --> BRAIN
-    SCHED -->|PI configured| BRAIN
+    EVENTS --> QUEUE --> CONTEXT --> BRAIN
+    SCHED --> CONTEXT
+    BRAIN -->|held until next eligible review| QUEUE
     BRAIN -->|eligible scheduled slot| INBOX
     BRAIN -->|due and permitted background wake| WAKE
     WAKE -->|if PI chooses to reach out| DELIVERY
+    WAKE -->|Inbox-only X finding| INBOX
+    WAKE -->|nothing useful| QUIET["Record the outcome"]
 ```
 
 - The PI event queue records source identities and revisions. GitHub webhooks and external Vault edits enter the next eligible review. Initial imports and Jarvis-authored Vault updates are excluded from outreach. Task, workout and meal digests retain the Copenhagen review windows at 10:00, 14:00 and 20:00. An admitted 07:00 or 18:00 review can fold in pending digest changes.
 - Every 15 minutes Gmail history and Google Calendar increments resume from durable, account-bound checkpoints. Gmail follows inbox membership across categories and read states. Calendar tracks the primary calendar and its recurring series, moves and cancellations with one sync token. Initial synchronization establishes a silent baseline. Changes carry the IDs for a targeted thread or event read. An expired provider cursor requires a new baseline and leaves a diagnostic.
-- The existing X stream filters by the people and topics the owner configured. Listed subjects in a watch can match separately. Overlapping matches share one Inbox item and the requested direct delivery. A replay-safe event identifies the post, its matching watches and its Inbox item. PI compares it with the current P0 revision and documents a useful connection on that item. An additional notification requires new evidence and the original push choice. A changed P0 can also bring recent indexed matches into the review and PI can search older archived posts. These comparisons reuse saved posts without an X search.
+- X uses the direct filtered stream. Ordinary matches queue metadata and never create bookmarks. Post text is available for one review in process memory for up to 15 minutes. A restart, expiry or eviction leaves a reference only. PI receives the same current priorities and owner routine as other sources, and selects whether to deliver a finding. The backend attaches the source link and enforces the watch destination. Tibo reset alerts deliver the derived Copenhagen time immediately, including during quiet hours. SQL retains IDs for accounting and deduplication. No post text is written to the delivery queue or archived in the Vault.
 - On an admitted wake PI receives the change details and related context. It can read original records, check other enabled sources, research public facts and keep a standing watch. A due watch carries a reference to the private note documenting the interest. For delivery PI cites the event IDs and any additional verified situation evidence. The server verifies the references, commits the chat message and queues its push. The private daily note in `PI/Log` records the events, checked tools, actual outreach and PI's explanation of what warranted action or silence.
+- On an enabled event or scheduled review, read the pending event metadata without leasing it and assemble owner context, indexed priorities and applicable SQL recall before checking paid-turn admission. Preparation uses existing data and lexical recall. Provider refresh and model work follow admission. A new review reads current context again.
 - The brain combines events, watches and sweeps with source switches, dedupe, spacing, quiet hours and its own allowance. The model chooses what matters; durable evidence prevents duplicate follow-ups and stale or disabled sources. Exact reminders have a separate delivery path regardless of the brain switch.
 - Missing switch state means **Off**. iPhone Settings and Proactive share enablement. `PATCH /proactive/settings` checks the revision for background procedure edits and stores the override in [SQL](../db/migrations/0105_proactive_brain_instructions.sql). The [wake formatter](../apps/backend/src/pi/brain/wake.ts) injects the saved procedure or bundled default before event evidence, separately from delivery policy. `/pi/brain`, `/pi/status` and `/proactive/status` read state without starting a model.
 - PI owns the 07:00 and 18:00 Copenhagen slots and Check now. The 07:00 wake receives appointment start and end times and does relevant read-only preparation before reporting what it found. At the daily turn cap, pending events wait until Copenhagen midnight. An event-covered slot can run its Inbox review once even at the cap, without a second PI wake. No brain configured means no slots claimed.

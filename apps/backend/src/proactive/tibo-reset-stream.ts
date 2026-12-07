@@ -43,7 +43,7 @@ function sourceState(state: State): Omit<StreamSourceStatus, 'observedAt'> | und
 interface Options {
   token: (signal: AbortSignal) => Promise<string | undefined>;
   getWatchlist: () => Promise<XWatchlist>;
-  receive: (postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null, signal: AbortSignal) => Promise<void>;
+  receive: (postId: string, watchIds: string[], receivedAt: Date, notice: WatchNotice | null, signal: AbortSignal, liveText: string) => Promise<void>;
   log: (state: State) => void;
   fetcher?: typeof fetch;
 }
@@ -186,7 +186,7 @@ async function readStream(options: Options, token: string, settings: XWatchlist,
           for (;;) {
             shutdown.throwIfAborted();
             try {
-              await options.receive(data.id, watchIds, receivedAt, notice, shutdown);
+              await options.receive(data.id, watchIds, receivedAt, notice, shutdown, data.note_tweet?.text ?? data.text);
               break;
             }
             catch {
