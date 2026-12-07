@@ -227,7 +227,7 @@ const boardReadReasons = new Set([
 const boardReadOutcomes = new Set(['success', 'failure', 'not_found', 'unavailable']);
 const boardCachePaths = new Set(['not_started', 'cache_hit', 'shared_wait', 'source_load']);
 const boardInvalidationOrigins = new Set(['task_event', 'github_webhook']);
-const approvalFamilies = new Set(['calendar', 'mail', 'factory', 'github']);
+const approvalFamilies = new Set(['calendar', 'mail', 'factory', 'github', 'vault_export']);
 const approvalVerdicts = new Set(['approve', 'decline', 'neither']);
 const approvalPaths = new Set(['fast', 'model', 'failed']);
 /** Why a PI turn failed, in our own words: the only vocabulary `pi.stream_failed` and `pi.stream_retry` may carry as a reason. */

@@ -156,17 +156,14 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
     // ---- Vault tasks ----------------------------------------------------------------------------------------------------------
     vault_task_create: [
       {
-        label: 'adds a plain task to the personal inbox', arguments: { text: 'Pick up the parcel' },
+        label: 'adds a plain task to the personal inbox', ownerMessage: 'Please add a task to pick up the parcel.', arguments: { text: 'Pick up the parcel' },
         check: (result) => { expect(record(result)).toMatchObject({ text: 'Pick up the parcel', path: personalTasks }); },
       },
       {
         label: 'adds a work task with a day, a time and an exact-time reminder',
+        ownerMessage: 'Please add a work task to join the Jarvis demo call on the specified day and time.',
         arguments: { text: 'Join the Jarvis demo call', scope: 'work', due: calendarDay(2), time: '10:00', priority: 'high', remindAtDue: true },
         check: (result) => { expect(record(result)).toMatchObject({ path: workTasks, dueDate: calendarDay(2), dueTime: '10:00', remindAtDue: true }); },
-      },
-      {
-        label: 'a background wake adds a task without an owner message', turn: 'wake', arguments: { text: 'Review the weekly report', scope: 'work' },
-        check: (result) => { expect(record(result)).toMatchObject({ text: 'Review the weekly report', path: workTasks }); },
       },
     ],
     vault_task_complete: [

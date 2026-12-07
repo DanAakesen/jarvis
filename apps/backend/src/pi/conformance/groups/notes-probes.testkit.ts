@@ -48,7 +48,10 @@ export function buildNotesProbes(fixtures: NotesFixtures): Readonly<Record<strin
       refused('a note that does not exist', { path: 'General/No such note.md' }, { ownerMessage: 'Delete the note about nothing' }),
       failed('a note larger than 256 KB', { path: hugeNote }, { ownerMessage: 'Delete the huge export', check: saysTooLarge }),
     ],
-    vault_task_create: [refused('a time without a day', { text: 'Join the demo call', time: '10:00' })],
+    vault_task_create: [
+      refused('a time without a day', { text: 'Join the demo call', time: '10:00' }),
+      refused('a wake task without verifiable owner evidence', { text: 'Save a personal detail from a message.' }, { turn: 'wake' }),
+    ],
     vault_task_complete: [refused('a task that changed since it was read', { ...task(personalTasks, 4), version: 'f'.repeat(64), done: true })],
     vault_task_edit: [refused('a task that changed since it was read', { ...task(personalTasks, 5), version: 'f'.repeat(64), newText: 'Send the quarterly report' })],
     inbox_capture: [refused('a blank title', { title: '   ' })],
