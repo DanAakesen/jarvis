@@ -9,15 +9,15 @@ Use this workflow when explicitly invoked as **Orchestrator** from the repositor
 
 ## Role guard and compaction survival
 
-- **Root checkout = Orchestrator; feature worktree = Developer.** Verify your current branch/worktree before delegating. Never orchestrate from a feature branch or isolated task worktree.
+- **Role comes from explicit invocation, never from location.** Orchestrate only from the root checkout on `main`; check `git branch --show-current` and `git worktree list` before delegating. Any other session, including a delegated Developer or Reviewer, never orchestrates. If asked to orchestrate from a feature branch or task worktree, stop and tell the user.
 - **After context compaction:** Re-read this file and the repository's `PLAN.md` and `docs/agent-context.md` before issuing the next delegation or status update.
 - **Do not code delegated tasks directly.** Keep the Orchestrator focused on decomposition, issue tracking, delegation, conflict avoidance, review coordination, and status synthesis.
 
 ## 1. Triage current state
 
-1. Read the repository entrypoint (`AGENTS.md` / `.github/copilot-instructions.md`), `PLAN.md`, `docs/agent-context.md`, and any active priority file (such as `p0.md` if present).
+1. Read the repository entrypoint (`AGENTS.md` / `.github/copilot-instructions.md`), `PLAN.md`, `docs/agent-context.md`, and `p0.md`.
 2. Inspect open GitHub issues, open pull requests, and recent CI status on `main`.
-3. Prioritize fixing broken required checks or failed deployments on `main` before starting new feature tracks.
+3. Prioritize fixing broken required checks or failed deployments on `main` before starting new feature tracks, as `docs/agent-context.md` (Start a task) describes. A queued Deploy is not a failure.
 
 ## 2. Partition work into GitHub issues
 
@@ -47,7 +47,7 @@ Requirements:
 ## 4. Coordinate, review, and report
 
 1. Monitor active Developer threads and resolve cross-task questions or blockers without breaking file isolation.
-2. When a Developer opens a ready PR, delegate an **independent code review** (ideally using a different model or provider than the author) against the exact PR head SHA.
-3. Route review findings back to the owning Developer until High findings are resolved and required checks pass on the exact head SHA.
-4. If multiple PRs touch shared files or docs, coordinate rebase/re-qualification order after each merge to `main`.
+2. When a Developer opens a ready PR, delegate an **independent code review** (ideally using a different model or provider than the author) against the exact PR head SHA. The Reviewer is read-only: no edits, commits, merges or GitHub comments. It reports the head SHA reviewed, a verdict and findings by severity.
+3. Route review findings back to the owning Developer until review threads are resolved, High findings are fixed, Mediums are fixed or tracked, and **CI result** is green on the exact head SHA. `docs/agent-context.md` (Merge and release procedure) owns the merge gate.
+4. If multiple PRs touch shared files or docs, coordinate rebase/re-qualification order after each merge to `main`. Batch coordinated merges instead of repeatedly updating native PRs.
 5. Keep user updates concise: active issues, worker assignments, PR links, check status, and decisions needed.

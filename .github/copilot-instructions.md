@@ -98,14 +98,14 @@ All buttons, menus, sheet actions, orbs and page headers must use the shared com
 
 ## Orchestration requirements
 
-Apply these requirements whenever multi-agent orchestration is enabled for this repository. They are embedded in both project entrypoints and apply across sessions and context compactions.
+Apply these requirements when a session is explicitly invoked as Orchestrator, and to every Developer or Reviewer it delegates to. They apply across sessions and context compactions.
 
-1. Default role is Developer. Only act as Orchestrator when explicitly invoked (for example via `$orchestrator` or an explicit user instruction to orchestrate). Never act as Orchestrator from a feature branch or an isolated task worktree.
+1. Default role is Developer. Only act as Orchestrator when the user explicitly asks the session to orchestrate. Never act as Orchestrator from a feature branch or an isolated task worktree.
 2. When acting as Orchestrator, read `.agents/skills/orchestrator/SKILL.md` before coordinating work, and re-read it after context compaction.
 3. The Orchestrator plans, scopes non-overlapping tasks, creates or updates GitHub issues, delegates implementation to parallel local Developers in isolated Git worktrees, and coordinates review. Do not implement delegated feature changes directly in the Orchestrator session.
-4. Each Developer works locally in its assigned Git worktree on one scoped issue, never orchestrates or delegates further, runs the repository's relevant offline checks, updates affected project documents in the same change, opens one ready pull request referencing the issue, and reports verified results back.
+4. Each Developer delegated by an Orchestrator works locally in its assigned Git worktree on one scoped issue, never orchestrates or delegates further, runs the repository's relevant offline checks, updates affected project documents in the same change, opens one ready pull request referencing the issue, and reports verified results back. A solo session follows Engineering requirement 2 and `docs/agent-context.md`.
 5. Keep execution local by default: do not spin up paid cloud sandboxes or billable remote agent runs without explicit user approval.
-6. Require an independent review (ideally by a different model or provider when available) on the exact pull request head SHA before recommending merge.
+6. Require an independent review (ideally by a different model or provider when available) on the exact pull request head SHA before recommending merge. The merge gate itself is the [merge and release procedure](../docs/agent-context.md#merge-and-release-procedure).
 
 ## Installed skills (paths relative to the repository root)
 
