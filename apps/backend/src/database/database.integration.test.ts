@@ -97,12 +97,12 @@ describe('real SQL Server migration contract', () => {
         `SELECT [key] FROM dbo.settings WHERE [key] IN (N'personality.tone', N'personality.custom_instructions');`,
       )).recordset).toEqual([]);
 
-      const editedSoul = migratedSoul.replace(originalSoul, 'I am Jarvis, Dan’s companion.') + '\nOwner edit after migration.';
+      const editedSoul = migratedSoul.replace(originalSoul, 'I am 🌱 Jarvis, Dan’s companion.') + '\nOwner edit after migration.';
       await pool.request().input('soul', sql.NVarChar(sql.MAX), JSON.stringify(editedSoul))
         .query(`UPDATE dbo.settings SET value=@soul WHERE scope=N'global' AND [key]=N'identity.description';`);
       await pool.request().batch(down);
 
-      expect(await readSoul()).toBe('I am Jarvis, Dan’s companion.\nOwner edit after migration.');
+      expect(await readSoul()).toBe('I am 🌱 Jarvis, Dan’s companion.\nOwner edit after migration.');
       expect((await pool.request().query<{ key: string; value: string }>(
         `SELECT [key], value FROM dbo.settings WHERE [key] IN (N'personality.tone', N'personality.custom_instructions') ORDER BY [key];`,
       )).recordset).toEqual([

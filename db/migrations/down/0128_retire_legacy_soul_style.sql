@@ -15,10 +15,10 @@ DECLARE @beforeRollbackSoul nvarchar(max) = @currentSoul;
 -- append text after it, so remove that exact segment wherever it remains intact.
 -- If the owner changed the folded segment itself, leave the Soul untouched.
 DECLARE @suffixPosition int = CASE WHEN @suffix=N'' THEN 0 ELSE
-  CHARINDEX(@suffix COLLATE Latin1_General_100_BIN2, @currentSoul COLLATE Latin1_General_100_BIN2) END;
+  CHARINDEX(@suffix COLLATE Latin1_General_100_BIN2_SC, @currentSoul COLLATE Latin1_General_100_BIN2_SC) END;
 IF @suffixPosition > 0
-  SET @currentSoul = STUFF(@currentSoul, @suffixPosition,
-    LEN((@suffix + N'#') COLLATE Latin1_General_100_CI_AS_SC) - 1, N'');
+  SET @currentSoul = STUFF(@currentSoul COLLATE Latin1_General_100_BIN2_SC, @suffixPosition,
+    LEN((@suffix + N'#') COLLATE Latin1_General_100_BIN2_SC) - 1, N'');
 
 IF @currentJson IS NOT NULL AND @currentSoul = N'' AND @hadSoul=0
   DELETE dbo.settings WHERE scope=N'global' AND [key]=N'identity.description';

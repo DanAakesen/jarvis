@@ -35,7 +35,7 @@ IF (@hadSoul=1 AND ISNULL(@soulType, -1)<>1) OR (@hadTone=1 AND ISNULL(@toneType
   THROW 51000, 'A saved Soul or legacy style setting is not a JSON string; refusing to discard it.', 1;
 IF @hadTone=1 AND @tone NOT IN (N'british_butler', N'warm', N'direct', N'playful')
   THROW 51000, 'A saved legacy tone is not supported; refusing to discard it.', 1;
-IF @hadStyle=1 AND LEN((@style + N'#') COLLATE Latin1_General_100_CI_AS_SC) - 1 > 2_000
+IF @hadStyle=1 AND LEN((@style + N'#') COLLATE Latin1_General_100_CI_AS_SC) - 1 > 2000
   THROW 51000, 'Legacy Style notes exceed their 2000-character limit; refusing to truncate them.', 1;
 
 -- An unstored built-in default is not an owner preference. An explicitly saved
@@ -58,7 +58,7 @@ END;
 DECLARE @nextSoul nvarchar(max) = @soul + @suffix;
 -- Use an SC collation and a sentinel to count trailing spaces and Unicode scalar
 -- values exactly as the API limit does. Never truncate profile text in a migration.
-IF LEN((@nextSoul + N'#') COLLATE Latin1_General_100_CI_AS_SC) - 1 > 3_000
+IF LEN((@nextSoul + N'#') COLLATE Latin1_General_100_CI_AS_SC) - 1 > 3000
   THROW 51000, 'Soul plus legacy style guidance exceeds the 3000-character limit; shorten it before applying migration 0128.', 1;
 
 INSERT dbo.soul_style_retirement_0128
