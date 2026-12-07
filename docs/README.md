@@ -33,7 +33,7 @@ Index of the documentation folders. The source of truth for which files matter a
 | [ui/](ui/style-guide.md) | The UI style guide. |
 | [archive/](archive/) | Monthly decision indexes. Full historical text stays in Git. |
 
-Design direction lives in [../DESIGN.md](../DESIGN.md) and the screen map in [../ui.md](../ui.md). Module READMEs sit next to their code: `db/`, `infra/`, `runner/`, `apps/vault-mirror/`, `agents/jarvis/` and `apps/backend/src/*`; `apps/backend/src/modules.README.md` indexes the backend ones.
+Design direction lives in [../DESIGN.md](../DESIGN.md) and the screen map in [../ui.md](../ui.md). Module READMEs sit next to their code: `db/`, `infra/`, `runner/`, `apps/vault-mirror/`, `agents/jarvis/` and `apps/backend/src/*`; `apps/backend/src/modules.README.md` indexes the backend ones. Agent skills sit in `.agents/skills/`: [engineering](../.agents/skills/engineering/SKILL.md), [product-ui](../.agents/skills/product-ui/SKILL.md) and [orchestrator](../.agents/skills/orchestrator/SKILL.md).
 
 ## Where does new content go?
 

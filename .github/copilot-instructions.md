@@ -34,7 +34,7 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 - **Acceptance and parked work:** `docs/pi/cutover.md` (PI acceptance and retirement gates), `docs/inbox-loop/*.md` (inbox activation and acceptance, MCP and Shortcut).
 - **Decision history:** `docs/archive/decisions-index-*.md` points to dated decisions in Git history. Do not copy the full text into the archive.
 - **Component READMEs:** `db/README.md` and `db/migrations/README.md` (SQL), `infra/README.md` (Bicep), `runner/README.md` (coding runner), `apps/vault-mirror/README.md` (mirror), `agents/jarvis/README.md` (legacy hosted Python agent), `apps/backend/src/modules.README.md` (module index) and `apps/backend/src/**/README.md` (module contracts).
-- **Skills:** `.agents/skills/engineering/SKILL.md` and `.agents/skills/product-ui/SKILL.md`.
+- **Skills:** `.agents/skills/engineering/SKILL.md`, `.agents/skills/product-ui/SKILL.md` and `.agents/skills/orchestrator/SKILL.md`.
 - **PI agent definition inputs (deployed, Foundry-owned text):** `agents/pi/instructions.md`, `agents/pi/voice-instructions.md` and `agents/pi/skills/*/SKILL.md`. Never edit the KEEP THIS BLOCK text.
 - **Not documents:** `CopilotAndCodex.md` (Astra's advice file) exists only on Dan's machine and is never committed.
 
@@ -96,7 +96,19 @@ Apply these requirements to software changes, including small corrections, even 
 
 All buttons, menus, sheet actions, orbs and page headers must use the shared components in `apps/ios/Jarvis`: `JarvisIconButton`, `JarvisLabelledButton`, `JarvisMenuButton`, `JarvisSheetConfirmButton`, `JarvisSheetCloseButton` and `JarvisComposerIconButton` (`JarvisControls.swift`), `JarvisOrb`, and `JarvisPageScaffold` with `JarvisPageHeader` (`JarvisPageHeader.swift`). Never call `glassEffect`, define a `ButtonStyle`, or draw an orb in a screen file; use `jarvisGlassSurface` for glass. For iPhone and Watch surfaces, inherit the [shared material settings](../docs/ui/style-guide.md#3-glass-and-surfaces). Keep gradient, frost and glass strengths in the shared renderer. Screens select a surface role. All dashboard cards inherit Card glow from Appearance. To change the look, change the shared component. `.github/scripts/ios_design_guard.py` runs in Linux iOS CI and ratchets screen-owned `glassEffect`, `ButtonStyle`, fixed-size system fonts, numeric padding/frame/corner radius, and use of the retired `JarvisPageHeaderMetrics` name against `.github/scripts/ios_design_guard_baseline.json`. Seeded checks are in `.github/scripts/test_ios_design_guard.py`. Shared renderers and controls own glass and button styles.
 
+## Orchestration requirements
+
+Apply these requirements when a session is explicitly invoked as Orchestrator, and to every Developer or Reviewer it delegates to. They apply across sessions and context compactions.
+
+1. Default role is Developer. Only act as Orchestrator when the user explicitly asks the session to orchestrate. Never act as Orchestrator from a feature branch or an isolated task worktree.
+2. When acting as Orchestrator, read `.agents/skills/orchestrator/SKILL.md` before coordinating work, and re-read it after context compaction.
+3. The Orchestrator plans, scopes non-overlapping tasks, creates or updates GitHub issues, delegates implementation to parallel local Developers in isolated Git worktrees, and coordinates review. Do not implement delegated feature changes directly in the Orchestrator session.
+4. Each Developer delegated by an Orchestrator works locally in its assigned Git worktree on one scoped issue, never orchestrates or delegates further, runs the repository's relevant offline checks, updates affected project documents in the same change, opens one ready pull request referencing the issue, and reports verified results back. A solo session follows Engineering requirement 2 and `docs/agent-context.md`.
+5. Keep execution local by default: do not spin up paid cloud sandboxes or billable remote agent runs without explicit user approval.
+6. Require an independent review (ideally by a different model or provider when available) on the exact pull request head SHA before recommending merge. The merge gate itself is the [merge and release procedure](../docs/agent-context.md#merge-and-release-procedure).
+
 ## Installed skills (paths relative to the repository root)
 
 - .agents/skills/engineering/SKILL.md (load only when its workflow fits the task)
 - .agents/skills/product-ui/SKILL.md (load only when its workflow fits the task)
+- .agents/skills/orchestrator/SKILL.md (load only when explicitly acting as orchestrator)
