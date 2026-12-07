@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
@@ -12,7 +13,7 @@ import { createMemoryPiStore } from '../store.js';
 import { memoryConversations, memoryVault, scriptedGateway } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
-import { MAX_WAKES_PER_DAY, MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
+import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
@@ -535,7 +536,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     ['2026-10-25T10:00:00Z', '2026-10-25T23:00:00Z'],
   ])('resumes an untouched capped queue at Copenhagen midnight after %s', async (start, midnight) => {
     const t = setup({ start });
-    for (let n = 0; n < MAX_WAKES_PER_DAY; n += 1) {
+    for (let n = 0; n < backgroundTurnAllowance.defaultValue; n += 1) {
       await t.enqueue(event(n, 'calendar', t.now().toISOString()));
       expect((await t.tick()).outcome).toBe('done');
       t.advance(MIN_WAKE_GAP_MS);
@@ -545,7 +546,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.brain.nextDueAt).toEqual(new Date(midnight));
     t.clock.t = new Date(Date.parse(midnight) - 1);
     expect((await t.tick()).outcome).toBe('idle');
-    expect((await t.brain.status()).used).toBe(MAX_WAKES_PER_DAY);
+    expect((await t.brain.status()).used).toBe(backgroundTurnAllowance.defaultValue);
     t.advance(1);
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
     expect((await t.brain.status()).used).toBe(1);

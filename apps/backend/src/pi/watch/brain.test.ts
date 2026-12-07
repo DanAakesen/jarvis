@@ -1,10 +1,11 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
 import { createPiArea } from '../area.js';
 import { createBrainComms } from '../brain/comms.js';
 import { createDecisionLog } from '../brain/decision-log.js';
-import { MAX_WAKES_PER_DAY, MIN_WAKE_GAP_MS, createBrain } from '../brain/runner.js';
+import { MIN_WAKE_GAP_MS, createBrain } from '../brain/runner.js';
 import { memoryConversations, memoryVault, scriptedGateway, type ScriptedWake } from '../brain/brain.testkit.js';
 import { createMemoryPiStore } from '../store.js';
 import { createWatches } from './store.js';
@@ -135,14 +136,14 @@ describe('standing watches inside the brain loop', () => {
     expect(by.Topic!.costMonthDkk).toBeGreaterThan(0);
     expect(by.Price!.costMonthDkk).toBeGreaterThan(by.Topic!.costMonthDkk);
     // One look per wake at most, so the wake guards (not a per-watch limit) bound the looks in a day.
-    expect(by.Price!.looksToday).toBeLessThanOrEqual(MAX_WAKES_PER_DAY);
+    expect(by.Price!.looksToday).toBeLessThanOrEqual(backgroundTurnAllowance.defaultValue);
     expect(t.pushes).toHaveLength(1);
     // Wakes per day stay under the daily limit, spaced at least ten minutes, and one wake covered both watches when they fell due together.
     const times = t.gateway.wakes.map((wake) => /\| (\d{4}-\d\d-\d\d \d\d:\d\d)/u.exec(wake.body)![1]!);
     expect(new Set(times).size).toBeGreaterThan(20);
     const perDay = new Map<string, number>();
     for (const time of times) perDay.set(time.slice(0, 10), (perDay.get(time.slice(0, 10)) ?? 0) + 1);
-    expect(Math.max(...perDay.values())).toBeLessThanOrEqual(MAX_WAKES_PER_DAY);
+    expect(Math.max(...perDay.values())).toBeLessThanOrEqual(backgroundTurnAllowance.defaultValue);
     expect(MIN_WAKE_GAP_MS).toBeGreaterThanOrEqual(10 * 60_000);
     // Spend is on the shared proactive ledger, so the 100 DKK stop counts watches too.
     expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(0);

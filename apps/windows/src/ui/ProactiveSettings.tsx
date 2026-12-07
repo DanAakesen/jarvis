@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from "@jarvis/contracts";
 import { useEffect, useState, type FormEvent } from "react";
 import { Button, SelectField } from "./Controls";
 import { useWorkspaceRead } from "./useWorkspaceRead";
@@ -19,7 +20,7 @@ type Status = {
 };
 const switches=(names:string)=>names.split(" ").map(id=>({id,enabled:true}));
 let sample:Preferences={
-  revision:"preview",paused:false,monthlyBudgetDkk:30,backgroundTurnsPerDay:4,
+  revision:"preview",paused:false,monthlyBudgetDkk:30,backgroundTurnsPerDay:backgroundTurnAllowance.defaultValue,
   sources:switches("todos calendar mail weather factory news travel x health nutrition notes memory location"),
   categories:switches("deadline clash travel todo prep news weather status suggestion"),
   suggestionScope:"all",newsFeeds:[],guidance:"",brainInstructions:"Prioritize timely, actionable updates."
@@ -141,7 +142,13 @@ export function ProactiveSettings({account}:{account:string|null}) {
         <option value="all">Personal and work</option><option value="personal">Personal</option><option value="work">Work</option>
       </SelectField>
       <label>Monthly budget (DKK)<input className="ui-field" type="number" min={0} max={100} required value={Number.isFinite(values.monthlyBudgetDkk)?values.monthlyBudgetDkk:""} onChange={e=>change({monthlyBudgetDkk:e.target.valueAsNumber})}/></label>
-      <label>Background turns per day<input className="ui-field" type="number" min={1} max={12} required value={Number.isFinite(values.backgroundTurnsPerDay)?values.backgroundTurnsPerDay:""} onChange={e=>change({backgroundTurnsPerDay:e.target.valueAsNumber})}/></label>
+      <label className="appearance-field slider" htmlFor="background-turn-allowance">
+        Background turns per day
+        <output htmlFor="background-turn-allowance">{values.backgroundTurnsPerDay}</output>
+        <input id="background-turn-allowance" type="range"
+          min={backgroundTurnAllowance.minimum} max={backgroundTurnAllowance.maximum} step={1}
+          value={values.backgroundTurnsPerDay} onChange={event=>change({backgroundTurnsPerDay:event.target.valueAsNumber})}/>
+      </label>
       {(["sources","categories"] as const).map(key=><details key={key} className="settings-disclosure">
         <summary>{label(key)}<small>{values[key].filter(x=>x.enabled).length} enabled</small></summary>
         <div className="settings-fields">{values[key].map(item=><label className="settings-toggle" key={item.id}>{label(item.id)}

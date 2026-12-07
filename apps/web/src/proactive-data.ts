@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { backendFetch } from './backend-request';
 import { formatDateTime, formatTimeOnly } from './format/date-time';
 
@@ -239,8 +240,8 @@ export function isProactiveSettings(value: unknown): value is ProactiveSettings 
   return isRecord(value) && typeof value.paused === 'boolean' &&
     Number.isSafeInteger(value.monthlyBudgetDkk) && Number(value.monthlyBudgetDkk) >= 0 &&
     Number(value.monthlyBudgetDkk) <= 100 &&
-    Number.isSafeInteger(value.backgroundTurnsPerDay) && Number(value.backgroundTurnsPerDay) >= 1 &&
-    Number(value.backgroundTurnsPerDay) <= 12 &&
+    Number.isSafeInteger(value.backgroundTurnsPerDay) && Number(value.backgroundTurnsPerDay) >= backgroundTurnAllowance.minimum &&
+    Number(value.backgroundTurnsPerDay) <= backgroundTurnAllowance.maximum &&
     Array.isArray(value.sources) && value.sources.length === 13 && value.sources.every((source) =>
       isRecord(source) && isSourceId(source.id) && typeof source.enabled === 'boolean') &&
     new Set(value.sources.map((source) => isRecord(source) ? source.id : null)).size === 13 &&

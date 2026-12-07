@@ -161,11 +161,15 @@ final class PiRuntimeTests: XCTestCase {
     }
 
     func testProactiveEditorPatchesTheCombinedBackgroundTurnAllowance() throws {
-        let config = JarvisProactiveConfig(monthlyBudgetDkk: 100, backgroundTurnsPerDay: 12)
+        let config = JarvisProactiveConfig(monthlyBudgetDkk: 100)
+        XCTAssertEqual(config.backgroundTurnsPerDay, 12)
+        XCTAssertEqual(JarvisProactiveLimits.backgroundTurnsRange, 1...30)
+        XCTAssertTrue(JarvisProactiveConfig(backgroundTurnsPerDay: 30).isValid)
+        XCTAssertFalse(JarvisProactiveConfig(backgroundTurnsPerDay: 31).isValid)
         var editor = JarvisProactiveSettingsEditor(settings: config)
-        editor.draft.backgroundTurnsPerDay = 4
+        editor.draft.backgroundTurnsPerDay = 30
         let patch = try XCTUnwrap(editor.beginSave())
-        XCTAssertEqual(patch.backgroundTurnsPerDay, 4)
+        XCTAssertEqual(patch.backgroundTurnsPerDay, 30)
         XCTAssertNil(patch.monthlyBudgetDkk)
         XCTAssertFalse(patch.isEmpty)
     }

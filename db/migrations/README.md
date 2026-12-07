@@ -186,3 +186,5 @@ Roll back the dependent backend before running it.
 `0124_google_change_cursors.sql` checkpoints Inbox history and the primary Google Calendar by owner, account and source generation. Minimal item snapshots preserve inbox membership and prior event times for archived messages, moved events and cancellations. A compare-and-set transaction saves each page and its snapshots together. Expired provider cursors establish a fresh baseline without replaying old items as new. The reverse migration refuses to discard populated checkpoints.
 
 `0125_pi_batch_evidence.sql` keeps the full verified source references for a finding that connects several events. The down migration preserves existing receipts and refuses to reinstate the former size limit if a receipt exceeds it.
+
+`0126_proactive_turn_allowance.sql` allows 1–30 combined background turns per day. Existing settings and the default of 12 are preserved. Before rolling back, reduce any saved allowance above 12.

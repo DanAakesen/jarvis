@@ -25,7 +25,6 @@ import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
 import {
-  DEFAULT_BACKGROUND_TURNS_PER_DAY,
   MIN_WAKE_GAP_MS,
   createPiBackgroundSlotService,
   nextEventSatisfiedSlot,
@@ -34,7 +33,6 @@ import {
 
 /** Exact cost guards. One wake covers many events; wakes are spaced and counted. */
 export { MIN_WAKE_GAP_MS } from '../activation-slots.js';
-export const MAX_WAKES_PER_DAY = DEFAULT_BACKGROUND_TURNS_PER_DAY;
 const LEASE_MS = 6 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const RETRY_MS = 5 * 60_000;

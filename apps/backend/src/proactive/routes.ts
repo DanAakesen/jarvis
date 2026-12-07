@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { defaultBrainInstructions, maxBrainInstructionLength } from './brain-instructions.js';
 import type {
   FastifyBaseLogger, FastifyInstance, FastifyPluginAsync, FastifyReply, FastifyRequest,
@@ -98,7 +99,8 @@ async function parseSettingsPatch(
   }
   if (Object.hasOwn(body, 'backgroundTurnsPerDay')) {
     if (!Number.isInteger(body.backgroundTurnsPerDay) ||
-        (body.backgroundTurnsPerDay as number) < 1 || (body.backgroundTurnsPerDay as number) > 12) {
+        (body.backgroundTurnsPerDay as number) < backgroundTurnAllowance.minimum ||
+        (body.backgroundTurnsPerDay as number) > backgroundTurnAllowance.maximum) {
       return undefined;
     }
     patch.backgroundTurnsPerDay = body.backgroundTurnsPerDay as number;
