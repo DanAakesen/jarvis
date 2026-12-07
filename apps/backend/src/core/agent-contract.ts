@@ -66,9 +66,8 @@ function validAgentSettings(value: unknown): boolean {
   const personality = value.personality;
   const modeInstructions = isRecord(personality) ? personality.modeInstructions : undefined;
   if (!isRecord(personality) ||
-      !['british_butler', 'warm', 'direct', 'playful'].includes(personality.tone as string) ||
+      Object.keys(personality).sort().join(',') !== 'modeInstructions,responseStyle' ||
       !['concise', 'balanced', 'detailed'].includes(personality.responseStyle as string) ||
-      !safeText(personality.customInstructions, 2_000) ||
       !isRecord(modeInstructions) ||
       Object.keys(modeInstructions).length !== 3 ||
       ['present', 'away', 'on_the_move'].some((key) =>

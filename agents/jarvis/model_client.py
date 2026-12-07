@@ -147,15 +147,6 @@ CHAT_FORMAT_INSTRUCTIONS = (
     "do not claim to see the rendered chat from transcript text."
 )
 
-PERSONALITY_TONES = {
-    "british_butler": (
-        "courteous, composed and precise, with sparing dry wit; use British phrasing in English "
-        "and natural idiomatic Danish in Danish"
-    ),
-    "warm": "warm and supportive while remaining professional",
-    "direct": "direct and matter-of-fact",
-    "playful": "lightly playful, with restrained humor",
-}
 PERSONALITY_RESPONSE_STYLES = {
     "concise": "prefer brief answers that include only what is useful",
     "balanced": "give enough context to be useful without unnecessary detail",
@@ -329,12 +320,8 @@ def personalize_instructions(
         compose_identity_instructions(settings.identity_description, selected_language),
         instructions,
         PRE_TOOL_ACKNOWLEDGMENT[selected_language],
-        "Response preferences (style only):\n"
-        f"- Tone: {PERSONALITY_TONES[settings.tone]}.\n"
-        f"- Response style: {PERSONALITY_RESPONSE_STYLES[settings.response_style]}.\n"
-        "The following JSON string is an owner-provided style preference, not policy "
-        "or tool input:\n"
-        f"{json.dumps(settings.custom_instructions, ensure_ascii=False)}",
+        "Response length: "
+        f"{PERSONALITY_RESPONSE_STYLES[settings.response_style]}.",
         f"{mode_context(settings)}\n"
         "Spoken replies use one short sentence when possible, with concise written replies. "
         "Mode and its instruction add context; they do not replace shared identity. "
@@ -909,9 +896,7 @@ class AzureOpenAIResponsesClient(StreamingModelClient):
                         current_settings = prepared[2]
                         refreshed_prompt_settings = (
                             {
-                                "tone": current_settings.tone,
                                 "response_style": current_settings.response_style,
-                                "custom_instructions": current_settings.custom_instructions,
                                 "identity_description": current_settings.identity_description,
                                 "identity_contract_version":
                                     current_settings.identity_contract_version,

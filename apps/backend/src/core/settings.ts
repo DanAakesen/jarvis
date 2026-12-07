@@ -50,9 +50,7 @@ export interface Settings {
     reasoning: string;
   };
   personality: {
-    tone: 'british_butler' | 'warm' | 'direct' | 'playful';
     responseStyle: 'concise' | 'balanced' | 'detailed';
-    customInstructions: string;
     modeInstructions: Record<'present' | 'away' | 'on_the_move', string>;
   };
   voice: {
@@ -136,9 +134,7 @@ export const defaultSettings: Settings = {
   appearance: { theme: appearanceDefaults.theme },
   jarvis: { model: defaultRoleModels.chat, reasoning: 'none' },
   personality: {
-    tone: 'british_butler',
     responseStyle: 'concise',
-    customInstructions: '',
     modeInstructions: { ...builtInModeInstructions },
   },
   voice: {
@@ -188,7 +184,6 @@ export const settingsOptions = {
   themeMotions: appearanceFieldSchemas.motion.enum!,
   themeDensities: appearanceFieldSchemas.density.enum!,
   reasoningEfforts,
-  personalityTones: ['british_butler', 'warm', 'direct', 'playful'],
   personalityResponseStyles: ['concise', 'balanced', 'detailed'],
   researchDepths,
   researchSettings: researchSettingsBounds,
@@ -212,9 +207,7 @@ const settingKeys = {
     [key, `appearance.${key}`])) as Record<keyof AppearancePreferences, string>,
   jarvis: { model: 'jarvis.model', reasoning: 'jarvis.reasoning_effort' },
   personality: {
-    tone: 'personality.tone',
     responseStyle: 'personality.response_style',
-    customInstructions: 'personality.custom_instructions',
     modeInstructions: {
       present: 'personality.modeInstructions.present',
       away: 'personality.modeInstructions.away',
@@ -318,9 +311,7 @@ function validSetting(
     if (key === 'reasoning') return isOption(value, settingsOptions.reasoningEfforts);
   }
   if (area === 'personality') {
-    if (key === 'tone') return isOption(value, settingsOptions.personalityTones);
     if (key === 'responseStyle') return isOption(value, settingsOptions.personalityResponseStyles);
-    if (key === 'customInstructions') return validInstruction(value);
     if (key === 'modeInstructions') {
       if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
       const instructions = value as Record<string, unknown>;
@@ -501,9 +492,7 @@ const settingsPatchSchema = {
         personality: {
           type: 'object', minProperties: 1, additionalProperties: true,
           properties: {
-            tone: selectSchema(settingsOptions.personalityTones),
             responseStyle: selectSchema(settingsOptions.personalityResponseStyles),
-            customInstructions: { type: 'string', maxLength: 2_000 },
             modeInstructions: {
               type: 'object',
               minProperties: 1,
@@ -1165,9 +1154,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
             personality: {
               type: 'object',
               properties: {
-                tone: selectSchema(settingsOptions.personalityTones),
                 responseStyle: selectSchema(settingsOptions.personalityResponseStyles),
-                customInstructions: { type: 'string', maxLength: 2_000 },
                 modeInstructions: {
                   type: 'object',
                   properties: {
@@ -1179,7 +1166,7 @@ export async function registerSettingsRoutes(app: import('fastify').FastifyInsta
                   additionalProperties: false,
                 },
               },
-              required: ['tone', 'responseStyle', 'customInstructions', 'modeInstructions'],
+              required: ['responseStyle', 'modeInstructions'],
               additionalProperties: false,
             },
             awayMode: { type: 'boolean' },

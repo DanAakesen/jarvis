@@ -60,6 +60,92 @@ afterAll(async () => {
 });
 
 describe('real SQL Server migration contract', () => {
+  it('folds explicit legacy Soul style into Soul and restores it without losing later Soul edits', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
+    const history = await readFile(new URL('0119_profile_history.sql', migrations), 'utf8');
+    const up = await readFile(new URL('0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const down = await readFile(new URL('down/0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const originalSoul = 'I am Jarvis. Be present.';
+    const legacyStyle = 'Use an occasional Danish phrase 🌱; do not overdo it.';
+    const tone = JSON.stringify('british_butler');
+    const style = JSON.stringify(legacyStyle);
+    await pool.request().batch(core);
+    try {
+      await pool.request()
+        .input('soul', sql.NVarChar(sql.MAX), JSON.stringify(originalSoul))
+        .input('tone', sql.NVarChar(sql.MAX), tone)
+        .input('style', sql.NVarChar(sql.MAX), style)
+        .query(`INSERT dbo.settings (scope, [key], value) VALUES
+          (N'global', N'identity.description', @soul),
+          (N'global', N'personality.tone', @tone),
+          (N'global', N'personality.custom_instructions', @style);`);
+      await pool.request().batch(history);
+      await pool.request().batch(up);
+
+      const readSoul = async () => {
+        const row = (await pool.request().query<{ value: string }>(
+          `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'identity.description';`,
+        )).recordset[0];
+        return row ? JSON.parse(row.value) as string : '';
+      };
+      const migratedSoul = await readSoul();
+      expect(migratedSoul).toContain(originalSoul);
+      expect(migratedSoul).toContain(legacyStyle);
+      expect(migratedSoul).toContain('Courteous, composed and precise');
+      expect((await pool.request().query<{ key: string }>(
+        `SELECT [key] FROM dbo.settings WHERE [key] IN (N'personality.tone', N'personality.custom_instructions');`,
+      )).recordset).toEqual([]);
+
+      const editedSoul = migratedSoul.replace(originalSoul, 'I am Jarvis, Dan’s companion.') + '\nOwner edit after migration.';
+      await pool.request().input('soul', sql.NVarChar(sql.MAX), JSON.stringify(editedSoul))
+        .query(`UPDATE dbo.settings SET value=@soul WHERE scope=N'global' AND [key]=N'identity.description';`);
+      await pool.request().batch(down);
+
+      expect(await readSoul()).toBe('I am Jarvis, Dan’s companion.\nOwner edit after migration.');
+      expect((await pool.request().query<{ key: string; value: string }>(
+        `SELECT [key], value FROM dbo.settings WHERE [key] IN (N'personality.tone', N'personality.custom_instructions') ORDER BY [key];`,
+      )).recordset).toEqual([
+        { key: 'personality.custom_instructions', value: style },
+        { key: 'personality.tone', value: tone },
+      ]);
+    } finally {
+      await pool.request().batch('DROP TABLE IF EXISTS dbo.soul_style_retirement_0128, dbo.profile_history, dbo.settings;');
+    }
+  });
+
+  it('refuses to truncate a Unicode Soul that exceeds the limit after folding legacy style', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
+    const history = await readFile(new URL('0119_profile_history.sql', migrations), 'utf8');
+    const up = await readFile(new URL('0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const fullSoul = '🌱'.repeat(3_000);
+    await pool.request().batch(core);
+    try {
+      await pool.request()
+        .input('soul', sql.NVarChar(sql.MAX), JSON.stringify(fullSoul))
+        .input('style', sql.NVarChar(sql.MAX), JSON.stringify('Keep this exact legacy text.'))
+        .query(`INSERT dbo.settings (scope, [key], value) VALUES
+          (N'global', N'identity.description', @soul),
+          (N'global', N'personality.custom_instructions', @style);`);
+      await pool.request().batch(history);
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+      try {
+        await expect(transaction.request().batch(up)).rejects.toThrow('exceeds the 3000-character limit');
+      } finally { await transaction.rollback(); }
+      const soulJson = (await pool.request().query<{ value: string }>(
+        `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'identity.description';`,
+      )).recordset[0]?.value;
+      expect(soulJson).toBe(JSON.stringify(fullSoul));
+      expect((await pool.request().query<{ value: string }>(
+        `SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=N'personality.custom_instructions';`,
+      )).recordset[0]?.value).toBe(JSON.stringify('Keep this exact legacy text.'));
+    } finally {
+      await pool.request().batch('DROP TABLE IF EXISTS dbo.soul_style_retirement_0128, dbo.profile_history, dbo.settings;');
+    }
+  });
+
   it('migrates existing scalar profile settings and only fills an empty About me', async () => {
     const migrations = new URL('../../../../db/migrations/', import.meta.url);
     const transaction = new sql.Transaction(pool);

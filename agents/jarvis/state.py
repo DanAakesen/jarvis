@@ -100,9 +100,7 @@ class ModelSettings:
 
     model: str
     reasoning_effort: str
-    tone: str = "british_butler"
     response_style: str = "concise"
-    custom_instructions: str = ""
     mode: str = "present"
     changed_at: str | None = None
     mode_instructions: dict[str, str] = field(default_factory=dict)

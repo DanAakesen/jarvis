@@ -229,11 +229,9 @@ def _model_settings(value: Any) -> ModelSettings:
         except ValueError:
             pass
     personality = value.get("personality", {})
-    if not isinstance(personality, dict):
+    if not isinstance(personality, dict) or set(personality) != {"responseStyle", "modeInstructions"}:
         raise ValueError("invalid Jarvis settings")
-    tone = personality.get("tone", "british_butler")
     response_style = personality.get("responseStyle", "concise")
-    custom_instructions = personality.get("customInstructions", "")
     mode_instructions = personality.get(
         "modeInstructions", {"present": "", "away": "", "on_the_move": ""}
     )
@@ -283,16 +281,8 @@ def _model_settings(value: Any) -> ModelSettings:
         or not isinstance(away_mode, bool)
         or away_mode != (mode != "present")
         or not valid_changed_at
-        or not isinstance(tone, str)
-        or tone not in {"british_butler", "warm", "direct", "playful"}
         or not isinstance(response_style, str)
         or response_style not in {"concise", "balanced", "detailed"}
-        or not isinstance(custom_instructions, str)
-        or len(custom_instructions) > 2_000
-        or any(
-            ord(character) < 32 and character not in "\n\r\t"
-            for character in custom_instructions
-        )
         or not isinstance(mode_instructions, dict)
         or set(mode_instructions) != {"present", "away", "on_the_move"}
         or any(
@@ -331,9 +321,7 @@ def _model_settings(value: Any) -> ModelSettings:
             "contractVersion": identity_contract_version,
             "identity": {"description": identity_description},
             "personality": {
-                "tone": tone,
                 "responseStyle": response_style,
-                "customInstructions": custom_instructions,
                 "modeInstructions": mode_instructions,
             },
             "mode": mode,
@@ -345,9 +333,7 @@ def _model_settings(value: Any) -> ModelSettings:
     return ModelSettings(
         model=model,
         reasoning_effort=reasoning_effort,
-        tone=tone,
         response_style=response_style,
-        custom_instructions=custom_instructions,
         mode=mode,
         changed_at=changed_at,
         mode_instructions=mode_instructions,

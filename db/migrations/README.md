@@ -182,3 +182,5 @@ Roll back the dependent backend before running it.
 `0122_freeform_memory_categories.sql` widens Personal Memory category labels from the original four values to bounded free-form text. It preserves current and historical rows. Its down batch refuses to revert while any free-form category remains.
 
 `0123_profile_reflection.sql` stores the durable last-processed Dan message ID and latest completed review for daily profile reflection. It links each profile revision to all contributing Dan messages. The reverse migration refuses to discard an advanced cursor or source links beyond the previous schema.
+
+`0128_retire_legacy_soul_style.sql` folds explicitly saved legacy tone and Style notes into Soul, then removes those obsolete settings. An unstored built-in tone is not treated as an owner preference. It retains a migration-only snapshot so the down batch can restore exact previous key values and remove only the unchanged folded text, preserving later Soul edits. The migration refuses to truncate guidance that exceeds the new Soul limit.
