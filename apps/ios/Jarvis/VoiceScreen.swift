@@ -173,7 +173,8 @@ struct VoiceScreenView: View {
                         .frame(maxHeight: .infinity, alignment: .center)
                 }
             }
-            .jarvisThemePadding(.top, fitsBelowOrb ? belowOrb : 0)
+            // This offset is already measured from the resolved orb and safe-area frames.
+            .padding(.top, fitsBelowOrb ? belowOrb : 0) // design-guard: allow numericPadding — offset is resolved from the orb and safe-area frames
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .jarvisAnimation(reduceMotion ? nil : VoiceScreenMetrics.panelMotion, value: fitsBelowOrb)
         }
