@@ -472,6 +472,38 @@ describe('PI gateway', () => {
       const shape = (text: string | undefined, message: string) => text?.replace(/jt-[A-Za-z0-9_-]{22}/u, '[turn]').replace(message, '[message]');
       expect(shape(wake, 'WAKE MESSAGE')).toBe(shape(chat?.replace(personalContextNote + '\n\n', ''), 'CHAT MESSAGE'));
     });
+
+    it('sends the owner-edited Soul to Chat, Voice and a brain wake', async () => {
+      const description = 'Synthetic custom Soul: use direct language and explain uncertainty.';
+      const context = buildPiContext({
+        ...defaultSettings,
+        identity: { ...defaultSettings.identity, description },
+      }, defaultAwayModeState);
+      const soul = context.match(/<jarvis_soul>[\s\S]*?<\/jarvis_soul>/u)?.[0];
+      expect(soul).toContain(description);
+
+      const logs: Array<[string, Record<string, unknown>]> = [];
+      const { gateway, calls } = setup([reply, reply, reply], {
+        context: async () => context, log: (event, fields) => { logs.push([event, fields]); },
+      });
+      const signal = new AbortController().signal;
+      for await (const chunk of gateway.stream({ messageId: '51', sessionId: '7', text: 'VOICE MESSAGE', channel: 'voice' }, '', signal)) void chunk;
+      for await (const chunk of gateway.stream({ messageId: '52', sessionId: '7', text: 'CHAT MESSAGE' }, '', signal)) void chunk;
+      await gateway.runBrain({ runId: 'run-soul', body: 'WAKE MESSAGE' }, signal);
+
+      const texts = turnTexts(calls);
+      expect(texts).toHaveLength(3);
+      expect(texts[0]).toContain(soul);
+      expect(texts[0]).toContain('Channel: voice.');
+      expect(texts[1]).not.toContain(soul); // The shared voice/chat conversation already has this Soul in its history.
+      expect(calls.filter(call => call.url.includes('/responses')).slice(0, 2).map(call => call.body?.conversation))
+        .toEqual(['conv_1', 'conv_1']);
+      expect(texts[2]).toContain(soul); // A wake has a separate conversation and attaches the Soul again.
+      const turnLogs = logs.filter(([event]) => event === 'pi.turn').map(([, fields]) => fields);
+      expect(turnLogs.slice(0, 2).map(({ channel, contextAttached, contextResent }) => [channel, contextAttached, contextResent]))
+        .toEqual([['voice', true, false], ['chat', false, false]]);
+      expect(JSON.stringify(turnLogs)).not.toContain(description);
+    });
   });
 
   it('reports honest errors for a missing agent, rate limiting and a broken stream, with no fallback', async () => {
