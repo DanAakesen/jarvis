@@ -62,7 +62,7 @@ flowchart TB
 | The repository owns | `gpt-6.1-terra`, harness, tools, MCP connection and skills in [definition.json](../agents/pi/definition.json) | `gpt-live-1`, the `live` sub-protocol, client delegation and 24 kHz PCM contract |
 | Deploy after bootstrap | Reads the serving version. For code-owned drift, carries forward its live instruction text, verifies the new version and pins it. No write when the code-owned definition matches. | Verifies the serving technical contract and model deployment; drift fails Deploy. Does not rewrite an existing voice agent. |
 
-Chat and Voice use `manage_foundry_agent` to copy the serving definition when editing, and pin and read back a version when activating. If verification fails, PI reports the last known write and checks before retrying. Settings and deployment tools handle model roles and ARM deployments. PI deployment deletion requires owner confirmation. [Foundry agent API](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/aiproject)
+Chat and Voice use `manage_foundry_agent` to copy the serving definition when editing, and pin and read back a version when activating. If verification fails, PI reports the last known write and checks before retrying. Settings and deployment tools handle model roles and ARM deployments. PI deployment creation and deletion require owner confirmation. [Foundry agent API](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/aiproject)
 
 Seed text applies only at creation. Preserve **KEEP THIS BLOCK** in the live main agent: it defines the turn-reference contract. Do not paste voice text into `jarvis-pi` or change Active during Deploy, which rechecks the serving version before writing and pinning.
 
@@ -268,7 +268,7 @@ Foreground PI tracks input, cached input and output separately; background reser
 ## Invariants to keep
 
 - **P0: same tools in Chat and Voice.** One foreground PI conversation and dispatcher; do not add a second provider or path to mask failure.
-- **Model decides; code proves facts.** No new approval or confirmation gates for PI except delete. That product rule does not remove sign-in, owner identity, data provenance or safe delivery checks. An accepted request or APNs send is not proof of the final outcome.
+- **Model decides; code proves facts.** No new approval or confirmation gates for PI except delete and the approvals Dan keeps: calendar changes, Windows PC control, Foundry model deployment changes, and saving a nutrition estimate, which stays a proposal until he confirms it ([decisions](decisions.md#2026-12-07--local-development-workers-orchestrator-merge-and-approvals-that-stay)). That product rule does not remove sign-in, owner identity, data provenance or safe delivery checks. An accepted request or APNs send is not proof of the final outcome.
 - **Unknown outcomes stay unknown.** Use actual receipts and require a readback before recommending a retry of a potentially committed action.
 - **Qualify the exact tree.** Merge through a PR with independent review and green checks for its current head on current `main`; the PR author may merge after those checks. See [merge and release](agent-context.md#merge-and-release).
 
