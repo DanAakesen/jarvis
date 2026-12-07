@@ -7,6 +7,7 @@ import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import type { ConversationStore } from '../core/conversation-store.js';
 import { coreModule } from '../core/index.js';
+import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
 import { createGoogleModule } from '../google/tools.js';
@@ -44,7 +45,7 @@ const probe: JarvisTool = {
 
 function setup(
   bridges: RemoteMcpBridge[] = [],
-  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore } = {},
+  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore; approvalInterpreter?: ReturnType<typeof createApprovalInterpreter> } = {},
 ) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -77,6 +78,7 @@ function setup(
       recorded.push({ messageId: call.messageId, tool: call.tool });
     } },
     ...(options.conversationStore ? { conversationStore: options.conversationStore } : {}),
+    ...(options.approvalInterpreter ? { approvalInterpreter: options.approvalInterpreter } : {}),
     piAuth: auth,
   });
   apps.push(app);
@@ -1040,16 +1042,18 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     const vault = createVaultModule({
       client: { read: async () => null, write, tree: async () => [] } as never,
       indexStore: { supportsVectorSearch: () => false } as never,
-      memoryStore: { getSourceMessage: async (messageId: string) => ({ messageId, text: 'Add to my pergola note.' }) } as never,
+      memoryStore: { getSourceMessage: async (messageId: string) => ({ messageId, text: 'Append “Build the pergola.” to Personal/Pergola.md.' }) } as never,
     });
     const conversations = {
       getSession: async () => ({ id: '7', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getMessageSessionId: async () => '7',
       getHistory: async () => ({ messages: [{
-        id: '42', sessionId: '7', role: 'dan', text: 'Add to my pergola note.', model: null, at: new Date(),
+        id: '42', sessionId: '7', role: 'dan', text: 'Append “Build the pergola.” to Personal/Pergola.md.', model: null, at: new Date(),
       }] }),
     } as unknown as ConversationStore;
     const { registry, tool } = setup([], {
       tools: vault.tools.filter(({ name }) => name === 'vault_write'), conversationStore: conversations,
+      approvalInterpreter: createApprovalInterpreter({ model: async () => JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     });
     const grant = open(registry);
     grant.discovered.add('vault_write');

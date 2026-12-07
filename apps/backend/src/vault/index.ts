@@ -2,7 +2,7 @@ import type { VaultPreferenceChange } from './notes-preferences.js';
 import type { FastifyRequest } from 'fastify';
 import { isPiCall, isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
-import { approvalDeciderFor, MAX_VAULT_EXPORT_EVIDENCE_BYTES, MAX_VAULT_EXPORT_SUMMARY_CHARS } from '../core/approval-interpreter.js';
+import { approvalDeciderFor, MAX_VAULT_EXPORT_REPLY_CHARS, MAX_VAULT_EXPORT_SUMMARY_CHARS, vaultExportRequestFits } from '../core/approval-interpreter.js';
 import {
   createTaskWriter, TaskWriteError, type TaskCreateInput, type TaskEditInput,
   taskCreateSchema, taskCompleteSchema, taskDeleteSchema, taskEditSchema,
@@ -1650,21 +1650,42 @@ export function createVaultModule(options: {
     proposal: string,
     signal: AbortSignal,
   ): Promise<void> {
-    if (proposal.length > MAX_VAULT_EXPORT_SUMMARY_CHARS ||
-        Buffer.byteLength(proposal, 'utf8') + Buffer.byteLength(source.text, 'utf8') > MAX_VAULT_EXPORT_EVIDENCE_BYTES) {
+    const intent = kind === 'note' ? 'vault_note_request' : kind === 'task_create' ? 'vault_task_request' : 'vault_task_edit_request';
+    const conversationContext = await vaultExportConversationContext(request, source);
+    if (proposal.length > MAX_VAULT_EXPORT_SUMMARY_CHARS || source.text.length > MAX_VAULT_EXPORT_REPLY_CHARS ||
+        !vaultExportRequestFits({ intent, summary: proposal, reply: source.text, ...(conversationContext ? { conversationContext } : {}) })) {
       throw new ToolRefusal('This Vault change is too long to verify in one request. Nothing was written; use the Notes or Tasks editor for the full content.');
     }
     const verdict = await approvalDeciderFor(request)({
       family: 'vault_export',
-      intent: kind === 'note' ? 'vault_note_request' : kind === 'task_create' ? 'vault_task_request' : 'vault_task_edit_request',
+      intent,
       reply: source.text,
       summary: proposal,
+      ...(conversationContext ? { conversationContext } : {}),
       messageId: source.id,
       sessionId: source.sessionId,
       actionKey: `vault-export:${kind}:${createHash('sha256').update(proposal).digest('hex')}`,
     }, signal);
     if (verdict !== 'approve') {
       throw new ToolRefusal('The verified owner message does not request this Vault destination and action. Nothing was written.');
+    }
+  }
+
+  async function vaultExportConversationContext(request: FastifyRequest, source: VerifiedOwnerSource): Promise<string | undefined> {
+    if (!/\b(?:this|that|it|these|those|above|same|det|den|dette|disse|det der|ovenstående|samme)\b/iu.test(source.text)) return undefined;
+    const store = request.server?.conversationStore;
+    if (!store?.getHistory) return undefined;
+    try {
+      const page = await store.getHistory({ sessionId: source.sessionId, before: source.id, limit: 8 });
+      const messages = page.messages.filter(message =>
+        message.sessionId === source.sessionId && ['chat', 'voice'].includes(message.channel) &&
+        BigInt(message.id) < BigInt(source.id) &&
+        (message.role === 'dan' || message.role === 'jarvis')).slice(-4);
+      if (messages.length === 0 || messages.some(message => message.text.length > 1_500)) return undefined;
+      const context = messages.map(message => `${message.role === 'dan' ? 'OWNER' : 'JARVIS'}: ${message.text}`).join('\n');
+      return context.length <= 5_000 ? context : undefined;
+    } catch {
+      return undefined;
     }
   }
 
@@ -1920,6 +1941,8 @@ export function createVaultModule(options: {
               due: editArgs!.input.due ?? null,
               time: editArgs!.input.time ?? null,
               priority: editArgs!.input.priority ?? null,
+              remindAtDue: editArgs!.input.remindAtDue ?? null,
+              timeZone: editArgs!.input.timeZone ?? null,
             },
           });
         await verifyVaultExportIntent(
@@ -2139,11 +2162,27 @@ export function createVaultModule(options: {
             logWrite('error');
             throw new ToolRefusal('The note changed or its read version is missing. Reread with vault_read, reapply the intended changes, and supply expectedSha. Nothing was committed by this attempt.');
           }
+          if (error instanceof VaultAppNotInstalledError) {
+            logWrite('error');
+            throw new ToolFailure('The GitHub App is not installed on DanAakesen/vault with Contents read/write access. Nothing was written.');
+          }
           if (error instanceof VaultFileTooLargeError) {
             logWrite('error');
             throw new ToolFailure('That note is larger than 256 KB, so it cannot be changed here. Nothing was written.');
           }
-          logWrite(error instanceof ToolRefusal ? 'refused' : 'error');
+          if (error instanceof ToolRefusal) {
+            logWrite('refused');
+            throw error;
+          }
+          if (error instanceof ToolFailure) {
+            logWrite('error');
+            throw error;
+          }
+          if (!signal.aborted) {
+            logWrite('error');
+            throw new ToolFailure('Vault could not be read, so nothing was written. Try again when the Vault is available.');
+          }
+          logWrite('error');
           throw error;
         }
         let result: { path: string; commit: string };

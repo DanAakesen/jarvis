@@ -4,15 +4,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
-import { createApprovalInterpreter, type ApprovalModelPrompt } from '../core/approval-interpreter.js';
+import { buildVaultExportApprovalPrompt, createApprovalInterpreter, vaultExportRequestFits, type ApprovalModelPrompt } from '../core/approval-interpreter.js';
 import { piDispatchObjectId } from '../auth/pi-credential.js';
 import { MEMORY_EMBEDDING_DIMENSIONS } from '../core/memory-embeddings.js';
+import { taskLineVersion } from '../proactive/todo-file.js';
 import { isVaultDefaultBranchPush } from '../github/webhook-mapping.js';
 import { createGithubWebhookModule } from '../github/webhook.js';
 import type { BackendModule } from '../modules.js';
 import type { MemoryEmbedder } from '../core/memory-embeddings.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
-import { VAULT_BRANCH, VAULT_REPOSITORY } from './github-client.js';
+import { VAULT_BRANCH, VAULT_REPOSITORY, VaultAppNotInstalledError } from './github-client.js';
 import { createVaultModule, type VaultModule } from './index.js';
 
 const signal = new AbortController().signal;
@@ -92,6 +93,23 @@ async function fixture(
 }
 
 describe('natural-language Vault export intent', () => {
+  it('gives each verifier an exact-request match rubric and measures the complete Foundry request', () => {
+    const intents = ['vault_note_request', 'vault_task_request', 'vault_task_edit_request'] as const;
+    for (const intent of intents) {
+      const prompt = buildVaultExportApprovalPrompt({ intent, summary: '{"destinationPath":"Personal/Note.md"}', reply: 'Save the requested note.' });
+      expect(prompt.system).toContain('Only the current REPLY can grant permission');
+      expect(prompt.system).toContain('unrelated or extra content');
+    }
+    const taskEdit = buildVaultExportApprovalPrompt({
+      intent: 'vault_task_edit_request',
+      summary: '{"destinationPath":"Personal/Task inbox.md","taskLine":4,"currentTaskText":"Call the dentist"}',
+      reply: 'Rename the dentist task.',
+    });
+    expect(taskEdit.system).toContain('file path, line and current text');
+    expect(vaultExportRequestFits({ intent: 'vault_note_request', summary: JSON.stringify({ added: 'x'.repeat(45_000) }), reply: 'Save this note.' })).toBe(false);
+    expect(vaultExportRequestFits({ intent: 'vault_note_request', summary: '{"added":"small note"}', reply: 'Save this note.' })).toBe(true);
+  });
+
   it('does not export a paraphrased private fact when the owner asked only to keep it in Jarvis', async () => {
     const ownerText = 'When I climb the stairs, I run out of breath. Keep this only in my private memory.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
@@ -129,11 +147,11 @@ describe('natural-language Vault export intent', () => {
   });
 
   it('binds owner intent to the exact note path and proposed additions', async () => {
-    const ownerText = 'Please write my grocery list in Personal/Groceries.md.';
+    const ownerText = 'Please write a grocery list with milk and apples in Personal/Groceries.md.';
     const unrelatedPrivateFact = 'My savings balance is 48,000 kroner.';
     const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
       expect(prompt.user).toContain('"destinationPath":"Personal/Groceries.md"');
-      expect(prompt.system).toContain('every substantive addition/replacement match that request');
+      expect(prompt.system).toContain('every proposed addition/replacement consists of content the owner requested');
       if (prompt.user.includes(unrelatedPrivateFact)) return JSON.stringify({ verdict: 'neither', confidence: 0.99 });
       expect(prompt.user).toContain('Milk and apples');
       return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
@@ -192,7 +210,7 @@ describe('natural-language Vault export intent', () => {
   });
 
   it('refuses oversized UTF-8 owner evidence before calling the verifier', async () => {
-    const ownerText = '😀'.repeat(6_000);
+    const ownerText = '😀'.repeat(12_000);
     const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 0.99 }));
     const { call, write } = await fixture(undefined, undefined, ownerText);
 
@@ -259,6 +277,46 @@ describe('natural-language Vault export intent', () => {
       .resolves.toMatchObject({ text: 'Call the dentist', path: 'Personal/Task inbox.md' });
     expect(model).toHaveBeenCalledOnce();
     expect(vault.files.get('Personal/Task inbox.md')).toContain('Call the dentist');
+  });
+
+  it('uses only bounded same-session history to resolve a referenced Vault export', async () => {
+    const ownerText = 'Please add that to my task list.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      expect(prompt.user).toContain('JARVIS: You could add “Water the plants” as a task.');
+      expect(prompt.user).toContain(ownerText);
+      expect(prompt.system).toContain('Only the current REPLY can grant permission');
+      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+    });
+    const { call, vault } = await fixture(undefined, undefined, ownerText);
+    const authorizedRequest = requestForOwnerText(ownerText, model);
+    authorizedRequest.server!.conversationStore!.getHistory = async () => ({ messages: [{
+      id: '41', sessionId: 'turn-1', channel: 'chat', role: 'jarvis', text: 'You could add “Water the plants” as a task.',
+      model: null, at: new Date(), interrupted: false, language: 'en', voiceMinutes: null, toolCalls: [], attachments: [],
+    }], nextCursor: null });
+
+    await expect(call('vault_task_create', { text: 'Water the plants' }, authorizedRequest))
+      .resolves.toMatchObject({ text: 'Water the plants' });
+    expect(vault.files.get('Personal/Task inbox.md')).toContain('Water the plants');
+  });
+
+  it('binds a task edit to the exact existing task and proposed field changes', async () => {
+    const ownerText = 'Rename the dentist task to Call the clinic.';
+    const model = vi.fn(async (prompt: ApprovalModelPrompt) => {
+      expect(prompt.user).toContain('"destinationPath":"Personal/Task inbox.md"');
+      expect(prompt.user).toContain('"taskLine":3');
+      expect(prompt.user).toContain('"currentTaskText":"Call the dentist"');
+      expect(prompt.user).toContain('"text":"Call the clinic"');
+      expect(prompt.system).toContain('identified task, destination');
+      return JSON.stringify({ verdict: 'approve', confidence: 0.99 });
+    });
+    const { call, vault } = await fixture(files => files.seed('Personal/Task inbox.md', '# Inbox\n\n- [ ] Call the dentist\n- [ ] Renew the library books\n'), undefined, ownerText);
+    const version = taskLineVersion('- [ ] Call the dentist');
+
+    await expect(call('vault_task_edit', {
+      path: 'Personal/Task inbox.md', line: 3, text: 'Call the dentist', version, newText: 'Call the clinic',
+    }, requestForOwnerText(ownerText, model))).resolves.toMatchObject({ text: 'Call the clinic' });
+
+    expect(vault.files.get('Personal/Task inbox.md')).toContain('- [ ] Call the clinic');
   });
 
   it('refuses a freeform background task when no stored owner request is supplied', async () => {
@@ -797,6 +855,25 @@ describe('legacy vault title backfill', () => {
 });
 
 describe('a vault write whose commit cannot be confirmed', () => {
+  it('reports an App installation problem from the read preflight without claiming a write may have happened', async () => {
+    const read = vi.fn(async () => { throw new VaultAppNotInstalledError(); });
+    const write = vi.fn(async () => 'unused');
+    const module = createVaultModule({
+      client: { read, write, tree: async () => [] } as never,
+      indexStore: { supportsVectorSearch: () => false } as never,
+      memoryStore: { getSourceMessage: async (messageId: string) => ({ messageId, text: 'Save a note about the pergola.' }) } as never,
+    });
+    const model = vi.fn(async () => JSON.stringify({ verdict: 'approve', confidence: 1 }));
+    const authorizedRequest = requestForOwnerText('Save a note about the pergola.', model);
+    const answer = await callTool(module, 'vault_write', {
+      path: 'Personal/Pergola.md', append: 'Build the pergola.', reason: 'note', automaticCapture: false,
+    }, authorizedRequest).catch(error => error);
+
+    expect(answer.message).toMatch(/GitHub App is not installed.*Nothing was written/u);
+    expect(read).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+  });
+
   /** One tool call through the real tool route, as Jarvis makes it; `confirmation` is what Dan reads. */
   async function viaRoute(module: ReturnType<typeof createVaultModule>, name: string, payload: Record<string, unknown>) {
     const app = buildApp(config, undefined, {

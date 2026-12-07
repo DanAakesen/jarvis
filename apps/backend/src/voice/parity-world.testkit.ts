@@ -11,6 +11,7 @@ import { createConversationModule } from '../core/conversation.js';
 import { coreModule } from '../core/index.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { defaultSettings } from '../core/settings.js';
+import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import type { JarvisTool } from '../core/tool-registry.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
 import type { GoogleApiClient } from '../google/api-client.js';
@@ -352,6 +353,8 @@ export async function createParityWorld(options: WorldOptions = {}): Promise<Par
 
   const toolCallStore = { record: async (call: ToolCallRecord) => { store.toolCalls.push(call); } };
   const app = buildApp(config, logger, {
+    approvalInterpreter: createApprovalInterpreter({ model: async () =>
+      JSON.stringify({ verdict: 'approve', confidence: 1 }) }),
     auth: async () => ({ objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' }),
     conversationStore: store, piAgent: tapped, piAuth: secretAuth, toolCallStore,
     proactiveConversationContext: createProactiveConversationContext(

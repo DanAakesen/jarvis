@@ -1,13 +1,29 @@
 import { randomUUID } from 'node:crypto';
 import type { ModelCatalogue } from '@jarvis/contracts';
-import type { ApprovalModelPort } from './approval-interpreter.js';
+import type { ApprovalModelPort, ApprovalModelPrompt } from './approval-interpreter.js';
 import { isRoleModelSupported } from './model-catalog.js';
 import type { FoundryModelUsage } from './usage.js';
 
-const MAX_REQUEST_BYTES = 40 * 1024;
+export const MAX_APPROVAL_REQUEST_BYTES = 40 * 1024;
+const MAX_APPROVAL_MODEL_NAME_CHARS = 256;
 const MAX_RESPONSE_BYTES = 32 * 1024;
 const MAX_CONTENT_BYTES = 2 * 1024;
 const LOW_EFFORTS = ['none', 'minimal', 'low'] as const;
+
+/** Conservative full-request measurement used before exposing a private Vault proposal to the model. */
+export function approvalRequestFits(prompt: ApprovalModelPrompt): boolean {
+  const body = JSON.stringify({
+    model: 'x'.repeat(MAX_APPROVAL_MODEL_NAME_CHARS),
+    reasoning_effort: 'minimal',
+    response_format: { type: 'json_object' },
+    max_completion_tokens: 1_024,
+    messages: [
+      { role: 'system', content: prompt.system },
+      { role: 'user', content: prompt.user },
+    ],
+  });
+  return Buffer.byteLength(body, 'utf8') <= MAX_APPROVAL_REQUEST_BYTES;
+}
 
 export interface ApprovalModelSelection {
   readonly model: string;
@@ -89,6 +105,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
     const selected = await options.selectModel(signal);
     if (!selected) return undefined;
     signal.throwIfAborted();
+    if (selected.model.length > MAX_APPROVAL_MODEL_NAME_CHARS || selected.reasoningEffort.length > 16) return undefined;
     const body = JSON.stringify({
       model: selected.model,
       reasoning_effort: selected.reasoningEffort,
@@ -101,7 +118,7 @@ export function createFoundryJsonCompletion(options: FoundryApprovalModelOptions
         { role: 'user', content: prompt.user },
       ],
     });
-    if (Buffer.byteLength(body, 'utf8') > MAX_REQUEST_BYTES) return undefined;
+    if (Buffer.byteLength(body, 'utf8') > MAX_APPROVAL_REQUEST_BYTES) return undefined;
     const token = await options.getToken(options.scope, signal);
     signal.throwIfAborted();
     if (typeof token !== 'string' || token.trim().length === 0 || /[\r\n]/u.test(token)) return undefined;
