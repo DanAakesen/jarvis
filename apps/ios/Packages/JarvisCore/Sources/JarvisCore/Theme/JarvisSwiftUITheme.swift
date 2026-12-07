@@ -304,7 +304,23 @@ public extension View {
         design: Font.Design = .default,
         relativeTo style: Font.TextStyle = .body
     ) -> some View {
-        font(.system(size: points, weight: weight, design: design, relativeTo: style))
+        modifier(JarvisThemeFont(points: points, weight: weight, design: design, relativeTo: style))
+    }
+}
+
+private struct JarvisThemeFont: ViewModifier {
+    @ScaledMetric private var points: CGFloat
+    let weight: Font.Weight
+    let design: Font.Design
+
+    init(points: CGFloat, weight: Font.Weight, design: Font.Design, relativeTo style: Font.TextStyle) {
+        _points = ScaledMetric(wrappedValue: points, relativeTo: style)
+        self.weight = weight
+        self.design = design
+    }
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: points, weight: weight, design: design))
     }
 }
 
