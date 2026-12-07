@@ -4,8 +4,9 @@ import { shouldRedact } from '../../vault/index.js';
 import type { PiBrainRunResult } from '../gateway.js';
 import type { PiAreaStore } from '../area.js';
 
-const maxStatement = 3_000;
-const oneLine = (value: string, max: number) => Array.from(value.replace(/\s+/gu, ' ').trim()).slice(0, max).join('');
+const oneLine = (value: string, max: number) => shouldRedact(value)
+  ? '(credential withheld)'
+  : Array.from(value.replace(/\s+/gu, ' ').trim()).slice(0, max).join('');
 
 export interface DecisionRecord {
   readonly runId: string;
@@ -32,10 +33,11 @@ export function renderDecision(record: DecisionRecord): string {
   }
   const toolLine = tools.size === 0 ? 'none' : [...tools].map(([name, { ok, other }]) =>
     `${name} ${ok}${other > 0 ? ` ok, ${other} not ok` : ''}`).join(', ');
-  const told = result.run.sent.length === 0 ? 'nothing' : result.run.sent.map(({ text }) => `"${oneLine(text, 300)}"`).join('; ');
-  const statement = result.text.trim().slice(0, maxStatement);
+  const told = result.run.sent.length === 0 ? 'nothing' : result.run.sent.map(({ text }) =>
+    shouldRedact(text) ? '(withheld: it looked like a credential)' : `"${text.trim()}"`).join('\n');
+  const statement = result.text.trim();
   const statementText = shouldRedact(statement) ? '(withheld: it looked like a credential)' : statement || '(no statement)';
-  const header = `## ${localTimeLabel(record.at)} · run ${record.runId.slice(0, 8)} · ${result.ok ? 'done' : `failed (${record.errorMessage ?? result.outcome})`}`;
+  const header = `## ${localTimeLabel(record.at)} · run ${record.runId} · ${result.ok ? 'done' : `failed (${record.errorMessage ?? result.outcome})`}`;
   return [
     header,
     '',
@@ -45,6 +47,10 @@ export function renderDecision(record: DecisionRecord): string {
     '',
     `Looked with: ${toolLine}.`,
     `Told Dan: ${told}.`,
+    ...(result.run.sent.length ? [`Chat message IDs: ${result.run.sent.map(message => message.messageId).join(', ')}.`] : []),
+    ...result.run.sent.flatMap(message => message.eventRefs?.length
+      ? [`Chat message ${message.messageId} cites: ${message.eventRefs.join(', ')}.`]
+      : []),
     ...(result.run.sent.length === 0 && result.run.outreachHeld ? [`Delivery held: ${result.run.outreachHeld}.`] : []),
     result.run.wrote.length > 0 ? `Wrote: ${result.run.wrote.join(', ')}.` : 'Wrote: nothing.',
     ...(result.run.looked.length > 0 ? [`Looked at watches: ${result.run.looked.join(', ')}.`] : []),
@@ -54,15 +60,14 @@ export function renderDecision(record: DecisionRecord): string {
   ].join('\n');
 }
 
-export function decisionLogPath(at: Date): string {
-  return `PI/Log/${dayKey(at)}.md`;
-}
-
 export function createDecisionLog(options: { readonly area: PiAreaStore }) {
   return {
     async write(record: DecisionRecord, signal: AbortSignal): Promise<void> {
       const day = dayKey(record.at);
-      await options.area.append(decisionLogPath(record.at), `PI decision log ${day}`, renderDecision(record), signal, `PI: decision log ${day}`);
+      // One record per run preserves old daily logs and makes a retry after an uncertain SQL result idempotent.
+      const path = `PI/Log/${day} ${record.runId}.md`;
+      await options.area.transform(path, signal, 'PI: record decision', current =>
+        current === null ? `# PI decision log ${day}\n\n${renderDecision(record)}` : null);
     },
   };
 }

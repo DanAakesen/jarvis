@@ -275,7 +275,7 @@ export function createPiStore(pool: sql.ConnectionPool): PiStore {
         textHash: row.text_hash.trim(),
         text: row.message_text ?? '',
         evidence: Array.isArray(evidence)
-          ? evidence.filter(proactiveEvidence).slice(0, 8)
+          ? evidence.filter(proactiveEvidence)
           : [],
         followUpIds: Array.isArray(followUpIds)
           ? followUpIds.filter((value): value is string => typeof value === 'string').slice(0, 16)

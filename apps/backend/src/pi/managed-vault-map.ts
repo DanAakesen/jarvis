@@ -1,9 +1,25 @@
 import { createHash } from 'node:crypto';
 import type { VaultGraphFile, VaultSearchHit } from '../database/memory-store.js';
 import { hasCredentialMarker, hasSensitiveMarker } from '../core/memory-policy.js';
+import { isInboxPath } from '../inbox/note.js';
+import { createPiArea, type PiVault } from './area.js';
 
 export const MANAGED_VAULT_MAP_PATH = 'PI/Notes/Vault map.md';
 export const MANAGED_VAULT_MAP_MAX_CHARACTERS = 2_400;
+
+/** Reflection can maintain one navigation file in the owner's Vault. */
+export function createManagedVaultMapStore(vault: PiVault) {
+  const area = createPiArea({ vault });
+  return {
+    async readCurrent(signal: AbortSignal) {
+      return (await area.read(MANAGED_VAULT_MAP_PATH, signal))?.content ?? null;
+    },
+    update(expected: string, existed: boolean, sourceHash: string, links: string, signal: AbortSignal) {
+      return area.transform(MANAGED_VAULT_MAP_PATH, signal, 'PI: curate Vault map', current =>
+        updateManagedVaultMap(current, expected, existed, sourceHash, links));
+    },
+  };
+}
 
 const startMarker = '<!-- jarvis-managed-vault-map:start -->';
 const endMarker = '<!-- jarvis-managed-vault-map:end -->';
@@ -16,12 +32,12 @@ export interface VaultMapSource {
 }
 
 export function vaultMapSources(files: readonly VaultGraphFile[]): VaultMapSource[] {
-  const selected = files.filter(({ path, title }) => path && !path.startsWith('PI/') && !path.startsWith('.') &&
+  const selected = files.filter(({ path, title }) => path && !path.startsWith('PI/') && !isInboxPath(path) && !path.startsWith('.') &&
     !/(?:^|\/)\.(?:github|obsidian|codex|vscode)(?:\/|$)/iu.test(path) &&
     !hasCredentialMarker(path) && !hasCredentialMarker(title ?? ''))
     .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || a.path.localeCompare(b.path))
     .slice(0, maxSources)
-    .map(({ path, title }) => ({ path: path.slice(0, 180), title: (title ?? path).slice(0, 200) }));
+    .map(({ path, title }) => ({ path, title: (title ?? path).slice(0, 200) }));
 
   let remaining = maxSourceCharacters;
   return selected.filter(source => {
@@ -34,6 +50,23 @@ export function vaultMapSources(files: readonly VaultGraphFile[]): VaultMapSourc
 
 export function vaultMapSourceHash(sources: readonly VaultMapSource[]): string {
   return createHash('sha256').update(JSON.stringify(sources)).digest('hex');
+}
+
+/** Render references only to indexed Vault files. Reflection can select entries but cannot author Git content. */
+export function renderVaultMapSelection(sources: readonly VaultMapSource[], selected: readonly number[]): string {
+  const links: string[] = [];
+  let remaining = MANAGED_VAULT_MAP_MAX_CHARACTERS;
+  for (const index of new Set(selected)) {
+    const source = sources[index];
+    if (!source || hasSensitiveMarker(source.path) || hasSensitiveMarker(source.title)) continue;
+    const path = source.path.split('/').map(part => encodeURIComponent(part).replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
+    const label = source.title.replace(/[\r\n]/gu, ' ').replace(/[\\[\]<>]/gu, '\\$&');
+    const line = `- [${label}](../../${path})`;
+    if (line.length > remaining) continue;
+    remaining -= line.length + 1;
+    links.push(line);
+  }
+  return links.join('\n');
 }
 
 /** Promote the bounded managed block to the first lexical chunk, away from arbitrary owner headings. */

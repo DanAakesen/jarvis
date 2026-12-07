@@ -18,6 +18,33 @@ public struct VaultNoteSummary: Codable, Equatable, Sendable, Identifiable {
     public var id: String { path }
 }
 
+public enum JarvisInboxScope: String, Codable, Equatable, Sendable {
+    case work
+    case personal
+}
+
+public struct JarvisInboxItem: Decodable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let path: String
+    public let title: String
+    public let excerpt: String
+    public let scope: JarvisInboxScope?
+    public let date: String?
+    public let closed: Bool
+
+    public var isValid: Bool {
+        id.range(of: "^[0-9a-f]{8,32}$", options: .regularExpression) != nil &&
+            path.hasPrefix("Inbox/") && path.hasSuffix(".md") && path.count <= 180 &&
+            !path.contains("..") && title.count <= 120 && excerpt.count <= 280 &&
+            (date.map { $0.range(of: "^\\d{4}-\\d{2}-\\d{2}$", options: .regularExpression) != nil } ?? true)
+    }
+}
+
+private struct InboxItemsEnvelope: Decodable {
+    let items: [JarvisInboxItem]
+    let truncated: Bool
+}
+
 public struct VaultNotePage: Codable, Equatable, Sendable {
     public let notes: [VaultNoteSummary]
     public let limit: Int
@@ -309,6 +336,24 @@ public final class JarvisNotesClient: Sendable {
         try await client.conditionalGet(path: ["notes", "tree"], validator: validator) {
             try Self.parseTree($0.body)
         }
+    }
+
+    public func inboxItems(scope: JarvisInboxScope? = nil) async throws -> [JarvisInboxItem] {
+        let response = try await request(
+            method: .get,
+            path: ["inbox", "items"],
+            query: [
+                URLQueryItem(name: "limit", value: "200"),
+                URLQueryItem(name: "scope", value: scope?.rawValue),
+            ].filter { $0.value != nil },
+            idempotent: true
+        )
+        guard response.body.count <= 512 * 1024,
+              let envelope = try? JSONDecoder().decode(InboxItemsEnvelope.self, from: response.body),
+              envelope.items.count <= 200, envelope.items.allSatisfy(\.isValid) else {
+            throw JarvisNotesClientError.invalidResponse
+        }
+        return envelope.items
     }
 
     private static func parseTree(_ body: Data) throws -> VaultNoteTree {

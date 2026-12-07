@@ -38,6 +38,7 @@ export async function gmailMessageContent(
   messageId: string,
   message: Record<string, unknown>,
   signal: AbortSignal,
+  bodyOffset?: number,
 ) {
   const warnings = new Set<string>();
   const plain: string[] = [];
@@ -105,17 +106,20 @@ export async function gmailMessageContent(
   if (source === 'snippet' || source === 'unavailable') {
     warnings.add('Full message text is unavailable; a preview cannot establish missing reservation details.');
   }
-  if (text.length > maxBodyCharacters) warnings.add('Message text is truncated at 6000 characters.');
+  if (bodyOffset === undefined && text.length > maxBodyCharacters) warnings.add('Message text is truncated at 6000 characters.');
   const alternate = plainBody && htmlBody && plainBody.replace(/\s+/gu, ' ') !== htmlBody ? htmlBody : '';
-  if (alternate.length > maxBodyCharacters) warnings.add('Alternate HTML text is truncated at 6000 characters.');
+  if (bodyOffset === undefined && alternate.length > maxBodyCharacters) warnings.add('Alternate HTML text is truncated at 6000 characters.');
+  const start = bodyOffset ?? 0;
+  const end = start + (bodyOffset === undefined ? maxBodyCharacters : 2500);
   return {
     ...(!text && preview && source !== 'snippet' ? {
       preview: preview.slice(0, maxBodyCharacters), previewTruncated: preview.length > maxBodyCharacters,
     } : {}),
-    ...(alternate ? { alternateBody: alternate.slice(0, maxBodyCharacters), alternateBodyTruncated: alternate.length > maxBodyCharacters } : {}),
-    body: text.slice(0, maxBodyCharacters),
+    ...(alternate ? { alternateBody: alternate.slice(start, end), alternateBodyTruncated: alternate.length > end } : {}),
+    body: text.slice(start, end),
     bodySource: source,
-    bodyTruncated: text.length > maxBodyCharacters,
+    bodyTruncated: text.length > end,
+    ...(bodyOffset !== undefined ? { nextBodyOffset: Math.max(text.length, alternate.length) > end ? end : null } : {}),
     contentWarnings: [...warnings],
   };
 }

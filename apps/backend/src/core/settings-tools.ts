@@ -45,6 +45,10 @@ export async function applySettingsPatch(
   value: unknown,
   signal: AbortSignal,
 ) {
+  if (isObject(value) && isObject(value.memory) && Object.hasOwn(value.memory, 'captureHealthAndFinance') &&
+      request.jarvisPi !== 'turn') {
+    throw new ToolRefusal('Personal Memory preferences can be changed in Settings or by the owner in Chat or Voice.');
+  }
   if (isObject(value) && Object.hasOwn(value, 'xWatchlist')) {
     throw new ToolRefusal('Use proactive_x_watch to add people or topics on X.');
   }

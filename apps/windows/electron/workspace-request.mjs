@@ -122,6 +122,10 @@ export function workspaceRequest(operation, input={}) {
       if(!uuid.test(input.id)||!["seen","useful","wrong","dismiss","snooze","fewer","undo_fewer"].includes(input.action))throw Error("Invalid feedback.");
       return {method:"POST",path:"/proactive/items/"+input.id+"/feedback",body:{action:input.action,...(input.action==="snooze"?{snoozeUntil:input.snoozeUntil}:{})}};
     case "runProactive":return {method:"POST",path:"/proactive/runs"};
+    case "inboxItems": {
+      if(input.scope!==undefined&&!['work','personal'].includes(input.scope))throw new Error("Invalid inbox scope.");
+      return {method:"GET",path:query("/inbox/items",{scope:input.scope,limit:200},["scope","limit"])};
+    }
     case "renewCodex":return {method:"POST",path:"/settings/credentials/codex-login/renew"};
     case "createDeployment":{
       const {model,version,sku,capacity}=input;

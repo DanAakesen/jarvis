@@ -353,8 +353,13 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
   function createEvent(body: unknown): Response {
     if (!isObject(body)) return badRequest('Invalid JSON payload received.');
     for (const key of Object.keys(body)) {
-      if (!['summary', 'description', 'location', 'start', 'end', 'attendees', 'transparency', 'recurrence'].includes(key)) return badRequest(`Invalid JSON payload received. Unknown name "${key}": Cannot find field.`);
+      if (!['id', 'summary', 'description', 'location', 'start', 'end', 'attendees', 'transparency', 'recurrence'].includes(key)) return badRequest(`Invalid JSON payload received. Unknown name "${key}": Cannot find field.`);
     }
+    const requestedId = text(body.id);
+    if (body.id !== undefined && (!requestedId || !/^[0-9a-v]{5,1024}$/u.test(requestedId))) {
+      return badRequest('Invalid value for: id');
+    }
+    if (requestedId && events.has(requestedId)) return failure(409, 'The event ID already exists.', 'duplicate', 'CONFLICT');
     const start = eventTime(body.start, 'start');
     if (start instanceof Response) return start;
     const end = eventTime(body.end, 'end');
@@ -368,7 +373,7 @@ export function createFakeGoogle(runtime: FakeGoogleRuntime): FakeGoogle {
       return badRequest('Timed recurring events require a time zone.');
     }
     const event: FakeEvent = {
-      id: next('conformance', 4), status: 'confirmed', start, end,
+      id: requestedId ?? next('conformance', 4), status: 'confirmed', start, end,
       ...(text(body.summary) === undefined ? {} : { summary: text(body.summary)! }),
       ...(text(body.description) === undefined ? {} : { description: text(body.description)! }),
       ...(text(body.location) === undefined ? {} : { location: text(body.location)! }),

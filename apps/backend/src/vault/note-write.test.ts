@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
+import { piDispatchObjectId } from '../auth/pi-credential.js';
 import { MEMORY_EMBEDDING_DIMENSIONS } from '../core/memory-embeddings.js';
 import { isVaultDefaultBranchPush } from '../github/webhook-mapping.js';
 import { createGithubWebhookModule } from '../github/webhook.js';
@@ -20,9 +21,15 @@ const gardenPlan = '# Garden plan\n\nRaised beds along the south fence.';
 const pergola = {
   path: 'Personal/Pergola.md', content: '# Pergola\n\nBuild a pergola over the terrace.', reason: 'Dan asked for a note', automaticCapture: false,
 };
-const request = { principal: { objectId: 'owner' }, headers: { 'x-jarvis-message-id': '42' } } as unknown as FastifyRequest;
-const callTool = (module: VaultModule, name: string, args: Record<string, unknown>) =>
-  module.tools.find((tool) => tool.name === name)!.execute(args, request, signal) as Promise<Record<string, unknown>>;
+const request = {
+  agentPrincipal: { objectId: piDispatchObjectId }, headers: { 'x-jarvis-message-id': '42' }, jarvisPi: 'turn',
+  server: { conversationStore: { getSession: async () => ({ channel: 'chat' }) } },
+  jarvisConversationMessage: {
+    id: '42', sessionId: 'turn-1', role: 'dan', text: 'Save a note about the pergola.', model: null, at: new Date('2026-12-07T10:00:00Z'),
+  },
+} as unknown as FastifyRequest;
+const callTool = (module: VaultModule, name: string, args: Record<string, unknown>, req: FastifyRequest = request) =>
+  module.tools.find((tool) => tool.name === name)!.execute(args, req, signal) as Promise<Record<string, unknown>>;
 const ownerApp = (...modules: BackendModule[]) => buildApp(config, undefined, {
   modules,
   auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
@@ -105,20 +112,41 @@ describe('vault_search straight after vault_write', () => {
     expect(replaceFile).not.toHaveBeenCalled();
   });
 
-  it('does not embed a manual write to the fixed managed-map path', async () => {
+  it('keeps the fixed managed-map path on its restricted typed update route', async () => {
     const embed = vi.fn(async () => Array.from({ length: MEMORY_EMBEDDING_DIMENSIONS }, () => 0.1));
     const { replaceFile, call } = await fixture(
       vault => vault.seed('PI/Notes/Vault map.md', '# Vault map\n\nOwner prose.'),
       { model: 'fake-embedding-model', embed },
     );
     embed.mockClear();
-    await call('vault_write', {
+    await expect(call('vault_write', {
       path: 'PI/Notes/Vault map.md', append: 'Manual update.', reason: 'Dan requested an edit', automaticCapture: false,
-    });
+    })).rejects.toThrow('managed Vault map is updated only by its restricted route');
 
     const indexed = replaceFile.mock.calls.filter(([path]) => path === 'PI/Notes/Vault map.md').at(-1);
     expect(indexed?.[3].every(({ embedding }) => embedding === null)).toBe(true);
     expect(embed).not.toHaveBeenCalled();
+  });
+
+  it('does not export automatic captures or expose stale PI operational paths through Git search/read', async () => {
+    const { call, module } = await fixture(vault => {
+      vault.seed('PI/Log/old.md', '# Old decision log\n\nStale Git copy.');
+      vault.seed('Inbox/old.md', '# Old inbox item\n\nStale Git copy.');
+      vault.seed('PI/Notes/Personal/owner.md', '# Owner authored\n\nThis nested owner note is not a managed PI document.');
+    });
+    await expect(call('vault_write', {
+      path: 'General/Memory.md', append: 'Automatic capture.', reason: 'capture', automaticCapture: true,
+    })).rejects.toThrow('Automatic working notes and memories stay in Jarvis storage');
+    const wakeRequest = { agentPrincipal: { objectId: 'pi' }, jarvisPi: 'wake', headers: {} } as unknown as FastifyRequest;
+    await expect(callTool(module, 'vault_write', {
+      path: 'General/Memory.md', append: 'Wake capture.', reason: 'background summary', automaticCapture: false,
+    }, wakeRequest)).rejects.toThrow('Background wakes cannot export notes to the Vault');
+    await expect(call('vault_read', { path: 'PI/Log/old.md' })).rejects.toThrow('dedicated route');
+    await expect(call('vault_read', { path: 'PI/Notes/Personal/owner.md' })).resolves.toMatchObject({
+      content: '# Owner authored\n\nThis nested owner note is not a managed PI document.',
+    });
+    const results = await call('vault_search', { query: 'stale Git copy' });
+    expect(results.results).toEqual([]);
   });
 
   it('finds the note Jarvis just saved while the re-index it started is still running', async () => {
@@ -578,13 +606,19 @@ describe('a vault write whose commit cannot be confirmed', () => {
   async function viaRoute(module: ReturnType<typeof createVaultModule>, name: string, payload: Record<string, unknown>) {
     const app = buildApp(config, undefined, {
       modules: [coreModule, module],
-      auth: async () => ({ kind: 'jarvis-agent', objectId: 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef', tenantId: config.auth.tenantId }),
+      auth: async () => ({ kind: 'jarvis-agent', objectId: piDispatchObjectId, tenantId: config.auth.tenantId }),
       toolCallStore: { record: async () => {} },
+      conversationStore: {
+        getSession: async () => ({ channel: 'chat' }),
+        getHistory: async () => ({ messages: [{
+          id: '42', sessionId: 'turn-1', role: 'dan', text: 'Save a note about the pergola.', model: null, at: new Date('2026-12-07T10:00:00Z'),
+        }] }),
+      } as never,
     });
     try {
       const response = await app.inject({
         method: 'POST', url: `/tools/${name}`, payload,
-        headers: { authorization: ['Bearer', 'header.agent.signature'].join(' '), 'x-jarvis-message-id': '42' },
+        headers: { authorization: ['Bearer', 'header.agent.signature'].join(' '), 'x-jarvis-message-id': '42', 'x-jarvis-pi': 'turn' },
       });
       return response.json() as { outcome: string; result: Record<string, unknown>; confirmation: string };
     } finally {

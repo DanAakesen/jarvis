@@ -6,6 +6,21 @@ import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from './activation-slo
 const owner = '11111111-1111-4111-8111-111111111111';
 
 describe('combined PI background slots', () => {
+  it('reserves up to 30 turns after the owner raises the daily allowance', async () => {
+    let now = new Date('2026-11-19T07:00:00Z');
+    const proactive = createMemoryProactiveStore(owner);
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+    expect(await slots.status()).toMatchObject({ allowed: 12, remaining: 12 });
+    await proactive.settings.patch({ backgroundTurnsPerDay: 30 });
+    for (let turn = 1; turn <= 30; turn += 1) {
+      await expect(slots.reserve({ runId: `turn-${turn}`, eventCount: 1, activationType: 'event' }))
+        .resolves.toMatchObject({ allowed: true, status: { used: turn, remaining: 30 - turn } });
+      now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    }
+    await expect(slots.reserve({ runId: 'excess-turn', eventCount: 1, activationType: 'event' }))
+      .resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
+  });
+
   it('shares event and scheduled reservations, survives restart, and enforces spacing and the owner allowance', async () => {
     let now = new Date('2026-11-19T09:00:00.000Z');
     const queue = createMemoryEventQueueStore();

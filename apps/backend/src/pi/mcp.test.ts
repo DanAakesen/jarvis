@@ -9,6 +9,7 @@ import type { ConversationStore } from '../core/conversation-store.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { createLogger } from '../logging.js';
+import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
 import { createVaultModule } from '../vault/index.js';
 import { requestIdentity } from './mcp.js';
@@ -20,6 +21,7 @@ import { brainOnlyTools } from './brain/policy.js';
 import { createBrainTools } from './brain/tools.js';
 import { createSituationTools } from './situation-tools.js';
 import { createWatchTools } from './watch/tools.js';
+import { createPiAreaTools } from './area-tools.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const secret = 'A'.repeat(43);
@@ -42,7 +44,7 @@ const probe: JarvisTool = {
 
 function setup(
   bridges: RemoteMcpBridge[] = [],
-  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean } = {},
+  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore } = {},
 ) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -74,6 +76,7 @@ function setup(
       if (options.auditDown === true) throw new Error('audit store is down');
       recorded.push({ messageId: call.messageId, tool: call.tool });
     } },
+    ...(options.conversationStore ? { conversationStore: options.conversationStore } : {}),
     piAuth: auth,
   });
   apps.push(app);
@@ -110,6 +113,27 @@ const initialize = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo
 const live = () => new AbortController().signal;
 
 describe('PI MCP server', () => {
+  it('discovers the SQL PI note reader in interactive turns and wakes', async () => {
+    const area = { list: async () => [], read: async () => null };
+    const { registry, tool } = setup([], {
+      tools: createPiAreaTools(area as never, config.auth.ownerObjectId),
+    });
+    const chat = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: live() });
+    const wake = registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000033', sent: [], wrote: [], looked: [] },
+    });
+    const discovered = async (turn: string, name: string) => {
+      const { result } = (await tool('find_tools', { turn, query: name })).body!;
+      return [...result.tools, ...result.otherMatches].some((entry: { name: string }) => entry.name === name);
+    };
+
+    for (const name of ['pi_notes_list', 'pi_note_read']) {
+      expect(await discovered(chat.turn, name)).toBe(true);
+      expect(await discovered(wake.turn, name)).toBe(true);
+    }
+  });
+
   it('opens only to the static PI credential, and only on its own route', async () => {
     const { rpc, app } = setup();
     expect((await rpc(undefined, 'initialize', initialize)).status).toBe(401);
@@ -438,6 +462,47 @@ describe('PI MCP server', () => {
     const unseen = await tool('call_tool', { turn: grant.turn, name: 'probe_echo', arguments: { text: 'x' } });
     expect(unseen.body).toMatchObject({ outcome: 'refused' });
   });
+
+  it('reads the changed Gmail thread and primary calendar event through the regular background tool door', async () => {
+    const google = { request: async (_api: string, path: string) => {
+      if (path.startsWith('/users/me/threads/thread-1?')) return { messages: [{ id: 'm1' }] };
+      if (path === '/users/me/messages/m1?format=full') return { internalDate: '1750000000000',
+        payload: { headers: [], mimeType: 'text/plain', body: { data: Buffer.from('The room moved to 4B.').toString('base64url') } } };
+      if (path === '/calendars/primary/events/evt') return { id: 'evt', status: 'cancelled' };
+      throw new Error('Unexpected Google read');
+    } };
+    const longNote = { path: 'Loose Ends.md', sha: 'a'.repeat(40), content: 'x'.repeat(24_100) };
+    const vaultRead: JarvisTool = {
+      name: 'vault_read', description: 'Read one Vault note. Keyword: note.',
+      inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+      execution: { defaultEffect: 'read' }, execute: async () => longNote,
+    };
+    const tools = [...createGoogleModule(google, { timeZone: 'Europe/Copenhagen' }).tools
+      .filter(t => t.name === 'mail_search' || t.name === 'calendar_list_events'), vaultRead];
+    const { registry, tool } = setup([], { tools });
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: '00000000-0000-4000-8000-000000000001', sent: [], wrote: [], looked: [] },
+      activation: { id: '00000000-0000-4000-8000-000000000001', type: 'event', source: 'timer', slotKey: null,
+        stateRevision: 0, stateHash: null, policyRevision: 'a'.repeat(64), staleSources: 0, disabledSources: [] } });
+    for (const [name, args, expected] of [
+      ['mail_search', { threadId: 'thread-1' }, { messages: [{ id: 'm1', body: 'The room moved to 4B.' }] }],
+      ['calendar_list_events', { eventId: 'evt' }, { event: { id: 'evt', status: 'cancelled' } }],
+    ] as const) {
+      await tool('find_tools', { turn: grant.turn, query: name });
+      const read = await tool('call_tool', { turn: grant.turn, name, arguments: args });
+      expect(read.body).toMatchObject({ outcome: 'ok', result: expected });
+    }
+    await tool('find_tools', { turn: grant.turn, query: 'vault_read' });
+    const noteRead = await tool('call_tool', { turn: grant.turn, name: 'vault_read', arguments: { path: longNote.path } });
+    expect(noteRead.body).toMatchObject({ outcome: 'ok', result: {
+      truncated: true, evidence: { source: 'notes', ref: expect.stringMatching(/^vault-revision:/u) },
+    } });
+    expect(grant.brain?.evidence).toMatchObject([
+      { source: 'mail', ref: 'gmail-message:m1', origin: 'direct' },
+      { source: 'calendar', ref: 'calendar-event:evt', origin: 'direct' },
+      { source: 'notes', ref: expect.stringMatching(/^vault-revision:/u), origin: 'direct' },
+    ]);
+  }, 30_000);
 
   it('hides and refuses automatic mail tools when Mail is disabled', async () => {
     const mail: JarvisTool = {
@@ -977,7 +1042,15 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       indexStore: { supportsVectorSearch: () => false } as never,
       memoryStore: { getSourceMessage: async (messageId: string) => ({ messageId, text: 'Add to my pergola note.' }) } as never,
     });
-    const { registry, tool } = setup([], { tools: vault.tools.filter(({ name }) => name === 'vault_write') });
+    const conversations = {
+      getSession: async () => ({ id: '7', channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getHistory: async () => ({ messages: [{
+        id: '42', sessionId: '7', role: 'dan', text: 'Add to my pergola note.', model: null, at: new Date(),
+      }] }),
+    } as unknown as ConversationStore;
+    const { registry, tool } = setup([], {
+      tools: vault.tools.filter(({ name }) => name === 'vault_write'), conversationStore: conversations,
+    });
     const grant = open(registry);
     grant.discovered.add('vault_write');
     const append = { path: 'Personal/Pergola.md', append: 'Build the pergola.', reason: 'Dan asked for it', automaticCapture: false };

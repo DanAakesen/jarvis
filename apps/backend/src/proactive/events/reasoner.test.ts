@@ -100,11 +100,12 @@ describe('cheap rules', () => {
   });
   const base = { now: NOW, sourceEnabled: true, escalatedLastHour: 0 };
 
-  it('keeps worker and budget events and filters all GitHub activity', () => {
+  it('keeps GitHub events for ordinary review and suppresses duplicate alert and worker mirrors', () => {
     expect(applyRules(event({}), base).keep).toBe(true);
     expect(applyRules(event({ source: 'alert', kind: 'budget_threshold' }), base).keep).toBe(true);
-    expect(applyRules(event({ source: 'github', kind: 'workflow_run.failure' }), base)).toEqual({ keep: false, reason: 'github_context_only' });
+    expect(applyRules(event({ source: 'github', kind: 'workflow_run.failure' }), base).keep).toBe(true);
     expect(applyRules(event({ source: 'alert', kind: 'deployment_failure' }), base).reason).toBe('github_context_only');
+    expect(applyRules(event({ source: 'worker', kind: 'task.pull_request_opened' }), base).reason).toBe('github_context_only');
   });
 
   it('drops stale events, disabled sources, over-rate sources and exhausted retries', () => {

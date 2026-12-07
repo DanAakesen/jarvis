@@ -182,3 +182,11 @@ Roll back the dependent backend before running it.
 `0122_freeform_memory_categories.sql` widens Personal Memory category labels from the original four values to bounded free-form text. It preserves current and historical rows. Its down batch refuses to revert while any free-form category remains.
 
 `0123_profile_reflection.sql` stores the durable last-processed Dan message ID and latest completed review for daily profile reflection. It links each profile revision to all contributing Dan messages. The reverse migration refuses to discard an advanced cursor or source links beyond the previous schema.
+
+`0124_google_change_cursors.sql` checkpoints Inbox history and the primary Google Calendar by owner, account and source generation. Minimal item snapshots preserve inbox membership and prior event times for archived messages, moved events and cancellations. A compare-and-set transaction saves each page and its snapshots together. Expired provider cursors establish a fresh baseline without replaying old items as new. The reverse migration refuses to discard populated checkpoints.
+
+`0125_pi_batch_evidence.sql` keeps the full verified source references for a finding that connects several events. The down migration preserves existing receipts and refuses to reinstate the former size limit if a receipt exceeds it.
+
+`0126_proactive_turn_allowance.sql` allows 1–30 combined background turns per day. Existing settings and the default of 12 are preserved. Before rolling back, reduce any saved allowance above 12.
+
+`0127_operational_documents.sql` creates the owner-scoped store for Inbox items and PI working records. It creates no Inbox items, wakes or delivery receipts. The cutover imports and verifies the legacy content in one transaction. Imported paths and hashes remain available for cleanup verification after items are edited or closed. The reverse migration refuses to discard an activated store.

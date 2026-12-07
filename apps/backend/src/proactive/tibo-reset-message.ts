@@ -1,5 +1,3 @@
-import { hasCredentialMarker } from '../core/memory-policy.js';
-
 const pacific = 'America/Los_Angeles';
 const danishTime = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Europe/Copenhagen', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
@@ -46,7 +44,6 @@ export function formatTiboResetPost(post: { id: string; text: string; createdAt:
   if (!updates.length) return null;
   const localTime = updates.map(sentence => announcedTime(sentence, posted)).find(Boolean);
   const headline = localTime ? `Codex reset · ${localTime} Copenhagen time` : 'Codex reset update';
-  const excerpt = text.length > 750 ? text.slice(0, 748).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() + '…' : text;
   const source = `Tibo on X · ${danishTime.format(posted)} Copenhagen time\nhttps://x.com/thsottiaux/status/${post.id}`;
-  return (hasCredentialMarker(text) ? [headline, source] : [headline, excerpt, source]).join('\n');
+  return [headline, source].join('\n');
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readWakeSources } from './wake-sources.js';
-import { createXSource } from '../../proactive/sources/x.js';
+import { readLooseEnds, readWakeSources } from './wake-sources.js';
+import { createXSource, searchRecentX } from '../../proactive/sources/x.js';
 import { defaultProactiveSettings } from '../../proactive/store.js';
 import { contextOnlyReason } from '../../proactive/events/types.js';
 import { createTodosSource } from '../../proactive/sources/todos.js';
@@ -14,6 +14,40 @@ function context(): SourceContext {
 function file(path: string, content: string) { return { path, sha: 'a'.repeat(40), content }; }
 
 describe('sources on an admitted review', () => {
+  it('uses one recent-search page outside watch rules and meters only IDs, even when X offers another page', async () => {
+    const ctx = context();
+    const record = vi.fn(async () => {});
+    const fetcher = vi.fn(async (url: URL | RequestInfo) => {
+      const request = new URL(String(url));
+      expect(request.searchParams.get('query')).toBe('new public standard');
+      expect(request.searchParams.get('max_results')).toBe('10');
+      return Response.json({ meta: { result_count: 1, next_token: 'another-page' },
+        data: [{ id: '765', text: 'A new public standard was published.', created_at: ctx.now.toISOString() }] });
+    });
+    const result = await searchRecentX('new public standard', 'fixture', ctx, fetcher, record);
+    expect(result.facts[0]?.ref).toBe('x:post:765');
+    expect(record.mock.calls).toEqual([[['765'], ctx.now]]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const denied = await searchRecentX('new public standard', 'fixture', ctx, async () => new Response(null, { status: 402 }), record);
+    expect(denied).toMatchObject({ state: 'unavailable', reason: 'credits_exhausted' });
+    expect(record).toHaveBeenCalledTimes(1);
+  });
+  it('reads the current priorities without searching X or resurfacing legacy post copies', async () => {
+    const ctx = context();
+    const source = createXSource('test-token', { read: async path => file(path, 'query: handoffs') },
+      vi.fn(() => { throw Error('unexpected network request'); }));
+    const read = vi.spyOn(source, 'read');
+    let revision = 'old';
+    const vault = { read: async (path: string) => file(path, 'Other priority. '.repeat(160) + revision) };
+    expect((await readWakeSources([source], ctx, vault)).join(' ')).toContain('old');
+    revision = 'Mobile handoffs';
+    expect((await readWakeSources([source], ctx, vault)).join(' ')).toContain(revision);
+    expect(read).not.toHaveBeenCalled();
+    const path = 'Inbox/2026-12-03 X post 123.md';
+    const inbox = { rows: async () => [{ path, itemId: '23', sha: null, lastNudgedAt: null, lastNudgeItemId: null,
+      lastFeedback: null, lastFeedbackAt: null, createdAt: ctx.now }] };
+    expect(await readLooseEnds(inbox, ctx.signal)).toEqual([]);
+  });
   it('includes active-vault tasks and current priorities only when their switches allow it', async () => {
     const ctx = context();
     const path = 'General/Workshop.md';
@@ -28,6 +62,9 @@ describe('sources on an admitted review', () => {
     ctx.settings.sources.todos = false;
     expect(await readWakeSources([tasks], ctx, vault)).toEqual([]);
     for (const source of ['notes', 'todos', 'x']) expect(contextOnlyReason({ source, kind: 'observation.changed' })).toBeTruthy();
+    expect(contextOnlyReason({ source: 'notes', kind: 'vault.changed' })).toBeUndefined();
+    expect(contextOnlyReason({ source: 'github', kind: 'issues.opened' })).toBeUndefined();
+    expect(contextOnlyReason({ source: 'alert', kind: 'deployment_failure' })).toBe('github_context_only');
     expect(contextOnlyReason({ source: 'reminder', kind: 'reminder.delivery_failed' })).toBeUndefined();
   });
 

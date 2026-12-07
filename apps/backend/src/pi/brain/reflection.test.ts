@@ -45,6 +45,7 @@ describe('daily PI profile reflection', () => {
       });
     });
     const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
       onStage: stage => stages.push(stage),
       messages: { async readAfter(after, limit) { return messages.filter(row => BigInt(row.id) > BigInt(after)).slice(0, limit); } },
       cursor,
@@ -73,6 +74,7 @@ describe('daily PI profile reflection', () => {
     const generate = vi.fn(async () => '{}');
     const cursor = createMemoryProfileReflectionCursorStore('4');
     const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return []; } }, cursor,
       profile: { async read() { return ''; }, async write() {} },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -81,6 +83,29 @@ describe('daily PI profile reflection', () => {
     await expect(job.run(new AbortController().signal)).resolves.toMatchObject({ outcome: 'idle', messages: 0 });
     expect(generate).not.toHaveBeenCalled();
     expect(await cursor.read()).toBe('4');
+  });
+
+  it.each([false, true])('honors the capture switch at write time (enabled at start: %s)', async (enabledAtStart) => {
+    let enabled = enabledAtStart;
+    const save = vi.fn(async () => { throw new Error('unexpected memory write'); });
+    const embed = vi.fn(async () => [0]);
+    const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: enabled }),
+      messages: { readAfter: async () => messages },
+      cursor: createMemoryProfileReflectionCursorStore('2'),
+      profile: { read: async () => '', write: async () => {} },
+      memory: { supportsVectorSearch: () => true, save },
+      embedder: { model: 'fixture', embed }, embeddingModel: 'fixture',
+      generate: async prompt => {
+        if (!enabledAtStart) expect(prompt).toContain('capture is off');
+        enabled = false;
+        return JSON.stringify({ memories: [{ category: 'Exercise', key: 'activity', content: 'Runs before work.', sourceMessageId: '3' }] });
+      },
+      now: () => new Date('2026-12-06T21:00:00Z'),
+    });
+    await expect(job.run(new AbortController().signal)).resolves.toMatchObject({ memoriesSaved: 0, cursorMessageId: '4' });
+    expect(save).not.toHaveBeenCalled();
+    expect(embed).not.toHaveBeenCalled();
   });
 
   it('curates and indexes the fixed Vault map in the same budgeted reflection completion', async () => {
@@ -99,10 +124,11 @@ describe('daily PI profile reflection', () => {
       return JSON.stringify({
         aboutMe: null,
         memories: [],
-        vaultMap: 'Projects/Jarvis.md holds current project decisions.',
+        vaultMap: [0, 0, 999],
       });
     });
     const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return 'Dan builds Jarvis.'; }, async write() {} },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -118,8 +144,35 @@ describe('daily PI profile reflection', () => {
     expect(update.mock.calls[0]![0]).toBe(currentManaged);
     expect(update.mock.calls[0]![1]).toBe(true);
     expect(update.mock.calls[0]![2]).toMatch(/^[a-f0-9]{64}$/u);
+    expect(update.mock.calls[0]![3]).toBe('- [Jarvis](../../Projects/Jarvis.md)');
     expect(indexWritten).toHaveBeenCalledOnce();
     expect(await cursor.read()).toBe('3');
+  });
+
+  it('stores a consented, source-cited private fact only in the runtime store', async () => {
+    const fact = 'My medical exercise plan includes pool sessions on Tuesdays.';
+    const save = vi.fn(async () => ({ changed: true, created: true, memory: {} as never }));
+    const update = vi.fn(async () => ({ changed: true, content: 'unexpected' }));
+    const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true, captureHealthAndFinance: true }),
+      messages: { readAfter: async () => [{ id: '18', text: fact, at: new Date('2026-01-03T00:00:00Z') }] },
+      cursor: createMemoryProfileReflectionCursorStore('17'),
+      profile: { read: async () => '', write: async () => {} },
+      memory: { supportsVectorSearch: () => false, save }, embeddingModel: 'fixture',
+      vaultMap: {
+        readSources: async () => [{ path: 'Projects/Demo.md', blobSha: 'b', title: 'Demo', updatedAt: new Date() }],
+        readCurrent: async () => null, update, indexWritten: async () => {},
+      },
+      generate: async () => JSON.stringify({
+        memories: [{ category: 'exercise', key: 'pool', content: fact, sourceMessageId: '18' }], vaultMap: [0],
+      }),
+      now: () => new Date('2026-01-03T21:00:00Z'),
+    });
+    await expect(job.run(new AbortController().signal)).resolves.toMatchObject({ memoriesSaved: 1 });
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ content: fact, source: { kind: 'conversation', messageId: '18' } }), expect.any(AbortSignal));
+    expect(update).toHaveBeenCalledOnce();
+    expect(update.mock.calls[0]?.[3]).toContain('Projects/Demo.md');
+    expect(update.mock.calls[0]?.[3]).not.toContain(fact);
   });
 
   it('keeps reflection working when the SQL Vault inventory is unavailable', async () => {
@@ -130,6 +183,7 @@ describe('daily PI profile reflection', () => {
       return JSON.stringify({ aboutMe: null, memories: [] });
     });
     const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return 'Dan builds Jarvis.'; }, async write() {} },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -145,11 +199,13 @@ describe('daily PI profile reflection', () => {
     expect(await cursor.read()).toBe('3');
   });
 
-  it('ignores malformed optional map output without losing valid profile and memory updates', async () => {
+  it('keeps reflection prose out of Git while applying valid private profile and memory updates', async () => {
     let profile = 'Dan lives in Copenhagen.';
     const saved: unknown[] = [];
+    const update = vi.fn(async () => ({ changed: true, content: 'unexpected' }));
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return profile; }, async write(content) { profile = content; } },
       memory: {
@@ -158,20 +214,21 @@ describe('daily PI profile reflection', () => {
       } as Pick<MemoryStore, 'supportsVectorSearch' | 'save'>,
       vaultMap: {
         async readSources() { return [{ path: 'Projects/Jarvis.md', blobSha: 'b', title: 'Jarvis', updatedAt: new Date() }]; },
-        async readCurrent() { return null; }, update: async () => ({ changed: true, content: 'unexpected' }),
+        async readCurrent() { return null; }, update,
         indexWritten: async () => {},
       },
       embeddingModel: 'fake',
       generate: async () => JSON.stringify({
         aboutMe: { content: 'Dan lives in Copenhagen and runs.', sourceMessageIds: ['3'] },
         memories: [{ category: 'Exercise', key: 'running', content: 'Dan started running.', sourceMessageId: '3' }],
-        vaultMap: { injected: true },
+        vaultMap: 'Private fixture from a conversation. This text must never enter a Git commit.',
       }),
       now: () => new Date('2026-12-06T21:00:00Z'),
     });
     await expect(job.run(new AbortController().signal)).resolves.toMatchObject({ outcome: 'completed', profileChanged: true, memoriesSaved: 1 });
     expect(profile).toContain('Dan lives in Copenhagen and runs.');
     expect(saved).toHaveLength(1);
+    expect(update).not.toHaveBeenCalled();
     expect(await cursor.read()).toBe('3');
   });
 
@@ -179,6 +236,7 @@ describe('daily PI profile reflection', () => {
     const write = vi.fn(async () => {});
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return ''; }, write },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },
@@ -197,6 +255,7 @@ describe('daily PI profile reflection', () => {
     const cursor = createMemoryProfileReflectionCursorStore('2');
     const write = vi.fn(async () => {});
     const job = createProfileReflectionJob({
+      captureSettings: async () => ({ automaticCapture: true }),
       messages: { async readAfter() { return [messages[0]!]; } }, cursor,
       profile: { async read() { return ''; }, write },
       memory: { supportsVectorSearch: () => false, async save() { throw new Error('unexpected'); } },

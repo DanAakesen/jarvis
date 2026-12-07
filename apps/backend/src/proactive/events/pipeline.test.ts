@@ -58,13 +58,13 @@ describe('event pipeline', () => {
     expect(claim).not.toHaveBeenCalled();
   });
 
-  it('filters routine events without a model call', async () => {
+  it('sends GitHub events to the reasoner while filtering a duplicate deployment alert', async () => {
     const { pipeline, enqueue, reason, queue } = setup();
     await enqueue(event({ source: 'github', kind: 'workflow_run.success' }));
     await enqueue(event({ source: 'alert', kind: 'deployment_failure' }));
     const result = await pipeline.tick(signal);
-    expect(result).toMatchObject({ outcome: 'filtered', claimed: 2, dropped: 2 });
-    expect(reason).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ outcome: 'done', claimed: 2, dropped: 1 });
+    expect(reason).toHaveBeenCalledTimes(1);
     expect(await queue.hasWork(NOW)).toBe(false);
   });
 

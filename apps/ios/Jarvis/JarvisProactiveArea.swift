@@ -9,6 +9,7 @@ struct JarvisProactiveArea: View {
     private static let disclosureIndicatorHeight: CGFloat = 24
 
     let client: JarvisProactiveClient?
+    let notesClient: JarvisNotesClient?
     let settingsClient: JarvisSettingsClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
@@ -62,6 +63,8 @@ struct JarvisProactiveArea: View {
     @State private var checkMessage: CheckMessage?
     @State private var reloadToken = 0
     @State private var showsXWatches = false
+    @State private var inboxItems: JarvisInsightsLoad<[JarvisInboxItem]> = .loading
+    @State private var inboxScope: JarvisInboxScope?
 
     private var now: Date { fixedNow ?? Date() }
     private var loadedStatus: JarvisProactiveStatus? {
@@ -118,6 +121,7 @@ struct JarvisProactiveArea: View {
         #endif
         .task(id: PollKey(active: scenePhase == .active, token: reloadToken)) { await poll() }
         .task(id: tab) { await loadEarlierIfNeeded() }
+        .task(id: "\(reloadToken):\(inboxScope?.rawValue ?? "all")") { await loadInbox() }
         .task(id: pendingNotificationID) { await openNotification() }
     }
 
@@ -262,6 +266,7 @@ struct JarvisProactiveArea: View {
     @ViewBuilder private var content: some View {
         JarvisThemeVStack(spacing: .large) {
             itemsCard
+            inboxCard
             if (loadedStatus != nil && statusRefreshFailed) || (itemsLoaded && itemsFailure != nil) {
                 HStack {
                     Text(text(.refreshFailedShowingSaved)).font(.footnote).foregroundStyle(JarvisTextTone.secondary.style)
@@ -289,6 +294,66 @@ struct JarvisProactiveArea: View {
                 nextCheckCard(loadedStatus)
             }
             runsCard
+        }
+    }
+
+    private var inboxCard: some View {
+        JarvisInsightsCard(title: "Inbox") {
+            JarvisThemeVStack(alignment: .leading, spacing: .medium) {
+                Picker("Scope", selection: $inboxScope) {
+                    Text("All").tag(JarvisInboxScope?.none)
+                    Text("Work").tag(JarvisInboxScope?.some(.work))
+                    Text("Personal").tag(JarvisInboxScope?.some(.personal))
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("proactive.inbox.scope")
+                switch inboxItems {
+                case .loading:
+                    JarvisInsightsStateView(kind: .loading, language: language, identifier: "proactive.inbox.loading")
+                case .failed(let failure):
+                    JarvisInsightsStateView(kind: .failure(failure), language: language, identifier: "proactive.inbox.error") {
+                        Task { await loadInbox() }
+                    }
+                case .loaded(let items):
+                    if items.isEmpty {
+                        JarvisInsightsStateView(kind: .empty, emptyTitle: "No open Inbox items in this scope.", language: language,
+                            identifier: "proactive.inbox.empty")
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(items) { item in
+                                JarvisThemeVStack(alignment: .leading, spacing: .xSmall) {
+                                    JarvisThemeHStack(spacing: .small) {
+                                        Text(item.title).font(.headline).fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 0)
+                                        Text(item.scope.map { $0 == .work ? "Work" : "Personal" } ?? "Unscoped")
+                                            .font(.caption).foregroundStyle(JarvisTextTone.secondary.style)
+                                    }
+                                    if !item.excerpt.isEmpty {
+                                        Text(item.excerpt).font(.subheadline).foregroundStyle(JarvisTextTone.secondary.style)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .jarvisListRow(separator: item.id != items.last?.id)
+                            }
+                        }
+                        .accessibilityIdentifier("proactive.inbox.items")
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadInbox() async {
+        guard let notesClient else {
+            inboxItems = .failed(.notConfigured)
+            return
+        }
+        inboxItems = .loading
+        do {
+            inboxItems = .loaded(try await notesClient.inboxItems(scope: inboxScope))
+        } catch {
+            inboxItems = .failed(JarvisInsightsFailure(error))
         }
     }
 

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { UsageStore } from '../../core/usage.js';
 import { copenhagenDateStart, dayKey, localTimeLabel, shiftDate } from '../time.js';
-import type { ProactiveSource, SourceId, SourceResult } from '../types.js';
+import type { ProactiveSource, SourceId, SourceResult, SourceStatus } from '../types.js';
 import type { ProactiveSettings } from '../types.js';
 import type { EventQueueStore } from './event-queue.js';
 import { digestFact } from './digest.js';
@@ -95,10 +95,8 @@ export function createTimerProducer(options: {
 }
 
 /**
- * Mail and calendar have no change notification this backend can receive (Gmail push needs Google Pub/Sub,
- * a new cloud service), so the existing read-only sources are polled. Each fact keeps one dedupe key; the
- * queue's unique key is the memory of what was already seen. The first poll of a source is a baseline.
- * A calendar poll also queues one `calendar.clash` event per pair of overlapping entries.
+ * The regular poll updates situation snapshots and finds calendar clashes. Production Google changes
+ * use their own durable provider cursors so a bounded situation sample never limits event discovery.
  */
 export function createSourceChangePoller(options: {
   sources: readonly ProactiveSource[];
@@ -110,6 +108,8 @@ export function createSourceChangePoller(options: {
   logger?: ProducerLogger;
   settings: () => Promise<ProactiveSettings>;
   allowed?: () => Promise<boolean>;
+  googleChanges?: (source: 'mail' | 'calendar', generation: string, signal: AbortSignal) => Promise<void>;
+  googleSourceStatuses?: () => Promise<readonly SourceStatus[]>;
   observe?: (source: SourceId, result: SourceResult, signal: AbortSignal) => Promise<{
     readonly changed: boolean;
     readonly baseline: boolean;
@@ -223,7 +223,7 @@ export function createSourceChangePoller(options: {
     if (result.state !== 'ok') return;
     const id = source.id;
     const events = [
-      ...result.facts.map((fact) => factEvent(id, fact, now)),
+      ...(options.googleChanges ? [] : result.facts.map((fact) => factEvent(id, fact, now))),
       // Overlapping calendar entries are found in the facts just read; there is no second read.
       ...(id === 'calendar' ? clashEvents(result.facts, now) : []),
     ];
@@ -258,10 +258,20 @@ export function createSourceChangePoller(options: {
     const enabled = options.sources.filter((source) =>
       source.id !== 'weather' && !settings.paused && settings.sources[source.id] &&
       (source.id === 'mail' || source.id === 'calendar' || options.observe !== undefined));
+    let googleStatuses: Promise<readonly SourceStatus[]> | undefined;
     for (let offset = 0; offset < enabled.length && !stopped; offset += 3) {
       await Promise.all(enabled.slice(offset, offset + 3).map(async (source) => {
         if (stopped) return;
-        try { await pollSource(source, settings); }
+        try {
+          if (options.googleChanges && (source.id === 'mail' || source.id === 'calendar')) {
+            const statuses = await (googleStatuses ??= options.googleSourceStatuses?.());
+            const generation = statuses?.find(item => item.id === source.id)?.invalidatedAt ?? 'initial';
+            try { await options.googleChanges(source.id, generation, controller.signal); }
+            catch { options.logger?.warn?.({ reason: 'google_sync_failed', source: source.id }, 'proactive.event_source'); }
+            if (stopped) return;
+          }
+          await pollSource(source, settings);
+        }
         catch { options.logger?.warn?.({ reason: 'source_poll_failed', source: source.id }, 'proactive.event_producer'); }
       }));
     }

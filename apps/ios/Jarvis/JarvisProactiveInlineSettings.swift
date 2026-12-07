@@ -52,6 +52,9 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         do {
             let loadedSettings = try await client.settings()
             if Task.isCancelled { return }
+            JarvisDeviceLocation.shared.setLocationSourceEnabled(
+                loadedSettings.sources.first(where: { $0.id == .location })?.enabled ?? false
+            )
             editor = JarvisProactiveSettingsEditor(settings: loadedSettings)
             load = .loaded(())
         } catch {
@@ -72,6 +75,9 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
         pendingPatch = nil
         do {
             let settings = try await client.updateSettings(patch)
+            JarvisDeviceLocation.shared.setLocationSourceEnabled(
+                settings.sources.first(where: { $0.id == .location })?.enabled ?? false
+            )
             editor?.saveSucceeded(settings)
             onSaved()
         } catch {
@@ -128,6 +134,12 @@ struct JarvisProactiveInlineSettings<Review: View>: View {
                     }
                         .frame(minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
                         .accessibilityIdentifier("proactive.edit.source.\(id.rawValue)")
+                    if id == .location {
+                        JarvisBackgroundLocationControl(
+                            language: language,
+                            isLocationSourceEnabled: editor?.saved.sources.first(where: { $0.id == .location })?.enabled ?? false
+                        )
+                    }
                 } else { pendingValue(text(id.localizationKey)) }
             }
 

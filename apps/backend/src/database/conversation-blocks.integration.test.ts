@@ -379,6 +379,28 @@ describe('conversation blocks in the message store', () => {
     expect(await piStore.latestProactiveMessageFeedback(stranger, signal)).toBeUndefined();
   });
 
+  it('delivers direct provider evidence outside the situation sample and rejects it after the source is disabled', async () => {
+    const owner = randomUUID();
+    const conversations = createConversationStore(pool);
+    const proactive = createProactiveStore(pool, owner);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const at = new Date();
+    const receipt = {
+      source: 'mail', ref: 'gmail-message:archived', identity: 'gmail-message:archived', label: 'Gmail message',
+      observedAt: '2025-11-11T08:30:00Z', verifiedAt: at.toISOString(), origin: 'direct' as const,
+    };
+    const send = (textHash: string) => conversations.addProactiveMessage!({
+      sessionId: session.id, text: 'I verified the venue in the original confirmation.', model: 'pi',
+      language: 'en', ownerObjectId: owner, runId: randomUUID(), textHash, evidence: [receipt], followUpIds: [],
+      at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 8,
+    });
+    expect((await send('a'.repeat(64))).status).toBe('stored');
+    await proactive.settings.patch({ sources: { mail: false } });
+    await expect(send('b'.repeat(64))).rejects.toThrow(/permission changed/u);
+    await proactive.settings.patch({ sources: { mail: true } });
+    await expect(send('c'.repeat(64))).rejects.toThrow(/permission changed/u);
+  });
+
   it('refuses grant-held situation evidence after its authority generation advances', async () => {
     const owner = randomUUID();
     const proactive = createProactiveStore(pool, owner);

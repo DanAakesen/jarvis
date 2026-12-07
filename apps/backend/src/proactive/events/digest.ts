@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { dayKey, localDateTimeInstant, localTimeLabel, shiftDate } from '../time.js';
 import type { SourceFact, SourceId } from '../types.js';
 import type { VaultIndexChange } from '../../vault/index.js';
+import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { ProactiveEventInput } from './types.js';
 
 const windows = ['10:00', '14:00', '20:00'] as const;
@@ -41,25 +42,32 @@ export function digestFact(source: SourceId, fact: SourceFact, now: Date, baseli
   }, now);
 }
 
-export function vaultDigestChange(change: VaultIndexChange, now: Date): ProactiveEventInput {
+export function vaultChangeEvent(change: VaultIndexChange, now: Date): ProactiveEventInput {
   const identity = createHash('sha256').update(change.path).digest('hex');
-  if (change.path === 'p0.md' && change.kind === 'changed' && change.priorityEdit && !change.jarvisMade && !change.baseline) {
+  const safePath = hasCredentialMarker(change.path) ? undefined : change.path;
+  const edit = change.jarvisMade || change.baseline ? undefined : change.edit;
+  if (change.path === 'p0.md' && change.kind === 'changed' && edit && !change.jarvisMade && !change.baseline) {
     return {
       source: 'notes', kind: 'vault.priority_changed', identity: `vault:${identity}`,
       dedupeKey: `vault:${identity}:priority:${change.blob}`,
       summary: 'The owner updated their cross-project priorities in p0.md',
-      detail: { ref: change.path, blob: change.blob, ...change.priorityEdit },
+      detail: { ref: 'p0.md', blob: change.blob, ...edit },
       material: change.blob, occurredAt: now,
     };
   }
-  return digestChange({
+  return {
     source: 'notes', kind: `vault.${change.kind}`,
     dedupeKey: `vault:${identity}:${change.kind}:${change.triggerCommit ?? change.blob}`,
     identity: `vault:${identity}`,
-    summary: `Vault note ${change.kind}: ${change.path}`,
-    detail: { ref: change.path, blob: change.blob, triggerCommit: change.triggerCommit, jarvisMade: change.jarvisMade },
+    summary: `Vault note ${change.kind}${safePath ? `: ${safePath}` : ': [redacted path]'}`,
+    detail: {
+      ...(safePath ? { ref: safePath } : {}),
+      blob: change.blob,
+      ...(change.triggerCommit ? { triggerCommit: change.triggerCommit } : {}),
+      ...(edit ? edit : {}),
+    },
     baseline: change.baseline || change.jarvisMade,
     material: [change.kind, change.blob, change.triggerCommit ?? null],
     occurredAt: now,
-  }, now);
+  };
 }
