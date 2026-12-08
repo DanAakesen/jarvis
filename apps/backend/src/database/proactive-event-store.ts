@@ -509,9 +509,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset.length > 0;
     },
 
-    async nextDueAt(only) {
+    async nextDueAt(only, after) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
+        .input('after', sql.DateTime2, after ?? null)
         .query<{ due_at: Date | string }>(`SELECT TOP (1) due.due_at
           FROM dbo.proactive_events AS e
           CROSS APPLY (
@@ -524,6 +525,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             ) AS times(value)
           ) AS due
           WHERE e.owner_object_id = @owner AND e.processed_at IS NULL
+            AND (@after IS NULL OR due.due_at > @after)
             ${only === 'owner' ? `AND ${OWNER_EVENT_SQL_PREDICATE}` : ''}
           ORDER BY due.due_at, e.id;`);
       return recordset[0] ? date(recordset[0].due_at) : null;

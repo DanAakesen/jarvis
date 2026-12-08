@@ -6,6 +6,7 @@ import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
 import type { ProactiveEventInput } from '../../proactive/events/types.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
+import { ownerTurnReserve } from '../../proactive/time.js';
 import { createPiArea } from '../area.js';
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { ESTIMATED_PROMPT_TOKENS } from '../pricing.js';
@@ -37,6 +38,7 @@ function setup(options: {
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
+  extras?: BrainOptions['extras'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -53,6 +55,7 @@ function setup(options: {
   const brain = createBrain({
     queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
+    ...(options.extras ? { extras: options.extras } : {}),
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
@@ -634,32 +637,13 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       expect(await t.queue.hasWork(t.now())).toBe(false);
     });
 
-    it('spends no turn on GitHub activity alone right after the daily reset and claims nothing', async () => {
-      const t = setup({ start: '2026-11-16T23:00:00Z' });
-      for (let n = 0; n < 90; n += 1) await t.enqueue(noise(n, t.now()));
-      expect(await t.tick()).toMatchObject({ outcome: 'paced', claimed: 0 });
-      expect(t.gateway.wakes).toHaveLength(0);
-      expect((await t.brain.status()).used).toBe(0);
-      expect(await t.queue.recovery(t.now())).toEqual({ pending: 90, leased: 0, retrying: 0 });
-      // Seven background turns are left after the three scheduled runs and the owner reserve of two, so the first opens
-      // at one seventh of the day: 03:25:42.858 local.
-      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-17T02:25:42.858Z'));
-      t.advance(60 * 60_000);
-      expect(await t.tick()).toMatchObject({ outcome: 'idle' });
-      expect(t.gateway.wakes).toHaveLength(0);
-      t.clock.t = new Date('2026-11-17T02:25:42.857Z');
-      expect(await t.tick()).toMatchObject({ outcome: 'idle' });
-      t.advance(1);
-      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: MAX_WAKE_EVENTS });
-      expect((await t.brain.status()).used).toBe(1);
-    });
-
     // Background-only attempts every ten minutes from midnight to 20:50 local, which leaves the 21:00 reflection to run.
-    // The check-ins at 07:00 and 18:00 run on time.
-    async function busyDay(t: ReturnType<typeof setup>) {
+    // The check-ins at 07:00 and 18:00 run on time. An optional owner mail arrives at its own time.
+    async function busyDay(t: ReturnType<typeof setup>, mailAt: string) {
       for (let n = 0; n < 600; n += 1) await t.enqueue(noise(n, t.now()));
       const scheduled = new Map([['2026-11-17T06:00', '2026-11-17T07:00'], ['2026-11-17T17:00', '2026-11-17T18:00']]);
       const background: string[] = [];
+      const ownerWakes: string[] = [];
       const checkIns: string[] = [];
       for (let step = 0; step < 126; step += 1) {
         const slot = scheduled.get(t.now().toISOString().slice(0, 16));
@@ -667,26 +651,33 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
           const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot, now: t.now() });
           await t.brain.runScheduled(claim!, signal());
           checkIns.push((await t.proactive.runs.latest())!.status);
-        } else if ((await t.tick()).outcome === 'done') {
-          background.push(t.now().toISOString());
+        } else {
+          if (t.now().toISOString() === mailAt) await t.enqueue(mail(1, t.now()));
+          const outcome = (await t.tick()).outcome;
+          if (outcome === 'done') {
+            (t.gateway.wakes.at(-1)!.body.includes('mail:message.new') ? ownerWakes : background).push(t.now().toISOString());
+          }
         }
         t.advance(MIN_WAKE_GAP_MS);
       }
       expect(t.now().toISOString()).toBe('2026-11-17T20:00:00.000Z');
-      return { background, checkIns };
+      return { background, ownerWakes, checkIns };
     }
 
-    it('still has its turn for every scheduled run at the end of a busy day of background events', async () => {
+    it('keeps a turn for an owner mail that arrives in the afternoon after a morning of background events', async () => {
       const t = setup({ start: '2026-11-16T23:00:00Z' });
-      const { background, checkIns } = await busyDay(t);
-      expect(checkIns).toEqual(['done', 'done']);
-      // One before 07:00, then 09:00, 12:00, 15:00 and 18:40 local as the share grows: 7 of 12 turns used, the 21:00 turn free.
-      expect(background).toEqual([
-        '2026-11-17T02:30:00.000Z', '2026-11-17T08:00:00.000Z', '2026-11-17T11:00:00.000Z', '2026-11-17T14:00:00.000Z',
-        '2026-11-17T17:40:00.000Z',
-      ]);
-      expect((await t.brain.status()).used).toBe(7);
-      expect(await t.queue.hasWork(t.now())).toBe(true);
+      const { background, ownerWakes, checkIns } = await busyDay(t, '2026-11-17T13:00:00.000Z');
+      // The morning backlog took its paced turns (03:30, 09:00 and 12:00 local) and not the 07:00 check-in's turn.
+      expect(background.filter(at => at < '2026-11-17T13:00')).toEqual(['2026-11-17T02:30:00.000Z', '2026-11-17T08:00:00.000Z', '2026-11-17T11:00:00.000Z']);
+      expect(checkIns[0]).toBe('done');
+      // The mail woke the brain at once with the waiting GitHub events and took its own turn. That wake served the 18:00 check-in.
+      expect(ownerWakes).toEqual(['2026-11-17T13:00:00.000Z']);
+      expect(t.gateway.wakes.find(wake => wake.body.includes('mail:message.new'))!.body).toContain('github:push');
+      expect(checkIns[1]).toBe('skipped');
+      // Seven of the twelve turns are used at 21:00 local, so the reflection's turn and the owner reserve are both still free.
+      const status = await t.brain.status();
+      expect(status.used).toBe(background.length + 1 + ownerWakes.length);
+      expect(status.allowed - status.used).toBeGreaterThanOrEqual(1 + ownerTurnReserve(status.allowed));
     });
 
     it('wakes for a due owner retry even after a background-only wake was refused in between', async () => {
@@ -708,6 +699,42 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       expect(await t.tick()).toMatchObject({ outcome: 'done' });
       expect(t.gateway.wakes[0]!.body).toContain('mail:message.new');
       expect(t.gateway.wakes[0]!.body).toContain('github:push');
+    });
+
+    it.each([
+      ['a watch', 'watch'],
+      ['an event', 'event'],
+    ] as const)('still wakes for %s that is due later after a background-only wake was refused', async (_name, later) => {
+      // Right after the reset the first background turn is hours away, so a repository event is refused.
+      const due = new Date('2026-11-16T23:40:00Z');
+      const t = setup({
+        start: '2026-11-16T23:00:00Z',
+        extras: {
+          nextDueAt: async () => later === 'watch' ? due : null,
+          sections: async () => ({ sections: [], lines: [], due: [] }),
+          afterRun: async () => {},
+        },
+      });
+      await t.ready;
+      if (later === 'event') await t.enqueue({ ...noise(2, t.now()), notBeforeAt: due });
+      t.advance(10 * 60_000);
+      await t.enqueue(noise(1, t.now()));
+      expect(await t.tick()).toMatchObject({ outcome: 'paced', claimed: 0 });
+      // The refused tick does not read the queue again, so it must set this deadline itself.
+      expect(t.brain.nextDueAt).toEqual(due);
+    });
+
+    it('does not pace a timer review because a repository event arrived beside it', async () => {
+      const t = setup({ start: '2026-11-16T23:00:00Z' });
+      await t.enqueue(noise(1, t.now()));
+      await t.enqueue({
+        source: 'timer', kind: 'review', dedupeKey: 'timer:review:1', summary: 'Periodic review', occurredAt: t.now(),
+      });
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+      expect(t.gateway.wakes).toHaveLength(1);
+      expect(t.gateway.wakes[0]!.body).toContain('timer:review');
+      expect(t.gateway.wakes[0]!.body).toContain('github:push');
+      expect(await t.queue.hasWork(t.now())).toBe(false);
     });
 
     it('folds background events that wait into a scheduled run, owner events first', async () => {

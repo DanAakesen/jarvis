@@ -180,6 +180,9 @@ describe('proactive event queue on SQL Server', () => {
     await queued('next-mail', 'mail', 'message.new', 5000);
     expect(await queue.nextDueAt()).toEqual(at(1000));
     expect(await queue.nextDueAt('owner')).toEqual(at(5000));
+    // Events already due are left out, so what waits now cannot hide what is due later.
+    expect(await queue.nextDueAt(undefined, at(1000))).toEqual(at(5000));
+    expect(await queue.nextDueAt(undefined, at(5000))).toBeNull();
   });
 
   it('settles events with a free-text outcome and counts model batches and escalations', async () => {

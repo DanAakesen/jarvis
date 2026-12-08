@@ -183,8 +183,11 @@ export interface EventQueueStore {
   cancel(identity: string, now: Date, reason: string): Promise<boolean>;
   hasWork(now: Date): Promise<boolean>;
   peekDue(now: Date, limit: number, digestBefore?: Date): Promise<QueuedEvent[]>;
-  /** When the earliest unprocessed event becomes due, or null when none is waiting. `'owner'` looks at owner-class events only. */
-  nextDueAt(only?: 'owner'): Promise<Date | null>;
+  /**
+   * When the earliest unprocessed event becomes due, or null when none is waiting. `'owner'` looks at owner-class events only,
+   * and `after` leaves out events due at or before that time, so what is waiting right now cannot hide what is due later.
+   */
+  nextDueAt(only?: 'owner', after?: Date): Promise<Date | null>;
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
@@ -393,14 +396,14 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       return changed;
     },
     async hasWork(now) { return [...rows.values()].some((row) => due(row, now)); },
-    async nextDueAt(only) {
+    async nextDueAt(only, after) {
       const times = [...rows.values()].filter((row) => row.processedAt === null && (only !== 'owner' || isOwnerEvent(row)))
         .map((row) => Math.max(
           row.retryAt?.getTime() ?? 0,
           row.claimedUntil?.getTime() ?? 0,
           row.notBeforeAt?.getTime() ?? 0,
           row.receivedAt.getTime(),
-        ));
+        )).filter((at) => after === undefined || at > after.getTime());
       return times.length ? new Date(Math.min(...times)) : null;
     },
     async peekDue(now, limit, digestBefore) {

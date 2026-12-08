@@ -158,14 +158,19 @@ export function createBrain(options: BrainOptions) {
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
   /**
-   * The tick does not read the queue again after a background-only refusal, so it sleeps until the next paced turn or the next
-   * owner-class event, whichever is first: an owner mail waiting on a retry must not sleep behind a repository event.
+   * A tick that refuses a background-only wake does not read the queue again, so it sets every deadline itself, or a later one
+   * (a due watch, a held digest change, a retry, an owner mail) would be dropped for good: the next paced turn, the due watch,
+   * the next owner-class event and the next event due strictly later. Events already due are the ones being paced and are left
+   * out, or the brain would wake again at once and spin.
    */
-  async function waitForPacedTurn(current: Date, allowed: number, used: number): Promise<void> {
+  async function waitForPacedTurn(current: Date, allowed: number, used: number, extraDue: Date | null): Promise<void> {
+    const notSooner = (at: Date) => new Date(Math.max(at.getTime(), lastWakeAt + MIN_WAKE_GAP_MS));
     wake(nextPacedTurnAt(current, allowed, used));
+    if (extraDue) wake(notSooner(extraDue));
     try {
-      const ownerDue = await queue.nextDueAt('owner');
-      if (ownerDue) wake(new Date(Math.max(ownerDue.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
+      const [ownerDue, laterDue] = await Promise.all([queue.nextDueAt('owner'), queue.nextDueAt(undefined, current)]);
+      if (ownerDue) wake(notSooner(ownerDue));
+      if (laterDue) wake(notSooner(laterDue));
     } catch {
       wake(new Date(current.getTime() + RETRY_MS));
     }
@@ -442,7 +447,7 @@ export function createBrain(options: BrainOptions) {
     // paced in nothing is claimed or reserved; the events wait for the next owner event or scheduled run to take them along.
     if (queueDue && !extraNow && pending.every(isPacedBackground) &&
         slotStatus.used >= pacedBackgroundTurns(slotStatus.allowed, backgroundPace(current))) {
-      await waitForPacedTurn(current, slotStatus.allowed, slotStatus.used);
+      await waitForPacedTurn(current, slotStatus.allowed, slotStatus.used, extraDue);
       return result('paced');
     }
     const month = monthKey(current);
@@ -523,8 +528,8 @@ export function createBrain(options: BrainOptions) {
       ? 'scheduled' as const
       : 'event' as const;
     // Only background events woke PI: pacing keeps such a wake from using the turns owner events and the scheduled runs need.
-    const backgroundOnly = activationType === 'event' && !extraNow && survivors.length > 0 &&
-      survivors.every((event) => !isOwnerEvent(event) && !isDigestChange(event));
+    // The same events the pre-claim check paces: a due timer review in the batch is not background, so it is never held back.
+    const backgroundOnly = !extraNow && survivors.length > 0 && survivors.every(isPacedBackground);
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
@@ -551,11 +556,11 @@ export function createBrain(options: BrainOptions) {
         wake(immediate.length > 0 || extraNow ? current : nextDigest);
         return result('digest_reserved', claimed.length);
       }
-      // The same pacing refused it after the claim (a timer review in the mix, or the count moved): give the events back
-      // for the next owner event or scheduled run and look again when the next turn is paced in.
+      // The same pacing refused it after the claim (the count moved since the check): give the events back for the next owner
+      // event or scheduled run and look again when the next turn is paced in.
       if (backgroundOnly && reservation.reason === 'daily_cap' && reservation.status.used < reservation.status.allowed) {
         await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
-        await waitForPacedTurn(current, reservation.status.allowed, reservation.status.used);
+        await waitForPacedTurn(current, reservation.status.allowed, reservation.status.used, extraDue);
         return result('paced', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt

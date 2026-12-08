@@ -183,6 +183,24 @@ describe('Google proactive synchronization', () => {
     expect(JSON.stringify(f.events)).not.toMatch(/Agenda|fingerprint|meet\.example/u);
   });
 
+  it('treats a snapshot stored before the fingerprint existed as unchanged and records the fingerprint', async () => {
+    const original = { id: 'event-1', summary: 'Planning', start: { dateTime: '2027-07-14T09:00:00Z' }, end: { dateTime: '2027-07-14T10:00:00Z' } };
+    const f = fixture(path => {
+      const sync = path.searchParams.get('syncToken');
+      if (!sync) return { items: [original], nextSyncToken: 'baseline' };
+      if (sync === 'baseline') return { nextSyncToken: 'first', items: [{ ...original, etag: 'first', description: 'Agenda' }] };
+      return { nextSyncToken: 'second', items: [{ ...original, etag: 'second', description: 'New agenda' }] };
+    });
+    await f.poll('calendar');
+    const [snapshots] = [...f.items.values()];
+    const { fingerprint, ...legacy } = snapshots!.get('event-1')!;
+    expect(fingerprint).toMatch(/^[a-f0-9]{32}$/u);
+    snapshots!.set('event-1', legacy);
+    await f.poll('calendar');
+    await f.poll('calendar');
+    expect(f.events.map(e => [e.kind, e.baseline === true])).toEqual([['event.updated', true], ['event.updated', false]]);
+  });
+
   it('resumes a primary calendar page after a temporary outage and emits the change once', async () => {
     let failed = false;
     const f = fixture(path => {
