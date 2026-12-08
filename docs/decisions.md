@@ -19,7 +19,7 @@ Add confirmed decisions here, newest first. When an entry is older than 14 days,
 
 ### 2026-12-08 · Keep source observations durable when situation context is full
 
-PI situational state remains bounded to 8 KiB and 48 references. The SQL authority ledger and proactive digest queue keep observed source changes independently of the model's compact context. When a refresh would overflow that context, preserve references required by existing facts, follow-ups and summaries, and add newly observed context references only when they fit. This keeps digest changes and authoritative receipts available without removing existing owner context.
+PI situational state remains bounded to 8 KiB and 48 references. The SQL authority ledger and proactive digest queue keep observed source changes independently of the model's compact context. When a refresh would overflow that context, preserve references required by existing facts, follow-ups and summaries, and add newly observed context references only when they fit. This keeps digest changes and authoritative receipts available without removing existing owner context. Whether a source has been observed before is decided from durable evidence (activated authority receipts or an `ok` source status), so a first observation whose metadata could not be projected is a baseline only once and the next real change becomes an eligible event.
 
 ### 2026-12-07 · Local development workers, Orchestrator merge and approvals that stay
 

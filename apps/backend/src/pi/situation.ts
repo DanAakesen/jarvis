@@ -1133,8 +1133,13 @@ export function createPiSituationService(options: {
         true,
       );
       const oldRefs = previous.refs.filter((ref) => ref.source === source);
-      const baseline = oldRefs.length === 0 && !previous.sources.some((entry) =>
-        entry.id === source && entry.observedAt !== null);
+      // The compact projection can be too full to hold this source, so first-observation status rests on durable evidence
+      // of an earlier successful observation (activated authority receipts or an "ok" source status), not on what fitted.
+      const observedBefore = oldRefs.length > 0 ||
+        previous.sources.some((entry) => entry.id === source && entry.observedAt !== null) ||
+        current.authoritativeRefs.some((ref) => ref.source === source && ref.activatedAt !== null) ||
+        status?.state === 'ok';
+      const baseline = !observedBefore;
       const observedAuthorityRefs = result.state === 'ok' && !observationInvalidated
         ? result.facts.slice(0, 8).map((fact) => sourceRef(source, fact, verifiedAt))
           .filter((entry, index, values) => values.findIndex(({ id }) => id === entry.id) === index)
