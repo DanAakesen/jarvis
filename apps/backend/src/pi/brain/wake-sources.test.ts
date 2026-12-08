@@ -48,6 +48,26 @@ describe('sources on an admitted review', () => {
       lastFeedback: null, lastFeedbackAt: null, createdAt: ctx.now }] };
     expect(await readLooseEnds(inbox, ctx.signal)).toEqual([]);
   });
+  it('keeps existing Inbox follow-up scoped to returned Inbox items', async () => {
+    const ctx = context();
+    const inbox = { rows: async () => [{ path: 'Inbox/Follow-up.md', itemId: '23', sha: null, lastNudgedAt: null,
+      lastNudgeItemId: null, lastFeedback: null, lastFeedbackAt: null, createdAt: ctx.now }] };
+    const sections = await readLooseEnds(inbox, ctx.signal);
+    expect(sections[0]).toContain('Open Loose Ends');
+    expect(sections[1]).toContain('only for one of these returned Inbox items');
+    expect(sections[1]).not.toContain('Vault Tasks');
+  });
+  it('provides task guidance with empty Inbox when Todos are enabled, but omits it when Todos are disabled', async () => {
+    const ctx = context();
+    const emptyTasks = { id: 'todos', label: 'Todo list', read: async () => ({ source: 'todos' as const,
+      state: 'ok' as const, reason: null, observedAt: ctx.now.toISOString(), facts: [] }) };
+    const inbox = { rows: async () => [] };
+    const taskGuidance = 'check Vault Tasks and point to the matching existing task';
+    expect(await readLooseEnds(inbox, ctx.signal)).toEqual([]);
+    expect((await readWakeSources([emptyTasks], ctx)).join(' ')).toContain(taskGuidance);
+    ctx.settings.sources.todos = false;
+    expect((await readWakeSources([emptyTasks], ctx)).join(' ')).not.toContain(taskGuidance);
+  });
   it('includes active-vault tasks and current priorities only when their switches allow it', async () => {
     const ctx = context();
     const path = 'General/Workshop.md';
@@ -57,6 +77,7 @@ describe('sources on an admitted review', () => {
     const result = (await readWakeSources([tasks], ctx, vault)).join(' ');
     expect(result).toContain('Workshop on Tuesday');
     expect(result).toContain('Print slides');
+    expect(result).toContain('check Vault Tasks and point to the matching existing task');
     ctx.settings.sources.notes = false;
     expect((await readWakeSources([tasks], ctx, vault)).join(' ')).not.toContain('Workshop on Tuesday');
     ctx.settings.sources.todos = false;
