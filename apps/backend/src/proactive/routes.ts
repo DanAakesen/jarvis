@@ -8,9 +8,9 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { errorClassName } from '../logging.js';
 import {
-  budgetState, canRunWithinBudget, effectiveProactiveBudget, estimateCost,
+  budgetState, canRunWithinBudget, dailyAllowanceDkk, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
-import { copenhagenDayStart, monthKey, nextSlotAfter, isQuietHour } from './time.js';
+import { copenhagenDayStart, daysLeftInMonth, monthKey, nextSlotAfter, isQuietHour } from './time.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
 import { withoutRefusalCode } from './events/event-queue.js';
@@ -234,11 +234,12 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     app.get('/proactive/status', async (request, reply) => {
       if (!owner(request, reply)) return;
       const now = options.now();
-      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, storedStatuses, background, liveLocation] = await Promise.all([
+      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, day, storedStatuses, background, liveLocation] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
         options.store.spend.monthTotalOfKind(monthKey(now), 'scoring'),
+        options.store.spend.dayTotals(monthKey(now), copenhagenDayStart(now)),
         options.store.sources.list(),
         options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
         options.locationStatus?.() ?? Promise.resolve(null),
@@ -278,6 +279,10 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           state: budgetState(budgetLimit, estimatedSpendDkk),
           // The part of estimatedSpendDkk spent on scoring queued events, not on PI turns.
           scoringSpendDkk,
+          // Wake and scoring spend today, and what background wakes may spend today: what was left of the cap when the day
+          // began, shared over the days left in the month. Owner-class wakes and scheduled looks are not held to it.
+          todayDkk: Number(day.day.toFixed(4)),
+          dailyAllowanceDkk: dailyAllowanceDkk(budgetLimit, day.beforeDay, daysLeftInMonth(now)),
         },
         sources,
         capabilities: {

@@ -39,3 +39,15 @@ export function canRunWithinBudget(monthlyLimitDkk: number, estimatedSpendDkk: n
   // Round binary subtraction to pricing precision so an exact reservation is not rejected.
   return worstCaseDkk <= Math.max(0, Number((monthlyLimitDkk - estimatedSpendDkk).toFixed(8)));
 }
+
+/**
+ * What background wakes may spend today: what is left of the monthly cap at the start of the day, shared evenly over the days
+ * left in the month, today included. An under-spent day raises the days after it, with no state of its own.
+ */
+export function dailyAllowanceDkk(monthlyLimitDkk: number, spentBeforeTodayDkk: number, daysLeft: number): number {
+  if (![monthlyLimitDkk, spentBeforeTodayDkk].every((amount) => Number.isFinite(amount) && amount >= 0) ||
+      !Number.isSafeInteger(daysLeft) || daysLeft < 1) {
+    throw new RangeError('Daily allowance inputs must be nonnegative amounts and at least one day');
+  }
+  return Math.max(0, Number(((monthlyLimitDkk - spentBeforeTodayDkk) / daysLeft).toFixed(4)));
+}

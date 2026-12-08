@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
-import { backgroundPace, backgroundTurnBudget, ownerTurnReserve, pacedBackgroundTurns } from '../proactive/time.js';
 import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from './activation-slots.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
@@ -200,40 +199,32 @@ describe('combined PI background slots', () => {
     expect(await slots.status()).toMatchObject({ used: 0, allowed: 1 });
   });
 
-  it('applies the lower of the pacing share and the owner reserve, so the default twelve turns hold two back for owner mail', async () => {
-    // The Copenhagen day of 2026-11-19 starts at 23:00Z on the 18th. No scheduled run uses a turn here, the most the pace can hand out.
-    const dayStart = Date.parse('2026-11-18T23:00:00.000Z');
-    let now = new Date(dayStart);
-    const allowed = 12;
-    const slots = createPiBackgroundSlotService({
-      queue: createMemoryEventQueueStore(), proactive: createMemoryProactiveStore(owner), now: () => now,
+  it('holds background-only wakes to the share of the cap left for today, and lets owner wakes and scheduled looks through', async () => {
+    // 2026-11-21 in Copenhagen: ten days are left in November, today included. 31 - 11 spent before today = 2 DKK a day.
+    let now = new Date('2026-11-21T10:00:00.000Z');
+    const proactive = createMemoryProactiveStore(owner);
+    await proactive.settings.patch({ monthlyBudgetDkk: 31, backgroundTurnsPerDay: 30 });
+    const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
+    const spend = (runId: string, estimatedDkk: number, createdAt: string, kind?: 'scoring' | 'rehearsal') => proactive.spend.record({
+      runId, month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk, createdAt: new Date(createdAt), ...(kind ? { kind } : {}),
     });
-    const reserve = (backgroundOnly: boolean) => slots.reserve({
-      runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true, ...(backgroundOnly ? { backgroundOnly } : {}),
+    await spend(randomUUID(), 11, '2026-11-05T10:00:00.000Z');
+    await spend(randomUUID(), 0.5, '2026-11-21T08:00:00.000Z');
+    await spend(randomUUID(), 0.3, '2026-11-21T08:30:00.000Z', 'scoring');
+    // A rehearsal counts toward the month, never toward today's allowance.
+    await spend(randomUUID(), 5, '2026-11-21T09:00:00.000Z', 'rehearsal');
+    expect(await slots.status()).toMatchObject({ todayDkk: 0.8, dailyAllowanceDkk: 2 });
+
+    const reserve = (activationType: 'event' | 'scheduled', backgroundOnly = false) => slots.reserve({
+      runId: randomUUID(), eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8,
+      ...(backgroundOnly ? { backgroundOnly } : {}),
     });
-    const granted: string[] = [];
-    for (let step = 0; step < 144; step += 1) {
-      now = new Date(dayStart + step * 10 * 60_000);
-      const { used } = await slots.status();
-      const pace = backgroundPace(now);
-      const limit = Math.min(pacedBackgroundTurns(allowed, pace), backgroundTurnBudget(allowed, pace.scheduledSlotsAhead));
-      const outcome = await reserve(true);
-      expect(outcome.allowed).toBe(used < limit);
-      if (!outcome.allowed) continue;
-      granted.push(now.toISOString().slice(11, 16));
-      expect(allowed - (used + 1)).toBeGreaterThanOrEqual(pace.scheduledSlotsAhead + ownerTurnReserve(allowed));
-    }
-    // The pace binds first: with seven turns in the early budget the first opens at 03:26 local, so 03:30 on the ten-minute
-    // sweep. The budget then steps up as 07:00, 18:00 and 21:00 pass, and the ninth turn is the last of the day (UTC times).
-    expect(granted).toEqual(['02:30', '06:00', '08:00', '11:00', '14:00', '17:00', '17:40', '20:00', '20:40']);
-    // At 21:50 local a pace that ignored the owner reserve would still open a tenth turn; the reserve is what refuses it.
-    now = new Date(dayStart + (21 * 60 + 50) * 60_000);
-    expect(Math.floor((allowed * (now.getTime() - dayStart)) / (24 * 60 * 60_000))).toBe(10);
-    await expect(reserve(true)).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 9, allowed } });
-    // The three turns left are the owner reserve of two plus the one the strict share keeps back; owner-class events take them.
-    for (const used of [10, 11, 12]) {
-      await expect(reserve(false)).resolves.toMatchObject({ allowed: true, status: { used, allowed } });
-      now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
-    }
+    // 0.8 spent + 0.8 for this wake fits in 2 DKK; the open reservation then counts toward today until it is reconciled.
+    await expect(reserve('event', true)).resolves.toMatchObject({ allowed: true });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(reserve('event', true)).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
+    await expect(reserve('event')).resolves.toMatchObject({ allowed: true });
+    now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    await expect(reserve('scheduled')).resolves.toMatchObject({ allowed: true });
   });
 });

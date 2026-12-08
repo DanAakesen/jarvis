@@ -1,3 +1,4 @@
+import type { WakeAdmission, WakeRefusal } from '../../../pi/brain/outcomes.js';
 import { nextSlotAfter } from '../../time.js';
 import { closeBlock, wakeDecision, type CloseBlock, type CloseCandidate } from './plan.js';
 import type { PriorityPolicy, PriorityPolicyStore } from './policy.js';
@@ -42,7 +43,23 @@ export interface DecisionExplanation {
   readonly nextStep: NextStep | null;
   /** For an event that waits: the latest moment a full wake or scheduled look takes it, by its own deadline or the next look. */
   readonly waitUntil: string | null;
+  /** For an event that waits: what refuses a full wake right now (`daily_allowance` holds only background-only wakes), or null. */
+  readonly wakeHeldBy: WakeRefusal | null;
   readonly why: string;
+}
+
+const dkk = (amount: number | null) => amount === null ? '?' : amount.toFixed(2);
+
+/** Why a full wake would be refused now, in plain words, for an event that is still waiting. */
+function admissionSentence(admission: WakeAdmission | null): string {
+  switch (admission?.heldBy) {
+    case 'fuse': return ' No wake is admitted now: the daily turn fuse has stopped further wakes until tomorrow.';
+    case 'monthly_cap': return ' No wake is admitted now: the monthly cap is reached.';
+    case 'gap': return ' No wake is admitted for a few minutes: the last wake was less than 10 minutes ago.';
+    case 'daily_allowance': return ` Today's allowance for background wakes is spent (${dkk(admission!.todayDkk)} of ${
+      dkk(admission!.dailyAllowanceDkk)} DKK), so a wake only background events start waits for an owner event, a scheduled look or tomorrow.`;
+    default: return '';
+  }
 }
 
 function stateOf(record: EventPriorityRecord): DecisionState {
@@ -109,6 +126,8 @@ export async function explainEvents(
   policies: Pick<PriorityPolicyStore, 'current'>,
   query: EventExplainQuery,
   now: Date,
+  /** What would refuse a full wake now, read once for the answer; null when unknown. */
+  admission: WakeAdmission | null = null,
 ): Promise<DecisionExplanation[]> {
   const records = await queue.explain(query);
   const current = records.length > 0 ? await readCurrent(policies) : undefined;
@@ -153,7 +172,9 @@ export async function explainEvents(
       wakeScore: current?.wakeScore ?? null,
       nextStep: step,
       waitUntil: waitUntil?.toISOString() ?? null,
-      why: sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined }),
+      wakeHeldBy: state === 'waiting' ? admission?.heldBy ?? null : null,
+      why: sentence(state, record, { effective, block, below, step, waitUntil, forced: decision?.forcedAt !== undefined }) +
+        (state === 'waiting' ? admissionSentence(admission) : ''),
     });
   }
   return explanations;

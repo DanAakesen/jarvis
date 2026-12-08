@@ -30,7 +30,7 @@ import { buildFullSituationState } from '../pi/situation.testkit.js';
 import { createPiTurnRegistry } from '../pi/turns.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveStore } from './proactive-store.js';
-import { createPiBackgroundSlotService } from '../pi/activation-slots.js';
+import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation-slots.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 
 const configuration = loadDatabaseConfig();
@@ -796,51 +796,37 @@ describe('real SQL Server migration contract', () => {
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true });
 
-        // A background-only wake gets only its paced share of the day's turns; owner-class and scheduled reserves use the full allowance.
+        // A background-only wake answers to the daily allowance in the same transaction; owner-class and scheduled reserves do not.
+        // 2026-11-21 in Copenhagen leaves ten days in November: (31 - 11 spent before today) / 10 = 2 DKK.
         const classOwner = randomUUID();
         const classStore = createProactiveStore(pool, classOwner);
-        await classStore.settings.patch({ backgroundTurnsPerDay: 6 });
-        // The Copenhagen day of 2026-11-19 starts at 23:00Z on the 18th.
-        let classNow = new Date('2026-11-18T23:00:00.000Z');
+        await classStore.settings.patch({ monthlyBudgetDkk: 31, backgroundTurnsPerDay: 30 });
+        let classNow = new Date('2026-11-21T10:00:00.000Z');
         const classSlots = createPiBackgroundSlotService({
           queue: createProactiveEventStore(pool, classOwner),
           proactive: classStore,
           now: () => classNow,
         });
-        const classAt = (time: string) => { classNow = new Date(`2026-11-19T${time}:00.000Z`); };
-        const classBackground = () => classSlots.reserve({
-          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true, backgroundOnly: true,
+        const classSpend = (estimatedDkk: number, createdAt: string, kind?: 'scoring' | 'rehearsal') => classStore.spend.record({
+          runId: randomUUID(), month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk, createdAt: new Date(createdAt),
+          ...(kind ? { kind } : {}),
         });
-        // Six turns leave an owner reserve of one. Right after the reset and before 07:00 local no background turn is paced in:
-        // floor(2 x 6.5 / 24) is 0.
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
-        // From 07:00 local the budget is 3 of 6 and floor(3 x 7 / 24) is still 0; at 08:00 local it is 1, and the next one is not
-        // paced in ten minutes later.
-        classAt('06:00');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
-        classAt('07:00');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
-        classAt('07:10');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 1 } });
-        classAt('07:20');
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
-        classAt('07:30');
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
-        // 17:50 local: floor(3 x 17.8 / 24) is 2 and three are used, so only an owner-class event and the 18:00 run get a turn.
-        classAt('16:50');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 3 } });
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 4 } });
-        classAt('17:00');
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true, status: { used: 5 } });
-        await expect(classSlots.status()).resolves.toMatchObject({ used: 5, allowed: 6 });
+        await classSpend(11, '2026-11-05T10:00:00.000Z');
+        await classSpend(0.5, '2026-11-21T08:00:00.000Z');
+        await classSpend(0.3, '2026-11-21T08:30:00.000Z', 'scoring');
+        await classSpend(5, '2026-11-21T09:00:00.000Z', 'rehearsal');
+        await expect(classSlots.status()).resolves.toMatchObject({ todayDkk: 0.8, dailyAllowanceDkk: 2 });
+        const classReserve = (activationType: 'event' | 'scheduled', backgroundOnly = false) => classSlots.reserve({
+          runId: randomUUID(), eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8,
+          ...(backgroundOnly ? { backgroundOnly } : {}),
+        });
+        await expect(classReserve('event', true)).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);
+        // 0.8 spent + 0.8 still reserved + 0.8 for this wake is over 2 DKK.
+        await expect(classReserve('event', true)).resolves.toMatchObject({ allowed: false, reason: 'daily_budget', status: { used: 1 } });
+        await expect(classReserve('event')).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
+        classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);
+        await expect(classReserve('scheduled')).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
 
         const digestOwner = randomUUID();
         const digestSlots = createPiBackgroundSlotService({

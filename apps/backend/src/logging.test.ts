@@ -514,6 +514,7 @@ describe('structured log export', () => {
 
   it.each([
     ['pi.brain_tick', { outcome: 'daily_cap', queued: 7, wakesToday: 12, nextDueInSec: 129_600, spendMonthDkk: 14.2 }],
+    ['pi.brain_tick', { outcome: 'daily_budget', refusedBy: 'daily_allowance', spendTodayDkk: 2.4, allowanceTodayDkk: 2.8 }],
     ['pi.brain_state', { enabled: false, paused: true }],
     ['pi.brain_state', { reason: 'unreadable' }],
     ['pi.reflection', { outcome: 'completed', messages: 8, memoriesSaved: 1, profileChanged: true }],

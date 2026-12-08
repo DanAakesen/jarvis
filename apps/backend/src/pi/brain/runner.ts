@@ -16,8 +16,7 @@ import {
 } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  backgroundPace, isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart,
-  nextPacedTurnAt, nextSlotAfter, pacedBackgroundTurns,
+  isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -29,7 +28,7 @@ import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainCommsSend } from './comms.js';
 import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
-import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
+import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeAdmission, type WakeRefusal } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
 import {
   MIN_WAKE_GAP_MS,
@@ -103,8 +102,8 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
 
 type LogFields = Record<string, string | number | boolean>;
 
-/** An event that waits for its paced turn: not owner class, not a digest change and not a timer review. */
-const isPacedBackground = (event: QueuedEvent) =>
+/** A background event: not owner class, not a digest change and not a timer review. Wakes it alone starts answer to today's allowance. */
+const isBackground = (event: QueuedEvent) =>
   !isOwnerEvent(event) && !isDigestChange(event) && event.source !== 'timer';
 
 interface WatchContext {
@@ -164,6 +163,8 @@ export interface BrainTick {
   readonly outcome: BrainTickOutcome | 'idle' | 'active_activation';
   readonly claimed: number;
   readonly runId?: string | undefined;
+  /** When a wake was refused: today's allowance, the monthly cap, the daily turn fuse or the minimum gap between wakes. */
+  readonly refusedBy?: WakeRefusal | undefined;
 }
 
 /** The last pass that read the queue since this backend started. */
@@ -204,14 +205,14 @@ export function createBrain(options: BrainOptions) {
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
   /**
-   * A tick that refuses a background-only wake does not read the queue again, so it sets every deadline itself, or a later one
-   * (a due watch, a held digest change, a retry, an owner mail) would be dropped for good: the next paced turn, the due watch,
-   * the next owner-class event and the next event due strictly later. Events already due are the ones being paced and are left
-   * out, or the brain would wake again at once and spin.
+   * A tick that refuses a background-only wake on today's allowance does not read the queue again, so it sets every deadline
+   * itself, or a later one (a due watch, a held digest change, a retry, an owner mail) would be dropped for good: the next day,
+   * the due watch, the next owner-class event and the next event due strictly later. The scheduled looks take the waiting events
+   * along on their own. Events already due are the ones held and are left out, or the brain would wake again at once and spin.
    */
-  async function waitForPacedTurn(current: Date, allowed: number, used: number, extraDue: Date | null): Promise<void> {
+  async function waitForAllowance(current: Date, extraDue: Date | null): Promise<void> {
     const notSooner = (at: Date) => new Date(Math.max(at.getTime(), lastWakeAt + MIN_WAKE_GAP_MS));
-    wake(nextPacedTurnAt(current, allowed, used));
+    wake(nextCopenhagenDayStart(current));
     if (extraDue) wake(notSooner(extraDue));
     try {
       const [ownerDue, laterDue] = await Promise.all([queue.nextDueAt('owner'), queue.nextDueAt(undefined, current)]);
@@ -569,13 +570,16 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
-  /** What Dan asks first about a tick: how many events wait, how many wakes today, what the month has cost. */
+  /** What Dan asks first about a tick: how many events wait, how many wakes today, what today and the month have cost. */
   async function tickSnapshot(): Promise<LogFields> {
     const [slotStatus, spent] = await bounded(Promise.allSettled([
       slots.status(), proactive.spend.monthTotal(monthKey(now())),
     ]), diagnosticReadMs);
+    const slot = slotStatus.status === 'fulfilled' ? slotStatus.value : undefined;
     return {
-      ...(slotStatus.status === 'fulfilled' ? { queued: slotStatus.value.queue.pending, wakesToday: slotStatus.value.used } : {}),
+      ...(slot ? { queued: slot.queue.pending, wakesToday: slot.used } : {}),
+      ...(slot?.todayDkk == null ? {} : { spendTodayDkk: slot.todayDkk }),
+      ...(slot?.dailyAllowanceDkk == null ? {} : { allowanceTodayDkk: slot.dailyAllowanceDkk }),
       ...(spent.status === 'fulfilled' ? { spendMonthDkk: Number(spent.value.toFixed(4)) } : {}),
     };
   }
@@ -589,8 +593,9 @@ export function createBrain(options: BrainOptions) {
       let snapshot: LogFields = {};
       try { snapshot = await tickSnapshot(); } catch { /* The outcome is worth a line without the numbers. */ }
       const dueInMs = nextWorkAt === null ? undefined : nextWorkAt.getTime() - now().getTime();
+      const refusal = refusedBy(outcome);
       emit(outcome === 'failed' || outcome === 'watches_unavailable' ? 'warn' : 'info', 'pi.brain_tick', {
-        outcome, ...snapshot, ...(dueInMs === undefined ? {} : { nextDueInSec: Math.max(0, Math.round(dueInMs / 1000)) }),
+        outcome, ...(refusal ? { refusedBy: refusal } : {}), ...snapshot, ...(dueInMs === undefined ? {} : { nextDueInSec: Math.max(0, Math.round(dueInMs / 1000)) }),
       });
     } catch { /* Logging cannot change a tick. */ }
   }
@@ -612,7 +617,8 @@ export function createBrain(options: BrainOptions) {
     const current = now();
     const reflectionReady = reflectionDue(current);
     if (reflectionReady) reflectionRetryAfter = current.getTime() + MIN_WAKE_GAP_MS;
-    const result = (outcome: BrainTickOutcome, claimed = 0, runId?: string): RanTick => ({ outcome, claimed, runId });
+    const result = (outcome: BrainTickOutcome, claimed = 0, runId?: string): RanTick =>
+      ({ outcome, claimed, runId, ...(refusedBy(outcome) ? { refusedBy: refusedBy(outcome) } : {}) });
     await flushLogs(signal);
     const state = await options.piStore.readBrainSwitch(options.owner, signal);
     if (!state.enabled) return result('off');
@@ -656,19 +662,19 @@ export function createBrain(options: BrainOptions) {
       wake(nextCopenhagenDayStart(current));
       return result('daily_cap');
     }
-    // Only background events are waiting: they may use their paced share of the day's turns and no more. Until a turn is
-    // paced in nothing is claimed or reserved; the events wait for the next owner event or scheduled run to take them along.
-    if (queueDue && !extraNow && waking.every(isPacedBackground) &&
-        slotStatus.used >= pacedBackgroundTurns(slotStatus.allowed, backgroundPace(current))) {
-      await waitForPacedTurn(current, slotStatus.allowed, slotStatus.used, extraDue);
-      return result('paced');
-    }
     const month = monthKey(current);
     const spent = await proactive.spend.monthTotal(month);
     if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
       wake(new Date(current.getTime() + HOUR_MS));
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       return result('budget_exhausted');
+    }
+    // Only background events woke PI and today's allowance has no room for another wake: nothing is claimed or reserved. The
+    // events wait for the next owner event or scheduled look to take them along, or for tomorrow's allowance.
+    if (queueDue && !extraNow && waking.every(isBackground) && slotStatus.todayDkk !== null &&
+        slotStatus.dailyAllowanceDkk !== null && slotStatus.todayDkk + PI_WAKE_PREFLIGHT_DKK > slotStatus.dailyAllowanceDkk) {
+      await waitForAllowance(current, extraDue);
+      return result('daily_budget');
     }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
       ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month (${spent.toFixed(0)} of ${budgetLimit.toFixed(0)} DKK). Be sparing: look at what matters, skip what can wait.`
@@ -742,12 +748,12 @@ export function createBrain(options: BrainOptions) {
     const activationType = sourceNames.length > 0 && sourceNames.every((source) => source === 'timer')
       ? 'scheduled' as const
       : 'event' as const;
-    // Only background events woke PI: pacing keeps such a wake from using the turns owner events and the scheduled runs need.
-    // The same events the pre-claim check paces: a due timer review in the batch is not background, so it is never held back,
-    // and events that only came along waiting do not count, so a waiting owner event does not lift the pacing.
+    // Only background events woke PI: such a wake also answers to today's allowance. The same events the pre-claim check
+    // looks at: a due timer review in the batch is not background, so it is never held back, and events that only came along
+    // waiting do not count, so a waiting owner event does not lift the allowance (it forces its own wake when it has waited long).
     const triggering = survivors.filter((event) => wakesNow(screened, event));
-    const pacedBy = triggering.length > 0 ? triggering : survivors;
-    const backgroundOnly = !extraNow && pacedBy.length > 0 && pacedBy.every(isPacedBackground);
+    const wokenBy = triggering.length > 0 ? triggering : survivors;
+    const backgroundOnly = !extraNow && wokenBy.length > 0 && wokenBy.every(isBackground);
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
@@ -774,12 +780,12 @@ export function createBrain(options: BrainOptions) {
         wake(immediate.length > 0 || extraNow ? current : nextDigest);
         return result('digest_reserved', claimed.length);
       }
-      // The same pacing refused it after the claim (the count moved since the check): give the events back for the next owner
-      // event or scheduled run and look again when the next turn is paced in.
-      if (backgroundOnly && reservation.reason === 'daily_cap' && reservation.status.used < reservation.status.allowed) {
+      // Today's allowance refused it after the claim (spend moved since the check): give the events back for the next owner
+      // event or scheduled look and look again tomorrow.
+      if (reservation.reason === 'daily_budget') {
         await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
-        await waitForPacedTurn(current, reservation.status.allowed, reservation.status.used, extraDue);
-        return result('paced', claimed.length);
+        await waitForAllowance(current, extraDue);
+        return result('daily_budget', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt
         ? new Date(reservation.status.nextAllowedAt)
@@ -884,10 +890,6 @@ export function createBrain(options: BrainOptions) {
       }
     }
     if (slot.used >= slot.allowed) { await finishWithoutWake(claim, 'skipped', 'daily_cap'); return; }
-    if (slot.lastAt && current.getTime() - Date.parse(slot.lastAt) < MIN_WAKE_GAP_MS) {
-      await finishWithoutWake(claim, 'skipped', 'satisfied_by_recent_activation');
-      return;
-    }
     const spent = await options.proactive.spend.monthTotal(monthKey(current));
     if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
@@ -925,9 +927,7 @@ export function createBrain(options: BrainOptions) {
     });
     if (!reservation.allowed) {
       if (folded.length) await queue.retryLater(folded.map(({ id }) => id), current, 'deferred');
-      await finishWithoutWake(claim, 'skipped', reservation.reason === 'spaced'
-        ? 'satisfied_by_recent_activation'
-        : reservation.reason);
+      await finishWithoutWake(claim, 'skipped', reservation.reason);
       return;
     }
     const reservationMonth = monthKey(reservation.reservedAt);
@@ -1072,6 +1072,21 @@ export function createBrain(options: BrainOptions) {
       return brainEnabled(signal);
     },
     async status() { return slots.status(); },
+    /** What would refuse a full wake right now, in the order a tick checks: the fuse, the gap, the monthly cap, today's allowance. */
+    async admission(): Promise<WakeAdmission> {
+      const at = now();
+      const [status, settings, spent] = await Promise.all([
+        slots.status(), proactive.settings.read(), proactive.spend.monthTotal(monthKey(at)),
+      ]);
+      const cap = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+      const { todayDkk, dailyAllowanceDkk } = status;
+      const heldBy = status.used >= status.allowed ? 'fuse'
+        : status.lastAt && at.getTime() - Date.parse(status.lastAt) < MIN_WAKE_GAP_MS ? 'gap'
+          : cap <= 0 || !canRunWithinBudget(cap, spent, PI_WAKE_PREFLIGHT_DKK) ? 'monthly_cap'
+            : todayDkk !== null && dailyAllowanceDkk !== null && todayDkk + PI_WAKE_PREFLIGHT_DKK > dailyAllowanceDkk
+              ? 'daily_allowance' : null;
+      return { heldBy, todayDkk, dailyAllowanceDkk };
+    },
     /** Reads the queue once at startup, so work left by a restart is picked up, and says whether the owner's switch is on. */
     async start(): Promise<void> {
       await logState();
@@ -1095,7 +1110,7 @@ export function createBrain(options: BrainOptions) {
       if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
       running = runTick(signal).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
-        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'paced', 'waiting'].includes(tick.outcome)) {
+        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'daily_budget', 'waiting'].includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);
           if (due) wake(new Date(Math.max(due.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
           const extraDue = options.extras ? await options.extras.nextDueAt(signal).catch(() => 'retry' as const) : null;

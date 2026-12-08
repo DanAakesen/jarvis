@@ -831,6 +831,18 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             WHERE owner_object_id = @owner AND month_key = @month AND kind = @kind;`);
         return recordset[0]?.total ?? 0;
       },
+      async dayTotals(month, dayStart) {
+        const { recordset } = await databaseReadRequest(pool)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('month', sql.Char(7), month)
+          .input('dayStart', sql.DateTime2, dayStart)
+          .query<{ before_day: number | null; day: number | null }>(`SELECT
+              SUM(CASE WHEN created_at < @dayStart THEN estimated_dkk END) AS before_day,
+              SUM(CASE WHEN created_at >= @dayStart AND kind IN ('turn', 'scoring') THEN estimated_dkk END) AS day
+            FROM dbo.proactive_spend
+            WHERE owner_object_id = @owner AND month_key = @month;`);
+        return { beforeDay: Number(recordset[0]?.before_day ?? 0), day: Number(recordset[0]?.day ?? 0) };
+      },
     },
     priorities: createSqlPriorityPolicyStore(pool, owner),
   };

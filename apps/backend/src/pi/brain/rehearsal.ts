@@ -24,7 +24,7 @@ import { createBrain, type BrainOptions, type BrainTick } from './runner.js';
 /**
  * A PI rehearsal: recorded events are copied into an in-memory queue and the real brain tick runs over the copies, with the real
  * screening service and scoring model, the real planner, claim order and admission rules, and the real gates of a wake (switch,
- * pause, spacing, daily turns, pacing, monthly cap). Production state is only read. Nothing is claimed, settled, closed, folded or
+ * pause, spacing, daily turn fuse, daily allowance, monthly cap). Production state is only read. Nothing is claimed, settled, closed, folded or
  * rescored in the live queue, no turn is reserved, no message is stored or pushed, and nothing is logged with content.
  *
  * With `wake` (only inside the serving backend, through the gateway's `rehearseBrain`) the wake runs on the hosted agent: the MCP door
@@ -58,7 +58,7 @@ export interface RehearsalOptions {
   readonly context?: BrainContextReaders | undefined;
   /** Runs the wake on the hosted agent in rehearsal mode. Without it the wake is captured, not run. */
   readonly wake?: PiGateway['runBrain'] | undefined;
-  /** Pretend a turn is free now (no spacing, daily cap or pacing), to see what the wake would get. */
+  /** Pretend a turn is free now (no spacing, daily turn fuse or spend today), to see what the wake would get. */
   readonly freeTurn?: boolean;
   /** Ends the tick, the scoring and the wake. */
   readonly signal?: AbortSignal | undefined;
@@ -162,6 +162,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const spend: RehearsalOptions['proactive']['spend'] = {
     monthTotal: (month) => options.proactive.spend.monthTotal(month),
     monthTotalOfKind: (month, kind) => options.proactive.spend.monthTotalOfKind(month, kind),
+    dayTotals: (month, dayStart) => options.proactive.spend.dayTotals(month, dayStart),
     async record(entry) {
       // Only what reached a model is stored, always as rehearsal spend in the current month.
       if (entry.estimatedDkk <= 0 && entry.inputTokens + entry.outputTokens === 0) return;
@@ -182,6 +183,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     const status = await options.slotStatus(now());
     return options.freeTurn ? {
       ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null,
+      todayDkk: status.todayDkk === null ? null : 0,
     } : status;
   };
   let wake: Omit<RehearsedWake, 'events'> | undefined;
