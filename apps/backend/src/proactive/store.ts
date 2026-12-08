@@ -174,23 +174,26 @@ export function createMemoryProactiveStore(
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
   const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind }[] = [];
+  // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
+  const clamped = (): ProactiveSettings => ({
+    ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
+    newsFeeds: [...settings.newsFeeds],
+    backgroundTurnsPerDay: Math.min(settings.backgroundTurnsPerDay, backgroundTurnAllowance.maximum),
+  });
 
   return {
     settings: {
       async read() {
-        return {
-          ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
-          newsFeeds: [...settings.newsFeeds],
-        };
+        return clamped();
       },
       async patch(patch, expectedRevision) {
-        if (expectedRevision !== undefined && proactiveSettingsRevision(settings) !== expectedRevision) {
+        if (expectedRevision !== undefined && proactiveSettingsRevision(clamped()) !== expectedRevision) {
           throw new ProactiveSettingsConflictError();
         }
         const previousCategories = { ...settings.categories };
         const previousScope = settings.suggestionScope;
         const previousPaused = settings.paused;
-        const previousTurns = settings.backgroundTurnsPerDay;
+        const previousTurns = clamped().backgroundTurnsPerDay;
         const previousSources = { ...settings.sources };
         const previousRepositoryEvents = settings.repositoryEvents === true;
         settings = {
@@ -223,7 +226,7 @@ export function createMemoryProactiveStore(
           }
         }
         if (previousPaused !== settings.paused ||
-            previousTurns !== settings.backgroundTurnsPerDay ||
+            previousTurns !== clamped().backgroundTurnsPerDay ||
             previousRepositoryEvents !== (settings.repositoryEvents === true) ||
             sourceIds.some((source) => previousSources[source] !== settings.sources[source]) ||
             previousScope !== settings.suggestionScope ||
@@ -232,10 +235,7 @@ export function createMemoryProactiveStore(
             try { listener(); } catch { /* A committed preference change remains successful. */ }
           }
         }
-        return {
-          ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
-          newsFeeds: [...settings.newsFeeds],
-        };
+        return clamped();
       },
       subscribePreferencesChanged(listener) {
         preferenceListeners.add(listener);
