@@ -15,6 +15,9 @@ import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/ev
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
 import type { ProactiveEventInput } from '../../proactive/events/types.js';
+import { createPriorityService } from '../../proactive/events/priority/service.js';
+import { createFakeScorer, type FakeScorer } from '../../proactive/events/priority/priority.testkit.js';
+import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
 import { ownerTurnReserve } from '../../proactive/time.js';
 import { createPiArea } from '../area.js';
@@ -55,6 +58,9 @@ function setup(options: {
   conversations?: ReturnType<typeof memoryConversations>;
   failBeforeCommit?: () => boolean;
   extras?: BrainOptions['extras'];
+  /** A scorer builds the real priority service over the same queue and ledger; `priority` replaces it. */
+  scorer?: PriorityScorer;
+  priority?: BrainOptions['priority'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -77,6 +83,9 @@ function setup(options: {
     decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
     ...(options.extras ? { extras: options.extras } : {}),
+    ...(options.priority ? { priority: options.priority } : options.scorer ? {
+      priority: createPriorityService({ queue, policies: proactive.priorities, scorer: options.scorer, spend: proactive.spend }),
+    } : {}),
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
     ...(options.readWakeSources ? { readWakeSources: options.readWakeSources } : {}),
@@ -1330,6 +1339,78 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.tick();
     expect(t.pushes).toEqual([]);
     expect(t.log()).toContain('Told Dan: nothing.');
+  });
+});
+
+describe('priority screening before a wake', () => {
+  /** Scores by the opaque class name, standing in for a model that read the owner's document. */
+  const byClass = (scores: Record<string, number>): FakeScorer => createFakeScorer({
+    answer: ({ inputs }) => ({
+      scores: inputs.map((input) => ({ ref: input.ref, score: scores[input.signature.split(':')[0]!] ?? 25, reasons: ['policy_match'] })),
+      usage: { model: 'gpt-6-luna', inputTokens: 1_000, outputTokens: 100 },
+    }),
+  });
+  const mail = (n: number): ProactiveEventInput => ({ ...event(n, 'mail'), kind: 'message.new', summary: `Mail ${n} arrived` });
+  const lineIndex = (body: string, text: string) => body.split('\n').findIndex((line) => line.includes(text));
+
+  it('wakes on the best-scored events first, closes what is below the floor without a turn, and records the scoring spend apart', async () => {
+    const scorer = byClass({ mail: 90, calendar: 50, reminder: 3 });
+    const t = setup({ scorer });
+    for (let n = 0; n <= MAX_WAKE_EVENTS; n += 1) {
+      await t.enqueue(event(n));
+      t.advance(1_000);
+    }
+    await t.enqueue(mail(100));
+    await t.enqueue(mail(101));
+    for (const n of [200, 201, 202]) await t.enqueue(event(n, 'reminder'));
+
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: MAX_WAKE_EVENTS });
+    const body = t.gateway.wakes[0]!.body;
+    // Arrival order alone would have left both mails for a later wake.
+    expect(lineIndex(body, 'Mail 100 arrived')).toBeGreaterThan(-1);
+    expect(lineIndex(body, 'Mail 101 arrived')).toBeGreaterThan(-1);
+    expect(Math.max(lineIndex(body, 'Mail 100 arrived'), lineIndex(body, 'Mail 101 arrived')))
+      .toBeLessThan(lineIndex(body, 'Meeting 0 changed'));
+    expect(body).not.toContain('Meeting 28 changed');
+    expect(body).not.toContain('Meeting 200 changed');
+    expect(t.gateway.wakes).toHaveLength(1);
+
+    const closed = (await t.queue.explain({ limit: 100 })).filter(({ source }) => source === 'reminder');
+    expect(closed).toHaveLength(3);
+    expect(closed.every(({ outcome, processedAt }) => outcome === 'below priority floor' && processedAt !== null)).toBe(true);
+
+    const scoring = await t.proactive.spend.monthTotalOfKind('2026-11', 'scoring');
+    expect(scoring).toBeGreaterThan(0);
+    expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(scoring);
+    expect(JSON.stringify(scorer.calls)).not.toContain('Meeting');
+  });
+
+  it('scores events while the daily limit holds the wake, without spending a turn, and closes nothing it cannot answer for', async () => {
+    const t = setup({ scorer: byClass({ calendar: 50, reminder: 3 }) });
+    for (let n = 0; n < backgroundTurnAllowance.defaultValue; n += 1) {
+      await t.enqueue(event(n, 'calendar', t.now().toISOString()));
+      expect((await t.tick()).outcome).toBe('done');
+      t.advance(MIN_WAKE_GAP_MS);
+    }
+    await t.enqueue(event(99, 'calendar', t.now().toISOString()));
+    await t.enqueue(event(98, 'reminder', t.now().toISOString()));
+    expect((await t.tick()).outcome).toBe('daily_cap');
+    expect((await t.brain.status()).used).toBe(backgroundTurnAllowance.defaultValue);
+    const waiting = (await t.queue.explain({ limit: 100 })).filter(({ processedAt }) => processedAt === null);
+    expect(waiting.map(({ source }) => source).sort()).toEqual(['calendar', 'reminder']);
+    expect(waiting.every(({ priority }) => priority?.method === 'model')).toBe(true);
+    // The reminder scored below the floor, but with no turn left to present anything it stays and is closed once turns return.
+    expect(waiting.find(({ source }) => source === 'reminder')?.priority?.score).toBe(3);
+  });
+
+  it('falls back to the queue\'s own order and says so when screening itself fails', async () => {
+    const logs = captureLogs();
+    const t = setup({ priority: { screen: async () => { throw new Error('priority store unavailable'); } }, logger: logs.logger });
+    await t.enqueue(event(1));
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(logs.named('pi.brain')).toContainEqual({
+      level: 'warn', message: 'pi.brain', data: { reason: 'priority_unavailable' },
+    });
   });
 });
 

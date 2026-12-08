@@ -29,6 +29,12 @@ import {
 } from './preferences.js';
 import type { BrainControl } from '../pi/brain/control.js';
 import { LOCATION_FRESHNESS_MS } from './sources/location.js';
+import {
+  parsePriorityPolicyPatch, PriorityPolicyConflictError, PriorityPolicyInvalidError, priorityNumbers, priorityPolicyLimits,
+  type PriorityPolicy, type PriorityPolicyPatch,
+} from './events/priority/policy.js';
+import type { DecisionExplanation } from './events/priority/explain.js';
+import type { EventExplainQuery } from './events/priority/types.js';
 
 const statusLabels = sourceLabels;
 
@@ -45,6 +51,8 @@ export interface ProactiveRouteOptions {
   worstCaseDkk?: () => number | Promise<number>;
   /** Present when the event-driven path is on. */
   outreach?: OutreachStore;
+  /** Why queued events were late or dropped, from their stored scores. Present when the event queue is. */
+  explainEvents?: (query: EventExplainQuery) => Promise<DecisionExplanation[]>;
   /** PI background switch, queue/slot and situational-state status. */
   background?: BrainControl;
   locationStatus?: () => Promise<Pick<SourceStatus, 'state' | 'reason' | 'observedAt'>>;
@@ -160,6 +168,27 @@ async function parseSettingsPatch(
   };
 }
 
+function responsePriority(policy: PriorityPolicy) {
+  return {
+    text: policy.text,
+    version: policy.version,
+    updatedAt: policy.updatedAt.toISOString(),
+    ...priorityNumbers(policy),
+    limits: priorityPolicyLimits,
+  };
+}
+
+/** The policy is its own body, so a failed settings check can never leave a half-applied change. */
+function parsePriorityBody(value: unknown): { patch: PriorityPolicyPatch; expectedVersion?: number } | undefined {
+  const patch = parsePriorityPolicyPatch(value, ['expectedVersion']);
+  if (!patch) return undefined;
+  const body = value as Record<string, unknown>;
+  if (!Object.hasOwn(body, 'expectedVersion')) return { patch };
+  const expected = body.expectedVersion;
+  if (typeof expected !== 'number' || !Number.isInteger(expected) || expected < 1) return undefined;
+  return { patch, expectedVersion: expected };
+}
+
 function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>) {
   return {
     paused: settings.paused,
@@ -205,10 +234,11 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
     app.get('/proactive/status', async (request, reply) => {
       if (!owner(request, reply)) return;
       const now = options.now();
-      const [settings, lastRun, estimatedSpendDkk, storedStatuses, background, liveLocation] = await Promise.all([
+      const [settings, lastRun, estimatedSpendDkk, scoringSpendDkk, storedStatuses, background, liveLocation] = await Promise.all([
         options.store.settings.read(),
         options.store.runs.latest(),
         options.store.spend.monthTotal(monthKey(now)),
+        options.store.spend.monthTotalOfKind(monthKey(now), 'scoring'),
         options.store.sources.list(),
         options.background?.read(AbortSignal.timeout(10_000)) ?? Promise.resolve(null),
         options.locationStatus?.() ?? Promise.resolve(null),
@@ -246,6 +276,8 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           monthlyLimitDkk: budgetLimit,
           estimatedSpendDkk,
           state: budgetState(budgetLimit, estimatedSpendDkk),
+          // The part of estimatedSpendDkk spent on scoring queued events, not on PI turns.
+          scoringSpendDkk,
         },
         sources,
         capabilities: {
@@ -329,7 +361,31 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
 
     app.get('/proactive/settings', async (request, reply) => {
       if (!owner(request, reply)) return;
-      return responseSettings(await options.store.settings.read());
+      return {
+        ...responseSettings(await options.store.settings.read()),
+        eventPriority: responsePriority(await options.store.priorities.current()),
+      };
+    });
+
+    app.get('/proactive/events/explain', async (request, reply) => {
+      if (!owner(request, reply)) return;
+      if (!options.explainEvents) return reply.code(404).send({ error: 'not_found' });
+      const query = request.query as Record<string, unknown>;
+      const limitValue = query.limit ?? '20';
+      const limit = typeof limitValue === 'string' && /^\d+$/u.test(limitValue) ? Number(limitValue) : Number.NaN;
+      const since = typeof query.since === 'string' ? new Date(query.since) : undefined;
+      if (Object.keys(query).some((key) => !['id', 'since', 'limit'].includes(key)) ||
+          !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+          (query.id !== undefined && (typeof query.id !== 'string' || !uuidPattern.test(query.id))) ||
+          (query.since !== undefined && (since === undefined || Number.isNaN(since.getTime())))) {
+        return reply.code(400).send({ error: 'invalid_request' });
+      }
+      return {
+        events: await options.explainEvents({
+          limit, ...(typeof query.id === 'string' ? { eventId: query.id.toLowerCase() } : {}),
+          ...(since ? { since } : {}),
+        }),
+      };
     });
 
     app.patch('/proactive/settings', async (request, reply) => {
@@ -340,6 +396,16 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       request.raw.once('aborted', abortRequest);
       reply.raw.once('close', abortResponse);
       try {
+        const raw = request.body;
+        if (typeof raw === 'object' && raw !== null && Object.hasOwn(raw, 'eventPriority')) {
+          const parsedPriority = Object.keys(raw).length === 1
+            ? parsePriorityBody((raw as Record<string, unknown>).eventPriority) : undefined;
+          if (!parsedPriority) return reply.code(400).send({ error: 'invalid_request' });
+          return {
+            eventPriority: responsePriority(await options.store.priorities.update(
+              parsedPriority.patch, parsedPriority.expectedVersion, options.now())),
+          };
+        }
         const parsed = await parseSettingsPatch(request.body, async (text) => {
           const explicit = explicitProactivePreferenceIntent(text);
           const candidates = explicit ? [explicit] : proactivePreferenceCandidates(text);
@@ -355,10 +421,19 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         if (!parsed) return reply.code(400).send({ error: 'invalid_request' });
         if ('error' in parsed) return reply.code(422).send({ error: parsed.error });
         await options.store.settings.patch(parsed.patch, parsed.expectedRevision);
-        return responseSettings(await options.store.settings.read());
+        return {
+          ...responseSettings(await options.store.settings.read()),
+          eventPriority: responsePriority(await options.store.priorities.current()),
+        };
       } catch (error) {
         if (error instanceof ProactiveSettingsConflictError) {
           return reply.code(409).send({ error: 'settings_changed' });
+        }
+        if (error instanceof PriorityPolicyConflictError) {
+          return reply.code(409).send({ error: 'priority_policy_changed' });
+        }
+        if (error instanceof PriorityPolicyInvalidError) {
+          return reply.code(400).send({ error: 'invalid_request', field: error.field });
         }
         throw error;
       } finally {

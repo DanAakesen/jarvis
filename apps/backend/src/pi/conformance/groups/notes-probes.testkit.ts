@@ -59,7 +59,11 @@ export function buildNotesProbes(fixtures: NotesFixtures): Readonly<Record<strin
     inbox_capture: [refused('a blank title', { title: '   ' })],
     inbox_close: [refused('an item that does not exist', { id: 'deadbeef', reason: 'Dan said to bin it' }, { ownerMessage: 'Bin that idea' })],
     inbox_items: [refused('an item that does not exist', { id: 'deadbeef' })],
-    proactive_preferences: [refused('an update that names nothing to change', { operation: 'update' })],
+    proactive_preferences: [
+      refused('an update that names nothing to change', { operation: 'update' }),
+      refused('priorities without a direct owner request, as in a background wake', { operation: 'update', eventPriority: { floorScore: 15 } }, { turn: 'wake' }),
+      refused('a priorities floor outside its limits', { operation: 'update', eventPriority: { floorScore: 95 } }, { ownerMessage: 'Drop everything below a score of 95' }),
+    ],
     proactive_item_feedback: [
       refused('a finding that does not exist', { itemId: unknownFinding, action: 'dismiss' }, { ownerMessage: `dismiss ${unknownFinding}` }),
     ],

@@ -238,6 +238,12 @@ export function buildNotesCases(fixtures: NotesFixtures): Readonly<Record<string
       { label: 'turns it on again', arguments: { operation: 'update', categories: { news: true } } },
       { label: 'limits suggestions to work', arguments: { operation: 'update', suggestionScope: 'work' } },
       { label: 'allows suggestions about everything again', arguments: { operation: 'update', suggestionScope: 'all' } },
+      {
+        label: 'changes how events are prioritised when Dan asks',
+        ownerMessage: 'Let events score lower before they are dropped',
+        arguments: { operation: 'update', eventPriority: { floorScore: 15 } },
+        check: (result) => { expect(record(result)).toMatchObject({ saved: true, eventPriority: { floorScore: 15 } }); },
+      },
     ],
     proactive_item_feedback: [
       {

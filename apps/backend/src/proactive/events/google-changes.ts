@@ -5,6 +5,7 @@ import { GoogleApiError, type GoogleApiClient, type GoogleReadSession } from '..
 import { gmailHeaders } from '../../google/tools.js';
 import { cleanSourceText } from '../sources/shared.js';
 import { EVENT_DETAIL_MAX_BYTES, type ProactiveEventSink } from './types.js';
+import { groupKey } from './priority/signals.js';
 
 type Row = Record<string, unknown>;
 type Get = GoogleReadSession['get'];
@@ -156,7 +157,8 @@ export function createGoogleChanges(options: {
             await sink.enqueue({ source: 'mail', kind, dedupeKey: 'gmail:' + key, material: key,
               summary: cleanSourceText(`Inbox ${kind.slice(8)}: ${title}${sender ? ' — ' + sender : ''}`, 360),
               detail: { messageId: change.id, ...(thread ? { threadId: thread } : {}), ref: 'gmail-message:' + change.id,
-                ...(read || unread ? { unread } : {}) }, occurredAt: options.now(), ...(echo ? { baseline: true } : {}) });
+                ...(read || unread ? { unread } : {}) }, occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
+              signals: { ownerDirect: true, ...(thread ? { group: groupKey(thread) } : {}) } });
             const latest = { title, ...(thread ? { thread } : {}) };
             if (change.deleted || removedInbox) known.delete(change.id); else known.set(change.id, latest);
             updates.set(change.id, known.get(change.id) ?? null);
@@ -214,7 +216,9 @@ export function createGoogleChanges(options: {
           await sink.enqueue({ source: 'calendar', kind, dedupeKey: 'calendar:' + key, material: key,
             summary: cleanSourceText(`Calendar ${kind.slice(6)}: ${title}${start ? ' · ' + start : ''}`, 360),
             detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end },
-            occurredAt: options.now(), ...(echo ? { baseline: true } : {}) });
+            occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
+            signals: { ownerDirect: true, ...(start ? { subjectAt: new Date(start) } : {}),
+              ...(typeof event.recurringEventId === 'string' && event.recurringEventId ? { group: groupKey(event.recurringEventId) } : {}) } });
         }
         updates.set(id, cancelled ? null : snapshot);
       }

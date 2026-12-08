@@ -4,6 +4,11 @@ import {
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
 import { monthKey, pacedBackgroundTurns, type BackgroundPace } from '../time.js';
+import { normalizeSignals } from './priority/signals.js';
+import { decayFactor } from './priority/scoring.js';
+import {
+  type EventExplainQuery, type EventPriority, type EventPriorityRecord, type EventSignals, type TrackRecord,
+} from './priority/types.js';
 
 export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
 export type DigestOutcome = (typeof digestOutcomes)[number];
@@ -101,6 +106,19 @@ export function withoutRefusalCode(stored: string | null): string | null {
     ? `${prefix}:${outcome}:${reason}` : stored;
 }
 
+/** What counts, when learning which classes of event the owner wants to hear about, as a message sent or as silence. */
+export const sentOutcomes = [backgroundOutreachReceipt('sent'), 'digest sent outreach'] as const;
+export const quietOutcomes = [backgroundOutreachReceipt('quiet'), 'digest chose silence'] as const;
+
+export function trackedOutcome(stored: string | null): 'sent' | 'quiet' | undefined {
+  if (stored === null) return undefined;
+  if ((sentOutcomes as readonly string[]).includes(stored)) return 'sent';
+  return (quietOutcomes as readonly string[]).includes(stored) ? 'quiet' : undefined;
+}
+
+/** Rank given to events without a score so they are scored before anything else is ordered. */
+export const UNSCORED_RANK = 101;
+
 export function digestDecision(at: Date, stored: string | null): DigestDecision | null {
   // Only the first segment after the status is the hold reason; a refusal code may follow it.
   const [status, reason] = stored?.split(':', 2) ?? [];
@@ -119,6 +137,27 @@ export interface EventSettlement {
   batchId?: string;
   /** State/policy invalidations can be reactivated by a later valid observation. */
   reopenable?: boolean;
+  /** The still-waiting event that stands for this one in a burst; its collapsed count grows by `collapsedCount`. */
+  collapsedInto?: string;
+  collapsedCount?: number;
+}
+
+/** What the priority screening reads and writes. The scheduled sweeps still use `claim`'s owner-first, arrival order. */
+export interface PriorityQueueStore {
+  /**
+   * Due events with their signals and score, in the order the screening will claim them: unscored first, then by decayed
+   * score. Decay is computed by the store from the stored score and the timestamps, so the window is the effective order
+   * and an old high score cannot crowd out a newer event. Nothing is claimed.
+   */
+  peekWindow(now: Date, limit: number, decay: { readonly targetMinutes: number; readonly halfLifeMinutes: number }): Promise<QueuedEvent[]>;
+  /** Stores scores on events that are still waiting. */
+  recordScores(scores: readonly { readonly id: string; readonly priority: EventPriority }[]): Promise<void>;
+  /** Claims exactly these events when they are still due, in the order given. */
+  claimIds(now: Date, ids: readonly string[], leaseMs: number): Promise<QueuedEvent[]>;
+  /** How events of each class ended since `since`, keyed by `source:kind`. */
+  outcomeStats(since: Date): Promise<ReadonlyMap<string, TrackRecord>>;
+  /** Score, reasons and timing of events, without their content. */
+  explain(query: EventExplainQuery): Promise<EventPriorityRecord[]>;
 }
 
 export interface EventBatchReservation {
@@ -172,7 +211,7 @@ export interface EventBatchReserveResult {
 }
 
 /** The queue is a table read by the existing ticker. State is derived from columns, never an enum. */
-export interface EventQueueStore {
+export interface EventQueueStore extends PriorityQueueStore {
   readonly supportsSituationOutbox: boolean;
   reconcileSituationOutbox(at: Date, signal: AbortSignal): Promise<{
     readonly changed: boolean;
@@ -230,6 +269,7 @@ export interface NormalizedEvent {
   identity: string;
   materialHash: string;
   notBeforeAt: Date | null;
+  signals: EventSignals | undefined;
 }
 
 function oneLine(value: string): string {
@@ -280,6 +320,7 @@ export function normalizeEvent(input: ProactiveEventInput): NormalizedEvent {
     identity,
     materialHash: createHash('sha256').update(materialJson).digest('hex'),
     notBeforeAt: input.notBeforeAt ? new Date(input.notBeforeAt) : null,
+    signals: normalizeSignals(input.signals),
   };
 }
 
@@ -290,6 +331,7 @@ interface MemoryRow extends QueuedEvent {
   outcome: string | null;
   batchId: string | null;
   reopenable: boolean;
+  collapsedInto: string | null;
 }
 
 function archivedDedupeKey(key: string, generationId: string): string {
@@ -317,6 +359,10 @@ export function createMemoryEventQueueStore(): EventQueueStore {
     ...(row.identity !== undefined ? { identity: row.identity } : {}),
     ...(row.materialHash !== undefined ? { materialHash: row.materialHash } : {}),
     ...(row.notBeforeAt !== undefined ? { notBeforeAt: row.notBeforeAt } : {}),
+    ...(row.signals ? { signals: { ...row.signals } } : {}),
+    ...(row.priority ? { priority: row.priority } : {}),
+    ...(row.collapsedCount ? { collapsedCount: row.collapsedCount } : {}),
+    ...(row.priorityProtected ? { priorityProtected: true } : {}),
   });
   const due = (row: MemoryRow, now: Date, digestBefore?: Date) => row.processedAt === null &&
     (!digestBefore || row.detail.digest === true) &&
@@ -379,8 +425,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         id, source: event.source, kind: event.kind, dedupeKey, summary: event.summary,
         detail: event.detail, occurredAt: event.occurredAt, receivedAt: now, attempts: 0,
         identity: event.identity, materialHash: event.materialHash, notBeforeAt: event.notBeforeAt,
+        ...(event.signals ? { signals: event.signals } : {}),
         claimedUntil: null, retryAt: null, processedAt: event.baseline ? now : null,
-        outcome: event.baseline ? 'baseline' : null, batchId: null, reopenable: false,
+        outcome: event.baseline ? 'baseline' : null, batchId: null, reopenable: false, collapsedInto: null,
       });
       byKey.set(dedupeKey, id);
       return { id, inserted: true };
@@ -433,10 +480,66 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       }
       return claimed.map(view);
     },
+    async peekWindow(now, limit, decay) {
+      const rank = (row: MemoryRow): number => row.priority ? row.priority.score * decayFactor(row, now, decay) : UNSCORED_RANK;
+      return [...rows.values()].filter((row) => due(row, now))
+        .sort((left, right) => rank(right) - rank(left) || compareEventsForClaim(left, right) ||
+          (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+        .slice(0, limit).map(view);
+    },
+    async recordScores(scores) {
+      for (const { id, priority } of scores) {
+        const row = rows.get(id);
+        if (row && row.processedAt === null) row.priority = priority;
+      }
+    },
+    async claimIds(now, ids, leaseMs) {
+      const claimed: MemoryRow[] = [];
+      for (const id of ids) {
+        const row = rows.get(id);
+        if (!row || !due(row, now)) continue;
+        row.claimedUntil = new Date(now.getTime() + leaseMs);
+        row.attempts += 1;
+        claimed.push(row);
+      }
+      return claimed.map(view);
+    },
+    async outcomeStats(since) {
+      const stats = new Map<string, { sent: number; quiet: number }>();
+      for (const row of rows.values()) {
+        const result = trackedOutcome(row.outcome);
+        if (!row.processedAt || row.processedAt < since || !result) continue;
+        const key = `${row.source}:${row.kind}`;
+        const entry = stats.get(key) ?? { sent: 0, quiet: 0 };
+        entry[result] += 1;
+        stats.set(key, entry);
+      }
+      // Ratings of messages are kept in SQL only.
+      return new Map([...stats].map(([key, { sent, quiet }]) => [key, { sent, quiet, useful: 0, wrong: 0 }]));
+    },
+    async explain({ eventId, since, limit }) {
+      return [...rows.values()]
+        .filter((row) => eventId ? row.id === eventId : !since || row.receivedAt >= since)
+        .sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime())
+        .slice(0, limit)
+        .map((row): EventPriorityRecord => ({
+          id: row.id, source: row.source, kind: row.kind, receivedAt: row.receivedAt, processedAt: row.processedAt,
+          outcome: row.outcome, priority: row.priority ?? null, collapsedCount: row.collapsedCount ?? 0,
+          collapsedInto: row.collapsedInto, protected: row.priorityProtected === true,
+          subjectAt: row.signals?.subjectAt ?? null, ownerDirect: row.signals?.ownerDirect ?? null,
+          importance: row.signals?.importance ?? null, group: row.signals?.group ?? null, attempts: row.attempts,
+        }));
+    },
     async settle(settlements, now) {
-      for (const { id, outcome, batchId, reopenable } of settlements) {
+      for (const { id, outcome, batchId, reopenable, collapsedInto, collapsedCount } of settlements) {
         const row = rows.get(id);
         if (!row) continue;
+        if (collapsedInto) {
+          if (row.processedAt !== null) continue;
+          const lead = rows.get(collapsedInto);
+          if (lead && lead.processedAt === null) lead.collapsedCount = (lead.collapsedCount ?? 0) + (collapsedCount ?? 1);
+          row.collapsedInto = collapsedInto;
+        }
         row.processedAt = now;
         row.claimedUntil = null;
         row.outcome = outcome.slice(0, 400);

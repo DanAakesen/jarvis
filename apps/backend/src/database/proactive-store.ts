@@ -17,6 +17,7 @@ import {
 } from '../proactive/types.js';
 import { findingAllowed, itemAllowed } from '../proactive/policy.js';
 import { proactiveSettingsRevision, ProactiveSettingsConflictError } from '../proactive/preferences.js';
+import { createSqlPriorityPolicyStore } from './proactive-priority-store.js';
 
 interface ItemRow {
   id: string;
@@ -779,6 +780,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('outputTokens', sql.Int, input.outputTokens)
             .input('estimated', sql.Decimal(9, 4), input.estimatedDkk)
             .input('createdAt', sql.DateTime2, input.createdAt)
+            .input('kind', sql.VarChar(16), input.kind ?? 'turn')
             .query(`DECLARE @lockResult int;
               DECLARE @resource nvarchar(255) = CONCAT(
                 N'jarvis.proactive.spend:', LOWER(CONVERT(nvarchar(36), @owner)), N':',
@@ -795,8 +797,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
                 WHERE owner_object_id = @owner AND run_id = @run
               )
                 INSERT dbo.proactive_spend (
-                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at
-                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt);
+                  id, owner_object_id, run_id, month_key, input_tokens, output_tokens, estimated_dkk, created_at, kind
+                ) VALUES (@id, @owner, @run, @month, @inputTokens, @outputTokens, @estimated, @createdAt, @kind);
 
               DECLARE @actual decimal(9,4);
               SELECT TOP (1) @actual = estimated_dkk FROM dbo.proactive_spend
@@ -818,6 +820,16 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             WHERE owner_object_id = @owner AND month_key = @month;`);
         return recordset[0]?.total ?? 0;
       },
+      async monthTotalOfKind(month, kind) {
+        const { recordset } = await databaseReadRequest(pool)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('month', sql.Char(7), month)
+          .input('kind', sql.VarChar(16), kind)
+          .query<{ total: number | null }>(`SELECT SUM(estimated_dkk) AS total FROM dbo.proactive_spend
+            WHERE owner_object_id = @owner AND month_key = @month AND kind = @kind;`);
+        return recordset[0]?.total ?? 0;
+      },
     },
+    priorities: createSqlPriorityPolicyStore(pool, owner),
   };
 }

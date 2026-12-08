@@ -8,6 +8,7 @@ import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { dayKey, localTimeLabel } from '../time.js';
 import type { SourceFact } from '../types.js';
 import { EVENT_DETAIL_MAX_BYTES, EVENT_SUMMARY_MAX, type ProactiveEventInput } from './types.js';
+import { groupKey } from './priority/signals.js';
 
 /**
  * One line of free text that came from outside. Control, format (zero-width, bidirectional, tag) and line or paragraph
@@ -69,6 +70,14 @@ function githubSignal(
  * a row in `pi/brain/signals.test.ts`, which runs the real `message_dan` against it.
  */
 export function githubEvent(mapping: GithubWebhookMapping, now: Date): ProactiveEventInput | undefined {
+  const event = githubEventWithoutGroup(mapping, now);
+  if (!event) return undefined;
+  // Burst collapse folds only events about the same repository; the scoring path sees an opaque hash, never the name.
+  const group = groupKey(mapping.repository);
+  return group ? { ...event, signals: { ...event.signals, group } } : event;
+}
+
+function githubEventWithoutGroup(mapping: GithubWebhookMapping, now: Date): ProactiveEventInput | undefined {
   const by = (actor: string | null) => actor ? ` (by ${actor})` : '';
   if (mapping.kind === 'push') {
     // Vault pushes are reviewed from the indexed note changes below, so they must not create a second GitHub wake.
@@ -133,6 +142,8 @@ export function githubEvent(mapping: GithubWebhookMapping, now: Date): Proactive
         ...(mapping.url ? { url: mapping.url } : {}),
       },
       occurredAt: mapping.completedAt ? new Date(mapping.completedAt) : now,
+      // A failed deploy is the producer's own marker; decay never closes it unseen.
+      ...(result === 'failure' && mapping.deploymentWorkflow === true ? { signals: { importance: 'high' as const } } : {}),
     };
   }
   if (mapping.kind === 'deployment_status') {
@@ -278,16 +289,20 @@ export function githubEvent(mapping: GithubWebhookMapping, now: Date): Proactive
   if (mapping.kind === 'check_run') {
     if (mapping.status !== 'completed' || mapping.conclusion !== 'failure' || mapping.id === null ||
         mapping.branch === null || mapping.branch !== mapping.defaultBranch) return undefined;
-    return githubSignal(
-      'check_run.failure', `check_run:${mapping.repository}:${mapping.id}:failure`,
-      `Check "${oneLine(mapping.name ?? 'unnamed', 100)}" failed on ${mapping.repository} (${oneLine(mapping.branch, 60)})`,
-      {
-        repository: mapping.repository, check: mapping.name === null ? null : oneLine(mapping.name, 100),
-        branch: oneLine(mapping.branch, 60), sha: mapping.headSha.slice(0, 12),
-        ...(mapping.url ? { url: mapping.url } : {}),
-      },
-      mapping.completedAt ? new Date(mapping.completedAt) : now,
-    );
+    return {
+      ...githubSignal(
+        'check_run.failure', `check_run:${mapping.repository}:${mapping.id}:failure`,
+        `Check "${oneLine(mapping.name ?? 'unnamed', 100)}" failed on ${mapping.repository} (${oneLine(mapping.branch, 60)})`,
+        {
+          repository: mapping.repository, check: mapping.name === null ? null : oneLine(mapping.name, 100),
+          branch: oneLine(mapping.branch, 60), sha: mapping.headSha.slice(0, 12),
+          ...(mapping.url ? { url: mapping.url } : {}),
+        },
+        mapping.completedAt ? new Date(mapping.completedAt) : now,
+      ),
+      // A broken default branch is the producer's own marker; decay never closes it unseen.
+      signals: { importance: 'high' },
+    };
   }
   return undefined;
 }
@@ -299,6 +314,8 @@ export function alertEvent(alert: ActivityAlert, now: Date): ProactiveEventInput
   return {
     source: 'alert', kind: alert.type, dedupeKey: `alert:${alert.dedupeKey}`, summary: oneLine(alert.title, 400),
     detail: alert.link ? { link: alert.link } : {}, occurredAt: now,
+    // Every alert is a failure, crash, expiry or threshold the system raised for Dan.
+    signals: { importance: 'high' },
   };
 }
 
@@ -337,6 +354,7 @@ export function factEvent(source: 'mail' | 'calendar', fact: SourceFact, now: Da
   if (fact.endsAt) detail.endsAt = fact.endsAt;
   if (fact.allDay !== undefined) detail.allDay = fact.allDay;
   const observed = Date.parse(fact.observedAt);
+  const subjectMs = Date.parse(fact.startsAt ?? fact.dueAt ?? '');
   return {
     source, kind: source === 'mail' ? 'message.new' : 'event.new_or_changed',
     identity, material,
@@ -345,6 +363,12 @@ export function factEvent(source: 'mail' | 'calendar', fact: SourceFact, now: Da
     detail,
     // Calendar entries are about the future; the change itself just happened.
     occurredAt: source === 'mail' && Number.isFinite(observed) ? new Date(observed) : now,
+    // The owner's own inbox and calendar, and bulk mail is already left out upstream.
+    signals: {
+      ownerDirect: true,
+      ...(Number.isFinite(subjectMs) ? { subjectAt: new Date(subjectMs) } : {}),
+      ...(fact.highPriority ? { importance: 'high' as const } : {}),
+    },
   };
 }
 
@@ -387,6 +411,7 @@ export function clashEvents(facts: readonly SourceFact[], now: Date): ProactiveE
         detail: { startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString(), entries },
         // The clash is about the future; finding it just happened.
         occurredAt: now,
+        signals: { ownerDirect: true, subjectAt: startsAt },
       });
     }
   }
@@ -426,5 +451,6 @@ export function reminderFailureEvent(failure: {
       recipients: failure.recipients, accepted: failure.accepted,
     },
     occurredAt: now,
+    signals: { ownerDirect: true, subjectAt: failure.occurrenceAt, importance: 'high' },
   };
 }

@@ -1084,6 +1084,8 @@ export function createPiSituationService(options: {
         ...action.event,
         occurredAt: new Date(action.event.occurredAt),
         notBeforeAt: new Date(action.event.notBeforeAt),
+        // PI promised this to the owner, and the follow-up is due now.
+        signals: { ownerDirect: true, subjectAt: new Date(action.event.notBeforeAt) },
       }, at);
       changed ||= result.inserted;
     }

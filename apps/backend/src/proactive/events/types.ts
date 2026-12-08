@@ -1,4 +1,5 @@
 import { sourceIds, type SourceId } from '../types.js';
+import type { EventPriority, EventSignals } from './priority/types.js';
 
 export const outreachTiers = ['low', 'medium', 'high'] as const;
 export type OutreachTier = typeof outreachTiers[number];
@@ -47,8 +48,9 @@ interface OwnerEventRule {
  * observations, timer reviews, worker and cost signals. Background-only wakes are paced through the day and can never take
  * the turns kept for the scheduled runs and the owner reserve (`backgroundTurnBudget`), so an owner event usually still has
  * a turn; they otherwise ride along in the next owner wake or scheduled run. The daily allowance itself still caps every wake.
- * The in-memory queue and the SQL store both read this list, so they cannot drift. Change the owner class here. It is a
- * stopgap until #2229 replaces it with a scored priority against an editable policy.
+ * The in-memory queue and the SQL store both read this list, so they cannot drift. Change the owner class here. With the
+ * priority screen on (#2229) the brain claims by score first and uses this order as the tie-break; the table also paces
+ * background wakes and orders the scheduled runs.
  */
 export const OWNER_EVENT_RULES: readonly OwnerEventRule[] = [
   { source: 'mail', kinds: ['message.new'] },
@@ -144,6 +146,8 @@ export interface ProactiveEventInput {
   notBeforeAt?: Date;
   /** Record the event as already seen so a first poll never floods the model. */
   baseline?: boolean;
+  /** General facts the producer knows about its own event; they feed the priority score and nothing else. */
+  signals?: EventSignals;
 }
 
 export interface QueuedEvent {
@@ -159,6 +163,13 @@ export interface QueuedEvent {
   identity?: string | null;
   materialHash?: string | null;
   notBeforeAt?: Date | null;
+  signals?: EventSignals | undefined;
+  /** Set once the event is scored against the owner's priorities policy. */
+  priority?: EventPriority | undefined;
+  /** How many similar events were folded into this one instead of waking the brain separately. */
+  collapsedCount?: number | undefined;
+  /** Set on rows that were already waiting when scoring began: they are scored but never closed or folded away. */
+  priorityProtected?: boolean | undefined;
 }
 
 export interface ProactiveEventSink {
