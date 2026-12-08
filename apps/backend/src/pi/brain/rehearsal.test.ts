@@ -13,6 +13,8 @@ import { createPiBackgroundSlotService } from '../activation-slots.js';
 import { createPiArea } from '../area.js';
 import type { PiBrainRunResult } from '../gateway.js';
 import { createPiRoutes } from '../routes.js';
+import { createMemoryPiSituationStore, createPiSituationService } from '../situation.js';
+import { createSituationTools } from '../situation-tools.js';
 import { createMemoryPiStore } from '../store.js';
 import { createPiTurnRegistry, type PiBrainRun } from '../turns.js';
 import { memoryActionReceipts, memoryConversations, memoryVault } from './brain.testkit.js';
@@ -81,7 +83,7 @@ describe('PI rehearsal', () => {
     expect(await proactive.spend.monthTotalOfKind(monthKey(at), 'turn')).toBe(85);
   });
 
-  it('runs a dry wake through the real MCP door: reads run, a write is stubbed, message_dan is checked and its text returned, nothing is delivered', async () => {
+  it('runs a dry wake through the real MCP door: reads run, writes, paid and on-screen tools are stubbed, message_dan is checked, nothing is delivered', async () => {
     const door = createDoor();
     const live = createMemoryEventQueueStore();
     const proactive = createMemoryProactiveStore(owner);
@@ -89,7 +91,7 @@ describe('PI rehearsal', () => {
     await piStore.writeBrainSwitch(owner, true, at, AbortSignal.timeout(1_000));
     await live.enqueue({
       source: 'calendar', kind: 'event.moved', dedupeKey: 'invented:1', summary: 'Invented calendar change', occurredAt: minutes(-5),
-      signals: { ownerDirect: true },
+      detail: { content: 'Invented review moved to Friday' }, signals: { ownerDirect: true },
     }, minutes(-5));
     const recorded = (await live.peekDue(at, 10)).map((event) => ({ event, processedAt: null, outcome: null }));
     const before = await live.explain({ limit: 10 });
@@ -107,10 +109,14 @@ describe('PI rehearsal', () => {
           runId: input.runId, sent: [], wrote: [], looked: [], evidence: [...input.evidence ?? [], deployEvidence], rehearsal: { calls: [], messages: [] },
         };
         grantRun = run;
-        const grant = door.registry.open({ ownerObjectId: door.owner, sessionId: '', messageId: '', brain: run, signal });
-        await door.tool('find_tools', { turn: grant.turn, query: 'probe list_projects create_issue message dan' });
+        const grant = door.registry.open({ ownerObjectId: door.owner, sessionId: '', messageId: '', brain: run, activation: await door.activation(), signal });
+        await door.tool('find_tools', { turn: grant.turn, query: 'probe list_projects create_issue search_x pc_clipboard_read message dan' });
+        await door.tool('find_tools', { turn: grant.turn, query: 'situation lookup' });
         await door.tool('call_tool', { turn: grant.turn, name: 'list_projects', arguments: {} });
         expect(await door.tool('call_tool', { turn: grant.turn, name: 'create_issue', arguments: { title: 'Invented' } })).toMatchObject({ outcome: 'ok' });
+        expect(await door.tool('call_tool', { turn: grant.turn, name: 'search_x', arguments: { query: 'invented topic' } })).toMatchObject({ outcome: 'ok' });
+        expect(await door.tool('call_tool', { turn: grant.turn, name: 'pc_clipboard_read', arguments: {} })).toMatchObject({ outcome: 'ok' });
+        expect(await door.tool('call_tool', { turn: grant.turn, name: 'situation_lookup', arguments: lookup })).toMatchObject({ outcome: 'ok' });
         expect(await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) })).toMatchObject({ outcome: 'ok' });
         const invented = { ...deployEvidence, ref: 'github:workflow_run:999', identity: 'github:workflow_run:999' };
         expect(await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(invented) })).toMatchObject({ outcome: 'refused' });
@@ -121,23 +127,33 @@ describe('PI rehearsal', () => {
       },
     });
 
-    // The read ran and the write did not; the report shows both, with the message_dan verdicts.
+    // The plain read ran; the write, the paid search and the PC read did not. The lookup read its record but stored no authority.
     expect(door.calls).toEqual(['list_projects']);
+    expect(door.authorityWrites).toHaveLength(0);
     expect(report.wake?.run).toMatchObject({ ok: true, rounds: 4, costDkk: 0.05, statement: 'Told the owner about the deploy.' });
     expect(report.wake?.run?.calls.map(({ tool, handling, outcome }) => [tool, handling, outcome])).toEqual([
       ['list_projects', 'ran', 'ok'],
       ['create_issue', 'stubbed', 'ok'],
+      ['search_x', 'stubbed', 'ok'],
+      ['pc_clipboard_read', 'stubbed', 'ok'],
+      ['situation_lookup', 'ran', 'ok'],
       ['message_dan', 'message', 'ok'],
       ['message_dan', 'message', 'refused'],
     ]);
     expect(report.wake?.run?.calls[1]?.note).toMatch(/^would have tried to /u);
-    expect(report.wake?.run?.calls[3]?.note).toContain('does not match');
+    expect(report.wake?.run?.calls[2]?.note).toBe('would have searched X for "invented topic" (paid per call)');
+    expect(report.wake?.run?.calls[3]?.note).toBe('would have tried to read the clipboard on the PC');
+    expect(report.wake?.run?.calls[6]?.note).toContain('does not match');
     expect(grantRun).toMatchObject({ holdCode: 'no_match' });
     expect(report.messages).toEqual([{
       from: 'message_dan', chat: 'The deploy failed.', pushTitle: 'Deploy failed', pushBody: expect.stringContaining('The deploy failed.'),
     }]);
     const text = formatRehearsal(report);
     expect(text).toContain('STUBBED create_issue');
+    expect(text).toContain('- Stubbed, not run: create_issue, search_x, pc_clipboard_read. Each told PI "Done."');
+    expect(text).toContain('- Ran for real (read-only): list_projects, situation_lookup.');
+    expect(text).toContain('exact-repeat check were not applied');
+    expect(text).toContain('content="Invented review moved to Friday"');
     expect(text).toContain('Push: Deploy failed');
 
     // Nothing was delivered, stored or claimed: no Chat message, push or receipt, the live queue and ledger as they were, and the
@@ -153,14 +169,20 @@ describe('PI rehearsal', () => {
     expect(report.costDkk).toBeGreaterThanOrEqual(0.05);
   });
 
-  it('leaves a real wake as it was: the same door runs the write tool and delivers the message', async () => {
+  it('leaves a real wake as it was: the same door runs the write and paid tools, stores the lookup authority and delivers the message', async () => {
     const door = createDoor();
     const run: PiBrainRun = { runId: 'real', sent: [], wrote: [], looked: [], evidence: [deployEvidence] };
-    const grant = door.registry.open({ ownerObjectId: door.owner, sessionId: '', messageId: '', brain: run, signal: new AbortController().signal });
-    await door.tool('find_tools', { turn: grant.turn, query: 'probe create_issue message dan' });
+    const grant = door.registry.open({
+      ownerObjectId: door.owner, sessionId: '', messageId: '', brain: run, activation: await door.activation(), signal: new AbortController().signal,
+    });
+    await door.tool('find_tools', { turn: grant.turn, query: 'probe create_issue search_x message dan' });
+    await door.tool('find_tools', { turn: grant.turn, query: 'situation lookup' });
     expect(await door.tool('call_tool', { turn: grant.turn, name: 'create_issue', arguments: { title: 'Invented' } })).toMatchObject({ outcome: 'ok' });
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'search_x', arguments: { query: 'invented topic' } })).toMatchObject({ outcome: 'ok' });
+    expect(await door.tool('call_tool', { turn: grant.turn, name: 'situation_lookup', arguments: lookup })).toMatchObject({ outcome: 'ok' });
     expect(await door.tool('call_tool', { turn: grant.turn, name: 'message_dan', arguments: message(deployEvidence) })).toMatchObject({ outcome: 'ok' });
-    expect(door.calls).toEqual(['create_issue']);
+    expect(door.calls).toEqual(['create_issue', 'search_x']);
+    expect(door.authorityWrites).toHaveLength(1);
     expect(door.pushes).toHaveLength(1);
     expect(door.conversations.messages).toHaveLength(door.messagesBefore + 1);
     expect(run.rehearsal).toBeUndefined();
@@ -197,19 +219,51 @@ const message = (evidence: typeof deployEvidence) => ({
   evidenceSources: ['factory'], evidence: [evidence],
 });
 
+const lookup = { source: 'location', ref: 'location:device' };
+
 const doorConfig = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const doorSecret = 'A'.repeat(43);
 const apps: ReturnType<typeof buildApp>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-/** The real PI MCP door with the real message_dan, over in-memory Chat, push and receipts, and two invented probe tools. */
+/**
+ * The real PI MCP door with the real message_dan and situation tools, over in-memory Chat, push, receipts and situation store, and
+ * invented probes under the names of a read, a write, a paid read and a PC read.
+ */
 function createDoor() {
   const calls: string[] = [];
-  const probes: JarvisTool[] = ['list_projects', 'create_issue'].map((name) => ({
+  const probes: JarvisTool[] = ['list_projects', 'create_issue', 'search_x', 'pc_clipboard_read'].map((name) => ({
     name, description: `Probe ${name}. Keyword: probe.`,
-    inputSchema: { type: 'object', properties: { title: { type: 'string' } }, additionalProperties: false },
+    ...(name === 'search_x' ? { execution: { defaultEffect: 'read' as const } } : {}),
+    inputSchema: { type: 'object', properties: { title: { type: 'string' }, query: { type: 'string' } }, additionalProperties: false },
     execute: async () => { calls.push(name); return { ok: true }; },
   }));
+  const proactive = createMemoryProactiveStore(doorConfig.auth.ownerObjectId);
+  const situationStore = createMemoryPiSituationStore();
+  const authorityWrites: unknown[] = [];
+  const situation = createPiSituationService({
+    owner: doorConfig.auth.ownerObjectId, proactive, now: () => at,
+    store: {
+      ...situationStore,
+      async recordLookupAuthority(...args: Parameters<typeof situationStore.recordLookupAuthority>) {
+        authorityWrites.push(args[1]);
+        return situationStore.recordLookupAuthority(...args);
+      },
+    },
+    sources: [{
+      id: 'location' as const, label: 'Location',
+      async read() {
+        return {
+          source: 'location' as const, state: 'ok' as const, reason: null, observedAt: at.toISOString(),
+          facts: [{ ref: 'location:device', identity: 'location:device', kind: 'location', label: 'Invented place', text: 'Coarse location', observedAt: at.toISOString() }],
+        };
+      },
+    }],
+  });
+  const activation = async () => ({
+    id: '00000000-0000-4000-8000-000000000001', type: 'event' as const, source: 'event', slotKey: null, stateRevision: 0, stateHash: null,
+    policyRevision: (await situation.read(AbortSignal.timeout(1_000))).policyRevision, staleSources: 0, disabledSources: [],
+  });
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(doorConfig.auth.tenantId, doorSecret);
   const receipts = memoryActionReceipts(doorConfig.auth.ownerObjectId, () => at);
@@ -222,9 +276,10 @@ function createDoor() {
   const app = buildApp(doorConfig, undefined, {
     modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} }, {
       id: 'pi',
-      tools: createBrainTools({
-        registry, comms, proactive: createMemoryProactiveStore(doorConfig.auth.ownerObjectId), area: createPiArea({ vault: memoryVault() }), now: () => at,
-      }),
+      tools: [
+        ...createBrainTools({ registry, comms, proactive, area: createPiArea({ vault: memoryVault() }), now: () => at }),
+        ...createSituationTools({ registry, service: situation, now: () => at }),
+      ],
       registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges: [] }),
     }],
     auth: async () => { throw new Error('rejected'); },
@@ -246,5 +301,5 @@ function createDoor() {
     const line = response.body.split('\n').find((candidate) => candidate.startsWith('data:'))!;
     return JSON.parse(JSON.parse(line.slice(5)).result.content[0].text as string) as { outcome: string; result: Record<string, unknown> };
   }
-  return { owner: doorConfig.auth.ownerObjectId, registry, tool, calls, pushes, conversations, receipts, messagesBefore };
+  return { owner: doorConfig.auth.ownerObjectId, registry, tool, calls, pushes, conversations, receipts, messagesBefore, activation, authorityWrites };
 }

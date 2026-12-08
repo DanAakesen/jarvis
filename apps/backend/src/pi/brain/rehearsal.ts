@@ -8,6 +8,7 @@ import {
 } from '../../proactive/events/priority/service.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import type { EventConsumer } from '../../proactive/events/wiring.js';
+import { contentOf } from '../../proactive/events/content.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { monthKey } from '../../proactive/time.js';
 import { proactiveNotificationAlert } from '../../push/reply-notifications.js';
@@ -59,6 +60,8 @@ export interface RehearsalOptions {
   readonly wake?: PiGateway['runBrain'] | undefined;
   /** Pretend a turn is free now (no spacing, daily cap or pacing), to see what the wake would get. */
   readonly freeTurn?: boolean;
+  /** Ends the tick, the scoring and the wake. */
+  readonly signal?: AbortSignal | undefined;
   /** The wall clock the spend is dated by. */
   readonly wallClock?: () => Date;
 }
@@ -69,6 +72,8 @@ export interface RehearsedEvent {
   readonly kind: string;
   readonly summary: string;
   readonly receivedAt: Date;
+  /** The content summary the scorer and PI see (`detail.content`), when the producer wrote one. */
+  readonly content: string | null;
   readonly production: string;
   readonly score: string;
   readonly rehearsal: string;
@@ -219,7 +224,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     logger: { info: (data, message) => note(message)(data), warn: (data, message) => note(message)(data) },
   });
   brain.wake();
-  const tick = await brain.tick(AbortSignal.timeout(10 * 60_000));
+  const tick = await brain.tick(options.signal ?? AbortSignal.timeout(REHEARSAL_DEADLINE_MS));
 
   const woken = new Map((decisions[0]?.events ?? []).map(({ id }, index) => [id, index + 1]));
   const recordedById = new Map(options.recorded.map((entry) => [entry.event.id, entry]));
@@ -230,7 +235,8 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     const position = woken.get(row.id);
     const lead = row.collapsedInto ? original.get(row.collapsedInto) ?? row.collapsedInto : undefined;
     return {
-      id, source: row.source, kind: row.kind, summary: recorded?.event.summary ?? '', receivedAt: row.receivedAt,
+      id, source: row.source, kind: row.kind, summary: recorded?.event.summary ?? '', content: contentOf(recorded?.event.detail),
+      receivedAt: row.receivedAt,
       production: production(recorded),
       score: row.priority ? `${row.priority.score} ${row.priority.method} ${row.priority.reasons.join(',')}` : 'unscored',
       rehearsal: position !== undefined ? `in the wake (#${position})${result ? `, settled ${row.outcome ?? 'pending'}` : ''}`
@@ -240,7 +246,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     };
   });
   const events = [...copies, ...repeats.map(({ event }): RehearsedEvent => ({
-    id: event.id, source: event.source, kind: event.kind, summary: event.summary, receivedAt: event.receivedAt,
+    id: event.id, source: event.source, kind: event.kind, summary: event.summary, content: contentOf(event.detail), receivedAt: event.receivedAt,
     production: production(recordedById.get(event.id)), score: 'unscored',
     rehearsal: 'not copied: the same identity and content as an earlier event in this rehearsal',
   }))].sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime());
@@ -285,6 +291,18 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
   const screen = report.screening;
   const run = report.wake?.run;
   add(`PI rehearsal at ${report.at.toISOString()}. Nothing was sent and the live queue was not touched.`);
+  add('What was not real:');
+  if (run) {
+    const tools = (handling: 'ran' | 'stubbed') => [...new Set(run.calls.filter((call) => call.handling === handling).map(({ tool }) => tool))].join(', ') || 'none';
+    add(`- Stubbed, not run: ${tools('stubbed')}. Each told PI "Done.", so PI's later steps may differ from a real wake.`);
+    add(`- Ran for real (read-only): ${tools('ran')}.`);
+    add('- message_dan ran its checks and built its text but delivered nothing; its daily message limit and exact-repeat check were not applied.');
+    add("- The hosted agent's built-in tools ran in its own sandbox.");
+  } else {
+    add('- The wake was not run (add --wake), so no tool ran and no message_dan check was made.');
+  }
+  add('- Not rehearsed: watches, the evening reflection and the scheduled looks.');
+  add();
   add(`Loaded ${report.loaded} recorded events (${report.processedInProduction} already processed in production); ${report.copied} copied into an in-memory queue.`);
   add();
   add('1. Screening and scoring');
@@ -334,9 +352,9 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
   }
   add(`Cost: ${report.costDkk.toFixed(4)} DKK, stored as spend of kind rehearsal.`);
   add();
-  add('Events (oldest first): id | source:kind | production outcome | rehearsal score | rehearsal outcome | summary');
+  add('Events (oldest first): id | source:kind | production outcome | rehearsal score | rehearsal outcome | summary | content');
   for (const event of report.events) {
-    add(`  ${event.id} | ${event.source}:${event.kind} | ${event.production} | ${event.score} | ${event.rehearsal} | ${oneLine(event.summary, 80)}`);
+    add(`  ${event.id} | ${event.source}:${event.kind} | ${event.production} | ${event.score} | ${event.rehearsal} | ${oneLine(event.summary, 80)} | ${event.content === null ? '-' : `content=${JSON.stringify(event.content)}`}`);
   }
   if (report.notes.length) {
     add();
@@ -397,6 +415,11 @@ export function parseRehearsalRequest(value: unknown): RehearsalRequest {
   };
 }
 
+/** A rehearsal that has not finished by then is stopped, reported as failed, and the real brain is free again. */
+export const REHEARSAL_DEADLINE_MS = 7 * 60_000;
+/** The longest the real brain waits for a rehearsal, even if the rehearsal never lets go. */
+const HOLD_LIMIT_MS = REHEARSAL_DEADLINE_MS + 60_000;
+
 export interface RehearsalRunnerOptions extends Omit<RehearsalOptions, 'recorded' | 'at' | 'freeTurn' | 'wallClock'> {
   readonly load: (query: RehearsalRequest) => Promise<RecordedEvent[]>;
   /** True while the real brain is in a tick or a scheduled run. */
@@ -411,43 +434,61 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
   let active = false;
   return {
     get active(): boolean { return active; },
-    async run(request: RehearsalRequest): Promise<{ readonly status: 'done' | 'refused'; readonly text: string }> {
+    async run(request: RehearsalRequest): Promise<{ readonly status: 'done' | 'refused' | 'failed'; readonly text: string }> {
       const refused = (text: string) => ({ status: 'refused' as const, text: `Refused: ${text}\n` });
       if (active) return refused('another rehearsal is running.');
       if (request.wake && !options.wake) return refused('the wake can only be rehearsed inside the serving backend.');
       active = true;
       try {
         if (options.brainBusy?.()) return refused('a real PI wake is running; try again in a minute.');
-        const recorded = await options.load(request);
-        if (recorded.length === 0) return { status: 'done', text: 'No recorded events match. Nothing was rehearsed.\n' };
-        const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
-        const [settings, policy] = await Promise.all([options.proactive.settings.read(), options.policies.current()]);
-        const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
-        const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, policy.text) + (request.wake ? PI_WAKE_PREFLIGHT_DKK : 0);
-        const limitDkk = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-        const spentDkk = await options.proactive.spend.monthTotal(monthKey(new Date()));
-        if (limitDkk <= 0 || !canRunWithinBudget(limitDkk, spentDkk, worstCaseDkk)) {
-          return refused(`${spentDkk.toFixed(2)} of ${limitDkk.toFixed(2)} DKK is spent this month and the rehearsal could cost up to ${worstCaseDkk.toFixed(4)} DKK.`);
-        }
-        const report = await rehearse({ ...options, recorded, at, freeTurn: request.freeTurn, wake: request.wake ? options.wake : undefined });
-        return { status: 'done', text: formatRehearsal(report, { showWake: request.showWake }) };
+        // A hung read, scorer or wake must not hold the real brain: at the deadline the run is aborted and the hold released.
+        const deadline = AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
+        const attempt = attemptRun(request, deadline);
+        attempt.catch(() => undefined);
+        const expired = new Promise<'expired'>((resolve) => deadline.addEventListener('abort', () => resolve('expired'), { once: true }));
+        const outcome = await Promise.race([attempt, expired]);
+        if (outcome !== 'expired') return outcome;
+        return {
+          status: 'failed',
+          text: `Failed: the rehearsal passed its ${REHEARSAL_DEADLINE_MS / 60_000}-minute deadline and was stopped. The real brain is free again; any model spend so far is stored as rehearsal spend.\n`,
+        };
       } finally {
         active = false;
       }
     },
   };
+
+  async function attemptRun(request: RehearsalRequest, signal: AbortSignal): Promise<{ readonly status: 'done' | 'refused'; readonly text: string }> {
+    const refused = (text: string) => ({ status: 'refused' as const, text: `Refused: ${text}\n` });
+    const recorded = await options.load(request);
+    if (recorded.length === 0) return { status: 'done', text: 'No recorded events match. Nothing was rehearsed.\n' };
+    const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
+    const [settings, policy] = await Promise.all([options.proactive.settings.read(), options.policies.current()]);
+    const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
+    const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, policy.text) + (request.wake ? PI_WAKE_PREFLIGHT_DKK : 0);
+    const limitDkk = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+    const spentDkk = await options.proactive.spend.monthTotal(monthKey(new Date()));
+    if (limitDkk <= 0 || !canRunWithinBudget(limitDkk, spentDkk, worstCaseDkk)) {
+      return refused(`${spentDkk.toFixed(2)} of ${limitDkk.toFixed(2)} DKK is spent this month and the rehearsal could cost up to ${worstCaseDkk.toFixed(4)} DKK.`);
+    }
+    const report = await rehearse({
+      ...options, recorded, at, signal, freeTurn: request.freeTurn, wake: request.wake ? options.wake : undefined,
+    });
+    return { status: 'done', text: formatRehearsal(report, { showWake: request.showWake }) };
+  }
 }
 
 /**
- * The serving backend's real brain, held back while a rehearsal runs: a tick or a scheduled run waits until the rehearsal is over,
- * so two PI turns never run for the owner at once. `busy` says a real tick or scheduled run is under way; the rehearsal refuses then.
+ * The serving backend's real brain, held back while a rehearsal runs: a tick or a scheduled run waits until the rehearsal is over
+ * (at most `HOLD_LIMIT_MS`), so two PI turns never run for the owner at once. `busy` says a real tick or scheduled run is under way; the rehearsal refuses then.
  * Without a running rehearsal every call goes straight through.
  */
 export function holdWhileRehearsing(brain: EventConsumer, rehearsing: () => boolean): EventConsumer & { readonly busy: boolean } {
   let inFlight = 0;
   // The wait ends and the count goes up in one synchronous step, so a rehearsal cannot start in between.
   const turn = async <T>(run: () => Promise<T>): Promise<T> => {
-    while (rehearsing()) await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const until = Date.now() + HOLD_LIMIT_MS;
+    while (rehearsing() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 1_000));
     inFlight += 1;
     try { return await run(); } finally { inFlight -= 1; }
   };

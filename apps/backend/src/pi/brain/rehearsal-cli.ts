@@ -96,7 +96,7 @@ async function main(args: readonly string[]): Promise<void> {
     });
     const result = await runner.run(parsed);
     process.stdout.write(result.text);
-    if (result.status === 'refused') process.exitCode = 2;
+    if (result.status !== 'done') process.exitCode = result.status === 'refused' ? 2 : 1;
   } finally {
     await database.close();
   }

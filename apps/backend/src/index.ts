@@ -2060,7 +2060,8 @@ try {
     ? createRehearsalRunner({
       ...sqlRehearsalSources(database.pool, config.auth.ownerObjectId, proactiveStore),
       owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
-      scorer: priorityScorer, context: brainContext, wake: piGateway.rehearseBrain,
+      // The live X text is peeked, never taken: taking it would leave the real review of that post without its text.
+      scorer: priorityScorer, context: { ...brainContext, takeLiveSourceContext: liveXContext.peek }, wake: piGateway.rehearseBrain,
       brainBusy: () => heldBrain?.busy ?? false,
     })
     : undefined;

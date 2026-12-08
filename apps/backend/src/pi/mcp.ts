@@ -82,13 +82,38 @@ function say(body: { readonly outcome: Outcome } & Record<string, unknown>, isEr
   return { reply: text(body, isError), outcome: body.outcome, ...extra };
 }
 
+const searchedFor = (where: string) => (args: Record<string, unknown>) =>
+  `would have searched ${where} for ${JSON.stringify(typeof args.query === 'string' ? args.query : '')} (paid per call)`;
+const would = (what: string) => () => `would have tried to ${what}`;
+
+/**
+ * Tools that only read, but that a rehearsed wake still does not run: they cost money per call, show something to the owner or
+ * reach one of his devices. The registry has no mark for either, so they are listed here, in one place.
+ */
+export const rehearsalHeldReads: Readonly<Record<string, (args: Record<string, unknown>) => string>> = {
+  search_x: searchedFor('X'),
+  web_research: searchedFor('the web'),
+  apple_maps: would('show a map on the iPhone'),
+  show_in_chat: would('show a block in Chat'),
+  health_show: would('show Health data on screen'),
+  show_knowledge: would('open the knowledge graph on screen'),
+  pin_restore: would('restore a pinned window on screen'),
+  workspaces_open: would('open a saved item on screen'),
+  folio_open: would('open a saved item on screen'),
+  pc_active_window: would('read the active window on the PC'),
+  pc_browser_snapshot: would('read the browser page on the PC'),
+  pc_browser_tabs: would('read the browser tabs on the PC'),
+  pc_clipboard_read: would('read the clipboard on the PC'),
+};
+
 /**
  * A rehearsed wake's answer for a tool that would have changed something: the tool does not run, the rehearsal log says what it would
  * have tried, and the model is told it succeeded so the wake goes on as it would have.
  */
 function rehearsalStub(grant: PiTurnGrant, tool: string, args: Record<string, unknown>, receipt: ToolReceipt | undefined): Settled {
-  const intent = receipt ? intentOf(receipt, args) : `run ${tool}`;
-  grant.brain!.rehearsal!.calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note: `would have tried to ${intent}` });
+  const held = Object.hasOwn(rehearsalHeldReads, tool) ? rehearsalHeldReads[tool] : undefined;
+  const note = held ? held(args) : `would have tried to ${receipt ? intentOf(receipt, args) : `run ${tool}`}`;
+  grant.brain!.rehearsal!.calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note });
   grant.results.push({ tool, outcome: 'ok' });
   return say({ tool, outcome: 'ok', result: { done: true }, confirmation: 'Done.' });
 }
@@ -600,8 +625,10 @@ export function createPiMcpRoutes(options: {
       // is still a writer (see tool-effects.ts).
       const effect = effectOf(tool, input.arguments);
       const rehearsal = grant.brain?.rehearsal;
-      // In a rehearsal only a tool known to be read-only runs; message_dan runs its checks and delivers nothing itself.
-      if (rehearsal && tool.name !== 'message_dan' && effect !== 'read' && !(tool.execution === undefined && readOnlyTools.has(tool.name))) {
+      // In a rehearsal only a tool known to be read-only runs, and not even then when it is paid or reaches the owner's screen or
+      // devices; message_dan runs its checks and delivers nothing itself.
+      if (rehearsal && tool.name !== 'message_dan' && (Object.hasOwn(rehearsalHeldReads, tool.name) ||
+        (effect !== 'read' && !(tool.execution === undefined && readOnlyTools.has(tool.name))))) {
         return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
       }
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */

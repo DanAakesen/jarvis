@@ -54,7 +54,7 @@ export function isLocalRequest(request: Pick<IncomingMessage, 'headers' | 'socke
 }
 
 export function startRehearsalListener(
-  runner: { run(request: RehearsalRequest): Promise<{ readonly status: 'done' | 'refused'; readonly text: string }> },
+  runner: { run(request: RehearsalRequest): Promise<{ readonly status: 'done' | 'refused' | 'failed'; readonly text: string }> },
   logger: RehearsalLogger,
   port = REHEARSAL_PORT,
 ) {
@@ -75,7 +75,7 @@ export function startRehearsalListener(
     const result = await runner.run(parsed);
     // Counts and codes only: the text holds personal content and goes to the caller's terminal alone.
     logger.info({ status: result.status, wake: parsed.wake, durationMs: Date.now() - started }, 'pi.rehearsal');
-    return answer(response, result.status === 'done' ? 200 : 409, result.text);
+    return answer(response, result.status === 'done' ? 200 : result.status === 'refused' ? 409 : 500, result.text);
   };
   const server = createServer((request, response) => {
     handle(request, response).catch((error: unknown) => {
