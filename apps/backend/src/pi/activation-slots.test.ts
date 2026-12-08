@@ -198,56 +198,74 @@ describe('combined PI background slots', () => {
     expect(await slots.status()).toMatchObject({ used: 0, allowed: 1 });
   });
 
-  describe('background-only wakes leave the scheduled runs their turns', () => {
-    const ownerEvent = (runId: string) => ({ runId, eventCount: 1, activationType: 'event' as const, allowQuiet: true });
+  describe('background-only wakes are paced through the day', () => {
+    // Six turns a day. The Copenhagen day of 2026-11-19 starts at 23:00Z on the 18th, so 05:00Z is 06:00 local.
+    const dayStart = Date.parse('2026-11-18T23:00:00.000Z');
+    let runs = 0;
+    const runId = () => `00000000-0000-4000-8000-${String(runs += 1).padStart(12, '0')}`;
+    const at = (time: string) => new Date(`2026-11-19T${time}:00.000Z`);
 
-    // Six turns a day with three used, at 05:00 Copenhagen: exactly the 07:00, 18:00 and 21:00 turns are left.
-    async function atFiveWithThreeLeft() {
-      let now = new Date('2026-11-19T03:30:00.000Z');
+    async function sixTurnDay(start: Date) {
+      let now = start;
       const proactive = createMemoryProactiveStore(owner);
       await proactive.settings.patch({ backgroundTurnsPerDay: 6 });
       const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
-      for (let turn = 1; turn <= 3; turn += 1) {
-        await expect(slots.reserve(ownerEvent(`00000000-0000-4000-8000-00000000010${turn}`))).resolves.toMatchObject({ allowed: true });
-        now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
-      }
-      expect(now.toISOString()).toBe('2026-11-19T04:00:00.000Z');
-      expect(await slots.status()).toMatchObject({ used: 3, allowed: 6, remaining: 3 });
-      return slots;
+      return {
+        slots,
+        goTo(time: Date) { now = time; },
+        background: () => slots.reserve({
+          runId: runId(), eventCount: 1, activationType: 'event', allowQuiet: true, backgroundOnly: true,
+        }),
+        owner: () => slots.reserve({ runId: runId(), eventCount: 1, activationType: 'event', allowQuiet: true }),
+      };
     }
 
-    it('refuses a background-only reserve when only the scheduled turns remain', async () => {
-      const slots = await atFiveWithThreeLeft();
-      await expect(slots.reserve({ ...ownerEvent('00000000-0000-4000-8000-000000000201'), backgroundOnly: true }))
-        .resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 3 } });
+    it('leaves no background turn right after the daily reset, while an owner-class event still has one', async () => {
+      const day = await sixTurnDay(new Date(dayStart));
+      await expect(day.background()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
+      day.goTo(new Date(dayStart + 5 * 60_000));
+      await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
     });
 
-    it('still gives the 07:00 scheduled run and an owner-class event a turn', async () => {
-      const scheduled = await atFiveWithThreeLeft();
-      await expect(scheduled.reserve({
-        runId: '00000000-0000-4000-8000-000000000202', eventCount: 0,
-        activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
-      })).resolves.toMatchObject({ allowed: true, status: { used: 4 } });
-      const owned = await atFiveWithThreeLeft();
-      await expect(owned.reserve(ownerEvent('00000000-0000-4000-8000-000000000203')))
-        .resolves.toMatchObject({ allowed: true, status: { used: 4 } });
+    it('opens background turns evenly: floor((allowed - scheduled runs ahead) x share of the day elapsed)', async () => {
+      const day = await sixTurnDay(new Date(dayStart));
+      const attempt = async (time: string) => {
+        day.goTo(at(time));
+        return (await day.background()).allowed;
+      };
+      // Before 07:00 local the budget is 3 and floor(3 x 6.5/24) is 0; at 07:00 it becomes 4 and floor(4 x 7/24) is 1.
+      expect(await attempt('05:30')).toBe(false);
+      expect(await attempt('06:00')).toBe(true);
+      expect(await attempt('06:10')).toBe(false);
+      expect(await attempt('10:50')).toBe(false);
+      expect(await attempt('11:00')).toBe(true);
+      expect(await attempt('16:50')).toBe(false);
+      // An owner-class event is never held to the pace.
+      day.goTo(at('16:50'));
+      await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
     });
 
-    it('lets background-only wakes use every turn except those of the scheduled runs still ahead today', async () => {
-      // 11:00: the 18:00 and 21:00 runs are ahead, so two of the six turns are held back.
-      let now = new Date('2026-11-19T10:00:00.000Z');
-      const proactive = createMemoryProactiveStore(owner);
-      await proactive.settings.patch({ backgroundTurnsPerDay: 6 });
-      const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
-      for (let turn = 1; turn <= 4; turn += 1) {
-        await expect(slots.reserve({ ...ownerEvent(`00000000-0000-4000-8000-00000000030${turn}`), backgroundOnly: true }))
-          .resolves.toMatchObject({ allowed: true, status: { used: turn } });
-        now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
+    it('still gives every scheduled run its turn at the end of a busy day', async () => {
+      const day = await sixTurnDay(new Date(dayStart));
+      const scheduled: Record<string, Parameters<typeof day.slots.reserve>[0]> = {
+        '06:00': { runId: runId(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00' },
+        '17:00': { runId: runId(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00' },
+        '20:00': { runId: runId(), eventCount: 0, activationType: 'scheduled', digestWindow: '2026-11-19T21:00' },
+      };
+      const backgroundTurns: string[] = [];
+      for (let step = 0; step < 144; step += 1) {
+        const now = new Date(dayStart + step * 10 * 60_000);
+        day.goTo(now);
+        const time = now.toISOString().slice(11, 16);
+        if (scheduled[time]) {
+          await expect(day.slots.reserve(scheduled[time]!)).resolves.toMatchObject({ allowed: true });
+        } else if ((await day.background()).allowed) {
+          backgroundTurns.push(now.toISOString());
+        }
       }
-      await expect(slots.reserve({ ...ownerEvent('00000000-0000-4000-8000-000000000305'), backgroundOnly: true }))
-        .resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 4 } });
-      await expect(slots.reserve(ownerEvent('00000000-0000-4000-8000-000000000306')))
-        .resolves.toMatchObject({ allowed: true, status: { used: 5 } });
+      // Background-only wakes tried every ten minutes all day and were paced to two turns, so the 21:00 turn stayed free.
+      expect(backgroundTurns).toEqual(['2026-11-19T11:00:00.000Z', '2026-11-19T18:20:00.000Z']);
+      expect(await day.slots.status()).toMatchObject({ used: 5, allowed: 6 });
     });
   });
 });

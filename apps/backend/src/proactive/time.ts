@@ -187,3 +187,43 @@ export function scheduledTurnsAhead(now: Date): number {
   const time = localTimeLabel(now);
   return SCHEDULED_TURN_TIMES.filter((scheduled) => scheduled > time).length;
 }
+
+/** Where a moment sits in its Copenhagen day, the one boundary the daily turn count also resets on. */
+export interface BackgroundPace {
+  readonly scheduledSlotsAhead: number;
+  readonly elapsedMs: number;
+  readonly lengthMs: number;
+}
+
+export function backgroundPace(at: Date): BackgroundPace {
+  const start = copenhagenDayStart(at).getTime();
+  return {
+    scheduledSlotsAhead: scheduledTurnsAhead(at),
+    elapsedMs: Math.max(0, at.getTime() - start),
+    lengthMs: Math.max(1, nextCopenhagenDayStart(at).getTime() - start),
+  };
+}
+
+/**
+ * Turns background-only wakes may have used by now: the day's allowance minus the scheduled runs still ahead, spread evenly
+ * over the day. Integer arithmetic, so a share that is exactly a whole number never rounds down.
+ */
+export function pacedBackgroundTurns(allowed: number, pace: BackgroundPace): number {
+  return Math.max(0, Math.floor(((allowed - pace.scheduledSlotsAhead) * pace.elapsedMs) / pace.lengthMs));
+}
+
+/** The first moment after `at` when another background-only turn is paced in, or the next reset when none is left today. */
+export function nextPacedTurnAt(at: Date, allowed: number, used: number): Date {
+  const start = copenhagenDayStart(at).getTime();
+  const end = nextCopenhagenDayStart(at).getTime();
+  const key = dayKey(at);
+  // The turns paced in grow with the elapsed time and also step up as each scheduled run passes.
+  const edges = [start, ...SCHEDULED_TURN_TIMES.map((time) => localDateTimeInstant(key, time).getTime()), end];
+  for (let index = 0; index < edges.length - 1; index += 1) {
+    const budget = allowed - (SCHEDULED_TURN_TIMES.length - index);
+    if (budget < 1) continue;
+    const opens = Math.max(edges[index]!, start + Math.ceil(((used + 1) * (end - start)) / budget));
+    if (opens < edges[index + 1]!) return new Date(Math.max(opens, at.getTime() + 1));
+  }
+  return new Date(end);
+}

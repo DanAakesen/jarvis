@@ -791,32 +791,51 @@ describe('real SQL Server migration contract', () => {
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true });
 
-        // A background-only wake leaves the 07:00, 18:00 and 21:00 runs their turns; owner-class and scheduled reserves use the full allowance.
+        // A background-only wake gets only its paced share of the day's turns; owner-class and scheduled reserves use the full allowance.
         const classOwner = randomUUID();
         const classStore = createProactiveStore(pool, classOwner);
         await classStore.settings.patch({ backgroundTurnsPerDay: 6 });
-        let classNow = new Date('2026-11-19T03:30:00.000Z');
+        // The Copenhagen day of 2026-11-19 starts at 23:00Z on the 18th.
+        let classNow = new Date('2026-11-18T23:00:00.000Z');
         const classSlots = createPiBackgroundSlotService({
           queue: createProactiveEventStore(pool, classOwner),
           proactive: classStore,
           now: () => classNow,
-        });        for (let turn = 0; turn < 3; turn += 1) {
-          await expect(classSlots.reserve({
-            runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
-          })).resolves.toMatchObject({ allowed: true });
-          classNow = new Date(classNow.getTime() + 10 * 60_000);
-        }
-        // 05:00 in Copenhagen with three of six turns used: the 07:00, 18:00 and 21:00 runs keep theirs.
-        await expect(classSlots.reserve({
+        });
+        const classAt = (time: string) => { classNow = new Date(`2026-11-19T${time}:00.000Z`); };
+        const classBackground = () => classSlots.reserve({
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true, backgroundOnly: true,
-        })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
-        await expect(classSlots.reserve({
-          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true });
-        classNow = new Date(classNow.getTime() + 10 * 60_000);
+        });
+        // Right after the reset and before 07:00 local no background turn is paced in: floor(3 x 6.5 / 24) is 0.
+        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
+        classAt('05:30');
+        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
+        // At 07:00 local the budget is 4 of 6 and floor(4 x 7 / 24) is 1; the next one is not paced in ten minutes later.
+        classAt('06:00');
+        await expect(classBackground()).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        classAt('06:10');
+        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 1 } });
+        classAt('06:20');
         await expect(classSlots.reserve({
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
-        })).resolves.toMatchObject({ allowed: true });
+        })).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
+        classAt('06:30');
+        await expect(classSlots.reserve({
+          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
+        // 17:50 local: floor(4 x 17.8 / 24) is 2 and three are used, so only an owner-class event and the 18:00 run get a turn.
+        classAt('16:50');
+        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 3 } });
+        await expect(classSlots.reserve({
+          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 4 } });
+        classAt('17:00');
+        await expect(classSlots.reserve({
+          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
+        })).resolves.toMatchObject({ allowed: true, status: { used: 5 } });
+        // 21:10 local: floor(6 x 21.2 / 24) is 5 and five are used, so the 21:00 turn was never at risk.
+        classAt('20:10');
+        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 5 } });
         await expect(classSlots.status()).resolves.toMatchObject({ used: 5, allowed: 6 });
 
         const digestOwner = randomUUID();

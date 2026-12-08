@@ -643,7 +643,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay))
           .input('backgroundOnly', sql.Bit, input.backgroundOnly === true)
-          .input('scheduledSlotsAhead', sql.Int, sampled.scheduledSlotsAhead ?? 0)
+          .input('scheduledSlotsAhead', sql.Int, sampled.pace?.scheduledSlotsAhead ?? 0)
+          .input('dayElapsedMs', sql.Int, sampled.pace?.elapsedMs ?? 1)
+          .input('dayLengthMs', sql.Int, sampled.pace?.lengthMs ?? 1)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
@@ -731,7 +733,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'quiet_hours';
             ELSE IF @used >= @allowedTurns
               SET @reason = 'daily_cap';
-            ELSE IF @backgroundOnly = 1 AND @used >= @allowedTurns - @scheduledSlotsAhead
+            ELSE IF @backgroundOnly = 1 AND @used >=
+                (CAST(@allowedTurns - @scheduledSlotsAhead AS bigint) * @dayElapsedMs) / @dayLengthMs
               SET @reason = 'daily_cap';
             ELSE IF @lastAt IS NOT NULL
                 AND DATEDIFF_BIG(millisecond, @lastAt, @at) < @minimumGapMs

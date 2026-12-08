@@ -572,68 +572,83 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       expect(await t.queue.hasWork(t.now())).toBe(false);
     });
 
-    it('wakes for an owner mail at night and takes the waiting GitHub event along', async () => {
-      const t = setup({ start: '2026-11-16T22:30:00Z' });
-      await t.enqueue(noise(1, t.now()));
+    it.each([
+      ['right after the daily reset', '2026-11-16T23:05:00Z'],
+      ['in the small hours', '2026-11-17T01:30:00Z'],
+      ['by day', '2026-11-17T10:00:00Z'],
+      ['late in the evening', '2026-11-17T22:30:00Z'],
+    ])('wakes for an owner mail %s and takes the waiting GitHub events along', async (_label, start) => {
+      const t = setup({ start });
+      for (let n = 0; n < 5; n += 1) await t.enqueue(noise(n, t.now()));
       await t.enqueue(mail(1, t.now()));
-      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 6 });
       expect(t.gateway.wakes).toHaveLength(1);
       expect(t.gateway.wakes[0]!.body).toContain('mail:message.new');
-      expect(t.gateway.wakes[0]!.body).toContain('github:push');
+      expect(t.gateway.wakes[0]!.body.match(/github:push/gu)).toHaveLength(5);
     });
 
-    it('spends no night turn on GitHub activity alone and retries it at the next scheduled slot', async () => {
-      const t = setup({ start: '2026-11-16T22:30:00Z' });
-      await t.enqueue(noise(1, t.now()));
-      expect(await t.tick()).toMatchObject({ outcome: 'filtered', claimed: 1 });
-      expect(t.gateway.wakes).toHaveLength(0);
-      expect((await t.brain.status()).used).toBe(0);
-      const morning = new Date('2026-11-17T06:00:00Z');
-      expect(t.brain.nextDueAt).toEqual(morning);
-      t.clock.t = new Date(morning.getTime() - 1);
-      expect(await t.queue.hasWork(t.now())).toBe(false);
-      t.advance(1);
-      expect(await t.queue.hasWork(t.now())).toBe(true);
-    });
-
-    it('spends no turn between the midnight reset and 07:00 on a backlog of 90 background events, which the morning run picks up', async () => {
-      const t = setup({ start: '2026-11-16T22:50:00Z' });
+    it('spends no turn on GitHub activity alone right after the daily reset and claims nothing', async () => {
+      const t = setup({ start: '2026-11-16T23:00:00Z' });
       for (let n = 0; n < 90; n += 1) await t.enqueue(noise(n, t.now()));
-      t.advance(10 * 60_000);
-      expect(t.now().toISOString()).toBe('2026-11-16T23:00:00.000Z');
-      while (await t.queue.hasWork(t.now())) expect((await t.tick()).outcome).toBe('filtered');
-      for (let hour = 0; hour < 6; hour += 1) {
-        t.advance(60 * 60_000);
-        await t.tick();
-      }
-      expect(t.now().toISOString()).toBe('2026-11-17T05:00:00.000Z');
+      expect(await t.tick()).toMatchObject({ outcome: 'paced', claimed: 0 });
       expect(t.gateway.wakes).toHaveLength(0);
       expect((await t.brain.status()).used).toBe(0);
-
+      expect(await t.queue.recovery(t.now())).toEqual({ pending: 90, leased: 0, retrying: 0 });
+      // Nine turns are left after the three scheduled runs, so the first one is paced in 2 h 40 min after midnight.
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-17T01:40:00Z'));
       t.advance(60 * 60_000);
-      const morning = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-17T07:00', now: t.now() });
-      await t.brain.runScheduled(morning!, signal());
-      expect(t.gateway.wakes).toHaveLength(1);
-      expect(eventLines(t.gateway.wakes[0]!.body)).toHaveLength(MAX_WAKE_EVENTS);
+      expect(await t.tick()).toMatchObject({ outcome: 'idle' });
+      expect(t.gateway.wakes).toHaveLength(0);
+      t.clock.t = new Date('2026-11-17T01:40:00Z');
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: MAX_WAKE_EVENTS });
       expect((await t.brain.status()).used).toBe(1);
     });
 
-    it('stops background-only wakes short of the scheduled runs still ahead today, and still wakes for an owner event', async () => {
-      const t = setup();
-      const allowed = backgroundTurnAllowance.defaultValue;
-      // 11:00 Copenhagen: the 18:00 and 21:00 runs are still ahead.
-      for (let n = 0; n < allowed - 2; n += 1) {
-        await t.enqueue(noise(n, t.now()));
-        expect((await t.tick()).outcome).toBe('done');
+    it('lets the same background queue use its paced share later in the day and no more', async () => {
+      const t = setup({ start: '2026-11-16T23:00:00Z' });
+      for (let n = 0; n < 400; n += 1) await t.enqueue(noise(n, t.now()));
+      const wakes: string[] = [];
+      // Every ten minutes until 06:50 local, just before the 07:00 run.
+      for (let step = 0; step < 42; step += 1) {
+        const outcome = (await t.tick()).outcome;
+        if (outcome === 'done') wakes.push(t.now().toISOString());
+        else expect(['idle', 'paced']).toContain(outcome);
         t.advance(MIN_WAKE_GAP_MS);
       }
-      await t.enqueue(noise(99, t.now()));
-      expect((await t.tick()).outcome).toBe('daily_cap');
-      expect((await t.brain.status()).used).toBe(allowed - 2);
-      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
-      await t.enqueue(mail(1, t.now()));
-      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
-      expect((await t.brain.status()).used).toBe(allowed - 1);
+      // floor(9 x 2h40m / 24h) = 1 and floor(9 x 5h20m / 24h) = 2: two turns, not the twelve of the day.
+      expect(wakes).toEqual(['2026-11-17T01:40:00.000Z', '2026-11-17T04:20:00.000Z']);
+      expect((await t.brain.status()).used).toBe(2);
+      expect(eventLines(t.gateway.wakes[0]!.body)).toHaveLength(MAX_WAKE_EVENTS);
+    });
+
+    it('still has its turn for every scheduled run at the end of a busy day of background events', async () => {
+      const t = setup({ start: '2026-11-16T23:00:00Z' });
+      const allowed = backgroundTurnAllowance.defaultValue;
+      for (let n = 0; n < 600; n += 1) await t.enqueue(noise(n, t.now()));
+      const scheduled = new Map([['2026-11-17T06:00', '2026-11-17T07:00'], ['2026-11-17T17:00', '2026-11-17T18:00']]);
+      const background: string[] = [];
+      // Every ten minutes from midnight to 20:50 local, which leaves the 21:00 reflection to run.
+      for (let step = 0; step < 126; step += 1) {
+        const slot = scheduled.get(t.now().toISOString().slice(0, 16));
+        if (slot) {
+          const claim = await t.proactive.runs.claim({ trigger: 'scheduled', slot, now: t.now() });
+          await t.brain.runScheduled(claim!, signal());
+          expect((await t.proactive.runs.latest())?.status).toBe('done');
+        } else if ((await t.tick()).outcome === 'done') {
+          background.push(t.now().toISOString());
+        }
+        t.advance(MIN_WAKE_GAP_MS);
+      }
+      expect(t.now().toISOString()).toBe('2026-11-17T20:00:00.000Z');
+      // Two before 07:00, then 08:40, 11:00, 13:30, 15:50 and 18:40 UTC as the share grows; 9 of 12 turns used, the 21:00 turn free.
+      expect(background).toEqual([
+        '2026-11-17T01:40:00.000Z', '2026-11-17T04:20:00.000Z', '2026-11-17T08:40:00.000Z', '2026-11-17T11:00:00.000Z',
+        '2026-11-17T13:30:00.000Z', '2026-11-17T15:50:00.000Z', '2026-11-17T18:40:00.000Z',
+      ]);
+      expect((await t.brain.status()).used).toBe(background.length + scheduled.size);
+      expect((await t.brain.status()).used).toBe(9);
+      expect(allowed).toBe(12);
+      expect(await t.queue.hasWork(t.now())).toBe(true);
     });
 
     it('lets a background-only wake neither satisfy the evening slot nor cost the scheduled run its turn', async () => {
@@ -1047,11 +1062,12 @@ describe('replaying recorded past events through the loop', () => {
     // 01:31 in Copenhagen: the failed Deploys of main are owner class, so one wake takes them first and fills up with the oldest others.
     expect((await t.tick()).outcome).toBe('done');
     expect(t.gateway.wakes[0]!.body.match(/github:workflow_run\.failure.*"Deploy"/gu)).toHaveLength(3);
-    // What is left is background only: it takes no more night turns and waits for the morning.
+    // What is left is background only: the night's paced share is spent, so it takes no turn and waits for its pace or the next run.
     t.advance(MIN_WAKE_GAP_MS);
-    expect((await t.tick()).outcome).toBe('filtered');
+    expect((await t.tick()).outcome).toBe('paced');
     expect(t.gateway.wakes).toHaveLength(1);
     expect((await t.brain.status()).used).toBe(1);
+    expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T04:20:00Z'));
 
     t.clock.t = new Date('2026-11-16T08:00:00Z');
     while (await t.queue.hasWork(t.now())) {

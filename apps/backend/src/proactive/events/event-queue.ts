@@ -3,7 +3,7 @@ import {
   compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
-import { monthKey } from '../time.js';
+import { monthKey, pacedBackgroundTurns, type BackgroundPace } from '../time.js';
 
 export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
 export type DigestOutcome = (typeof digestOutcomes)[number];
@@ -76,14 +76,14 @@ export interface EventBatchReserveInput {
     readonly dayStart: Date;
     readonly quiet: boolean;
     readonly satisfiedSlot: string | null;
-    /** Scheduled runs still to come today, strictly after `at`. Zero when omitted. */
-    readonly scheduledSlotsAhead?: number;
+    /** Where `at` sits in its day, for pacing background-only wakes. Without it they use the full allowance. */
+    readonly pace?: BackgroundPace;
   };
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
   /**
-   * Every event in this wake is background class. Such a wake stops at the daily allowance minus the scheduled runs still
-   * ahead today, so owner events and the scheduled runs keep their turns. Other reservations use the full allowance.
+   * Every event in this wake is background class. Such a wake may use only the paced share of the day's turns
+   * (`pacedBackgroundTurns`), so owner events and the scheduled runs keep their turns. Other reservations use the full allowance.
    */
   readonly backgroundOnly?: boolean;
   readonly allowQuiet: boolean;
@@ -432,7 +432,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
-      if (input.backgroundOnly && used >= input.fallbackAllowed - (sampled.scheduledSlotsAhead ?? 0)) return denied('daily_cap');
+      if (input.backgroundOnly && sampled.pace && used >= pacedBackgroundTurns(input.fallbackAllowed, sampled.pace)) {
+        return denied('daily_cap');
+      }
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
       const reservation = {
         at: new Date(at),
