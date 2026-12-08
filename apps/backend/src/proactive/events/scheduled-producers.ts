@@ -20,7 +20,7 @@ const observationEventSources = new Set<SourceId>([
 ]);
 
 export interface ProducerLogger {
-  warn?: (data: Record<string, string>, message: string) => void;
+  warn?: (data: Record<string, unknown>, message: string) => void;
 }
 
 /** Today's spend against the average of the previous seven days; a spike needs both a floor and a multiple. */
@@ -143,9 +143,20 @@ export function createSourceChangePoller(options: {
       };
       options.logger?.warn?.({ reason: result.reason ?? 'read_failed', source: source.id }, 'proactive.event_source');
     }
-    const observation = options.observe
-      ? await options.observe(source.id, result, timeout)
-      : undefined;
+    let observation: Awaited<ReturnType<NonNullable<typeof options.observe>>> | undefined;
+    if (options.observe) {
+      try {
+        observation = await options.observe(source.id, result, timeout);
+      } catch (error) {
+        const numeric = (error as { number?: unknown } | null)?.number;
+        options.logger?.warn?.({
+          reason: 'source_observe_failed', source: source.id, stage: 'observe',
+          ...(typeof numeric === 'number' && Number.isInteger(numeric) && numeric >= 0 && numeric <= 65535
+            ? { sqlNumber: numeric } : {}),
+        }, 'proactive.event_producer');
+        throw error;
+      }
+    }
     if (observation?.admissible === false) return;
     if (source.id === 'calendar' && result.state === 'ok' && settings.sources.weather && options.observe) {
       const weather = options.sources.find(entry => entry.id === 'weather');

@@ -608,6 +608,9 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (typeof input.runId === 'string' && uuidShape.test(input.runId)) fields.runId = input.runId;
     if (typeof input.reason === 'string' && token.test(input.reason)) fields.reason = input.reason;
     if (typeof input.source === 'string' && token.test(input.source)) fields.source = input.source;
+    if (input.stage === 'observe') fields.stage = input.stage;
+    if (typeof input.sqlNumber === 'number' && Number.isInteger(input.sqlNumber) &&
+        input.sqlNumber >= 0 && input.sqlNumber <= 65_535) fields.sqlNumber = input.sqlNumber;
     if (typeof input.classes === 'string' && input.classes.length <= 120 &&
         input.classes.split(',').every((value) => proactiveAlertClasses.has(value))) fields.classes = input.classes;
     for (const key of ['count', 'events', 'outreach', 'dropped', 'outputTokens']) {
