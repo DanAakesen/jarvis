@@ -40,6 +40,29 @@ export interface PiBrainRun {
   holdCode?: OutreachRefusalCode;
   /** Every refusal code of this wake in order, kept for the run log after a retry has cleared the hold. */
   refusalCodes?: OutreachRefusalCode[];
+  /**
+   * Set only by the gateway's rehearsal path (`rehearseBrain`), never by a real wake. The MCP door then runs only tools that are
+   * positively read-only and stubs every other one, and `message_dan` runs its checks but delivers nothing; both record here instead.
+   */
+  readonly rehearsal?: PiRehearsalLog;
+}
+
+/** What a rehearsed wake did instead of acting. It holds arguments and message text: it goes to the rehearsal's own terminal only. */
+export interface PiRehearsalLog {
+  readonly calls: {
+    readonly tool: string;
+    readonly arguments: unknown;
+    /** `ran`: a read-only tool ran for real; `stubbed`: it would have changed something and did not run; `message`: message_dan. */
+    readonly handling: 'ran' | 'stubbed' | 'message';
+    readonly outcome: 'ok' | 'refused' | 'error';
+    readonly note?: string;
+  }[];
+  readonly messages: {
+    readonly channel: 'chat' | 'x_watch';
+    readonly text: string;
+    readonly pushTitle: string | null;
+    readonly pushBody: string | null;
+  }[];
 }
 
 /** What one call of a tool gave the model: how it ended, the exact text, and whether that text was cut short. */

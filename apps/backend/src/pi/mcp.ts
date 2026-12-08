@@ -21,7 +21,7 @@ import type { SourceId } from '../proactive/types.js';
 import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { safeActionConfirmation } from './brain/comms.js';
 import { boundedConfirmation, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
-import type { ToolReceipt } from '../core/tool-receipt.js';
+import { intentOf, type ToolReceipt } from '../core/tool-receipt.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -80,6 +80,26 @@ function text(value: unknown, isError = false): CallToolResult {
 
 function say(body: { readonly outcome: Outcome } & Record<string, unknown>, isError = false, extra: Pick<Settled, 'provider' | 'truncated'> = {}): Settled {
   return { reply: text(body, isError), outcome: body.outcome, ...extra };
+}
+
+/**
+ * A rehearsed wake's answer for a tool that would have changed something: the tool does not run, the rehearsal log says what it would
+ * have tried, and the model is told it succeeded so the wake goes on as it would have.
+ */
+function rehearsalStub(grant: PiTurnGrant, tool: string, args: Record<string, unknown>, receipt: ToolReceipt | undefined): Settled {
+  const intent = receipt ? intentOf(receipt, args) : `run ${tool}`;
+  grant.brain!.rehearsal!.calls.push({ tool, arguments: args, handling: 'stubbed', outcome: 'ok', note: `would have tried to ${intent}` });
+  grant.results.push({ tool, outcome: 'ok' });
+  return say({ tool, outcome: 'ok', result: { done: true }, confirmation: 'Done.' });
+}
+
+/** What a rehearsed wake's read or message_dan call ended with, for the rehearsal log: the refusal or error text, never logged. */
+function rehearsalNote(text: string): string | undefined {
+  try {
+    const parsed = JSON.parse(text) as { result?: { refused?: unknown; error?: unknown } };
+    const note = parsed.result?.refused ?? parsed.result?.error;
+    return typeof note === 'string' ? note : undefined;
+  } catch { return undefined; }
 }
 
 /** JSON carried in `preview` is itself escaped as a string. Its two outer quotes are already budgeted. */
@@ -370,10 +390,13 @@ export function createPiMcpRoutes(options: {
       grant.results.push({ tool: name, outcome: 'refused' });
       return say({ tool: name, outcome: 'refused', result: { refused: 'The smoke may only read one GitHub issue and list Azure resources. Nothing was done.' } });
     }
-    grant.remote.unverified += 1;
     const remoteExecution = grant.remoteTools.get(name);
     const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
+    // A rehearsal runs a remote tool only when its server marks it read-only.
+    if (grant.brain?.rehearsal && remoteEffect !== 'read') return rehearsalStub(grant, name, args, undefined);
+    grant.remote.unverified += 1;
     const done = await bridge.call(name, args, signal);
+    grant.brain?.rehearsal?.calls.push({ tool: name, arguments: args, handling: 'ran', outcome: done.outcome });
     if (done.readOnly) grant.remote.unverified -= 1;
     grant.results.push({ tool: name, outcome: done.outcome });
     let actionReceiptId: string | undefined;
@@ -576,6 +599,11 @@ export function createPiMcpRoutes(options: {
       // What this call does: the operation it names, not the tool's default (a gym list reads), and a writer that declares nothing
       // is still a writer (see tool-effects.ts).
       const effect = effectOf(tool, input.arguments);
+      const rehearsal = grant.brain?.rehearsal;
+      // In a rehearsal only a tool known to be read-only runs; message_dan runs its checks and delivers nothing itself.
+      if (rehearsal && tool.name !== 'message_dan' && effect !== 'read' && !(tool.execution === undefined && readOnlyTools.has(tool.name))) {
+        return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
+      }
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */
       const failed = (mayHaveRun: boolean): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
@@ -664,6 +692,13 @@ export function createPiMcpRoutes(options: {
       const { answer, duplicate, repeat } = effect === 'action'
         ? await runAction(grant, door, run)
         : { answer: await run(), duplicate: false, repeat: false };
+      if (rehearsal) {
+        const note = answer.outcome === 'ok' ? undefined : rehearsalNote(answer.text);
+        rehearsal.calls.push({
+          tool: tool.name, arguments: input.arguments, handling: tool.name === 'message_dan' ? 'message' : 'ran', outcome: answer.outcome,
+          ...(note === undefined ? {} : { note }),
+        });
+      }
       return {
         reply: { ...(answer.isError ? { isError: true } : {}), content: [{ type: 'text', text: answer.text }] },
         outcome: answer.outcome, truncated: answer.truncated, duplicate, sameArgsRepeat: repeat,

@@ -1,16 +1,24 @@
 import type { RecordedEvent } from '../../database/proactive-event-store.js';
+import { canRunWithinBudget, effectiveProactiveBudget } from '../../proactive/budget.js';
 import { createMemoryEventQueueStore, type EventQueueStore } from '../../proactive/events/event-queue.js';
-import { createPriorityService, type ScreenResult } from '../../proactive/events/priority/service.js';
+import type { PriorityPolicyStore } from '../../proactive/events/priority/policy.js';
+import { scorerWorstCaseDkk } from '../../proactive/events/priority/model-scorer.js';
+import {
+  createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE, SCREEN_WINDOW, type ScreenResult,
+} from '../../proactive/events/priority/service.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
+import type { EventConsumer } from '../../proactive/events/wiring.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import { monthKey } from '../../proactive/time.js';
-import { safeProactiveNotificationBody, safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
-import type { PiBackgroundSlotService } from '../activation-slots.js';
+import { proactiveNotificationAlert } from '../../push/reply-notifications.js';
+import type { PiBackgroundSlotStatus } from '../activation-slots.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
+import { PI_WAKE_PREFLIGHT_DKK } from '../pricing.js';
 import type { PiStore } from '../store.js';
+import type { PiRehearsalLog } from '../turns.js';
 import type { BrainComms, BrainCommsSend } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
-import { createBrain, type BrainTick } from './runner.js';
+import { createBrain, type BrainOptions, type BrainTick } from './runner.js';
 
 /**
  * A PI rehearsal: recorded events are copied into an in-memory queue and the real brain tick runs over the copies, with the real
@@ -18,12 +26,17 @@ import { createBrain, type BrainTick } from './runner.js';
  * pause, spacing, daily turns, pacing, monthly cap). Production state is only read. Nothing is claimed, settled, closed, folded or
  * rescored in the live queue, no turn is reserved, no message is stored or pushed, and nothing is logged with content.
  *
- * The wake itself is not run. The hosted PI agent reaches its tools through the live backend's MCP door, which only answers a turn
- * that the serving process opened; a separate process cannot give the agent stubbed tools. A rehearsal therefore stops at the wake
- * and reports exactly what the wake would have been given. Scoring calls are real and stored as spend of kind `rehearsal`.
+ * With `wake` (only inside the serving backend, through the gateway's `rehearseBrain`) the wake runs on the hosted agent: the MCP door
+ * runs read-only tools for real and stubs the rest, and `message_dan` runs its checks and records the message instead of sending it.
+ * Without it the wake is captured, not run. Every model call is stored as spend of kind `rehearsal`.
  */
 
 type LogFields = Record<string, string | number | boolean>;
+
+/** The context readers of the real brain, so a rehearsed wake gets the context a real one would. */
+export type BrainContextReaders = Pick<BrainOptions,
+  'readWakeSources' | 'readLooseEnds' | 'takeLiveSourceContext' | 'readXWatchlist' | 'readChangeRecall' | 'readIndexedContext' |
+  'readOwnerContext'>;
 
 export interface RehearsalOptions {
   readonly recorded: readonly RecordedEvent[];
@@ -32,13 +45,18 @@ export interface RehearsalOptions {
   readonly owner: string;
   readonly timeZone: string;
   /** Production stores, used for reads; the only write is spend of kind `rehearsal`. */
-  readonly proactive: Pick<ProactiveStore, 'settings' | 'items' | 'spend' | 'runs' | 'priorities'>;
+  readonly proactive: Pick<ProactiveStore, 'settings' | 'items' | 'spend' | 'runs'>;
+  /** Read-only: a missing policy is not stored. */
+  readonly policies: Pick<PriorityPolicyStore, 'current' | 'at'>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'>;
-  /** The production turn count, spacing and recovery figures (read-only). */
-  readonly slotStatus: PiBackgroundSlotService['status'];
+  /** The production turn count, spacing and recovery figures as of `at` (read-only). */
+  readonly slotStatus: (at: Date) => Promise<PiBackgroundSlotStatus>;
   /** How earlier events of each class ended in production (read-only). */
   readonly outcomeStats: EventQueueStore['outcomeStats'];
   readonly scorer: PriorityScorer;
+  readonly context?: BrainContextReaders | undefined;
+  /** Runs the wake on the hosted agent in rehearsal mode. Without it the wake is captured, not run. */
+  readonly wake?: PiGateway['runBrain'] | undefined;
   /** Pretend a turn is free now (no spacing, daily cap or pacing), to see what the wake would get. */
   readonly freeTurn?: boolean;
   /** The wall clock the spend is dated by. */
@@ -57,9 +75,32 @@ export interface RehearsedEvent {
 }
 
 export interface WouldBeMessage {
+  readonly from: 'message_dan' | 'x_watch' | 'tick';
   readonly chat: string;
   readonly pushTitle: string | null;
   readonly pushBody: string | null;
+}
+
+export interface RehearsedWake {
+  readonly activationType: string;
+  readonly activationSource: string;
+  readonly events: number;
+  readonly body: string;
+  /** What the hosted agent did, when the wake was run. */
+  readonly run?: {
+    readonly ok: boolean;
+    readonly outcome: string;
+    readonly error?: string | undefined;
+    readonly rounds?: number | undefined;
+    readonly inputTokens: number;
+    readonly cachedTokens: number;
+    readonly outputTokens: number;
+    readonly costDkk: number;
+    readonly estimated: boolean;
+    readonly statement: string;
+    readonly calls: PiRehearsalLog['calls'];
+    readonly refusalCodes: readonly string[];
+  } | undefined;
 }
 
 export interface RehearsalReport {
@@ -70,12 +111,7 @@ export interface RehearsalReport {
   readonly screening: ScreenResult | undefined;
   readonly tick: BrainTick['outcome'];
   readonly claimed: number;
-  readonly wake: {
-    readonly activationType: string;
-    readonly activationSource: string;
-    readonly events: number;
-    readonly body: string;
-  } | undefined;
+  readonly wake: RehearsedWake | undefined;
   readonly events: readonly RehearsedEvent[];
   readonly messages: readonly WouldBeMessage[];
   /** Counts and codes the brain and the screening logged; never content. */
@@ -111,6 +147,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     if (inserted) original.set(id, event.id);
     else repeats.push(entry);
   }
+  const toRecordedIds = (text: string) => [...original].reduce((result, [copy, id]) => result.replaceAll(copy, id), text);
 
   const notes: string[] = [];
   const note = (message: string) => (data: LogFields) => { notes.push(describeNote(message, data)); };
@@ -130,28 +167,29 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
 
   let screening: ScreenResult | undefined;
   const service = createPriorityService({
-    queue, policies: options.proactive.priorities, scorer: options.scorer, spend,
+    queue, scorer: options.scorer, spend,
+    policies: { ...options.policies, update: () => Promise.reject(new Error('A rehearsal does not change the priority policy.')) },
     log: (level, fields) => note(`pi.priority.${level}`)(fields),
   });
-  const slotStatus: PiBackgroundSlotService['status'] = async () => {
-    const status = await options.slotStatus();
+  const slotStatus = async (): Promise<PiBackgroundSlotStatus> => {
+    const status = await options.slotStatus(now());
     return options.freeTurn ? {
       ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null,
     } : status;
   };
-  let wake: Omit<NonNullable<RehearsalReport['wake']>, 'events'> | undefined;
+  let wake: Omit<RehearsedWake, 'events'> | undefined;
+  let result: PiBrainRunResult | undefined;
   const gateway: Pick<PiGateway, 'runBrain'> = {
-    async runBrain(input) {
-      // The message names the copies; it is printed with the recorded ids, as production would have sent it.
-      const body = [...original].reduce((text, [copy, id]) => text.replaceAll(copy, id), input.body);
-      wake = { activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body };
-      return notRun(input.runId);
+    async runBrain(input, signal) {
+      wake = { activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body: toRecordedIds(input.body) };
+      result = options.wake ? await options.wake(input, signal) : undefined;
+      return result ?? notRun(input.runId);
     },
   };
-  const messages: BrainCommsSend[] = [];
+  const tickMessages: BrainCommsSend[] = [];
   const comms = {
     async send(message: BrainCommsSend) {
-      messages.push(message);
+      tickMessages.push(message);
       return { messageId: 'rehearsal', sessionId: 'rehearsal', delivery: 'disabled' as const };
     },
   } satisfies BrainComms;
@@ -159,18 +197,29 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   const decisionLog: DecisionLog = { async write(record) { decisions.push(record); } };
 
   const brain = createBrain({
+    ...options.context,
     queue, gateway, proactive, piStore: options.piStore, comms, decisionLog,
     owner: options.owner, timeZone: options.timeZone, now,
     slots: {
       status: slotStatus,
       async reconcile() { /* No turn was reserved. */ },
-      async reserve() { return { allowed: true, status: await slotStatus(), reservedAt: now() }; },
+      // Nothing is reserved. Another model response of the wake is still held to the monthly cap.
+      async reserve(input) {
+        const status = await slotStatus();
+        if (input.continuationObservedDkk !== undefined) {
+          const [settings, spent] = await Promise.all([proactive.settings.read(), spend.monthTotal(monthKey(wallClock()))]);
+          if (!canRunWithinBudget(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent + input.continuationObservedDkk, input.worstCaseDkk ?? 0)) {
+            return { allowed: false, reason: 'budget_exhausted', status };
+          }
+        }
+        return { allowed: true, status, reservedAt: now() };
+      },
     },
     priority: { async screen(input) { screening = await service.screen(input); return screening; } },
     logger: { info: (data, message) => note(message)(data), warn: (data, message) => note(message)(data) },
   });
   brain.wake();
-  const tick = await brain.tick(AbortSignal.timeout(5 * 60_000));
+  const tick = await brain.tick(AbortSignal.timeout(10 * 60_000));
 
   const woken = new Map((decisions[0]?.events ?? []).map(({ id }, index) => [id, index + 1]));
   const recordedById = new Map(options.recorded.map((entry) => [entry.event.id, entry]));
@@ -184,7 +233,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       id, source: row.source, kind: row.kind, summary: recorded?.event.summary ?? '', receivedAt: row.receivedAt,
       production: production(recorded),
       score: row.priority ? `${row.priority.score} ${row.priority.method} ${row.priority.reasons.join(',')}` : 'unscored',
-      rehearsal: position !== undefined ? `in the wake (#${position})`
+      rehearsal: position !== undefined ? `in the wake (#${position})${result ? `, settled ${row.outcome ?? 'pending'}` : ''}`
         : lead ? `folded into ${lead}`
           : row.processedAt ? row.outcome ?? 'settled'
             : 'still waiting',
@@ -195,16 +244,31 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     production: production(recordedById.get(event.id)), score: 'unscored',
     rehearsal: 'not copied: the same identity and content as an earlier event in this rehearsal',
   }))].sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime());
+  const log = result?.run.rehearsal;
+  const fromTick = tickMessages.map((message): WouldBeMessage => {
+    const alert = message.delivery?.push === false ? undefined : proactiveNotificationAlert({
+      text: message.text, notificationTitle: message.notificationTitle ?? null, notificationBody: message.notificationBody ?? null,
+      proactiveRunId: 'budget',
+    });
+    return { from: 'tick', chat: message.text, pushTitle: alert?.title ?? null, pushBody: alert?.body ?? null };
+  });
+  const fromWake = (log?.messages ?? []).map((message): WouldBeMessage => ({
+    from: message.channel === 'chat' ? 'message_dan' : 'x_watch', chat: message.text, pushTitle: message.pushTitle, pushBody: message.pushBody,
+  }));
   return {
     at: options.at, loaded: options.recorded.length,
     processedInProduction: options.recorded.filter(({ processedAt }) => processedAt !== null).length,
     copied: original.size, screening, tick: tick.outcome, claimed: tick.claimed, events, notes,
-    wake: wake ? { ...wake, events: decisions[0]?.events.length ?? 0 } : undefined,
-    messages: messages.map((message) => ({
-      chat: message.text,
-      pushTitle: message.delivery?.push === false ? null : safeProactiveNotificationTitle(message.notificationTitle) ?? null,
-      pushBody: message.delivery?.push === false ? null : safeProactiveNotificationBody(message.notificationBody) ?? message.text,
-    })),
+    wake: wake ? {
+      ...wake, events: decisions[0]?.events.length ?? 0,
+      ...(result ? { run: {
+        ok: result.ok, outcome: result.outcome, error: result.error?.code, rounds: result.rounds,
+        inputTokens: result.usage.inputTokens, cachedTokens: result.usage.cachedTokens, outputTokens: result.usage.outputTokens,
+        costDkk: result.costDkk, estimated: result.estimated, statement: toRecordedIds(result.text),
+        calls: log?.calls ?? [], refusalCodes: result.run.refusalCodes ?? [],
+      } } : {}),
+    } : undefined,
+    messages: [...fromWake, ...fromTick],
     costDkk,
   };
 }
@@ -214,11 +278,12 @@ const oneLine = (text: string, max: number) => {
   return flat.length > max ? `${flat.slice(0, max - 1).join('')}…` : flat.join('');
 };
 
-/** Plain text for stdout. Event summaries and the would-be messages are personal; they go nowhere else. */
+/** Plain text for the rehearsal's own terminal. Event summaries, tool arguments and messages are personal; they go nowhere else. */
 export function formatRehearsal(report: RehearsalReport, options: { readonly showWake?: boolean } = {}): string {
   const lines: string[] = [];
   const add = (line = '') => lines.push(line);
   const screen = report.screening;
+  const run = report.wake?.run;
   add(`PI rehearsal at ${report.at.toISOString()}. Nothing was sent and the live queue was not touched.`);
   add(`Loaded ${report.loaded} recorded events (${report.processedInProduction} already processed in production); ${report.copied} copied into an in-memory queue.`);
   add();
@@ -234,22 +299,38 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
   add(`   Tick outcome: ${report.tick}${report.tick === 'done' ? ' (the tick reached the wake)' : ''}; ${report.claimed} claimed.`);
   add('4. PI wake');
   if (report.wake) {
-    add(`   Not run. The hosted agent reaches its tools only through the live backend's MCP door, so a separate process cannot stub them.`);
-    add(`   It would have woken as ${report.wake.activationType}/${report.wake.activationSource} with ${report.wake.events} events and a ${report.wake.body.length}-character message${options.showWake ? ':' : ' (--show-wake prints it).'}`);
+    add(`   ${report.wake.activationType}/${report.wake.activationSource} with ${report.wake.events} events and a ${report.wake.body.length}-character message${options.showWake ? ':' : ' (--show-wake prints it).'}`);
     if (options.showWake) add(report.wake.body.split('\n').map((line) => `   | ${line}`).join('\n'));
+    if (run) {
+      add(`   Ran on the hosted agent: ${run.ok ? 'ok' : `failed (${run.error ?? run.outcome})`}, ${run.rounds ?? '?'} rounds, ${run.inputTokens} input tokens (${run.cachedTokens} cached), ${run.outputTokens} output tokens, ${run.costDkk.toFixed(4)} DKK${run.estimated ? ' (estimated)' : ''}.`);
+      if (run.calls.length === 0) add('   No tool calls.');
+      for (const call of run.calls) {
+        const label = call.handling === 'stubbed' ? 'STUBBED' : call.handling === 'message' ? 'MESSAGE' : 'ran';
+        add(`   - ${label} ${call.tool} ${call.outcome}${call.note ? `: ${call.note}` : ''}`);
+        add(`     arguments: ${oneLine(JSON.stringify(call.arguments) ?? '', 400)}`);
+      }
+      add(`   PI's closing statement: ${run.statement || '(none)'}`);
+    } else {
+      add('   Not run: started outside the serving backend (add --wake to run it there).');
+    }
   } else {
     add('   No wake: see the tick outcome.');
   }
   add('5. Outreach, evidence check and notification text');
-  add('   Not rehearsed: they happen inside the wake, through message_dan.');
+  if (!run) add('   Not rehearsed: they happen inside the wake, through message_dan.');
+  else {
+    const attempts = run.calls.filter(({ handling }) => handling === 'message');
+    add(attempts.length === 0 ? '   PI did not call message_dan.' : `   ${attempts.length} message_dan attempt(s); refusal codes in order: ${run.refusalCodes.join(', ') || 'none'}.`);
+    add('   Not rehearsed: the daily message limit and the exact-repeat check, which live in the Chat store\'s write.');
+  }
   add();
   if (report.messages.length === 0) add('Would-be messages: none.');
   for (const [index, message] of report.messages.entries()) {
-    add(`Would-be message ${index + 1}:`);
+    add(`Would-be message ${index + 1} (${message.from}):`);
     add(`   Chat: ${message.chat}`);
     add(message.pushTitle === null && message.pushBody === null
       ? '   Push: none'
-      : `   Push: ${message.pushTitle ?? '(default title)'} / ${message.pushBody ?? ''}`);
+      : `   Push: ${message.pushTitle ?? ''} / ${message.pushBody ?? '(by the watch\'s own delivery choice)'}`);
   }
   add(`Cost: ${report.costDkk.toFixed(4)} DKK, stored as spend of kind rehearsal.`);
   add();
@@ -263,4 +344,120 @@ export function formatRehearsal(report: RehearsalReport, options: { readonly sho
     for (const line of report.notes) add(`  ${line}`);
   }
   return `${lines.join('\n')}\n`;
+}
+
+export interface RehearsalRequest {
+  readonly ids?: readonly string[];
+  readonly since?: Date;
+  readonly until?: Date;
+  readonly limit: number;
+  readonly at?: Date;
+  readonly freeTurn: boolean;
+  readonly showWake: boolean;
+  readonly wake: boolean;
+}
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+function instant(value: unknown, name: string): Date | undefined {
+  if (value === undefined) return undefined;
+  const at = typeof value === 'string' ? new Date(value) : new Date(Number.NaN);
+  if (!Number.isFinite(at.getTime())) throw new RangeError(`--${name} is not a valid time.`);
+  return at;
+}
+
+/** One validation for the command line and the loopback listener. */
+export function parseRehearsalRequest(value: unknown): RehearsalRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RangeError('The request is not an object.');
+  const input = value as Record<string, unknown>;
+  const allowed = ['ids', 'since', 'until', 'limit', 'at', 'freeTurn', 'showWake', 'wake'];
+  if (Object.keys(input).some((key) => !allowed.includes(key))) throw new RangeError('The request has an unknown field.');
+  const ids = input.ids === undefined ? undefined
+    : Array.isArray(input.ids) && input.ids.length > 0 && input.ids.length <= SCREEN_WINDOW &&
+      input.ids.every((id) => typeof id === 'string' && uuid.test(id))
+      ? (input.ids as string[]).map((id) => id.toLowerCase())
+      : (() => { throw new RangeError('--ids takes event ids separated by commas.'); })();
+  if ((ids === undefined) === (input.since === undefined) || (ids && input.until !== undefined)) {
+    throw new RangeError('Give either --since (with an optional --until) or --ids.');
+  }
+  const limit = input.limit === undefined ? 50 : input.limit;
+  if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > SCREEN_WINDOW) {
+    throw new RangeError(`--limit is a whole number from 1 to ${SCREEN_WINDOW}.`);
+  }
+  const flag = (name: string) => {
+    if (input[name] !== undefined && typeof input[name] !== 'boolean') throw new RangeError(`${name} is true or false.`);
+    return input[name] === true;
+  };
+  const since = instant(input.since, 'since');
+  const until = instant(input.until, 'until');
+  const at = instant(input.at, 'at');
+  return {
+    ...(ids ? { ids } : {}), ...(since ? { since } : {}), ...(until ? { until } : {}), ...(at ? { at } : {}),
+    limit, freeTurn: flag('freeTurn'), showWake: flag('showWake'), wake: flag('wake'),
+  };
+}
+
+export interface RehearsalRunnerOptions extends Omit<RehearsalOptions, 'recorded' | 'at' | 'freeTurn' | 'wallClock'> {
+  readonly load: (query: RehearsalRequest) => Promise<RecordedEvent[]>;
+  /** True while the real brain is in a tick or a scheduled run. */
+  readonly brainBusy?: () => boolean;
+}
+
+/**
+ * One rehearsal at a time, refused while the real brain is busy and when its worst case would pass the monthly cap. While it runs,
+ * `active` is true, and the serving backend holds its real brain back (see `holdWhileRehearsing`).
+ */
+export function createRehearsalRunner(options: RehearsalRunnerOptions) {
+  let active = false;
+  return {
+    get active(): boolean { return active; },
+    async run(request: RehearsalRequest): Promise<{ readonly status: 'done' | 'refused'; readonly text: string }> {
+      const refused = (text: string) => ({ status: 'refused' as const, text: `Refused: ${text}\n` });
+      if (active) return refused('another rehearsal is running.');
+      if (request.wake && !options.wake) return refused('the wake can only be rehearsed inside the serving backend.');
+      active = true;
+      try {
+        if (options.brainBusy?.()) return refused('a real PI wake is running; try again in a minute.');
+        const recorded = await options.load(request);
+        if (recorded.length === 0) return { status: 'done', text: 'No recorded events match. Nothing was rehearsed.\n' };
+        const at = request.at ?? new Date(Math.max(...recorded.map(({ event }) => event.receivedAt.getTime())) + 1_000);
+        const [settings, policy] = await Promise.all([options.proactive.settings.read(), options.policies.current()]);
+        const batches = Math.ceil(Math.min(recorded.length, MAX_SCORED_PER_SCREEN) / SCORE_BATCH_SIZE);
+        const worstCaseDkk = batches * scorerWorstCaseDkk(SCORE_BATCH_SIZE, policy.text) + (request.wake ? PI_WAKE_PREFLIGHT_DKK : 0);
+        const limitDkk = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+        const spentDkk = await options.proactive.spend.monthTotal(monthKey(new Date()));
+        if (limitDkk <= 0 || !canRunWithinBudget(limitDkk, spentDkk, worstCaseDkk)) {
+          return refused(`${spentDkk.toFixed(2)} of ${limitDkk.toFixed(2)} DKK is spent this month and the rehearsal could cost up to ${worstCaseDkk.toFixed(4)} DKK.`);
+        }
+        const report = await rehearse({ ...options, recorded, at, freeTurn: request.freeTurn, wake: request.wake ? options.wake : undefined });
+        return { status: 'done', text: formatRehearsal(report, { showWake: request.showWake }) };
+      } finally {
+        active = false;
+      }
+    },
+  };
+}
+
+/**
+ * The serving backend's real brain, held back while a rehearsal runs: a tick or a scheduled run waits until the rehearsal is over,
+ * so two PI turns never run for the owner at once. `busy` says a real tick or scheduled run is under way; the rehearsal refuses then.
+ * Without a running rehearsal every call goes straight through.
+ */
+export function holdWhileRehearsing(brain: EventConsumer, rehearsing: () => boolean): EventConsumer & { readonly busy: boolean } {
+  let inFlight = 0;
+  // The wait ends and the count goes up in one synchronous step, so a rehearsal cannot start in between.
+  const turn = async <T>(run: () => Promise<T>): Promise<T> => {
+    while (rehearsing()) await new Promise((resolve) => setTimeout(resolve, 1_000));
+    inFlight += 1;
+    try { return await run(); } finally { inFlight -= 1; }
+  };
+  return {
+    get busy() { return inFlight > 0; },
+    wake: () => brain.wake(),
+    start: () => brain.start(),
+    tick: (signal) => turn(() => brain.tick(signal)),
+    ...(brain.enabled ? { enabled: brain.enabled.bind(brain) } : {}),
+    ...(brain.deferScheduledSlot ? { deferScheduledSlot: brain.deferScheduledSlot.bind(brain) } : {}),
+    ...(brain.runScheduled ? { runScheduled: (claim, signal) => turn(() => brain.runScheduled!(claim, signal)) } : {}),
+  } satisfies EventConsumer & { readonly busy: boolean };
 }
