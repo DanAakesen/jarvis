@@ -1354,7 +1354,7 @@ describe('priority screening before a wake', () => {
   const lineIndex = (body: string, text: string) => body.split('\n').findIndex((line) => line.includes(text));
 
   it('wakes on the best-scored events first, closes what is below the floor without a turn, and records the scoring spend apart', async () => {
-    const scorer = byClass({ mail: 90, calendar: 50, reminder: 3 });
+    const scorer = byClass({ mail: 90, calendar: 50, github: 3 });
     const t = setup({ scorer });
     for (let n = 0; n <= MAX_WAKE_EVENTS; n += 1) {
       await t.enqueue(event(n));
@@ -1362,7 +1362,7 @@ describe('priority screening before a wake', () => {
     }
     await t.enqueue(mail(100));
     await t.enqueue(mail(101));
-    for (const n of [200, 201, 202]) await t.enqueue(event(n, 'reminder'));
+    for (const n of [200, 201, 202]) await t.enqueue(event(n, 'github'));
 
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: MAX_WAKE_EVENTS });
     const body = t.gateway.wakes[0]!.body;
@@ -1375,7 +1375,7 @@ describe('priority screening before a wake', () => {
     expect(body).not.toContain('Meeting 200 changed');
     expect(t.gateway.wakes).toHaveLength(1);
 
-    const closed = (await t.queue.explain({ limit: 100 })).filter(({ source }) => source === 'reminder');
+    const closed = (await t.queue.explain({ limit: 100 })).filter(({ source }) => source === 'github');
     expect(closed).toHaveLength(3);
     expect(closed.every(({ outcome, processedAt }) => outcome === 'below priority floor' && processedAt !== null)).toBe(true);
 
@@ -1386,21 +1386,21 @@ describe('priority screening before a wake', () => {
   });
 
   it('scores events while the daily limit holds the wake, without spending a turn, and closes nothing it cannot answer for', async () => {
-    const t = setup({ scorer: byClass({ calendar: 50, reminder: 3 }) });
+    const t = setup({ scorer: byClass({ calendar: 50, github: 3 }) });
     for (let n = 0; n < backgroundTurnAllowance.defaultValue; n += 1) {
       await t.enqueue(event(n, 'calendar', t.now().toISOString()));
       expect((await t.tick()).outcome).toBe('done');
       t.advance(MIN_WAKE_GAP_MS);
     }
     await t.enqueue(event(99, 'calendar', t.now().toISOString()));
-    await t.enqueue(event(98, 'reminder', t.now().toISOString()));
+    await t.enqueue(event(98, 'github', t.now().toISOString()));
     expect((await t.tick()).outcome).toBe('daily_cap');
     expect((await t.brain.status()).used).toBe(backgroundTurnAllowance.defaultValue);
     const waiting = (await t.queue.explain({ limit: 100 })).filter(({ processedAt }) => processedAt === null);
-    expect(waiting.map(({ source }) => source).sort()).toEqual(['calendar', 'reminder']);
+    expect(waiting.map(({ source }) => source).sort()).toEqual(['calendar', 'github']);
     expect(waiting.every(({ priority }) => priority?.method === 'model')).toBe(true);
-    // The reminder scored below the floor, but with no turn left to present anything it stays and is closed once turns return.
-    expect(waiting.find(({ source }) => source === 'reminder')?.priority?.score).toBe(3);
+    // The event scored below the floor, but with no turn left to present anything it stays and is closed once turns return.
+    expect(waiting.find(({ source }) => source === 'github')?.priority?.score).toBe(3);
   });
 
   it('falls back to the queue\'s own order and says so when screening itself fails', async () => {

@@ -85,22 +85,21 @@ async function states(world: World): Promise<Record<DecisionState, number>> {
 }
 
 describe('replay of an invented morning', () => {
-  it('serves the morning in one turn under the default policy, and reorders, closes and takes more turns once the policy is edited', async () => {
+  it('serves the morning in one turn under the default policy, and reorders and takes more turns once the policy is edited, without closing what concerns the owner', async () => {
     const world = await morning();
     const { ids, scorer } = world;
 
     const turns = await wakeUntilEmpty(world);
 
     expect(turns).toHaveLength(1);
-    expect(turns[0]).toEqual([ids.note, ids.alert, ...ids.mails, ids.calendar, ids.todos[0], ids.past[0], ids.past[1]]);
+    expect(turns[0]).toEqual([ids.note, ids.alert, ...ids.mails, ids.calendar, ids.todos[0], ...ids.past]);
 
     const records = new Map((await world.queue.explain({ limit: 500 })).map((record) => [record.id, record]));
     for (const id of ids.github) expect(records.get(id)?.outcome).toBe('below priority floor');
-    for (const id of ids.past.slice(2)) expect(records.get(id)?.outcome).toBe('below priority floor');
     for (const id of ids.todos.slice(1)) expect(records.get(id)?.outcome).toBe(`collapsed into ${ids.todos[0]}`);
     expect(records.get(ids.todos[0]!)?.collapsedCount).toBe(11);
 
-    expect(await states(world)).toEqual({ waiting: 0, handled: 9, closed_below_floor: 92, collapsed: 11, closed_other: 0 });
+    expect(await states(world)).toEqual({ waiting: 0, handled: 11, closed_below_floor: 90, collapsed: 11, closed_other: 0 });
     expect(scorer.calls.map(({ inputs }) => inputs.length)).toEqual([40, 40, 32]);
 
     const scoring = await world.store.spend.monthTotalOfKind(monthKey(NOW), 'scoring');
@@ -111,26 +110,24 @@ describe('replay of an invented morning', () => {
     // The owner-first claim order of #2231 serves the same queue in four turns.
     expect(await arrivalOrderTurns((await morning()).queue)).toHaveLength(4);
 
-    // The same morning after the owner rewrites the document: another order, other closures, more turns.
+    // The same morning after the owner rewrites the document: another order and more turns.
     const edited = await morning();
     expect((await edited.store.priorities.current()).text).toBe(DEFAULT_PRIORITY_POLICY_TEXT);
     await edited.store.priorities.update({ text: EDITED_POLICY_TEXT }, 1, NOW);
 
     const editedTurns = await wakeUntilEmpty(edited);
 
-    expect(edited.ids.github).toContain(editedTurns[0]![0]);
-    expect(editedTurns[0]!.includes(edited.ids.note)).toBe(false);
-    expect(editedTurns.findIndex((turn) => turn.includes(edited.ids.note))).toBe(1);
+    // The edited document scores notes and GitHub alike, so the owner class leads the tie and GitHub fills the turn.
+    expect(editedTurns[0]![0]).toBe(edited.ids.note);
+    expect(edited.ids.github).toContain(editedTurns[0]![1]);
     expect(editedTurns).toHaveLength(4);
 
     const editedRecords = new Map((await edited.queue.explain({ limit: 500 })).map((record) => [record.id, record]));
-    for (const id of [...edited.ids.mails, edited.ids.calendar, ...edited.ids.past.slice(2)]) {
-      expect(editedRecords.get(id)).toMatchObject({ outcome: 'below priority floor', priority: { policyVersion: 2 } });
+    // The edited document ranks mail and calendar low, but events that concern the owner are never closed by a score alone.
+    for (const id of [...edited.ids.mails, edited.ids.calendar, ...edited.ids.past]) {
+      expect(editedRecords.get(id)).toMatchObject({ outcome: backgroundOutreachReceipt('quiet'), priority: { policyVersion: 2 } });
     }
-    // Ranked low, but the subject only just passed, so they are not closed yet.
-    for (const id of [...edited.ids.past.slice(0, 2), ...edited.ids.github]) {
-      expect(editedRecords.get(id)?.outcome).toBe(backgroundOutreachReceipt('quiet'));
-    }
-    expect(await states(edited)).toEqual({ waiting: 0, handled: 95, closed_below_floor: 6, collapsed: 11, closed_other: 0 });
+    for (const id of edited.ids.github) expect(editedRecords.get(id)?.outcome).toBe(backgroundOutreachReceipt('quiet'));
+    expect(await states(edited)).toEqual({ waiting: 0, handled: 101, closed_below_floor: 0, collapsed: 11, closed_other: 0 });
   });
 });

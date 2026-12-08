@@ -204,7 +204,7 @@ describe('when the scorer fails', () => {
     expect((await explain()).get(mail)?.priority).toMatchObject({ method: 'model', score: 90 });
   });
 
-  it('falls back for the events a usable answer leaves out or scores outside 0 to 100, and refuses reason codes the model must not set', async () => {
+  it('falls back for the events a usable answer leaves out or scores outside 0 to 100, refuses reason codes the model must not set, and backs off when no entry is usable', async () => {
     const { queue, screen, explain } = setup({
       scorer: createFakeScorer({
         answer: ({ inputs }) => ({
@@ -228,6 +228,21 @@ describe('when the scorer fails', () => {
     expect(records.get(tooHigh)?.priority).toMatchObject({ method: 'fallback' });
     expect(records.get(fakeCause)?.priority).toMatchObject({ method: 'model', score: 60, reasons: ['policy_match'] });
     expect(records.get(leftOut)?.priority).toMatchObject({ method: 'fallback', reasons: ['scorer_unavailable', 'owner_direct'] });
+
+    // An answer with no usable entry is a failure too, so it backs off instead of paying for the same batch again.
+    const unusable = setup({
+      scorer: createFakeScorer({
+        answer: ({ inputs }) => ({
+          scores: inputs.map(({ ref }) => ({ ref: ref + 100, score: 50, reasons: ['policy_match' as const] })),
+          usage: { model: 'gpt-6-luna', inputTokens: 100, outputTokens: 10 },
+        }),
+      }),
+    });
+    await arrive(unusable.queue, minutesBefore(10), 'todos', 'observation.changed');
+    await unusable.screen();
+    await arrive(unusable.queue, minutesBefore(9), 'todos', 'observation.changed');
+    expect(await unusable.screen(minutesAfter(1))).toMatchObject({ scoredByModel: 0, scoredByFallback: 1 });
+    expect(asFake(unusable.scorer).calls).toHaveLength(1);
   });
 
   it('orders by the built-in numbers without calling the model, and closes nothing, when the policy cannot be read', async () => {

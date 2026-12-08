@@ -180,16 +180,20 @@ export function createPriorityService(options: PriorityServiceOptions) {
       // The answer was paid for, so it is used; the next batch waits until the spend is stored.
       if (!(await flushSpend())) log('warn', { event: 'pi.priority', reason: 'spend_not_recorded' });
     }
-    if (answer.failure || answer.scores.length === 0) {
+    const byRef = new Map(answer.scores.map((entry) => [entry.ref, entry]));
+    const answered = batch.map((_, ref) => {
+      const entry = byRef.get(ref);
+      return entry ? usableAnswer(entry, batch.length) : undefined;
+    });
+    // A failed call, an empty answer and an answer with nothing usable in it all back off, so no retry loop can drain the cap.
+    if (answer.failure || !answered.some(Boolean)) {
       scorerBlockedUntil = now.getTime() + SCORER_BACKOFF_MS;
-      log('warn', { event: 'pi.priority', reason: 'scorer_failed', failure: answer.failure ?? 'empty' });
+      log('warn', { event: 'pi.priority', reason: 'scorer_failed', failure: answer.failure ?? (answer.scores.length === 0 ? 'empty' : 'unusable') });
       return fallbackAll('scorer_unavailable');
     }
     let model = 0;
-    const byRef = new Map(answer.scores.map((entry) => [entry.ref, entry]));
     batch.forEach(({ event, input }, ref) => {
-      const entry = byRef.get(ref);
-      const usable = entry ? usableAnswer(entry, batch.length) : undefined;
+      const usable = answered[ref];
       if (usable) {
         model += 1;
         priorities.set(event.id, { ...usable, policyVersion: policy.version, method: 'model', scoredAt: now });

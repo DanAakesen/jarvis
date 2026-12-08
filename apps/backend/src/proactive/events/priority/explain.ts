@@ -48,7 +48,7 @@ const blockSentences: Record<CloseBlock, string> = {
   no_model_score: 'Its place in the order comes from the general signals, which only order events and never close one.',
   awaiting_presentation: 'It stands for similar events folded into it and stays until it has been presented once.',
   recent_past: 'The thing it describes only just passed, so it is ranked low and not closed yet.',
-  owner_or_important: 'It concerns the owner or its source marked it important, so waiting alone does not close it.',
+  owner_or_important: 'It concerns the owner or its source marked it important, so its score only orders it and never closes it.',
 };
 
 function sentence(

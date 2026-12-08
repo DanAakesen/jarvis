@@ -1,4 +1,4 @@
-import type { QueuedEvent } from '../types.js';
+import { compareEventsForClaim, isOwnerEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
 import { collapsedOutcome, PRIORITY_FLOOR_OUTCOME } from './types.js';
@@ -32,10 +32,11 @@ export interface PlanOptions {
   readonly unsaved?: ReadonlySet<string> | undefined;
 }
 
+/** Decayed score first. Equal scores, and events with no signals at the fallback base, keep the claim order: owner class, then arrival. */
 function byClaimOrder(effective: ReadonlyMap<string, number>) {
   return (left: QueuedEvent, right: QueuedEvent): number =>
     (effective.get(right.id)! - effective.get(left.id)!) ||
-    (left.receivedAt.getTime() - right.receivedAt.getTime()) ||
+    compareEventsForClaim(left, right) ||
     (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 }
 
@@ -54,13 +55,14 @@ export type CloseBlock =
   | 'no_model_score' | 'protected' | 'awaiting_presentation' | 'recent_past' | 'owner_or_important';
 
 export type CloseCandidate = Pick<QueuedEvent,
-  'id' | 'source' | 'kind' | 'receivedAt' | 'signals' | 'priority' | 'priorityProtected' | 'attempts' | 'collapsedCount'>;
+  'id' | 'source' | 'kind' | 'receivedAt' | 'signals' | 'priority' | 'priorityProtected' | 'attempts' | 'collapsedCount'> &
+  Partial<Pick<QueuedEvent, 'detail'>>;
 
 /**
  * What stops the floor from closing an event whose decayed score is below it, or undefined when nothing does. A score that is
  * missing, came from the fallback or is not stored only orders; a pre-existing row and a summary not yet presented are kept;
- * an event whose subject only just passed is ranked low; and waiting alone never closes one that concerns the owner or that
- * its source marked important.
+ * an event whose subject only just passed is ranked low; and a score never closes one that concerns the owner, belongs to the
+ * owner class or that its source marked critical or high: it keeps its place in the order and waits for a turn.
  */
 export function closeBlock(
   event: CloseCandidate,
@@ -73,9 +75,8 @@ export function closeBlock(
   if (awaitsFirstPresentation(event)) return 'awaiting_presentation';
   const subjectAt = event.signals?.subjectAt;
   if (subjectAt && subjectAt.getTime() <= now.getTime() && pastForMinutes(event, now) < policy.pastCloseMinutes) return 'recent_past';
-  const decayedOnly = event.priority.score >= policy.floorScore;
   const important = event.signals?.importance === 'critical' || event.signals?.importance === 'high';
-  return decayedOnly && (event.signals?.ownerDirect === true || important) ? 'owner_or_important' : undefined;
+  return event.signals?.ownerDirect === true || important || isOwnerEvent(event) ? 'owner_or_important' : undefined;
 }
 
 function shouldClose(

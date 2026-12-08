@@ -23,6 +23,9 @@ describe('queue order', () => {
     const newTie = scored(50, { receivedAt: minutesBefore(20), id: 'a' });
     expect(ids(planQueue([newTie, oldTie], policy, NOW).ordered)).toEqual(['b', 'a']);
 
+    const ownerTie = scored(50, { receivedAt: minutesBefore(5), id: 'c', source: 'followup', kind: 'followup.due' });
+    expect(ids(planQueue([oldTie, ownerTie], policy, NOW).ordered)).toEqual(['c', 'b']);
+
     const unscoredDirect = queuedEvent({ receivedAt: minutesBefore(5), signals: { ownerDirect: true, subjectAt: minutesAfter(30) } });
     const unscoredPlain = queuedEvent({ receivedAt: minutesBefore(5) });
     const ranked = planQueue([unscoredPlain, unscoredDirect], policy, NOW);
@@ -71,7 +74,7 @@ describe('the floor', () => {
     expect(planQueue([waiting], policy, NOW).closed).toEqual([]);
   });
 
-  it('does not let waiting alone close an event that concerns the owner, that its source marked critical or high, or whose subject only just passed, but follows a policy that scores it low', () => {
+  it('never lets a score close an event that concerns the owner, belongs to the owner class, or that its source marked critical or high, and keeps one whose subject only just passed', () => {
     const direct = scored(40, { receivedAt: longAgo, signals: { ownerDirect: true } });
     const marked = scored(40, { receivedAt: longAgo, signals: { importance: 'high' } });
     const plain = scored(40, { receivedAt: longAgo });
@@ -81,7 +84,10 @@ describe('the floor', () => {
     expect(ids(plan.ordered).sort()).toEqual([direct.id, marked.id].sort());
 
     const demoted = scored(4, { receivedAt: minutesBefore(5), signals: { ownerDirect: true } });
-    expect(planQueue([demoted], policy, NOW).closed).toHaveLength(1);
+    const ownerClass = scored(4, { receivedAt: minutesBefore(5), source: 'followup', kind: 'followup.due' });
+    const kept = planQueue([demoted, ownerClass], policy, NOW);
+    expect(kept.closed).toEqual([]);
+    expect(ids(kept.ordered).sort()).toEqual([demoted.id, ownerClass.id].sort());
 
     const justPast = scored(4, { receivedAt: minutesBefore(1), signals: { subjectAt: minutesBefore(30) } });
     expect(planQueue([justPast], policy, NOW).closed).toEqual([]);
