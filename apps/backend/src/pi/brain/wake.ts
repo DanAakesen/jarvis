@@ -103,7 +103,8 @@ export function formatWake(input: WakeInput): string {
     for (const event of events) {
       // The queue already bounds each record. Keep the actual edit, message excerpt and lookup IDs intact.
       const detail = Object.keys(event.detail).length > 0 ? ` detail=${JSON.stringify(event.detail)}` : '';
-      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${detail}`);
+      const folded = event.collapsedCount ? ` | ${event.collapsedCount} similar event${event.collapsedCount === 1 ? '' : 's'} folded into this one` : '';
+      lines.push(`- ${event.id} | ${event.source}:${event.kind} | observed ${event.occurredAt.toISOString()} | verified ${event.receivedAt.toISOString()} (${age(event, input.now)}) | ${oneLine(event.summary, 400)}${folded}${detail}`);
     }
   }
   if (events.some(isDigestChange)) {

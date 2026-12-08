@@ -208,6 +208,7 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     now,
     ...(events?.runScheduled ? { run: events.runScheduled, worstCaseDkk: () => options.brain ? PI_WAKE_PREFLIGHT_DKK : 0.79 } : {}),
     ...(events?.outreach ? { outreach: events.outreach } : {}),
+    ...(events ? { explainEvents: events.explain } : {}),
     ...(options.background ? { background: options.background } : {}),
     ...(options.xStatus ? { xStatus: options.xStatus } : {}),
     ...(options.settingsStore ? {

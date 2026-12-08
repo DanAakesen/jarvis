@@ -22,6 +22,8 @@ import type { PiSituationService } from '../../pi/situation.js';
 import type { GoogleApiClient } from '../../google/api-client.js';
 import { createGoogleChangeStore } from '../../database/google-change-store.js';
 import { createGoogleChanges } from './google-changes.js';
+import { explainEvents, type DecisionExplanation } from './priority/explain.js';
+import type { EventExplainQuery } from './priority/types.js';
 
 /** What reads the queue: the old one-shot pipeline, or the PI brain. */
 export interface EventConsumer {
@@ -67,6 +69,8 @@ export interface EventPath {
   stop(): Promise<void>;
   runScheduled?: EventConsumer['runScheduled'];
   deferScheduledSlot?: EventConsumer['deferScheduledSlot'];
+  /** Why events were late or dropped, from their stored scores. */
+  explain: (query: EventExplainQuery) => Promise<DecisionExplanation[]>;
 }
 
 /** The queue, rules, reasoner, tiers and producers, assembled. Undefined when switched off or not configured. */
@@ -170,6 +174,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
+    explain: (query) => explainEvents(queue, options.store.priorities, query, options.now()),
     tick: async (signal) => {
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {

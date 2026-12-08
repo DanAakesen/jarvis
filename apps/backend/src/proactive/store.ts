@@ -7,6 +7,7 @@ import {
   type RunSummary, type SourceId, type SourceStatus, type SuggestionScope, type SuggestionScopePreference,
 } from './types.js';
 import { findingAllowed, itemAllowed } from './policy.js';
+import { createMemoryPriorityPolicyStore, type PriorityPolicyStore } from './events/priority/policy.js';
 
 export const DEFAULT_NEWS_FEEDS = [
   'https://github.blog/changelog/feed/',
@@ -117,9 +118,17 @@ export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
   upsert(status: SourceStatus): Promise<void>;
 }
+export type ProactiveSpendKind = 'turn' | 'scoring';
 export interface ProactiveSpendStore {
-  record(input: { runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date }): Promise<void>;
+  /** A call without a kind is a model turn. Scoring spend is stored with its own kind but counts toward the same monthly cap. */
+  record(input: {
+    runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
+    kind?: ProactiveSpendKind;
+  }): Promise<void>;
+  /** Everything spent in the month, whatever its kind. This is the figure the monthly cap is checked against. */
   monthTotal(month: string): Promise<number>;
+  /** The part of the month's spend that one kind accounts for. */
+  monthTotalOfKind(month: string, kind: ProactiveSpendKind): Promise<number>;
 }
 export interface ProactiveStore {
   settings: ProactiveSettingsStore;
@@ -127,6 +136,8 @@ export interface ProactiveStore {
   runs: ProactiveRunsStore;
   sources: ProactiveSourceStatusStore;
   spend: ProactiveSpendStore;
+  /** The owner-editable priorities document that scores queued events. */
+  priorities: PriorityPolicyStore;
 }
 
 function copyItem(item: Item): Item {
@@ -162,7 +173,7 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { month: string; estimatedDkk: number; runId: string }[] = [];
+  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind }[] = [];
 
   return {
     settings: {
@@ -438,9 +449,14 @@ export function createMemoryProactiveStore(
     spend: {
       async record(input) {
         if (spend.some((entry) => entry.runId === input.runId)) return;
-        spend.push({ month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId });
+        spend.push({ month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn' });
       },
       async monthTotal(month) { return spend.filter((entry) => entry.month === month).reduce((total, entry) => total + entry.estimatedDkk, 0); },
+      async monthTotalOfKind(month, kind) {
+        return spend.filter((entry) => entry.month === month && entry.kind === kind)
+          .reduce((total, entry) => total + entry.estimatedDkk, 0);
+      },
     },
+    priorities: createMemoryPriorityPolicyStore(),
   };
 }

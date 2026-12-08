@@ -143,7 +143,7 @@ const events = new Set([
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
-  'proactive.event_source', 'proactive.repository_events_closed',
+  'proactive.event_source', 'proactive.repository_events_closed', 'pi.priority',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
 ]);
 
@@ -604,19 +604,21 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
   }
   if (input.msg === 'proactive.reminder_tick' || input.msg === 'proactive.alert' || input.msg === 'proactive.events' ||
       input.msg === 'proactive.events_disabled' || input.msg === 'proactive.event_model_failed' ||
-      input.msg === 'proactive.event_producer' || input.msg === 'proactive.event_source') {
+      input.msg === 'proactive.event_producer' || input.msg === 'proactive.event_source' || input.msg === 'pi.priority') {
     // Our own reason words, a source's name, counts and timings: never a reminder, an alert, an event, its summary, a source's text or a push endpoint.
     const fields: Record<string, unknown> = {};
     const token = /^[a-z][a-z0-9_.-]{0,63}$/u;
     if (typeof input.runId === 'string' && uuidShape.test(input.runId)) fields.runId = input.runId;
     if (typeof input.reason === 'string' && token.test(input.reason)) fields.reason = input.reason;
+    if (input.msg === 'pi.priority' && typeof input.failure === 'string' && token.test(input.failure)) fields.failure = input.failure;
     if (typeof input.source === 'string' && token.test(input.source)) fields.source = input.source;
     if (input.stage === 'observe') fields.stage = input.stage;
     if (typeof input.sqlNumber === 'number' && Number.isInteger(input.sqlNumber) &&
         input.sqlNumber >= 0 && input.sqlNumber <= 65_535) fields.sqlNumber = input.sqlNumber;
     if (typeof input.classes === 'string' && input.classes.length <= 120 &&
         input.classes.split(',').every((value) => proactiveAlertClasses.has(value))) fields.classes = input.classes;
-    for (const key of ['count', 'events', 'outreach', 'dropped', 'outputTokens']) {
+    for (const key of ['count', 'events', 'outreach', 'dropped', 'outputTokens',
+      'policyVersion', 'waiting', 'closed', 'collapsed', 'held', 'model', 'fallback', 'deferred']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) fields[key] = value;
     }

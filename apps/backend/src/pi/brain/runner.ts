@@ -10,6 +10,7 @@ import {
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
+import type { PriorityService } from '../../proactive/events/priority/service.js';
 import {
   eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
@@ -152,6 +153,8 @@ export interface BrainOptions {
   } | undefined;
   readonly afterScheduledWake?: ((context: FindingsStoredContext) => Promise<void>) | undefined;
   readonly slots?: PiBackgroundSlotService | undefined;
+  /** Scores, closes, folds and orders the waiting events before a wake claims them. Without it the queue's own order applies. */
+  readonly priority?: Pick<PriorityService, 'screen'> | undefined;
 }
 
 export interface BrainTick {
@@ -215,6 +218,25 @@ export function createBrain(options: BrainOptions) {
     } catch {
       wake(new Date(current.getTime() + RETRY_MS));
     }
+  }
+
+  /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies. */
+  async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<{ events: QueuedEvent[]; scored: boolean }> {
+    if (options.priority) {
+      // Nothing is closed or folded unless a wake can actually present what is left: the daily turns and the monthly cap both have room.
+      const turnsAvailable = async () => {
+        const [status, spent] = await Promise.all([slots.status(), proactive.spend.monthTotal(monthKey(current))]);
+        return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, PI_WAKE_PREFLIGHT_DKK);
+      };
+      try {
+        const { ordered } = await options.priority.screen({ now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable });
+        return { events: ordered, scored: true };
+      } catch {
+        signal.throwIfAborted();
+        log('warn', { reason: 'priority_unavailable' });
+      }
+    }
+    return { events: await queue.peekDue(current, MAX_WAKE_EVENTS), scored: false };
   }
   type Settings = Awaited<ReturnType<ProactiveStore['settings']['read']>>;
   async function prepareContext(settings: Settings, current: Date, events: readonly QueuedEvent[], signal: AbortSignal) {
@@ -565,7 +587,8 @@ export function createBrain(options: BrainOptions) {
     const settings = await proactive.settings.read();
     if (settings.paused) return result('paused');
     if (!Object.values(settings.sources).some(Boolean)) return result('no_sources');
-    const pending = await queue.peekDue(current, MAX_WAKE_EVENTS);
+    const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+    const { events: pending, scored } = await waiting(current, budgetLimit, signal);
     const queueDue = pending.length > 0;
     let extraDue: Date | null = null;
     if (options.extras) {
@@ -604,7 +627,6 @@ export function createBrain(options: BrainOptions) {
     }
     const month = monthKey(current);
     const spent = await proactive.spend.monthTotal(month);
-    const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
       wake(new Date(current.getTime() + HOUR_MS));
       await notifyBudget('exhausted', spent, budgetLimit, signal);
@@ -615,7 +637,10 @@ export function createBrain(options: BrainOptions) {
       : undefined;
     if (budgetNote) await notifyBudget('warn', spent, budgetLimit, signal);
 
-    const claimed = queueDue ? await queue.claim(current, MAX_WAKE_EVENTS, LEASE_MS) : [];
+    // The screened order is the claim order; an event another reader took in the meantime is simply left out.
+    const claimed = !queueDue ? []
+      : scored ? await queue.claimIds(current, pending.map(({ id }) => id), LEASE_MS)
+        : await queue.claim(current, MAX_WAKE_EVENTS, LEASE_MS);
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
     const survivors: QueuedEvent[] = [];
     const heldDigestIds: string[] = [];

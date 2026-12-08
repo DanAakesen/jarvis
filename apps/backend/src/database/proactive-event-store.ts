@@ -5,10 +5,19 @@ import {
   normalizeEvent,
   digestDecision,
   backgroundOutreachDecision,
+  quietOutcomes,
+  sentOutcomes,
+  UNSCORED_RANK,
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
 import { compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, type QueuedEvent } from '../proactive/events/types.js';
+import { MAX_HALF_LIVES } from '../proactive/events/priority/scoring.js';
+import {
+  priorityReasonCodes,
+  type EventImportance, type EventPriority, type EventPriorityRecord, type EventSignals, type PriorityReason,
+  type ScoreMethod, type TrackRecord,
+} from '../proactive/events/priority/types.js';
 import {
   PI_SITUATION_SCHEMA_VERSION,
   currentSituationFollowUpActions,
@@ -40,6 +49,63 @@ interface EventRow {
 
 function date(value: Date | string): Date {
   return value instanceof Date ? value : new Date(value);
+}
+
+/** The same columns plus the signals and the score, for the screening reads. `claim` and `peekDue` keep their own lists. */
+const PRIORITY_COLUMN_LIST = [
+  'id', 'source', 'kind', 'dedupe_key', 'summary', 'detail_json', 'occurred_at', 'received_at', 'attempts',
+  'identity_key', 'material_hash', 'not_before_at', 'signal_owner_direct', 'signal_subject_at', 'signal_importance',
+  'signal_group', 'priority_score', 'priority_reasons', 'priority_policy_version', 'priority_method', 'priority_scored_at',
+  'burst_count', 'priority_protected',
+] as const;
+const PRIORITY_OUTPUT_COLUMNS = PRIORITY_COLUMN_LIST.map((name) => `inserted.${name}`).join(', ');
+
+interface PriorityEventRow extends EventRow {
+  signal_owner_direct: boolean | null;
+  signal_subject_at: Date | string | null;
+  signal_importance: EventImportance | null;
+  signal_group: string | null;
+  priority_score: number | null;
+  priority_reasons: string | null;
+  priority_policy_version: number | null;
+  priority_method: ScoreMethod | null;
+  priority_scored_at: Date | string | null;
+  burst_count: number;
+  priority_protected: boolean;
+}
+
+function reasonsOf(stored: string | null): PriorityReason[] {
+  return (stored ?? '').split(',').filter((code): code is PriorityReason =>
+    (priorityReasonCodes as readonly string[]).includes(code));
+}
+
+function priorityOf(row: {
+  priority_score: number | null; priority_reasons: string | null; priority_policy_version: number | null;
+  priority_method: ScoreMethod | null; priority_scored_at: Date | string | null;
+}): EventPriority | undefined {
+  if (row.priority_score === null || row.priority_policy_version === null || row.priority_method === null ||
+      row.priority_scored_at === null) return undefined;
+  return {
+    score: row.priority_score, reasons: reasonsOf(row.priority_reasons), policyVersion: row.priority_policy_version,
+    method: row.priority_method, scoredAt: date(row.priority_scored_at),
+  };
+}
+
+function mapPriorityRow(row: PriorityEventRow): QueuedEvent {
+  const signals: EventSignals = {
+    ...(row.signal_owner_direct === null ? {} : { ownerDirect: row.signal_owner_direct }),
+    ...(row.signal_subject_at === null ? {} : { subjectAt: date(row.signal_subject_at) }),
+    ...(row.signal_importance === null ? {} : { importance: row.signal_importance }),
+    ...(row.signal_group === null ? {} : { group: row.signal_group }),
+  };
+  const priority = priorityOf(row);
+  return {
+    ...mapRow(row),
+    ...(Object.keys(signals).length > 0 ? { signals } : {}),
+    ...(priority ? { priority } : {}),
+    ...(row.burst_count > 0 ? { collapsedCount: row.burst_count } : {}),
+    ...(row.priority_protected ? { priorityProtected: true } : {}),
+  };
 }
 
 function mapRow(row: EventRow): QueuedEvent {
@@ -177,13 +243,19 @@ async function enqueueInTransaction(
     .input('now', sql.DateTime2, now)
     .input('processedAt', sql.DateTime2, event.baseline ? now : null)
     .input('outcome', sql.NVarChar(400), event.baseline ? 'baseline' : null)
+    .input('ownerDirect', sql.Bit, event.signals?.ownerDirect ?? null)
+    .input('subjectAt', sql.DateTime2, event.signals?.subjectAt ?? null)
+    .input('importance', sql.VarChar(16), event.signals?.importance ?? null)
+    .input('group', sql.VarChar(64), event.signals?.group ?? null)
     .query<{ id: string }>(`INSERT dbo.proactive_events
         (id, owner_object_id, source, kind, dedupe_key, summary, detail_json, occurred_at, received_at,
-          processed_at, outcome, identity_key, material_hash, not_before_at)
+          processed_at, outcome, identity_key, material_hash, not_before_at,
+          signal_owner_direct, signal_subject_at, signal_importance, signal_group)
       OUTPUT inserted.id
       VALUES (
         @id, @owner, @source, @kind, @key, @summary, @detail, @occurredAt, @now,
-        @processedAt, @outcome, @identity, @material, @notBeforeAt
+        @processedAt, @outcome, @identity, @material, @notBeforeAt,
+        @ownerDirect, @subjectAt, @importance, @group
       );`);
   return { id: recordset[0]!.id.toLowerCase(), inserted: true };
 }
@@ -591,18 +663,175 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
     },
 
     async settle(settlements, now) {
-      for (const { id, outcome, batchId, reopenable } of settlements) {
-        await pool.request()
+      for (const { id, outcome, batchId, reopenable, collapsedInto, collapsedCount } of settlements) {
+        const { rowsAffected } = await pool.request()
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, id)
           .input('now', sql.DateTime2, now)
           .input('outcome', sql.NVarChar(400), outcome.slice(0, 400))
           .input('batch', sql.UniqueIdentifier, batchId ?? null)
           .input('reopenable', sql.Bit, reopenable === true)
+          .input('collapsedInto', sql.UniqueIdentifier, collapsedInto ?? null)
           .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
-              outcome = @outcome, batch_id = @batch, reopenable = @reopenable
+              outcome = @outcome, batch_id = @batch, reopenable = @reopenable, collapsed_into = @collapsedInto
             WHERE owner_object_id = @owner AND id = @id AND processed_at IS NULL;`);
+        if (!collapsedInto || (rowsAffected[0] ?? 0) === 0) continue;
+        await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('lead', sql.UniqueIdentifier, collapsedInto)
+          .input('weight', sql.Int, Math.max(1, collapsedCount ?? 1))
+          .query(`UPDATE dbo.proactive_events SET burst_count = burst_count + @weight
+            WHERE owner_object_id = @owner AND id = @lead AND processed_at IS NULL;`);
       }
+    },
+
+    // The claim order is the decayed score, computed here from the stored score and the two timestamps, so a high score
+    // that has aged cannot crowd out a newer event. The shape matches `decayFactor` in priority/scoring.ts; the same
+    // elapsed time, half-life and cap apply. Unscored rows rank first so the next screening scores them.
+    async peekWindow(now, limit, decay) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('now', sql.DateTime2, now)
+        .input('limit', sql.Int, limit)
+        .input('target', sql.Float, decay.targetMinutes).input('half', sql.Float, decay.halfLifeMinutes)
+        .input('maxHalfLives', sql.Float, MAX_HALF_LIVES)
+        .query<PriorityEventRow>(`SELECT TOP (@limit) ${PRIORITY_COLUMN_LIST.map((name) => `e.${name}`).join(', ')}
+          FROM dbo.proactive_events AS e
+          CROSS APPLY (SELECT
+            CASE WHEN DATEDIFF_BIG(second, e.received_at, @now) > 0
+              THEN CAST(DATEDIFF_BIG(second, e.received_at, @now) AS float) / 60.0 ELSE CAST(0 AS float) END AS waited,
+            CASE WHEN e.signal_subject_at IS NOT NULL AND e.signal_subject_at < @now
+              THEN CAST(DATEDIFF_BIG(second, e.signal_subject_at, @now) AS float) / 60.0 ELSE CAST(0 AS float) END AS past
+          ) AS age
+          CROSS APPLY (SELECT CASE WHEN age.waited > age.past THEN age.waited ELSE age.past END AS elapsed) AS el
+          CROSS APPLY (SELECT CASE
+            WHEN el.elapsed <= @target THEN CAST(0 AS float)
+            WHEN (el.elapsed - @target) / @half > @maxHalfLives THEN @maxHalfLives
+            ELSE (el.elapsed - @target) / @half END AS halfLives) AS decayed
+          WHERE e.owner_object_id = @owner AND ${dueClause}
+          ORDER BY CASE WHEN e.priority_score IS NULL THEN CAST(${UNSCORED_RANK} AS float)
+            ELSE e.priority_score * POWER(CAST(0.5 AS float), decayed.halfLives) END DESC, ${EVENT_CLAIM_ORDER_SQL};`);
+      return recordset.map(mapPriorityRow);
+    },
+
+    async recordScores(scores) {
+      const groups = new Map<number, { at: Date; items: object[] }>();
+      for (const { id, priority } of scores) {
+        const key = priority.scoredAt.getTime();
+        const group = groups.get(key) ?? { at: priority.scoredAt, items: [] };
+        group.items.push({
+          id, score: Math.min(100, Math.max(0, Math.round(priority.score))), reasons: priority.reasons.join(','),
+          version: priority.policyVersion, method: priority.method,
+        });
+        groups.set(key, group);
+      }
+      for (const { at, items } of groups.values()) {
+        await pool.request()
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('at', sql.DateTime2, at)
+          .input('scores', sql.NVarChar(sql.MAX), JSON.stringify(items))
+          .query(`UPDATE e SET priority_score = s.score, priority_reasons = s.reasons,
+              priority_policy_version = s.version, priority_method = s.method, priority_scored_at = @at
+            FROM dbo.proactive_events AS e
+            INNER JOIN OPENJSON(@scores) WITH (
+              id uniqueidentifier '$.id', score int '$.score', reasons varchar(120) '$.reasons',
+              version int '$.version', method varchar(8) '$.method'
+            ) AS s ON s.id = e.id
+            WHERE e.owner_object_id = @owner AND e.processed_at IS NULL;`);
+      }
+    },
+
+    async claimIds(now, ids, leaseMs) {
+      if (ids.length === 0) return [];
+      // The same per-owner claim lock as `claim`, so the two never take rows at the same moment.
+      const transaction = new sql.Transaction(pool);
+      try {
+        await transaction.begin();
+        await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .query(`DECLARE @lockResult int;
+            DECLARE @resource nvarchar(255) =
+              CONCAT(N'jarvis.proactive.claim:', LOWER(CONVERT(nvarchar(36), @owner)));
+            EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+              @LockOwner = 'Transaction', @LockTimeout = 10000;
+            IF @lockResult < 0 THROW 51001, 'Could not acquire proactive event claim lock', 1;`);
+        const { recordset } = await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('now', sql.DateTime2, now)
+          .input('until', sql.DateTime2, new Date(now.getTime() + leaseMs))
+          .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(ids))
+          .query<PriorityEventRow>(`WITH due AS (
+              SELECT * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
+              WHERE owner_object_id = @owner AND ${dueClause}
+                AND id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@ids)))
+            UPDATE due SET claimed_until = @until, attempts = attempts + 1
+            OUTPUT ${PRIORITY_OUTPUT_COLUMNS};`);
+        await transaction.commit();
+        const position = new Map(ids.map((id, index) => [id.toLowerCase(), index]));
+        return recordset.map(mapPriorityRow)
+          .sort((left, right) => (position.get(left.id) ?? 0) - (position.get(right.id) ?? 0));
+      } catch (error) {
+        try { await transaction.rollback(); } catch { /* Preserve the claim error. */ }
+        throw error;
+      }
+    },
+
+    async outcomeStats(since) {
+      const sent = sentOutcomes.map((_, index) => `@sent${index}`);
+      const quiet = quietOutcomes.map((_, index) => `@quiet${index}`);
+      const request = databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('since', sql.DateTime2, since);
+      sentOutcomes.forEach((value, index) => request.input(`sent${index}`, sql.NVarChar(400), value));
+      quietOutcomes.forEach((value, index) => request.input(`quiet${index}`, sql.NVarChar(400), value));
+      // A rating belongs to a message and a message to a batch, so it counts for every class in that batch.
+      const { recordset } = await request.query<{
+        source: string; kind: string; sent: number; quiet: number; useful: number; wrong: number;
+      }>(`SELECT e.source, e.kind,
+          SUM(CASE WHEN e.outcome IN (${sent.join(', ')}) THEN 1 ELSE 0 END) AS sent,
+          SUM(CASE WHEN e.outcome IN (${quiet.join(', ')}) THEN 1 ELSE 0 END) AS quiet,
+          SUM(COALESCE(rated.useful, 0)) AS useful, SUM(COALESCE(rated.wrong, 0)) AS wrong
+        FROM dbo.proactive_events AS e
+        OUTER APPLY (
+          SELECT MAX(CASE WHEN JSON_VALUE(message.metadata, '$.piFeedback.rating') = N'useful' THEN 1 ELSE 0 END) AS useful,
+            MAX(CASE WHEN JSON_VALUE(message.metadata, '$.piFeedback.rating') = N'wrong' THEN 1 ELSE 0 END) AS wrong
+          FROM dbo.pi_message AS receipt
+          INNER JOIN dbo.messages AS message
+            ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
+          WHERE receipt.owner_object_id = e.owner_object_id AND receipt.message_text IS NOT NULL
+            AND TRY_CONVERT(uniqueidentifier, receipt.run_id) = e.batch_id
+        ) AS rated
+        WHERE e.owner_object_id = @owner AND e.processed_at >= @since
+          AND e.outcome IN (${[...sent, ...quiet].join(', ')})
+        GROUP BY e.source, e.kind;`);
+      return new Map(recordset.map((row): [string, TrackRecord] => [`${row.source}:${row.kind}`, {
+        sent: Number(row.sent), quiet: Number(row.quiet), useful: Number(row.useful), wrong: Number(row.wrong),
+      }]));
+    },
+
+    async explain({ eventId, since, limit }) {
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('limit', sql.Int, limit)
+        .input('id', sql.UniqueIdentifier, eventId ?? null).input('since', sql.DateTime2, since ?? null)
+        .query<{
+          id: string; source: string; kind: string; received_at: Date | string; processed_at: Date | string | null;
+          outcome: string | null; priority_score: number | null; priority_reasons: string | null;
+          priority_policy_version: number | null; priority_method: ScoreMethod | null;
+          priority_scored_at: Date | string | null; burst_count: number; collapsed_into: string | null;
+          priority_protected: boolean; signal_subject_at: Date | string | null; signal_owner_direct: boolean | null;
+          signal_importance: EventImportance | null; signal_group: string | null; attempts: number;
+        }>(`SELECT TOP (@limit) id, source, kind, received_at, processed_at, outcome, priority_score, priority_reasons,
+            priority_policy_version, priority_method, priority_scored_at, burst_count, collapsed_into, priority_protected,
+            signal_subject_at, signal_owner_direct, signal_importance, signal_group, attempts
+          FROM dbo.proactive_event_priority
+          WHERE owner_object_id = @owner AND (@id IS NULL OR id = @id) AND (@since IS NULL OR received_at >= @since)
+          ORDER BY received_at DESC, id;`);
+      return recordset.map((row): EventPriorityRecord => ({
+        id: row.id.toLowerCase(), source: row.source, kind: row.kind, receivedAt: date(row.received_at),
+        processedAt: row.processed_at ? date(row.processed_at) : null, outcome: row.outcome,
+        priority: priorityOf(row) ?? null, collapsedCount: row.burst_count,
+        collapsedInto: row.collapsed_into?.toLowerCase() ?? null, protected: row.priority_protected,
+        subjectAt: row.signal_subject_at ? date(row.signal_subject_at) : null, ownerDirect: row.signal_owner_direct,
+        importance: row.signal_importance, group: row.signal_group, attempts: row.attempts,
+      }));
     },
 
     async retryLater(ids, retryAt, reason) {
