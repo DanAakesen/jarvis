@@ -100,6 +100,21 @@ describe('X source status', () => {
   });
 });
 
+describe('run history of a held outreach', () => {
+  it('serves the hold reason without the refusal code, which clients that predate it would not parse', async () => {
+    const { app, store } = await build();
+    try {
+      const claim = (await store.runs.claim({ trigger: 'manual', slot: null, now: NOW }))!;
+      await store.runs.finish(claim.run.id, claim.generation, 'done', 'background_outreach:held:missing_evidence:no_match', 0, NOW);
+      expect(await store.runs.latest()).toMatchObject({ reason: 'background_outreach:held:missing_evidence:no_match' });
+      const status = await app.inject({ method: 'GET', url: '/proactive/status' });
+      expect(status.json().lastRun).toMatchObject({ reason: 'background_outreach:held:missing_evidence' });
+      const runs = await app.inject({ method: 'GET', url: '/proactive/runs' });
+      expect(runs.json().runs).toMatchObject([{ reason: 'background_outreach:held:missing_evidence' }]);
+    } finally { await app.close(); }
+  });
+});
+
 describe('outreach thumbs', () => {
   it('persists and undoes fewer-like-this feedback independently of dismissing or rating the finding', async () => {
     const { app, store, item } = await build();

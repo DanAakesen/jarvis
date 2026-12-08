@@ -13,6 +13,7 @@ import {
 import { copenhagenDayStart, monthKey, nextSlotAfter, isQuietHour } from './time.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
+import { withoutRefusalCode } from './events/event-queue.js';
 import {
   findingCategories, sourceIds, type Item, type RunSummary, type SourceId, type SourceStatus,
 } from './types.js';
@@ -234,7 +235,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
         paused: settings.paused,
         quietNow: isQuietHour(now),
         nextSlotAt: settings.paused ? null : nextSlotAfter(now).at.toISOString(),
-        lastRun,
+        lastRun: lastRun && { ...lastRun, reason: withoutRefusalCode(lastRun.reason) },
         budget: {
           month: monthKey(now),
           monthlyLimitDkk: budgetLimit,
@@ -259,7 +260,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           !Number.isInteger(limit) || limit < 1 || limit > 50) {
         return reply.code(400).send({ error: 'invalid_request' });
       }
-      return { runs: await options.store.runs.list(limit) };
+      return { runs: (await options.store.runs.list(limit)).map((run) => ({ ...run, reason: withoutRefusalCode(run.reason) })) };
     });
 
     app.post('/proactive/runs', async (request, reply) => {

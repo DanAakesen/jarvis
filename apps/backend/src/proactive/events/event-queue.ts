@@ -16,6 +16,46 @@ const outreachHoldLabels = {
   delivery_error: 'Jarvis could not add the update to Chat.',
 } as const;
 export type OutreachHoldReason = keyof typeof outreachHoldLabels;
+
+/**
+ * Which refusal of `message_dan` held an outreach, as a short fixed code that names no message and no personal data. Every code
+ * belongs to one hold reason. The stored outcome appends it (`background_outreach:held:<reason>:<code>`), as does the run log.
+ * Keep each code at 19 characters or fewer: a scheduled run keeps the outcome in a 64-character reason column.
+ */
+const outreachRefusalReasons = {
+  event_unknown: 'missing_evidence',
+  evidence_invalid: 'missing_evidence',
+  secret_marker: 'missing_evidence',
+  future_time: 'missing_evidence',
+  too_old: 'missing_evidence',
+  sources_mismatch: 'missing_evidence',
+  no_identity_time: 'missing_evidence',
+  no_evidence: 'missing_evidence',
+  followup_unverified: 'missing_evidence',
+  source_off_since: 'missing_evidence',
+  no_match: 'missing_evidence',
+  weather_unsupported: 'missing_evidence',
+  followup_stale: 'missing_evidence',
+  policy_off: 'source_policy',
+  x_inbox_only: 'source_policy',
+  x_notified: 'repeat',
+  duplicate_text: 'repeat',
+  daily_limit: 'message_limit',
+  event_repeat: 'invalid_message',
+  metadata_invalid: 'invalid_message',
+  text_invalid: 'invalid_message',
+  delivery_refused: 'delivery_error',
+  delivery_failed: 'delivery_error',
+} as const satisfies Record<string, OutreachHoldReason>;
+export type OutreachRefusalCode = keyof typeof outreachRefusalReasons;
+export const outreachRefusalCodes = Object.keys(outreachRefusalReasons) as readonly OutreachRefusalCode[];
+export const outreachRefusalReason = (code: OutreachRefusalCode): OutreachHoldReason => outreachRefusalReasons[code];
+
+function knownRefusalCode(reason: OutreachHoldReason, code: string | undefined): OutreachRefusalCode | undefined {
+  return code !== undefined && Object.hasOwn(outreachRefusalReasons, code) &&
+    outreachRefusalReasons[code as OutreachRefusalCode] === reason ? code as OutreachRefusalCode : undefined;
+}
+
 export interface DigestDecision {
   readonly at: Date;
   readonly outcome: DigestOutcome;
@@ -29,21 +69,40 @@ export interface BackgroundOutreachDecision {
   readonly reason?: string;
 }
 
-export function backgroundOutreachReceipt(outcome: 'held', reason: OutreachHoldReason): string;
+export function backgroundOutreachReceipt(outcome: 'held', reason: OutreachHoldReason, code?: OutreachRefusalCode): string;
 export function backgroundOutreachReceipt(outcome: 'sent' | 'quiet'): string;
-export function backgroundOutreachReceipt(outcome: BackgroundOutreachOutcome, reason?: OutreachHoldReason): string {
-  return outcome === 'held' ? `background_outreach:${outcome}:${reason ?? 'delivery_error'}` : `background_outreach:${outcome}`;
+export function backgroundOutreachReceipt(outcome: BackgroundOutreachOutcome, reason?: OutreachHoldReason, code?: OutreachRefusalCode): string {
+  if (outcome !== 'held') return `background_outreach:${outcome}`;
+  const held = reason ?? 'delivery_error';
+  const known = knownRefusalCode(held, code);
+  return `background_outreach:held:${held}${known ? `:${known}` : ''}`;
 }
 
+export function digestHeldReceipt(reason: OutreachHoldReason, code?: OutreachRefusalCode): string {
+  const known = knownRefusalCode(reason, code);
+  return `digest outreach held:${reason}${known ? `:${known}` : ''}`;
+}
+
+/** An outcome read back from storage. The refusal code is optional and must belong to the hold reason; any other extra segment is not ours. */
 export function backgroundOutreachDecision(at: Date, stored: string | null): BackgroundOutreachDecision | null {
-  const [prefix, outcome, reason, ...extra] = stored?.split(':') ?? [];
+  const [prefix, outcome, reason, code, ...extra] = stored?.split(':') ?? [];
   if (prefix !== 'background_outreach' || extra.length > 0) return null;
-  if (outcome === 'sent' || outcome === 'quiet') return reason === undefined ? { at, outcome } : null;
+  if (outcome === 'sent' || outcome === 'quiet') return reason === undefined && code === undefined ? { at, outcome } : null;
   if (outcome !== 'held' || !reason || !Object.hasOwn(outreachHoldLabels, reason)) return null;
+  if (code !== undefined && !knownRefusalCode(reason as OutreachHoldReason, code)) return null;
   return { at, outcome, reason: outreachHoldLabels[reason as OutreachHoldReason] };
 }
 
+/** Clients before the refusal code accept only `background_outreach:held:<reason>`; the code is for the event log, the run log and the owner's diagnostics. */
+export function withoutRefusalCode(stored: string | null): string | null {
+  const [prefix, outcome, reason, code, ...extra] = stored?.split(':') ?? [];
+  return prefix === 'background_outreach' && outcome === 'held' && reason !== undefined && extra.length === 0 &&
+    Object.hasOwn(outreachHoldLabels, reason) && knownRefusalCode(reason as OutreachHoldReason, code)
+    ? `${prefix}:${outcome}:${reason}` : stored;
+}
+
 export function digestDecision(at: Date, stored: string | null): DigestDecision | null {
+  // Only the first segment after the status is the hold reason; a refusal code may follow it.
   const [status, reason] = stored?.split(':', 2) ?? [];
   const outcome = digestOutcomes.find(value => value === status);
   if (!outcome) return null;
