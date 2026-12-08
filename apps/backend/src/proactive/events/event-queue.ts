@@ -4,6 +4,7 @@ import {
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
 import { monthKey, pacedBackgroundTurns, type BackgroundPace } from '../time.js';
+import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
 import { decayFactor } from './priority/scoring.js';
 import {
@@ -288,7 +289,7 @@ export function normalizeEvent(input: ProactiveEventInput): NormalizedEvent {
     : `sha256:${createHash('sha256').update(key).digest('hex')}`;
   const summary = Array.from(oneLine(input.summary));
   if (summary.length === 0) throw new RangeError('Invalid event summary');
-  let detail: Record<string, unknown> = input.detail ?? {};
+  let detail: Record<string, unknown> = withSafeContent(input.detail ?? {});
   if (Buffer.byteLength(JSON.stringify(detail), 'utf8') > EVENT_DETAIL_MAX_BYTES) detail = { truncated: true };
   if (input.notBeforeAt !== undefined && !Number.isFinite(input.notBeforeAt.getTime())) {
     throw new RangeError('Invalid event availability time');

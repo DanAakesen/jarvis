@@ -1,3 +1,4 @@
+import { contentOf } from '../content.js';
 import type { PriorityPolicySettings } from './policy.js';
 import type {
   EventImportance, EventPriority, EventSignals, PriorityReason, ScoreInput, TrackRecord,
@@ -22,9 +23,13 @@ export interface ScorableEvent {
   readonly kind: string;
   readonly receivedAt: Date;
   readonly signals?: EventSignals | undefined;
+  readonly detail?: Readonly<Record<string, unknown>> | undefined;
 }
 
-/** Metadata only. The summary and the detail of an event never leave the queue, and age is left out: decay applies it once, at claim time. */
+/**
+ * Metadata and the bounded `content` a producer states about its event. The rest of the summary and detail never leave the
+ * queue, and age is left out: decay applies it once, at claim time.
+ */
 export function buildScoreInput(
   event: ScorableEvent,
   ref: number,
@@ -35,6 +40,7 @@ export function buildScoreInput(
   return {
     ref,
     signature: signatureOf(event),
+    content: contentOf(event.detail),
     subjectInMinutes: subjectAt ? Math.round((subjectAt.getTime() - now.getTime()) / MINUTE_MS) : null,
     ownerDirect: event.signals?.ownerDirect ?? null,
     importance: event.signals?.importance ?? null,

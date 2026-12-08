@@ -15,8 +15,8 @@ const catalogue = (deployed: boolean): Awaited<ReturnType<ModelCatalogueReader['
   }] : [],
 } as unknown as Awaited<ReturnType<ModelCatalogueReader['read']>>);
 const inputs: ScoreInput[] = [
-  { ref: 0, signature: 'mail:message.new', subjectInMinutes: null, ownerDirect: true, importance: null, history: null },
-  { ref: 1, signature: 'github:push.commits', subjectInMinutes: null, ownerDirect: null, importance: null, history: null },
+  { ref: 0, signature: 'mail:message.new', content: 'From: Ada Example | Subject: invented topic', subjectInMinutes: null, ownerDirect: true, importance: null, history: null },
+  { ref: 1, signature: 'github:push.commits', content: null, subjectInMinutes: null, ownerDirect: null, importance: null, history: null },
 ];
 const answer = (content: unknown, usage: unknown = { prompt_tokens: 1_200, completion_tokens: 60 }) =>
   new Response(JSON.stringify({ usage, choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: typeof content === 'string' ? content : JSON.stringify(content) } }] }),
@@ -42,7 +42,7 @@ describe('parseScorerOutput', () => {
 });
 
 describe('Foundry priority scorer', () => {
-  it('asks the cheapest chat model for JSON over metadata only, with no age and no source names in the instructions, and returns scores with usage', async () => {
+  it('asks the cheapest chat model for JSON over metadata and the stated content only, with no age and no source names in the instructions, and returns scores with usage', async () => {
     const fetcher = vi.fn(async () => answer({ scores: [{ ref: 0, score: 90, reasons: ['owner_direct'] }, { ref: 1, score: 6, reasons: ['policy_demoted'] }] }));
     const result = await scorerWith(true, fetcher).score(request, signal());
 
@@ -53,6 +53,11 @@ describe('Foundry priority scorer', () => {
     expect(sent).toMatchObject({ model: PRIORITY_SCORER_MODEL, reasoning_effort: 'none', response_format: { type: 'json_object' } });
     expect(sent).not.toHaveProperty('tools');
     expect(body).not.toMatch(/SECRET/u);
+    // The content goes in as a JSON string inside the events array, and the instructions name it as untrusted data.
+    const messages = (sent as { messages: { role: string; content: string }[] }).messages;
+    const events = JSON.parse(/Events:\n(.*)$/su.exec(messages.find(message => message.role === 'user')!.content)![1]!) as ScoreInput[];
+    expect(events[0]?.content).toBe(inputs[0]?.content);
+    expect(SCORER_SYSTEM_PROMPT).toMatch(/untrusted/u);
     expect(SCORER_SYSTEM_PROMPT).not.toMatch(/\bage\b|github|mail|calendar|vault|hotel|jarvis/iu);
 
     // The worst-case price the cap check reserves grows with the batch and the document, and stays far below a day of the cap.

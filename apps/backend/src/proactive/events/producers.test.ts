@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { GithubWebhookMapping } from '../../github/webhook-mapping.js';
 import type { ProactiveSource, SourceFact } from '../types.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
+import { contentField, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
 import { groupKey } from './priority/signals.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
 import { createSourceChangePoller, createTimerProducer, detectCostSpike } from './scheduled-producers.js';
@@ -181,6 +182,49 @@ describe('GitHub and alert producers', () => {
       .toMatchObject({ source: 'alert', kind: 'budget_threshold', dedupeKey: 'alert:budget-80:2026-11' });
     expect(alertEvent({ type: 'proactive_outreach', dedupeKey: 'outreach:x', title: 'Hi', link: null }, NOW)).toBeUndefined();
   });
+});
+
+it('names what changed on a news poll and carries it into the wake, so the event is not just a label', async () => {
+  const settings = defaultProactiveSettings();
+  settings.sources.news = true;
+  const story = (id: string, text: string): SourceFact => ({
+    ref: `news:${id}`, kind: 'headline', label: 'News', text, observedAt: NOW.toISOString(),
+  });
+  let facts = [story('a', 'Invented harbour reopens (example.test)'), story('b', 'Invented bridge repair (example.test)')];
+  const enqueue = vi.fn();
+  const poller = createSourceChangePoller({
+    sources: [{ id: 'news', label: 'News', async read() { return { source: 'news', state: 'ok', reason: null, facts, observedAt: NOW.toISOString() }; } }],
+    sink: { enqueue }, queue: createMemoryEventQueueStore(), now: () => NOW, settings: async () => settings,
+    observe: async () => ({ changed: true, baseline: false, admissible: true }),
+  });
+  await poller.poll();
+  facts = [facts[0]!, story('c', 'Invented tram line extended (example.test)')];
+  await poller.poll();
+
+  const [first, second] = enqueue.mock.calls.map(([event]) => event as ProactiveEventInput);
+  expect(first?.detail?.content).toContain('Invented harbour reopens');
+  expect(second?.detail?.content).toBe('Changed items | Invented tram line extended (example.test)');
+  const queued = normalizeEvent(second!);
+  const wake = formatWake({
+    runId: 'news-test', now: NOW, timeZone: 'Europe/Copenhagen',
+    events: [{ ...queued, id: 'event-news', receivedAt: NOW, attempts: 0 }],
+  });
+  expect(wake).toContain('content="Changed items | Invented tram line extended (example.test)"');
+  expect(wake).not.toContain('detail={"sourceState":"ok","reason":null,"refCount":2,"content"');
+});
+
+it('keeps event content bounded and plain, leaves a credential-like part out, and drops content that is not text', () => {
+  const content = eventContent(
+    contentField('Subject', 'Invented\u0000 subject\nwith   breaks', 140), `Snippet: ${'é'.repeat(900)}`,
+    'Note: password = hunter2-invented',
+  )!;
+  expect(Buffer.byteLength(content)).toBeLessThanOrEqual(EVENT_CONTENT_MAX_BYTES);
+  expect(content).toMatch(/^Subject: Invented subject with breaks \| Snippet: é+…?$/u);
+  expect(content).not.toContain('hunter2');
+  const base = { source: 'mail', kind: 'message.new', dedupeKey: 'k', summary: 's', occurredAt: NOW };
+  expect(normalizeEvent({ ...base, detail: { content: 42, ref: 'r' } }).detail).toEqual({ ref: 'r' });
+  expect(Buffer.byteLength(String(normalizeEvent({ ...base, detail: { content: 'x'.repeat(5_000) } }).detail.content)))
+    .toBeLessThanOrEqual(EVENT_CONTENT_MAX_BYTES);
 });
 
 it('observes weather as calendar context without enqueuing an event, even when the cached forecast is unavailable', async () => {

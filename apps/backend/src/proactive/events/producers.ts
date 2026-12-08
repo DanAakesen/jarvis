@@ -8,6 +8,7 @@ import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { dayKey, localTimeLabel } from '../time.js';
 import type { SourceFact } from '../types.js';
 import { EVENT_DETAIL_MAX_BYTES, EVENT_SUMMARY_MAX, type ProactiveEventInput } from './types.js';
+import { contentField, EVENT_CONTENT_KEY, eventContent } from './content.js';
 import { groupKey } from './priority/signals.js';
 
 /**
@@ -353,6 +354,12 @@ export function factEvent(source: 'mail' | 'calendar', fact: SourceFact, now: Da
   if (fact.startsAt) detail.startsAt = fact.startsAt;
   if (fact.endsAt) detail.endsAt = fact.endsAt;
   if (fact.allDay !== undefined) detail.allDay = fact.allDay;
+  const content = eventContent(
+    contentField(source === 'mail' ? 'Mail' : 'Calendar entry', fact.text, 300),
+    fact.startsAt ? `Starts: ${fact.startsAt}` : undefined,
+    fact.endsAt ? `Ends: ${fact.endsAt}` : undefined,
+  );
+  if (content) detail[EVENT_CONTENT_KEY] = content;
   const observed = Date.parse(fact.observedAt);
   const subjectMs = Date.parse(fact.startsAt ?? fact.dueAt ?? '');
   return {
@@ -400,6 +407,10 @@ export function clashEvents(facts: readonly SourceFact[], now: Date): ProactiveE
       });
       const [startsAt, endsAt] = [new Date(overlapStart), new Date(overlapEnd)];
       const entries = [range(first), range(second)];
+      const content = eventContent(
+        `Two calendar entries overlap from ${startsAt.toISOString()} to ${endsAt.toISOString()}`,
+        contentField('Earlier', earlier.text, 120), contentField('Later', later.text, 120),
+      );
       events.push({
         source: 'calendar', kind: 'calendar.clash',
         identity: `calendar:clash:${hash([first.id, second.id])}`,
@@ -408,7 +419,10 @@ export function clashEvents(facts: readonly SourceFact[], now: Date): ProactiveE
         summary: summaryLine(
           `Calendar clash from ${localStamp(startsAt)} to ${localStamp(endsAt)}: "${oneLine(earlier.text, 100)}" overlaps "${oneLine(later.text, 100)}"`,
         ),
-        detail: { startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString(), entries },
+        detail: {
+          startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString(), entries,
+          ...(content ? { [EVENT_CONTENT_KEY]: content } : {}),
+        },
         // The clash is about the future; finding it just happened.
         occurredAt: now,
         signals: { ownerDirect: true, subjectAt: startsAt },
