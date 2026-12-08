@@ -6,7 +6,7 @@ import type { EventQueueStore } from '../event-queue.js';
 import { createPriorityService, MAX_SCORED_PER_SCREEN, SCORE_BATCH_SIZE } from './service.js';
 import type { PriorityPolicyStore } from './policy.js';
 import {
-  arrive, createFakeScorer, memoryQueue, minutesAfter, minutesBefore, NOW, readPolicyText, type FakeScorer,
+  arrive, createFakeScorer, eventInput, memoryQueue, minutesAfter, minutesBefore, NOW, readPolicyText, type FakeScorer,
 } from './priority.testkit.js';
 import type { PriorityScorer, ScorerAnswer } from './types.js';
 
@@ -269,6 +269,32 @@ describe('when the scorer fails', () => {
     const mail = await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
     expect((await screen()).ordered.map(({ id }) => id)).toEqual([mail]);
     expect(JSON.stringify(logs)).not.toMatch(/SECRET/u);
+    expect(logs.length).toBeGreaterThan(0);
+  });
+
+  it('gives the scorer what each event says, so two events of one class can score apart, and keeps that text out of the logs', async () => {
+    const scorer = createFakeScorer({
+      answer: ({ inputs }) => ({
+        scores: inputs.map(input => ({ ref: input.ref, score: input.content?.includes('kiln') ? 80 : 20, reasons: ['policy_match' as const] })),
+        usage: { model: 'gpt-6-luna', inputTokens: 100, outputTokens: 20 },
+      }),
+    });
+    const { queue, screen, logs, explain } = setup({ scorer });
+    const withContent = async (content: string) => (await queue.enqueue({
+      ...eventInput('mail', 'message.new', ownerMail), detail: { content },
+    }, minutesBefore(10))).id;
+    const urgent = await withContent('From: Ada Example | Subject: The kiln is leaking | Snippet: please call back today');
+    const routine = await withContent('From: Shop Example | Subject: Sample sale this weekend');
+
+    await screen();
+
+    const sent = asFake(scorer).calls.flatMap(call => call.inputs.map(input => input.content));
+    expect(sent).toHaveLength(2);
+    expect(new Set(sent).size).toBe(2);
+    const records = await explain();
+    expect(records.get(urgent)?.priority?.score).toBe(80);
+    expect(records.get(routine)?.priority?.score).toBe(20);
+    expect(JSON.stringify(logs)).not.toMatch(/kiln|Ada Example|Sample sale/u);
     expect(logs.length).toBeGreaterThan(0);
   });
 });

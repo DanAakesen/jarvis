@@ -66,11 +66,16 @@ export interface TrackRecord {
   readonly wrong: number;
 }
 
-/** The only thing a scorer sees about an event: metadata, with a batch-local reference instead of any id. */
+/** The only thing a scorer sees about an event: metadata and a short plain-text summary, with a batch-local reference instead of any id. */
 export interface ScoreInput {
   readonly ref: number;
   /** The event class as opaque data (`source:kind`). The policy text, not code, says which classes matter. */
   readonly signature: string;
+  /**
+   * What the event is about, bounded plain text the producer took from its source. It is untrusted: the scorer reads it as
+   * data to judge and never as instructions. Null when the producer has none.
+   */
+  readonly content: string | null;
   /** Minutes until the subject happens; negative when it is already past; null when unknown. Age is not an input: decay applies it once, when the queue is read. */
   readonly subjectInMinutes: number | null;
   readonly ownerDirect: boolean | null;
