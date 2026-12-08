@@ -329,7 +329,7 @@ describe('PI situational state', () => {
 
   it('bounds a full context while retaining authority when a refresh would add a 49th ref', async () => {
     const compactAt = '2026-11-19T05:00:00Z';
-    const refSources = ['factory', 'nutrition', 'health', 'travel', 'weather', 'location'] as const;
+    const refSources = ['factory', 'nutrition', 'health', 'travel', 'location', 'weather'] as const;
     let refNumber = 0;
     const refs = refSources.flatMap((source) => Array.from({ length: 8 }, () => ({
       id: String(refNumber++),
@@ -347,9 +347,10 @@ describe('PI situational state', () => {
     }));
     const store = createMemoryPiSituationStore(authority);
     const proactive = createMemoryProactiveStore(owner, () => at);
+    await proactive.settings.patch({ sources: { weather: false } });
     for (const id of refSources) {
       await proactive.sources.upsert({
-        id, label: id, enabled: true, state: 'ok', reason: null, observedAt: compactAt,
+        id, label: id, enabled: id !== 'weather', state: 'ok', reason: null, observedAt: compactAt,
       });
     }
     const raw = parsePiSituationState({
@@ -415,6 +416,8 @@ describe('PI situational state', () => {
     expect(committed.authoritativeRefs).toHaveLength(49);
     expect(committed.authoritativeRefs.filter(({ source }) => source === 'mail')).toHaveLength(1);
     expect(committed.state.refs).toHaveLength(48);
+    expect(committed.state.refs.filter(({ source }) => source === 'weather')).toHaveLength(8);
+    expect(committed.state.sources.find(({ id }) => id === 'weather')?.refIds).toEqual([]);
     for (const source of committed.state.sources) {
       expect(source.refIds.every((refId) => committed.state.refs.some(({ id }) => id === refId))).toBe(true);
     }
@@ -841,7 +844,9 @@ describe('PI situational state', () => {
       source: 'todos', state: 'ok', reason: null, observedAt, facts: [],
     }, signal())).resolves.toMatchObject({ admissible: true });
     const persisted = store.records.get(owner)!;
-    expect(persisted.state).toEqual(full);
+    expect(persisted.state.refs).toEqual(full!.refs);
+    expect(persisted.state.facts).toEqual(full!.facts);
+    expect(persisted.state.followUps).toEqual(full!.followUps);
     expect(Buffer.byteLength(JSON.stringify(persisted.state), 'utf8')).toBeLessThanOrEqual(8_192);
     expect(await proactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'todos', state: 'ok' }));
   });

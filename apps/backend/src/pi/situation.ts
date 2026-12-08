@@ -1284,6 +1284,26 @@ export function createPiSituationService(options: {
         summary,
         summaryRefIds,
       }) : previous;
+      const applyPolicyWithinContext = (candidate: PiSituationState) => {
+        try {
+          const prepared = applyPolicy(
+            candidate,
+            { ...current, state: previous },
+            effectivePolicy,
+            { preserveInvalidated: true },
+          );
+          return jsonBytes(prepared.state) <= PI_SITUATION_MAX_BYTES && prepared.state.refs.length <= 48
+            ? prepared : null;
+        } catch (error) {
+          if (error instanceof PiSituationError && error.code === 'invalid' &&
+              (error.message.startsWith('Preserving stale reconciliation') ||
+                error.message === 'The situational state did not match the bounded schema.')) {
+            return null;
+          }
+          throw error;
+        }
+      };
+      const policyPrepared = canProjectObservation ? applyPolicyWithinContext(next) : null;
       const fallbackRefs = previous.refs.map((ref) => {
         const refreshed = observedAuthorityRefs.find((authority) =>
           authority.source === ref.source && authority.id === ref.id &&
@@ -1294,20 +1314,19 @@ export function createPiSituationService(options: {
         ...previous,
         refs: fallbackRefs,
       };
-      const fallbackFits = canProjectObservation || jsonBytes(fallbackCandidate) <= PI_SITUATION_MAX_BYTES;
-      const fallbackState = fallbackFits && !canProjectObservation
+      const fallbackFits = jsonBytes(fallbackCandidate) <= PI_SITUATION_MAX_BYTES &&
+        fallbackRefs.length <= 48;
+      const fallbackState = fallbackFits
         ? parsePiSituationState(fallbackCandidate)
         : previous;
-      const projectedState = canProjectObservation ? next : fallbackFits ? fallbackState : previous;
-      const authorityRefsForCommit = fallbackFits
+      const fallbackPolicyPrepared = applyPolicyWithinContext(fallbackState);
+      const projectedState = policyPrepared?.state ?? fallbackPolicyPrepared?.state ?? fallbackState;
+      const authorityRefsForCommit = policyPrepared || fallbackFits
         ? observedAuthorityRefs
         : observedAuthorityRefs.filter((ref) => !previous.refs.some((existing) =>
           existing.source === ref.source && existing.id === ref.id &&
           (existing.materialHash ?? null) === (ref.materialHash ?? null)));
-      const prepared = canProjectObservation
-        ? applyPolicy(projectedState, { ...current, state: previous }, effectivePolicy, { preserveInvalidated: true })
-        : { state: projectedState };
-      const canonicalState = canonicalizePiSituationState(prepared.state, knownAuthority, true);
+      const canonicalState = canonicalizePiSituationState(projectedState, knownAuthority, true);
       const stateChanged = piSituationHash(canonicalState) !== current.hash;
       const actions = followUpActions(previous, canonicalState, effectivePolicy, now());
       const authorityChanged = result.state === 'ok' && observedAuthorityRefs.some((fresh) => {
