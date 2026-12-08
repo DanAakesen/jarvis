@@ -196,13 +196,13 @@ describe('proactive PI policy', () => {
     }
   });
 
-  it('keeps the combined allowance in 1-40 and the hard spend cap at 100 DKK', async () => {
-    const { app } = await build();
+  it('keeps the combined allowance in 1-30 and the hard spend cap at 100 DKK', async () => {
+    const { app, store } = await build();
     const current = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json();
     expect(current.backgroundTurnsPerDay).toBe(12);
     const tooMany = await app.inject({
       method: 'PATCH', url: '/proactive/settings',
-      payload: { backgroundTurnsPerDay: 41, expectedRevision: current.revision },
+      payload: { backgroundTurnsPerDay: 31, expectedRevision: current.revision },
     });
     expect(tooMany.statusCode).toBe(400);
     const overBudget = await app.inject({
@@ -212,12 +212,17 @@ describe('proactive PI policy', () => {
     expect(overBudget.statusCode).toBe(400);
     const saved = await app.inject({
       method: 'PATCH', url: '/proactive/settings',
-      payload: { backgroundTurnsPerDay: 40, expectedRevision: current.revision },
+      payload: { backgroundTurnsPerDay: 30, expectedRevision: current.revision },
     });
     expect(saved.statusCode).toBe(200);
-    expect(saved.json()).toMatchObject({ backgroundTurnsPerDay: 40 });
+    expect(saved.json()).toMatchObject({ backgroundTurnsPerDay: 30 });
     const reloaded = await app.inject({ method: 'GET', url: '/proactive/settings' });
-    expect(reloaded.json().backgroundTurnsPerDay).toBe(40);
+    expect(reloaded.json().backgroundTurnsPerDay).toBe(30);
+    // A value above the maximum that is already stored (the database allows 40) is read as 30, revision included.
+    await store.settings.patch({ backgroundTurnsPerDay: 40 });
+    const clamped = (await app.inject({ method: 'GET', url: '/proactive/settings' })).json();
+    expect(clamped.backgroundTurnsPerDay).toBe(30);
+    expect(clamped.revision).toBe(saved.json().revision);
     await app.close();
   });
 
