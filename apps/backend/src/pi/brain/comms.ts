@@ -8,7 +8,7 @@ import type { PiActionCertainty } from '../../database/pi-action-receipts.js';
 import { boundedConfirmation } from '../action-outcome.js';
 import { safeProactiveNotificationBody, safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
 
-/** An exact guard on how often the brain may speak on its own. A chat message always pushes, so the limit is on messages. */
+/** An exact guard on how often the brain may speak on its own. Receipts of durable actions are not counted: they are mandatory. */
 export const MAX_BRAIN_MESSAGES_PER_DAY = 8;
 export const MAX_BRAIN_MESSAGE_CHARACTERS = 1_500;
 
@@ -94,9 +94,10 @@ export interface BrainCommsSend {
 }
 
 /**
- * The brain's voice: a chat message from Jarvis, stored in the owner's conversation and pushed. There are no tiers and no
- * second channel: what the brain decides to say is a chat message, and a chat message always pushes. A message that cannot be
- * stored is not pushed, and a failure is reported, never swallowed.
+ * The brain's voice: a chat message from Jarvis, stored in the owner's conversation and, by default, pushed. There are no tiers and no
+ * second channel: what the brain decides to say is a chat message. The message is always stored; the push follows the delivery
+ * policy of the caller (`delivery`): none when the brain is switched off, held until quiet hours end, or immediate. A message that
+ * cannot be stored is not pushed, and a failure is reported, never swallowed.
  */
 export function createBrainComms(options: BrainCommsOptions) {
   // Admission (the daily count and the repeat check) and recording must not interleave, or parallel sends would all pass.

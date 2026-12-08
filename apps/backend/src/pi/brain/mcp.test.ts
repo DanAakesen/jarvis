@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
 import { createPiAuth } from '../../auth/pi-credential.js';
 import { loadConfig } from '../../config.js';
@@ -33,12 +33,12 @@ function setup(...bridges: RemoteMcpBridge[]) {
   return setupWith({}, bridges);
 }
 
-function setupWith(options: { failBeforeCommit?: () => boolean }, bridges: RemoteMcpBridge[]) {
+function setupWith(options: { failBeforeCommit?: () => boolean; deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'] }, bridges: RemoteMcpBridge[]) {
   calls.length = 0;
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
   const vault = memoryVault();
-  const conversations = memoryConversations(options);
+  const conversations = memoryConversations(options.failBeforeCommit ? { failBeforeCommit: options.failBeforeCommit } : {});
   const pushes: unknown[] = [];
   const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
   const emptySituation = (): Awaited<ReturnType<PiSituationService['read']>> => ({
@@ -71,6 +71,7 @@ function setupWith(options: { failBeforeCommit?: () => boolean }, bridges: Remot
     modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} },
       { id: 'pi', tools: createBrainTools({
         registry, comms, proactive, situation,
+        ...(options.deliverXFinding ? { deliverXFinding: options.deliverXFinding } : {}),
         area: createPiArea({ vault }), now: () => new Date('2026-11-16T10:00:00Z'),
       }),
         registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges }) }],
@@ -669,7 +670,7 @@ describe('background delivery after durable actions', () => {
     expect(pushes).toHaveLength(1);
   }, 15_000);
 
-  it('covers only the confirmations that survive clipping, and leaves the rest pending for their own receipt', async () => {
+  it('never clips the message to make room: when the changes do not fit, it stays whole and the changes are left for their own message', async () => {
     const { tool, wake, pushes, conversations } = setup();
     const grant = wake();
     grant.brain!.evidence = [{
@@ -681,19 +682,92 @@ describe('background delivery after durable actions', () => {
       id: `action-${n + 1}`, tool: 'calendar_update_event', certainty: 'confirmed' as const, confirmation: confirmation(word),
     }));
     grant.discovered.add('message_dan');
+    const text = `I changed three meetings. ${'Context. '.repeat(150)}`.trim();
     const result = await tool('call_tool', {
       turn: grant.turn, name: 'message_dan', arguments: {
-        text: `I changed three meetings. ${'Context. '.repeat(150)}`, category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
+        text, category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
       },
     });
     expect(result.outcome).toBe('ok');
-    const stored = conversations.messages.at(-1)?.text ?? '';
-    expect(Array.from(stored).length).toBeLessThanOrEqual(1_500);
-    expect(stored).toContain(confirmation('first'));
-    expect(stored).toContain(confirmation('second'));
-    expect(stored).not.toContain(confirmation('third'));
-    expect(grant.brain!.sent.at(-1)?.actionIds).toEqual(['action-1', 'action-2']);
+    expect(result.result).toMatchObject({ sent: true, changesListed: 0, changesSentSeparately: 3 });
+    // The model's own words arrive whole, with no changes appended and no cut inside a sentence.
+    expect(conversations.messages.at(-1)?.text).toBe(text);
+    expect(grant.brain!.sent.at(-1)?.actionIds).toBeUndefined();
+    expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1', 'action-2', 'action-3']);
     expect(pushes).toHaveLength(1);
+  }, 15_000);
+
+  it('covers every identical generic confirmation by its own identity, not by matching its text', async () => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    const generic = 'I made a change for you, but sensitive details were withheld.';
+    grant.brain!.actions = ['action-1', 'action-2', 'action-3'].map(id => ({
+      id, tool: 'calendar_update_event', certainty: 'confirmed' as const, confirmation: generic,
+    }));
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: `I made a change for you, but sensitive details were withheld.`, category: 'status', suggestionScope: 'unknown',
+        evidenceSources: ['factory'], eventIds: ['event-action-1'],
+      },
+    });
+    expect(result.result).toMatchObject({ sent: true, changesListed: 3, changesSentSeparately: 0 });
+    expect(grant.brain!.sent.at(-1)?.actionIds).toEqual(['action-1', 'action-2', 'action-3']);
+    const lines = (conversations.messages.at(-1)?.text ?? '').split('\n').filter(line => line.startsWith('• '));
+    expect(lines).toEqual([`• ${generic}`, `• ${generic}`, `• ${generic}`]);
+  }, 15_000);
+
+  it('appends the changes after the policy checks, so they cannot change the category or cause a refusal, and keeps them off the lock screen', async () => {
+    const { tool, wake, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    // Words that would make the whole text a travel message if the changes were part of what is checked.
+    grant.brain!.actions = [{ id: 'action-1', tool: 'calendar_create_events', certainty: 'confirmed', confirmation: 'I added the flight and the hotel booking to your calendar.' }];
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'The deploy finished.', category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
+      },
+    });
+    expect(result.outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toContain('I added the flight and the hotel booking to your calendar.');
+    const notification = conversations.addMessageInputs.at(-1)?.replyNotification;
+    expect(notification?.evidence).toMatchObject({ category: 'status', relatedCategories: [], actionReceiptIds: ['action-1'] });
+    expect(notification?.evidence).toMatchObject({ notificationBody: 'The deploy finished.' });
+    expect(JSON.stringify(notification?.evidence)).not.toContain('flight');
+  }, 15_000);
+
+  it('does not pass the changes into the Inbox finding of a watched post, and leaves them pending for their own message', async () => {
+    const deliverXFinding = vi.fn(async (_evidence: unknown, title: string, text: string) =>
+      ({ id: 'a'.repeat(32), path: 'Inbox/Desktop handoffs.md', title, text, inboxOnly: false }));
+    const { tool, wake, proactive } = setupWith({ deliverXFinding }, []);
+    await proactive.settings.patch({ sources: { x: true } });
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'x', ref: 'post:100', identity: 'post:100', label: 'Watched post',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event', xDelivery: 'push',
+    }];
+    grant.brain!.actions = [{ id: 'action-1', tool: 'calendar_create_events', certainty: 'confirmed', confirmation: 'I added a lunch to your calendar.' }];
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'Desktop handoffs are available.', title: 'Desktop handoffs', category: 'news', suggestionScope: 'personal',
+        evidenceSources: ['x'], eventIds: ['post:100'],
+      },
+    });
+    expect(result.outcome, JSON.stringify(result)).toBe('ok');
+    expect(deliverXFinding).toHaveBeenCalledTimes(1);
+    expect(deliverXFinding).toHaveBeenCalledWith(expect.anything(), 'Desktop handoffs', 'Desktop handoffs are available.', expect.anything());
+    expect(grant.brain!.sent.at(-1)?.actionIds).toBeUndefined();
+    expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1']);
+    expect(result.result).not.toHaveProperty('changesListed');
   }, 15_000);
 
   it('covers nothing when the chat write fails, so the receipts stay pending and no message or push is left behind', async () => {

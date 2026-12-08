@@ -10,6 +10,7 @@ import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { about, type ToolReceipt } from '../core/tool-receipt.js';
 import { createLogger } from '../logging.js';
 import { createGoogleModule } from '../google/tools.js';
 import { repositoryTools } from '../factory/repository-tools.js';
@@ -46,7 +47,7 @@ const probe: JarvisTool = {
 
 function setup(
   bridges: RemoteMcpBridge[] = [],
-  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore; approvalInterpreter?: ReturnType<typeof createApprovalInterpreter>; actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'touch'> } = {},
+  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore; approvalInterpreter?: ReturnType<typeof createApprovalInterpreter>; actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> } = {},
 ) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -726,6 +727,7 @@ function counting(
   name: string,
   execution: JarvisTool['execution'],
   work: (run: number) => unknown = (run) => ({ run, marker: 'result-secret-91bc' }),
+  receipt?: ToolReceipt,
 ) {
   const runs = { count: 0 };
   const probeTool: JarvisTool = {
@@ -736,10 +738,21 @@ function counting(
       properties: { text: { type: 'string' }, note: { type: 'string' }, operation: { type: 'string' } },
     },
     ...(execution ? { execution } : {}),
+    ...(receipt ? { receipt } : {}),
     execute: async () => { runs.count += 1; return work(runs.count); },
   };
   return { tool: probeTool, runs };
 }
+
+/** The declaration of an invented tool: a result that says `saved: true` changed the meeting named in `text`. */
+const meetingReceipt: ToolReceipt = {
+  intent: input => `rename ${about('meeting', input.text)}`,
+  changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : undefined),
+};
+const actionReceiptStore = () => ({
+  record: vi.fn(async () => undefined), settle: vi.fn(async () => undefined),
+  discard: vi.fn(async () => undefined), touch: vi.fn(async () => undefined),
+});
 
 describe('PI MCP door: replayed requests, repeated actions and the call ledger', () => {
   const open = (registry: ReturnType<typeof createPiTurnRegistry>, extra: Partial<Parameters<ReturnType<typeof createPiTurnRegistry>['open']>[0]> = {}) =>
@@ -748,63 +761,164 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
   /** A request that carries the harness's own call id in its `_meta`, as a replay of that request would carry it again. */
   const as = (callId: string) => ({ meta: { tool_call_id: callId } });
 
-  it('records only a confirmed successful durable action on the background run', async () => {
-    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({
-      confirmation: 'Updated the meeting title.',
-    }));
-    const actionReceipts = { record: vi.fn(async () => undefined), touch: vi.fn(async () => undefined) };
+  it('writes the receipt ahead of a durable action, then settles it to what the result showed, without naming the tool', async () => {
+    const actionReceipts = actionReceiptStore();
+    const stored: number[] = [];
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => {
+      stored.push(actionReceipts.record.mock.calls.length);
+      return { saved: true };
+    }, meetingReceipt);
     const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
     const grant = open(registry, { sessionId: '', messageId: '', brain: {
       runId: '00000000-0000-4000-8000-000000000044', sent: [], wrote: [], looked: [], actions: [],
     } });
     grant.discovered.add('calendar_update_event');
-    const actionResult = await tool('call_tool', call(grant.turn, 'calendar_update_event', {}));
+    const actionResult = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
     expect(grant.actions.count).toBe(1);
+    // The row existed before the tool ran, with the honest text.
+    expect(stored).toEqual([1]);
+    expect(actionReceipts.record).toHaveBeenCalledWith(expect.objectContaining({
+      id: grant.brain?.actions?.[0]?.id, runId: grant.brain?.runId, tool: 'calendar_update_event', certainty: 'unconfirmed',
+      confirmation: 'I tried to rename the meeting "Weekly sync", but I could not confirm that it went through. It may have happened, so please check.',
+    }));
     expect(grant.brain?.actions).toEqual([expect.objectContaining({
       id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'calendar_update_event',
-      certainty: 'confirmed', confirmation: 'Done: calendar_update_event succeeded.',
+      certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".',
     })]);
     expect(actionResult.body?.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
-    expect(actionReceipts.record).toHaveBeenCalledWith(expect.objectContaining({
-      id: grant.brain?.actions?.[0]?.id, runId: grant.brain?.runId, tool: 'calendar_update_event', certainty: 'confirmed',
-      confirmation: 'Done: calendar_update_event succeeded.',
-    }));
+    expect(actionReceipts.settle).toHaveBeenCalledWith(
+      config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id, { certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".' },
+    );
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
+    expect(grant.brain?.actions?.[0]?.confirmation).not.toContain('calendar_update_event');
   }, 15_000);
 
-  it('records no receipt for a result that was returned without changing anything, and only the successes of a mixed batch', async () => {
-    const results: Array<[string, unknown]> = [
-      ['calendar_add_travel_buffer', { status: 'conflict', conflicts: [{ eventId: 'event-1', summary: 'Overlap' }] }],
-      ['calendar_update_event', { status: 'completed', changed: false, detail: 'The current calendar event already has the verified details.' }],
-      ['vault_task_edit', { commit: null }],
-      ['calendar_delete_event', { status: 'needs_approval' }],
-      ['calendar_move_events', { status: 'completed', items: [{ status: 'conflict', summary: 'Design review' }, { status: 'failed', summary: 'Planning' }] }],
-    ];
-    const tools = results.map(([name, result]) => counting(name, { defaultEffect: 'action' }, () => result));
-    const mixed = counting('calendar_create_events', { defaultEffect: 'action' }, () => ({
-      status: 'completed',
-      items: [{ status: 'completed', summary: 'Team sync' }, { status: 'conflict', summary: 'Design review' }, { status: 'completed', summary: 'Lunch' }],
-    }));
-    const actionReceipts = { record: vi.fn(async () => undefined), touch: vi.fn(async () => undefined) };
-    const { registry, tool } = setup([], { tools: [...tools.map(({ tool: probeTool }) => probeTool), mixed.tool], actionReceipts });
+  it.each([
+    ['a conflict', { status: 'conflict', saved: true }],
+    ['a comment that was already posted', { status: 'commented', saved: true, alreadyPosted: true }],
+    ['a project that was already added', { saved: true, alreadyAdded: true }],
+    ['an item that already existed', { saved: true, created: false }],
+    ['a plain pending status', { status: 'pending', saved: true }],
+    ['a request that needs details', { saved: true, needsDetails: true }],
+    ['a result that needs approval', { status: 'needs_approval', saved: true }],
+    ['an idempotent no-op', { status: 'completed', changed: false, saved: true }],
+    ['a vault write with no commit', { commit: null, saved: true }],
+    ['a read-like result with no sign of a change', { items: [{ id: 'one' }], status: 'completed' }],
+    ['a batch where nothing completed', { items: [{ status: 'conflict' }, { status: 'failed' }], saved: true }],
+  ])('leaves no receipt and discards the one written ahead for %s', async (_label, result) => {
+    const actionReceipts = actionReceiptStore();
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => result, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
     const grant = open(registry, { sessionId: '', messageId: '', brain: {
       runId: '00000000-0000-4000-8000-000000000046', sent: [], wrote: [], looked: [], actions: [],
     } });
-    for (const [name] of results) grant.discovered.add(name);
-    grant.discovered.add('calendar_create_events');
-    for (const [name] of results) expect((await tool('call_tool', call(grant.turn, name, {}))).body?.outcome).toBe('ok');
-    expect(tools.map(({ runs }) => runs.count)).toEqual([1, 1, 1, 1, 1]);
+    grant.discovered.add('calendar_update_event');
+    expect((await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }))).body?.outcome).toBe('ok');
+    expect(write.runs.count).toBe(1);
+    expect(grant.brain?.actions).toEqual([]);
+    expect(actionReceipts.record).toHaveBeenCalledTimes(1);
+    expect(actionReceipts.settle).not.toHaveBeenCalled();
+    expect(actionReceipts.discard).toHaveBeenCalledWith(config.auth.ownerObjectId, expect.stringMatching(/^[0-9a-f-]{36}$/iu));
+  }, 15_000);
+
+  it('makes no "I did X" claim for a tool that declares no receipt, such as a research or a queue read', async () => {
+    const actionReceipts = actionReceiptStore();
+    const undeclared = ['research', 'azure_storage_queue_receive'].map(name =>
+      counting(name, { defaultEffect: 'action' }, () => ({ status: 'completed', items: [{ title: 'A result' }] })));
+    const { registry, tool } = setup([], { tools: undeclared.map(({ tool: probeTool }) => probeTool), actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000047', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    for (const { tool: probeTool } of undeclared) {
+      grant.discovered.add(probeTool.name);
+      expect((await tool('call_tool', call(grant.turn, probeTool.name, {}))).body?.outcome).toBe('ok');
+    }
+    expect(undeclared.map(({ runs }) => runs.count)).toEqual([1, 1]);
     expect(grant.brain?.actions).toEqual([]);
     expect(actionReceipts.record).not.toHaveBeenCalled();
+  }, 15_000);
 
+  it('keeps the honest receipt of an action whose outcome is unknown, and never settles it to done', async () => {
+    const actionReceipts = actionReceiptStore();
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => {
+      throw new ToolFailure('The calendar did not answer, so it may or may not have gone through.', { outcomeUnknown: true });
+    }, meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000048', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    const answer = await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
+    expect(answer.body?.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      certainty: 'unconfirmed', confirmation: expect.stringContaining('It may have happened, so please check.'),
+    })]);
+    expect(actionReceipts.settle).not.toHaveBeenCalled();
+    expect(actionReceipts.discard).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('reports a partial result as something that may have happened', async () => {
+    const actionReceipts = actionReceiptStore();
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ status: 'partial', saved: true }), meetingReceipt);
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000049', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({ certainty: 'unconfirmed' })]);
+    expect(actionReceipts.settle).toHaveBeenCalledWith(
+      config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id,
+      { certainty: 'unconfirmed', confirmation: expect.stringContaining('please check') },
+    );
+  }, 15_000);
+
+  it('discards the receipt written ahead of a refused call, and keeps the in-memory receipt when the store is down', async () => {
+    const refusing = counting('calendar_delete_event', { defaultEffect: 'action' }, () => { throw new ToolRefusal('Not allowed right now.'); }, meetingReceipt);
+    const refusedStore = actionReceiptStore();
+    const first = setup([], { tools: [refusing.tool], actionReceipts: refusedStore });
+    const refusedGrant = open(first.registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000050', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    refusedGrant.discovered.add('calendar_delete_event');
+    expect((await first.tool('call_tool', call(refusedGrant.turn, 'calendar_delete_event', { text: 'Weekly sync' }))).body?.outcome).toBe('refused');
+    expect(refusedGrant.brain?.actions).toEqual([]);
+    expect(refusedStore.discard).toHaveBeenCalledTimes(1);
+
+    const down = { ...actionReceiptStore(), record: vi.fn(async () => { throw new Error('store is down'); }) };
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ saved: true }), meetingReceipt);
+    const second = setup([], { tools: [write.tool], actionReceipts: down });
+    const grant = open(second.registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000051', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    await second.tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".', receiptPersisted: false,
+    })]);
+    expect(down.settle).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('names only the completed items of a mixed batch and asks the owner to check the rest', async () => {
+    const actionReceipts = actionReceiptStore();
+    const mixed = counting('calendar_create_events', { defaultEffect: 'action' }, () => ({
+      status: 'completed',
+      items: [{ status: 'completed', summary: 'Team sync' }, { status: 'conflict', summary: 'Design review' }, { status: 'completed', summary: 'Lunch' }],
+    }), meetingReceipt);
+    const { registry, tool } = setup([], { tools: [mixed.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000052', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_create_events');
     await tool('call_tool', call(grant.turn, 'calendar_create_events', {}));
     expect(grant.brain?.actions).toHaveLength(1);
     const confirmation = grant.brain?.actions?.[0]?.confirmation ?? '';
-    expect(confirmation).toContain('2 of 3 requested changes were completed');
+    expect(grant.brain?.actions?.[0]?.certainty).toBe('unconfirmed');
+    expect(confirmation).toContain('2 of 3 requested changes');
     expect(confirmation).toContain('"Team sync"');
     expect(confirmation).toContain('"Lunch"');
     expect(confirmation).not.toContain('Design review');
-    expect(actionReceipts.record).toHaveBeenCalledTimes(1);
-    expect(actionReceipts.record).toHaveBeenCalledWith(expect.objectContaining({ confirmation }));
+    expect(actionReceipts.settle).toHaveBeenCalledWith(config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id, expect.objectContaining({ certainty: 'unconfirmed', confirmation }));
   }, 15_000);
 
   it('records an explicitly classified successful remote write without reloading the bridge', async () => {
@@ -827,7 +941,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(bridge.tools).toHaveBeenCalledTimes(loadCalls);
     expect(grant.brain?.actions).toEqual([expect.objectContaining({
       id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'gh_issue_write', certainty: 'reported',
-      confirmation: 'GitHub reported success for gh_issue_write; Jarvis has no independent confirmation of the resulting change.',
+      confirmation: 'GitHub reported success for a change I asked for, but I could not verify it. Please check.',
     })]);
     expect(result.body?.result.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
   });

@@ -1,4 +1,5 @@
 import { clipGraphemes, intentOf, isRecord, receiptName, unconfirmedText, type ToolReceipt } from '../core/tool-receipt.js';
+import { shouldRedact } from '../vault/index.js';
 
 /**
  * What a returned tool result means for an autonomous-action receipt. A tool that fails throws (a `ToolRefusal` or `ToolFailure`) and
@@ -38,7 +39,7 @@ export function boundedConfirmation(text: string): string {
 
 /** The confirmation of a batch where only some items went through: it names the ones that did, so the others are not implied. */
 function mixedBatchConfirmation(items: readonly Record<string, unknown>[], completed: readonly Record<string, unknown>[]): string {
-  const named = completed.flatMap(item => receiptName(item.summary ?? item.title) ?? []).slice(0, 5);
+  const named = completed.flatMap(item => receiptName(item.summary ?? item.title) ?? []).filter(name => !shouldRedact(name)).slice(0, 5);
   const unnamed = completed.length - named.length;
   const list = named.length === 0 ? '' : `: ${named.map(title => `"${title}"`).join(', ')}${unnamed > 0 ? ` and ${unnamed} more` : ''}`;
   const missing = items.length - completed.length;
