@@ -21,6 +21,8 @@ export function isDigestChange(event: Pick<ProactiveEventInput, 'detail'>): bool
 }
 
 export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): string | undefined {
+  // The periodic review timer is retired (#2259); a review still queued is closed unread.
+  if (event.source === 'timer') return 'timer_retired';
   if (event.source === 'location' && event.kind === 'observation.unavailable' &&
       event.detail?.reason === 'location_observation_stale') return 'location_expired_context_only';
   if (isDigestChange(event) && event.source !== 'weather') return undefined;
@@ -45,7 +47,7 @@ interface OwnerEventRule {
 /**
  * The one list of what Dan has to act on. A matching event is owner class: the queue claims it before everything else and
  * its wake answers only to the monthly cap and the daily turn fuse. Everything that matches no rule is background class:
- * GitHub activity, observations, timer reviews, worker and cost signals. A wake only background events start also answers to
+ * GitHub activity, observations, worker and cost signals. A wake only background events start also answers to
  * the daily allowance in money (`dayBudget`); when it is spent they ride along in the next owner wake or scheduled run.
  * The in-memory queue and the SQL store both read this list, so they cannot drift. Change the owner class here. With the
  * priority screen on (#2229) the brain claims by score first and uses this order as the tie-break; the table also decides

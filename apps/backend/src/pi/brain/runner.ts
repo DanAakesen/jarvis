@@ -44,7 +44,6 @@ const HOUR_MS = 60 * 60_000;
 const RETRY_MS = 5 * 60_000;
 /** How soon a tick screens again when scoring left events unscored and everything scored so far only waits. */
 const RESCREEN_MS = 60_000;
-const timerMaxAgeMs = HOUR_MS;
 const defaultMaxAgeMs = 24 * HOUR_MS;
 const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
@@ -102,9 +101,8 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
 
 type LogFields = Record<string, string | number | boolean>;
 
-/** A background event: not owner class, not a digest change and not a timer review. Wakes it alone starts answer to today's allowance. */
-const isBackground = (event: QueuedEvent) =>
-  !isOwnerEvent(event) && !isDigestChange(event) && event.source !== 'timer';
+/** A background event: not owner class and not a digest change. Wakes it alone starts answer to today's allowance. */
+const isBackground = (event: QueuedEvent) => !isOwnerEvent(event) && !isDigestChange(event);
 
 interface WatchContext {
   sections: readonly string[];
@@ -179,7 +177,7 @@ type RanTick = BrainTick & { readonly outcome: BrainTickOutcome };
 type SweepClaim = { run: { id: string; slot: string | null; trigger: 'scheduled' | 'catchup' | 'manual' }; generation: number };
 
 /**
- * The brain loop on the PI agent: trigger (the 30 s ticker finds events in the queue, a timer review or a due watch),
+ * The brain loop on the PI agent: trigger (the 30 s ticker finds events in the queue or a due watch),
  * context (the agent reads the vault, the session and its signals through tools), decide, act through tools, evaluate, decide
  * whether and how to tell Dan, and log the decision. Everything that must be exact is here and not in the model: the owner's
  * switch, the pause, the budget stop, the spacing and daily count of wakes, event admission, retries and the decision log.
@@ -369,8 +367,7 @@ export function createBrain(options: BrainOptions) {
       else if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
-      } else if ((entry.source === 'timer' ? at : entry.receivedAt).getTime() - entry.occurredAt.getTime() >
-          (entry.source === 'timer' ? timerMaxAgeMs : defaultMaxAgeMs)) {
+      } else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
     }
@@ -670,14 +667,13 @@ export function createBrain(options: BrainOptions) {
     const currentDigestWindow = isQuietHour(current) ? null : digestWindow(current);
     const settled: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const event of claimed) {
-      const maxAge = event.source === 'timer' ? timerMaxAgeMs : defaultMaxAgeMs;
       const contextOnly = contextOnlyReason(event);
       if (contextOnly) settled.push({ id: event.id, outcome: contextOnly });
       else if (event.attempts > MAX_EVENT_ATTEMPTS) settled.push({ id: event.id, outcome: 'gave up after retries' });
       else if (eventSourceSwitches(event).some((source) => !settings.sources[source])) {
         settled.push({ id: event.id, outcome: 'source disabled', reopenable: true });
       }
-      else if ((event.source === 'timer' ? current : event.receivedAt).getTime() - event.occurredAt.getTime() > maxAge) {
+      else if (event.receivedAt.getTime() - event.occurredAt.getTime() > defaultMaxAgeMs) {
         settled.push({ id: event.id, outcome: 'stale', reopenable: true });
       }
       else if (isDigestChange(event) && !currentDigestWindow) heldDigestIds.push(event.id);
@@ -687,12 +683,6 @@ export function createBrain(options: BrainOptions) {
       const retryAt = nextDigestAt(current);
       await queue.retryLater(heldDigestIds, retryAt, 'deferred');
       wake(retryAt);
-    }
-    // A timer review alone is not worth waking at night; the evening or morning one covers it.
-    const timerOnly = survivors.length > 0 && survivors.every((event) => event.source === 'timer');
-    if (timerOnly && isQuietHour(current) && !extraNow) {
-      settled.push(...survivors.map(({ id }) => ({ id, outcome: 'timer review skipped in quiet hours' })));
-      survivors.length = 0;
     }
     const deferredFollowUps = isQuietHour(current) && !extraNow
       ? survivors.filter((event) => event.source === 'followup')
@@ -724,12 +714,10 @@ export function createBrain(options: BrainOptions) {
     const sourceNames = [...new Set(survivors.map(({ source }) => source))];
     const digest = currentDigestWindow && survivors.some(isDigestChange) ? currentDigestWindow : null;
     const digestOnly = digest !== null && survivors.every(isDigestChange) && !extraNow;
-    const activationType = sourceNames.length > 0 && sourceNames.every((source) => source === 'timer')
-      ? 'scheduled' as const
-      : 'event' as const;
+    const activationType = 'event' as const;
     // Only background events woke PI: such a wake also answers to today's allowance. The same events the pre-claim check
-    // looks at: a due timer review in the batch is not background, so it is never held back, and events that only came along
-    // waiting do not count, so a waiting owner event does not lift the allowance (it forces its own wake when it has waited long).
+    // looks at: events that only came along waiting do not count, so a waiting owner event does not lift the allowance (it
+    // forces its own wake when it has waited long).
     const triggering = survivors.filter((event) => wakesNow(screened, event));
     const wokenBy = triggering.length > 0 ? triggering : survivors;
     const backgroundOnly = !extraNow && wokenBy.length > 0 && wokenBy.every(isBackground);
@@ -737,14 +725,14 @@ export function createBrain(options: BrainOptions) {
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const slotKey = activationType === 'event' && !digest && !backgroundOnly ? nextEventSatisfiedSlot(current) : null;
+    const slotKey = !digest && !backgroundOnly ? nextEventSatisfiedSlot(current) : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
       eventCount: survivors.length,
       activationType,
       satisfiedSlot: slotKey,
-      allowQuiet: activationType === 'event' && !digestOnly,
+      allowQuiet: !digestOnly,
       ...(backgroundOnly ? { backgroundOnly } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
@@ -793,7 +781,7 @@ export function createBrain(options: BrainOptions) {
         eventCount: survivors.length,
         activationType,
         satisfiedSlot: slotKey,
-        allowQuiet: activationType === 'event' && !digestOnly,
+        allowQuiet: !digestOnly,
         ...(digest ? { digestWindow: digest } : {}),
       }, settings),
     }, signal);

@@ -39,6 +39,14 @@ describe('shared PI Vault context', () => {
     expect(rendered).not.toContain('Decision log');
     expect(rendered).not.toContain('Deploy watch');
     expect(rendered).not.toContain('Owner-authored nested note');
+
+    // The brain's wake reads p0.md directly, so its copy keeps the maps and leaves the indexed chunks out.
+    searchByPath.mockClear();
+    const brain = await context.read(signal, { priorities: false });
+    expect(searchByPath).not.toHaveBeenCalledWith('p0.md', 4, signal);
+    expect(brain).toContain('Repositories');
+    expect(brain).toContain('p0.md — P0');
+    expect(brain).not.toContain('Prioritize Jarvis and personal context.');
   });
 
   it('excludes credential-shaped indexed content and never performs a Vault write or embedding', async () => {

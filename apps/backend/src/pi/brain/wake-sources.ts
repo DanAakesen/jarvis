@@ -5,6 +5,8 @@ import type { ProactiveSource, SourceContext } from '../../proactive/types.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
 
 type Vault = Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
+/** The wake carries the start of p0.md; PI reads the rest with vault_read when a connection may be there. */
+const P0_PREVIEW_CHARACTERS = 3_000;
 const taskFollowUpGuidance = 'For an owner commitment related to current changes, check Vault Tasks and point to the matching existing task. Do not copy a task commitment into Inbox or create or edit tasks speculatively.';
 
 export async function readWakeSources(sources: readonly ProactiveSource[], context: SourceContext, vault?: Vault,
@@ -17,7 +19,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
       try {
         const note = await vault.read('p0.md', context.signal);
         if (!note || hasCredentialMarker(note.content)) return '';
-        const preview = note.content.slice(0, 8_000);
+        const preview = note.content.slice(0, P0_PREVIEW_CHARACTERS);
         const stamp = context.now.toISOString();
         const evidence: PiProactiveEvidence = { source: 'notes', ref: 'p0:' + note.sha, identity: 'vault:p0.md',
           label: 'Current Vault priorities', observedAt: stamp, verifiedAt: stamp };
