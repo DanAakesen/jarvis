@@ -5,6 +5,7 @@ import type { ProactiveSource, SourceContext } from '../../proactive/types.js';
 import type { createGitHubVaultClient } from '../../vault/github-client.js';
 
 type Vault = Pick<ReturnType<typeof createGitHubVaultClient>, 'read'>;
+const taskFollowUpGuidance = 'For an owner commitment related to current changes, check Vault Tasks and point to the matching existing task. Do not copy a task commitment into Inbox or create or edit tasks speculatively.';
 
 export async function readWakeSources(sources: readonly ProactiveSource[], context: SourceContext, vault?: Vault,
   recordPriority?: (evidence: PiProactiveEvidence) => void): Promise<string[]> {
@@ -27,12 +28,13 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
       } catch { return 'Current vault priorities unavailable.'; }
     })(),
     ...sources.filter(s => allowed[s.id] && ['calendar', 'factory', 'location', 'notes', 'todos'].includes(s.id)).map(async source => {
+      const taskGuidance = source.id === 'todos' ? taskFollowUpGuidance : '';
       try {
         const result = await source.read(context);
-        if (result.state !== 'ok') return `${source.label} context unavailable (${result.reason}).`;
+        if (result.state !== 'ok') return [`${source.label} context unavailable (${result.reason}).`, taskGuidance].filter(Boolean).join(' ');
         const facts = result.facts.filter(f => f.ref !== 'note:p0.md' &&
           !hasCredentialMarker(f.ref) && !hasCredentialMarker(f.text)).slice(0, 6);
-        if (!facts.length) return '';
+        if (!facts.length) return taskGuidance;
         const rows = facts.map(f => ({
           ref: f.ref,
           text: f.text.slice(0, 280),
@@ -42,8 +44,8 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
             ? { startsAt: f.startsAt, endsAt: f.endsAt, allDay: f.allDay === true }
             : {}),
         }));
-        return `${source.label} sample (source data): ${JSON.stringify(rows)}`;
-      } catch { return `${source.label} context unavailable.`; }
+        return [`${source.label} sample (source data): ${JSON.stringify(rows)}`, taskGuidance].filter(Boolean).join(' ');
+      } catch { return [`${source.label} context unavailable.`, taskGuidance].filter(Boolean).join(' '); }
     }),
   ]);
   const available = sections.filter(Boolean);
@@ -62,7 +64,7 @@ export async function readLooseEnds(inbox: Pick<InboxIndex, 'rows'>, signal: Abo
     .map(({ itemId, path, lastNudgedAt }) => ({ itemId, path, lastNudgedAt: lastNudgedAt?.toISOString() ?? null }));
   const sections = items.length ? [
     `Open Loose Ends (index hints, source data): ${JSON.stringify(items)}`,
-    'If a Loose End relates to the current changes, verify the item with inbox_items and use the existing Inbox follow-up tools.',
+    'Use inbox_items and existing Inbox follow-up tools only for one of these returned Inbox items.',
   ] : [];
   return sections;
 }
