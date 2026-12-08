@@ -13,7 +13,7 @@ import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter, quietHoursEnd,
+  isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -310,7 +310,7 @@ export function createBrain(options: BrainOptions) {
     return survivors;
   }
 
-  /** The one policy for the push of a receipt: the owner's brain switch and pause, then quiet hours. The message itself is always stored. */
+  /** The one policy for the push of a receipt: it is sent at once, at any hour, unless the owner's brain is off or paused. The message itself is always stored. */
   async function brainEnabled(signal: AbortSignal): Promise<boolean> {
     const [state, settings] = await Promise.all([
       options.piStore.readBrainSwitch(options.owner, signal),
@@ -318,11 +318,9 @@ export function createBrain(options: BrainOptions) {
     ]);
     return state.enabled && !settings.paused;
   }
-  const quietAwareDelivery = (at: Date): ReceiptDelivery => isQuietHour(at) ? { push: true, notBefore: quietHoursEnd(at) } : { push: true };
   async function receiptDelivery(): Promise<ReceiptDelivery | undefined> {
     try {
-      const at = now();
-      return await brainEnabled(AbortSignal.timeout(diagnosticReadMs)) ? quietAwareDelivery(at) : { push: false };
+      return { push: await brainEnabled(AbortSignal.timeout(diagnosticReadMs)) };
     } catch { return undefined; }
   }
   const receiptMessage = (group: ActionReceiptMessage, delivery: ReceiptDelivery): BrainCommsSend => ({
@@ -400,7 +398,7 @@ export function createBrain(options: BrainOptions) {
       return;
     }
     // Nothing is stored to recover from, so the message is stored now; a failed policy read must not drop it.
-    const delivery = await receiptDelivery() ?? quietAwareDelivery(now());
+    const delivery = await receiptDelivery() ?? { push: true };
     for (const group of actionReceiptMessages(actions)) {
       let lastError: unknown;
       let stored = false;

@@ -1,4 +1,4 @@
-import { insertDeferredReplyNotificationDeliveries, insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
+import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
 import sql from 'mssql';
@@ -510,8 +510,6 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             delivery.ownerObjectId.toLowerCase() !== input.ownerObjectId.toLowerCase() ||
             delivery.notificationTitle !== undefined &&
               (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
-            delivery.notBefore !== undefined &&
-              (!(delivery.notBefore instanceof Date) || Number.isNaN(delivery.notBefore.getTime())) ||
             delivery.turnMessageId !== undefined &&
               (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
                 BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n))) {
@@ -743,8 +741,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
               replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
-          if (delivery.notBefore) activeRequest.input('notBefore', sql.DateTime2, delivery.notBefore);
-          await activeRequest.query(delivery.notBefore ? insertDeferredReplyNotificationDeliveries : insertReplyNotificationDeliveries);
+          await activeRequest.query(insertReplyNotificationDeliveries);
         }
         await coverActionReceipts(message.id);
         input.signal?.throwIfAborted();

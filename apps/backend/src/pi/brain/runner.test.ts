@@ -245,17 +245,17 @@ describe('autonomous durable action receipts', () => {
     expect(paused.conversations.addMessageInputs).toHaveLength(0);
   });
 
-  it('holds the push of a recovered receipt until quiet hours end, and still stores the chat message at once', async () => {
+  it('pushes a recovered receipt at once at night, and stores the chat message', async () => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T22:00:00Z'));
     await receipts.record(receiptFor(30, 29, { confirmation: 'I renamed the meeting "Weekly sync".' }));
-    // 00:30 in Copenhagen: quiet hours until 07:00 local, which is 06:00 UTC in November.
+    // 00:30 in Copenhagen: inside the quiet hours of other proactive pushes, which do not apply to a receipt.
     const t = setup({ receipts, start: '2026-11-16T23:30:00Z' });
     await t.ready;
     await t.brain.start();
     expect(sentToDan(t)).toHaveLength(1);
-    expect(t.pushes).toHaveLength(0);
+    expect(t.pushes).toHaveLength(1);
     expect(t.conversations.addMessageInputs).toHaveLength(1);
-    expect(t.conversations.addMessageInputs[0]?.replyNotification?.notBefore).toEqual(new Date('2026-11-17T06:00:00Z'));
+    expect(t.conversations.addMessageInputs[0]?.replyNotification).not.toHaveProperty('notBefore');
     expect(receipts.pending()).toEqual([]);
   });
 

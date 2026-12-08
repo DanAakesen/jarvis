@@ -89,14 +89,14 @@ export interface BrainCommsSend {
   readonly actionClaimToken?: string;
   /** A durable-action receipt is mandatory and idempotent per wake, so it is not blocked by the digest quota or counted in it. */
   readonly actionReceipt?: boolean;
-  /** The message is always stored. `push: false` sends no push; `notBefore` holds the push until then (quiet hours). */
-  readonly delivery?: { readonly push: boolean; readonly notBefore?: Date };
+  /** The message is always stored. `push: false` sends no push; otherwise the push is queued at once, at any hour. */
+  readonly delivery?: { readonly push: boolean };
 }
 
 /**
  * The brain's voice: a chat message from Jarvis, stored in the owner's conversation and, by default, pushed. There are no tiers and no
  * second channel: what the brain decides to say is a chat message. The message is always stored; the push follows the delivery
- * policy of the caller (`delivery`): none when the brain is switched off, held until quiet hours end, or immediate. A message that
+ * policy of the caller (`delivery`): none when the brain is switched off, otherwise immediate. A message that
  * cannot be stored is not pushed, and a failure is reported, never swallowed.
  */
 export function createBrainComms(options: BrainCommsOptions) {
@@ -136,7 +136,6 @@ export function createBrainComms(options: BrainCommsOptions) {
     let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
     let newlyStored: boolean;
     const pushAllowed = options.pushEnabled !== false && input.delivery?.push !== false;
-    const notBefore = pushAllowed ? input.delivery?.notBefore : undefined;
     let delivery: 'queued' | 'disabled' | 'existing' = pushAllowed ? 'queued' : 'disabled';
     const baseNotificationEvidence: Readonly<Record<string, unknown>> | undefined =
       input.notificationEvidence ??
@@ -175,7 +174,6 @@ export function createBrainComms(options: BrainCommsOptions) {
             ownerObjectId: options.ownerObjectId,
             ...(notificationTitle === undefined ? {} : { notificationTitle }),
             ...(notificationEvidence === undefined ? {} : { evidence: notificationEvidence }),
-            ...(notBefore === undefined ? {} : { notBefore }),
           },
         } : {}),
         ...(input.actionReceipt ? { actionReceipt: true } : {}),
@@ -203,7 +201,7 @@ export function createBrainComms(options: BrainCommsOptions) {
       run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id,
         ...(eventRefs.length ? { eventRefs } : {}), ...(input.actionIds?.length ? { actionIds: [...input.actionIds] } : {}) });
       options.announce();
-      if (pushAllowed && notBefore === undefined) {
+      if (pushAllowed) {
         options.push({ sessionId: session.id, messageId: message.id, text });
       }
     }

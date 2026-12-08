@@ -1,5 +1,5 @@
-/** `dueAt` is the SQL expression for when the push becomes due; it also anchors the one-hour expiry. */
-const insertDeliveries = (dueAt: string) => `INSERT dbo.reply_notification_deliveries (
+// Use inside the transaction that inserts the message. An absent turn cannot suppress a later update.
+export const insertReplyNotificationDeliveries = `INSERT dbo.reply_notification_deliveries (
   id, owner_object_id, jarvis_session_id, message_id, turn_message_id,
   registration_id, device_reference, notification_id, preview, state, last_result,
   next_attempt_at, expires_at, completed_at, evidence_json
@@ -10,7 +10,7 @@ SELECT NEWID(), @owner, @sessionId, @messageId, @turnMessageId,
   @preview,
   CASE WHEN a.state = N'accepted' THEN N'suppressed' ELSE N'pending' END,
   CASE WHEN a.state = N'accepted' THEN N'approval_delivered' ELSE NULL END,
-  ${dueAt}, DATEADD(hour, 1, ${dueAt}),
+  SYSUTCDATETIME(), DATEADD(hour, 1, SYSUTCDATETIME()),
   CASE WHEN a.state = N'accepted' THEN SYSUTCDATETIME() ELSE NULL END,
   @evidence
 FROM dbo.approval_notification_registrations r
@@ -34,9 +34,3 @@ WHERE r.owner_object_id = @owner AND r.expires_at > SYSUTCDATETIME()
         2
       )
   );`;
-
-// Use inside the transaction that inserts the message. An absent turn cannot suppress a later update.
-export const insertReplyNotificationDeliveries = insertDeliveries('SYSUTCDATETIME()');
-
-/** The same outbox row, held until `@notBefore` (a datetime2 parameter): a push deferred past quiet hours. */
-export const insertDeferredReplyNotificationDeliveries = insertDeliveries('@notBefore');

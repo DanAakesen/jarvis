@@ -158,8 +158,6 @@ export interface ConversationStore {
       readonly turnMessageId?: string;
       readonly notificationTitle?: string;
       readonly evidence?: Readonly<Record<string, unknown>>;
-      /** Hold the push until this time (quiet hours); the Chat message is visible immediately. */
-      readonly notBefore?: Date;
     };
     /**
      * PI action receipts this message tells the owner about, for the run in `runId`. Coverage commits in the same transaction as the
