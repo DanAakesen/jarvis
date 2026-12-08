@@ -18,6 +18,13 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Decision log and plan merge additions from both sides
+
+Every PR adds a decision entry and often a plan line, so each merge to main made the other open PRs conflict in `docs/decisions.md` and `PLAN.md`. `.gitattributes` now gives both the built-in `union` merge driver, as the owner accepted. [#2240](https://github.com/DanAakesen/jarvis/issues/2240).
+
+- **Catch.** Entries can land in a different order than intended, and union never reports a conflict, so a true edit of the same line keeps both versions.
+- **`PRODUCT.md` stays out.** Its changes are mostly in-place edits of requirement lines, where union would keep the old and the new wording side by side instead of conflicting.
+- **Local merges only.** GitHub's server-side merge, squash merge and "Update branch" do not read a repository's `.gitattributes` merge settings, so the setting helps only local `git merge`, rebase and cherry-pick. This comes from GitHub Support's statement and the still unanswered feature request in [community discussion 9288](https://github.com/orgs/community/discussions/9288); it was not re-tested here.
 ### 2026-12-08 · Backend tests: fake time, no real network, few tests
 
 The audit in [#2233](https://github.com/DanAakesen/jarvis/issues/2233) found that the backend test step spent most of its time waiting or building apps, not asserting. [#2241](https://github.com/DanAakesen/jarvis/issues/2241) removes the waiting without deleting a test.
