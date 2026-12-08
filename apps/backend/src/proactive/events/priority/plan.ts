@@ -1,9 +1,12 @@
+import { nextSlotAfter } from '../../time.js';
 import { compareEventsForClaim, isOwnerEvent, type QueuedEvent } from '../types.js';
 import type { PriorityPolicySettings } from './policy.js';
 import { buildScoreInput, effectiveScore, fallbackScore, pastForMinutes, signatureOf } from './scoring.js';
 import { collapsedOutcome, PRIORITY_FLOOR_OUTCOME } from './types.js';
 
 export type PlanPolicy = Omit<PriorityPolicySettings, 'text' | 'historyDays'>;
+
+const MINUTE_MS = 60_000;
 
 export interface QueueClosure {
   readonly id: string;
@@ -23,6 +26,15 @@ export interface QueuePlan {
   readonly collapsed: QueueCollapse[];
   /** Decayed score each event had when the plan was made, for explaining the order. */
   readonly effective: ReadonlyMap<string, number>;
+  /** For every ordered event: whether it wakes PI now or waits to go along with the next full wake or scheduled look. */
+  readonly decisions: ReadonlyMap<string, WakeDecision>;
+}
+
+/** The first look's answer for one event that is still open. */
+export interface WakeDecision {
+  readonly decision: 'wake' | 'wait';
+  /** When a waiting event wakes PI by itself. Absent: it waits for the next full wake or scheduled look, however long. */
+  readonly forcedAt?: Date | undefined;
 }
 
 export interface PlanOptions {
@@ -30,6 +42,8 @@ export interface PlanOptions {
   readonly allowClose?: boolean | undefined;
   /** Events whose score could not be stored. They are ordered by it and never closed or folded because of it. */
   readonly unsaved?: ReadonlySet<string> | undefined;
+  /** False when the policy could not be read: every event wakes PI, as before the first look. */
+  readonly allowWait?: boolean | undefined;
 }
 
 /** Decayed score first. Equal scores, and events with no signals at the fallback base, keep the claim order: owner class, then arrival. */
@@ -40,8 +54,8 @@ function byClaimOrder(effective: ReadonlyMap<string, number>) {
     (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
 }
 
-/** An event may be closed or folded on its score only when a model scored it, the score is stored and it was not already waiting before scoring began. */
-function restsOnStoredModelScore(event: QueuedEvent, unsaved: ReadonlySet<string>): boolean {
+/** An event may be closed, folded or made to wait on its score only when a model scored it, the score is stored and it was not already waiting before scoring began. */
+function restsOnStoredModelScore(event: Pick<QueuedEvent, 'id' | 'priority' | 'priorityProtected'>, unsaved: ReadonlySet<string>): boolean {
   return event.priority?.method === 'model' && !unsaved.has(event.id) && event.priorityProtected !== true;
 }
 
@@ -52,21 +66,36 @@ function awaitsFirstPresentation(event: Pick<QueuedEvent, 'collapsedCount' | 'at
 
 /** Why an event below the floor stays pending instead of being closed. Each is explained to the owner, never silent. */
 export type CloseBlock =
-  | 'no_model_score' | 'protected' | 'awaiting_presentation' | 'recent_past' | 'owner_or_important';
+  | 'no_model_score' | 'protected' | 'awaiting_presentation' | 'recent_past' | 'owner_or_important' | 'awaiting_look';
 
 export type CloseCandidate = Pick<QueuedEvent,
   'id' | 'source' | 'kind' | 'receivedAt' | 'signals' | 'priority' | 'priorityProtected' | 'attempts' | 'collapsedCount'> &
   Partial<Pick<QueuedEvent, 'detail'>>;
 
+/** It concerns the owner directly, belongs to the owner class or its source marked it critical or high. */
+function concernsOwner(event: CloseCandidate): boolean {
+  const important = event.signals?.importance === 'critical' || event.signals?.importance === 'high';
+  return event.signals?.ownerDirect === true || important || isOwnerEvent(event);
+}
+
+/**
+ * Until when an event that waits is safe from losing its place to decay alone: the first scheduled look after it arrived, and
+ * the target's length after that. Its own score below the floor still closes it at once.
+ */
+function lookDeadline(event: CloseCandidate, policy: Pick<PlanPolicy, 'targetMinutes'>): Date {
+  return new Date(nextSlotAfter(event.receivedAt).at.getTime() + policy.targetMinutes * MINUTE_MS);
+}
+
 /**
  * What stops the floor from closing an event whose decayed score is below it, or undefined when nothing does. A score that is
  * missing, came from the fallback or is not stored only orders; a pre-existing row and a summary not yet presented are kept;
- * an event whose subject only just passed is ranked low; and a score never closes one that concerns the owner, belongs to the
- * owner class or that its source marked critical or high: it keeps its place in the order and waits for a turn.
+ * an event whose subject only just passed is ranked low; a score never closes one that concerns the owner, belongs to the
+ * owner class or that its source marked critical or high: it keeps its place in the order and waits for a turn; and an event
+ * whose own score is at or above the floor is not closed by waiting before the first scheduled look after it arrived has had it.
  */
 export function closeBlock(
   event: CloseCandidate,
-  policy: Pick<PlanPolicy, 'floorScore' | 'pastCloseMinutes'>,
+  policy: Pick<PlanPolicy, 'floorScore' | 'pastCloseMinutes' | 'targetMinutes'>,
   now: Date,
   unsaved: ReadonlySet<string> = new Set(),
 ): CloseBlock | undefined {
@@ -75,8 +104,33 @@ export function closeBlock(
   if (awaitsFirstPresentation(event)) return 'awaiting_presentation';
   const subjectAt = event.signals?.subjectAt;
   if (subjectAt && subjectAt.getTime() <= now.getTime() && pastForMinutes(event, now) < policy.pastCloseMinutes) return 'recent_past';
-  const important = event.signals?.importance === 'critical' || event.signals?.importance === 'high';
-  return event.signals?.ownerDirect === true || important || isOwnerEvent(event) ? 'owner_or_important' : undefined;
+  if (concernsOwner(event)) return 'owner_or_important';
+  return event.priority.score >= policy.floorScore && now.getTime() < lookDeadline(event, policy).getTime()
+    ? 'awaiting_look' : undefined;
+}
+
+/**
+ * The first look. An event the model scored at or above `wakeScore` wakes PI now. One scored from the floor up to it waits and
+ * goes along with the next full wake or scheduled look; if it concerns the owner, belongs to the owner class or its source
+ * marked it critical or high, it wakes PI by itself once it has waited `targetMinutes`, or `soonMinutes` before its subject
+ * happens when that is sooner. The stored score decides, not the decayed one, so waiting never turns a wake into a wait. A
+ * score that is missing, came from the fallback, is not stored or belongs to a row that waited before scoring began never
+ * makes an event wait: it wakes PI as before. Waiting never closes an event.
+ */
+export function wakeDecision(
+  event: CloseCandidate,
+  policy: Pick<PlanPolicy, 'wakeScore' | 'targetMinutes' | 'soonMinutes'>,
+  now: Date,
+  unsaved: ReadonlySet<string> = new Set(),
+): WakeDecision {
+  if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore) return { decision: 'wake' };
+  if (!concernsOwner(event)) return { decision: 'wait' };
+  let forcedAt = event.receivedAt.getTime() + policy.targetMinutes * MINUTE_MS;
+  const subjectAt = event.signals?.subjectAt?.getTime();
+  if (subjectAt !== undefined && subjectAt > event.receivedAt.getTime()) {
+    forcedAt = Math.min(forcedAt, subjectAt - policy.soonMinutes * MINUTE_MS);
+  }
+  return { decision: forcedAt <= now.getTime() ? 'wake' : 'wait', forcedAt: new Date(forcedAt) };
 }
 
 function shouldClose(
@@ -91,11 +145,12 @@ function shouldClose(
 
 /**
  * Decides, with no side effects, what the next wake sees: what is closed for scoring below the floor, which bursts of similar
- * low-score events fold into one lead, and the order of what is left. A score that is missing, came from the fallback or is not
+ * low-score events fold into one lead, the order of what is left, and which of those wake PI now or wait for a look. A score that is missing, came from the fallback or is not
  * stored only orders an event: it is never closed or folded on that. Nothing is closed or folded when `allowClose` is false.
  */
 export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, now: Date, options: PlanOptions = {}): QueuePlan {
   const allowClose = options.allowClose ?? true;
+  const allowWait = options.allowWait ?? true;
   const unsaved = options.unsaved ?? new Set<string>();
   const effective = new Map<string, number>();
   const scored = events.map((event): QueuedEvent => {
@@ -145,5 +200,7 @@ export function planQueue(events: readonly QueuedEvent[], policy: PlanPolicy, no
   }
 
   const ordered = survivors.filter(({ id }) => !folded.has(id)).map((event) => leads.get(event.id) ?? event).sort(order);
-  return { ordered, closed, collapsed, effective };
+  const decisions = new Map(ordered.map((event): [string, WakeDecision] =>
+    [event.id, allowWait ? wakeDecision(event, policy, now, unsaved) : { decision: 'wake' }]));
+  return { ordered, closed, collapsed, effective, decisions };
 }

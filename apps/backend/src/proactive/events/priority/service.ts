@@ -4,7 +4,7 @@ import { monthKey } from '../../time.js';
 import type { ProactiveSpendStore } from '../../store.js';
 import type { EventQueueStore } from '../event-queue.js';
 import type { QueuedEvent } from '../types.js';
-import { planQueue, type QueuePlan } from './plan.js';
+import { planQueue, type QueuePlan, type WakeDecision } from './plan.js';
 import { defaultPriorityPolicySettings, type PriorityPolicy, type PriorityPolicyStore } from './policy.js';
 import { buildScoreInput, clampScore, fallbackScore, signatureOf, type FallbackWeights } from './scoring.js';
 import {
@@ -58,8 +58,18 @@ export interface ScreenInput {
 }
 
 export interface ScreenResult {
-  /** What deserves a turn, best first. */
+  /**
+   * What a wake would take, best first, up to the limit. Events that wake PI now are taken before events that only wait, so a
+   * long list of waiting events cannot push one that should wake PI out of the batch; the order among those taken is kept.
+   */
   readonly ordered: QueuedEvent[];
+  /** The first look's answer for each event in `ordered`. An event missing here wakes PI, as before the first look. */
+  readonly decisions: ReadonlyMap<string, WakeDecision>;
+  /** How many screened events wake PI now and how many wait for the next full wake or scheduled look, before the limit. */
+  readonly wake: number;
+  readonly wait: number;
+  /** The earliest moment a waiting event wakes PI by itself, or null when none has such a deadline. */
+  readonly nextForcedAt: Date | null;
   readonly closed: number;
   readonly collapsed: number;
   /** Closures and folds that were held back because they could not be made safely (no turn available, policy unreadable). */
@@ -271,7 +281,10 @@ export function createPriorityService(options: PriorityServiceOptions) {
       const policy = stored ?? { ...defaultPriorityPolicySettings(), version: 0, updatedAt: now };
       const window = await queue.peekWindow(now, SCREEN_WINDOW, policy);
       if (window.length === 0) {
-        return { ordered: [], closed: 0, collapsed: 0, held: 0, deferred: 0, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version };
+        return {
+          ordered: [], decisions: new Map(), wake: 0, wait: 0, nextForcedAt: null,
+          closed: 0, collapsed: 0, held: 0, deferred: 0, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
+        };
       }
       const scored = stored
         ? await withScores(window, policy, input)
@@ -280,14 +293,16 @@ export function createPriorityService(options: PriorityServiceOptions) {
       // Events the per-tick bound left unscored wait for the next screening: they are not claimed unscored by accident.
       const plannable = stored ? scored.events.filter((event) => event.priority) : scored.events;
       const deferred = window.length - plannable.length;
-      let plan: QueuePlan = planQueue(plannable, policy, now, { allowClose: stored !== undefined, unsaved: scored.unsaved });
+      // Without a readable policy nothing waits either: every event wakes PI as before.
+      const allowWait = stored !== undefined;
+      let plan: QueuePlan = planQueue(plannable, policy, now, { allowClose: stored !== undefined, allowWait, unsaved: scored.unsaved });
       let held = 0;
       if (stored && plan.closed.length + plan.collapsed.length > 0) {
         let available: boolean;
         try { available = await input.turnsAvailable(); } catch { available = false; }
         if (!available) {
           held = plan.closed.length + plan.collapsed.length;
-          plan = planQueue(plannable, policy, now, { allowClose: false, unsaved: scored.unsaved });
+          plan = planQueue(plannable, policy, now, { allowClose: false, allowWait, unsaved: scored.unsaved });
         }
       }
       const settlements = [
@@ -305,15 +320,22 @@ export function createPriorityService(options: PriorityServiceOptions) {
           collapsed = 0;
         }
       }
+      const waits = plan.ordered.filter(({ id }) => plan.decisions.get(id)?.decision === 'wait');
+      const wake = plan.ordered.length - waits.length;
+      const forced = waits.flatMap(({ id }) => plan.decisions.get(id)?.forcedAt?.getTime() ?? []);
       // Quiet when nothing changed, so a waiting backlog does not log on every tick.
       if (closed + collapsed + held + scored.model + scored.fallback + deferred > 0) {
         log('info', {
           event: 'pi.priority', policyVersion: policy.version, waiting: window.length, closed, collapsed, held,
-          model: scored.model, fallback: scored.fallback, deferred,
+          model: scored.model, fallback: scored.fallback, deferred, wake, wait: waits.length,
         });
       }
+      const taken = new Set([...plan.ordered.filter(({ id }) => plan.decisions.get(id)?.decision !== 'wait'), ...waits]
+        .slice(0, limit).map(({ id }) => id));
       return {
-        ordered: plan.ordered.slice(0, limit), closed, collapsed, held, deferred,
+        ordered: plan.ordered.filter(({ id }) => taken.has(id)), decisions: plan.decisions, wake, wait: waits.length,
+        nextForcedAt: forced.length > 0 ? new Date(Math.min(...forced)) : null,
+        closed, collapsed, held, deferred,
         scoredByModel: scored.model, scoredByFallback: scored.fallback, policyVersion: policy.version,
       };
     },

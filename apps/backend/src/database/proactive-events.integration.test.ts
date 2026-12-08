@@ -46,6 +46,7 @@ beforeAll(async () => {
   // 0131 adds a spend kind to the ledger from 0055, which this suite does not build. The stub only lets it apply.
   await pool.request().batch('CREATE TABLE dbo.proactive_spend (id uniqueidentifier NOT NULL PRIMARY KEY);');
   await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
+  await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
 });
 it('admits one forecast per owner and local day across independent concurrent claimants', async () => {
   const clients = Array.from({ length: 6 }, () => createDailyWeatherStore(pool, owner));
