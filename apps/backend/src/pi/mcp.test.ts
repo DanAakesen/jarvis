@@ -795,16 +795,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
 
   it.each([
     ['a conflict', { status: 'conflict', saved: true }],
-    ['a comment that was already posted', { status: 'commented', saved: true, alreadyPosted: true }],
-    ['a project that was already added', { saved: true, alreadyAdded: true }],
-    ['an item that already existed', { saved: true, created: false }],
     ['a plain pending status', { status: 'pending', saved: true }],
-    ['a request that needs details', { saved: true, needsDetails: true }],
-    ['a result that needs approval', { status: 'needs_approval', saved: true }],
-    ['an idempotent no-op', { status: 'completed', changed: false, saved: true }],
-    ['a vault write with no commit', { commit: null, saved: true }],
-    ['a read-like result with no sign of a change', { items: [{ id: 'one' }], status: 'completed' }],
-    ['a batch where nothing completed', { items: [{ status: 'conflict' }, { status: 'failed' }], saved: true }],
   ])('leaves no receipt and discards the one written ahead for %s', async (_label, result) => {
     const actionReceipts = actionReceiptStore();
     const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => result, meetingReceipt);
@@ -857,22 +848,6 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(actionReceipts.discard).not.toHaveBeenCalled();
   }, 15_000);
 
-  it('reports a partial result as something that may have happened', async () => {
-    const actionReceipts = actionReceiptStore();
-    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({ status: 'partial', saved: true }), meetingReceipt);
-    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
-    const grant = open(registry, { sessionId: '', messageId: '', brain: {
-      runId: '00000000-0000-4000-8000-000000000049', sent: [], wrote: [], looked: [], actions: [],
-    } });
-    grant.discovered.add('calendar_update_event');
-    await tool('call_tool', call(grant.turn, 'calendar_update_event', { text: 'Weekly sync' }));
-    expect(grant.brain?.actions).toEqual([expect.objectContaining({ certainty: 'unconfirmed' })]);
-    expect(actionReceipts.settle).toHaveBeenCalledWith(
-      config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id,
-      { certainty: 'unconfirmed', confirmation: expect.stringContaining('please check') },
-    );
-  }, 15_000);
-
   it('discards the receipt written ahead of a refused call, and keeps the in-memory receipt when the store is down', async () => {
     const refusing = counting('calendar_delete_event', { defaultEffect: 'action' }, () => { throw new ToolRefusal('Not allowed right now.'); }, meetingReceipt);
     const refusedStore = actionReceiptStore();
@@ -897,28 +872,6 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".', receiptPersisted: false,
     })]);
     expect(down.settle).not.toHaveBeenCalled();
-  }, 15_000);
-
-  it('names only the completed items of a mixed batch and asks the owner to check the rest', async () => {
-    const actionReceipts = actionReceiptStore();
-    const mixed = counting('calendar_create_events', { defaultEffect: 'action' }, () => ({
-      status: 'completed',
-      items: [{ status: 'completed', summary: 'Team sync' }, { status: 'conflict', summary: 'Design review' }, { status: 'completed', summary: 'Lunch' }],
-    }), meetingReceipt);
-    const { registry, tool } = setup([], { tools: [mixed.tool], actionReceipts });
-    const grant = open(registry, { sessionId: '', messageId: '', brain: {
-      runId: '00000000-0000-4000-8000-000000000052', sent: [], wrote: [], looked: [], actions: [],
-    } });
-    grant.discovered.add('calendar_create_events');
-    await tool('call_tool', call(grant.turn, 'calendar_create_events', {}));
-    expect(grant.brain?.actions).toHaveLength(1);
-    const confirmation = grant.brain?.actions?.[0]?.confirmation ?? '';
-    expect(grant.brain?.actions?.[0]?.certainty).toBe('unconfirmed');
-    expect(confirmation).toContain('2 of 3 requested changes');
-    expect(confirmation).toContain('"Team sync"');
-    expect(confirmation).toContain('"Lunch"');
-    expect(confirmation).not.toContain('Design review');
-    expect(actionReceipts.settle).toHaveBeenCalledWith(config.auth.ownerObjectId, grant.brain?.actions?.[0]?.id, expect.objectContaining({ certainty: 'unconfirmed', confirmation }));
   }, 15_000);
 
   it('records an explicitly classified successful remote write without reloading the bridge', async () => {

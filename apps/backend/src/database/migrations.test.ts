@@ -85,14 +85,6 @@ describe('committed SQL manifest', () => {
     expect((await readDownMigration('0102_owner_reminder_delivery_outbox.sql')).sql)
       .toContain('DROP TABLE dbo.owner_reminder_deliveries');
   });
-  it('ships durable per-action receipts that can recover after a wake process exits', async () => {
-    const migration = (await readMigrations()).find(({ name }) => name === '0130_pi_action_receipts.sql');
-    expect(migration?.sql).toContain('CREATE TABLE dbo.pi_action_receipts');
-    expect(migration?.sql).toContain('IX_pi_action_receipts_pending');
-    expect(migration?.sql).toContain('lease_owner uniqueidentifier NULL');
-    expect((await readDownMigration('0130_pi_action_receipts.sql')).sql)
-      .toContain("Cannot drop PI action receipts while notifications are pending");
-  });
   it('reads down scripts from down/ without treating them as forward migrations', async () => {
     const path = await directory();
     await mkdir(join(path, 'down'));

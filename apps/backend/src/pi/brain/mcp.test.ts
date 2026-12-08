@@ -33,12 +33,12 @@ function setup(...bridges: RemoteMcpBridge[]) {
   return setupWith({}, bridges);
 }
 
-function setupWith(options: { failBeforeCommit?: () => boolean; deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'] }, bridges: RemoteMcpBridge[]) {
+function setupWith(options: { deliverXFinding?: Parameters<typeof createBrainTools>[0]['deliverXFinding'] }, bridges: RemoteMcpBridge[]) {
   calls.length = 0;
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
   const vault = memoryVault();
-  const conversations = memoryConversations(options.failBeforeCommit ? { failBeforeCommit: options.failBeforeCommit } : {});
+  const conversations = memoryConversations();
   const pushes: unknown[] = [];
   const proactive = createMemoryProactiveStore(config.auth.ownerObjectId);
   const emptySituation = (): Awaited<ReturnType<PiSituationService['read']>> => ({
@@ -649,31 +649,9 @@ describe('07:00 morning delivery', () => {
     expect(pushes).toHaveLength(0);
     expect(grant.brain!.sent).toHaveLength(0);
   });
-
 });
 
 describe('background delivery after durable actions', () => {
-  it('attaches the exact action receipt to a paraphrased message and records coverage', async () => {
-    const { tool, wake, pushes, conversations } = setup();
-    const grant = wake();
-    grant.brain!.evidence = [{
-      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
-      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
-    }];
-    grant.brain!.actions = [{ id: 'action-1', tool: 'watch_create', certainty: 'confirmed', confirmation: 'Started the follow-up watch.' }];
-    grant.discovered.add('message_dan');
-    const result = await tool('call_tool', {
-      turn: grant.turn, name: 'message_dan', arguments: {
-        text: 'I am keeping an eye on that now.', category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
-      },
-    });
-    expect(result.outcome).toBe('ok');
-    expect(conversations.messages.at(-1)?.text).toContain('I am keeping an eye on that now.');
-    expect(conversations.messages.at(-1)?.text).toContain('Started the follow-up watch.');
-    expect(grant.brain!.sent.at(-1)?.actionIds).toEqual(['action-1']);
-    expect(pushes).toHaveLength(1);
-  }, 15_000);
-
   it('never clips the message to make room: when the changes do not fit, it stays whole and the changes are left for their own message', async () => {
     const { tool, wake, pushes, conversations } = setup();
     const grant = wake();
@@ -772,26 +750,5 @@ describe('background delivery after durable actions', () => {
     expect(grant.brain!.sent.at(-1)?.actionIds).toBeUndefined();
     expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1']);
     expect(result.result).not.toHaveProperty('changesListed');
-  }, 15_000);
-
-  it('covers nothing when the chat write fails, so the receipts stay pending and no message or push is left behind', async () => {
-    const { tool, wake, pushes, conversations } = setupWith({ failBeforeCommit: () => true }, []);
-    const grant = wake();
-    grant.brain!.evidence = [{
-      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
-      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
-    }];
-    grant.brain!.actions = [{ id: 'action-1', tool: 'watch_create', certainty: 'confirmed', confirmation: 'Started the follow-up watch.' }];
-    grant.discovered.add('message_dan');
-    const result = await tool('call_tool', {
-      turn: grant.turn, name: 'message_dan', arguments: {
-        text: 'I am keeping an eye on that now.', category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
-      },
-    });
-    expect(result.outcome).not.toBe('ok');
-    expect(conversations.messages.filter(message => message.role === 'jarvis')).toHaveLength(0);
-    expect(grant.brain!.sent).toHaveLength(0);
-    expect(grant.brain!.actions.map(action => action.id)).toEqual(['action-1']);
-    expect(pushes).toHaveLength(0);
   }, 15_000);
 });

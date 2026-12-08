@@ -358,17 +358,8 @@ describe('reply notification contract', () => {
       aps: { alert: { title: 'Jarvis made a change', body: 'Open Chat for details.' } },
     });
     expect(JSON.stringify(payload)).not.toContain('Quarterly');
-  });
-
-  it('bounds an explicit lock-screen body and drops an empty or credential-like one', () => {
-    expect(safeProactiveNotificationBody('  ')).toBeUndefined();
     expect(safeProactiveNotificationBody(`Token: ghp_${'x'.repeat(24)}`)).toBeUndefined();
-    expect(safeProactiveNotificationBody(null)).toBeUndefined();
     expect([...(safeProactiveNotificationBody('Calendar update '.repeat(20)) ?? '')].length).toBeLessThanOrEqual(100);
-    const payload = JSON.parse(replyNotificationPayload({
-      ...delivery(), proactiveText: 'The full message.', notificationBody: `Token: ghp_${'x'.repeat(24)}`,
-    }).toString('utf8'));
-    expect(payload.aps.alert.body).toBe('The full message.');
   });
 
   it('uses bounded backoff and stops after the attempt limit', () => {

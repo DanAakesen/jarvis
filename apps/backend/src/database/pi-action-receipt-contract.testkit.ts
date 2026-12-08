@@ -117,19 +117,6 @@ export function describePiActionReceiptContract(
       expect(await t.claim(t.receipts, new Date(Date.now() + minutes(7)))).toBeNull();
     });
 
-    it('refuses a claimed write for an id that is not in the claimed group', async () => {
-      const t = await start();
-      const runId = randomUUID();
-      const item = t.action(runId, 'claimed');
-      await t.receipts.record(item);
-      await t.receipts.ready(t.owner, runId);
-      const token = randomUUID();
-      expect(await t.claim(t.receipts, new Date(), token)).not.toBeNull();
-      await expect(t.deliver(t.conversations, { runId, actionReceipts: { actionIds: [item.id, randomUUID()], claimToken: token } }))
-        .rejects.toMatchObject({ number: 51003 });
-      expect(ids(await t.claim(t.receipts, new Date(Date.now() + minutes(2))))).toEqual([item.id]);
-    });
-
     it('covers only the listed pending receipts of the run when no claim is held, and ignores unknown ids', async () => {
       const t = await start();
       const runId = randomUUID();

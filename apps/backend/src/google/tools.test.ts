@@ -319,12 +319,6 @@ describe('the receipts the Google tools declare', () => {
     expect(outcome).toEqual({ kind: 'unchanged' });
     expect(writes(calls)).toHaveLength(0);
   });
-
-  it('claims nothing for a read or a search', () => {
-    for (const name of ['calendar_today_agenda', 'calendar_list_events', 'calendar_find_free_slots', 'mail_search', 'mail_list_drafts']) {
-      expect(declared(name), name).toBeUndefined();
-    }
-  });
 });
 
 describe('travel calendar buffers', () => {

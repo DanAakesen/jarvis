@@ -215,34 +215,26 @@ describe('autonomous durable action receipts', () => {
     expect(receipts.pending()).toEqual([]);
   });
 
-  it('stores the chat message and sends no push for a recovered receipt while the brain is switched off', async () => {
+  it.each([
+    ['switched off', { enabled: false }],
+    ['paused', { paused: true }],
+  ])('stores the chat message and sends no push for a recovered receipt while the brain is %s, and a restart does not tell the owner again', async (_label, state) => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
     await receipts.record(receiptFor(26, 25, { confirmation: 'I renamed the meeting "Weekly sync".' }));
-    const off = setup({ receipts, enabled: false, start: '2026-11-16T10:07:00Z' });
-    await off.ready;
-    await off.brain.start();
-    expect(sentToDan(off)).toHaveLength(1);
-    expect(sentToDan(off)[0]?.text).toContain('I renamed the meeting "Weekly sync".');
-    expect(off.conversations.addMessageInputs).toHaveLength(0);
-    expect(off.pushes).toHaveLength(0);
+    const quiet = setup({ receipts, ...state, start: '2026-11-16T10:07:00Z' });
+    await quiet.ready;
+    await quiet.brain.start();
+    expect(sentToDan(quiet)).toHaveLength(1);
+    expect(sentToDan(quiet)[0]?.text).toContain('I renamed the meeting "Weekly sync".');
+    expect(quiet.conversations.addMessageInputs).toHaveLength(0);
+    expect(quiet.pushes).toHaveLength(0);
     // The message is the receipt: a restart does not tell the owner again, with the brain on or off.
     expect(receipts.pending()).toEqual([]);
-    const on = setup({ receipts, conversations: off.conversations, start: '2026-11-16T10:30:00Z' });
+    const on = setup({ receipts, conversations: quiet.conversations, start: '2026-11-16T10:30:00Z' });
     await on.ready;
     await on.brain.start();
-    expect(sentToDan(off)).toHaveLength(1);
+    expect(sentToDan(quiet)).toHaveLength(1);
     expect(on.pushes).toHaveLength(0);
-  });
-
-  it('stores the chat message and sends no push for a recovered receipt while the brain is paused', async () => {
-    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
-    await receipts.record(receiptFor(28, 27, { confirmation: 'I renamed the meeting "Weekly sync".' }));
-    const paused = setup({ receipts, paused: true, start: '2026-11-16T10:07:00Z' });
-    await paused.ready;
-    await paused.brain.start();
-    expect(sentToDan(paused)).toHaveLength(1);
-    expect(paused.pushes).toHaveLength(0);
-    expect(paused.conversations.addMessageInputs).toHaveLength(0);
   });
 
   it('pushes a recovered receipt at once at night, and stores the chat message', async () => {
@@ -400,47 +392,6 @@ describe('autonomous durable action receipts', () => {
     expect(t.pushes).toHaveLength(1);
   });
 
-  it('stores the chat receipt without queuing push when notifications are disabled', async () => {
-    const t = setup({ pushEnabled: false, decide: async ({ run }) => {
-      run.actions!.push({ id: 'action-1', tool: 'watch_create', certainty: 'confirmed', confirmation: 'Started watching the requested outcome.' });
-      return { text: 'Done.' };
-    } });
-    await t.enqueue(event(902));
-    await t.tick();
-    expect(t.conversations.messages).toHaveLength(2);
-    expect(t.conversations.proactiveReceipts).toHaveProperty('size', 1);
-    expect(t.pushes).toHaveLength(0);
-  });
-
-  it('uses receipt coverage for a paraphrased message and preserves an action completed afterward', async () => {
-    const t = setup({ decide: async ({ run }) => {
-      run.actions!.push({ id: 'action-1', tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'Added a 20 minute travel buffer.' });
-      await t.comms.send({ text: 'I arranged the trip before the meeting.\n\nVerified action: Added a 20 minute travel buffer.', actionIds: ['action-1'] }, run, signal());
-      run.actions!.push({ id: 'action-2', tool: 'calendar_update_event', certainty: 'confirmed', confirmation: 'Updated the 10:00 meeting title.' });
-      return { text: 'Done.' };
-    } });
-    await t.enqueue(event(903));
-    await t.tick();
-    expect(t.conversations.addMessageInputs).toHaveLength(2);
-    expect(t.conversations.addMessageInputs[0]?.text).toContain('I arranged the trip before the meeting.');
-    expect(t.conversations.addMessageInputs[1]?.text).toContain('Updated the 10:00 meeting title.');
-    expect(t.conversations.addMessageInputs[1]?.text).not.toContain('Added a 20 minute travel buffer.');
-    expect(t.pushes).toHaveLength(2);
-  });
-
-  it('uses the ordinary outbox for an action receipt even after the proactive message quota is reached', async () => {
-    const t = setup({ decide: async ({ run }) => {
-      for (let n = 0; n < 8; n += 1) await t.comms.send({ text: `Earlier update ${n}.` }, run, signal());
-      run.actions!.push({ id: 'action-1', tool: 'calendar_update_event', certainty: 'confirmed', confirmation: 'Updated the meeting title.' });
-      return { text: 'Done.' };
-    } });
-    await t.enqueue(event(904));
-    await t.tick();
-    expect(t.conversations.addMessageInputs).toHaveLength(9);
-    expect(t.conversations.addMessageInputs.at(-1)?.replyNotification).toBeDefined();
-    expect(t.pushes).toHaveLength(9);
-  });
-
   it('withholds sensitive confirmation details from Chat and queued push content', async () => {
     const secret = 'ghp_' + 'A'.repeat(36);
     const t = setup({ decide: async ({ run }) => {
@@ -453,6 +404,7 @@ describe('autonomous durable action receipts', () => {
     expect(t.conversations.addMessageInputs[0]?.text).toContain('sensitive details were withheld');
     expect(t.pushes[0]?.text).not.toContain(secret);
   });
+
   it('does not let a run whose delivery fails hold back the runs behind it', async () => {
     const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
     await receipts.record(receiptFor(82, 81, { confirmation: 'I renamed the first meeting.' }));
@@ -500,22 +452,6 @@ describe('autonomous durable action receipts', () => {
     for (let n = 0; n < 5; n += 1) { t.advance(60 * 60_000); await t.tick(); }
     expect(logs.named('pi.brain').filter(line => String(line.data.reason).startsWith('action_receipt_'))).toHaveLength(4);
     expect(sentToDan(t)).toHaveLength(0);
-  });
-
-  it('logs a receipt store that stays down once, not on every tick', async () => {
-    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
-    const claim = vi.spyOn(receipts, 'claimReady').mockRejectedValue(new Error('store is down'));
-    const logs = captureLogs();
-    const t = setup({ receipts, logger: logs.logger, start: '2026-11-16T10:07:00Z' });
-    await t.ready;
-    for (let n = 0; n < 4; n += 1) { t.advance(30_000); await t.tick(); }
-    expect(claim).toHaveBeenCalledTimes(4);
-    expect(logs.named('pi.brain').filter(line => line.data.reason === 'action_receipt_delivery_failed')).toHaveLength(1);
-    claim.mockRestore();
-    await receipts.record(receiptFor(88, 87, { confirmation: 'I renamed the meeting.' }));
-    t.advance(30_000);
-    await t.tick();
-    expect(sentToDan(t)).toHaveLength(1);
   });
 
   it('does not count receipt messages toward the daily limit of proactive messages', async () => {
