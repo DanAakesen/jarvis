@@ -771,6 +771,42 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     }));
   }, 15_000);
 
+  it('records no receipt for a result that was returned without changing anything, and only the successes of a mixed batch', async () => {
+    const results: Array<[string, unknown]> = [
+      ['calendar_add_travel_buffer', { status: 'conflict', conflicts: [{ eventId: 'event-1', summary: 'Overlap' }] }],
+      ['calendar_update_event', { status: 'completed', changed: false, detail: 'The current calendar event already has the verified details.' }],
+      ['vault_task_edit', { commit: null }],
+      ['calendar_delete_event', { status: 'needs_approval' }],
+      ['calendar_move_events', { status: 'completed', items: [{ status: 'conflict', summary: 'Design review' }, { status: 'failed', summary: 'Planning' }] }],
+    ];
+    const tools = results.map(([name, result]) => counting(name, { defaultEffect: 'action' }, () => result));
+    const mixed = counting('calendar_create_events', { defaultEffect: 'action' }, () => ({
+      status: 'completed',
+      items: [{ status: 'completed', summary: 'Team sync' }, { status: 'conflict', summary: 'Design review' }, { status: 'completed', summary: 'Lunch' }],
+    }));
+    const actionReceipts = { record: vi.fn(async () => undefined), touch: vi.fn(async () => undefined) };
+    const { registry, tool } = setup([], { tools: [...tools.map(({ tool: probeTool }) => probeTool), mixed.tool], actionReceipts });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000046', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    for (const [name] of results) grant.discovered.add(name);
+    grant.discovered.add('calendar_create_events');
+    for (const [name] of results) expect((await tool('call_tool', call(grant.turn, name, {}))).body?.outcome).toBe('ok');
+    expect(tools.map(({ runs }) => runs.count)).toEqual([1, 1, 1, 1, 1]);
+    expect(grant.brain?.actions).toEqual([]);
+    expect(actionReceipts.record).not.toHaveBeenCalled();
+
+    await tool('call_tool', call(grant.turn, 'calendar_create_events', {}));
+    expect(grant.brain?.actions).toHaveLength(1);
+    const confirmation = grant.brain?.actions?.[0]?.confirmation ?? '';
+    expect(confirmation).toContain('2 of 3 requested changes were completed');
+    expect(confirmation).toContain('"Team sync"');
+    expect(confirmation).toContain('"Lunch"');
+    expect(confirmation).not.toContain('Design review');
+    expect(actionReceipts.record).toHaveBeenCalledTimes(1);
+    expect(actionReceipts.record).toHaveBeenCalledWith(expect.objectContaining({ confirmation }));
+  }, 15_000);
+
   it('records an explicitly classified successful remote write without reloading the bridge', async () => {
     const write = {
       name: 'gh_issue_write', description: 'Update a GitHub issue.',
