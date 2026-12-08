@@ -14,6 +14,8 @@ export interface PiActivationStart {
   readonly sessionId: string;
   readonly messageId: string;
   readonly brain?: PiBrainRun;
+  /** A rehearsed wake: the grant is opened, but the activation is not recorded in the situation store. */
+  readonly rehearsal?: true;
   readonly signal: AbortSignal;
 }
 
@@ -70,6 +72,7 @@ export function createPiActivationService(options: {
           disabledSources: view.disabledSources,
         },
       });
+      if (input.rehearsal) return { grant, situation: view, context: text };
       try {
         await options.situation.markActivation({
           id,

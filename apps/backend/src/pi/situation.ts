@@ -276,7 +276,11 @@ export interface PiSituationService {
   }>;
   attachEvents(queue: EventQueueStore, wake?: (() => void) | undefined): void;
   synchronizeFollowUps(signal: AbortSignal): Promise<{ changed: boolean; pending: boolean }>;
-  lookup(input: { readonly source: SourceId; readonly ref: string }, signal: AbortSignal): Promise<Record<string, unknown>>;
+  /** `recordAuthority: false` (a PI rehearsal only) reads the record without storing its authority receipt. */
+  lookup(
+    input: { readonly source: SourceId; readonly ref: string }, signal: AbortSignal,
+    options?: { readonly recordAuthority?: boolean },
+  ): Promise<Record<string, unknown>>;
 }
 
 const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
@@ -1645,7 +1649,7 @@ export function createPiSituationService(options: {
       await updateMemoryObservations(observations);
       wakeEvents?.();
     },
-    async lookup(input, signal) {
+    async lookup(input, signal, lookupOptions) {
       const policy = await currentPolicy(signal);
       const { settings } = policy;
       if (!settings.sources[input.source]) {
@@ -1685,12 +1689,14 @@ export function createPiSituationService(options: {
       if (hasCredentialMarkerDeep(value)) {
         throw new PiSituationError('redacted', 'That source record contains a credential and is not returned here.');
       }
-      await options.store.recordLookupAuthority(
-        options.owner,
-        authorityRef,
-        policy.revision,
-        signal,
-      );
+      if (lookupOptions?.recordAuthority !== false) {
+        await options.store.recordLookupAuthority(
+          options.owner,
+          authorityRef,
+          policy.revision,
+          signal,
+        );
+      }
       return boundedResult(value);
     },
   };

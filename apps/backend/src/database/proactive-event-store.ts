@@ -282,6 +282,42 @@ async function cancelInTransaction(
   return (rowsAffected[0] ?? 0) > 0;
 }
 
+/** A stored event as it was recorded, whatever happened to it, with what production did with it. */
+export interface RecordedEvent {
+  readonly event: QueuedEvent;
+  readonly processedAt: Date | null;
+  readonly outcome: string | null;
+}
+
+/**
+ * Read-only: the owner's events received in a window, or the named ones, processed or not, oldest first. Only the PI rehearsal
+ * reads this; it never claims, settles or rescores anything.
+ */
+export async function readRecordedEvents(
+  pool: sql.ConnectionPool,
+  ownerObjectId: string,
+  query: { readonly since?: Date; readonly until?: Date; readonly ids?: readonly string[]; readonly limit: number },
+): Promise<RecordedEvent[]> {
+  const { recordset } = await databaseReadRequest(pool)
+    .input('owner', sql.UniqueIdentifier, ownerObjectId.toLowerCase())
+    .input('limit', sql.Int, query.limit)
+    .input('since', sql.DateTime2, query.since ?? null)
+    .input('until', sql.DateTime2, query.until ?? null)
+    .input('ids', sql.NVarChar(sql.MAX), query.ids ? JSON.stringify(query.ids) : null)
+    .query<PriorityEventRow & { processed_at: Date | string | null; outcome: string | null }>(`SELECT TOP (@limit)
+        ${PRIORITY_COLUMN_LIST.join(', ')}, processed_at, outcome
+      FROM dbo.proactive_events
+      WHERE owner_object_id = @owner
+        AND (@since IS NULL OR received_at >= @since) AND (@until IS NULL OR received_at < @until)
+        AND (@ids IS NULL OR id IN (SELECT TRY_CONVERT(uniqueidentifier, value) FROM OPENJSON(@ids)))
+      ORDER BY received_at, id;`);
+  return recordset.map((row) => ({
+    event: mapPriorityRow(row),
+    processedAt: row.processed_at ? date(row.processed_at) : null,
+    outcome: row.outcome,
+  }));
+}
+
 export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectId: string): EventQueueStore {
   const owner = ownerObjectId.toLowerCase();
   const availableClause = `processed_at IS NULL AND (retry_at IS NULL OR retry_at <= @now)

@@ -150,6 +150,8 @@ import { createBrainComms } from './pi/brain/comms.js';
 import { createProactiveMessageFeedbackTool } from './proactive/feedback-tool.js';
 import { createBrainControl } from './pi/brain/control.js';
 import { createBrainTools } from './pi/brain/tools.js';
+import { createRehearsalRunner, holdWhileRehearsing, type BrainContextReaders } from './pi/brain/rehearsal.js';
+import { sqlRehearsalSources, startRehearsalListener } from './pi/brain/rehearsal-server.js';
 import { createDecisionLog } from './pi/brain/decision-log.js';
 import { createWatches } from './pi/watch/store.js';
 import { createWatchTools } from './pi/watch/tools.js';
@@ -2027,6 +2029,47 @@ try {
     app.addHook('onReady', async () => { report.start(); });
     app.addHook('onClose', async () => { await report.stop(); });
   }
+  // The brain's context readers and scorer, shared by the real brain and the PI rehearsal (#2249), so a rehearsed wake reads what a real one would.
+  const brainContext: BrainContextReaders = {
+    readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),
+    takeLiveSourceContext: liveXContext.take,
+    ...(readXWatchlist ? { readXWatchlist } : {}),
+    ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
+    ...(vaultPiContext ? { readIndexedContext: vaultPiContext.read } : {}),
+    ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
+      const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
+      const result = await readFusedRecallContext(memoryStore, '', text, signal);
+      return result.count ? [result.context] : [];
+    } } : {}),
+    readOwnerContext: async () => settingsStore
+      ? buildPiOwnerContext(await readSettings(settingsStore), await awayModeStore?.read() ?? defaultAwayModeState)
+      : '',
+  };
+  const priorityScorer = createFoundryPriorityScorer({
+    modelCatalogue,
+    getCredentialToken: async (scope, signal) => {
+      const token = await credential?.getToken(scope, { abortSignal: signal });
+      if (!token) throw new Error('Token unavailable');
+      return token.token;
+    },
+    foundryProjectEndpoint: config.foundryProjectEndpoint,
+  });
+  // The PI rehearsal's loopback door: 127.0.0.1 only, on a port the ingress does not target (see rehearsal-server.ts).
+  let heldBrain: ReturnType<typeof holdWhileRehearsing> | undefined;
+  const rehearsals = config.proactiveEnabled && piGateway?.rehearseBrain && piStore && brainComms && piArea && proactiveStore && database
+    ? createRehearsalRunner({
+      ...sqlRehearsalSources(database.pool, config.auth.ownerObjectId, proactiveStore),
+      owner: config.auth.ownerObjectId, timeZone: config.googleTimeZone ?? 'Europe/Copenhagen',
+      // The live X text is peeked, never taken: taking it would leave the real review of that post without its text.
+      scorer: priorityScorer, context: { ...brainContext, takeLiveSourceContext: liveXContext.peek }, wake: piGateway.rehearseBrain,
+      brainBusy: () => heldBrain?.busy ?? false,
+    })
+    : undefined;
+  if (rehearsals) {
+    let listener: ReturnType<typeof startRehearsalListener> | undefined;
+    app.addHook('onReady', async () => { listener = startRehearsalListener(rehearsals, logger); });
+    app.addHook('onClose', async () => { await listener?.close(); });
+  }
   if (config.proactiveEnabled) registerProactive(app, {
     xSource,
     ...(xStatus ? { xStatus } : {}),
@@ -2066,36 +2109,18 @@ try {
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
-          readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),
-          takeLiveSourceContext: liveXContext.take,
-          ...(readXWatchlist ? { readXWatchlist } : {}),
-          ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: signal => readLooseEnds(inboxIndex, signal) } : {}),
-          ...(vaultPiContext ? { readIndexedContext: vaultPiContext.read } : {}),
-          ...(memoryStore ? { readChangeRecall: async (events, signal) => {
-            const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
-            const result = await readFusedRecallContext(memoryStore, '', text, signal);
-            return result.count ? [result.context] : [];
-          } } : {}),
-          readOwnerContext: async () => settingsStore
-            ? buildPiOwnerContext(await readSettings(settingsStore), await awayModeStore?.read() ?? defaultAwayModeState)
-            : '',
+          ...brainContext,
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
           priority: createPriorityService({
             queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
-            scorer: createFoundryPriorityScorer({
-              modelCatalogue,
-              getCredentialToken: async (scope, signal) => {
-                const token = await credential?.getToken(scope, { abortSignal: signal });
-                if (!token) throw new Error('Token unavailable');
-                return token.token;
-              },
-              foundryProjectEndpoint: config.foundryProjectEndpoint,
-            }),
+            scorer: priorityScorer,
             log: (level, fields) => logger[level](fields, 'pi.priority'),
           }),
         });
-        return brainHandle;
+        // A PI rehearsal holds the real brain back while it runs, so two PI turns never run for the owner at once.
+        heldBrain = holdWhileRehearsing(brainHandle, () => rehearsals?.active ?? false);
+        return heldBrain;
       },
     } : {}),
     ...(alertPushStore ? { pushStore: alertPushStore } : {}),

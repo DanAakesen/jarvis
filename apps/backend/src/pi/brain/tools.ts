@@ -5,7 +5,7 @@ import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from '../turns.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms } from './comms.js';
-import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
+import { proactiveNotificationAlert, safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
   findingCategories,
   sourceIds,
@@ -398,6 +398,12 @@ export function createBrainTools(options: {
         let notificationBody: string | undefined;
         // Receipts are matched by their own identity: every action not yet told is a candidate, whatever the model wrote.
         let coveredActions: typeof pendingActions = [];
+        if (watches.length && brain.rehearsal) {
+          // A rehearsal stops before the watch item is written; the watch's own Inbox or push choice decides the rest.
+          const title = notificationTitle?.trim() || 'X watch update';
+          brain.rehearsal.messages.push({ channel: 'x_watch', text: text.trim(), pushTitle: title, pushBody: null });
+          return { delivery: 'inbox', pushed: false };
+        }
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
@@ -417,6 +423,17 @@ export function createBrainTools(options: {
             // The lock screen keeps the model's own message; what was changed stays in Chat.
             notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
           }
+        }
+        if (brain.rehearsal) {
+          // Everything above ran for real; the message is recorded instead of stored and pushed. The daily limit and the repeat check
+          // live in the store's write, so a rehearsal cannot apply them.
+          const alert = proactiveNotificationAlert({
+            text: body, notificationTitle: deliveryTitle ?? null, notificationBody: notificationBody ?? null,
+            proactiveRunId: deliveryRun.runId, proactiveCategory: category,
+          });
+          brain.rehearsal.messages.push({ channel: 'chat', text: body, pushTitle: alert.title, pushBody: alert.body });
+          brain.sent.push({ title: deliveryTitle ?? null, text: body, messageId: 'rehearsal' });
+          return { sent: true, messageId: 'rehearsal' };
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).

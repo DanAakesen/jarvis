@@ -41,16 +41,34 @@ function insert(request: sql.Request, version: number, policy: Omit<PriorityPoli
 }
 
 
+/** The latest stored version, or undefined when none is stored. Read-only: unlike `current()` it never stores the default. */
+export async function readLatestPriorityPolicy(pool: sql.ConnectionPool, ownerObjectId: string): Promise<PriorityPolicy | undefined> {
+  const { recordset } = await databaseReadRequest(pool)
+    .input('owner', sql.UniqueIdentifier, ownerObjectId.toLowerCase())
+    .query<PolicyRow>(`SELECT TOP (1) ${columns} FROM dbo.proactive_priority_policies
+      WHERE owner_object_id = @owner ORDER BY version DESC;`);
+  return recordset[0] ? fromRow(recordset[0]) : undefined;
+}
+
+/**
+ * The policy as a reader sees it, without any write: a missing policy reads as the built-in default, version 1, which is what the
+ * first `current()` of the real store would store. The PI rehearsal uses it.
+ */
+export function readOnlyPriorityPolicies(
+  pool: sql.ConnectionPool, ownerObjectId: string, now: () => Date = () => new Date(),
+): Pick<PriorityPolicyStore, 'current' | 'at'> {
+  const store = createSqlPriorityPolicyStore(pool, ownerObjectId);
+  return {
+    current: async () => await readLatestPriorityPolicy(pool, ownerObjectId) ?? { ...defaultPriorityPolicySettings(), version: 1, updatedAt: now() },
+    at: async (version) => await store.at(version) ?? (version === 1 && !await readLatestPriorityPolicy(pool, ownerObjectId)
+      ? { ...defaultPriorityPolicySettings(), version: 1, updatedAt: now() } : undefined),
+  };
+}
+
 /** Append-only versions of the owner's priorities policy. The first read stores the built-in default as version 1. */
 export function createSqlPriorityPolicyStore(pool: sql.ConnectionPool, ownerObjectId: string): PriorityPolicyStore {
   const owner = ownerObjectId.toLowerCase();
-  const readLatest = async (): Promise<PriorityPolicy | undefined> => {
-    const { recordset } = await databaseReadRequest(pool)
-      .input('owner', sql.UniqueIdentifier, owner)
-      .query<PolicyRow>(`SELECT TOP (1) ${columns} FROM dbo.proactive_priority_policies
-        WHERE owner_object_id = @owner ORDER BY version DESC;`);
-    return recordset[0] ? fromRow(recordset[0]) : undefined;
-  };
+  const readLatest = () => readLatestPriorityPolicy(pool, owner);
   return {
     async current() {
       const existing = await readLatest();
