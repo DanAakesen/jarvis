@@ -564,6 +564,7 @@ describe('structured log export', () => {
     ['proactive.events_disabled', { reason: 'model_not_configured' }],
     ['proactive.event_model_failed', { reason: 'invalid_json', outputTokens: 120 }],
     ['proactive.event_producer', { reason: 'source_poll_failed', source: 'weather' }],
+    ['proactive.event_producer', { reason: 'source_observe_failed', source: 'todos', stage: 'observe', sqlNumber: 547 }],
     ['proactive.event_source', { reason: 'timeout', source: 'mail' }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
     ['proactive.tibo_stream', { state: 'connected' }],

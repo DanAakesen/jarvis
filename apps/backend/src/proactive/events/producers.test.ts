@@ -311,6 +311,23 @@ describe('mail and calendar change poller', () => {
     expect(sink.enqueue).not.toHaveBeenCalled();
   });
 
+  it('reports a failed situation observation with only the source and numeric SQL code', async () => {
+    const queue = createMemoryEventQueueStore();
+    const sink = { enqueue: vi.fn() };
+    const logger = { warn: vi.fn() };
+    const failure = Object.assign(new Error('private database detail'), { number: 547 });
+    const poller = createSourceChangePoller({
+      sources: [source('calendar', () => [])], sink, queue, now: () => NOW,
+      settings: async () => defaultProactiveSettings(),
+      observe: async () => { throw failure; }, logger,
+    });
+    await poller.poll();
+    expect(logger.warn).toHaveBeenCalledWith({
+      reason: 'source_observe_failed', source: 'calendar', stage: 'observe', sqlNumber: 547,
+    }, 'proactive.event_producer');
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private database detail');
+  });
+
   it('does not read a source that Proactive policy disabled', async () => {
     const queue = createMemoryEventQueueStore();
     const sink = { enqueue: vi.fn() };
