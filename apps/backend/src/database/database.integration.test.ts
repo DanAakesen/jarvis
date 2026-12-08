@@ -699,6 +699,7 @@ describe('real SQL Server migration contract', () => {
       await pool.request().batch(await readFile(new URL(`../../../../db/migrations/${instructionsMigration}`, import.meta.url), 'utf8'));
       await pool.request().batch(digestSchema);
       await pool.request().batch(await readFile(new URL('../../../../db/migrations/0131_pi_event_priority.sql', import.meta.url), 'utf8'));
+      await pool.request().batch(await readFile(new URL('../../../../db/migrations/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
       const signal = new AbortController().signal;
       const store = createPiStore(pool);
       const owner = randomUUID();
@@ -1933,6 +1934,7 @@ describe('real SQL Server migration contract', () => {
           catch (error) { throw new Error(`Database rollback ${name} failed`, { cause: error }); }
         };
         await pool.request().batch('DELETE FROM dbo.pi_situation_ref_authority;');
+        await rollback('0134', await readFile(new URL('../../../../db/migrations/down/0134_pi_event_wake_score.sql', import.meta.url), 'utf8'));
         await rollback('0131', priorityDown);
         await rollback('0120', digestDown);
         await rollback('0105', await readFile(new URL(`../../../../db/migrations/down/${instructionsMigration}`, import.meta.url), 'utf8'));

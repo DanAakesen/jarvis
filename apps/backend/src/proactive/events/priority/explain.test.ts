@@ -24,8 +24,9 @@ describe('explaining a decision', () => {
     expect(entry).toMatchObject({
       id: mail, state: 'waiting', score: 90, effectiveScore: 85, reasons: ['policy_match', 'owner_direct'], policyVersion: 1,
       currentPolicyVersion: 1, method: 'model', waitedMinutes: 150, lateMinutes: 30, source: 'mail', kind: 'message.new',
+      wakeScore: 50, nextStep: 'wake', waitUntil: null,
     });
-    expect(entry!.why).toBe('Scored 90 of 100 because it matches the priorities document; it concerns the owner directly. It is still waiting.');
+    expect(entry!.why).toBe('Scored 90 of 100 because it matches the priorities document; it concerns the owner directly. It is still waiting. It wakes PI as soon as a wake is admitted.');
 
     await policies.update({ targetMinutes: 30 }, 1, NOW);
     expect((await explain({ eventId: mail, limit: 1 }))[0]).toMatchObject({ policyVersion: 1, currentPolicyVersion: 2, lateMinutes: 120 });
@@ -50,7 +51,10 @@ describe('explaining a decision', () => {
     const folded = burstEntries.filter(({ state }) => state === 'collapsed');
     expect(folded).toHaveLength(5);
     expect(folded.every(({ collapsedInto }) => collapsedInto === lead)).toBe(true);
-    expect(burstEntries.find(({ id }) => id === lead)).toMatchObject({ state: 'waiting', collapsedCount: 5, collapsedInto: null });
+    // The summary scored below the wake score, so it waits for a look; at 14:00 in Copenhagen the next one is 18:00.
+    expect(burstEntries.find(({ id }) => id === lead)).toMatchObject({
+      state: 'waiting', collapsedCount: 5, collapsedInto: null, nextStep: 'wait', waitUntil: '2026-06-10T16:00:00.000Z',
+    });
   });
 
   it('says why an event below the floor is still waiting: it concerns the owner, its source marked it important, its subject only just passed, or its score only orders', async () => {

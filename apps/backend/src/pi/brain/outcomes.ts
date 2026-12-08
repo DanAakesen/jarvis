@@ -6,7 +6,7 @@
 /** What one pass of the ticker decided. `idle` and `active_activation` are not here: they never looked at the queue. */
 export const brainTickOutcomes = [
   'off', 'paused', 'no_sources', 'empty', 'spaced', 'paced', 'daily_cap', 'budget_exhausted', 'quiet_hours', 'policy_changed',
-  'filtered', 'watches_unavailable', 'digest_reserved', 'done', 'reflected', 'failed',
+  'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'done', 'reflected', 'failed',
 ] as const;
 export type BrainTickOutcome = (typeof brainTickOutcomes)[number];
 

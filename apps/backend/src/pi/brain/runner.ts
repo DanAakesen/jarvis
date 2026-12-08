@@ -10,7 +10,7 @@ import {
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
-import type { PriorityService } from '../../proactive/events/priority/service.js';
+import type { PriorityService, ScreenResult } from '../../proactive/events/priority/service.js';
 import {
   eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, type QueuedEvent,
 } from '../../proactive/events/types.js';
@@ -43,6 +43,8 @@ export { MIN_WAKE_GAP_MS } from '../activation-slots.js';
 const LEASE_MS = 6 * 60_000;
 const HOUR_MS = 60 * 60_000;
 const RETRY_MS = 5 * 60_000;
+/** How soon a tick screens again when scoring left events unscored and everything scored so far only waits. */
+const RESCREEN_MS = 60_000;
 const timerMaxAgeMs = HOUR_MS;
 const defaultMaxAgeMs = 24 * HOUR_MS;
 const maxPendingLogs = 24;
@@ -220,8 +222,31 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
-  /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies. */
-  async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<{ events: QueuedEvent[]; scored: boolean }> {
+  /**
+   * Nothing woke PI now: every due event only waits (the first look scored it below the wake score). Nothing is claimed or
+   * reserved. Look again at the earliest of: the first waiting event that wakes PI by itself, the next scheduled look (which takes
+   * everything waiting along), a due watch and the next event due strictly later. Events already due are the ones waiting and are
+   * left out, or the brain would wake again at once and spin. When the screening left events unscored (its per-tick bound), it
+   * screens again in a minute so an urgent one among them is not left until the next look; stored scores are not scored again.
+   */
+  async function waitForLook(current: Date, forcedAt: Date | null, extraDue: Date | null, unscored: number): Promise<void> {
+    const notSooner = (at: Date) => new Date(Math.max(at.getTime(), lastWakeAt + MIN_WAKE_GAP_MS));
+    wake(nextSlotAfter(current).at);
+    if (unscored > 0) wake(new Date(current.getTime() + RESCREEN_MS));
+    if (forcedAt) wake(notSooner(forcedAt));
+    if (extraDue) wake(notSooner(extraDue));
+    try {
+      const laterDue = await queue.nextDueAt(undefined, current);
+      if (laterDue) wake(notSooner(laterDue));
+    } catch {
+      wake(new Date(current.getTime() + RETRY_MS));
+    }
+  }
+
+  type Screened = { events: QueuedEvent[]; scored: boolean } & Partial<Pick<ScreenResult, 'decisions' | 'nextForcedAt' | 'deferred'>>;
+  const wakesNow = (screened: Screened, event: QueuedEvent) => screened.decisions?.get(event.id)?.decision !== 'wait';
+  /** The events a wake would take, best first. Without screening, or when it cannot run, the queue's own order applies and every event wakes PI. */
+  async function waiting(current: Date, budgetDkk: number, signal: AbortSignal): Promise<Screened> {
     if (options.priority) {
       // Nothing is closed or folded unless a wake can actually present what is left: the daily turns and the monthly cap both have room.
       const turnsAvailable = async () => {
@@ -229,8 +254,10 @@ export function createBrain(options: BrainOptions) {
         return status.used < status.allowed && budgetDkk > 0 && canRunWithinBudget(budgetDkk, spent, PI_WAKE_PREFLIGHT_DKK);
       };
       try {
-        const { ordered } = await options.priority.screen({ now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable });
-        return { events: ordered, scored: true };
+        const { ordered, decisions, nextForcedAt, deferred } = await options.priority.screen({
+          now: current, limit: MAX_WAKE_EVENTS, budgetDkk, signal, turnsAvailable,
+        });
+        return { events: ordered, scored: true, decisions, nextForcedAt, deferred };
       } catch {
         signal.throwIfAborted();
         log('warn', { reason: 'priority_unavailable' });
@@ -341,12 +368,17 @@ export function createBrain(options: BrainOptions) {
   async function claimSweepDigest(
     at: Date,
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
+    screened: Screened,
   ): Promise<QueuedEvent[]> {
     const digest = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
-    // A scheduled run also takes what waits otherwise, owner events first, so background events never go unseen.
-    const waiting = digest.length < MAX_WAKE_EVENTS
-      ? await queue.claim(at, MAX_WAKE_EVENTS - digest.length, LEASE_MS)
-      : [];
+    // A scheduled run also takes everything else that waits, in the screened order an event wake uses (waiting events
+    // included), so background events never go unseen. Without screening the queue's owner-first order applies.
+    const room = MAX_WAKE_EVENTS - digest.length;
+    const taken = new Set(digest.map(({ id }) => id));
+    const waiting = room <= 0 ? []
+      : screened.scored
+        ? await queue.claimIds(at, screened.events.filter(({ id }) => !taken.has(id)).slice(0, room).map(({ id }) => id), LEASE_MS)
+        : await queue.claim(at, room, LEASE_MS);
     const survivors: QueuedEvent[] = [];
     const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
     for (const entry of [...digest, ...waiting]) {
@@ -588,8 +620,13 @@ export function createBrain(options: BrainOptions) {
     if (settings.paused) return result('paused');
     if (!Object.values(settings.sources).some(Boolean)) return result('no_sources');
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-    const { events: pending, scored } = await waiting(current, budgetLimit, signal);
-    const queueDue = pending.length > 0;
+    const screened = await waiting(current, budgetLimit, signal);
+    const { events: pending, scored } = screened;
+    // The first look: the queue wakes PI only when at least one event should wake it now. Once a wake runs, for that or for a
+    // due watch, it claims the waiting events too, events that wake PI first within the limit.
+    const waking = pending.filter((event) => wakesNow(screened, event));
+    const onlyWaiting = pending.length > 0 && waking.length === 0;
+    const queueDue = waking.length > 0;
     let extraDue: Date | null = null;
     if (options.extras) {
       try { extraDue = await options.extras.nextDueAt(signal); } catch {
@@ -600,7 +637,8 @@ export function createBrain(options: BrainOptions) {
     }
     const extraNow = extraDue !== null && extraDue <= current;
     if (!queueDue && !extraNow) {
-      if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result('empty');
+      if (onlyWaiting) await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
+      if (!reflectionReady || !settings.sources.memory || !options.runReflection) return result(onlyWaiting ? 'waiting' : 'empty');
       const reflection = await options.runReflection({ at: current, settings, slots, signal });
       if (reflection !== 'deferred') reflectionRetryAfter = nextCopenhagenDayStart(current).getTime();
       return result(reflection === 'done' ? 'reflected' : reflection === 'failed' ? 'failed' : 'empty');
@@ -620,7 +658,7 @@ export function createBrain(options: BrainOptions) {
     }
     // Only background events are waiting: they may use their paced share of the day's turns and no more. Until a turn is
     // paced in nothing is claimed or reserved; the events wait for the next owner event or scheduled run to take them along.
-    if (queueDue && !extraNow && pending.every(isPacedBackground) &&
+    if (queueDue && !extraNow && waking.every(isPacedBackground) &&
         slotStatus.used >= pacedBackgroundTurns(slotStatus.allowed, backgroundPace(current))) {
       await waitForPacedTurn(current, slotStatus.allowed, slotStatus.used, extraDue);
       return result('paced');
@@ -638,7 +676,7 @@ export function createBrain(options: BrainOptions) {
     if (budgetNote) await notifyBudget('warn', spent, budgetLimit, signal);
 
     // The screened order is the claim order; an event another reader took in the meantime is simply left out.
-    const claimed = !queueDue ? []
+    const claimed = pending.length === 0 ? []
       : scored ? await queue.claimIds(current, pending.map(({ id }) => id), LEASE_MS)
         : await queue.claim(current, MAX_WAKE_EVENTS, LEASE_MS);
     if (claimed.length === MAX_WAKE_EVENTS) wake(current);
@@ -705,8 +743,11 @@ export function createBrain(options: BrainOptions) {
       ? 'scheduled' as const
       : 'event' as const;
     // Only background events woke PI: pacing keeps such a wake from using the turns owner events and the scheduled runs need.
-    // The same events the pre-claim check paces: a due timer review in the batch is not background, so it is never held back.
-    const backgroundOnly = !extraNow && survivors.length > 0 && survivors.every(isPacedBackground);
+    // The same events the pre-claim check paces: a due timer review in the batch is not background, so it is never held back,
+    // and events that only came along waiting do not count, so a waiting owner event does not lift the pacing.
+    const triggering = survivors.filter((event) => wakesNow(screened, event));
+    const pacedBy = triggering.length > 0 ? triggering : survivors;
+    const backgroundOnly = !extraNow && pacedBy.length > 0 && pacedBy.every(isPacedBackground);
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
@@ -829,8 +870,8 @@ export function createBrain(options: BrainOptions) {
     if (settings.paused) { await finishWithoutWake(claim, 'skipped', 'paused'); return; }
     if (!Object.values(settings.sources).some(Boolean)) { await finishWithoutWake(claim, 'skipped', 'no_sources'); return; }
     const current = now();
-    const pending = claim.run.slot && claim.run.trigger !== 'manual' ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current)) : [];
-    const prepared = await prepareContext(settings, current, pending, signal);
+    const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+    const sweep = Boolean(claim.run.slot) && claim.run.trigger !== 'manual';
     const slot = await slots.status();
     if (claim.run.slot && slot.lastAt && slot.lastActivationType === 'event') {
       const currentSlotAt = localSlotInstant(claim.run.slot);
@@ -848,7 +889,6 @@ export function createBrain(options: BrainOptions) {
       return;
     }
     const spent = await options.proactive.spend.monthTotal(monthKey(current));
-    const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
     if (budgetLimit <= 0 || !canRunWithinBudget(budgetLimit, spent, PI_WAKE_PREFLIGHT_DKK)) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       await finishWithoutWake(claim, 'skipped', 'budget_exhausted');
@@ -857,6 +897,11 @@ export function createBrain(options: BrainOptions) {
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
       ? `The proactive budget is ${Math.round((spent / budgetLimit) * 100)} percent used this month. Be sparing.`
       : undefined;
+    // Only a look that will run pays for screening. A sweep takes the digest changes held for it and then the screened queue, closures and waiting events as in an event wake.
+    const held = sweep ? await queue.peekDue(current, MAX_WAKE_EVENTS, nextDigestAt(current)) : [];
+    const screened: Screened = sweep ? await waiting(current, budgetLimit, signal) : { events: [], scored: false };
+    const pending = [...held, ...screened.events.filter(({ id }) => !held.some((event) => event.id === id))].slice(0, MAX_WAKE_EVENTS);
+    const prepared = await prepareContext(settings, current, pending, signal);
     let extra: WatchContext = {
       sections: [], lines: [], due: [],
     };
@@ -868,7 +913,7 @@ export function createBrain(options: BrainOptions) {
       }
     }
     const morningCheckIn = claim.run.slot?.endsWith('T07:00') === true;
-    const folded = claim.run.slot && claim.run.trigger !== 'manual' ? await claimSweepDigest(current, settings) : [];
+    const folded = sweep ? await claimSweepDigest(current, settings, screened) : [];
     const reservation = await slots.reserve({
       runId: claim.run.id,
       eventCount: folded.length,
@@ -1050,7 +1095,7 @@ export function createBrain(options: BrainOptions) {
       if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
       running = runTick(signal).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
-        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'paced'].includes(tick.outcome)) {
+        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'paced', 'waiting'].includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);
           if (due) wake(new Date(Math.max(due.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
           const extraDue = options.extras ? await options.extras.nextDueAt(signal).catch(() => 'retry' as const) : null;

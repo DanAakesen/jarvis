@@ -367,3 +367,28 @@ describe('policy versions', () => {
     expect((await explain()).get(mail)?.priority).toMatchObject({ policyVersion: 3, method: 'model' });
   });
 });
+
+describe('the first look at screening', () => {
+  const byClass = (scores: Record<string, number>) => createFakeScorer({
+    answer: ({ inputs }) => ({
+      scores: inputs.map((input) => ({ ref: input.ref, score: scores[input.signature.split(':')[0]!] ?? 25, reasons: ['policy_match'] })),
+      usage: { model: 'gpt-6-luna', inputTokens: 1_000, outputTokens: 100 },
+    }),
+  });
+
+  it('says what wakes PI and what waits, takes what wakes PI first within the limit, names the earliest forced wake and logs counts only', async () => {
+    const { queue, screen, logs } = setup({ scorer: byClass({ mail: 25, todos: 30 }) });
+    // A mail that has waited past the target less its margin wakes PI by itself, although waiting todos outrank it.
+    const overdue = await arrive(queue, minutesBefore(100), 'mail', 'message.new', ownerMail);
+    const fresh = await arrive(queue, minutesBefore(10), 'mail', 'message.new', ownerMail);
+    const todo = await arrive(queue, minutesBefore(6), 'todos', 'observation.changed');
+    await arrive(queue, minutesBefore(5), 'todos', 'observation.changed');
+
+    const result = await screen(NOW, 100, 2);
+
+    expect(result).toMatchObject({ wake: 1, wait: 3, nextForcedAt: minutesAfter(80) });
+    expect(result.ordered.map(({ id }) => id)).toEqual([todo, overdue]);
+    expect(result.decisions.get(fresh)).toEqual({ decision: 'wait', forcedAt: minutesAfter(80) });
+    expect(logs.find(({ fields }) => fields.event === 'pi.priority')?.fields).toMatchObject({ wake: 1, wait: 3, closed: 0 });
+  });
+});

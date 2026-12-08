@@ -137,3 +137,60 @@ describe('burst collapsing', () => {
     expect(grown.ordered[0]).toMatchObject({ id: standing.id, collapsedCount: 8 });
   });
 });
+
+describe('the first look', () => {
+  const decisionOf = (plan: ReturnType<typeof planQueue>, id: string) => plan.decisions.get(id)?.decision;
+
+  it('closes below the floor, lets a score from the floor up to the wake score wait for a look, and wakes PI at or above it', () => {
+    const below = scored(9, { receivedAt: minutesBefore(5) });
+    const atFloor = scored(10, { receivedAt: minutesBefore(5) });
+    const middling = scored(49, { receivedAt: minutesBefore(5) });
+    const atWake = scored(50, { receivedAt: minutesBefore(5) });
+    const plan = planQueue([below, atFloor, middling, atWake], policy, NOW);
+    expect(plan.closed).toEqual([{ id: below.id, outcome: 'below priority floor' }]);
+    expect([atFloor, middling, atWake].map(({ id }) => decisionOf(plan, id))).toEqual(['wait', 'wait', 'wake']);
+    // A background event has no deadline of its own: it goes along with the next full wake or scheduled look.
+    expect(plan.decisions.get(middling.id)?.forcedAt).toBeUndefined();
+    expect(decisionOf(planQueue([middling], { ...policy, wakeScore: 0 }, NOW), middling.id)).toBe('wake');
+  });
+
+  it('never closes a waiting event by decay before the first scheduled look after it arrived has had it', () => {
+    // 18:30 in Copenhagen, after the evening look: the next look is 07:00, 12.5 hours later, when decay alone would have closed it.
+    const evening = new Date('2026-06-10T16:30:00Z');
+    const waiting = scored(20, { receivedAt: evening });
+    const beforeLook = new Date('2026-06-11T04:59:00Z');
+    const plan = planQueue([waiting], policy, beforeLook);
+    expect(plan.effective.get(waiting.id)!).toBeLessThan(policy.floorScore);
+    expect(plan.closed).toEqual([]);
+    expect(decisionOf(plan, waiting.id)).toBe('wait');
+    expect(closeBlock(waiting, policy, beforeLook)).toBe('awaiting_look');
+    // Once the look and a target's length after it have passed, what no wake took decays away as before.
+    expect(planQueue([waiting], policy, new Date('2026-06-11T07:01:00Z')).closed).toHaveLength(1);
+  });
+
+  it('wakes PI for a waiting event that concerns the owner 30 minutes before the target, so PI has acted by then, or soon minutes before its subject', () => {
+    const mail = scored(35, { receivedAt: NOW, source: 'mail', kind: 'message.new' });
+    expect(planQueue([mail], policy, minutesAfter(89)).decisions.get(mail.id)).toEqual({ decision: 'wait', forcedAt: minutesAfter(90) });
+    expect(decisionOf(planQueue([mail], policy, minutesAfter(90)), mail.id)).toBe('wake');
+
+    const meeting = scored(35, { receivedAt: NOW, signals: { ownerDirect: true, subjectAt: minutesAfter(150) } });
+    expect(planQueue([meeting], policy, NOW).decisions.get(meeting.id)).toEqual({ decision: 'wait', forcedAt: minutesAfter(30) });
+    const imminent = scored(35, { receivedAt: NOW, signals: { importance: 'high', subjectAt: minutesAfter(60) } });
+    expect(decisionOf(planQueue([imminent], policy, NOW), imminent.id)).toBe('wake');
+  });
+
+  it('never lets a fallback, an unsaved score or a row that waited before scoring make an event wait, nor anything without a readable policy', () => {
+    const fallback = queuedEvent({
+      receivedAt: minutesBefore(5),
+      priority: { score: 20, reasons: ['scorer_unavailable'], policyVersion: 1, method: 'fallback', scoredAt: NOW },
+    });
+    const unscored = queuedEvent({ receivedAt: minutesBefore(5) });
+    const unsaved = scored(20, { receivedAt: minutesBefore(5) });
+    const protectedRow = scored(20, { receivedAt: minutesBefore(5), priorityProtected: true });
+    const plain = scored(20, { receivedAt: minutesBefore(5) });
+    const plan = planQueue([fallback, unscored, unsaved, protectedRow, plain], policy, NOW, { unsaved: new Set([unsaved.id]) });
+    expect([fallback, unscored, unsaved, protectedRow, plain].map(({ id }) => decisionOf(plan, id)))
+      .toEqual(['wake', 'wake', 'wake', 'wake', 'wait']);
+    expect(decisionOf(planQueue([plain], policy, NOW, { allowWait: false }), plain.id)).toBe('wake');
+  });
+});

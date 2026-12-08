@@ -21,6 +21,11 @@ export const priorityNumericFields = {
   halfLifeMinutes: { column: 'half_life_minutes', min: 15, max: 10_080, default: 360 },
   /** Events whose score is below this are closed without a turn, when a stored model score allows it. */
   floorScore: { column: 'floor_score', min: 0, max: 90, default: 10 },
+  /**
+   * Events scored by the model from the floor up to this wait to go along with the next full wake or scheduled look; at or
+   * above it they wake PI now. 0 makes every event wake PI; the decay guard and screened scheduled looks stay.
+   */
+  wakeScore: { column: 'wake_score', min: 0, max: 100, default: 50 },
   /** Minutes an event may wait before it starts to lose score, and the line after which a claim counts as late. */
   targetMinutes: { column: 'target_minutes', min: 15, max: 1_440, default: 120 },
   /** Events of one class and group below the ceiling collapse into one summary once this many are waiting. */

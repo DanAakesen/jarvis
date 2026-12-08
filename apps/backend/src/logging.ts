@@ -618,7 +618,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
     if (typeof input.classes === 'string' && input.classes.length <= 120 &&
         input.classes.split(',').every((value) => proactiveAlertClasses.has(value))) fields.classes = input.classes;
     for (const key of ['count', 'events', 'outreach', 'dropped', 'outputTokens',
-      'policyVersion', 'waiting', 'closed', 'collapsed', 'held', 'model', 'fallback', 'deferred']) {
+      'policyVersion', 'waiting', 'closed', 'collapsed', 'held', 'model', 'fallback', 'deferred', 'wake', 'wait']) {
       const value = input[key];
       if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 100_000_000) fields[key] = value;
     }

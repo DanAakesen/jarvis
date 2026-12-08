@@ -1403,6 +1403,88 @@ describe('priority screening before a wake', () => {
     expect(waiting.find(({ source }) => source === 'github')?.priority?.score).toBe(3);
   });
 
+  describe('the first look', () => {
+    const news = (n: number, at: Date): ProactiveEventInput => ({
+      source: 'news', kind: 'item.new', dedupeKey: `news:${n}`, summary: `News ${n} arrived`, occurredAt: at,
+    });
+    const ownerMail = (n: number, at: Date): ProactiveEventInput => ({ ...mail(n), occurredAt: at });
+
+    it('starts no wake while every due event only waits, looks again at the first forced wake, then takes the waiting events along', async () => {
+      const t = setup({ scorer: byClass({ mail: 35, news: 30 }) });
+      await t.enqueue(news(1, t.now()));
+      expect(await t.tick()).toEqual({ outcome: 'waiting', claimed: 0, runId: undefined });
+      // 11:00 in Copenhagen: with only background events waiting, the next look is the 18:00 one.
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
+
+      await t.enqueue(ownerMail(2, t.now()));
+      expect((await t.tick()).outcome).toBe('waiting');
+      // 30 minutes before the 2-hour target, so PI has acted, not only started, by then.
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T11:30:00Z'));
+      t.advance(60 * 60_000);
+      expect((await t.tick()).outcome).toBe('idle');
+      expect(t.gateway.wakes).toHaveLength(0);
+      expect(await t.proactive.spend.monthTotalOfKind('2026-11', 'turn')).toBe(0);
+
+      t.advance(30 * 60_000);
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+      expect(t.gateway.wakes[0]!.body).toContain('News 1 arrived');
+      expect(t.gateway.wakes[0]!.body).toContain('Mail 2 arrived');
+    });
+
+    it('wakes PI at once for an event at the wake score and when the scorer is unavailable, as before', async () => {
+      const t = setup({ scorer: byClass({ news: 50 }) });
+      await t.enqueue(news(1, t.now()));
+      expect((await t.tick()).outcome).toBe('done');
+
+      const down = setup({ scorer: createFakeScorer({ answer: () => ({ scores: [], failure: 'unavailable' }) }) });
+      await down.enqueue(news(1, down.now()));
+      expect((await down.tick()).outcome).toBe('done');
+
+      // Right after the reset no background turn is paced in: a waiting owner mail beside it does not lift the pacing.
+      const night = setup({ start: '2026-11-16T23:00:00Z', scorer: byClass({ news: 60, mail: 35 }) });
+      await night.enqueue(ownerMail(1, night.now()));
+      await night.enqueue(news(2, night.now()));
+      expect(await night.tick()).toMatchObject({ outcome: 'paced', claimed: 0 });
+    });
+
+    it('screens again soon while events are left unscored, and lets a wake for a due watch take the waiting events along', async () => {
+      const t = setup({ scorer: byClass({ news: 30 }) });
+      for (let n = 0; n < 170; n += 1) await t.enqueue(news(n, t.now()));
+      expect((await t.tick()).outcome).toBe('waiting');
+      expect(t.brain.nextDueAt).toEqual(new Date(t.now().getTime() + 60_000));
+      t.advance(60_000);
+      expect((await t.tick()).outcome).toBe('waiting');
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
+
+      const watched = setup({
+        scorer: byClass({ news: 30 }),
+        extras: { nextDueAt: async () => new Date(0), sections: async () => ({ sections: [], lines: [], due: [] }), afterRun: async () => {} },
+      });
+      await watched.enqueue(news(1, watched.now()));
+      expect(await watched.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+    });
+
+    it('lets a scheduled look take the waiting events through screening, which closes what is below the floor', async () => {
+      const t = setup({ start: '2026-11-16T16:50:00Z', scorer: byClass({ mail: 35, news: 30, github: 3 }) });
+      await t.enqueue(news(1, t.now()));
+      await t.enqueue(ownerMail(2, t.now()));
+      await t.enqueue({ ...event(3, 'github', t.now().toISOString()), kind: 'push.commits' });
+      expect((await t.tick()).outcome).toBe('waiting');
+      t.advance(10 * 60_000);
+      const evening = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+      await t.brain.runScheduled(evening!, signal());
+      expect(t.gateway.wakes).toHaveLength(1);
+      const body = t.gateway.wakes[0]!.body;
+      expect(body).toContain('News 1 arrived');
+      expect(body).toContain('Mail 2 arrived');
+      // The plain owner-first claim would have put the low-scored push in the wake; screening closed it first.
+      expect(body).not.toContain('Meeting 3 changed');
+      const records = await t.queue.explain({ limit: 10 });
+      expect(records.every(({ processedAt }) => processedAt !== null)).toBe(true);
+      expect(records.find(({ source }) => source === 'github')?.outcome).toBe('below priority floor');
+    });
+  });
+
   it('falls back to the queue\'s own order and says so when screening itself fails', async () => {
     const logs = captureLogs();
     const t = setup({ priority: { screen: async () => { throw new Error('priority store unavailable'); } }, logger: logs.logger });
