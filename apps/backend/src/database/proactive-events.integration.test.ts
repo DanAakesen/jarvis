@@ -173,17 +173,13 @@ describe('proactive event queue on SQL Server', () => {
     expect(keys(await queue.peekDue(due, 10))).toEqual([...ownerClass, ...backgroundClass]);
     expect(keys(await queue.claim(due, 4, 60_000))).toEqual([...ownerClass, 'order-read']);
     expect(keys(await queue.claim(due, 10, 60_000))).toEqual(backgroundClass.slice(1));
-  });
-
-  it('reports the next due owner-class event apart from the background ones', async () => {
+    // A refused background-only wake looks for the next owner-class retry, so that one is reported apart from the background events.
     await pool.request().query('DELETE dbo.proactive_events');
-    await queue.enqueue({ ...event('next-push'), source: 'github', kind: 'push' }, now);
-    expect(await queue.nextDueAt()).toEqual(now);
+    await queued('next-push', 'github', 'push', 1000);
     expect(await queue.nextDueAt('owner')).toBeNull();
-    const mailAt = new Date(now.getTime() + 5000);
-    await queue.enqueue({ ...event('next-mail'), source: 'mail', kind: 'message.new' }, mailAt);
-    expect(await queue.nextDueAt()).toEqual(now);
-    expect(await queue.nextDueAt('owner')).toEqual(mailAt);
+    await queued('next-mail', 'mail', 'message.new', 5000);
+    expect(await queue.nextDueAt()).toEqual(at(1000));
+    expect(await queue.nextDueAt('owner')).toEqual(at(5000));
   });
 
   it('settles events with a free-text outcome and counts model batches and escalations', async () => {

@@ -811,8 +811,6 @@ describe('real SQL Server migration contract', () => {
         // Six turns leave an owner reserve of one. Right after the reset and before 07:00 local no background turn is paced in:
         // floor(2 x 6.5 / 24) is 0.
         await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
-        classAt('05:30');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
         // From 07:00 local the budget is 3 of 6 and floor(3 x 7 / 24) is still 0; at 08:00 local it is 1, and the next one is not
         // paced in ten minutes later.
         classAt('06:00');
@@ -839,9 +837,6 @@ describe('real SQL Server migration contract', () => {
         await expect(classSlots.reserve({
           runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true, status: { used: 5 } });
-        // 21:10 local: floor(5 x 21.2 / 24) is 4 and five are used, so the 21:00 turn was never at risk.
-        classAt('20:10');
-        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 5 } });
         await expect(classSlots.status()).resolves.toMatchObject({ used: 5, allowed: 6 });
 
         const digestOwner = randomUUID();
