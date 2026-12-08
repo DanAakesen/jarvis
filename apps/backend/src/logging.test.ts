@@ -520,6 +520,7 @@ describe('structured log export', () => {
     ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
     ['pi.reflection', { outcome: 'failed', reason: 'reflection_memories_invalid' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
+    ['pi.brain', { reason: 'action_receipt_stored', actions: 2, notification: 'queued' }],
     ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
     ['pi.brain', { reason: 'done', events: 1, sent: 0, tools: 2, holdCode: 'no_match' }],
     ['pi.brain_run', {
@@ -600,6 +601,8 @@ describe('structured log export', () => {
     expect(safeHistoricalLogFields({
       msg: 'pi.brain', reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2, text: 'private',
     })).toEqual({ reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2 });
+    expect(safeHistoricalLogFields({ msg: 'pi.brain', reason: 'action_receipt_stored', actions: 2, notification: 'queued', text: 'private' }))
+      .toEqual({ reason: 'action_receipt_stored', actions: 2, notification: 'queued' });
     expect(safeHistoricalLogFields({
       msg: 'pi.brain', reason: 'done', holdCode: 'no_match', text: 'private',
     })).toEqual({ reason: 'done', holdCode: 'no_match' });

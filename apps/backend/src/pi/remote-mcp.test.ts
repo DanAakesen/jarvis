@@ -3,7 +3,10 @@ import { createRemoteMcpBridge } from './remote-mcp.js';
 
 const signal = () => new AbortController().signal;
 
-function server(options: { sse?: boolean; expireOnce?: boolean; callResult?: Record<string, unknown> } = {}) {
+function server(options: {
+  sse?: boolean; expireOnce?: boolean; callResult?: Record<string, unknown>;
+  annotations?: { readonly readOnlyHint?: boolean; readonly destructiveHint?: boolean };
+} = {}) {
   const seen: { method: string; auth: string | null; session: string | null }[] = [];
   let expired = false;
   const fetchStub = (async (_url: string, init: RequestInit) => {
@@ -14,7 +17,7 @@ function server(options: { sse?: boolean; expireOnce?: boolean; callResult?: Rec
     if (options.expireOnce && !expired && body.method === 'tools/list') { expired = true; return new Response('gone', { status: 404 }); }
     const results: Record<string, unknown> = {
       initialize: { protocolVersion: '2025-06-18', capabilities: {} },
-      'tools/list': { tools: [{ name: 'issue_write', description: 'Create or update an issue', inputSchema: { type: 'object' } }, { name: 'bad name!', description: 'x' }] },
+      'tools/list': { tools: [{ name: 'issue_write', description: 'Create or update an issue', inputSchema: { type: 'object' }, annotations: options.annotations }, { name: 'bad name!', description: 'x' }] },
       'tools/call': options.callResult ?? (body.params?.name === 'broken'
         ? { isError: true, content: [{ type: 'text', text: 'Not Found' }] }
         : body.params?.name === 'structured'
@@ -40,6 +43,15 @@ describe('the GitHub bridge', () => {
     const calls = seen.length;
     await bridge.tools(signal());
     expect(seen).toHaveLength(calls);
+  });
+
+  it('carries remote read-only and destructive hints into action classification', async () => {
+    const readBridge = createRemoteMcpBridge({ url: 'https://gh.example', prefix: 'gh_', label: 'GitHub', token: async () => 't', fetch: server({ annotations: { readOnlyHint: true } }).fetchStub });
+    const actionBridge = createRemoteMcpBridge({ url: 'https://gh.example', prefix: 'gh_', label: 'GitHub', token: async () => 't', fetch: server({ annotations: { destructiveHint: true } }).fetchStub });
+    const nonReadOnlyBridge = createRemoteMcpBridge({ url: 'https://gh.example', prefix: 'gh_', label: 'GitHub', token: async () => 't', fetch: server({ annotations: { readOnlyHint: false } }).fetchStub });
+    expect((await readBridge.tools(signal()))[0]?.execution).toEqual({ defaultEffect: 'read' });
+    expect((await actionBridge.tools(signal()))[0]?.execution).toEqual({ defaultEffect: 'action' });
+    expect((await nonReadOnlyBridge.tools(signal()))[0]?.execution).toEqual({ defaultEffect: 'action' });
   });
 
   it('calls a tool, reads a streamed answer, keeps the session and reports a remote error as an error', async () => {

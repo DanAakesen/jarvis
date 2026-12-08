@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyReply } from 'fastify';
 import type { BackendModule } from '../modules.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { about } from '../core/tool-receipt.js';
 import { readSettings } from '../core/settings.js';
 import { workspaceContext } from '../core/workspace-context.js';
 import { sseHeaders } from '../core/now.js';
@@ -88,6 +89,10 @@ export const factoryModule: BackendModule = {
       },
       required: ['repository'],
       additionalProperties: false,
+    },
+    receipt: {
+      intent: () => 'add a repository as a project',
+      changed: (result) => typeof result.repo === 'string' ? `I added ${about('repository', result.repo)} as a project.` : undefined,
     },
     execute: async (input, request, signal) => {
       try {

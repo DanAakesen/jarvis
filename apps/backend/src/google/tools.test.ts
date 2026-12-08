@@ -5,6 +5,7 @@ import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { receiptOutcome } from '../pi/action-outcome.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { createGoogleModule } from './tools.js';
 
@@ -281,6 +282,42 @@ describe('repeating a write', () => {
       outcome: 'refused',
       result: { refused: 'Too many calendar and mail changes were requested in the last 10 minutes (the limit is 50). Wait a few minutes and try again.' },
     });
+  });
+});
+
+describe('the receipts the Google tools declare', () => {
+  const declared = (name: string) => createGoogleModule(scriptedGoogle().client, { timeZone: 'Europe/Copenhagen', now }).tools.find((tool) => tool.name === name)!.receipt!;
+  const meeting = () => event('weekly-sync', 'Planning', '10:00', '11:00', { etag: '"v4"' });
+  const mail = (labelIds: string[]): Json => ({
+    id: 'mail-1', labelIds,
+    payload: { headers: [{ name: 'Subject', value: 'Quarterly numbers' }, { name: 'From', value: 'Maria Jensen <maria.jensen@example.com>' }] },
+  });
+  const outcomeOf = async (name: string, input: Json, setup: Parameters<typeof tools>[0] = {}) => {
+    const { call, calls } = tools(setup);
+    const done = await call(name, input);
+    expect(done.outcome).toBe('ok');
+    return { outcome: receiptOutcome(declared(name), input, done.result), calls };
+  };
+
+  it('says in plain words what was done and to what, and never shows an internal tool name', async () => {
+    const dentist = { subject: 'Dentist', startDateTime: '2026-11-26T14:00:00+01:00', endDateTime: '2026-11-26T14:45:00+01:00' };
+    const cases: [string, Json, Parameters<typeof tools>[0], string][] = [
+      ['calendar_create_event', dentist, {}, 'I added the event "Dentist" to your calendar.'],
+      ['calendar_update_event', { eventId: 'weekly-sync', title: 'Planning in Room 4B' }, { events: [meeting()] }, 'I updated the event "Planning in Room 4B" on your calendar.'],
+      ['calendar_delete_event', { eventId: 'weekly-sync' }, { events: [meeting()] }, 'I deleted the event "Planning" from your calendar.'],
+      ['mail_archive', { messageId: 'mail-1' }, { events: [mail(['INBOX', 'UNREAD'])] }, 'I archived the email "Quarterly numbers" from Maria Jensen <maria.jensen@example.com>.'],
+    ];
+    for (const [name, input, setup, confirmation] of cases) {
+      const { outcome } = await outcomeOf(name, input, setup);
+      expect(outcome, name).toEqual({ kind: 'changed', confirmation });
+      expect(confirmation).not.toMatch(/calendar_|mail_|_event|succeeded/u);
+    }
+  });
+
+  it('claims nothing for a mail that was already archived, and writes nothing', async () => {
+    const { outcome, calls } = await outcomeOf('mail_archive', { messageId: 'mail-1' }, { events: [mail(['Label_1'])] });
+    expect(outcome).toEqual({ kind: 'unchanged' });
+    expect(writes(calls)).toHaveLength(0);
   });
 });
 

@@ -119,6 +119,7 @@ import { createInboxRoutes } from './inbox/routes.js';
 import { createInboxMcpRoutes } from './inbox/mcp.js';
 import { createPiAuth } from './auth/pi-credential.js';
 import { createPiStore } from './database/pi-store.js';
+import { createPiActionReceiptStore } from './database/pi-action-receipts.js';
 import { createPiSituationStore } from './database/pi-situation-store.js';
 import { createVaultPiContext } from './pi/vault-context.js';
 import { hasCredentialMarker, memoryContainsCredential } from './core/memory-policy.js';
@@ -258,6 +259,7 @@ try {
   const telemetry = await createTelemetry(config.applicationInsightsConnectionString);
   const logger = createLogger(config, telemetry);
   const database = databaseConfig ? createDatabase(databaseConfig) : undefined;
+  const piActionReceipts = database ? createPiActionReceiptStore(database.pool, config.auth.ownerObjectId) : undefined;
   const activityKitConfig = loadActivityKitConfig();
   if (activityKitConfig && !database) throw new ConfigurationError('JARVIS_ACTIVITYKIT_ENABLED requires the existing SQL pool');
   const activityKit = activityKitConfig && database
@@ -1333,6 +1335,7 @@ try {
     registerRoutes: createPiRoutes({
       gateway: piGateway, registry: piRegistry, auth: piAuth, monthlyCapDkk: config.pi?.monthlyCapDkk ?? 100, brain: brainControl,
       situation: piSituationService,
+      actionReceipts: piActionReceipts,
       bridges: [
         ...(config.pi?.githubToken ? [createRemoteMcpBridge({
           url: PI_GITHUB_MCP_URL, prefix: githubToolPrefix, label: 'GitHub', token: async () => config.pi!.githubToken!,
@@ -2058,6 +2061,7 @@ try {
       brain: (queue, afterScheduledWake) => {
         brainHandle = createBrain({
           afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
+          ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
           readWakeSources: (context, recordPriority) => readWakeSources(piSources, context, vaultClient, recordPriority),

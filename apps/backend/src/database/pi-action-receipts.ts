@@ -1,0 +1,175 @@
+import sql from 'mssql';
+
+/**
+ * `confirmed`: the tool's own result showed the change. `reported`: a remote server said it succeeded and Jarvis cannot verify it.
+ * `unconfirmed`: the intent was recorded before the write and the outcome was never confirmed (a crash, a timeout, a partial result).
+ */
+export type PiActionCertainty = 'confirmed' | 'reported' | 'unconfirmed';
+
+export interface PiActionReceipt {
+  readonly id: string;
+  readonly runId: string;
+  readonly tool: string;
+  readonly certainty: PiActionCertainty;
+  readonly confirmation: string;
+}
+
+export interface ClaimedPiActionReceiptGroup {
+  readonly runId: string;
+  readonly claimToken: string;
+  /** How many delivery attempts of this group have failed before this claim. */
+  readonly attempts: number;
+  readonly actions: readonly PiActionReceipt[];
+}
+
+/** A failed delivery: when to try again, or that the group is given up. A given-up group stays in the table with `abandoned_at` set. */
+export interface PiActionReceiptFailure {
+  readonly retryAt: Date;
+  readonly abandon: boolean;
+}
+
+/**
+ * A receipt is written ahead of the external write (`record`, certainty `unconfirmed`) and then settled (`settle`) or removed
+ * (`discard`) when the write is known to have changed or not changed anything. A crash in between leaves the `unconfirmed` row, which
+ * is delivered honestly as an action that may have happened.
+ *
+ * A receipt group is claimed, then delivered by `ConversationStore.addProactiveMessage`, which stores the Chat message, the reply
+ * outbox and the receipt coverage in one transaction. A receipt is therefore either still pending or already inside a stored message;
+ * there is no state in which a notification went out but the receipt still looks undelivered.
+ */
+export interface PiActionReceiptStore {
+  record(action: PiActionReceipt): Promise<void>;
+  settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation'>): Promise<void>;
+  discard(owner: string, id: string): Promise<void>;
+  ready(owner: string, runId: string): Promise<void>;
+  touch(owner: string, runId: string): Promise<void>;
+  claimReady(owner: string, now: Date, claimToken: string, leaseUntil: Date): Promise<ClaimedPiActionReceiptGroup | null>;
+  release(owner: string, runId: string, claimToken: string, failure?: PiActionReceiptFailure): Promise<void>;
+}
+
+interface ActionRow {
+  id: string; run_id: string; tool: string; certainty: PiActionCertainty; confirmation: string; delivery_attempts: number;
+}
+
+const certainties: readonly PiActionCertainty[] = ['confirmed', 'reported', 'unconfirmed'];
+const validUuid = (value: string): boolean =>
+  /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(value);
+const validRunId = (value: string): boolean => validUuid(value);
+const validConfirmation = (value: string): boolean => value.trim().length > 0 && value.length <= 1500;
+/** SQL Server prints a uniqueidentifier in uppercase, the domain uses lowercase. Every UUID crosses the store boundary normalised. */
+const canonical = (value: string): string => value.toLowerCase();
+
+export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: string): PiActionReceiptStore {
+  if (!validUuid(owner)) throw new TypeError('Invalid PI action receipt owner');
+  const ownerId = canonical(owner);
+  const ownReceipt = (ownerInput: string, id: string) => {
+    if (canonical(ownerInput) !== ownerId || !validUuid(id)) throw new TypeError('Invalid PI action receipt');
+  };
+  return {
+    async record(action) {
+      if (!validUuid(action.id) || !validRunId(action.runId) || !/^[a-z][a-z0-9_]{0,127}$/u.test(action.tool) ||
+          !certainties.includes(action.certainty) || !validConfirmation(action.confirmation)) {
+        throw new TypeError('Invalid PI action receipt');
+      }
+      await pool.request()
+        .input('id', sql.UniqueIdentifier, canonical(action.id))
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('run', sql.Char(36), canonical(action.runId))
+        .input('tool', sql.VarChar(128), action.tool)
+        .input('certainty', sql.VarChar(12), action.certainty)
+        .input('confirmation', sql.NVarChar(1500), action.confirmation)
+        .query(`IF NOT EXISTS (SELECT 1 FROM dbo.pi_action_receipts WITH (UPDLOCK, HOLDLOCK) WHERE id = @id)
+          INSERT dbo.pi_action_receipts (id, owner_object_id, run_id, tool, certainty, confirmation)
+          VALUES (@id, @owner, @run, @tool, @certainty, @confirmation);`);
+    },
+    async settle(ownerInput, id, outcome) {
+      ownReceipt(ownerInput, id);
+      if (!certainties.includes(outcome.certainty) || !validConfirmation(outcome.confirmation)) {
+        throw new TypeError('Invalid PI action receipt');
+      }
+      await pool.request()
+        .input('id', sql.UniqueIdentifier, canonical(id))
+        .input('owner', sql.UniqueIdentifier, ownerId)
+        .input('certainty', sql.VarChar(12), outcome.certainty)
+        .input('confirmation', sql.NVarChar(1500), outcome.confirmation)
+        .query(`UPDATE dbo.pi_action_receipts SET certainty = @certainty, confirmation = @confirmation,
+          updated_at = SYSUTCDATETIME() WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL;`);
+    },
+    async discard(ownerInput, id) {
+      ownReceipt(ownerInput, id);
+      await pool.request().input('id', sql.UniqueIdentifier, canonical(id)).input('owner', sql.UniqueIdentifier, ownerId)
+        .query(`DELETE dbo.pi_action_receipts WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL
+          AND lease_owner IS NULL;`);
+    },
+
+    async ready(ownerInput, runId) {
+      if (canonical(ownerInput) !== ownerId || !validRunId(runId)) throw new TypeError('Invalid PI action receipt run');
+      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), canonical(runId))
+        .query(`UPDATE dbo.pi_action_receipts SET ready_at = COALESCE(ready_at, SYSUTCDATETIME()),
+          updated_at = SYSUTCDATETIME() WHERE owner_object_id = @owner AND run_id = @run AND message_id IS NULL;`);
+    },
+    async touch(ownerInput, runId) {
+      if (canonical(ownerInput) !== ownerId || !validRunId(runId)) throw new TypeError('Invalid PI action receipt run');
+      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), canonical(runId))
+        .query(`UPDATE dbo.pi_action_receipts SET updated_at = SYSUTCDATETIME()
+          WHERE owner_object_id = @owner AND run_id = @run AND message_id IS NULL AND ready_at IS NULL;`);
+    },
+    async claimReady(ownerInput, now, claimToken, leaseUntil) {
+      if (canonical(ownerInput) !== ownerId || !validUuid(claimToken)) throw new TypeError('Invalid PI action receipt claim');
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin(sql.ISOLATION_LEVEL.READ_COMMITTED);
+      try {
+        const request = new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, ownerId)
+          .input('now', sql.DateTime2, now)
+          .input('claim', sql.UniqueIdentifier, canonical(claimToken))
+          .input('lease', sql.DateTime2, leaseUntil);
+        const result = await request.query<{ run_id: string } & ActionRow>(`DECLARE @run char(36);
+          DECLARE @lockResult int;
+          DECLARE @resource nvarchar(255) = CONCAT(N'jarvis.pi.action-receipts:', LOWER(CONVERT(nvarchar(36), @owner)));
+          EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+            @LockOwner = 'Transaction', @LockTimeout = 10000;
+          IF @lockResult < 0 THROW 51001, 'Could not acquire PI action receipt lock', 1;
+          SELECT TOP (1) @run = run_id FROM dbo.pi_action_receipts WITH (UPDLOCK, READPAST, ROWLOCK)
+          WHERE owner_object_id = @owner AND message_id IS NULL AND abandoned_at IS NULL
+            AND (retry_after IS NULL OR retry_after <= @now)
+            AND (ready_at IS NOT NULL OR updated_at <= DATEADD(minute, -6, @now))
+            AND (lease_until IS NULL OR lease_until <= @now)
+          ORDER BY COALESCE(ready_at, updated_at), created_at;
+          IF @run IS NOT NULL
+          BEGIN
+            UPDATE dbo.pi_action_receipts SET lease_owner = @claim, lease_until = @lease
+            WHERE owner_object_id = @owner AND run_id = @run AND message_id IS NULL AND abandoned_at IS NULL
+              AND (lease_until IS NULL OR lease_until <= @now);
+            SELECT CONVERT(varchar(36), id) AS id, run_id, tool, certainty, confirmation, delivery_attempts
+            FROM dbo.pi_action_receipts WHERE owner_object_id = @owner AND run_id = @run
+              AND message_id IS NULL AND lease_owner = @claim ORDER BY created_at, id;
+          END`);
+        const rows = result.recordset ?? [];
+        await transaction.commit();
+        if (!rows.length) return null;
+        return { runId: canonical(rows[0]!.run_id.trim()), claimToken,
+          attempts: Math.max(...rows.map(row => row.delivery_attempts)),
+          actions: rows.map(row => ({ id: canonical(row.id), runId: canonical(row.run_id.trim()), tool: row.tool,
+            certainty: row.certainty, confirmation: row.confirmation })) };
+      } catch (error) {
+        await transaction.rollback().catch(() => undefined);
+        throw error;
+      }
+    },
+    async release(ownerInput, runId, claimToken, failure) {
+      if (canonical(ownerInput) !== ownerId || !validRunId(runId) || !validUuid(claimToken)) return;
+      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), canonical(runId))
+        .input('claim', sql.UniqueIdentifier, canonical(claimToken))
+        .input('failed', sql.Bit, failure !== undefined)
+        .input('retryAt', sql.DateTime2, failure?.retryAt ?? null)
+        .input('abandon', sql.Bit, failure?.abandon === true)
+        .query(`UPDATE dbo.pi_action_receipts SET lease_owner = NULL, lease_until = NULL,
+          updated_at = SYSUTCDATETIME(),
+          delivery_attempts = delivery_attempts + CASE WHEN @failed = 1 THEN 1 ELSE 0 END,
+          retry_after = CASE WHEN @failed = 1 THEN @retryAt ELSE retry_after END,
+          abandoned_at = CASE WHEN @abandon = 1 THEN SYSUTCDATETIME() ELSE abandoned_at END
+          WHERE owner_object_id = @owner AND run_id = @run AND message_id IS NULL AND lease_owner = @claim;`);
+    },
+  };
+}

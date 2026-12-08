@@ -17,6 +17,7 @@ import {
 } from './memory-policy.js';
 import type { UsageStore } from './usage.js';
 import { ToolRefusal } from './tool-registry.js';
+import { about, type ToolReceipt } from './tool-receipt.js';
 
 const MAX_MEMORY_RESULTS = 5;
 const MAX_LIST_RESULTS = 25;
@@ -242,6 +243,21 @@ function confirmation(action: 'saved' | 'updated' | 'forgotten', categoryName: M
   return `Forgot the ${categoryName.replace('_', ' ')}: ${key}.`;
 }
 
+const memoryName = (result: Record<string, unknown>): string => about('memory', result.key);
+
+const rememberReceipt: ToolReceipt = {
+  intent: () => 'save something to your Personal Memory',
+  changed: (result) => result.changed === true ? `I saved ${memoryName(result)} to your Personal Memory.` : undefined,
+};
+const correctReceipt: ToolReceipt = {
+  intent: () => 'update something in your Personal Memory',
+  changed: (result) => result.changed === true ? `I updated ${memoryName(result)} in your Personal Memory.` : undefined,
+};
+const forgetReceipt: ToolReceipt = {
+  intent: () => 'remove something from your Personal Memory',
+  changed: (result) => typeof result.id === 'string' ? `I removed ${memoryName(result)} from your Personal Memory.` : undefined,
+};
+
 export function createMemoryModule(options: MemoryModuleOptions): BackendModule {
   const { store, embedder } = options;
 
@@ -357,6 +373,7 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
       name: 'memory_remember',
       description: 'Save a clearly stated fact using a concise, model-selected category label. Explicit remember, don’t forget, remember this and equivalent English or Danish requests always use Personal Memory, never Vault. sourceIntent labels the model’s interpretation but the stored Dan message proves authority. Never save a secret or credential. Automatic capture saves durable facts the owner clearly states about himself. Follow the current capture settings for health and financial information. Store personal facts only in private SQL memory. Never copy them into Git-backed notes or external research. Use a stable key; search first and preserve corrections under the same key.',
       execution: { defaultEffect: 'action' },
+      receipt: rememberReceipt,
       inputSchema: {
         type: 'object',
         properties: {
@@ -501,6 +518,7 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
       name: 'memory_correct',
       description: 'Correct an existing memory after Dan corrects or updates it. Keep its category and stable key, verify this message is from Dan, and preserve the previous source-linked version.',
       execution: { defaultEffect: 'action' },
+      receipt: correctReceipt,
       inputSchema: {
         type: 'object',
         properties: {
@@ -541,6 +559,7 @@ export function createMemoryModule(options: MemoryModuleOptions): BackendModule 
       name: 'memory_forget',
       description: 'Forget one confirmed saved memory. Search or list first, ask Dan to disambiguate multiple matches, then use the matching ID. This deletes the memory and its stored revisions, not the original conversation or source message.',
       execution: { defaultEffect: 'action' },
+      receipt: forgetReceipt,
       inputSchema: {
         type: 'object',
         properties: { memoryId: { type: 'string', pattern: '^[1-9][0-9]{0,18}$' } },

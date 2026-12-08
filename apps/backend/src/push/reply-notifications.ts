@@ -62,6 +62,13 @@ export function safeProactiveNotificationTitle(text: string | null | undefined):
   return !line || shouldRedact(line) ? undefined : clipPreview(line, 60);
 }
 
+/** A push body that replaces the message text on the lock screen, for a message whose details belong in Chat only. */
+export function safeProactiveNotificationBody(text: string | null | undefined): string | undefined {
+  if (text == null) return undefined;
+  const line = previewLine(text);
+  return !line || shouldRedact(line) ? undefined : clipPreview(line, 100);
+}
+
 function fallbackProactiveTitle(input: {
   readonly notificationTitle?: string | null;
   readonly proactiveRunId?: string | null;
@@ -149,6 +156,8 @@ export function replyNotificationPayload(
     readonly proactiveText?: string | null;
     readonly subscriptionSummary?: string | null;
     readonly notificationTitle?: string | null;
+    /** A privacy-safe push body chosen by the sender; the message text then stays in Chat. */
+    readonly notificationBody?: string | null;
     readonly proactiveRunId?: string | null;
     readonly proactiveCategory?: string | null;
     readonly morningCheckIn?: boolean;
@@ -162,7 +171,7 @@ export function replyNotificationPayload(
     return boundedProactivePayload({
       sessionId: input.sessionId,
       messageId: input.messageId,
-      alert: proactiveAlert(input.proactiveText, input),
+      alert: proactiveAlert(safeProactiveNotificationBody(input.notificationBody) ?? input.proactiveText, input),
     });
   }
   const alert = {
