@@ -1028,6 +1028,111 @@ describe('real SQL Server migration contract', () => {
           revision: 2, hash: stored.hash, lastActivation: { id: activation.id, type: 'event' },
         });
 
+        const boundedOwner = randomUUID();
+        const boundedProactive = createProactiveStore(pool, boundedOwner);
+        const boundedSettings = await boundedProactive.settings.read();
+        const boundedObservedAt = at.toISOString();
+        const makeBoundedState = (padding: number) => {
+          const refs = (['factory', 'nutrition', 'location'] as const).flatMap((source) => {
+            const count = source === 'factory' ? 8 : source === 'nutrition' ? 6 : 1;
+            return Array.from({ length: count }, (_, index) => {
+              const id = `${source}:fixture-${index}`;
+              return {
+                id, source, identity: `synthetic-${id}-${'x'.repeat(padding)}`,
+                label: 'Synthetic source context', observedAt: boundedObservedAt, expiresAt: null,
+                materialHash: 'a'.repeat(64), verifiedAt: boundedObservedAt,
+              };
+            });
+          });
+          return parsePiSituationState({
+            version: 1, asOf: boundedObservedAt, summary: '', summaryRefIds: [],
+            sources: sourceIds.map((id) => {
+              const sourceRefs = refs.filter((ref) => ref.source === id);
+              return {
+                id, state: sourceRefs.length ? 'fresh' as const : 'missing' as const,
+                observedAt: sourceRefs.length ? boundedObservedAt : null,
+                ...(sourceRefs.length ? { verifiedAt: boundedObservedAt } : {}),
+                expiresAt: null, reason: sourceRefs.length ? null : 'not_observed',
+                refIds: sourceRefs.map(({ id: value }) => value),
+              };
+            }),
+            refs,
+            facts: [{
+              id: 'fact:fixture', source: 'factory', refIds: ['factory:fixture-0'],
+              text: 'Synthetic owner fact retained.', observedAt: boundedObservedAt, expiresAt: null, stale: false,
+            }],
+            followUps: [{
+              id: 'follow:fixture', text: 'Synthetic owner follow-up retained.', dueAt: null,
+              refIds: ['factory:fixture-0'],
+            }],
+          });
+        };
+        let boundedState: ReturnType<typeof parsePiSituationState> | undefined;
+        let boundedBytes = 0;
+        for (let padding = 0; padding <= 240; padding += 1) {
+          try {
+            const candidate = makeBoundedState(padding);
+            const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+            if (bytes <= 7_990 && bytes > boundedBytes) {
+              boundedState = candidate;
+              boundedBytes = bytes;
+            }
+          } catch { /* Keep only schema-valid, bounded synthetic snapshots. */ }
+        }
+        expect(boundedState).toBeDefined();
+        expect(boundedBytes).toBeGreaterThan(7_700);
+        const boundedBlank = await situations.initialize(boundedOwner, situation, at, signal);
+        const boundedAuthority = boundedState!.refs.map((ref) => ({
+          ...ref, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
+        }));
+        const boundedObservations = (['factory', 'nutrition', 'location'] as const).map((source) => ({
+          source, state: 'ok' as const, reason: null, observedAt: boundedObservedAt, verifiedAt: boundedObservedAt,
+        }));
+        await situations.commit({
+          owner: boundedOwner,
+          expectedRevision: boundedBlank.revision,
+          expectedHash: boundedBlank.hash,
+          state: boundedState!,
+          activation: { id: randomUUID(), type: 'event', source: 'timer', at },
+          policyRevision: proactiveSettingsRevision(boundedSettings),
+          followUpActions: [],
+          authoritativeRefs: boundedAuthority,
+          observations: boundedObservations,
+        }, signal);
+        const boundedService = createPiSituationService({
+          owner: boundedOwner, store: situations, proactive: boundedProactive, sources: [], now: () => at,
+        });
+        const boundedTodoResult = {
+          source: 'todos' as const, state: 'ok' as const, reason: null, observedAt: boundedObservedAt,
+          facts: Array.from({ length: 35 }, (_, index) => ({
+            ref: `vault-task:integration-${index}`, identity: `vault-task:integration-${index}`,
+            kind: 'commitment' as const, label: 'Synthetic task', text: `Synthetic task ${index}`,
+            observedAt: boundedObservedAt,
+          })),
+        };
+        await expect(boundedService.observe('todos', boundedTodoResult, signal))
+          .resolves.toMatchObject({ changed: true, admissible: true });
+        const boundedRow = await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ state_json: string }>(`SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`);
+        const persistedBoundedState = parsePiSituationState(JSON.parse(boundedRow.recordset[0]!.state_json));
+        expect(Buffer.byteLength(JSON.stringify(persistedBoundedState), 'utf8')).toBeLessThanOrEqual(8_192);
+        expect(persistedBoundedState.refs).toHaveLength(15);
+        expect(persistedBoundedState.facts).toEqual(boundedState!.facts);
+        expect(persistedBoundedState.followUps).toEqual(boundedState!.followUps);
+        expect(persistedBoundedState.sources.find(({ id }) => id === 'todos'))
+          .toMatchObject({ state: 'fresh', refIds: [] });
+        await expect(boundedService.observe('todos', boundedTodoResult, signal))
+          .resolves.toMatchObject({ changed: false, admissible: true });
+        const durableAuthority = await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ source_id: string; refs: number }>(`SELECT source_id, COUNT(*) refs
+            FROM dbo.pi_situation_ref_authority
+            WHERE owner_object_id=@owner AND activated_at IS NOT NULL AND invalidated_at IS NULL
+            GROUP BY source_id;`);
+        expect(durableAuthority.recordset.reduce((total, row) => total + row.refs, 0)).toBe(23);
+        expect(durableAuthority.recordset.find(({ source_id }) => source_id === 'todos')?.refs).toBe(8);
+
         const legacyOwner = randomUUID();
         await situations.initialize(legacyOwner, situation, at, signal);
         const legacy = structuredClone(situation);

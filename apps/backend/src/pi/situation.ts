@@ -1139,25 +1139,25 @@ export function createPiSituationService(options: {
         ? result.facts.slice(0, 8).map((fact) => sourceRef(source, fact, verifiedAt))
           .filter((entry, index, values) => values.findIndex(({ id }) => id === entry.id) === index)
         : [];
-      const freshRefs = result.state === 'ok' && !observationInvalidated
+      const observedRefs = result.state === 'ok' && !observationInvalidated
         ? observedAuthorityRefs.map(stateRef)
         : oldRefs;
       const knownAuthority = [
         ...current.authoritativeRefs,
         ...observedAuthorityRefs,
       ];
-      const nextMaterial = new Map(freshRefs.map((entry) => [entry.id, entry.materialHash]));
+      const nextMaterial = new Map(observedRefs.map((entry) => [entry.id, entry.materialHash]));
       const oldById = new Map(oldRefs.map((entry) => [entry.id, entry]));
       const affectedRefs = new Set(oldRefs.flatMap((entry) => {
         const material = nextMaterial.get(entry.id);
         return result.state !== 'ok' || !nextMaterial.has(entry.id) || material !== entry.materialHash
           ? [entry.id] : [];
       }));
-      for (const fresh of freshRefs) {
+      for (const fresh of observedRefs) {
         if (!oldById.has(fresh.id)) affectedRefs.add(fresh.id);
       }
       const remappedRefs = new Set(oldRefs.filter((entry) => {
-        const fresh = freshRefs.find(({ id: value }) => value === entry.id);
+        const fresh = observedRefs.find(({ id: value }) => value === entry.id);
         return fresh !== undefined && fresh.materialHash === entry.materialHash;
       }).map(({ id: value }) => value));
       const retainedRefs = oldRefs.filter((entry) => !nextMaterial.has(entry.id) &&
@@ -1167,18 +1167,12 @@ export function createPiSituationService(options: {
           ...entry,
           expiresAt: observedAt,
         }));
-      const refs = [
-        ...freshRefs,
+      const candidateRefs = [
+        ...observedRefs,
         ...previous.refs.filter((entry) => entry.source !== source),
         ...retainedRefs,
       ];
-      if (refs.length > 48) {
-        throw new PiSituationError(
-          'invalid',
-          'Refreshing the source would exceed the 48-ref limit. Remove obsolete refs explicitly before retrying.',
-        );
-      }
-      const validRefIds = new Set(refs.map(({ id }) => id));
+      const validRefIds = new Set(candidateRefs.map(({ id }) => id));
       const facts = previous.facts.map((fact) => {
         if (fact.source === source &&
             fact.refIds.some((id) => affectedRefs.has(id))) {
@@ -1224,7 +1218,7 @@ export function createPiSituationService(options: {
         reason: observationInvalidated
           ? 'observation_not_newer_than_source_invalidation'
           : result.reason,
-        refIds: freshRefs.map(({ id }) => id),
+        refIds: [],
       };
       const effectiveStatus: SourceStatus = {
         id: source,
@@ -1249,15 +1243,56 @@ export function createPiSituationService(options: {
           effectiveStatus,
         ],
       };
+      const factsForContext = facts.filter((fact) => fact.refIds.every((id) => validRefIds.has(id)));
+      const followUpsForContext = followUps.filter((entry) =>
+        entry.refIds.every((id) => validRefIds.has(id)) &&
+        !entry.refIds.some((id) => affectedRefs.has(id)));
+      const summary = summaryAffected ? '' : previous.summary;
+      const summaryRefIds = summaryAffected ? [] : previous.summaryRefIds;
+      const otherRefs = candidateRefs.filter((entry) => entry.source !== source);
+      const requiredRefIds = new Set([
+        ...factsForContext.flatMap((fact) => fact.refIds),
+        ...followUpsForContext.flatMap((entry) => entry.refIds),
+        ...summaryRefIds,
+      ]);
+      const requiredRefs = candidateRefs.filter((entry) =>
+        entry.source === source && requiredRefIds.has(entry.id));
+      const optionalRefs = observedRefs.filter((entry) =>
+        !requiredRefIds.has(entry.id));
+      const refs = [...otherRefs, ...requiredRefs];
+      const fitsContext = (candidate: readonly PiSituationState['refs'][number][]) => {
+        const sourceRefs = candidate.filter((entry) => entry.source === source);
+        return jsonBytes({
+          ...previous,
+          asOf: now().toISOString(),
+          sources: previous.sources.map((entry) => entry.id === source
+            ? { ...sourcePatch, refIds: sourceRefs.map(({ id: value }) => value) }
+            : entry),
+          refs: candidate,
+          facts: factsForContext,
+          followUps: followUpsForContext,
+          summary,
+          summaryRefIds,
+        }) <= PI_SITUATION_MAX_BYTES;
+      };
+      if (!fitsContext(refs)) {
+        throw new PiSituationError('invalid', 'Existing situational context no longer fits its configured size bound.');
+      }
+      for (const ref of optionalRefs) {
+        if (refs.length >= 48) break;
+        const nextRefs = [...refs, ref];
+        if (fitsContext(nextRefs)) refs.push(ref);
+      }
+      sourcePatch.refIds = refs.filter((entry) => entry.source === source).map(({ id: value }) => value);
       const next = parsePiSituationState({
         ...previous,
         asOf: now().toISOString(),
         sources: previous.sources.map((entry) => entry.id === source ? sourcePatch : entry),
         refs,
-        facts,
-        followUps,
-        summary: summaryAffected ? '' : previous.summary,
-        summaryRefIds: summaryAffected ? [] : previous.summaryRefIds,
+        facts: factsForContext,
+        followUps: followUpsForContext,
+        summary,
+        summaryRefIds,
       });
       const prepared = applyPolicy(
         next,
@@ -1268,6 +1303,11 @@ export function createPiSituationService(options: {
       const canonicalState = canonicalizePiSituationState(prepared.state, knownAuthority, true);
       const stateChanged = piSituationHash(canonicalState) !== current.hash;
       const actions = followUpActions(previous, canonicalState, effectivePolicy, now());
+      const authorityChanged = result.state === 'ok' && observedAuthorityRefs.some((fresh) => {
+        const old = current!.authoritativeRefs.find((entry) =>
+          entry.source === fresh.source && entry.id === fresh.id && entry.invalidatedAt === null);
+        return !old || old.materialHash !== fresh.materialHash;
+      });
       const observations: PiSituationSourceObservation[] = [{
         source,
         state: observationInvalidated ? 'stale' : result.state,
@@ -1293,7 +1333,7 @@ export function createPiSituationService(options: {
         await updateMemoryObservations(observations);
         wakeEvents?.();
         return {
-          changed: stateChanged && (affectedRefs.size > 0 || freshnessChanged),
+          changed: authorityChanged || stateChanged && (affectedRefs.size > 0 || freshnessChanged),
           baseline,
           admissible: !observationInvalidated,
         };
