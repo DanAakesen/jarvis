@@ -15,7 +15,7 @@ type Props = {
 export function ComposerDock(p: Props) {
   const form = useRef<HTMLFormElement>(null);
   const [focused, setFocused] = useState(false), [light, setLight] = useState(50);
-  // The light sits under the caret while the field has focus.
+  // The light sits under the caret while there is text in the focused field.
   useEffect(() => {
     const field = p.field.current, host = form.current;
     if (!focused || !field || !host) return;
@@ -35,7 +35,7 @@ export function ComposerDock(p: Props) {
   const label = p.slot === "stop" ? "Stop reply" : p.slot === "send" ? p.sendLabel : "Voice";
   return <form ref={form} aria-label="Chat with Jarvis" data-busy={p.busy}
     className={"jv-float jv-dock" + (focused ? " is-focus" : "") + (p.busy ? " is-busy" : "") + (p.more ? " is-open" : "") + (p.text.trim() ? " has-text" : "")}
-    style={focused && !p.busy ? { "--jv-lx": light + "%" } as React.CSSProperties : undefined}
+    style={focused && !p.busy && p.text.trim() ? { "--jv-lx": light + "%" } as React.CSSProperties : undefined}
     onFocus={() => setFocused(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
     onSubmit={event => { event.preventDefault(); p.send(); }}
     onKeyDown={event => { if (event.key === "Escape" && p.more) { event.preventDefault(); event.stopPropagation(); p.setMore(false); p.plus.current?.focus(); } }}>

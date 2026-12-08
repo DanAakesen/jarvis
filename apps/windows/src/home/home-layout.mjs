@@ -10,16 +10,16 @@
 
 export const columns = 12;
 export const minSpan = 3;
-export const maxRows = 8;
+export const maxRows = 12;
 
 /** @type {Record<WidgetId,{title:string,w:number,h:number,charts:string[],views:string[],autoHeight?:boolean}>} */
 export const widgets = {
-  activity: { title: "Activity", w: 12, h: 1, charts: ["bars", "line", "area", "numbers"], views: ["Day", "Week", "Month"], autoHeight: true },
-  calendar: { title: "Calendar", w: 5, h: 3, charts: [], views: ["agenda", "week", "month"] },
-  tasks: { title: "Tasks", w: 4, h: 3, charts: [], views: ["All", "Work", "Personal"] },
-  notes: { title: "Notes", w: 3, h: 3, charts: [], views: [] },
-  factory: { title: "Factory", w: 7, h: 4, charts: ["bars", "table", "numbers"], views: [] },
-  usage: { title: "Usage", w: 5, h: 4, charts: ["stacked", "bars", "line", "area", "numbers", "table"], views: [] },
+  activity: { title: "Activity", w: 12, h: 2, charts: ["bars", "line", "area", "numbers"], views: ["Day", "Week", "Month"], autoHeight: true },
+  calendar: { title: "Calendar", w: 5, h: 4, charts: [], views: ["agenda", "week", "month"] },
+  tasks: { title: "Tasks", w: 4, h: 4, charts: [], views: ["All", "Work", "Personal"] },
+  notes: { title: "Notes", w: 3, h: 4, charts: [], views: [] },
+  factory: { title: "Factory", w: 7, h: 5, charts: ["bars", "table", "numbers"], views: [] },
+  usage: { title: "Usage", w: 5, h: 5, charts: ["stacked", "bars", "line", "area", "numbers", "table"], views: [] },
 };
 export const chartNames = { stacked: "Stacked bars", bars: "Bars", line: "Line", area: "Area", numbers: "Numbers only", table: "Table" };
 const defaultView = { activity: "Week", calendar: "agenda", tasks: "All" };

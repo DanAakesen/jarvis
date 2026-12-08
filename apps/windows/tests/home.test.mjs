@@ -22,7 +22,7 @@ test("widgets move, resize and rename within the grid's limits", () => {
   assert.equal(titleOf(change(start, "tasks", { title: "Today" }).items[2]), "Today");
   assert.equal(titleOf(start.items[2]), "Tasks");
   assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].w, 3);
-  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].h, 8);
+  assert.equal(change(start, "notes", { w: 1, h: 40 }).items[3].h, 12);
   assert.deepEqual(move(start, "usage", "activity").items.map(item => item.id), ["usage", "activity", "calendar", "tasks", "notes", "factory"]);
   assert.equal(move(start, "usage", "usage"), start);
   const hidden = change(start, "calendar", { hidden: true });

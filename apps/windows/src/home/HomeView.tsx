@@ -29,7 +29,8 @@ type Props = {
   openHealth: (route: HealthRoute) => void; openFactory: (location?: FactoryLocation) => void;
 };
 const storage = "jarvis.windows.home.v1";
-const rowHeight = 96;
+// One grid row. home.css draws the same rows (--jv-rowh) as guide lines in edit mode.
+const rowHeight = 72;
 const chartIcons: Record<string, ReactNode> = {
   stacked: <Stack size={16} aria-hidden="true" />, bars: <ChartBar size={16} aria-hidden="true" />, line: <ChartLine size={16} aria-hidden="true" />,
   area: <Triangle size={16} aria-hidden="true" />, numbers: <Hash size={16} aria-hidden="true" />, table: <Table size={16} aria-hidden="true" />,
@@ -110,11 +111,11 @@ export function HomeView({ account, library, chat, reduced, actions, records, na
         const over = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest<HTMLElement>("[data-widget]")?.dataset.widget;
         if (over && over !== item.id) update(l => move(l, item.id, over as Item["id"]), true);
       }, item.id),
-      corner: event => {
+      corner: (event, corner) => {
         const box = event.currentTarget.closest<HTMLElement>("[data-widget]")!.getBoundingClientRect();
         const gap = parseFloat(getComputedStyle(grid.current!).columnGap) || 0, column = (grid.current!.clientWidth - gap * (columns - 1)) / columns;
         pointerSession(event, e => update(l => {
-          const size = snap({ x: e.clientX - box.left, y: e.clientY - box.top, column, row: rowHeight, gap });
+          const size = snap({ x: corner.endsWith("w") ? box.right - e.clientX : e.clientX - box.left, y: corner.startsWith("n") ? box.bottom - e.clientY : e.clientY - box.top, column, row: rowHeight, gap });
           return change(l, item.id, l.grid === "free" ? size : { h: size.h });
         }), item.id);
       },

@@ -182,7 +182,11 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-widget__more { opacity: 1; }
 .jv-widget:hover .jv-widget__grip, .jv-widget.is-hover .jv-widget__grip, .is-editing .jv-widget__grip, .jv-widget:hover .jv-widget__more, .jv-widget.is-hover .jv-widget__more, .jv-widget:focus-within .jv-widget__more { opacity: 1; }
 .jv-widget:hover .jv-widget__edit, .jv-widget.is-hover .jv-widget__edit, .jv-widget:focus-within .jv-widget__edit, .is-editing .jv-widget__edit { width: 22px; height: 22px; margin-left: -4px; opacity: 1; overflow: visible; }
-.jv-widget__size { position: absolute; right: 4px; bottom: 4px; z-index: 2; width: 10px; height: 10px; border-right: 2px solid var(--ink-faint); border-bottom: 2px solid var(--ink-faint); border-bottom-right-radius: 4px; cursor: nwse-resize; }
+.jv-widget__size { position: absolute; right: 3px; bottom: 3px; z-index: 2; width: 10px; height: 10px; border-right: 2px solid var(--ink-faint); border-bottom: 2px solid var(--ink-faint); border-bottom-right-radius: 4px; cursor: nwse-resize; }
+.jv-widget__size:hover, .jv-widget__size:focus-visible { border-color: var(--accent-ink); }
+.jv-widget__size[data-corner=sw] { right: auto; left: 3px; transform: scaleX(-1); cursor: nesw-resize; }
+.jv-widget__size[data-corner=ne] { bottom: auto; top: 3px; transform: scaleY(-1); cursor: nesw-resize; }
+.jv-widget__size[data-corner=nw] { right: auto; left: 3px; bottom: auto; top: 3px; transform: scale(-1); cursor: nwse-resize; }
 .jv-widget__dim { flex: none; height: 18px; padding: 0 5px; align-items: center; border-radius: var(--jv-r-tiny); border: 1px solid var(--line-strong); color: var(--ink-muted); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .jv-menu-row > svg:last-child { color: var(--accent-ink); }
 .is-editing .jv-widget { outline: 1px dashed var(--line-strong); outline-offset: 3px; }
@@ -191,14 +195,16 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 
 .jv-home { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; margin: 0 calc(var(--space-5) * -1) calc(var(--space-4) * -1); padding: 4px var(--space-5) 132px; } .jv-home::-webkit-scrollbar { display: none; }
 .jv-dock { position: absolute !important; left: 50%; bottom: 16px; background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .58) * 100%), transparent); z-index: 5 !important; transform: translateX(-50%); display: flex; flex-direction: column; gap: 2px; width: min(600px, calc(100% - 48px)); padding: 6px; border: 1px solid var(--line-strong); box-shadow: 0 12px 32px -12px #00000073, 0 2px 6px #0000001f; }
-.jv-dock.is-focus { border-color: color-mix(in srgb, var(--accent) 40%, var(--line-strong)); }
 
 @property --jv-lx { syntax: "<percentage>"; inherits: true; initial-value: 50%; }
-.jv-dock { --jv-la: .38; background-image: radial-gradient(260px 64px at var(--jv-lx) 118%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 26%), transparent), transparent 70%); animation: jv-light-drift calc(16s / max(var(--jv-motion), .01)) ease-in-out infinite alternate; }
-.jv-dock.is-focus { --jv-la: 1; animation: none; transition: --jv-lx var(--jv-slow) cubic-bezier(.2, .8, .2, 1); }
+.jv-dock { --jv-la: .38; background-image: radial-gradient(170px 44px at var(--jv-lx) 118%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 20%), transparent), transparent 70%); animation: jv-light-drift calc(16s / max(var(--jv-motion), .01)) ease-in-out infinite alternate; }
+/* Focused and empty, the light keeps drifting, a little faster. Once there is text it sits under the caret. */
+.jv-dock.is-focus { --jv-la: 1; animation-duration: calc(9s / max(var(--jv-motion), .01)); }
+.jv-dock.is-focus.has-text { animation: none; transition: --jv-lx var(--jv-slow) cubic-bezier(.2, .8, .2, 1); }
 .jv-dock.is-busy { --jv-la: .85; animation: jv-light-sweep calc(2.6s / max(var(--jv-motion), .01)) linear infinite; transition: none; }
-.jv-dock::before { content: ""; position: absolute; z-index: -1; left: calc(var(--jv-lx) - 110px); bottom: -9px; width: 220px; height: 24px; border-radius: 50%; background: var(--accent); opacity: calc(var(--jv-la) * .42); filter: blur(16px); pointer-events: none; }
-.jv-dock::after { content: ""; position: absolute; inset: -1px; padding: 1px; border-radius: inherit; pointer-events: none; background: radial-gradient(210px 60px at var(--jv-lx) 100%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 100%), transparent), transparent 75%), radial-gradient(130px 40px at calc(100% - var(--jv-lx)) 0%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 45%), transparent), transparent 75%); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
+/* The glow under the edge stays inside the dock's width. */
+.jv-dock::before { content: ""; position: absolute; z-index: -1; left: clamp(12px, calc(var(--jv-lx) - 60px), calc(100% - 132px)); bottom: -5px; width: 120px; height: 12px; border-radius: 50%; background: var(--accent); opacity: calc(var(--jv-la) * .3); filter: blur(10px); pointer-events: none; }
+.jv-dock::after { content: ""; position: absolute; inset: -1px; padding: 1.5px; border-radius: inherit; pointer-events: none; background: radial-gradient(210px 60px at var(--jv-lx) 100%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 100%), transparent), transparent 75%), radial-gradient(130px 40px at calc(100% - var(--jv-lx)) 0%, color-mix(in srgb, var(--accent) calc(var(--jv-la) * 45%), transparent), transparent 75%); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
 @keyframes jv-light-drift { from { --jv-lx: 14%; } to { --jv-lx: 86%; } } @keyframes jv-light-sweep { from { --jv-lx: -12%; } to { --jv-lx: 112%; } }
 .jv-dock__row { display: flex; align-items: center; gap: var(--space-1); }
 .jv-dock__row input { flex: 1; min-width: 0; height: 36px; padding: 0 var(--space-1); border: 0; outline: 0; background: transparent; font-size: 15px; color: var(--ink); } .jv-dock__row input::placeholder { color: var(--ink-faint); }

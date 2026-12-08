@@ -16,10 +16,13 @@ export type WidgetControls = {
   remove: () => void;
   edit: () => void;
   grip: (event: React.PointerEvent<HTMLElement>) => void;
-  corner: (event: React.PointerEvent<HTMLElement>) => void;
+  /** Starts a resize from one corner; the opposite corner is the fixed point. */
+  corner: (event: React.PointerEvent<HTMLElement>, corner: Corner) => void;
   nudge: (direction: -1 | 1) => void;
   grow: (columns: number, rows: number) => void;
 };
+export type Corner = "nw" | "ne" | "sw" | "se";
+const corners: { id: Corner; name: string }[] = [{ id: "nw", name: "top left" }, { id: "ne", name: "top right" }, { id: "sw", name: "bottom left" }, { id: "se", name: "bottom right" }];
 export const WidgetContext = createContext<WidgetControls | null>(null);
 
 /** A panel the user owns: rename, options, and in edit mode move, resize and remove. */
@@ -61,12 +64,15 @@ export function Widget({ sub, count, fresh, controls, footer, flush, children }:
     </header>
     {children && <div className={"jv-panel__body" + (flush ? " jv-panel__body--flush" : "")}>{children}</div>}
     {footer && <footer className="jv-panel__foot">{footer}</footer>}
-    {widget.editing && widget.resizable && <button type="button" className="jv-widget__size" aria-label={"Resize " + widget.title + ", " + widget.size} title="Drag to resize, or use the arrow keys"
-      onPointerDown={widget.corner}
+    {widget.editing && widget.resizable && corners.map(({ id, name }) => <button type="button" key={id} className="jv-widget__size" data-corner={id}
+      aria-label={"Resize " + widget.title + " from the " + name + " corner, " + widget.size} title="Drag to resize, or use the arrow keys"
+      onPointerDown={event => widget.corner(event, id)}
       onKeyDown={e => {
-        const by = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Record<string, [number, number]>)[e.key];
+        // An arrow that points away from the widget makes it larger.
+        const x = id.endsWith("w") ? -1 : 1, y = id.startsWith("n") ? -1 : 1;
+        const by = ({ ArrowLeft: [-x, 0], ArrowRight: [x, 0], ArrowUp: [0, -y], ArrowDown: [0, y] } as Record<string, [number, number]>)[e.key];
         if (by) { e.preventDefault(); widget.grow(by[0], by[1]); }
-      }} />}
+      }} />)}
     {menu && more.current && <Menu anchor={more.current} label={widget.title + " options"} onClose={() => setMenu(false)}>
       {widget.charts.length > 0 && <div className="jv-menu-head">Chart type</div>}
       {widget.charts.map(chart => <MenuRow key={chart.id} icon={chart.icon} checked={chart.id === widget.chart} onSelect={() => { widget.setChart(chart.id); setMenu(false); }}>

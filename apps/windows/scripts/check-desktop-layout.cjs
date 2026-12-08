@@ -49,6 +49,7 @@ void app.whenReady().then(async()=>{
  if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'home.png',(await wc.capturePage()).toPNG());
  // Edit mode changes nothing until Save layout; Cancel restores the saved layout.
  await click('Edit Home');await delay(150);
+ assert.equal(await run(()=>document.querySelectorAll('[data-widget=tasks] .jv-widget__size').length),4);
  await click('Remove Notes from Home');await delay(150);
  assert.equal(await run(()=>document.querySelectorAll('.jv-widgets [data-widget]').length),5);
  await click('Cancel');await delay(150);

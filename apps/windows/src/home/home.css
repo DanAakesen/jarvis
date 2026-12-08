@@ -12,10 +12,20 @@
 .jv-pagehead h1 { margin: 0; font-size: 20px; line-height: 26px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
 .jv-pagehead .full-heading-actions { gap: var(--space-2); color: var(--ink-muted); font-size: 12px; }
 
-/* Rows are fixed so a saved layout looks the same every time. Activity grows with its tiles instead. */
-.jv-widget { height: calc(var(--rows) * 96px + (var(--rows) - 1) * var(--jv-gap)); }
-.jv-widget--auto { height: auto; }
-.jv-widget.is-moving { opacity: .55; box-shadow: 0 0 0 2px var(--focus), var(--shadow-float); }
+/* A real grid of 12 columns and fixed rows, so a saved layout looks the same every time and edit mode can draw the cells.
+   Activity cannot scroll, so it takes more rows when its tiles wrap in a narrow window (see the container rules below). */
+.jv-widgets { --jv-rowh: 72px; position: relative; isolation: isolate; grid-auto-rows: var(--jv-rowh); align-items: stretch; }
+.jv-widget { grid-row: span var(--rows); height: auto; }
+/* Edit mode shows the cells a widget snaps to when it is moved or resized, with two spare rows to grow into. */
+.is-editing .jv-widgets { padding-bottom: calc(2 * (var(--jv-rowh) + var(--jv-gap))); }
+.is-editing .jv-widgets::before { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: var(--jv-r-tiny);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 7%, transparent) calc(100% - var(--jv-gap)), transparent calc(100% - var(--jv-gap))) 0 0 / calc((100% + var(--jv-gap)) / 12) 100%;
+  -webkit-mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap)));
+  mask-image: repeating-linear-gradient(180deg, #000 0 var(--jv-rowh), transparent var(--jv-rowh) calc(var(--jv-rowh) + var(--jv-gap))); }
+/* The grip sits in its own gutter, clear of the title. */
+.is-editing .jv-widget .jv-panel__head { padding-left: calc(var(--jv-pad) + 12px); }
+.is-editing .jv-widget__grip { left: 7px; }
+.jv-widget.is-moving { opacity: .6; box-shadow: 0 0 0 2px var(--focus), var(--shadow-float); }
 .is-dragging { user-select: none; } .is-dragging .jv-widget__grip { cursor: grabbing; }
 .jv-widget__grip { display: grid; place-items: center; padding: 0; border: 0; border-radius: 2px; background: none; touch-action: none; }
 .jv-widget__grip:focus-visible { opacity: 1; }
@@ -76,12 +86,14 @@ button.jv-note { width: 100%; border-width: 0 0 1px; border-style: solid; border
 /* Narrow windows: widgets take half the grid, then all of it. */
 @container (max-width: 1080px) {
   .jv-widget { grid-column: span max(var(--w, 4), 6); }
+  .jv-widget--auto { grid-row: span max(var(--rows), 4); }
   .jv-kpis { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .jv-kpis > :nth-child(4n + 1) { border-left: 0; } .jv-kpis > :nth-child(n + 5) { border-top: 1px solid var(--line); }
   .jv-hint { display: none; }
 }
 @container (max-width: 700px) {
   .jv-widget { grid-column: 1 / -1; }
+  .jv-widget--auto { grid-row: span max(var(--rows), 7); }
   .jv-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .jv-kpis > :nth-child(odd) { border-left: 0; } .jv-kpis > :nth-child(n + 3) { border-top: 1px solid var(--line); }
 }
