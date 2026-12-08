@@ -57,6 +57,9 @@ function storeRefusal(error: unknown): BrainCommsRefusal | undefined {
   if (number === 51001) {
     return new BrainCommsRefusal('Another message to Dan was still being delivered. Nothing was sent; try again in a moment.');
   }
+  if (number === 51003) {
+    return new BrainCommsRefusal('The action notifications were already delivered or claimed elsewhere. Nothing was sent.', 'duplicate');
+  }
   return undefined;
 }
 
@@ -74,7 +77,10 @@ export function createBrainComms(options: BrainCommsOptions) {
     readonly evidence?: readonly PiProactiveEvidence[] | Readonly<Record<string, unknown>>;
     readonly followUpIds?: readonly string[];
     readonly notificationEvidence?: Readonly<Record<string, unknown>>;
+    /** Receipts whose confirmations are in `text`. They are covered in the same transaction that stores the message. */
     readonly actionIds?: readonly string[];
+    /** Set by a recovery delivery that holds the receipts' lease: the write is refused unless every id is still leased to it. */
+    readonly actionClaimToken?: string;
     /** A durable-action receipt is mandatory and idempotent per wake, so it is not blocked by the digest quota. */
     readonly actionReceipt?: boolean;
   }, run: PiBrainRun, signal: AbortSignal): Promise<{
@@ -90,7 +96,9 @@ export function createBrainComms(options: BrainCommsOptions) {
     // Owner subscriptions have stable event IDs. A replay or updated wording must reuse the receipt.
     const subscription = /^(?:azure-cost:\d{4}-\d{2}-\d{2}|tibo-reset:[1-9]\d{0,19})$/u.test(run.runId);
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
-    const textHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}` : subscription || watchFinding ? run.runId : text);
+    // A receipt message is identified by its run and exact action set: a retry reuses it, a later group of the same run is a new message.
+    const actionSet = [...new Set((input.actionIds ?? []).map(id => id.toLowerCase()))].sort().join(',');
+    const textHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}:${actionSet}` : subscription || watchFinding ? run.runId : text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',
@@ -130,6 +138,12 @@ export function createBrainComms(options: BrainCommsOptions) {
         textHash,
         evidence,
         followUpIds: input.followUpIds ?? [],
+        ...(input.actionIds?.length ? {
+          actionReceipts: {
+            actionIds: input.actionIds,
+            ...(input.actionClaimToken === undefined ? {} : { claimToken: input.actionClaimToken }),
+          },
+        } : {}),
         ...(options.pushEnabled === false ? {} : {
           replyNotification: {
             ownerObjectId: options.ownerObjectId,
@@ -175,6 +189,7 @@ export function createBrainComms(options: BrainCommsOptions) {
       readonly followUpIds?: readonly string[];
       readonly notificationEvidence?: Readonly<Record<string, unknown>>;
       readonly actionIds?: readonly string[];
+      readonly actionClaimToken?: string;
       readonly actionReceipt?: boolean;
     }, run: PiBrainRun, signal: AbortSignal): Promise<{
       messageId: string; sessionId: string; delivery: 'queued' | 'disabled' | 'existing';

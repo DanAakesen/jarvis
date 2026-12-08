@@ -20,6 +20,7 @@ import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
 import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { safeActionConfirmation } from './brain/comms.js';
+import { boundedConfirmation, durableChange } from './action-outcome.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -572,19 +573,22 @@ export function createPiMcpRoutes(options: {
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
           // A background wake must report durable user-facing writes even if the model later fails.
           // PI note/trail writes and watch looks are operational bookkeeping, not owner actions.
-          if (grant.brain && outcome === 'ok' && effect === 'action' &&
+          // A conflict, a pending approval, a replay or an idempotent no-op returns normally but changed nothing: no receipt.
+          const change = grant.brain && outcome === 'ok' && effect === 'action' &&
               !['message_dan', 'pi_note', 'inbox_trail', 'watch_look', 'proactive_item_feedback', 'situation_patch', 'situation_commit'].includes(tool.name) &&
-              typeof parsed.confirmation === 'string' && parsed.confirmation.trim()) {
+              typeof parsed.confirmation === 'string' && parsed.confirmation.trim()
+            ? durableChange(parsed.result, parsed.confirmation.trim()) : undefined;
+          if (grant.brain && change?.changed) {
             grant.brain.actions ??= [];
             actionReceiptId = randomUUID();
-            const action = { id: actionReceiptId, runId: grant.brain.runId, tool: tool.name,
-              certainty: 'confirmed' as const, confirmation: parsed.confirmation.trim() };
+            const action = { id: actionReceiptId, runId: grant.brain.runId, tool: tool.name, certainty: 'confirmed' as const };
+            const confirmation = boundedConfirmation(safeActionConfirmation({ ...action, confirmation: change.confirmation }));
             let receiptPersisted = false;
             if (options.actionReceipts) {
-              try { await options.actionReceipts.record({ ...action, confirmation: safeActionConfirmation(action) }); receiptPersisted = true; }
+              try { await options.actionReceipts.record({ ...action, confirmation }); receiptPersisted = true; }
               catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
             }
-            grant.brain.actions.push({ ...action, receiptPersisted });
+            grant.brain.actions.push({ ...action, confirmation, receiptPersisted });
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if (outcome === 'ok' && !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {

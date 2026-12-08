@@ -78,7 +78,7 @@ export interface PiTurnGrant {
   /** The deploy smoke: tools run under the existing read-only smoke role, with no owner message. */
   readonly smoke?: boolean;
   /** A brain wake: there is no owner message. It has the chat tools plus the brain's own (message to Dan, notes, trail, looks). */
-      readonly brain?: PiBrainRun;
+  readonly brain?: PiBrainRun;
   /** Tools already returned by find_tools in this turn. */
   readonly discovered: Set<string>;
   /** What each tool this turn actually ran returned, recorded by the MCP server itself, never taken from model text. */

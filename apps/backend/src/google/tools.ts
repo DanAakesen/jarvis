@@ -997,7 +997,7 @@ export function createGoogleModule(
             if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
             if (existing && sameTravelBody(existing, body)) {
-              return { status: 'completed', detail: 'The travel block already matches the primary calendar.', eventId: id,
+              return { status: 'completed', changed: false, detail: 'The travel block already matches the primary calendar.', eventId: id,
                 start: object(body.start)?.dateTime, end: object(body.end)?.dateTime };
             }
 
@@ -1204,7 +1204,7 @@ export function createGoogleModule(
               (title === undefined || event.summary === title) &&
               (location === undefined || event.location === location) &&
               (description === undefined || (typeof event.description === 'string' ? event.description : '') === description)) {
-            return { status: 'completed', detail: 'The current calendar event already has the verified details.', eventId: target.id };
+            return { status: 'completed', changed: false, detail: 'The current calendar event already has the verified details.', eventId: target.id };
           }
           const changes = [
             title === undefined ? undefined : `title to "${title}"`,

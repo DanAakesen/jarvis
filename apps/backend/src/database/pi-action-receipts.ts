@@ -14,13 +14,16 @@ export interface ClaimedPiActionReceiptGroup {
   readonly actions: readonly PiActionReceipt[];
 }
 
+/**
+ * A receipt group is claimed, then delivered by `ConversationStore.addProactiveMessage`, which stores the Chat message, the reply
+ * outbox and the receipt coverage in one transaction. A receipt is therefore either still pending or already inside a stored message;
+ * there is no state in which a notification went out but the receipt still looks undelivered.
+ */
 export interface PiActionReceiptStore {
   record(action: PiActionReceipt): Promise<void>;
   ready(owner: string, runId: string): Promise<void>;
   touch(owner: string, runId: string): Promise<void>;
-  covered(owner: string, runId: string, actionIds: readonly string[], messageId: string): Promise<void>;
   claimReady(owner: string, now: Date, claimToken: string, leaseUntil: Date): Promise<ClaimedPiActionReceiptGroup | null>;
-  delivered(owner: string, runId: string, claimToken: string, messageId: string): Promise<void>;
   release(owner: string, runId: string, claimToken: string): Promise<void>;
 }
 
@@ -29,10 +32,12 @@ interface ActionRow { id: string; run_id: string; tool: string; certainty: 'conf
 const validUuid = (value: string): boolean =>
   /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(value);
 const validRunId = (value: string): boolean => validUuid(value);
+/** SQL Server prints a uniqueidentifier in uppercase, the domain uses lowercase. Every UUID crosses the store boundary normalised. */
+const canonical = (value: string): string => value.toLowerCase();
 
 export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: string): PiActionReceiptStore {
   if (!validUuid(owner)) throw new TypeError('Invalid PI action receipt owner');
-  const ownerId = owner.toLowerCase();
+  const ownerId = canonical(owner);
   return {
     async record(action) {
       if (!validUuid(action.id) || !validRunId(action.runId) || !/^[a-z][a-z0-9_]{0,127}$/u.test(action.tool) ||
@@ -40,9 +45,9 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         throw new TypeError('Invalid PI action receipt');
       }
       await pool.request()
-        .input('id', sql.UniqueIdentifier, action.id)
+        .input('id', sql.UniqueIdentifier, canonical(action.id))
         .input('owner', sql.UniqueIdentifier, ownerId)
-        .input('run', sql.Char(36), action.runId)
+        .input('run', sql.Char(36), canonical(action.runId))
         .input('tool', sql.VarChar(128), action.tool)
         .input('certainty', sql.VarChar(12), action.certainty)
         .input('confirmation', sql.NVarChar(1500), action.confirmation)
@@ -51,40 +56,26 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
           VALUES (@id, @owner, @run, @tool, @certainty, @confirmation);`);
     },
     async ready(ownerInput, runId) {
-      if (ownerInput.toLowerCase() !== ownerId || !validRunId(runId)) throw new TypeError('Invalid PI action receipt run');
-      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), runId)
+      if (canonical(ownerInput) !== ownerId || !validRunId(runId)) throw new TypeError('Invalid PI action receipt run');
+      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), canonical(runId))
         .query(`UPDATE dbo.pi_action_receipts SET ready_at = COALESCE(ready_at, SYSUTCDATETIME()),
           updated_at = SYSUTCDATETIME() WHERE owner_object_id = @owner AND run_id = @run AND message_id IS NULL;`);
     },
     async touch(ownerInput, runId) {
-      if (ownerInput.toLowerCase() !== ownerId || !validRunId(runId)) throw new TypeError('Invalid PI action receipt run');
-      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), runId)
+      if (canonical(ownerInput) !== ownerId || !validRunId(runId)) throw new TypeError('Invalid PI action receipt run');
+      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), canonical(runId))
         .query(`UPDATE dbo.pi_action_receipts SET updated_at = SYSUTCDATETIME()
           WHERE owner_object_id = @owner AND run_id = @run AND message_id IS NULL AND ready_at IS NULL;`);
     },
-    async covered(ownerInput, runId, actionIds, messageId) {
-      if (ownerInput.toLowerCase() !== ownerId || !validRunId(runId) || !/^[1-9]\d{0,18}$/u.test(messageId) ||
-          BigInt(messageId) > 9_223_372_036_854_775_807n || actionIds.length > 100 || actionIds.some(id => !validUuid(id))) {
-        throw new TypeError('Invalid PI action receipt coverage');
-      }
-      if (!actionIds.length) return;
-      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), runId)
-        .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(actionIds)).input('message', sql.BigInt, BigInt(messageId))
-        .query(`UPDATE receipt SET message_id = @message, lease_owner = NULL, lease_until = NULL,
-          updated_at = SYSUTCDATETIME()
-          FROM dbo.pi_action_receipts AS receipt
-          INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
-          WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL;`);
-    },
     async claimReady(ownerInput, now, claimToken, leaseUntil) {
-      if (ownerInput.toLowerCase() !== ownerId || !validUuid(claimToken)) throw new TypeError('Invalid PI action receipt claim');
+      if (canonical(ownerInput) !== ownerId || !validUuid(claimToken)) throw new TypeError('Invalid PI action receipt claim');
       const transaction = new sql.Transaction(pool);
       await transaction.begin(sql.ISOLATION_LEVEL.READ_COMMITTED);
       try {
         const request = new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, ownerId)
           .input('now', sql.DateTime2, now)
-          .input('claim', sql.UniqueIdentifier, claimToken)
+          .input('claim', sql.UniqueIdentifier, canonical(claimToken))
           .input('lease', sql.DateTime2, leaseUntil);
         const result = await request.query<{ run_id: string } & ActionRow>(`DECLARE @run char(36);
           DECLARE @lockResult int;
@@ -109,29 +100,18 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         const rows = result.recordset ?? [];
         await transaction.commit();
         if (!rows.length) return null;
-        return { runId: rows[0]!.run_id.trim(), claimToken,
-          actions: rows.map(row => ({ id: row.id, runId: row.run_id.trim(), tool: row.tool,
+        return { runId: canonical(rows[0]!.run_id.trim()), claimToken,
+          actions: rows.map(row => ({ id: canonical(row.id), runId: canonical(row.run_id.trim()), tool: row.tool,
             certainty: row.certainty, confirmation: row.confirmation })) };
       } catch (error) {
         await transaction.rollback().catch(() => undefined);
         throw error;
       }
     },
-    async delivered(ownerInput, runId, claimToken, messageId) {
-      if (ownerInput.toLowerCase() !== ownerId || !validRunId(runId) || !validUuid(claimToken) ||
-          !/^[1-9]\d{0,18}$/u.test(messageId) || BigInt(messageId) > 9_223_372_036_854_775_807n) {
-        throw new TypeError('Invalid PI action receipt delivery');
-      }
-      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), runId)
-        .input('claim', sql.UniqueIdentifier, claimToken).input('message', sql.BigInt, BigInt(messageId))
-        .query(`UPDATE dbo.pi_action_receipts SET message_id = @message, lease_owner = NULL, lease_until = NULL,
-          updated_at = SYSUTCDATETIME() WHERE owner_object_id = @owner AND run_id = @run
-            AND message_id IS NULL AND lease_owner = @claim;`);
-    },
     async release(ownerInput, runId, claimToken) {
-      if (ownerInput.toLowerCase() !== ownerId || !validRunId(runId) || !validUuid(claimToken)) return;
-      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), runId)
-        .input('claim', sql.UniqueIdentifier, claimToken)
+      if (canonical(ownerInput) !== ownerId || !validRunId(runId) || !validUuid(claimToken)) return;
+      await pool.request().input('owner', sql.UniqueIdentifier, ownerId).input('run', sql.Char(36), canonical(runId))
+        .input('claim', sql.UniqueIdentifier, canonical(claimToken))
         .query(`UPDATE dbo.pi_action_receipts SET lease_owner = NULL, lease_until = NULL,
           updated_at = SYSUTCDATETIME() WHERE owner_object_id = @owner AND run_id = @run
             AND message_id IS NULL AND lease_owner = @claim;`);

@@ -515,10 +515,40 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
                 BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n))) {
         throw new TypeError('Invalid proactive reply notification');
       }
+      const coverage = input.actionReceipts;
+      const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
+      // A receipt can only exist for a UUID run, so a message for any other run (an owner subscription) has nothing to cover.
+      const coverageIds = coverage && (coverage.claimToken !== undefined || uuid.test(input.runId))
+        ? [...new Set(coverage.actionIds.map(id => id.toLowerCase()))] : [];
+      if (coverage && coverageIds.length > 0 &&
+          (coverageIds.length > 100 || !coverageIds.every(id => uuid.test(id)) || !uuid.test(input.runId) ||
+            coverage.claimToken !== undefined && !uuid.test(coverage.claimToken))) {
+        throw new TypeError('Invalid proactive action receipts');
+      }
       const transaction = new sql.Transaction(pool);
       let activeRequest: sql.Request | undefined;
       const cancel = () => activeRequest?.cancel();
       input.signal?.addEventListener('abort', cancel, { once: true });
+      /** Runs inside the message transaction, so the receipts are covered exactly when the message is stored. */
+      const coverActionReceipts = async (messageId: string) => {
+        if (!coverage || coverageIds.length === 0) return;
+        activeRequest = new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, input.ownerObjectId)
+          .input('run', sql.Char(36), input.runId.toLowerCase())
+          .input('ids', sql.NVarChar(sql.MAX), JSON.stringify(coverageIds))
+          .input('expected', sql.Int, coverageIds.length)
+          .input('claim', sql.UniqueIdentifier, coverage.claimToken?.toLowerCase() ?? null)
+          .input('message', sql.BigInt, BigInt(messageId));
+        await activeRequest.query(`UPDATE receipt SET message_id = @message, lease_owner = NULL, lease_until = NULL,
+            updated_at = SYSUTCDATETIME()
+          FROM dbo.pi_action_receipts AS receipt
+          INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
+          WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
+            AND (@claim IS NULL OR receipt.lease_owner = @claim);
+          DECLARE @covered int = @@ROWCOUNT;
+          IF @claim IS NOT NULL AND @covered <> @expected
+            THROW 51003, 'PI action receipts changed before delivery', 1;`);
+      };
       try {
         await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
         activeRequest = new sql.Request(transaction)
@@ -552,6 +582,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           ) THEN 1 ELSE 0 END) AS session_exists;`);
         const existingRecord = existing.recordsets[0] as MessageRow[] | undefined;
         if (existingRecord?.[0]) {
+          await coverActionReceipts(existingRecord[0].id);
           input.signal?.throwIfAborted();
           await transaction.commit();
           return { status: 'existing', message: messageFromRow(existingRecord[0]) };
@@ -708,6 +739,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
               replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
           await activeRequest.query(insertReplyNotificationDeliveries);
         }
+        await coverActionReceipts(message.id);
         input.signal?.throwIfAborted();
         await transaction.commit();
         return { status: 'stored', message: messageFromRow(message) };

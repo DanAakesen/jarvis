@@ -23,7 +23,6 @@ import type { ProactiveStore } from '../../proactive/store.js';
 import type { OutreachHoldReason } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
-import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { shouldRedact } from '../../vault/index.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
@@ -71,7 +70,6 @@ function translate(error: unknown): never {
 export function createBrainTools(options: {
   readonly registry: PiTurnRegistry;
   readonly comms: BrainComms;
-  readonly actionReceipts?: Pick<PiActionReceiptStore, 'covered'> | undefined;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'sources'>;
   readonly weather?: ProactiveSource | undefined;
   readonly area?: PiAreaStore | undefined;
@@ -152,10 +150,8 @@ export function createBrainTools(options: {
       const requestedText = isRecord(input) && typeof input.text === 'string' ? input.text : '';
       const coveredActionIds = new Set(brain.sent.flatMap(message => message.actionIds ?? []));
       const pendingActions = (brain.actions ?? []).filter(action => !coveredActionIds.has(action.id));
-      const alreadyIncluded = pendingActions.filter(action => requestedText.includes(safeActionConfirmation(action)));
-      const actionReceipts = [...alreadyIncluded];
       let actionText = requestedText;
-      const remainingActions = pendingActions.filter(action => !alreadyIncluded.includes(action));
+      const remainingActions = pendingActions.filter(action => !requestedText.includes(safeActionConfirmation(action)));
       if (remainingActions.length) {
         const line = (action: NonNullable<typeof brain.actions>[number]) => action.certainty === 'reported'
           ? `• Connected service report (not independently verified): ${safeActionConfirmation(action)}`
@@ -171,12 +167,13 @@ export function createBrainTools(options: {
           const base = requestedText.trim();
           const available = Math.max(0, MAX_BRAIN_MESSAGE_CHARACTERS - Array.from(section).length - (base ? 2 : 0));
           const points = Array.from(base);
-          const clippedBase = points.length <= available ? base : `${points.slice(0, Math.max(0, available - 1)).join('')}…`;
+          const clippedBase = available === 0 ? '' : points.length <= available ? base : `${points.slice(0, available - 1).join('')}…`;
           actionText = `${clippedBase}${clippedBase ? '\n\n' : ''}${section.trimStart()}`;
-          actionReceipts.push(...include);
         }
       }
       const text = actionText;
+      // Only a confirmation that is in the text Dan receives counts as told. Clipping the base can cut one out, and it stays pending.
+      const confirmedActions = pendingActions.filter(action => text.includes(safeActionConfirmation(action)));
       const notificationTitle = isRecord(input) && typeof input.title === 'string' ? input.title : undefined;
       const category = isRecord(input) && typeof input.category === 'string' ? input.category as FindingCategory : null;
       const suggestionScope = isRecord(input) && typeof input.suggestionScope === 'string'
@@ -338,6 +335,8 @@ export function createBrainTools(options: {
         let deliveryRun = brain;
         let body = text;
         let deliveryTitle = notificationTitle;
+        // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
+        let coveredActions = confirmedActions;
         if (watches.length) {
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
           if (!text.trim() || Array.from(text).length > MAX_BRAIN_MESSAGE_CHARACTERS || shouldRedact(text)) {
@@ -349,10 +348,13 @@ export function createBrainTools(options: {
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;
           deliveryTitle = item.title;
+          coveredActions = [];
         }
+        // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
+        // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
         const sent = await comms.send({
           text: body,
-          ...(actionReceipts.length ? { actionIds: actionReceipts.map(action => action.id) } : {}),
+          ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           evidence: canonicalEvidence,
           followUpIds,
@@ -361,12 +363,9 @@ export function createBrainTools(options: {
             suggestionScope,
             relatedCategories,
             evidenceSources,
-            ...(actionReceipts.length ? { actionReceiptIds: actionReceipts.map(action => action.id) } : {}),
+            ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
-        if (actionReceipts.length && deliveryRun.runId === brain.runId) {
-          await options.actionReceipts?.covered(grant.ownerObjectId, brain.runId, actionReceipts.map(action => action.id), sent.messageId).catch(() => undefined);
-        }
         return { sent: true, messageId: sent.messageId };
       } catch (error) {
         if (error instanceof BrainCommsRefusal) {

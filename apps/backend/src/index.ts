@@ -1319,7 +1319,6 @@ try {
       ...(brainComms && proactiveStore ? createBrainTools({
         registry: piRegistry,
         comms: brainComms,
-        ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
         weather: piSources.find(source => source.id === 'weather'),
         proactive: proactiveStore,
         area: piArea,

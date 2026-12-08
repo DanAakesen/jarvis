@@ -109,7 +109,12 @@ export function confirmToolCall(tool: string, outcome: ToolCallOutcome, result: 
       if (action?.status === 'cancelled') return 'Cancelled. No Gmail change was made.';
     }
     if (tool.startsWith('calendar_')) {
-      const change = result as { status?: unknown; detail?: unknown; items?: unknown } | null;
+      const change = result as { status?: unknown; detail?: unknown; items?: unknown; changed?: unknown } | null;
+      if (change?.status === 'conflict') return 'The calendar change was not made because of a conflict. Nothing was changed.';
+      if (change?.status === 'completed' && change.changed === false &&
+          typeof change.detail === 'string' && change.detail.length <= 1_000) {
+        return change.detail;
+      }
       if (change?.status === 'completed') {
         return Array.isArray(change.items) && change.items.length > 1
           ? change.items.length === 2

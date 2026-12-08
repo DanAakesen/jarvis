@@ -24,6 +24,7 @@ import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, safeActionConfirmation, type BrainComms } from './comms.js';
 import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import { boundedConfirmation } from '../action-outcome.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
@@ -48,24 +49,19 @@ const morningRitualInstruction = 'Morning ritual: send exactly one short, person
 
 type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'tool' | 'certainty' | 'confirmation'>;
 
-function actionReceiptMessage(actions: readonly ActionReceiptDetails[]): { text: string; title: string } {
-  const confirmations = actions.map(safeActionConfirmation);
+const receiptLine = (action: ActionReceiptDetails) => boundedConfirmation(safeActionConfirmation(action));
+
+function actionReceiptText(actions: readonly ActionReceiptDetails[]): string {
   const confirmed = actions.some(action => action.certainty === 'confirmed');
   const reported = actions.some(action => action.certainty === 'reported');
   const prefix = reported && confirmed
     ? 'I made these changes on my own; a connected service also reported an unverified result:\n'
     : reported ? 'A connected service reported this result; Jarvis has not independently verified it:\n'
       : 'I made these changes on my own during a background check:\n';
-  const included: string[] = [];
-  const makeText = () => {
-    const omitted = confirmations.length - included.length;
-    const suffix = omitted > 0 ? `\n…and ${omitted} more result${omitted === 1 ? '' : 's'}.` : '';
-    return `${prefix}${included.map(line => `• ${line}`).join('\n')}${suffix}`;
-  };
-  for (const line of confirmations) {
-    included.push(line);
-    if (Array.from(makeText()).length > MAX_BRAIN_MESSAGE_CHARACTERS) included.pop();
-  }
+  return `${prefix}${actions.map(action => `• ${receiptLine(action)}`).join('\n')}`;
+}
+
+function actionReceiptTitle(actions: readonly ActionReceiptDetails[]): string {
   const contextAction = actions.find(action => /travel/u.test(action.tool)) ?? actions.find(action => action.tool.startsWith('calendar_')) ?? actions[0]!;
   const category = /travel/u.test(contextAction.tool) ? 'Travel updated'
     : contextAction.tool.startsWith('calendar_') ? 'Calendar updated'
@@ -73,9 +69,30 @@ function actionReceiptMessage(actions: readonly ActionReceiptDetails[]): { text:
         : contextAction.tool.startsWith('watch_') ? 'Follow-up watch updated'
           : contextAction.tool.startsWith('mail_') ? 'Mail updated'
             : contextAction.tool.startsWith('health_') ? 'Health record updated' : 'Jarvis action completed';
-  const detail = safeActionConfirmation(contextAction).replace(/[\r\n\t]+/gu, ' ').trim();
+  const detail = receiptLine(contextAction).replace(/[\r\n\t]+/gu, ' ').trim();
   const titleCategory = contextAction.certainty === 'reported' ? category.replace(/ updated$/u, ' update reported') : category;
-  return { text: makeText(), title: `${titleCategory}: ${detail}`.slice(0, 120) };
+  return `${titleCategory}: ${detail}`.slice(0, 120);
+}
+
+interface ActionReceiptMessage { readonly text: string; readonly title: string; readonly actions: readonly ActionReceiptDetails[] }
+
+/**
+ * One grouped message per run, in order. Every result is named: when they do not fit one message the rest go in the next one, never
+ * behind an "and N more", so a result can only be missing from Chat when its message has not been delivered yet.
+ */
+function actionReceiptMessages(actions: readonly ActionReceiptDetails[]): ActionReceiptMessage[] {
+  const messages: ActionReceiptMessage[] = [];
+  let rest = [...actions];
+  while (rest.length) {
+    const group: ActionReceiptDetails[] = [];
+    for (const action of rest) {
+      if (group.length && Array.from(actionReceiptText([...group, action])).length > MAX_BRAIN_MESSAGE_CHARACTERS) break;
+      group.push(action);
+    }
+    rest = rest.slice(group.length);
+    messages.push({ text: actionReceiptText(group), title: actionReceiptTitle(group), actions: group });
+  }
+  return messages;
 }
 
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
@@ -304,16 +321,19 @@ export function createBrain(options: BrainOptions) {
         return;
       }
       if (!claimed) return;
+      let delivered = 0;
       try {
-        const { text, title } = actionReceiptMessage(claimed.actions);
-        const receipt = await options.comms.send({ text, notificationTitle: title, actionReceipt: true,
-          actionIds: claimed.actions.map(action => action.id) },
-        { runId: claimed.runId, sent: [], actions: [...claimed.actions], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
-        await store.delivered(options.owner, claimed.runId, claimToken, receipt.messageId);
-        log('info', { reason: 'action_receipt_stored', actions: claimed.actions.length, notification: receipt.delivery });
+        for (const group of actionReceiptMessages(claimed.actions)) {
+          // The message, the outbox row and the coverage of these receipts commit together, so a failure here leaves them all pending.
+          const receipt = await options.comms.send({ text: group.text, notificationTitle: group.title, actionReceipt: true,
+            actionIds: group.actions.map(action => action.id), actionClaimToken: claimToken },
+          { runId: claimed.runId, sent: [], actions: [...claimed.actions], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+          delivered += group.actions.length;
+          log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
+        }
       } catch (error) {
         await store.release(options.owner, claimed.runId, claimToken).catch(() => undefined);
-        log('warn', { reason: 'action_receipt_delivery_failed', actions: claimed.actions.length,
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: claimed.actions.length - delivered,
           failure: error instanceof BrainCommsRefusal ? error.reason : 'delivery_error' });
         return;
       }
@@ -333,28 +353,28 @@ export function createBrain(options: BrainOptions) {
       }
       return;
     }
-    const { text, title } = actionReceiptMessage(actions);
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        // Do not pass an aborted wake signal: the durable chat/outbox write must survive a model timeout after a tool committed.
-        const receipt = await options.comms.send({
-          text, notificationTitle: title, actionReceipt: true, actionIds: actions.map(action => action.id),
-        }, outcome.run, AbortSignal.timeout(15_000));
-        if (options.actionReceipts) {
-          await options.actionReceipts.covered(options.owner, outcome.run.runId, actions.map(action => action.id), receipt.messageId)
-            .catch(() => undefined);
+    for (const group of actionReceiptMessages(actions)) {
+      let lastError: unknown;
+      let stored = false;
+      for (let attempt = 0; attempt < 3 && !stored; attempt += 1) {
+        try {
+          // Do not pass an aborted wake signal: the durable chat/outbox write must survive a model timeout after a tool committed.
+          const receipt = await options.comms.send({
+            text: group.text, notificationTitle: group.title, actionReceipt: true, actionIds: group.actions.map(action => action.id),
+          }, outcome.run, AbortSignal.timeout(15_000));
+          log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
+          stored = true;
+        } catch (error) {
+          lastError = error;
+          if (error instanceof BrainCommsRefusal && error.reason !== 'other') break;
+          if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
         }
-        log('info', { reason: 'action_receipt_stored', actions: actions.length, notification: receipt.delivery });
-        return;
-      } catch (error) {
-        lastError = error;
-        if (error instanceof BrainCommsRefusal && error.reason !== 'other') break;
-        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+      if (!stored) {
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: group.actions.length,
+          failure: lastError instanceof BrainCommsRefusal ? lastError.reason : 'delivery_error' });
       }
     }
-    log('warn', { reason: 'action_receipt_delivery_failed', actions: actions.length,
-      failure: lastError instanceof BrainCommsRefusal ? lastError.reason : 'delivery_error' });
   }
 
   const policyNote = (settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>): string => {
