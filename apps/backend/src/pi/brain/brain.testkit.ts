@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type {
   ConversationMessage, ConversationSession, ConversationStore, ProactiveConversationEvidence,
 } from '../../core/conversation-store.js';
+import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { VaultWriteConflictError } from '../../vault/github-client.js';
 import type { PiVault } from '../area.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
@@ -35,8 +36,82 @@ export function memoryVault(options: { failWrites?: () => boolean } = {}): PiVau
   };
 }
 
-/** A conversation store with one chat feed, enough for the brain's messages. */
-export function memoryConversations(options: { empty?: boolean } = {}) {
+/** A receipt store in memory with the lease, staleness and coverage rules of the SQL one (`database/pi-action-receipts.ts`). */
+export interface MemoryActionReceipts extends PiActionReceiptStore {
+  /** The coverage half of `ConversationStore.addProactiveMessage`. Strict with a claim token, like SQL: a mismatch throws number 51003. */
+  cover(owner: string, runId: string, actionIds: readonly string[], messageId: string, claimToken?: string): void;
+  /** Receipts that are in no stored message yet. */
+  pending(): readonly PiActionReceipt[];
+}
+
+export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date()): MemoryActionReceipts {
+  interface Row extends PiActionReceipt {
+    ready: Date | null; created: number; updated: Date; messageId: string | null; leaseOwner: string | null; leaseUntil: Date | null;
+  }
+  const rows = new Map<string, Row>();
+  let sequence = 0;
+  const lower = (value: string) => value.toLowerCase();
+  const ownerId = lower(owner);
+  const own = (value: string) => {
+    if (lower(value) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
+  };
+  const pendingRows = () => [...rows.values()].filter(row => row.messageId === null);
+  const plain = ({ id, runId, tool, certainty, confirmation }: Row): PiActionReceipt => ({ id, runId, tool, certainty, confirmation });
+  return {
+    async record(action) {
+      const id = lower(action.id);
+      if (rows.has(id)) return;
+      rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, updated: clock(),
+        messageId: null, leaseOwner: null, leaseUntil: null });
+    },
+    async ready(ownerInput, runId) {
+      own(ownerInput);
+      for (const row of pendingRows()) if (row.runId === lower(runId)) { row.ready ??= clock(); row.updated = clock(); }
+    },
+    async touch(ownerInput, runId) {
+      own(ownerInput);
+      for (const row of pendingRows()) if (row.runId === lower(runId) && !row.ready) row.updated = clock();
+    },
+    async claimReady(ownerInput, now, claimToken, leaseUntil) {
+      own(ownerInput);
+      const free = (row: Row) => !row.leaseUntil || row.leaseUntil <= now;
+      const stale = now.getTime() - 6 * 60_000;
+      const first = pendingRows()
+        .filter(row => (row.ready || row.updated.getTime() <= stale) && free(row))
+        .sort((a, b) => (a.ready ?? a.updated).getTime() - (b.ready ?? b.updated).getTime() || a.created - b.created)[0];
+      if (!first) return null;
+      const group = pendingRows().filter(row => row.runId === first.runId && free(row)).sort((a, b) => a.created - b.created);
+      for (const row of group) { row.leaseOwner = lower(claimToken); row.leaseUntil = leaseUntil; }
+      return { runId: first.runId, claimToken, actions: group.map(plain) };
+    },
+    async release(ownerInput, runId, claimToken) {
+      own(ownerInput);
+      for (const row of pendingRows()) {
+        if (row.runId === lower(runId) && row.leaseOwner === lower(claimToken)) { row.leaseOwner = null; row.leaseUntil = null; row.updated = clock(); }
+      }
+    },
+    cover(ownerInput, runId, actionIds, messageId, claimToken) {
+      const wanted = new Set(actionIds.map(lower));
+      const mine = lower(ownerInput) === ownerId
+        ? [...rows.values()].filter(row => row.runId === lower(runId) && wanted.has(row.id)) : [];
+      const matched = mine.filter(row => row.messageId === null && (claimToken === undefined || row.leaseOwner === lower(claimToken)));
+      // A claimed write ends with every id inside this message: newly covered, or covered by an earlier write of the same message.
+      const already = mine.filter(row => row.messageId === messageId).length;
+      if (claimToken !== undefined && matched.length + already !== wanted.size) {
+        throw Object.assign(new Error('PI action receipts changed before delivery'), { number: 51003 });
+      }
+      for (const row of matched) { row.messageId = messageId; row.leaseOwner = null; row.leaseUntil = null; }
+    },
+    pending: () => pendingRows().map(plain),
+  };
+}
+
+/**
+ * A conversation store with one chat feed, enough for the brain's messages. `addProactiveMessage` is one transaction like the real
+ * one: the message, the reply outbox input and the coverage of `receipts` are all stored, or (a refused claim, `failBeforeCommit`)
+ * none of them is.
+ */
+export function memoryConversations(options: { empty?: boolean; receipts?: MemoryActionReceipts; failBeforeCommit?: () => boolean } = {}) {
   const messages: ConversationMessage[] = [];
   const addMessageInputs: Parameters<ConversationStore['addMessage']>[0][] = [];
   const proactiveReceipts = new Map<string, {
@@ -76,10 +151,17 @@ export function memoryConversations(options: { empty?: boolean } = {}) {
   };
   const atomic = async (input: Parameters<NonNullable<ConversationStore['addProactiveMessage']>>[0]) => {
     const key = `${input.ownerObjectId.toLowerCase()}:${input.runId}:${input.textHash}`;
+    const cover = (messageId: string) => {
+      if (input.actionReceipts?.actionIds.length) {
+        options.receipts?.cover(input.ownerObjectId, input.runId, input.actionReceipts.actionIds, messageId, input.actionReceipts.claimToken);
+      }
+    };
     const existing = proactiveReceipts.get(key);
     if (existing) {
       const message = messages.find((candidate) => candidate.id === existing.messageId);
-      return message ? { status: 'existing' as const, message } : { status: 'session_missing' as const, message: null };
+      if (!message) return { status: 'session_missing' as const, message: null };
+      cover(message.id);
+      return { status: 'existing' as const, message };
     }
     const today = [...proactiveReceipts.values()].filter((receipt) =>
       receipt.ownerObjectId.toLowerCase() === input.ownerObjectId.toLowerCase() &&
@@ -90,38 +172,49 @@ export function memoryConversations(options: { empty?: boolean } = {}) {
     if (today.filter(receipt => !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
     const session = sessions.find((candidate) => candidate.id === input.sessionId);
     if (!session) return { status: 'session_missing' as const, message: null };
-    if (input.replyNotification) {
-      addMessageInputs.push({
+    const inputsBefore = addMessageInputs.length;
+    const messagesBefore = messages.length;
+    try {
+      if (input.replyNotification) {
+        addMessageInputs.push({
+          sessionId: input.sessionId,
+          role: 'jarvis',
+          text: input.text,
+          model: input.model,
+          language: input.language,
+          allowEndedSession: true,
+          replyNotification: input.replyNotification,
+        });
+      }
+      const message = {
+        id: String(messages.length + 1),
         sessionId: input.sessionId,
-        role: 'jarvis',
+        role: 'jarvis' as const,
         text: input.text,
         model: input.model,
-        language: input.language,
-        allowEndedSession: true,
-        replyNotification: input.replyNotification,
+        at: input.at,
+      };
+      messages.push(message);
+      proactiveReceipts.set(key, {
+        ownerObjectId: input.ownerObjectId,
+        runId: input.runId,
+        sessionId: input.sessionId,
+        messageId: message.id,
+        textHash: input.textHash,
+        text: input.text,
+        evidence: input.evidence,
+        followUpIds: input.followUpIds,
+        at: input.at,
       });
+      if (options.failBeforeCommit?.()) throw new Error('chat store unavailable');
+      cover(message.id);
+      return { status: 'stored' as const, message };
+    } catch (error) {
+      addMessageInputs.length = inputsBefore;
+      messages.length = messagesBefore;
+      proactiveReceipts.delete(key);
+      throw error;
     }
-    const message = {
-      id: String(messages.length + 1),
-      sessionId: input.sessionId,
-      role: 'jarvis' as const,
-      text: input.text,
-      model: input.model,
-      at: input.at,
-    };
-    messages.push(message);
-    proactiveReceipts.set(key, {
-      ownerObjectId: input.ownerObjectId,
-      runId: input.runId,
-      sessionId: input.sessionId,
-      messageId: message.id,
-      textHash: input.textHash,
-      text: input.text,
-      evidence: input.evidence,
-      followUpIds: input.followUpIds,
-      at: input.at,
-    });
-    return { status: 'stored' as const, message };
   };
   Object.assign(store, { addProactiveMessage: atomic });
   return { store, messages, sessions, addMessageInputs, proactiveReceipts };

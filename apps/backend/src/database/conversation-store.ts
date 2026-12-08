@@ -545,9 +545,12 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
           WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id IS NULL
             AND (@claim IS NULL OR receipt.lease_owner = @claim);
-          DECLARE @covered int = @@ROWCOUNT;
-          IF @claim IS NOT NULL AND @covered <> @expected
-            THROW 51003, 'PI action receipts changed before delivery', 1;`);
+          -- A recovery write must end with every id inside this message: newly covered, or covered by an earlier write of the same message.
+          IF @claim IS NOT NULL AND @expected <> (
+            SELECT COUNT(*) FROM dbo.pi_action_receipts AS receipt
+            INNER JOIN OPENJSON(@ids) AS selected ON receipt.id = TRY_CONVERT(uniqueidentifier, selected.value)
+            WHERE receipt.owner_object_id = @owner AND receipt.run_id = @run AND receipt.message_id = @message
+          ) THROW 51003, 'PI action receipts changed before delivery', 1;`);
       };
       try {
         await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);

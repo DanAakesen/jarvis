@@ -10,12 +10,12 @@ import { createPiArea } from '../area.js';
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { ESTIMATED_PROMPT_TOKENS } from '../pricing.js';
 import { createMemoryPiStore } from '../store.js';
-import { memoryConversations, memoryVault, scriptedGateway } from './brain.testkit.js';
+import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway, type MemoryActionReceipts } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
-import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
+import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
 const signal = () => new AbortController().signal;
@@ -39,7 +39,10 @@ function setup(options: {
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
   pushEnabled?: boolean;
-  actionReceipts?: PiActionReceiptStore;
+  /** Durable action receipts. Pass the same store and `conversations` to a second `setup` to play a restart. */
+  receipts?: MemoryActionReceipts;
+  conversations?: ReturnType<typeof memoryConversations>;
+  failBeforeCommit?: () => boolean;
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -47,7 +50,10 @@ function setup(options: {
   const piStore = createMemoryPiStore(now);
   const proactive = createMemoryProactiveStore(owner);
   const vault = memoryVault({ ...(options.failVault ? { failWrites: options.failVault } : {}) });
-  const conversations = memoryConversations();
+  const conversations = options.conversations ?? memoryConversations({
+    ...(options.receipts ? { receipts: options.receipts } : {}),
+    ...(options.failBeforeCommit ? { failBeforeCommit: options.failBeforeCommit } : {}),
+  });
   const pushes: Array<{ sessionId: string; messageId: string; text: string }> = [];
   const comms = createBrainComms({
     conversations: conversations.store, ownerObjectId: owner, pushEnabled: options.pushEnabled,
@@ -55,7 +61,7 @@ function setup(options: {
   });
   const gateway = scriptedGateway(options.decide ?? (async () => ({ text: 'Nothing needs Dan.' })));
   const brain = createBrain({
-    queue, gateway, proactive, piStore, comms, actionReceipts: options.actionReceipts,
+    queue, gateway, proactive, piStore, comms, actionReceipts: options.receipts,
     decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
@@ -84,35 +90,159 @@ const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00
   source, kind: 'event.changed', dedupeKey: `k:${n}`, summary: `Meeting ${n} changed`, occurredAt: new Date(occurredAt),
 });
 
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const receiptFor = (n: number, runN: number, extra: Partial<PiActionReceipt> = {}): PiActionReceipt => ({
+  id: uuid(n), runId: uuid(runN), tool: 'calendar_add_travel_buffer', certainty: 'confirmed',
+  confirmation: `Added travel block ${n}.`, ...extra,
+});
+const sentToDan = (t: { conversations: ReturnType<typeof memoryConversations> }) => t.conversations.messages.filter(message => message.role === 'jarvis');
+
 describe('autonomous durable action receipts', () => {
-  it('recovers a confirmed action after the originating brain service is reconstructed', async () => {
-    const action: PiActionReceipt = {
-      id: '00000000-0000-4000-8000-000000000022',
-      runId: '00000000-0000-4000-8000-000000000021',
-      tool: 'calendar_add_travel_buffer', certainty: 'confirmed',
-      confirmation: 'Added a 20 minute travel block before your meeting.',
-    };
-    let delivered = false;
-    const store: PiActionReceiptStore = {
-      record: async () => undefined,
-      ready: async () => undefined,
-      touch: async () => undefined,
-      covered: async () => undefined,
-      claimReady: async (_owner, _now, claimToken) => delivered ? null : ({ runId: action.runId, claimToken, actions: [action] }),
-      delivered: async () => { delivered = true; },
-      release: async () => undefined,
-    };
-    const beforeRestart = setup({ actionReceipts: store });
-    await store.record(action);
-    const afterRestart = setup({ actionReceipts: store, enabled: false });
+  it('recovers a successful external write after a restart without running the action or a model turn again', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const externalWrite = vi.fn();
+    // The tool already ran, committed its write and recorded the receipt. Then the service stopped before anyone was told.
+    externalWrite();
+    const action = receiptFor(22, 21, { confirmation: 'Added a 20 minute travel block before your meeting.' });
+    await receipts.record(action);
+
+    const afterRestart = setup({ receipts, enabled: false, start: '2026-11-16T10:07:00Z' });
     await afterRestart.ready;
     await afterRestart.brain.start();
-    expect(beforeRestart.brain.pendingLogs).toBe(0);
     expect(afterRestart.conversations.addMessageInputs).toHaveLength(1);
     expect(afterRestart.conversations.addMessageInputs[0]?.text).toContain(action.confirmation);
     expect(afterRestart.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toContain('Travel updated');
     expect(afterRestart.pushes).toHaveLength(1);
-    expect(delivered).toBe(true);
+    expect(receipts.pending()).toEqual([]);
+    expect(externalWrite).toHaveBeenCalledTimes(1);
+    expect(afterRestart.gateway.wakes).toHaveLength(0);
+
+    // A second restart finds nothing left to tell.
+    const again = setup({ receipts, conversations: afterRestart.conversations, enabled: false, start: '2026-11-16T10:30:00Z' });
+    await again.ready;
+    await again.brain.start();
+    expect(await again.tick()).toMatchObject({ outcome: 'idle' });
+    expect(again.pushes).toHaveLength(0);
+    expect(sentToDan(afterRestart)).toHaveLength(1);
+    expect(externalWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not take a receipt that a live wake may still finish, and delivers it once when the wake ends', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, decide: async ({ run }) => {
+      const action = receiptFor(32, 31, { runId: run.runId, confirmation: 'Updated the 10:00 meeting title.' });
+      await receipts.record(action);
+      run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      // A restart's recovery runs during the wake: this receipt is neither ready nor stale, so it must be left to the wake.
+      await t.brain.start();
+      expect(sentToDan(t)).toHaveLength(0);
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(906));
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(sentToDan(t)[0]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(t.pushes).toHaveLength(1);
+    expect(receipts.pending()).toEqual([]);
+
+    const afterRestart = setup({ receipts, conversations: t.conversations, enabled: false, start: '2026-11-16T10:30:00Z' });
+    await afterRestart.ready;
+    await afterRestart.brain.start();
+    expect(afterRestart.pushes).toHaveLength(0);
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('keeps every receipt when the chat write fails and sends one message and one push once the store recovers', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    let down = true;
+    const logs = captureLogs();
+    const t = setup({ receipts, failBeforeCommit: () => down, logger: logs.logger, decide: async ({ run }) => {
+      for (const [n, confirmation] of [[42, 'Updated the 10:00 meeting title.'], [43, 'Added a 20 minute travel buffer.']] as const) {
+        const action = receiptFor(n, 41, { runId: run.runId, confirmation, tool: n === 42 ? 'calendar_update_event' : 'calendar_add_travel_buffer' });
+        await receipts.record(action);
+        run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation, receiptPersisted: true });
+      }
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(907));
+    await t.tick();
+    // The message, its outbox row and the coverage are one write: nothing is half done.
+    expect(sentToDan(t)).toHaveLength(0);
+    expect(t.conversations.addMessageInputs).toHaveLength(0);
+    expect(t.pushes).toHaveLength(0);
+    expect(receipts.pending()).toHaveLength(2);
+    expect(logs.named('pi.brain').filter(line => line.data.reason === 'action_receipt_delivery_failed')).toHaveLength(1);
+
+    down = false;
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(sentToDan(t)[0]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(sentToDan(t)[0]?.text).toContain('Added a 20 minute travel buffer.');
+    expect(t.pushes).toHaveLength(1);
+    expect(receipts.pending()).toEqual([]);
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(t.pushes).toHaveLength(1);
+  });
+
+  it('delivers only the receipts a paraphrased message did not already cover', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, decide: async ({ run }) => {
+      const first = receiptFor(52, 51, { runId: run.runId, confirmation: 'Added a 20 minute travel buffer.' });
+      const second = receiptFor(53, 51, { runId: run.runId, confirmation: 'Updated the 10:00 meeting title.', tool: 'calendar_update_event' });
+      for (const action of [first, second]) {
+        await receipts.record(action);
+        run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      }
+      // The model's own wording carries the first change; message_dan reports exactly that id as covered.
+      await t.comms.send({ text: 'I sorted out the trip before the meeting.\n\nVerified action: Added a 20 minute travel buffer.', actionIds: [first.id] }, run, signal());
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(908));
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(2);
+    expect(sentToDan(t)[0]?.text).toContain('I sorted out the trip before the meeting.');
+    expect(sentToDan(t)[1]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(sentToDan(t)[1]?.text).not.toContain('Added a 20 minute travel buffer.');
+    expect(t.pushes).toHaveLength(2);
+    expect(receipts.pending()).toEqual([]);
+  });
+
+  it('stores the chat receipt and covers it without a push when notifications are disabled, so a restart does not resend it', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, pushEnabled: false, decide: async ({ run }) => {
+      const action = receiptFor(62, 61, { runId: run.runId, tool: 'watch_create', confirmation: 'Started watching the requested outcome.' });
+      await receipts.record(action);
+      run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(909));
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(t.conversations.addMessageInputs).toHaveLength(0);
+    expect(t.pushes).toHaveLength(0);
+    expect(receipts.pending()).toEqual([]);
+
+    const afterRestart = setup({ receipts, conversations: t.conversations, pushEnabled: false, enabled: false, start: '2026-11-16T10:30:00Z' });
+    await afterRestart.ready;
+    await afterRestart.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('names every result in an unbroken series of messages when they do not fit one', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const confirmations = Array.from({ length: 24 }, (_, n) => `Updated calendar event number ${n} with a long enough title to need several messages ${'x'.repeat(100)}.`);
+    for (const [n, confirmation] of confirmations.entries()) await receipts.record(receiptFor(100 + n, 71, { confirmation, tool: 'calendar_update_event' }));
+    const t = setup({ receipts, enabled: false, start: '2026-11-16T10:07:00Z' });
+    await t.ready;
+    await t.brain.start();
+    const messages = sentToDan(t);
+    expect(messages.length).toBeGreaterThan(1);
+    for (const message of messages) expect(Array.from(message.text).length).toBeLessThanOrEqual(1_500);
+    for (const confirmation of confirmations) expect(messages.filter(message => message.text.includes(confirmation))).toHaveLength(1);
+    expect(messages.every(message => !/and \d+ more/u.test(message.text))).toBe(true);
+    expect(t.pushes).toHaveLength(messages.length);
+    expect(receipts.pending()).toEqual([]);
   });
 
   it('sends one grouped chat and push receipt for successful actions, even if the wake later fails', async () => {

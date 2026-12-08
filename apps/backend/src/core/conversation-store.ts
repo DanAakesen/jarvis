@@ -162,8 +162,9 @@ export interface ConversationStore {
     /**
      * PI action receipts this message tells the owner about, for the run in `runId`. Coverage commits in the same transaction as the
      * message and its outbox, so a failure stores none of them and a stored message never leaves its receipts pending.
-     * Without `claimToken` every receipt still pending is covered and unknown ids are ignored. With `claimToken` (recovery delivery)
-     * each id must be pending and leased to that token, or the whole write is refused with SQL error 51003 and nothing is stored.
+     * Without `claimToken` each listed receipt that is still pending is covered and unknown ids are ignored. With `claimToken`
+     * (recovery delivery) each id must be pending and leased to that token, or the whole write is refused with SQL error 51003 and
+     * nothing is stored.
      */
     readonly actionReceipts?: {
       readonly actionIds: readonly string[];
