@@ -1300,6 +1300,7 @@ try {
       brain: () => brainHandle,
     })
     : undefined;
+  const liveXContext = createLiveXContext();
   const piModule = {
     id: 'pi',
     tools: [
@@ -1321,7 +1322,7 @@ try {
         proactive: proactiveStore,
         area: piArea,
         inbox: inboxStore,
-        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist) } : {}),
+        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist, liveXContext.textUnavailable) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
         now: () => new Date(),
       }) : []),
@@ -1968,7 +1969,6 @@ try {
       ].filter(Boolean).join('\n');
     }
     : undefined;
-  const liveXContext = createLiveXContext();
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
   if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && xPosts) {
     const posts = xPosts;

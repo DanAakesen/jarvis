@@ -33,3 +33,23 @@ it('keeps semantic candidates transient and refuses a paid refetch when candidat
     } finally { restarted.clear(); }
   } finally { context.clear(); }
 });
+
+it('marks a semantic candidate as unreviewable only while its latest review had no text', () => {
+  const context = createLiveXContext();
+  const candidate = { source: 'x', kind: 'watch.matched', detail: { postId: '77', semanticReviewCandidate: true } };
+  const ordinary = { source: 'x', kind: 'watch.matched', detail: { postId: '78' } };
+  try {
+    expect(context.textUnavailable('77')).toBe(false);
+    context.take([candidate, ordinary]);
+    expect(context.textUnavailable('77')).toBe(true);
+    expect(context.textUnavailable('78')).toBe(false);
+    context.offer('77', 'A later replay supplied the wording again.');
+    expect(context.textUnavailable('77')).toBe(false);
+    context.take([candidate]);
+    expect(context.textUnavailable('77')).toBe(false);
+    context.take([candidate]);
+    expect(context.textUnavailable('77')).toBe(true);
+    context.clear();
+    expect(context.textUnavailable('77')).toBe(false);
+  } finally { context.clear(); }
+});

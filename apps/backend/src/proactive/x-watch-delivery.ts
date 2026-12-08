@@ -9,10 +9,13 @@ import type { ProactiveEventSink } from './events/types.js';
 import type { PiProactiveEvidence } from '../pi/store.js';
 
 export function createXFindingDelivery(inbox: Pick<InboxStore, 'create'>, index?: Pick<InboxIndex, 'complete'>,
-  readWatchlist?: () => Promise<XWatchlist>) {
+  readWatchlist?: () => Promise<XWatchlist>, textUnavailable?: (postId: string) => boolean) {
   return async (evidence: readonly PiProactiveEvidence[], title: string, text: string, signal: AbortSignal) => {
     const ids = [...new Set(evidence.map(entry => entry.xPostId))].sort();
     if (!ids.length || ids.some(id => !id || !/^[1-9]\d{0,19}$/u.test(id))) throw new Error('Unverified X reference');
+    if (ids.some(id => textUnavailable?.(id!))) {
+      throw new BrainCommsRefusal('The post text for this X watch candidate is no longer available, so its relevance cannot be judged. Leave it quiet.');
+    }
     const id = createHash('sha256').update('x-finding:' + ids.join(',')).digest('hex').slice(0, 32);
     const links = ids.map(postId => 'https://x.com/i/web/status/' + postId);
     const message = [text, ...links.filter(link => !text.includes(link))].join('\n\n');

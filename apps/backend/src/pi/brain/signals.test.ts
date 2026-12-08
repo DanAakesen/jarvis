@@ -76,7 +76,7 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   const app = buildApp(config, undefined, {
     modules: [coreModule, {
       id: 'pi',
-      tools: createBrainTools({ registry, comms, proactive, situation, deliverXFinding: createXFindingDelivery(createInboxStore({ vault })), area: createPiArea({ vault }), now: () => NOW }),
+      tools: createBrainTools({ registry, comms, proactive, situation, deliverXFinding: createXFindingDelivery(createInboxStore({ vault }), undefined, undefined, liveXContext?.textUnavailable), area: createPiArea({ vault }), now: () => NOW }),
       registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250, bridges: [] }),
     }],
     auth: async () => { throw new Error('rejected'); },
@@ -254,6 +254,27 @@ describe('a wake about each new signal can tell Dan through the real message_dan
     expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
     expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toHaveLength(1);
     expect(t.pushes).toHaveLength(delivery === 'push' ? 1 : 0);
+  });
+
+  it('refuses a finding for a semantic candidate when its transient text is gone', async () => {
+    const liveXContext = createLiveXContext();
+    const xWatchlist: XWatchlist = { watches: [{ id: 'dot', handle: null,
+      interest: 'Voice calls in Dot stay connected when the app is in the background', enabled: true, delivery: 'push' }] };
+    let outcome: string | undefined;
+    const t = setup(async (wake, tell) => {
+      expect(wake.body).toContain('leave this candidate quiet');
+      const eventId = printedEvent(wake.body, 'watch.matched').id;
+      outcome = (await tell({ title: 'The app keeps the call connected', text: 'The background handoff works as expected.',
+        category: 'news', suggestionScope: 'personal', evidenceSources: ['x'], eventIds: [eventId] })).outcome;
+    }, undefined, liveXContext, xWatchlist);
+    await t.proactive.settings.patch({ sources: { x: true } });
+    await t.offer({ source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:104', summary: 'Post candidate for an X watch',
+      detail: { postId: '104', url: 'https://x.com/i/web/status/104', watchIds: ['dot'], delivery: 'push', semanticReviewCandidate: true },
+      occurredAt: NOW });
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(outcome).toBe('refused');
+    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toEqual([]);
+    expect(t.pushes).toEqual([]);
   });
 
   it.each(['push', 'inbox'])('delivers the finding and source link under the %s policy', async delivery => {
