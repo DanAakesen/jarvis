@@ -208,8 +208,8 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
 
 - Sphere fills 0.97 of half the canvas (`latticeRadiusFraction`). Glass body is a radial gradient:
   `rgba(3,8,19,0.92)` at 0, `rgba(4,13,31,0.92)` at 0.72, `rgba(6,26,62,0.95)` at 1.
-- Network inside: 112 nodes in three layers, 262 connections, seed 1834 (`latticeSeed`), golden-tested in
-  `jarvis-lattice.golden.json`. Connections blend cyan → teal → amber with distance from the heart.
+- Network inside: 112 nodes in three layers, 262 connections, seed 1834 (`latticeSeed`). The Swift model once generated
+  `jarvis-lattice.golden.json`; no test pins it any more. Connections blend cyan → teal → amber with distance from the heart.
 - Draw order, all additive: heart haze, edges, dots with halos, signals, hot heart (tiny pale spark
   `rgb(255,237,199)` only at the centre), blue rim falloff, then the conic limb: cyan upper left, amber lower right.
 - Edges are merged into a few Path2D batches by colour (6 buckets) and opacity (12 buckets of 0.07), so a frame costs

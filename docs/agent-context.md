@@ -43,7 +43,7 @@ Run from the repository root unless noted. These checks are declared in scripts 
 
 | Scope | Command or check |
 | --- | --- |
-| JavaScript and TypeScript | `npm run lint`, `npm test`, `npm run build`. To narrow a command, append `--workspace @jarvis/backend` or `--workspace @jarvis/web`. The web CI also checks `@jarvis/contracts`. |
+| JavaScript and TypeScript | `npm run lint`, `npm test`, `npm run build`. `npm test` covers contracts, backend and vault mirror; web client tests are not run in CI or the aggregate script (the web prototype is unmaintained), while its lint and build still run. To narrow a command, append `--workspace @jarvis/backend`. The web CI job lints, builds and tests `@jarvis/contracts`. |
 | PI generated docs | `npm test --workspace @jarvis/backend -- src/pi/tool-conformance.test.ts`. Run the whole test file with no `CONFORMANCE_GROUP`, name filter or `UPDATE_TOOL_CONFORMANCE`; only a full run compares [tool-conformance.md](tool-conformance.md) to the registry. Use the regeneration instruction in the test only for an intentional registry change. |
 | PI parity and stream handling | `npm test --workspace @jarvis/backend -- src/voice/chat-voice-parity.test.ts src/pi/gateway.test.ts src/pi/mcp.test.ts`. Uses fake Foundry, tool and voice services; do not substitute a live smoke. |
 | PI brain, reply push and safe logs | `npm test --workspace @jarvis/backend -- src/pi/brain src/push/reply-notifications.test.ts src/logging.test.ts`. No model or APNs call. |

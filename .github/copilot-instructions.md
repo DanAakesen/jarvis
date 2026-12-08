@@ -61,6 +61,7 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 
 - Validate input, permissions, and secrets at the relevant boundaries. Make failures and data freshness visible; never invent missing real data.
 - Use existing checks appropriate to the change and risk. For meaningful UI work, inspect the actual interface and relevant mobile or interaction states when available.
+- Web client tests are not run in CI or by `npm test`, and tests do not pin visual numbers (spacing, sizes, durations, easing or animation maths); Dan checks the look himself.
 - Report what changed, what was verified, and material limitations. Distinguish a local check from live or human verification.
 - Do not publish, deploy, send external messages, spend money, expose secrets, or destroy data without the required authorization. Prepare a reviewable result before requesting any missing approval.
 - Before finishing development work, update all project documents affected by the change in the same change: `PRODUCT.md` (requirements/scope), `DESIGN.md` (UI choices), `docs/architecture.md` (stack/data flows), `docs/agent-context.md` (setup/commands/constraints), `docs/decisions.md` (confirmed choices), `PLAN.md` (implementation progress), and relevant diagrams or references. Keep documentation consistent with the actual implementation. Read and update only relevant sections; distinguish proposals and unverified behavior.

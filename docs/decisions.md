@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Stop running web tests and stop pinning visual numbers
+
+The web client was the first prototype, is not maintained and is likely to be deprecated, so its tests no longer run: the web CI job lints and builds `@jarvis/web` and tests only `@jarvis/contracts`, and the root `npm test` script covers contracts, backend and vault mirror. The web source, its test files and its build and lint checks stay as they were, and `npm test --workspace @jarvis/web` still works by hand. The CI aggregate does not depend on the web test step, so `CI result` is unchanged. On iPhone, tests whose only assertion is a layout or animation number (spacing, sizes, durations, easing, orb and network motion, link opacity and pill placement) were deleted from JarvisCore; Dan checks the look himself. Tests of behaviour, data, state, parsing, networking, persistence and safety stay, including reduce-motion and low-power handling. [#2242](https://github.com/DanAakesen/jarvis/issues/2242), from the test audit on [#2233](https://github.com/DanAakesen/jarvis/issues/2233).
+
 ### 2026-12-08 · Repository events stay out of the proactive queue by default
 
 Repository (GitHub) events were the bulk of the waiting queue (87 of 91 on 7 December, see the entry below) and competed with mail and notes for the day's turns. The owner's decision: they are the least important thing for Jarvis to be proactive about, so they leave the proactive brain for now. [#2238](https://github.com/DanAakesen/jarvis/issues/2238).
