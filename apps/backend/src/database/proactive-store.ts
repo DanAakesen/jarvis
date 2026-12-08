@@ -141,11 +141,13 @@ export function proactiveSettingsFromRow(
   row: ProactiveSettingsRow,
   defaults: ProactiveSettings = defaultProactiveSettings(),
 ): ProactiveSettings {
+  const { github, ...stored } = parseJson<Partial<ProactiveSettings['sources']> & { github?: unknown }>(row.sources_json, {});
   return {
     paused: row.paused,
     monthlyBudgetDkk: row.monthly_budget_dkk,
     backgroundTurnsPerDay: row.background_turns_per_day,
-    sources: { ...defaults.sources, ...parseJson<Partial<ProactiveSettings['sources']>>(row.sources_json, {}) },
+    sources: { ...defaults.sources, ...stored },
+    ...(github === true ? { repositoryEvents: true } : {}),
     categories: parseCategories(row.categories_json, defaults.categories),
     suggestionScope: row.suggestion_scope === 'personal' || row.suggestion_scope === 'work' || row.suggestion_scope === 'all'
       ? row.suggestion_scope : defaults.suggestionScope,
@@ -231,7 +233,10 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             .input('paused', sql.Bit, updated.paused)
             .input('budget', sql.Int, updated.monthlyBudgetDkk)
             .input('backgroundTurns', sql.Int, updated.backgroundTurnsPerDay)
-            .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(updated.sources))
+            .input('sources', sql.NVarChar(sql.MAX), JSON.stringify({
+              ...updated.sources,
+              ...(updated.repositoryEvents === undefined ? {} : { github: updated.repositoryEvents }),
+            }))
             .input('categories', sql.NVarChar(sql.MAX), JSON.stringify(updated.categories))
             .input('suggestionScope', sql.NVarChar(16), updated.suggestionScope)
             .input('feeds', sql.NVarChar(sql.MAX), JSON.stringify(updated.newsFeeds))
@@ -289,6 +294,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
           await transaction.commit();
           if (current.paused !== updated.paused ||
               current.backgroundTurnsPerDay !== updated.backgroundTurnsPerDay ||
+              (current.repositoryEvents === true) !== (updated.repositoryEvents === true) ||
               sourceIds.some((source) => current.sources[source] !== updated.sources[source]) ||
               current.suggestionScope !== updated.suggestionScope ||
               Object.keys(updated.categories).some((category) =>

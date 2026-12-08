@@ -55,7 +55,7 @@ export function defaultProactiveSettings(): ProactiveSettings {
   };
 }
 
-export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'brainInstructions'>> & {
+export type ProactiveSettingsPatch = Partial<Pick<ProactiveSettings, 'paused' | 'monthlyBudgetDkk' | 'backgroundTurnsPerDay' | 'newsFeeds' | 'brainInstructions' | 'repositoryEvents'>> & {
   sources?: Partial<Record<SourceId, boolean>>;
   categories?: Partial<Record<FindingCategory, boolean>>;
   suggestionScope?: SuggestionScopePreference;
@@ -181,6 +181,7 @@ export function createMemoryProactiveStore(
         const previousPaused = settings.paused;
         const previousTurns = settings.backgroundTurnsPerDay;
         const previousSources = { ...settings.sources };
+        const previousRepositoryEvents = settings.repositoryEvents === true;
         settings = {
           ...settings,
           ...patch,
@@ -212,6 +213,7 @@ export function createMemoryProactiveStore(
         }
         if (previousPaused !== settings.paused ||
             previousTurns !== settings.backgroundTurnsPerDay ||
+            previousRepositoryEvents !== (settings.repositoryEvents === true) ||
             sourceIds.some((source) => previousSources[source] !== settings.sources[source]) ||
             previousScope !== settings.suggestionScope ||
             findingCategories.some((category) => previousCategories[category] !== settings.categories[category])) {

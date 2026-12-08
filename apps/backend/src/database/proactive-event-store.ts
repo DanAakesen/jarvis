@@ -501,6 +501,18 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       }
     },
 
+    async closePending(source, now, outcome) {
+      const { rowsAffected } = await pool.request()
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('source', sql.NVarChar(64), source)
+        .input('now', sql.DateTime2, now)
+        .input('outcome', sql.NVarChar(400), outcome.slice(0, 400))
+        .query(`UPDATE dbo.proactive_events SET processed_at = @now, claimed_until = NULL,
+            outcome = @outcome, reopenable = 0
+          WHERE owner_object_id = @owner AND source = @source AND processed_at IS NULL;`);
+      return rowsAffected[0] ?? 0;
+    },
+
     async hasWork(now) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)

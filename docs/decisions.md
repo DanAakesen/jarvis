@@ -17,6 +17,16 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Repository events stay out of the proactive queue by default
+
+Repository (GitHub) events were the bulk of the waiting queue (87 of 91 on 7 December, see the entry below) and competed with mail and notes for the day's turns. The owner's decision: they are the least important thing for Jarvis to be proactive about, so they leave the proactive brain for now. [#2238](https://github.com/DanAakesen/jarvis/issues/2238).
+
+- **Switch.** `repositoryEvents` in the Proactive settings, default off, changed through `PATCH /proactive/settings` without a deploy. While it is off the queue's entrance drops every `github` event, so nothing is stored, woken or spent. Before, these events followed only the Factory switch, which cannot be turned off without also muting worker results and Factory context; with Factory on they now also need `repositoryEvents`.
+- **Why not a new source id.** Adding `github` to `sourceIds` would break the shipped iPhone app, which decodes the source list into a closed enum, and would need a migration for the source tables' id constraints and the persisted PI situation shape. The boolean is stored under `github` in the existing `proactive_settings.sources_json`, so there is no migration, and it is absent from the `sources` list that clients decode. No screen shows it yet; adding one is a client change.
+- **Backlog.** On start-up, and on the next tick after the Proactive preferences change, pending `github` events are closed with the outcome `rule: repository_events_off` and are not processed. The step is idempotent and a closed event is not reopened.
+- **Other consumers untouched.** The switch gates only the queue entrance. Factory task starts from labelled issues, delivery reconciliation, the checks loop, project policy, Vault push sync and reminder planning, task status receipts and the Now feed alerts keep reading the same webhooks.
+- **Coming back.** Repository events can return through the scored priority policy of [#2229](https://github.com/DanAakesen/jarvis/issues/2229), which replaces the owner-class rule table; until then the switch is the only way in, and the two GitHub owner-class rules from [#2231](https://github.com/DanAakesen/jarvis/issues/2231) apply only while it is on.
+
 ### 2026-12-08 · Owner-class events first, and background events never eat the scheduled turns
 
 Background PI claimed waiting events oldest-first, so a backlog of the repository's own GitHub activity (87 of 91 waiting events on 7 December) spent the day's 12 turns within about an hour of the midnight reset and an owner mail that needed action was never reached. The rule is that PI acts within 2 hours of a real owner-relevant event, with the daily turn setting unchanged. [#2225](https://github.com/DanAakesen/jarvis/issues/2225).

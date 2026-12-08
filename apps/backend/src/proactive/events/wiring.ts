@@ -119,13 +119,30 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     async enqueue(event) {
       if (contextOnlyReason(event)) return;
       const resting = eventSourceSwitches(event);
-      if (resting.length > 0) {
-        const { sources } = await options.store.settings.read();
+      if (resting.length > 0 || event.source === 'github') {
+        const { sources, repositoryEvents } = await options.store.settings.read();
         if (resting.some((source) => !sources[source])) return;
+        // Repository events wake nothing unless the owner switched them on (#2238).
+        if (event.source === 'github' && repositoryEvents !== true) return;
       }
       const result = await queue.enqueue(event, options.now());
       if (result.inserted && event.baseline !== true) pipeline.wake();
     },
+  };
+  // Repository events already queued when they are off (a deploy, or the owner switching them off) are closed unread.
+  // Idempotent: it reads the switch each time and closes only what is still pending.
+  let closeRepositoryEventsDue = true;
+  const closeRepositoryEvents = async () => {
+    try {
+      const { repositoryEvents } = await options.store.settings.read();
+      if (repositoryEvents !== true) {
+        const closed = await queue.closePending('github', options.now(), 'rule: repository_events_off');
+        if (closed > 0) options.logger?.info({ closed }, 'proactive.repository_events_closed');
+      }
+      closeRepositoryEventsDue = false;
+    } catch {
+      options.logger?.warn({ reason: 'repository_events_close_failed' }, 'proactive.events');
+    }
   };
   const timer = createTimerProducer({
     sink, now: options.now, ...(options.usageStore ? { usageStore: options.usageStore } : {}),
@@ -147,10 +164,14 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
     ...(pipeline.enabled ? { allowed: () => pipeline.enabled!(AbortSignal.timeout(5_000)).catch(() => false) } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   });
-  const unsubscribe = options.store.settings.subscribePreferencesChanged(() => pipeline.wake());
+  const unsubscribe = options.store.settings.subscribePreferencesChanged(() => {
+    closeRepositoryEventsDue = true;
+    pipeline.wake();
+  });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
     tick: async (signal) => {
+      if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {
         const reconciled = await options.situation?.synchronizeFollowUps(AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
         if (reconciled?.changed) pipeline.wake();
@@ -161,6 +182,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
       return pipeline.tick(signal);
     },
     async start() {
+      await closeRepositoryEvents();
       await pipeline.start();
       timer.start();
       poller.start();

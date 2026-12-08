@@ -80,7 +80,7 @@ async function parseSettingsPatch(
       : { error: 'unsupported_preference' };
   }
   if (Object.keys(body).some((key) =>
-    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
+    !['paused', 'monthlyBudgetDkk', 'backgroundTurnsPerDay', 'sources', 'repositoryEvents', 'categories', 'suggestionScope', 'newsFeeds', 'brainInstructions',
       'expectedRevision'].includes(key))) {
     return undefined;
   }
@@ -119,6 +119,10 @@ async function parseSettingsPatch(
       selected[id] = source.enabled;
     }
     patch.sources = selected;
+  }
+  if (Object.hasOwn(body, 'repositoryEvents')) {
+    if (typeof body.repositoryEvents !== 'boolean') return undefined;
+    patch.repositoryEvents = body.repositoryEvents;
   }
   if (Object.hasOwn(body, 'categories')) {
     if (!Array.isArray(body.categories)) return undefined;
@@ -162,6 +166,7 @@ function responseSettings(settings: Awaited<ReturnType<ProactiveStore['settings'
     monthlyBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
     backgroundTurnsPerDay: settings.backgroundTurnsPerDay,
     sources: sourceIds.map((id) => ({ id, enabled: settings.sources[id] })),
+    repositoryEvents: settings.repositoryEvents === true,
     categories: findingCategories.map((id) => ({ id, enabled: settings.categories[id] })),
     suggestionScope: settings.suggestionScope,
     newsFeeds: settings.newsFeeds,
