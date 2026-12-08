@@ -298,6 +298,15 @@ describe('real SQL Server migration contract', () => {
     const candidate = { ...notice, id: '126', title: 'X post candidate', push: true, reset: false,
       watchIds: ['alpha'], semanticReviewCandidate: true, text: 'raw provider text must not persist' };
     await events.receive('126', ['alpha'], at, candidate);
+    const stored = await pool.request().input('day', sql.Char(10), at.toISOString().slice(0, 10))
+      .input('post', sql.VarChar(20), '126')
+      .query<{ pending_notice: string }>('SELECT pending_notice FROM dbo.x_watch_reads WHERE utc_day=CONVERT(date,@day,23) AND post_id=@post');
+    expect(stored.recordset).toHaveLength(1);
+    expect(stored.recordset[0]!.pending_notice).not.toContain('raw provider text');
+    expect(JSON.parse(stored.recordset[0]!.pending_notice)).toEqual({
+      title: 'X post candidate', createdAt: notice.createdAt, push: true, watchIds: ['alpha'], reset: false,
+      semanticReviewCandidate: true,
+    });
     const afterRestart = await createXPostStore(pool).next();
     expect(afterRestart).toMatchObject({ notice: {
       id: '126', semanticReviewCandidate: true, watchIds: ['alpha'], push: true,
@@ -305,7 +314,7 @@ describe('real SQL Server migration contract', () => {
     expect(JSON.stringify(afterRestart)).not.toContain('raw provider text');
     await events.acknowledge(afterRestart!);
     expect(await store.readXUsage!('2026-12')).toEqual([
-      { id: 'alpha', postReads: 2, estimatedUsd: 0.0075 },
+      { id: 'alpha', postReads: 3, estimatedUsd: 0.0125 },
       { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
       { id: 'research:recent', postReads: 1, estimatedUsd: 0.005 },
     ]);
