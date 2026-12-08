@@ -1982,6 +1982,25 @@ try {
     const stream = createTiboResetStream({
       getWatchlist: readXWatchlist,
       receive: async (postId, watchIds, receivedAt, notice, _signal, liveText) => {
+        if (notice?.semanticReviewCandidate) {
+          liveXContext.offer(postId, liveText);
+          // Keep the post and watch IDs as metadata only. The raw post stays in bounded memory
+          // until the existing PI event turn can assess it against the current owner interest.
+          await posts.receive(postId, watchIds, receivedAt, null);
+          if (!proactiveEventSink) {
+            logger.warn({ reason: 'review_queue_unavailable' }, 'proactive.x_candidate');
+            return;
+          }
+          await proactiveEventSink.enqueue({
+            source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + postId, material: postId,
+            occurredAt: new Date(notice.createdAt), summary: notice.title,
+            detail: {
+              postId, url: 'https://x.com/i/web/status/' + postId, watchIds: notice.watchIds ?? [],
+              delivery: notice.push ? 'push' : 'inbox', semanticReviewCandidate: true,
+            },
+          });
+          return;
+        }
         if (notice) liveXContext.offer(postId, liveText);
         await posts.receive(postId, watchIds, receivedAt, notice);
         if (notice) delivery.wake();

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { XWatchlist } from '@jarvis/contracts';
 import { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
 import { createInboxStore } from '../../inbox/store.js';
 import { buildApp } from '../../app.js';
@@ -11,6 +12,7 @@ import { createMemoryEventQueueStore, normalizeEvent } from '../../proactive/eve
 import { clashEvents, githubEvent, reminderFailureEvent } from '../../proactive/events/producers.js';
 import type { ProactiveEventInput } from '../../proactive/events/types.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
+import { createLiveXContext } from '../../proactive/x-live-context.js';
 import type { FindingCategory, SourceFact, SourceId } from '../../proactive/types.js';
 import { createPiArea } from '../area.js';
 import { createPiRoutes } from '../routes.js';
@@ -56,7 +58,8 @@ const emptySituation = (): Awaited<ReturnType<PiSituationService['read']>> => ({
 });
 
 /** The real brain loop and the real `message_dan` behind the real `/pi/mcp` door, with a scripted stand-in for the model. */
-function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, unknown>) => Promise<{ outcome: string; result: Record<string, unknown> }>) => Promise<void> = async () => {}, priority?: string) {
+function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, unknown>) => Promise<{ outcome: string; result: Record<string, unknown> }>) => Promise<void> = async () => {}, priority?: string,
+  liveXContext?: ReturnType<typeof createLiveXContext>, xWatchlist?: XWatchlist) {
   const queue = createMemoryEventQueueStore();
   const piStore = createMemoryPiStore(() => NOW);
   const proactive = createMemoryProactiveStore(owner);
@@ -104,6 +107,8 @@ function setup(decide: (wake: ScriptedWake, tell: (arguments_: Record<string, un
   });
   const brain = createBrain({
     queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner,
+    ...(liveXContext ? { takeLiveSourceContext: liveXContext.take } : {}),
+    ...(xWatchlist ? { readXWatchlist: async () => xWatchlist } : {}),
     ...(priority ? { readWakeSources: (context, recordPriority) => readWakeSources([], context, {
       read: async path => ({ path, sha: 'b'.repeat(40), content: priority }),
     }, recordPriority) } : {}),
@@ -209,6 +214,46 @@ describe('a wake about each new signal can tell Dan through the real message_dan
     expect(t.gateway.wakes).toHaveLength(1);
     expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toEqual([]);
     expect(t.pushes).toEqual([]);
+  });
+
+  it('lets PI review an irrelevant provider candidate without creating an immediate Inbox item or push', async () => {
+    const liveXContext = createLiveXContext();
+    const xWatchlist: XWatchlist = { watches: [{ id: 'dot', handle: null,
+      interest: 'Voice calls in Dot stay connected when the app is in the background', enabled: true, delivery: 'push' }] };
+    const t = setup(async wake => {
+      expect(printedEvent(wake.body, 'watch.matched').line)
+        .not.toContain('Dot voice calls were mentioned in a cafe audio menu; the post only announces winter hours.');
+      expect(wake.body).toContain('Dot voice calls were mentioned in a cafe audio menu; the post only announces winter hours.');
+      expect(wake.body).toContain('Voice calls in Dot stay connected when the app is in the background');
+      expect(wake.body).toContain('do not call search_x to retrieve it again');
+    }, undefined, liveXContext, xWatchlist);
+    await t.proactive.settings.patch({ sources: { x: true } });
+    liveXContext.offer('102', 'Dot voice calls were mentioned in a cafe audio menu; the post only announces winter hours.');
+    await t.offer({ source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:102', summary: 'X post candidate',
+      detail: { postId: '102', url: 'https://x.com/i/web/status/102', watchIds: ['dot'], delivery: 'push', semanticReviewCandidate: true },
+      occurredAt: NOW });
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toEqual([]);
+    expect(t.pushes).toEqual([]);
+  });
+
+  it.each(['inbox', 'push'] as const)('keeps the existing %s delivery choice after a positive semantic review', async delivery => {
+    const liveXContext = createLiveXContext();
+    const xWatchlist: XWatchlist = { watches: [{ id: 'dot', handle: null,
+      interest: 'Voice calls in Dot stay connected when the app is in the background', enabled: true, delivery }] };
+    const t = setup(async (wake, tell) => {
+      const eventId = printedEvent(wake.body, 'watch.matched').id;
+      expect((await tell({ title: 'The app keeps the call connected', text: 'The background handoff works as expected.',
+        category: 'news', suggestionScope: 'personal', evidenceSources: ['x'], eventIds: [eventId] })).outcome).toBe('ok');
+    }, undefined, liveXContext, xWatchlist);
+    await t.proactive.settings.patch({ sources: { x: true } });
+    liveXContext.offer('103', 'Voice calls in Dot now stay connected when you switch apps.');
+    await t.offer({ source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:103', summary: 'Post candidate for an X watch',
+      detail: { postId: '103', url: 'https://x.com/i/web/status/103', watchIds: ['dot'], delivery, semanticReviewCandidate: true },
+      occurredAt: NOW });
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+    expect([...t.vault.files.keys()].filter(path => path.startsWith('Inbox/'))).toHaveLength(1);
+    expect(t.pushes).toHaveLength(delivery === 'push' ? 1 : 0);
   });
 
   it.each(['push', 'inbox'])('delivers the finding and source link under the %s policy', async delivery => {
