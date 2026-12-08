@@ -32,6 +32,7 @@ export function digestChange(event: ProactiveEventInput, now: Date): ProactiveEv
 export function digestFact(source: SourceId, fact: SourceFact, now: Date, baseline: boolean): ProactiveEventInput {
   const identity = createHash('sha256').update(fact.identity ?? fact.ref).digest('hex');
   const material = { ref: fact.ref, label: fact.label, text: fact.text, dueAt: fact.dueAt ?? null };
+  const subjectMs = Date.parse(fact.startsAt ?? fact.dueAt ?? '');
   return digestChange({
     source, kind: 'observation.changed', dedupeKey: `${source}:digest:${identity}`,
     identity: `${source}:digest:${identity}`,
@@ -39,6 +40,10 @@ export function digestFact(source: SourceId, fact: SourceFact, now: Date, baseli
     detail: { ref: fact.ref, scope: fact.taskScope, detail: fact.text.slice(0, 550) },
     material: createHash('sha256').update(JSON.stringify(material)).digest('hex'),
     occurredAt: now, baseline,
+    signals: {
+      ...(Number.isFinite(subjectMs) ? { subjectAt: new Date(subjectMs) } : {}),
+      ...(fact.highPriority ? { importance: 'high' as const } : {}),
+    },
   }, now);
 }
 
@@ -53,6 +58,7 @@ export function vaultChangeEvent(change: VaultIndexChange, now: Date): Proactive
       summary: 'The owner updated their cross-project priorities in p0.md',
       detail: { ref: 'p0.md', blob: change.blob, ...edit },
       material: change.blob, occurredAt: now,
+      signals: { ownerDirect: true, importance: 'high' },
     };
   }
   return {

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { GithubWebhookMapping } from '../../github/webhook-mapping.js';
 import type { ProactiveSource, SourceFact } from '../types.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
+import { groupKey } from './priority/signals.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
 import { createSourceChangePoller, createTimerProducer, detectCostSpike } from './scheduled-producers.js';
 import { EVENT_DETAIL_MAX_BYTES, eventClass, type ProactiveEventInput } from './types.js';
@@ -75,6 +76,29 @@ describe('GitHub and alert producers', () => {
       input('mail', 'message.read'), input('mail', 'message.archived'), input('github', 'push'), input('github', 'release.published'),
       input('weather', 'observation.changed'), input('timer', 'review'), input('worker', 'task.done'), input('cost', 'spike.daily'),
     ]) expect(eventClass(background), `${background.source}:${background.kind}`).toBe('background');
+  });
+
+  it('marks the failures, alerts and checks an owner-class producer raises as important, so decay never closes them unseen', () => {
+    const check = {
+      kind: 'check_run', repository: 'DanAakesen/jarvis', headSha: 'a'.repeat(40), pullRequestNumbers: [], status: 'completed',
+      conclusion: 'failure', id: 5, name: 'CI', branch: 'main', defaultBranch: 'main', completedAt: '2026-11-15T09:59:00.000Z',
+    } as const satisfies GithubWebhookMapping;
+    expect(githubEvent(workflow, NOW)!.signals?.importance).toBe('high');
+    expect(githubEvent(check, NOW)!.signals?.importance).toBe('high');
+    expect(githubEvent({ ...workflow, conclusion: 'success' }, NOW)!.signals?.importance).toBeUndefined();
+    expect(githubEvent({ ...workflow, name: 'CI', deploymentWorkflow: false }, NOW)!.signals?.importance).toBeUndefined();
+    expect(alertEvent({ type: 'deployment_failure', dedupeKey: 'd:1', title: 'Deploy failed', link: null }, NOW)!.signals?.importance).toBe('high');
+  });
+
+  it('groups events of one repository by an opaque key and keeps another repository apart', () => {
+    const own = githubEvent(workflow, NOW)!;
+    const other = githubEvent({ ...workflow, repository: 'someone/else', id: 43 }, NOW)!;
+    expect(own.signals?.group).toBe(groupKey('DanAakesen/jarvis'));
+    expect(other.signals?.group).toBe(groupKey('someone/else'));
+    expect(own.signals?.group).not.toBe(other.signals?.group);
+    expect(JSON.stringify(own.signals)).not.toContain('DanAakesen');
+    expect(groupKey('ab', 'c')).not.toBe(groupKey('a', 'bc'));
+    expect(groupKey(undefined, null, '')).toBeUndefined();
   });
 
   it('maps deployment results and ignores pushes, issue labels and a pull request Jarvis recorded itself', () => {
@@ -307,6 +331,13 @@ describe('mail and calendar change poller', () => {
     expect(sink.enqueue.mock.calls[1]![0].dedupeKey).not.toBe(sink.enqueue.mock.calls[0]![0].dedupeKey);
     expect(sink.enqueue.mock.calls[1]![0].detail).toMatchObject({ startsAt: '2026-11-17T09:00:00.000Z' });
     expect(factEvent('calendar', fact('x'), NOW).occurredAt).toEqual(NOW);
+  });
+
+  it('tells the scorer when the subject is and that the owner is concerned, never the content or the source name', () => {
+    const planning = fact('Planning', { kind: 'event', startsAt: '2026-11-16T09:00:00.000Z', endsAt: '2026-11-16T10:00:00.000Z' });
+    expect(factEvent('calendar', planning, NOW).signals)
+      .toEqual({ ownerDirect: true, subjectAt: new Date('2026-11-16T09:00:00.000Z') });
+    expect(factEvent('mail', fact('From Anna: Invoice'), NOW).signals).toEqual({ ownerDirect: true });
   });
 
   it('keeps a provider identity stable when list position changes', () => {

@@ -95,6 +95,8 @@ import { createGithubWebhookModule } from './github/webhook.js';
 import { isVaultDefaultBranchPush } from './github/webhook-mapping.js';
 import { vaultChangeEvent } from './proactive/events/digest.js';
 import { alertEvent, githubEvent, workerEvent } from './proactive/events/producers.js';
+import { createPriorityService } from './proactive/events/priority/service.js';
+import { createFoundryPriorityScorer } from './proactive/events/priority/model-scorer.js';
 import type { ProactiveEventSink } from './proactive/events/types.js';
 import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
@@ -2079,6 +2081,19 @@ try {
             : '',
           decisionLog: createDecisionLog({ area: piArea }), extras: watches, owner: config.auth.ownerObjectId,
           timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(), logger,
+          priority: createPriorityService({
+            queue, policies: proactiveStore.priorities, spend: proactiveStore.spend,
+            scorer: createFoundryPriorityScorer({
+              modelCatalogue,
+              getCredentialToken: async (scope, signal) => {
+                const token = await credential?.getToken(scope, { abortSignal: signal });
+                if (!token) throw new Error('Token unavailable');
+                return token.token;
+              },
+              foundryProjectEndpoint: config.foundryProjectEndpoint,
+            }),
+            log: (level, fields) => logger[level](fields, 'pi.priority'),
+          }),
         });
         return brainHandle;
       },

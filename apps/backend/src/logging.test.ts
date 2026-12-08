@@ -570,6 +570,8 @@ describe('structured log export', () => {
     ['proactive.event_producer', { reason: 'source_poll_failed', source: 'weather' }],
     ['proactive.event_producer', { reason: 'source_observe_failed', source: 'todos', stage: 'observe', sqlNumber: 547 }],
     ['proactive.event_source', { reason: 'timeout', source: 'mail' }],
+    ['pi.priority', { reason: 'scorer_failed', failure: 'unavailable' }],
+    ['pi.priority', { policyVersion: 3, waiting: 12, closed: 4, collapsed: 2, model: 6, fallback: 0, deferred: 0 }],
     ['proactive.tibo_stream', { state: 'credits_required' }],
     ['proactive.tibo_stream', { state: 'connected' }],
   ])('exports only the own words and numbers of %s and strips everything else', (event, fields) => {

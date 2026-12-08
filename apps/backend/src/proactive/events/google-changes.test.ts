@@ -5,6 +5,7 @@ import { createGoogleModule } from '../../google/tools.js';
 import { createGoogleApiClient, GoogleApiError } from '../../google/api-client.js';
 import { createGoogleTokenProvider } from '../../google/oauth.js';
 import { createGoogleChanges } from './google-changes.js';
+import { groupKey } from './priority/signals.js';
 import type { ProactiveEventInput } from './types.js';
 
 function fixture(get: (path: URL) => Record<string, unknown> | Promise<Record<string, unknown>>) {
@@ -129,6 +130,8 @@ describe('Google proactive synchronization', () => {
     expect(f.events.map(e => e.kind)).toEqual(['message.new', 'message.new', 'message.archived']);
     expect(f.events[0]!.dedupeKey).toBe(f.events[1]!.dedupeKey);
     expect(f.events.every(e => e.detail?.messageId === 'm')).toBe(true);
+    expect(f.events.filter(e => e.kind === 'message.new').every(e => e.signals?.ownerDirect === true)).toBe(true);
+    expect(f.events.filter(e => e.kind === 'message.new').every(e => e.signals?.group === groupKey('t'))).toBe(true);
   });
 
   it('only reads primary calendar changes, including future moves and sparse cancellations', async () => {
@@ -156,6 +159,7 @@ describe('Google proactive synchronization', () => {
     expect(new Set(requested)).toEqual(new Set(['/calendars/primary/events']));
     expect(f.events.map(e => e.kind)).toEqual(['event.moved', 'event.cancelled']);
     expect(f.events[0]?.detail).toMatchObject({ eventId: 'event-1', previousStart: '2027-07-14', start: '2027-09-10' });
+    expect(f.events[0]?.signals).toEqual({ ownerDirect: true, subjectAt: new Date('2027-09-10') });
     expect(f.events[1]?.detail).toMatchObject({ title: 'Offsite', start: '2027-09-10' });
   });
 
