@@ -145,7 +145,7 @@ Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths
 
 An iPhone edit and folder move use the original blob SHA and one Vault commit. The filename stays the same; a stale source or occupied destination leaves the draft unsaved.
 
-<a name="daily-integration-boundary-p12-01"></a>
+<a name="daily-integration-boundary"></a>
 
 ### Daily integration boundary
 
