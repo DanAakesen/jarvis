@@ -17,6 +17,7 @@ import {
   Image,
   File,
 } from "@phosphor-icons/react";
+import { ComposerDock } from "./ComposerDock";
 import { useVisualFeed } from "./useVisualFeed";
 import { ComposerGlass } from "./ComposerGlass";
 import { CameraCapture } from "./CameraCapture";
@@ -32,6 +33,7 @@ export function ChatComposer({
   composer,
   onVoice,
   onSend,
+  dock,
 }: {
   chat: PreviewChat;
   reduced: boolean;
@@ -39,6 +41,8 @@ export function ChatComposer({
   composer: RefObject<HTMLTextAreaElement | null>;
   onVoice: () => void;
   onSend?: () => void;
+  /** The one-row floating composer of the Jarvis design system (Home). Same behaviour, different layout. */
+  dock?: boolean;
 }) {
   const { state, dispatch, busy } = chat;
   const [more, setMore] = useState(false);
@@ -98,7 +102,32 @@ export function ChatComposer({
     }
     onSend?.();
   };
+  const menuItems=[{ label: "Photos", Icon: Image },{ label: "Camera", Icon: Camera },{ label: "Files", Icon: File },...visual.actions];
+  function choose(label:string){
+    setMore(false);
+    const action=visual.actions.find(a=>a.label===label);
+    if(action)void action.run();
+    else if(label==="Camera"){visual.stop();setCamera(true);}
+    else pick(label==="Photos");
+  }
+  const toggleDictation=()=>dispatch(dictating?{ type: "finish-dictation" }:{ type:"capture", input:"dictation",selection:composer.current?{
+    original:state.draft,start:composer.current.selectionStart,end:composer.current.selectionEnd
+  }:undefined });
+  const picked=<input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]));event.currentTarget.value="";}}/>;
+  const notices=<>
+      {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send">{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
+      {chat.attachments.error&&<p role="alert">{chat.attachments.error}</p>}
+      {chat.attachments.uploading&&<span role="status" className={dock?"jv-wait":undefined}>Attaching files…</span>}
+      {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
+      {chat.error && <div className="composer-sync" role="status"><span>{chat.error}</span>
+        {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
+      </div>}
+  </>;
   if(camera)return <CameraCapture onClose={()=>setCamera(false)} onPhoto={file=>chat.attachments.add([file])}/>;
+  if(dock)return <ComposerDock field={composer} bind={focusComposer} text={text} busy={busy} live={chat.live} dictating={dictating} slot={slot} sendLabel={sendLabel}
+    more={more} setMore={setMore} plus={plus} menu={menu} menuItems={menuItems} choose={choose} menuDisabled={chat.attachments.items.length>=5||chat.attachments.uploading}
+    send={send} stop={()=>dispatch({type:"stop"})} voice={onVoice} toggleDictation={toggleDictation} cancelDictation={()=>dispatch({type:"cancel-capture"})}
+    draft={value=>dispatch({type:"draft",text:value})} paste={files=>chat.attachments.add(files)} reduced={reduced}>{visual.controls}{picked}{notices}</ComposerDock>;
   return (
     <form
       className={`chat-composer ${dictating ? "is-dictating" : ""}`}
@@ -146,15 +175,9 @@ export function ChatComposer({
         }}
       />
       {visual.controls}
-      <input hidden ref={picker} type="file" multiple onChange={event=>{chat.attachments.add(Array.from(event.currentTarget.files??[]));event.currentTarget.value="";}}/>
+      {picked}
       <ComposerGlass/>
-      {!!chat.attachments.items.length&&<div className="composer-files" aria-label="Files to send">{chat.attachments.items.map(item=><span key={item.key}><File size={14}/>{item.file.name}<IconButton disabled={chat.attachments.uploading} label={"Remove "+item.file.name} onClick={()=>chat.attachments.clear([item.key])}><X size={12}/></IconButton></span>)}</div>}
-      {chat.attachments.error&&<p role="alert">{chat.attachments.error}</p>}
-      {chat.attachments.uploading&&<span role="status">Attaching files…</span>}
-      {chat.conflict && <div role="alert">Your draft changed on another device. <Button type="button" onClick={()=>chat.chooseDraft(false)}>Use other draft</Button><Button type="button" onClick={()=>chat.chooseDraft(true)}>Keep mine</Button><details><summary>Compare</summary><p>{chat.conflict.text}</p></details></div>}
-      {chat.error && <div className="composer-sync" role="status"><span>{chat.error}</span>
-        {chat.retrySync&&<Button type="button" variant="quiet" onClick={chat.retrySync}>Reconnect</Button>}
-      </div>}
+      {notices}
       <div className="composer-actions">
         <div className="composer-plus-anchor">
           <IconButton
@@ -187,25 +210,14 @@ export function ChatComposer({
                 exit={{ opacity: 0 }}
                 transition={{ duration: reduced ? 0 : 0.16 }}
               >
-                {[
-                  { label: "Photos", Icon: Image },
-                  { label: "Camera", Icon: Camera },
-                  { label: "Files", Icon: File },
-                  ...visual.actions,
-                ].map(({ label, Icon }) => (
+                {menuItems.map(({ label, Icon }) => (
                   <Button
                     variant="quiet"
                     key={label}
                     type="button"
                     role="menuitem"
                     disabled={chat.attachments.items.length>=5 || chat.attachments.uploading}
-                    onClick={()=>{
-                      setMore(false);
-                      const action=visual.actions.find(a=>a.label===label);
-                      if(action)void action.run();
-                      else if(label==="Camera"){visual.stop();setCamera(true);}
-                      else pick(label==="Photos");
-                    }}
+                    onClick={()=>choose(label)}
                   >
                     <Icon size={18} />
                     {label}
@@ -256,15 +268,7 @@ export function ChatComposer({
                   : chat.live ? "Dictate a message" : "Dictate a message · preview"
             }
             aria-pressed={dictating}
-            onClick={() =>
-              dispatch(
-                dictating
-                  ? { type: "finish-dictation" }
-                  : { type:"capture", input:"dictation",selection:composer.current?{
-                    original:state.draft,start:composer.current.selectionStart,end:composer.current.selectionEnd
-                  }:undefined },
-              )
-            }
+            onClick={toggleDictation}
           >
             <span
               className={`action-icon composer-icon ${dictating ? "" : "composer-icon-mic"}`}

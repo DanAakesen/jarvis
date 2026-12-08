@@ -1,7 +1,6 @@
-import type { HealthRoute } from "./HomeActivity";
+import type { HealthRoute } from "./health-data";
 import { AccountAccess } from "../ui/AccountAccess";
 import { Activity, type useActivity } from "../ui/Activity";
-import "./desktop-overview.css";
 import "./desktop-insights.css";
 import { OpenPanelLink } from "../ui/OpenPanelLink";
 import type { PanelTabs } from "./usePanelTabs";
@@ -31,6 +30,7 @@ import type {Detail} from "./SearchPane";
 const RecordPane=lazy(()=>import("./SearchPane").then(m=>({default:m.SearchPane})));
 const DesktopCalendar=lazy(()=>import("./DesktopCalendar").then(m=>({default:m.DesktopCalendar})));
 const AppearanceView=lazy(()=>import("../ui/AppearanceView").then(m=>({default:m.AppearanceView})));
+const HomeView=lazy(()=>import("../home/HomeView").then(m=>({default:m.HomeView})));
 const DesktopOverview=lazy(()=>import("./DesktopOverview").then(m=>({default:m.DesktopOverview})));
 
 export default function FullChatApp({
@@ -101,6 +101,12 @@ export default function FullChatApp({
     if(!panelTabs.newTab(url))return false;
     workspace.setPanel(true);return true;
   },[]);
+  const home=desktopPage==="home"&&(!window.jarvisWindow||!!account);
+  const headingActions=<div className="full-heading-actions">
+    {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
+    {(!window.jarvisWindow||account)&&<Activity key={account} feed={attention} library={library} openTask={inspectTask}/> }
+    {!desktopPage&&section==="chat"&&<IconButton label={workspace.display.panelOpen?"Hide side panel":"Show side panel"} aria-expanded={workspace.display.panelOpen} aria-controls="chat-side-panel" onClick={()=>workspace.setPanel(!workspace.display.panelOpen)}><SidebarSimple size={19} style={{transform:"scaleX(-1)"}}/></IconButton>}
+  </div>;
   function pageContent(){
     if(!desktopPage && section==="chat") {
       const {display}=workspace;
@@ -119,9 +125,12 @@ export default function FullChatApp({
       case "usage": return <DesktopUsage key={account??"preview"} account={account} openTask={location=>{attention.setFactory(location);attention.navigate();}}/>;
       case "status": return <DesktopStatus account={account}/>;
       case "calendar": return <DesktopCalendar account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
+      case "home": return <HomeView key={account??"preview"} account={account} library={library} chat={chat} reduced={reduced} actions={headingActions}
+        records={{inspectNote,inspectTask,createRecord}} navigate={openDestination}
+        openHealth={route=>{setHealthRoute(route);openDestination("health");}}
+        openFactory={location=>{if(location)attention.setFactory(location);openDestination("factory");}}/>;
       case "knowledge":
-      case "search":
-      case "home": return <DesktopOverview key={account??"preview"} pane={panelTabs} records={{inspectNote,inspectTask,createRecord}} openHealth={route=>{setHealthRoute(route);openDestination("health");}} account={account} openCalendar={()=>openDestination("calendar")} page={desktopPage==="knowledge"?"search":desktopPage} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
+      case "search": return <DesktopOverview key={account??"preview"} pane={panelTabs} account={account} library={library} chat={chat} reduced={reduced} navigate={openDestination}/>;
     }
   }
   return (
@@ -145,16 +154,12 @@ export default function FullChatApp({
         <DesktopNavigation current={desktopPage??section} onOpen={openDestination} reduced={reduced}/>
         <div className="desktop-columns">
         <OpenPanelLink.Provider value={!desktopPage && section==="chat" ? openLink : null}>
-        <main className="full-chat-main" data-home={desktopPage==="home"&&(!window.jarvisWindow||!!account)} data-chat={!desktopPage && section==="chat" && (!window.jarvisWindow || !!account)}>
-          <header className="full-chat-heading">
+        <main className="full-chat-main" data-home={home} data-chat={!desktopPage && section==="chat" && (!window.jarvisWindow || !!account)}>
+          {/* Home draws its own page header from the design system and places these actions in it. */}
+          {!home&&<header className="full-chat-heading">
             <h1>{navigationLabel(desktopPage??section)}</h1>
-            <div className="full-heading-actions">
-              {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
-              {(!window.jarvisWindow||account)&&<Activity key={account} feed={attention} library={library} openTask={inspectTask}/> }
-              {!desktopPage&&section==="chat"&&<IconButton label={workspace.display.panelOpen?"Hide side panel":"Show side panel"} aria-expanded={workspace.display.panelOpen} aria-controls="chat-side-panel" onClick={()=>workspace.setPanel(!workspace.display.panelOpen)}><SidebarSimple size={19} style={{transform:"scaleX(-1)"}}/></IconButton>}
-
-            </div>
-          </header>
+            {headingActions}
+          </header>}
           <motion.div key={desktopPage??section} className="desktop-page-content" data-destination={desktopPage??section}
             initial={reduced?false:{opacity:0.76,y:5}} animate={{opacity:1,y:0}}
             transition={{duration:reduced?0:.19,ease:[.16,1,.3,1]}}>

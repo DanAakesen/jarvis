@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Windows Home is rebuilt on the Jarvis design system
+
+The Windows Home page was replaced in place by the Home of the Jarvis design system: six widgets the user can rename, move, resize, remove and add, and a floating composer. The design tokens and components live in `apps/windows/src/design`, scoped to the `.jv` class, so the other Windows pages keep their current look until each is rebuilt. Widgets show only data the app already reads; a figure the app cannot read is left out, not invented. The layout is stored per PC for now; syncing it between devices is undecided. Quick capture (new task, log workout, log lift) and the inline event editor left Home; they remain in Tasks, Health and Calendar.
+
 ### 2026-12-08 · Push notifications show plain text, not Markdown
 
 PI writes messages as Markdown for Chat, and the same text fed the push alert, so a link appeared as `[label](long encoded URL)`. One shared `markdownToPlainText` (`apps/backend/src/push/notification-text.ts`) now reduces every title, Chat preview and proactive body: a link shows its label, emphasis, code marks, headings, quotes and bullets reduce to text, and text that only looks like Markdown (`[room 4]`, `2 * 3 * 4`, `12. december`) stays. Chat keeps the Markdown. Shortening uses `shortenAtWord` and ends at a word boundary with `…`. The limits are unchanged: 160 characters for previews, 60 for titles, and the 4,096-byte APNs payload for a proactive body; PI messages are capped at 1,500 characters, so the payload limit rarely applies. The fix is backend-only: Windows toasts use fixed strings, Web Push and the other native paths already carry plain text, and a delivery queued before deploy keeps its stored preview. [#2228](https://github.com/DanAakesen/jarvis/issues/2228).

@@ -74,6 +74,7 @@ export function sampleChange(entry:Lift|Workout,patch:Record<string,unknown>|nul
 }
 
 export type Period = "Day"|"Week"|"Month"|"All";
+export type HealthRoute={metric:Metric;period:Period};
 export type Row=Record<string,string|number|null>;
 export const sources={training:"daily.health.workouts",steps:"daily.health.metrics",sleep:"daily.health.sleep",nutrition:"daily.nutrition.days"};
 export const dayKey={training:"workout_date",steps:"metric_date",sleep:"sleep_date",nutrition:"meal_date"};

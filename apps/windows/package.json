@@ -21,6 +21,8 @@
   },
   "dependencies": {
     "@azure/msal-node": "7.2.3",
+    "@fontsource-variable/geist": "5.3.0",
+    "@fontsource-variable/geist-mono": "5.3.0",
     "@jarvis/contracts": "file:../../packages/contracts",
     "@phosphor-icons/react": "2.1.10",
     "motion": "14.10.1",

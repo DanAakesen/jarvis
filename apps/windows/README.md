@@ -81,6 +81,17 @@ Use `src/ui/Controls.tsx` for buttons, icon actions, pills, rows, dropdowns and 
 The `--control-*` tokens and variant styles live in `src/ui/controls.css` and
 apply across all three views. View styles handle layout and specialized motion.
 
+## Home and the design system
+
+Home (`src/home`) is the first page built from the Jarvis design system. Later pages reuse the same parts:
+
+- `src/design/tokens.css` holds the colour, spacing, radius and type tokens for the four accent themes in light and dark. `src/design/components.css` holds the components (panel, button, segmented control, chip, table, KPI tile, timeline, menu, composer dock and more).
+- Everything is scoped to the `.jv` class, because some token names (`--page`, `--surface`, `--focus`) also exist in the older stylesheets with other values. A page opts in by putting `jv` on its root element; pages without it are unchanged.
+- The page follows Appearance: light or dark, the gradient, frost and glass sliders, card glow, background motion, reduced motion and solid glass. The accent picks the nearest of the four design themes (`src/design/theme.mjs`).
+- Geist and Geist Mono are bundled with `@fontsource-variable`, because the content security policy allows no remote fonts.
+- `src/design/Widget.tsx`, `Menu.tsx` and `charts.tsx` are the React parts: the widget frame with its loading, empty and error states, the popup menu, and the small charts.
+- The Home layout is stored on this PC under `jarvis.windows.home.v1`. `src/home/home-layout.mjs` repairs whatever it reads.
+
 ## Chat and full view
 
 - Press Enter to send and Shift+Enter for a new line. During a turn, type to steer or use Stop.

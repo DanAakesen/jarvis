@@ -26,7 +26,7 @@ function NutritionBudget({account,children}:{account:string|null;children:ReactN
   </section></GoalBudget.Provider>;
 }
 import type { Period } from "./health-data";
-import type { HealthRoute } from "./HomeActivity";
+import type { HealthRoute } from "./health-data";
 type Range = {period:Period; date:string};
 function PeriodReadings({metric,range,account,onChange}:{
   metric:Metric;range:Range;account:string|null;onChange:(next:Range)=>void;

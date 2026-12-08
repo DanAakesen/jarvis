@@ -48,6 +48,9 @@ export function ChartGoals({metric}:{metric?:"sleep"|"nutrition"}){
   </section>;
 }
 
+/** A daily chart goal saved on this PC. */
+export const useChartGoal=(goal:Goal)=>useSyncExternalStore(subscribe,()=>read(goal));
+
 export const GoalBudget=createContext<Budget|null>(null);
 export function GoalBar({goal,value,day}:{goal:Goal|"Protein";value:unknown;day?:string}){
   const budget=useContext(GoalBudget);

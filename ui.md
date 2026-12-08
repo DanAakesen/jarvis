@@ -44,7 +44,7 @@ Widgets and Live Activities are glanceable summaries and routes back into the re
 
 ## Windows
 
-`apps/windows` is one Electron app that switches between an always-on-top widget and a desktop window; see its [README](apps/windows/README.md). The widget has Notes, Tasks and Chat tabs, a button that expands to the desktop window and a **More options** menu with the Orb only and Mini bar modes. The desktop sidebar (`apps/windows/src/chat/DesktopNavigation.tsx`) lists Home, Search (Ctrl+K), Chat, Notes, Tasks, Calendar, Factory, Health, Usage and Service status, with Settings in the footer; Appearance opens from Settings. Desktop, widget and embedded-browser turns route to Jarvis. Voice can use a tab explicitly shared at call start. See the [backend contract](docs/ios/integration-contract.md#windows-turns-and-embedded-tabs).
+`apps/windows` is one Electron app that switches between an always-on-top widget and a desktop window; see its [README](apps/windows/README.md). The widget has Notes, Tasks and Chat tabs, a button that expands to the desktop window and a **More options** menu with the Orb only and Mini bar modes. The desktop sidebar (`apps/windows/src/chat/DesktopNavigation.tsx`) lists Home, Search (Ctrl+K), Chat, Notes, Tasks, Calendar, Factory, Health, Usage and Service status, with Settings in the footer; Appearance opens from Settings. Home (`apps/windows/src/home/HomeView.tsx`) shows the Activity, Calendar, Tasks, Notes, Factory and Usage widgets above a floating composer; **Edit Home** rearranges them. Desktop, widget and embedded-browser turns route to Jarvis. Voice can use a tab explicitly shared at call start. See the [backend contract](docs/ios/integration-contract.md#windows-turns-and-embedded-tabs).
 
 ## CarPlay
 

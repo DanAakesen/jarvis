@@ -34,33 +34,35 @@ void app.whenReady().then(async()=>{
  assert(await run(()=>!document.querySelector('.nav-back') &&
     !!document.querySelector('.window-titlebar [aria-label="Return to widget"]') &&
     !document.querySelector('.full-heading-actions > span')));
- assert(await run(()=>{const el=s=>document.querySelector(s).getBoundingClientRect(),a=el('.overview-scroll');return a.top<=el('.full-chat-heading').top+1&&a.bottom>el('.chat-composer').bottom}));
- // Use only the isolated sample calendar.
+ // Home draws its own header, six widgets and the floating composer. Use only the isolated sample data.
  assert(await run(()=>!window.jarvisWindow));
- await click("New event today");await delay(200);
- const saveEvent=async title=>{
-   await run(text=>{
-     const field=document.querySelector('.today-schedule .calendar-editor input');
-     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(field,text);
-     field.dispatchEvent(new Event('input',{bubbles:true}));
-   },title);
-   await delay(80);
-   await click('Open Calendar');await delay(650);
-   assert.equal(await run(()=>document.querySelector('.desktop-calendar .calendar-editor input').value),title);
-   await click('Home');await delay(650);
-   assert.equal(await run(()=>document.querySelector('.today-schedule .calendar-editor input').value),title);
-   await run(()=>document.querySelector('.today-schedule form').requestSubmit());await delay(200);
-   await run(name=>[...document.querySelectorAll('.schedule-entry')].find(row=>row.innerText.includes(name)).click(),title);
-   await delay(300);
-   assert.equal(await run(()=>document.querySelector('.today-schedule .calendar-editor input').value),title);
- };
- await saveEvent("Design review");await saveEvent("Windows design review");
- if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'agenda.png',(await wc.capturePage()).toPNG());
- await click('Delete');await delay(100);
- assert(await run(()=>!!document.querySelector('.today-schedule form')));
- await click('Confirm delete');await delay(180);
- assert(await run(()=>!document.querySelector('.today-schedule').textContent.includes('Windows design review')));
- console.log("Home event creation, edit, reopen and confirmed removal passed.");
+ for(let i=0;i<100&&!await run(()=>!!document.querySelector('.jv-widgets'));i++)await delay(50);
+ assert(await run(()=>!document.querySelector('.full-chat-heading')&&!!document.querySelector('.jv-pagehead .full-heading-actions')));
+ assert.equal(await run(()=>document.querySelectorAll('.jv-widgets [data-widget]').length),6);
+ assert(await run(()=>{const el=s=>document.querySelector(s).getBoundingClientRect(),page=el('.jv-home-page'),dock=el('.jv-dock');return dock.bottom<=page.bottom&&dock.top>el('.jv-pagehead').bottom&&Math.abs((dock.left+dock.right)/2-(page.left+page.right)/2)<2}));
+ const calendarView=name=>run(text=>[...document.querySelectorAll('[data-widget=calendar] .jv-seg button')].find(b=>b.textContent===text).click(),name);
+ await calendarView('Week');await delay(150);
+ assert(await run(()=>document.querySelectorAll('[data-widget=calendar] .jv-week__day').length===7));
+ await calendarView('Month');await delay(150);
+ assert(await run(()=>!!document.querySelector('[data-widget=calendar] .jv-month .is-today')));
+ await calendarView('Agenda');await delay(150);
+ if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'home.png',(await wc.capturePage()).toPNG());
+ // Edit mode changes nothing until Save layout; Cancel restores the saved layout.
+ await click('Edit Home');await delay(150);
+ await click('Remove Notes from Home');await delay(150);
+ assert.equal(await run(()=>document.querySelectorAll('.jv-widgets [data-widget]').length),5);
+ await click('Cancel');await delay(150);
+ assert.equal(await run(()=>document.querySelectorAll('.jv-widgets [data-widget]').length),6);
+ await click('Edit Home');await delay(150);
+ await click('2 columns');await click('Save layout');await delay(150);
+ assert(await run(()=>JSON.parse(localStorage.getItem('jarvis.windows.home.v1')).grid===2&&document.querySelector('[data-widget=tasks]').style.getPropertyValue('--w')==='6'));
+ await click('Edit Home');await click('Reset');await click('Save layout');await delay(150);
+ // Typing anywhere on Home starts a message in the composer.
+ await run(()=>document.activeElement?.blur());
+ wc.sendInputEvent({type:'keyDown',keyCode:'h'});wc.sendInputEvent({type:'char',keyCode:'h'});wc.sendInputEvent({type:'keyUp',keyCode:'h'});await delay(150);
+ assert(await run(()=>document.activeElement?.id==='home-message'));
+ await run(()=>{const field=document.querySelector('#home-message');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,'');field.dispatchEvent(new Event('input',{bubbles:true}));});
+ console.log("Home widgets, calendar views, layout editing and type-anywhere passed.");
  const max=()=>run(()=>document.querySelector('.full-chat-app').classList.contains('is-maximized'));
  async function toggle(count){
    const before=await max();
@@ -71,7 +73,7 @@ void app.whenReady().then(async()=>{
  }
  await toggle(1); await toggle(2);
  await click('New note');await delay(500);
- assert(await run(()=>document.querySelector('.search-panel[data-origin="Home"] textarea')&&!!document.querySelector('.overview-scroll')));
+ assert(await run(()=>document.querySelector('.search-panel[data-origin="Home"] textarea')&&!!document.querySelector('.jv-home')));
  await click('Cancel');await delay(200);
  assert(await run(()=>!document.querySelector('.search-panel')));
  await click('Search');await delay(700);
