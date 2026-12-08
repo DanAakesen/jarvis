@@ -3,8 +3,8 @@ import {
   compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX, isOwnerEvent,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
-import { dailyAllowanceDkk } from '../budget.js';
-import { daysLeftInMonth, monthKey } from '../time.js';
+import { dayBudget } from '../budget.js';
+import { monthKey } from '../time.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
 import { decayFactor } from './priority/scoring.js';
@@ -180,9 +180,8 @@ export interface EventBatchReserveInput {
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
   /**
-   * Only background events woke PI. Such a wake also answers to the daily allowance: what wakes and scoring spent today, plus
-   * open reservations, plus this worst case, must stay within `dailyAllowanceDkk`. Owner-class wakes and scheduled looks answer
-   * only to the monthly cap and the daily turn fuse.
+   * Only background events woke PI. Such a wake is also refused once today's wake and scoring spend reaches the daily allowance
+   * (`dayBudget`). Owner-class wakes and scheduled looks answer only to the monthly cap and the daily turn fuse.
    */
   readonly backgroundOnly?: boolean;
   readonly allowQuiet: boolean;
@@ -621,14 +620,9 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
-      if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals) {
-        const month = monthKey(at);
-        const spent = await input.fallbackDayTotals(month, dayStart);
-        const open = [...reservedDkk.entries()]
-          .filter(([id, reservation]) => reservation.month === month && (batchIds.get(id)?.at ?? at) >= dayStart)
-          .reduce((sum, [, reservation]) => sum + reservation.amount, 0);
-        const allowance = dailyAllowanceDkk(input.fallbackBudgetDkk, spent.beforeDay, daysLeftInMonth(at));
-        if (spent.day + open + input.worstCaseDkk > allowance + 1e-9) return denied('daily_budget');
+      if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&
+          dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
+        return denied('daily_budget');
       }
       const reservation = {
         at: new Date(at),

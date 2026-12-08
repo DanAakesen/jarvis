@@ -24,7 +24,6 @@ import { createGoogleChangeStore } from '../../database/google-change-store.js';
 import { createGoogleChanges } from './google-changes.js';
 import { explainEvents, type DecisionExplanation } from './priority/explain.js';
 import type { EventExplainQuery } from './priority/types.js';
-import type { WakeAdmission } from '../../pi/brain/outcomes.js';
 
 /** What reads the queue: the old one-shot pipeline, or the PI brain. */
 export interface EventConsumer {
@@ -37,8 +36,6 @@ export interface EventConsumer {
     signal?: AbortSignal,
   ): Promise<void>;
   deferScheduledSlot?(slot: string, now: Date): Promise<boolean>;
-  /** What would refuse a full wake right now, for the explain answer. */
-  admission?(): Promise<WakeAdmission>;
 }
 
 export interface EventPathOptions {
@@ -177,8 +174,7 @@ export function createEventPath(options: EventPathOptions): EventPath | undefine
   });
   return {
     sink, outreach, runScheduled: pipeline.runScheduled, deferScheduledSlot: pipeline.deferScheduledSlot,
-    explain: async (query) => explainEvents(queue, options.store.priorities, query, options.now(),
-      await pipeline.admission?.().catch(() => null) ?? null),
+    explain: (query) => explainEvents(queue, options.store.priorities, query, options.now()),
     tick: async (signal) => {
       if (closeRepositoryEventsDue) await closeRepositoryEvents();
       try {

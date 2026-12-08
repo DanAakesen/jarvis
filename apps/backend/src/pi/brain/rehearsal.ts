@@ -183,7 +183,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
     const status = await options.slotStatus(now());
     return options.freeTurn ? {
       ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null,
-      todayDkk: status.todayDkk === null ? null : 0,
+      day: status.day && { ...status.day, todayDkk: 0, spent: false },
     } : status;
   };
   let wake: Omit<RehearsedWake, 'events'> | undefined;

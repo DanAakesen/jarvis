@@ -1,9 +1,9 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
-import { dailyAllowanceDkk, effectiveProactiveBudget } from '../proactive/budget.js';
+import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { copenhagenDayStart, daysLeftInMonth, isQuietHour, monthKey, nextSlotAfter } from '../proactive/time.js';
+import { copenhagenDayStart, isQuietHour, monthKey, nextSlotAfter } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
 
@@ -23,9 +23,8 @@ export interface PiBackgroundSlotStatus {
   readonly lastSatisfiedSlot: string | null;
   readonly nextAllowedAt: string | null;
   readonly quiet: boolean;
-  /** Recorded wake and scoring spend today, and today's allowance for background wakes. Null when spend cannot be read. */
-  readonly todayDkk: number | null;
-  readonly dailyAllowanceDkk: number | null;
+  /** Today's wake and scoring spend against the allowance for background wakes (`dayBudget`). Null when spend cannot be read. */
+  readonly day: ReturnType<typeof dayBudget> | null;
   readonly queue: {
     readonly pending: number;
     readonly leased: number;
@@ -94,10 +93,7 @@ export function createPiBackgroundSlotService(options: {
         ? null
         : nextAllowed.toISOString(),
       quiet,
-      todayDkk: spent ? Number(spent.day.toFixed(4)) : null,
-      dailyAllowanceDkk: spent
-        ? dailyAllowanceDkk(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent.beforeDay, daysLeftInMonth(at))
-        : null,
+      day: spent ? dayBudget(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent, at) : null,
       queue: recovery,
     };
   }

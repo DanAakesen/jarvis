@@ -213,14 +213,15 @@ describe('combined PI background slots', () => {
     await spend(randomUUID(), 0.3, '2026-11-21T08:30:00.000Z', 'scoring');
     // A rehearsal counts toward the month, never toward today's allowance.
     await spend(randomUUID(), 5, '2026-11-21T09:00:00.000Z', 'rehearsal');
-    expect(await slots.status()).toMatchObject({ todayDkk: 0.8, dailyAllowanceDkk: 2 });
+    expect(await slots.status()).toMatchObject({ day: { todayDkk: 0.8, dailyAllowanceDkk: 2, spent: false } });
 
-    const reserve = (activationType: 'event' | 'scheduled', backgroundOnly = false) => slots.reserve({
-      runId: randomUUID(), eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8,
-      ...(backgroundOnly ? { backgroundOnly } : {}),
+    const reserve = (activationType: 'event' | 'scheduled', backgroundOnly = false, runId = randomUUID()) => slots.reserve({
+      runId, eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8, ...(backgroundOnly ? { backgroundOnly } : {}),
     });
-    // 0.8 spent + 0.8 for this wake fits in 2 DKK; the open reservation then counts toward today until it is reconciled.
-    await expect(reserve('event', true)).resolves.toMatchObject({ allowed: true });
+    // Below the allowance a background wake runs, whatever it may cost; once today reaches 2 DKK the next one is refused.
+    const wake = randomUUID();
+    await expect(reserve('event', true, wake)).resolves.toMatchObject({ allowed: true });
+    await spend(wake, 1.2, '2026-11-21T10:05:00.000Z');
     now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
     await expect(reserve('event', true)).resolves.toMatchObject({ allowed: false, reason: 'daily_budget' });
     await expect(reserve('event')).resolves.toMatchObject({ allowed: true });

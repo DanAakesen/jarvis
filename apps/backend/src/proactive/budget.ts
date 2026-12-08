@@ -1,4 +1,5 @@
 import { foundryTokenCosts, highestFoundryTokenCosts } from '../core/usage-pricing.js';
+import { daysLeftInMonth } from './time.js';
 
 export type BudgetState = 'ok' | 'warn' | 'exhausted';
 export const PROACTIVE_HARD_CAP_DKK = 100;
@@ -41,13 +42,13 @@ export function canRunWithinBudget(monthlyLimitDkk: number, estimatedSpendDkk: n
 }
 
 /**
- * What background wakes may spend today: what is left of the monthly cap at the start of the day, shared evenly over the days
- * left in the month, today included. An under-spent day raises the days after it, with no state of its own.
+ * Today's wake and scoring spend against the allowance for background wakes: what was left of the monthly cap when the day
+ * began, shared over the days left in the month, today included, so an under-spent day raises the days after it. `spent` is the
+ * one comparison every admission path uses; a background-only wake is refused once today reaches the allowance, so the last
+ * one admitted may overshoot it by one wake.
  */
-export function dailyAllowanceDkk(monthlyLimitDkk: number, spentBeforeTodayDkk: number, daysLeft: number): number {
-  if (![monthlyLimitDkk, spentBeforeTodayDkk].every((amount) => Number.isFinite(amount) && amount >= 0) ||
-      !Number.isSafeInteger(daysLeft) || daysLeft < 1) {
-    throw new RangeError('Daily allowance inputs must be nonnegative amounts and at least one day');
-  }
-  return Math.max(0, Number(((monthlyLimitDkk - spentBeforeTodayDkk) / daysLeft).toFixed(4)));
+export function dayBudget(monthlyLimitDkk: number, totals: { readonly beforeDay: number; readonly day: number }, at: Date) {
+  const todayDkk = Number(totals.day.toFixed(4));
+  const dailyAllowanceDkk = Math.max(0, Number(((monthlyLimitDkk - totals.beforeDay) / daysLeftInMonth(at)).toFixed(4)));
+  return { todayDkk, dailyAllowanceDkk, spent: todayDkk >= dailyAllowanceDkk };
 }

@@ -8,9 +8,9 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
 import { errorClassName } from '../logging.js';
 import {
-  budgetState, canRunWithinBudget, dailyAllowanceDkk, effectiveProactiveBudget, estimateCost,
+  budgetState, canRunWithinBudget, dayBudget, effectiveProactiveBudget, estimateCost,
 } from './budget.js';
-import { copenhagenDayStart, daysLeftInMonth, monthKey, nextSlotAfter, isQuietHour } from './time.js';
+import { copenhagenDayStart, monthKey, nextSlotAfter, isQuietHour } from './time.js';
 import { itemFeedback, itemIdPattern as uuidPattern, outreachFeedback } from './feedback.js';
 import type { OutreachStore } from './events/outreach-store.js';
 import { withoutRefusalCode } from './events/event-queue.js';
@@ -247,6 +247,7 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       const byId = new Map(storedStatuses.map((entry) => [entry.id, entry]));
       const liveX = options.xStatus?.();
       const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+      const today = dayBudget(budgetLimit, day, now);
       const sources: SourceStatus[] = sourceIds.map((id) => {
         const status = byId.get(id);
         const enabled = settings.sources[id];
@@ -279,10 +280,9 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
           state: budgetState(budgetLimit, estimatedSpendDkk),
           // The part of estimatedSpendDkk spent on scoring queued events, not on PI turns.
           scoringSpendDkk,
-          // Wake and scoring spend today, and what background wakes may spend today: what was left of the cap when the day
-          // began, shared over the days left in the month. Owner-class wakes and scheduled looks are not held to it.
-          todayDkk: Number(day.day.toFixed(4)),
-          dailyAllowanceDkk: dailyAllowanceDkk(budgetLimit, day.beforeDay, daysLeftInMonth(now)),
+          // Wake and scoring spend today, and the allowance background-only wakes are held to (owner and scheduled wakes are not).
+          todayDkk: today.todayDkk,
+          dailyAllowanceDkk: today.dailyAllowanceDkk,
         },
         sources,
         capabilities: {

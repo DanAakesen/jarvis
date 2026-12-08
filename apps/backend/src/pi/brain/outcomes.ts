@@ -21,13 +21,6 @@ export type WakeRefusal = (typeof wakeRefusals)[keyof typeof wakeRefusals];
 export const refusedBy = (outcome: string): WakeRefusal | undefined =>
   Object.hasOwn(wakeRefusals, outcome) ? wakeRefusals[outcome as keyof typeof wakeRefusals] : undefined;
 
-/** What would refuse a full wake right now (`daily_allowance` holds only a wake that background events alone start). */
-export interface WakeAdmission {
-  readonly heldBy: WakeRefusal | null;
-  readonly todayDkk: number | null;
-  readonly dailyAllowanceDkk: number | null;
-}
-
 /** Why a sweep or wake ended, or what a wake needed besides the model and could not do: the only reasons `pi.brain` may carry. */
 export const brainLogReasons = [
   'done', 'scheduled_done', 'failed', 'cancelled', 'timeout',

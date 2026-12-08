@@ -25,11 +25,11 @@ import {
   piSituationHash,
   type PiSituationFollowUpAction,
 } from '../pi/situation.js';
-import { proactiveSettingsFromRow, type ProactiveSettingsRow } from './proactive-store.js';
+import { proactiveSettingsFromRow, readDayTotals, type ProactiveSettingsRow } from './proactive-store.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
-import { effectiveProactiveBudget } from '../proactive/budget.js';
+import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
-import { daysLeftInMonth, monthKey } from '../proactive/time.js';
+import { monthKey } from '../proactive/time.js';
 import { LOCATION_FRESHNESS_MS } from '../proactive/sources/location.js';
 
 interface EventRow {
@@ -930,6 +930,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         // The same allowance the statement below settles on: the owner's setting, or the fallback when it is below 1.
         const configuredTurns = Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay);
         const allowedTurns = configuredTurns < 1 ? input.fallbackAllowed : configuredTurns;
+        const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+        // Read under the same lock and transaction; a background-only wake is refused once today's spend reaches the allowance.
+        const allowanceSpent = input.backgroundOnly === true && input.continuationObservedDkk === undefined && dayBudget(budgetLimit,
+          await readDayTotals(new sql.Request(transaction), owner, monthKey(sampled.at), sampled.dayStart), sampled.at).spent;
         const { recordset } = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, input.batchId)
@@ -943,12 +947,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
-          .input('backgroundOnly', sql.Bit, input.backgroundOnly === true)
-          .input('daysLeft', sql.Int, daysLeftInMonth(sampled.at))
+          .input('allowanceSpent', sql.Bit, allowanceSpent)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
-          .input('budgetLimit', sql.Decimal(9, 4), effectiveProactiveBudget(settings.monthlyBudgetDkk))
+          .input('budgetLimit', sql.Decimal(9, 4), budgetLimit)
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
@@ -984,22 +987,6 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches WITH (UPDLOCK, HOLDLOCK)
                 WHERE owner_object_id = @owner AND month_key = @monthKey AND actual_dkk IS NULL
             );
-            -- The daily allowance: what was left of the cap when the day began, shared over the days left, today included.
-            -- Today counts wake and scoring spend and the wakes still open; rehearsal spend counts only toward the month.
-            DECLARE @spentBeforeToday decimal(19,4) = (
-              SELECT ISNULL(SUM(estimated_dkk), 0) FROM dbo.proactive_spend
-                WHERE owner_object_id = @owner AND month_key = @monthKey AND created_at < @dayStart
-            );
-            DECLARE @spentToday decimal(19,4) = (
-              SELECT ISNULL(SUM(estimated_dkk), 0) FROM dbo.proactive_spend
-                WHERE owner_object_id = @owner AND month_key = @monthKey AND created_at >= @dayStart
-                  AND kind IN ('turn', 'scoring')
-            );
-            DECLARE @reservedToday decimal(19,4) = (
-              SELECT ISNULL(SUM(reserved_dkk), 0) FROM dbo.proactive_event_batches
-                WHERE owner_object_id = @owner AND month_key = @monthKey AND actual_dkk IS NULL AND created_at >= @dayStart
-            );
-            DECLARE @dailyAllowance decimal(19,4) = (@budgetLimit - @spentBeforeToday) / @daysLeft;
             DECLARE @existingPolicy char(64);
             DECLARE @existingBatch bit = 0;
             DECLARE @currentReserved decimal(9,4) = 0;
@@ -1053,7 +1040,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'spaced';
             ELSE IF @spent + @reserved + @worstCase > @budgetLimit
               SET @reason = 'budget_exhausted';
-            ELSE IF @backgroundOnly = 1 AND @spentToday + @reservedToday + @worstCase > @dailyAllowance
+            ELSE IF @allowanceSpent = 1
               SET @reason = 'daily_budget';
             ELSE
             BEGIN

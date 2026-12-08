@@ -30,16 +30,6 @@ describe('explaining a decision', () => {
 
     await policies.update({ targetMinutes: 30 }, 1, NOW);
     expect((await explain({ eventId: mail, limit: 1 }))[0]).toMatchObject({ policyVersion: 1, currentPolicyVersion: 2, lateMinutes: 120 });
-
-    // What holds a wake right now is said in plain words.
-    const held = async (admission: Parameters<typeof explainEvents>[4]) =>
-      (await explainEvents(queue, policies, { eventId: mail, limit: 1 }, NOW, admission))[0]!;
-    const background = await held({ heldBy: 'daily_allowance', todayDkk: 1.2, dailyAllowanceDkk: 1.5 });
-    expect(background.wakeHeldBy).toBe('daily_allowance');
-    expect(background.why).toContain('allowance for background wakes is spent (1.20 of 1.50 DKK)');
-    const fuse = await held({ heldBy: 'fuse', todayDkk: 1.2, dailyAllowanceDkk: 1.5 });
-    expect(fuse.wakeHeldBy).toBe('fuse');
-    expect(fuse.why).toContain('the daily turn fuse has stopped further wakes');
   });
 
   it('says that an event below the floor was closed without a turn, never carries its content, and says which summary a folded event went into', async () => {

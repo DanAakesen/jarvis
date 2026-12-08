@@ -800,29 +800,29 @@ describe('real SQL Server migration contract', () => {
         // 2026-11-21 in Copenhagen leaves ten days in November: (31 - 11 spent before today) / 10 = 2 DKK.
         const classOwner = randomUUID();
         const classStore = createProactiveStore(pool, classOwner);
-        await classStore.settings.patch({ monthlyBudgetDkk: 31, backgroundTurnsPerDay: 30 });
+        // This schema stops at migration 0090, so the turn setting is 1 to 12 and spend kinds are 'turn' and 'scoring' only.
+        await classStore.settings.patch({ monthlyBudgetDkk: 31, backgroundTurnsPerDay: 12 });
         let classNow = new Date('2026-11-21T10:00:00.000Z');
         const classSlots = createPiBackgroundSlotService({
           queue: createProactiveEventStore(pool, classOwner),
           proactive: classStore,
           now: () => classNow,
         });
-        const classSpend = (estimatedDkk: number, createdAt: string, kind?: 'scoring' | 'rehearsal') => classStore.spend.record({
-          runId: randomUUID(), month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk, createdAt: new Date(createdAt),
-          ...(kind ? { kind } : {}),
+        const classSpend = (estimatedDkk: number, createdAt: string, runId = randomUUID(), kind?: 'scoring') => classStore.spend.record({
+          runId, month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk, createdAt: new Date(createdAt), ...(kind ? { kind } : {}),
         });
         await classSpend(11, '2026-11-05T10:00:00.000Z');
         await classSpend(0.5, '2026-11-21T08:00:00.000Z');
-        await classSpend(0.3, '2026-11-21T08:30:00.000Z', 'scoring');
-        await classSpend(5, '2026-11-21T09:00:00.000Z', 'rehearsal');
-        await expect(classSlots.status()).resolves.toMatchObject({ todayDkk: 0.8, dailyAllowanceDkk: 2 });
-        const classReserve = (activationType: 'event' | 'scheduled', backgroundOnly = false) => classSlots.reserve({
-          runId: randomUUID(), eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8,
-          ...(backgroundOnly ? { backgroundOnly } : {}),
+        await classSpend(0.3, '2026-11-21T08:30:00.000Z', randomUUID(), 'scoring');
+        await expect(classSlots.status()).resolves.toMatchObject({ day: { todayDkk: 0.8, dailyAllowanceDkk: 2, spent: false } });
+        const classReserve = (activationType: 'event' | 'scheduled', backgroundOnly = false, runId = randomUUID()) => classSlots.reserve({
+          runId, eventCount: 1, activationType, allowQuiet: true, worstCaseDkk: 0.8, ...(backgroundOnly ? { backgroundOnly } : {}),
         });
-        await expect(classReserve('event', true)).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        const classWake = randomUUID();
+        await expect(classReserve('event', true, classWake)).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
+        await classSpend(1.2, '2026-11-21T10:05:00.000Z', classWake);
         classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);
-        // 0.8 spent + 0.8 still reserved + 0.8 for this wake is over 2 DKK.
+        // Today's 2 DKK has reached the allowance.
         await expect(classReserve('event', true)).resolves.toMatchObject({ allowed: false, reason: 'daily_budget', status: { used: 1 } });
         await expect(classReserve('event')).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
         classNow = new Date(classNow.getTime() + MIN_WAKE_GAP_MS);

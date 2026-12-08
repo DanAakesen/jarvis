@@ -46,6 +46,8 @@ function captureLogs() {
 
 function setup(options: {
   start?: string; enabled?: boolean; decide?: Parameters<typeof scriptedGateway>[0]; failVault?: () => boolean; budgetDkk?: number; paused?: boolean;
+  /** Spend recorded at the start, so a small cap leaves today's allowance for background wakes already spent. */
+  spentTodayDkk?: number;
   logger?: BrainOptions['logger'];
   readWakeSources?: BrainOptions['readWakeSources'];
   readLooseEnds?: BrainOptions['readLooseEnds'];
@@ -94,6 +96,11 @@ function setup(options: {
   });
   const ready = (async () => {
     await piStore.writeBrainSwitch(owner, options.enabled ?? true, now(), signal());
+    if (options.spentTodayDkk) {
+      await proactive.spend.record({
+        runId: randomUUID(), month: '2026-11', inputTokens: 0, outputTokens: 0, estimatedDkk: options.spentTodayDkk, createdAt: now(),
+      });
+    }
     if (options.budgetDkk !== undefined || options.paused) await proactive.settings.patch({ ...(options.budgetDkk !== undefined ? { monthlyBudgetDkk: options.budgetDkk } : {}), ...(options.paused ? { paused: true } : {}) });
   })();
   const enqueue = async (event: ProactiveEventInput | undefined) => { if (event) { await queue.enqueue(event, now()); brain.wake(); } };
@@ -1038,19 +1045,19 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
 
     it('holds background-only wakes to the daily allowance and says why, while an owner mail wakes at once and takes them along', async () => {
-      // 16 November: 15 days are left, so a 15 DKK cap leaves 1 DKK a day. A wake reserves its worst case of 0.8 DKK first.
+      // 16 November: 15 days are left, so a 15 DKK cap leaves 1 DKK a day; once today's spend reaches it background wakes stop.
       const t = setup({ budgetDkk: 15 });
       await t.ready;
       await t.enqueue(noise(1, t.now()));
       expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
       await t.proactive.spend.record({
-        runId: randomUUID(), month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 0.3, createdAt: t.now(),
+        runId: randomUUID(), month: '2026-11', inputTokens: 1, outputTokens: 1, estimatedDkk: 1, createdAt: t.now(),
       });
       t.advance(MIN_WAKE_GAP_MS);
       await t.enqueue(noise(2, t.now()));
       expect(await t.tick()).toMatchObject({ outcome: 'daily_budget', claimed: 0, refusedBy: 'daily_allowance' });
-      // Nothing else is due, so the held events wait for the next Copenhagen day.
-      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T23:00:00Z'));
+      // Nothing else is due, so the held events wait for the 18:00 look, not for midnight.
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
       await t.enqueue(mail(1, t.now()));
       expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
       expect(t.gateway.wakes[1]!.body).toContain('mail:message.new');
@@ -1058,8 +1065,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
 
     it('wakes for a due owner retry even after a background-only wake was refused in between', async () => {
-      // A 1 DKK cap leaves less than one wake a day, so every background-only wake is held.
-      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1 });
+      // A 1 DKK cap leaves about 0.07 DKK a day, already spent, so every background-only wake is held.
+      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1, spentTodayDkk: 0.1 });
       await t.ready;
       // An owner mail whose wake failed is retried 15 minutes from now.
       await t.enqueue(mail(1, t.now()));
@@ -1071,7 +1078,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       await t.enqueue(noise(1, t.now()));
       expect(await t.tick()).toMatchObject({ outcome: 'daily_budget', claimed: 0 });
       expect(await t.queue.nextDueAt('owner')).toEqual(new Date('2026-11-16T23:15:00Z'));
-      // The next wake is the retry at +15 minutes, not tomorrow's allowance.
+      // The next wake is the retry at +15 minutes, not the next scheduled look.
       expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T23:15:00Z'));
       t.advance(4 * 60_000);
       expect(await t.tick()).toMatchObject({ outcome: 'done' });
@@ -1086,7 +1093,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       // With no allowance today a repository event is refused.
       const due = new Date('2026-11-16T23:40:00Z');
       const t = setup({
-        start: '2026-11-16T23:00:00Z', budgetDkk: 1,
+        start: '2026-11-16T23:00:00Z', budgetDkk: 1, spentTodayDkk: 0.1,
         extras: {
           nextDueAt: async () => later === 'watch' ? due : null,
           sections: async () => ({ sections: [], lines: [], due: [] }),
@@ -1103,7 +1110,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
 
     it('does not hold a timer review on the daily allowance because a repository event arrived beside it', async () => {
-      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1 });
+      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1, spentTodayDkk: 0.1 });
       await t.ready;
       await t.enqueue(noise(1, t.now()));
       await t.enqueue({
@@ -1419,12 +1426,14 @@ describe('priority screening before a wake', () => {
       await down.enqueue(news(1, down.now()));
       expect((await down.tick()).outcome).toBe('done');
 
-      // With no allowance left today, a waiting owner mail beside a background event does not lift the allowance.
-      const night = setup({ start: '2026-11-16T23:00:00Z', scorer: byClass({ news: 60, mail: 35 }), budgetDkk: 1 });
+      // With today's allowance spent, a waiting owner mail beside a background event does not lift it. The refused tick looks
+      // again at the mail's forced wake 90 minutes after it arrived, not at once (the mail is already due) and not at midnight.
+      const night = setup({ start: '2026-11-16T23:00:00Z', scorer: byClass({ news: 60, mail: 35 }), budgetDkk: 1, spentTodayDkk: 0.1 });
       await night.ready;
       await night.enqueue(ownerMail(1, night.now()));
       await night.enqueue(news(2, night.now()));
       expect(await night.tick()).toMatchObject({ outcome: 'daily_budget', claimed: 0 });
+      expect(night.brain.nextDueAt).toEqual(new Date('2026-11-17T00:30:00Z'));
     });
 
     it('screens again soon while events are left unscored, and lets a wake for a due watch take the waiting events along', async () => {

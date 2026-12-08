@@ -28,7 +28,7 @@ import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainCommsSend } from './comms.js';
 import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
-import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeAdmission, type WakeRefusal } from './outcomes.js';
+import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
 import {
   MIN_WAKE_GAP_MS,
@@ -204,25 +204,6 @@ export function createBrain(options: BrainOptions) {
   const notified = new Set<string>();
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
-  /**
-   * A tick that refuses a background-only wake on today's allowance does not read the queue again, so it sets every deadline
-   * itself, or a later one (a due watch, a held digest change, a retry, an owner mail) would be dropped for good: the next day,
-   * the due watch, the next owner-class event and the next event due strictly later. The scheduled looks take the waiting events
-   * along on their own. Events already due are the ones held and are left out, or the brain would wake again at once and spin.
-   */
-  async function waitForAllowance(current: Date, extraDue: Date | null): Promise<void> {
-    const notSooner = (at: Date) => new Date(Math.max(at.getTime(), lastWakeAt + MIN_WAKE_GAP_MS));
-    wake(nextCopenhagenDayStart(current));
-    if (extraDue) wake(notSooner(extraDue));
-    try {
-      const [ownerDue, laterDue] = await Promise.all([queue.nextDueAt('owner'), queue.nextDueAt(undefined, current)]);
-      if (ownerDue) wake(notSooner(ownerDue));
-      if (laterDue) wake(notSooner(laterDue));
-    } catch {
-      wake(new Date(current.getTime() + RETRY_MS));
-    }
-  }
-
   /**
    * Nothing woke PI now: every due event only waits (the first look scored it below the wake score). Nothing is claimed or
    * reserved. Look again at the earliest of: the first waiting event that wakes PI by itself, the next scheduled look (which takes
@@ -578,8 +559,7 @@ export function createBrain(options: BrainOptions) {
     const slot = slotStatus.status === 'fulfilled' ? slotStatus.value : undefined;
     return {
       ...(slot ? { queued: slot.queue.pending, wakesToday: slot.used } : {}),
-      ...(slot?.todayDkk == null ? {} : { spendTodayDkk: slot.todayDkk }),
-      ...(slot?.dailyAllowanceDkk == null ? {} : { allowanceTodayDkk: slot.dailyAllowanceDkk }),
+      ...(slot?.day ? { spendTodayDkk: slot.day.todayDkk, allowanceTodayDkk: slot.day.dailyAllowanceDkk } : {}),
       ...(spent.status === 'fulfilled' ? { spendMonthDkk: Number(spent.value.toFixed(4)) } : {}),
     };
   }
@@ -669,11 +649,10 @@ export function createBrain(options: BrainOptions) {
       await notifyBudget('exhausted', spent, budgetLimit, signal);
       return result('budget_exhausted');
     }
-    // Only background events woke PI and today's allowance has no room for another wake: nothing is claimed or reserved. The
-    // events wait for the next owner event or scheduled look to take them along, or for tomorrow's allowance.
-    if (queueDue && !extraNow && waking.every(isBackground) && slotStatus.todayDkk !== null &&
-        slotStatus.dailyAllowanceDkk !== null && slotStatus.todayDkk + PI_WAKE_PREFLIGHT_DKK > slotStatus.dailyAllowanceDkk) {
-      await waitForAllowance(current, extraDue);
+    // Only background events woke PI and today's allowance is spent: nothing is claimed or reserved, and the events wait like
+    // first-look waiting events, for the next owner wake or scheduled look (no wake at midnight).
+    if (queueDue && !extraNow && waking.every(isBackground) && slotStatus.day?.spent) {
+      await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
       return result('daily_budget');
     }
     const budgetNote = budgetState(budgetLimit, spent) === 'warn'
@@ -780,11 +759,10 @@ export function createBrain(options: BrainOptions) {
         wake(immediate.length > 0 || extraNow ? current : nextDigest);
         return result('digest_reserved', claimed.length);
       }
-      // Today's allowance refused it after the claim (spend moved since the check): give the events back for the next owner
-      // event or scheduled look and look again tomorrow.
+      // Today's allowance refused it after the claim (spend moved since the check): give the events back to wait as above.
       if (reservation.reason === 'daily_budget') {
         await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
-        await waitForAllowance(current, extraDue);
+        await waitForLook(current, screened.nextForcedAt ?? null, extraDue, screened.deferred ?? 0);
         return result('daily_budget', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt
@@ -1072,21 +1050,6 @@ export function createBrain(options: BrainOptions) {
       return brainEnabled(signal);
     },
     async status() { return slots.status(); },
-    /** What would refuse a full wake right now, in the order a tick checks: the fuse, the gap, the monthly cap, today's allowance. */
-    async admission(): Promise<WakeAdmission> {
-      const at = now();
-      const [status, settings, spent] = await Promise.all([
-        slots.status(), proactive.settings.read(), proactive.spend.monthTotal(monthKey(at)),
-      ]);
-      const cap = effectiveProactiveBudget(settings.monthlyBudgetDkk);
-      const { todayDkk, dailyAllowanceDkk } = status;
-      const heldBy = status.used >= status.allowed ? 'fuse'
-        : status.lastAt && at.getTime() - Date.parse(status.lastAt) < MIN_WAKE_GAP_MS ? 'gap'
-          : cap <= 0 || !canRunWithinBudget(cap, spent, PI_WAKE_PREFLIGHT_DKK) ? 'monthly_cap'
-            : todayDkk !== null && dailyAllowanceDkk !== null && todayDkk + PI_WAKE_PREFLIGHT_DKK > dailyAllowanceDkk
-              ? 'daily_allowance' : null;
-      return { heldBy, todayDkk, dailyAllowanceDkk };
-    },
     /** Reads the queue once at startup, so work left by a restart is picked up, and says whether the owner's switch is on. */
     async start(): Promise<void> {
       await logState();
