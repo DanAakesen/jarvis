@@ -157,6 +157,19 @@ export function createBrain(options: BrainOptions) {
   const notified = new Set<string>();
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
+  /**
+   * The tick does not read the queue again after a background-only refusal, so it sleeps until the next paced turn or the next
+   * owner-class event, whichever is first: an owner mail waiting on a retry must not sleep behind a repository event.
+   */
+  async function waitForPacedTurn(current: Date, allowed: number, used: number): Promise<void> {
+    wake(nextPacedTurnAt(current, allowed, used));
+    try {
+      const ownerDue = await queue.nextDueAt('owner');
+      if (ownerDue) wake(new Date(Math.max(ownerDue.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
+    } catch {
+      wake(new Date(current.getTime() + RETRY_MS));
+    }
+  }
   type Settings = Awaited<ReturnType<ProactiveStore['settings']['read']>>;
   async function prepareContext(settings: Settings, current: Date, events: readonly QueuedEvent[], signal: AbortSignal) {
     const enabled = events.filter(event => !contextOnlyReason(event) &&
@@ -416,7 +429,7 @@ export function createBrain(options: BrainOptions) {
     // paced in nothing is claimed or reserved; the events wait for the next owner event or scheduled run to take them along.
     if (queueDue && !extraNow && pending.every(isPacedBackground) &&
         slotStatus.used >= pacedBackgroundTurns(slotStatus.allowed, backgroundPace(current))) {
-      wake(nextPacedTurnAt(current, slotStatus.allowed, slotStatus.used));
+      await waitForPacedTurn(current, slotStatus.allowed, slotStatus.used);
       return result('paced');
     }
     const month = monthKey(current);
@@ -529,7 +542,7 @@ export function createBrain(options: BrainOptions) {
       // for the next owner event or scheduled run and look again when the next turn is paced in.
       if (backgroundOnly && reservation.reason === 'daily_cap' && reservation.status.used < reservation.status.allowed) {
         await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
-        wake(nextPacedTurnAt(current, reservation.status.allowed, reservation.status.used));
+        await waitForPacedTurn(current, reservation.status.allowed, reservation.status.used);
         return result('paced', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt

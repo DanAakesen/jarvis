@@ -45,6 +45,22 @@ function instant(value: unknown): string | undefined {
 function status(error: unknown, code: number): boolean {
   return error instanceof GoogleApiError && error.statusCode === code;
 }
+const objects = (value: unknown): Row[] => Array.isArray(value)
+  ? value.filter((item): item is Row => !!item && typeof item === 'object' && !Array.isArray(item)) : [];
+/**
+ * What the visible snapshot (title, time, place) does not carry: the description, the meeting links and how the other
+ * attendees answered. Only a hash is stored. Dan's own answer is his own action echoing back, so it is left out.
+ */
+function calendarFingerprint(event: Row): string {
+  const links = new Set<string>();
+  if (typeof event.hangoutLink === 'string') links.add(event.hangoutLink);
+  const conference = event.conferenceData && typeof event.conferenceData === 'object' ? event.conferenceData as Row : {};
+  for (const point of objects(conference.entryPoints)) if (typeof point.uri === 'string') links.add(point.uri);
+  const responses = objects(event.attendees).filter(attendee => attendee.self !== true).map(attendee =>
+    [typeof attendee.email === 'string' ? attendee.email.toLowerCase() : '', typeof attendee.responseStatus === 'string' ? attendee.responseStatus : ''])
+    .sort((a, b) => (a[0]! + '\0' + a[1]!).localeCompare(b[0]! + '\0' + b[1]!));
+  return hash([typeof event.description === 'string' ? event.description : '', [...links].sort(), responses]).slice(0, 32);
+}
 
 interface MailChange { id: string; thread?: string; added: string[]; removed: string[]; labels: string[]; received: boolean; deleted: boolean }
 function mailChanges(history: Row): MailChange[] {
@@ -161,7 +177,7 @@ export function createGoogleChanges(options: {
     let { position, revision } = await store.read(stream);
     for (let page = 0; page < 4; page++) {
       const params = new URLSearchParams({ singleEvents: 'false', showDeleted: 'true', maxResults: '250',
-        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,location,updated,recurringEventId,originalStartTime)' });
+        fields: 'nextPageToken,nextSyncToken,items(id,etag,summary,start,end,status,location,updated,recurringEventId,originalStartTime,description,hangoutLink,conferenceData(entryPoints(uri)),attendees(email,responseStatus,self))' });
       if (position.token) params.set('syncToken', position.token);
       if (position.page) params.set('pageToken', position.page);
       let payload: Row;
@@ -182,16 +198,19 @@ export function createGoogleChanges(options: {
         const start = instant(event.start) ?? instant(event.originalStartTime) ?? previous?.start;
         const end = instant(event.end) ?? previous?.end;
         const location = safeText(typeof event.location === 'string' ? event.location : '', 100, '');
-        const snapshot = { title, ...(start ? { start } : {}), ...(end ? { end } : {}), location };
+        const shown = { title, ...(start ? { start } : {}), ...(end ? { end } : {}), location };
+        const snapshot = { ...shown, fingerprint: calendarFingerprint(event) };
         if (!position.baseline) {
           const moved = previous && !cancelled && (start !== previous.start || end !== previous.end || location !== previous.location);
           const kind = cancelled ? 'event.cancelled' : moved ? 'event.moved' : previous ? 'event.updated' : 'event.created';
           const version = event.etag ?? event.updated ?? position.token;
           const key = hash([stream, id, version]);
-          const detail = { eventId: id, ...snapshot,
+          const detail = { eventId: id, ...shown,
             ...(moved ? { previousStart: previous.start ?? null, previousEnd: previous.end ?? null, previousLocation: previous.location ?? null } : {}) };
-          // An update that leaves title, time and location as they were (a reply, a reminder, an attendee) is evidence only.
-          const echo = kind === 'event.updated' && previous?.title === title;
+          // An update that leaves title, time, place, description, meeting links and the other attendees' answers as they were
+          // (a reminder, a calendar refresh) is evidence only. A snapshot stored before the fingerprint existed counts as unchanged once.
+          const echo = kind === 'event.updated' && previous?.title === title &&
+            (previous.fingerprint === undefined || previous.fingerprint === snapshot.fingerprint);
           await sink.enqueue({ source: 'calendar', kind, dedupeKey: 'calendar:' + key, material: key,
             summary: cleanSourceText(`Calendar ${kind.slice(6)}: ${title}${start ? ' · ' + start : ''}`, 360),
             detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end },

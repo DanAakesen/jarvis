@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
+import { ownerTurnReserve, scheduledTurnsAhead } from '../proactive/time.js';
 import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from './activation-slots.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
@@ -227,22 +228,45 @@ describe('combined PI background slots', () => {
       await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
     });
 
-    it('opens background turns evenly: floor((allowed - scheduled runs ahead) x share of the day elapsed)', async () => {
+    it('opens background turns evenly: floor((allowed - scheduled runs ahead - owner reserve) x share of the day elapsed)', async () => {
       const day = await sixTurnDay(new Date(dayStart));
       const attempt = async (time: string) => {
         day.goTo(at(time));
         return (await day.background()).allowed;
       };
-      // Before 07:00 local the budget is 3 and floor(3 x 6.5/24) is 0; at 07:00 it becomes 4 and floor(4 x 7/24) is 1.
+      // Six turns leave an owner reserve of one. Before 07:00 local the budget is 2 and floor(2 x 6.5/24) is 0; from 07:00 it is 3,
+      // and floor(3 x 7/24) is still 0 until 08:00 local.
       expect(await attempt('05:30')).toBe(false);
-      expect(await attempt('06:00')).toBe(true);
-      expect(await attempt('06:10')).toBe(false);
-      expect(await attempt('10:50')).toBe(false);
-      expect(await attempt('11:00')).toBe(true);
+      expect(await attempt('06:00')).toBe(false);
+      expect(await attempt('06:50')).toBe(false);
+      expect(await attempt('07:00')).toBe(true);
+      expect(await attempt('07:10')).toBe(false);
+      expect(await attempt('14:50')).toBe(false);
+      expect(await attempt('15:00')).toBe(true);
       expect(await attempt('16:50')).toBe(false);
       // An owner-class event is never held to the pace.
       day.goTo(at('16:50'));
       await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
+    });
+
+    it('never takes the allowance below the scheduled runs ahead plus the owner reserve', async () => {
+      const day = await sixTurnDay(new Date(dayStart));
+      const granted: string[] = [];
+      // No scheduled run has used a turn, which is the most the pace can hand to background-only wakes.
+      for (let step = 0; step < 144; step += 1) {
+        const now = new Date(dayStart + step * 10 * 60_000);
+        day.goTo(now);
+        if (!(await day.background()).allowed) continue;
+        granted.push(now.toISOString());
+        const { used, allowed } = await day.slots.status();
+        expect(allowed - used).toBeGreaterThanOrEqual(scheduledTurnsAhead(now) + ownerTurnReserve(allowed));
+      }
+      expect(granted).toEqual(['2026-11-19T07:00:00.000Z', '2026-11-19T15:00:00.000Z', '2026-11-19T17:00:00.000Z', '2026-11-19T20:00:00.000Z']);
+      // Owner-class events still find their turns after the background-only wakes took everything the pace allowed.
+      day.goTo(at('22:30'));
+      await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 5 } });
+      day.goTo(at('22:45'));
+      await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 6 } });
     });
 
     it('still gives every scheduled run its turn at the end of a busy day', async () => {
@@ -263,9 +287,9 @@ describe('combined PI background slots', () => {
           backgroundTurns.push(now.toISOString());
         }
       }
-      // Background-only wakes tried every ten minutes all day and were paced to two turns, so the 21:00 turn stayed free.
-      expect(backgroundTurns).toEqual(['2026-11-19T11:00:00.000Z', '2026-11-19T18:20:00.000Z']);
-      expect(await day.slots.status()).toMatchObject({ used: 5, allowed: 6 });
+      // Background-only wakes tried every ten minutes all day and were paced to one turn, so the 21:00 turn stayed free.
+      expect(backgroundTurns).toEqual(['2026-11-19T15:00:00.000Z']);
+      expect(await day.slots.status()).toMatchObject({ used: 4, allowed: 6 });
     });
   });
 });

@@ -8,7 +8,7 @@ import {
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
-import { compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, type QueuedEvent } from '../proactive/events/types.js';
+import { compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, OWNER_EVENT_SQL_PREDICATE, type QueuedEvent } from '../proactive/events/types.js';
 import {
   PI_SITUATION_SCHEMA_VERSION,
   currentSituationFollowUpActions,
@@ -20,7 +20,7 @@ import { proactiveSettingsFromRow, type ProactiveSettingsRow } from './proactive
 import { defaultProactiveSettings } from '../proactive/store.js';
 import { effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
-import { monthKey } from '../proactive/time.js';
+import { backgroundTurnBudget, monthKey } from '../proactive/time.js';
 import { LOCATION_FRESHNESS_MS } from '../proactive/sources/location.js';
 
 interface EventRow {
@@ -509,7 +509,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
       return recordset.length > 0;
     },
 
-    async nextDueAt() {
+    async nextDueAt(only) {
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner)
         .query<{ due_at: Date | string }>(`SELECT TOP (1) due.due_at
@@ -524,6 +524,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             ) AS times(value)
           ) AS due
           WHERE e.owner_object_id = @owner AND e.processed_at IS NULL
+            ${only === 'owner' ? `AND ${OWNER_EVENT_SQL_PREDICATE}` : ''}
           ORDER BY due.due_at, e.id;`);
       return recordset[0] ? date(recordset[0].due_at) : null;
     },
@@ -540,21 +541,39 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
 
     async claim(now, limit, leaseMs, digestBefore) {
       const eligible = dueForReview(digestBefore);
-      const { recordset } = await pool.request()
-        .input('owner', sql.UniqueIdentifier, owner)
-        .input('now', sql.DateTime2, now)
-        .input('until', sql.DateTime2, new Date(now.getTime() + leaseMs))
-        .input('limit', sql.Int, limit)
-        .input('digestBefore', sql.DateTime2, digestBefore ?? null)
-        .query<EventRow>(`WITH due AS (
-            SELECT TOP (@limit) * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
-            WHERE owner_object_id = @owner AND ${eligible}
-            ORDER BY ${EVENT_CLAIM_ORDER_SQL})
-          UPDATE due SET claimed_until = @until, attempts = attempts + 1
-          OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
-            inserted.detail_json, inserted.occurred_at, inserted.received_at, inserted.attempts,
-            inserted.identity_key, inserted.material_hash, inserted.not_before_at;`);
-      return recordset.map(mapRow).sort(compareEventsForClaim);
+      const transaction = new sql.Transaction(pool);
+      try {
+        await transaction.begin();
+        // The order is computed (owner class first), so the scan reads and locks every due row, not just the first few.
+        // One claimer at a time per owner keeps a second worker from skipping all of them and getting an empty batch.
+        await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .query(`DECLARE @lockResult int;
+            DECLARE @resource nvarchar(255) =
+              CONCAT(N'jarvis.proactive.claim:', LOWER(CONVERT(nvarchar(36), @owner)));
+            EXEC @lockResult = sys.sp_getapplock @Resource = @resource, @LockMode = 'Exclusive',
+              @LockOwner = 'Transaction', @LockTimeout = 10000;
+            IF @lockResult < 0 THROW 51001, 'Could not acquire proactive event claim lock', 1;`);
+        const { recordset } = await new sql.Request(transaction)
+          .input('owner', sql.UniqueIdentifier, owner)
+          .input('now', sql.DateTime2, now)
+          .input('until', sql.DateTime2, new Date(now.getTime() + leaseMs))
+          .input('limit', sql.Int, limit)
+          .input('digestBefore', sql.DateTime2, digestBefore ?? null)
+          .query<EventRow>(`WITH due AS (
+              SELECT TOP (@limit) * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
+              WHERE owner_object_id = @owner AND ${eligible}
+              ORDER BY ${EVENT_CLAIM_ORDER_SQL})
+            UPDATE due SET claimed_until = @until, attempts = attempts + 1
+            OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
+              inserted.detail_json, inserted.occurred_at, inserted.received_at, inserted.attempts,
+              inserted.identity_key, inserted.material_hash, inserted.not_before_at;`);
+        await transaction.commit();
+        return recordset.map(mapRow).sort(compareEventsForClaim);
+      } catch (error) {
+        try { await transaction.rollback(); } catch { /* Preserve the claim error. */ }
+        throw error;
+      }
     },
 
     async settle(settlements, now) {
@@ -629,6 +648,9 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           ? proactiveSettingsFromRow(policyRow.recordset[0])
           : defaultProactiveSettings();
         const policyMatches = proactiveSettingsRevision(settings) === input.expectedPolicyRevision;
+        // The same allowance the statement below settles on: the owner's setting, or the fallback when it is below 1.
+        const configuredTurns = Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay);
+        const allowedTurns = configuredTurns < 1 ? input.fallbackAllowed : configuredTurns;
         const { recordset } = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, input.batchId)
@@ -641,9 +663,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('quiet', sql.Bit, sampled.quiet)
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
-          .input('allowedTurns', sql.Int, Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay))
+          .input('allowedTurns', sql.Int, allowedTurns)
           .input('backgroundOnly', sql.Bit, input.backgroundOnly === true)
-          .input('scheduledSlotsAhead', sql.Int, sampled.pace?.scheduledSlotsAhead ?? 0)
+          .input('backgroundBudget', sql.Int, sampled.pace
+            ? backgroundTurnBudget(allowedTurns, sampled.pace.scheduledSlotsAhead) : allowedTurns)
           .input('dayElapsedMs', sql.Int, sampled.pace?.elapsedMs ?? 1)
           .input('dayLengthMs', sql.Int, sampled.pace?.lengthMs ?? 1)
           .input('paused', sql.Bit, settings.paused)
@@ -734,7 +757,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             ELSE IF @used >= @allowedTurns
               SET @reason = 'daily_cap';
             ELSE IF @backgroundOnly = 1 AND @used >=
-                (CAST(@allowedTurns - @scheduledSlotsAhead AS bigint) * @dayElapsedMs) / @dayLengthMs
+                (CAST(@backgroundBudget AS bigint) * @dayElapsedMs) / @dayLengthMs
               SET @reason = 'daily_cap';
             ELSE IF @lastAt IS NOT NULL
                 AND DATEDIFF_BIG(millisecond, @lastAt, @at) < @minimumGapMs

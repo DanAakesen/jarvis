@@ -808,24 +808,28 @@ describe('real SQL Server migration contract', () => {
         const classBackground = () => classSlots.reserve({
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true, backgroundOnly: true,
         });
-        // Right after the reset and before 07:00 local no background turn is paced in: floor(3 x 6.5 / 24) is 0.
+        // Six turns leave an owner reserve of one. Right after the reset and before 07:00 local no background turn is paced in:
+        // floor(2 x 6.5 / 24) is 0.
         await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
         classAt('05:30');
         await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
-        // At 07:00 local the budget is 4 of 6 and floor(4 x 7 / 24) is 1; the next one is not paced in ten minutes later.
+        // From 07:00 local the budget is 3 of 6 and floor(3 x 7 / 24) is still 0; at 08:00 local it is 1, and the next one is not
+        // paced in ten minutes later.
         classAt('06:00');
+        await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 0 } });
+        classAt('07:00');
         await expect(classBackground()).resolves.toMatchObject({ allowed: true, status: { used: 1 } });
-        classAt('06:10');
+        classAt('07:10');
         await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 1 } });
-        classAt('06:20');
+        classAt('07:20');
         await expect(classSlots.reserve({
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true, status: { used: 2 } });
-        classAt('06:30');
+        classAt('07:30');
         await expect(classSlots.reserve({
           runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true, status: { used: 3 } });
-        // 17:50 local: floor(4 x 17.8 / 24) is 2 and three are used, so only an owner-class event and the 18:00 run get a turn.
+        // 17:50 local: floor(3 x 17.8 / 24) is 2 and three are used, so only an owner-class event and the 18:00 run get a turn.
         classAt('16:50');
         await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 3 } });
         await expect(classSlots.reserve({
@@ -835,7 +839,7 @@ describe('real SQL Server migration contract', () => {
         await expect(classSlots.reserve({
           runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true, status: { used: 5 } });
-        // 21:10 local: floor(6 x 21.2 / 24) is 5 and five are used, so the 21:00 turn was never at risk.
+        // 21:10 local: floor(5 x 21.2 / 24) is 4 and five are used, so the 21:00 turn was never at risk.
         classAt('20:10');
         await expect(classBackground()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 5 } });
         await expect(classSlots.status()).resolves.toMatchObject({ used: 5, allowed: 6 });

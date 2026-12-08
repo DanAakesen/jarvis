@@ -42,11 +42,13 @@ interface OwnerEventRule {
 }
 
 /**
- * The one list of what Dan has to act on. A matching event is owner class: the queue claims it before everything else, it
- * may wake the brain at night, and it always has a daily turn. Everything that matches no rule is background class: GitHub
- * activity, observations, timer reviews, worker and cost signals. Background events never take a turn of their own at night,
- * leave the scheduled runs their turns by day, and otherwise ride along in the next owner wake or scheduled run.
- * The in-memory queue and the SQL store both read this list, so they cannot drift. Change the owner class here.
+ * The one list of what Dan has to act on. A matching event is owner class: the queue claims it before everything else and
+ * its wake may use the full daily allowance. Everything that matches no rule is background class: GitHub activity,
+ * observations, timer reviews, worker and cost signals. Background-only wakes are paced through the day and can never take
+ * the turns kept for the scheduled runs and the owner reserve (`backgroundTurnBudget`), so an owner event usually still has
+ * a turn; they otherwise ride along in the next owner wake or scheduled run. The daily allowance itself still caps every wake.
+ * The in-memory queue and the SQL store both read this list, so they cannot drift. Change the owner class here. It is a
+ * stopgap until #2229 replaces it with a scored priority against an editable policy.
  */
 export const OWNER_EVENT_RULES: readonly OwnerEventRule[] = [
   { source: 'mail', kinds: ['message.new'] },

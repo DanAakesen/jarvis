@@ -14,6 +14,8 @@ export interface GoogleChangeSnapshot {
   end?: string;
   location?: string;
   thread?: string;
+  /** Calendar: hash of the description, meeting links and the other attendees' responses. A change here is a real update. */
+  fingerprint?: string;
 }
 
 export interface GoogleChangeStore {

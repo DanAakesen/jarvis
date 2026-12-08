@@ -204,12 +204,28 @@ export function backgroundPace(at: Date): BackgroundPace {
   };
 }
 
+/** The share of the day's turns kept for owner-class events on top of the scheduled runs. */
+export const OWNER_TURN_RESERVE_SHARE = 1 / 6;
+
 /**
- * Turns background-only wakes may have used by now: the day's allowance minus the scheduled runs still ahead, spread evenly
- * over the day. Integer arithmetic, so a share that is exactly a whole number never rounds down.
+ * Turns that background-only wakes can never take, so an owner event still has one besides the check-ins. It follows the
+ * daily-turn setting (2 of the default 12) and is at least 1.
+ */
+export function ownerTurnReserve(allowed: number): number {
+  return Math.max(1, Math.round(allowed * OWNER_TURN_RESERVE_SHARE));
+}
+
+/** The turns background-only wakes share in a day: the allowance minus the scheduled runs still ahead and the owner reserve. */
+export function backgroundTurnBudget(allowed: number, scheduledSlotsAhead: number): number {
+  return Math.max(0, allowed - scheduledSlotsAhead - ownerTurnReserve(allowed));
+}
+
+/**
+ * Turns background-only wakes may have used by now: the background budget spread evenly over the day. Integer arithmetic,
+ * so a share that is exactly a whole number never rounds down.
  */
 export function pacedBackgroundTurns(allowed: number, pace: BackgroundPace): number {
-  return Math.max(0, Math.floor(((allowed - pace.scheduledSlotsAhead) * pace.elapsedMs) / pace.lengthMs));
+  return Math.floor((backgroundTurnBudget(allowed, pace.scheduledSlotsAhead) * pace.elapsedMs) / pace.lengthMs);
 }
 
 /** The first moment after `at` when another background-only turn is paced in, or the next reset when none is left today. */
@@ -220,7 +236,7 @@ export function nextPacedTurnAt(at: Date, allowed: number, used: number): Date {
   // The turns paced in grow with the elapsed time and also step up as each scheduled run passes.
   const edges = [start, ...SCHEDULED_TURN_TIMES.map((time) => localDateTimeInstant(key, time).getTime()), end];
   for (let index = 0; index < edges.length - 1; index += 1) {
-    const budget = allowed - (SCHEDULED_TURN_TIMES.length - index);
+    const budget = backgroundTurnBudget(allowed, SCHEDULED_TURN_TIMES.length - index);
     if (budget < 1) continue;
     const opens = Math.max(edges[index]!, start + Math.ceil(((used + 1) * (end - start)) / budget));
     if (opens < edges[index + 1]!) return new Date(Math.max(opens, at.getTime() + 1));

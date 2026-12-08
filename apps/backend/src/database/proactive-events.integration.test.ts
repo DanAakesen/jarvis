@@ -175,6 +175,17 @@ describe('proactive event queue on SQL Server', () => {
     expect(keys(await queue.claim(due, 10, 60_000))).toEqual(backgroundClass.slice(1));
   });
 
+  it('reports the next due owner-class event apart from the background ones', async () => {
+    await pool.request().query('DELETE dbo.proactive_events');
+    await queue.enqueue({ ...event('next-push'), source: 'github', kind: 'push' }, now);
+    expect(await queue.nextDueAt()).toEqual(now);
+    expect(await queue.nextDueAt('owner')).toBeNull();
+    const mailAt = new Date(now.getTime() + 5000);
+    await queue.enqueue({ ...event('next-mail'), source: 'mail', kind: 'message.new' }, mailAt);
+    expect(await queue.nextDueAt()).toEqual(now);
+    expect(await queue.nextDueAt('owner')).toEqual(mailAt);
+  });
+
   it('settles events with a free-text outcome and counts model batches and escalations', async () => {
     await pool.request().query('DELETE dbo.proactive_events');
     const a = await queue.enqueue(event('settle-a'), now);
