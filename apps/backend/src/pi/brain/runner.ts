@@ -10,7 +10,9 @@ import {
   type BackgroundOutreachDecision, type EventQueueStore,
 } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
-import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
+import {
+  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, type QueuedEvent,
+} from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
   isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
@@ -241,14 +243,21 @@ export function createBrain(options: BrainOptions) {
     at: Date,
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
   ): Promise<QueuedEvent[]> {
-    const entries = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    const digest = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    // A scheduled run also takes what waits otherwise, owner events first, so background events never go unseen.
+    const waiting = digest.length < MAX_WAKE_EVENTS
+      ? await queue.claim(at, MAX_WAKE_EVENTS - digest.length, LEASE_MS)
+      : [];
     const survivors: QueuedEvent[] = [];
     const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
-    for (const entry of entries) {
-      if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
+    for (const entry of [...digest, ...waiting]) {
+      const contextOnly = waiting.includes(entry) ? contextOnlyReason(entry) : undefined;
+      if (contextOnly) rejected.push({ id: entry.id, outcome: contextOnly });
+      else if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
-      } else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
+      } else if ((entry.source === 'timer' ? at : entry.receivedAt).getTime() - entry.occurredAt.getTime() >
+          (entry.source === 'timer' ? timerMaxAgeMs : defaultMaxAgeMs)) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
     }
@@ -442,13 +451,16 @@ export function createBrain(options: BrainOptions) {
       settled.push(...survivors.map(({ id }) => ({ id, outcome: 'timer review skipped in quiet hours' })));
       survivors.length = 0;
     }
-    const deferredFollowUps = isQuietHour(current) && !extraNow
-      ? survivors.filter((event) => event.source === 'followup')
+    // A follow-up waits for the morning, and so do background events that no owner event brings along: overnight they never
+    // take a turn of their own.
+    const overnightOwner = survivors.some((event) => isOwnerEvent(event) && event.source !== 'followup');
+    const deferredToSlot = isQuietHour(current) && !extraNow
+      ? survivors.filter((event) => event.source === 'followup' || !overnightOwner)
       : [];
-    if (deferredFollowUps.length > 0) {
+    if (deferredToSlot.length > 0) {
       const retryAt = nextSlotAfter(current).at;
-      await queue.retryLater(deferredFollowUps.map(({ id }) => id), retryAt, 'deferred');
-      for (const event of deferredFollowUps) {
+      await queue.retryLater(deferredToSlot.map(({ id }) => id), retryAt, 'deferred');
+      for (const event of deferredToSlot) {
         const index = survivors.findIndex(({ id }) => id === event.id);
         if (index >= 0) survivors.splice(index, 1);
       }
@@ -475,18 +487,22 @@ export function createBrain(options: BrainOptions) {
     const activationType = sourceNames.length > 0 && sourceNames.every((source) => source === 'timer')
       ? 'scheduled' as const
       : 'event' as const;
+    // Only background events woke PI. Such a wake stops short of the turns the scheduled runs still need today.
+    const backgroundOnly = activationType === 'event' && !extraNow && survivors.length > 0 &&
+      survivors.every((event) => !isOwnerEvent(event) && !isDigestChange(event));
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const slotKey = activationType === 'event' && !digest ? nextEventSatisfiedSlot(current) : null;
+    const slotKey = activationType === 'event' && !digest && !backgroundOnly ? nextEventSatisfiedSlot(current) : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
       eventCount: survivors.length,
       activationType,
       satisfiedSlot: slotKey,
-      allowQuiet: activationType === 'event' && !digestOnly,
+      allowQuiet: activationType === 'event' && !digestOnly && !backgroundOnly,
+      ...(backgroundOnly ? { backgroundOnly } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
@@ -500,9 +516,12 @@ export function createBrain(options: BrainOptions) {
         wake(immediate.length > 0 || extraNow ? current : nextDigest);
         return result('digest_reserved', claimed.length);
       }
-      const retryAt = reservation.status.nextAllowedAt
-        ? new Date(reservation.status.nextAllowedAt)
-        : new Date(current.getTime() + HOUR_MS);
+      // Background events refused to keep the scheduled turns free wait for the next scheduled run, which picks them up.
+      const retryAt = backgroundOnly && reservation.reason === 'daily_cap'
+        ? nextSlotAfter(current).at
+        : reservation.status.nextAllowedAt
+          ? new Date(reservation.status.nextAllowedAt)
+          : new Date(current.getTime() + HOUR_MS);
       await queue.retryLater(survivors.map(({ id }) => id), retryAt, 'deferred');
       wake(retryAt);
       return result(reservation.reason, claimed.length);
@@ -713,7 +732,10 @@ export function createBrain(options: BrainOptions) {
     if (folded.length) {
       if (outcome.ok) {
         const decision = digestResult(outcome, morningMessageSent);
-        await queue.settle(folded.map(({ id }) => ({ id, outcome: decision, batchId: claim.run.id })), at);
+        const outreach = outreachResult(outcome, morningMessageSent);
+        await queue.settle(folded.map((event) => ({
+          id: event.id, outcome: isDigestChange(event) ? decision : outreach, batchId: claim.run.id,
+        })), at);
       } else {
         const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
         await queue.retryLater(folded.map(({ id }) => id), retryAt);
@@ -743,7 +765,7 @@ export function createBrain(options: BrainOptions) {
       });
     }
     await flushLogs(signal);
-    const storedOutreach = succeeded && folded.length === 0 ? outreachResult(outcome, morningMessageSent) : null;
+    const storedOutreach = succeeded && !folded.some(isDigestChange) ? outreachResult(outcome, morningMessageSent) : null;
     const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
       succeeded ? storedOutreach : failedReason, 0, now());
     if (finished && succeeded) await reviewInbox(claim, signal);

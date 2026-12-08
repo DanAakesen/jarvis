@@ -8,7 +8,7 @@ import {
   type EventBatchReserveResult,
   type EventQueueStore,
 } from '../proactive/events/event-queue.js';
-import type { QueuedEvent } from '../proactive/events/types.js';
+import { compareEventsForClaim, EVENT_CLAIM_ORDER_SQL, type QueuedEvent } from '../proactive/events/types.js';
 import {
   PI_SITUATION_SCHEMA_VERSION,
   currentSituationFollowUpActions,
@@ -534,7 +534,7 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .input('limit', sql.Int, limit).input('digestBefore', sql.DateTime2, digestBefore ?? null)
         .query<EventRow>(`SELECT TOP (@limit) id, source, kind, dedupe_key, summary, detail_json, occurred_at,
           received_at, attempts, identity_key, material_hash, not_before_at FROM dbo.proactive_events
-          WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ORDER BY received_at, id;`);
+          WHERE owner_object_id = @owner AND ${dueForReview(digestBefore)} ORDER BY ${EVENT_CLAIM_ORDER_SQL};`);
       return recordset.map(mapRow);
     },
 
@@ -549,12 +549,12 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         .query<EventRow>(`WITH due AS (
             SELECT TOP (@limit) * FROM dbo.proactive_events WITH (UPDLOCK, READPAST, ROWLOCK)
             WHERE owner_object_id = @owner AND ${eligible}
-            ORDER BY received_at, id)
+            ORDER BY ${EVENT_CLAIM_ORDER_SQL})
           UPDATE due SET claimed_until = @until, attempts = attempts + 1
           OUTPUT inserted.id, inserted.source, inserted.kind, inserted.dedupe_key, inserted.summary,
             inserted.detail_json, inserted.occurred_at, inserted.received_at, inserted.attempts,
             inserted.identity_key, inserted.material_hash, inserted.not_before_at;`);
-      return recordset.map(mapRow).sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime());
+      return recordset.map(mapRow).sort(compareEventsForClaim);
     },
 
     async settle(settlements, now) {
@@ -642,6 +642,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay))
+          .input('backgroundOnly', sql.Bit, input.backgroundOnly === true)
+          .input('scheduledSlotsAhead', sql.Int, sampled.scheduledSlotsAhead ?? 0)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
@@ -728,6 +730,8 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
             ELSE IF @quiet = 1 AND @allowQuiet = 0
               SET @reason = 'quiet_hours';
             ELSE IF @used >= @allowedTurns
+              SET @reason = 'daily_cap';
+            ELSE IF @backgroundOnly = 1 AND @used >= @allowedTurns - @scheduledSlotsAhead
               SET @reason = 'daily_cap';
             ELSE IF @lastAt IS NOT NULL
                 AND DATEDIFF_BIG(millisecond, @lastAt, @at) < @minimumGapMs

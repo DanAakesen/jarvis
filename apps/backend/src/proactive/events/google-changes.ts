@@ -135,10 +135,12 @@ export function createGoogleChanges(options: {
             const kind = change.deleted ? 'message.deleted' : removedInbox ? 'message.archived' :
               change.received || addedInbox ? 'message.new' : read ? 'message.read' : 'message.unread';
             const key = hash([stream, change.id, group.version, kind]);
+            // Reading, archiving or deleting a message is Dan's own action echoing back: keep it as evidence, never wake for it.
+            const echo = kind !== 'message.new';
             await sink.enqueue({ source: 'mail', kind, dedupeKey: 'gmail:' + key, material: key,
               summary: cleanSourceText(`Inbox ${kind.slice(8)}: ${title}${sender ? ' — ' + sender : ''}`, 360),
               detail: { messageId: change.id, ...(thread ? { threadId: thread } : {}), ref: 'gmail-message:' + change.id,
-                ...(read || unread ? { unread } : {}) }, occurredAt: options.now() });
+                ...(read || unread ? { unread } : {}) }, occurredAt: options.now(), ...(echo ? { baseline: true } : {}) });
             const latest = { title, ...(thread ? { thread } : {}) };
             if (change.deleted || removedInbox) known.delete(change.id); else known.set(change.id, latest);
             updates.set(change.id, known.get(change.id) ?? null);
@@ -188,10 +190,12 @@ export function createGoogleChanges(options: {
           const key = hash([stream, id, version]);
           const detail = { eventId: id, ...snapshot,
             ...(moved ? { previousStart: previous.start ?? null, previousEnd: previous.end ?? null, previousLocation: previous.location ?? null } : {}) };
+          // An update that leaves title, time and location as they were (a reply, a reminder, an attendee) is evidence only.
+          const echo = kind === 'event.updated' && previous?.title === title;
           await sink.enqueue({ source: 'calendar', kind, dedupeKey: 'calendar:' + key, material: key,
             summary: cleanSourceText(`Calendar ${kind.slice(6)}: ${title}${start ? ' · ' + start : ''}`, 360),
             detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end },
-            occurredAt: options.now() });
+            occurredAt: options.now(), ...(echo ? { baseline: true } : {}) });
         }
         updates.set(id, cancelled ? null : snapshot);
       }

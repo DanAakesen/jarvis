@@ -72,6 +72,8 @@ describe('Google proactive synchronization', () => {
     await f.poll('mail');
     await f.poll('mail');
     expect(f.events.map(e => e.kind)).toEqual(['message.new', 'message.read', 'message.archived']);
+    // Only the arrival may wake PI; reading and archiving are Dan's own actions coming back as evidence.
+    expect(f.events.map(e => e.baseline === true)).toEqual([false, true, true]);
     expect(f.events[0]?.detail).toMatchObject({ messageId: 'm', threadId: 't' });
     expect(f.events[2]?.detail).toMatchObject({ messageId: 'old', threadId: 'old-thread' });
     expect(JSON.stringify([...f.events, ...[...f.items.values()].map(m => [...m.values()])])).not.toContain('123456');
@@ -155,6 +157,21 @@ describe('Google proactive synchronization', () => {
     expect(f.events.map(e => e.kind)).toEqual(['event.moved', 'event.cancelled']);
     expect(f.events[0]?.detail).toMatchObject({ eventId: 'event-1', previousStart: '2027-07-14', start: '2027-09-10' });
     expect(f.events[1]?.detail).toMatchObject({ title: 'Offsite', start: '2027-09-10' });
+  });
+
+  it('keeps a calendar update that changes no title, time or place as evidence and still wakes for a real change', async () => {
+    const original = { id: 'event-1', summary: 'Planning', location: 'Room', start: { dateTime: '2027-07-14T09:00:00Z' }, end: { dateTime: '2027-07-14T10:00:00Z' } };
+    const f = fixture(path => {
+      const sync = path.searchParams.get('syncToken');
+      if (!sync) return { items: [original], nextSyncToken: 'baseline' };
+      if (sync === 'baseline') return { nextSyncToken: 'reply', items: [{ ...original, etag: 'attendee-reply' }] };
+      if (sync === 'reply') return { nextSyncToken: 'renamed', items: [{ ...original, etag: 'rename', summary: 'Planning review' }] };
+      return { nextSyncToken: 'moved', items: [{ ...original, summary: 'Planning review', etag: 'move', start: { dateTime: '2027-07-14T13:00:00Z' }, end: { dateTime: '2027-07-14T14:00:00Z' } }] };
+    });
+    for (let poll = 0; poll < 4; poll += 1) await f.poll('calendar');
+    expect(f.events.map(e => [e.kind, e.baseline === true])).toEqual([
+      ['event.updated', true], ['event.updated', false], ['event.moved', false],
+    ]);
   });
 
   it('resumes a primary calendar page after a temporary outage and emits the change once', async () => {

@@ -791,6 +791,34 @@ describe('real SQL Server migration contract', () => {
           runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
         })).resolves.toMatchObject({ allowed: true });
 
+        // A background-only wake leaves the 07:00, 18:00 and 21:00 runs their turns; owner-class and scheduled reserves use the full allowance.
+        const classOwner = randomUUID();
+        const classStore = createProactiveStore(pool, classOwner);
+        await classStore.settings.patch({ backgroundTurnsPerDay: 6 });
+        let classNow = new Date('2026-11-19T03:30:00.000Z');
+        const classSlots = createPiBackgroundSlotService({
+          queue: createProactiveEventStore(pool, classOwner),
+          proactive: classStore,
+          now: () => classNow,
+        });        for (let turn = 0; turn < 3; turn += 1) {
+          await expect(classSlots.reserve({
+            runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
+          })).resolves.toMatchObject({ allowed: true });
+          classNow = new Date(classNow.getTime() + 10 * 60_000);
+        }
+        // 05:00 in Copenhagen with three of six turns used: the 07:00, 18:00 and 21:00 runs keep theirs.
+        await expect(classSlots.reserve({
+          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true, backgroundOnly: true,
+        })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
+        await expect(classSlots.reserve({
+          runId: randomUUID(), eventCount: 0, activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
+        })).resolves.toMatchObject({ allowed: true });
+        classNow = new Date(classNow.getTime() + 10 * 60_000);
+        await expect(classSlots.reserve({
+          runId: randomUUID(), eventCount: 1, activationType: 'event', allowQuiet: true,
+        })).resolves.toMatchObject({ allowed: true });
+        await expect(classSlots.status()).resolves.toMatchObject({ used: 5, allowed: 6 });
+
         const digestOwner = randomUUID();
         const digestSlots = createPiBackgroundSlotService({
           queue: createProactiveEventStore(pool, digestOwner),

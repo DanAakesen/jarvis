@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
+  compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
 import { monthKey } from '../time.js';
@@ -76,9 +76,16 @@ export interface EventBatchReserveInput {
     readonly dayStart: Date;
     readonly quiet: boolean;
     readonly satisfiedSlot: string | null;
+    /** Scheduled runs still to come today, strictly after `at`. Zero when omitted. */
+    readonly scheduledSlotsAhead?: number;
   };
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
+  /**
+   * Every event in this wake is background class. Such a wake stops at the daily allowance minus the scheduled runs still
+   * ahead today, so owner events and the scheduled runs keep their turns. Other reservations use the full allowance.
+   */
+  readonly backgroundOnly?: boolean;
   readonly allowQuiet: boolean;
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
@@ -338,11 +345,11 @@ export function createMemoryEventQueueStore(): EventQueueStore {
     },
     async peekDue(now, limit, digestBefore) {
       return [...rows.values()].filter(row => due(row, now, digestBefore))
-        .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit).map(view);
+        .sort(compareEventsForClaim).slice(0, limit).map(view);
     },
     async claim(now, limit, leaseMs, digestBefore) {
       const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
-        .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit);
+        .sort(compareEventsForClaim).slice(0, limit);
       for (const row of claimed) {
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
@@ -425,6 +432,7 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
+      if (input.backgroundOnly && used >= input.fallbackAllowed - (sampled.scheduledSlotsAhead ?? 0)) return denied('daily_cap');
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
       const reservation = {
         at: new Date(at),

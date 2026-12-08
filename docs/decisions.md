@@ -17,6 +17,16 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Owner-class events first, and background events never eat the scheduled turns
+
+Background PI claimed waiting events oldest-first, so a backlog of the repository's own GitHub activity (87 of 91 waiting events on 7 December) spent the day's 12 turns within about an hour of the midnight reset and an owner mail that needed action was never reached. The rule is that PI acts within 2 hours of a real owner-relevant event, with the daily turn setting unchanged. [#2225](https://github.com/DanAakesen/jarvis/issues/2225).
+
+- **Classes.** One rule table (`OWNER_EVENT_RULES`) defines owner-class events: a new mail message, a created, moved, cancelled or retitled Calendar event, owner Vault edits, follow-ups, reminders, alerts, a failed Deploy run and a failed default-branch check run. Everything else is background, including all other GitHub activity. The in-memory and SQL queues share the table, so they cannot drift; the owner adjusts the list there.
+- **Order.** Claim and peek take owner class first, then arrival order. Background events ride along in an owner wake up to the 30-event limit and in the scheduled runs, which now fold ordinary due events as well as digest changes. No separate 12-hour rank was added: background events already drain oldest-first behind owner events, and the 24-hour stale rule is unchanged.
+- **Turns.** A background-only wake reserves no turn in quiet hours (its events wait for the next scheduled slot) and, by day, stops at `allowed − scheduled slots still ahead`, so 07:00, 18:00 and 21:00 and owner-class events always have a turn. It no longer satisfies the next scheduled slot. The daily turn setting, the 10-minute gap, the monthly cap and quiet-hour handling of owner events stay as they were.
+- **Echoes.** Mail read, unread, archive and delete events, and Calendar updates that keep the title, time and location, are stored as evidence and do not wake PI.
+- **Known limit.** A GitHub `workflow_run` has no default-branch field or CI marker today, so only a failed Deploy and a failed default-branch check run count as urgent; a failed CI `workflow_run` stays background until the producer carries those fields.
+
 ### 2026-12-07 · Local development workers, Orchestrator merge and approvals that stay
 
 Development workers run locally on GitHub Copilot with Claude Sonnet 5.5 at extra-high reasoning effort. Jarvis's in-product Factory workers keep their own default, GPT-6.2 Sol. Local Copilot Developers claim issues with the `CopilotLocal` label; `Copilot` stays reserved for the GitHub-hosted cloud agent. In an orchestrated flow the Orchestrator merges, after the [merge gate](agent-context.md#merge-and-release-procedure) is met on the exact head. Delegated Developer worktrees live under one dedicated root outside the root checkout, and the Orchestrator removes each worktree and its local branch after its PR merges to `main`.

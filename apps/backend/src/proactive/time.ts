@@ -178,3 +178,12 @@ export function monthKey(date: Date): string {
   const { year, month } = parts(date);
   return `${year}-${month}`;
 }
+
+/** The runs that always get a turn: the 07:00 and 18:00 check-ins and the 21:00 reflection. */
+export const SCHEDULED_TURN_TIMES = ['07:00', '18:00', '21:00'] as const;
+
+/** How many of today's scheduled runs have not started yet. */
+export function scheduledTurnsAhead(now: Date): number {
+  const time = localTimeLabel(now);
+  return SCHEDULED_TURN_TIMES.filter((scheduled) => scheduled > time).length;
+}

@@ -3,7 +3,7 @@ import type { EventQueueStore } from '../proactive/events/event-queue.js';
 import { effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { copenhagenDayStart, isQuietHour, nextSlotAfter } from '../proactive/time.js';
+import { copenhagenDayStart, isQuietHour, nextSlotAfter, scheduledTurnsAhead } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
 
@@ -50,6 +50,8 @@ export interface PiBackgroundSlotService {
     readonly policyRevision?: string;
     readonly worstCaseDkk?: number;
     readonly digestWindow?: string;
+    /** Every event in this wake is background class: stop short of the turns the scheduled runs still need today. */
+    readonly backgroundOnly?: boolean;
     /** Cumulative, already observed spend in this same wake before another provider response. */
     readonly continuationObservedDkk?: number;
   }): Promise<PiBackgroundReservation>;
@@ -118,12 +120,14 @@ export function createPiBackgroundSlotService(options: {
             dayStart: copenhagenDayStart(sampledAt),
             quiet: isQuietHour(sampledAt),
             satisfiedSlot: input.activationType === 'event'
-              ? input.digestWindow ? null : nextEventSatisfiedSlot(sampledAt)
+              ? input.digestWindow || input.backgroundOnly ? null : nextEventSatisfiedSlot(sampledAt)
               : input.satisfiedSlot ?? null,
+            scheduledSlotsAhead: scheduledTurnsAhead(sampledAt),
           };
         },
         eventCount: input.eventCount,
         activationType: input.activationType,
+        ...(input.backgroundOnly ? { backgroundOnly: true } : {}),
         allowQuiet: input.allowQuiet === true,
         minimumGapMs: MIN_WAKE_GAP_MS,
         fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),

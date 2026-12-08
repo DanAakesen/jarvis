@@ -76,7 +76,7 @@ const failedReminder: ProactiveEventInput = {
   occurredAt: new Date('2026-11-16T09:58:00Z'),
 };
 const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00Z'): ProactiveEventInput => ({
-  source, kind: 'event.changed', dedupeKey: `k:${n}`, summary: `Meeting ${n} changed`, occurredAt: new Date(occurredAt),
+  source, kind: 'event.created', dedupeKey: `k:${n}`, summary: `Meeting ${n} changed`, occurredAt: new Date(occurredAt),
 });
 
 describe('the brain loop: exact mechanics around the model\'s decision', () => {
@@ -535,6 +535,133 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.gateway.wakes[1]!.body.match(/^- [^\n]+ \| observed /gmu)).toHaveLength(1);
   });
 
+  describe('owner events come before background noise', () => {
+    const noise = (n: number, at: Date): ProactiveEventInput => ({
+      source: 'github', kind: 'push', dedupeKey: `github:${n}`, summary: `Push ${n}`, occurredAt: at,
+    });
+    const mail = (n: number, at: Date): ProactiveEventInput => ({
+      source: 'mail', kind: 'message.new', dedupeKey: `mail:${n}`, summary: `Mail ${n}`, occurredAt: at,
+    });
+    const eventLines = (body: string) => body.match(/^- [^\n]+ \| observed /gmu) ?? [];
+
+    it('puts a fresh owner mail in the next wake although 40 background events were waiting first', async () => {
+      const t = setup();
+      for (let n = 0; n < 40; n += 1) await t.enqueue(noise(n, t.now()));
+      await t.enqueue(mail(1, t.now()));
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: MAX_WAKE_EVENTS });
+      const first = t.gateway.wakes[0]!.body;
+      expect(first).toContain('mail:message.new');
+      expect(eventLines(first)).toHaveLength(MAX_WAKE_EVENTS);
+      expect(first.match(/github:push/gu)).toHaveLength(MAX_WAKE_EVENTS - 1);
+      t.advance(MIN_WAKE_GAP_MS);
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 11 });
+      expect(t.gateway.wakes[1]!.body).not.toContain('mail:message.new');
+      expect(await t.queue.hasWork(t.now())).toBe(false);
+    });
+
+    it('claims 35 owner events before 10 background ones and loses none of them', async () => {
+      const t = setup();
+      for (let n = 0; n < 10; n += 1) await t.enqueue(noise(n, t.now()));
+      for (let n = 0; n < 35; n += 1) await t.enqueue(mail(n, t.now()));
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: MAX_WAKE_EVENTS });
+      expect(t.gateway.wakes[0]!.body).not.toContain('github:push');
+      t.advance(MIN_WAKE_GAP_MS);
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 15 });
+      expect(t.gateway.wakes[1]!.body.match(/github:push/gu)).toHaveLength(10);
+      expect(t.gateway.wakes[1]!.body.match(/mail:message\.new/gu)).toHaveLength(5);
+      expect(await t.queue.hasWork(t.now())).toBe(false);
+    });
+
+    it('wakes for an owner mail at night and takes the waiting GitHub event along', async () => {
+      const t = setup({ start: '2026-11-16T22:30:00Z' });
+      await t.enqueue(noise(1, t.now()));
+      await t.enqueue(mail(1, t.now()));
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+      expect(t.gateway.wakes).toHaveLength(1);
+      expect(t.gateway.wakes[0]!.body).toContain('mail:message.new');
+      expect(t.gateway.wakes[0]!.body).toContain('github:push');
+    });
+
+    it('spends no night turn on GitHub activity alone and retries it at the next scheduled slot', async () => {
+      const t = setup({ start: '2026-11-16T22:30:00Z' });
+      await t.enqueue(noise(1, t.now()));
+      expect(await t.tick()).toMatchObject({ outcome: 'filtered', claimed: 1 });
+      expect(t.gateway.wakes).toHaveLength(0);
+      expect((await t.brain.status()).used).toBe(0);
+      const morning = new Date('2026-11-17T06:00:00Z');
+      expect(t.brain.nextDueAt).toEqual(morning);
+      t.clock.t = new Date(morning.getTime() - 1);
+      expect(await t.queue.hasWork(t.now())).toBe(false);
+      t.advance(1);
+      expect(await t.queue.hasWork(t.now())).toBe(true);
+    });
+
+    it('spends no turn between the midnight reset and 07:00 on a backlog of 90 background events, which the morning run picks up', async () => {
+      const t = setup({ start: '2026-11-16T22:50:00Z' });
+      for (let n = 0; n < 90; n += 1) await t.enqueue(noise(n, t.now()));
+      t.advance(10 * 60_000);
+      expect(t.now().toISOString()).toBe('2026-11-16T23:00:00.000Z');
+      while (await t.queue.hasWork(t.now())) expect((await t.tick()).outcome).toBe('filtered');
+      for (let hour = 0; hour < 6; hour += 1) {
+        t.advance(60 * 60_000);
+        await t.tick();
+      }
+      expect(t.now().toISOString()).toBe('2026-11-17T05:00:00.000Z');
+      expect(t.gateway.wakes).toHaveLength(0);
+      expect((await t.brain.status()).used).toBe(0);
+
+      t.advance(60 * 60_000);
+      const morning = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-17T07:00', now: t.now() });
+      await t.brain.runScheduled(morning!, signal());
+      expect(t.gateway.wakes).toHaveLength(1);
+      expect(eventLines(t.gateway.wakes[0]!.body)).toHaveLength(MAX_WAKE_EVENTS);
+      expect((await t.brain.status()).used).toBe(1);
+    });
+
+    it('stops background-only wakes short of the scheduled runs still ahead today, and still wakes for an owner event', async () => {
+      const t = setup();
+      const allowed = backgroundTurnAllowance.defaultValue;
+      // 11:00 Copenhagen: the 18:00 and 21:00 runs are still ahead.
+      for (let n = 0; n < allowed - 2; n += 1) {
+        await t.enqueue(noise(n, t.now()));
+        expect((await t.tick()).outcome).toBe('done');
+        t.advance(MIN_WAKE_GAP_MS);
+      }
+      await t.enqueue(noise(99, t.now()));
+      expect((await t.tick()).outcome).toBe('daily_cap');
+      expect((await t.brain.status()).used).toBe(allowed - 2);
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
+      await t.enqueue(mail(1, t.now()));
+      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
+      expect((await t.brain.status()).used).toBe(allowed - 1);
+    });
+
+    it('lets a background-only wake neither satisfy the evening slot nor cost the scheduled run its turn', async () => {
+      const t = setup();
+      await t.enqueue(noise(1, t.now()));
+      expect((await t.tick()).outcome).toBe('done');
+      t.advance(7 * 60 * 60_000);
+      const evening = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+      await t.brain.runScheduled(evening!, signal());
+      expect(t.gateway.wakes).toHaveLength(2);
+      expect((await t.proactive.runs.latest())?.status).toBe('done');
+    });
+
+    it('folds background events that wait into a scheduled run, owner events first', async () => {
+      const t = setup({ start: '2026-11-16T16:50:00Z' });
+      for (let n = 0; n < 35; n += 1) await t.enqueue(noise(n, t.now()));
+      await t.enqueue(mail(1, t.now()));
+      t.advance(10 * 60_000);
+      const evening = await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() });
+      await t.brain.runScheduled(evening!, signal());
+      expect(t.gateway.wakes).toHaveLength(1);
+      const body = t.gateway.wakes[0]!.body;
+      expect(eventLines(body)).toHaveLength(MAX_WAKE_EVENTS);
+      expect(body).toContain('mail:message.new');
+      expect(body.match(/github:push/gu)).toHaveLength(MAX_WAKE_EVENTS - 1);
+    });
+  });
+
   it.each(['event', 'scheduled'])('includes the recorded message feedback in one line of the next %s wake', async (kind) => {
     const t = setup();
     await t.ready;
@@ -913,15 +1040,25 @@ describe('replaying recorded past events through the loop', () => {
     completedAt: run.completedAt, deploymentWorkflow: run.name === 'Deploy',
   }, new Date(run.completedAt))!);
 
-  it('reviews the recorded GitHub backlog in budgeted event batches without automatic outreach', async () => {
+  it('wakes at night only because of the failed Deploys, and reviews the rest of the recorded GitHub backlog by day without automatic outreach', async () => {
     const t = setup({ start: runs.at(-1)!.completedAt });
     expect(recorded.length).toBeGreaterThan(MAX_WAKE_EVENTS);
     for (const input of recorded) await t.enqueue(input);
+    // 01:31 in Copenhagen: the failed Deploys of main are owner class, so one wake takes them first and fills up with the oldest others.
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes[0]!.body.match(/github:workflow_run\.failure.*"Deploy"/gu)).toHaveLength(3);
+    // What is left is background only: it takes no more night turns and waits for the morning.
+    t.advance(MIN_WAKE_GAP_MS);
+    expect((await t.tick()).outcome).toBe('filtered');
+    expect(t.gateway.wakes).toHaveLength(1);
+    expect((await t.brain.status()).used).toBe(1);
+
+    t.clock.t = new Date('2026-11-16T08:00:00Z');
     while (await t.queue.hasWork(t.now())) {
       expect((await t.tick()).outcome).toBe('done');
       t.advance(MIN_WAKE_GAP_MS);
     }
-    expect(t.gateway.wakes.length).toBeGreaterThan(0);
+    expect(t.gateway.wakes.length).toBeGreaterThan(1);
     expect(await t.queue.lastBatch()).toMatchObject({ activationType: 'event' });
     expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(0);
     expect(t.pushes).toHaveLength(0);
