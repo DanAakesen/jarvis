@@ -4,12 +4,32 @@ import type { GoogleChangePosition, GoogleChangeSnapshot, GoogleChangeStore } fr
 import { GoogleApiError, type GoogleApiClient, type GoogleReadSession } from '../../google/api-client.js';
 import { gmailHeaders } from '../../google/tools.js';
 import { cleanSourceText } from '../sources/shared.js';
+import { decodeHeaderWords } from '../sources/mail.js';
+import { contentField, EVENT_CONTENT_KEY, eventContent } from './content.js';
 import { EVENT_DETAIL_MAX_BYTES, type ProactiveEventSink } from './types.js';
 import { groupKey } from './priority/signals.js';
 
 type Row = Record<string, unknown>;
 type Get = GoogleReadSession['get'];
 const hash = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const MAIL_HEADERS = ['From', 'Subject', 'List-Id', 'List-Unsubscribe', 'Precedence', 'Auto-Submitted'] as const;
+const BULK_LABELS = new Set(['CATEGORY_PROMOTIONS', 'CATEGORY_SOCIAL', 'CATEGORY_FORUMS']);
+/**
+ * Bulk or automatic mail, from what the message itself declares: list and unsubscribe headers, a bulk precedence, an
+ * auto-submitted marker, or the mailbox's own promotion, social and forum categories. Never from who sent it.
+ */
+function isBulkMail(headers: Record<string, string>, labelIds: readonly string[]): boolean {
+  const automatic = headers['auto-submitted']?.trim().toLowerCase();
+  return Boolean(headers['list-id']?.trim() || headers['list-unsubscribe']?.trim()
+    || /^(?:bulk|list|junk)$/iu.test(headers.precedence?.trim() ?? '')
+    || automatic && automatic !== 'no' || labelIds.some(label => BULK_LABELS.has(label)));
+}
+/** Gmail returns the snippet with HTML entities escaped. */
+function snippetText(value: unknown): string {
+  return typeof value === 'string'
+    ? value.replace(/&(#39|quot|amp|lt|gt);/gu, (_, name: string) => ({ '#39': "'", quot: '"', amp: '&', lt: '<', gt: '>' })[name] ?? '')
+    : '';
+}
 function row(value: unknown): Row {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Google change record');
   return value as Row;
@@ -136,8 +156,8 @@ export function createGoogleChanges(options: {
             const previous = known.get(change.id);
             let detail = metadata.get(change.id);
             if (detail === undefined && !change.deleted) {
-              const params = new URLSearchParams({ format: 'metadata', fields: 'id,threadId,labelIds,payload(headers)' });
-              for (const header of ['From', 'Subject']) params.append('metadataHeaders', header);
+              const params = new URLSearchParams({ format: 'metadata', fields: 'id,threadId,labelIds,snippet,payload(headers)' });
+              for (const header of MAIL_HEADERS) params.append('metadataHeaders', header);
               try { detail = await get('/users/me/messages/' + encodeURIComponent(change.id) + '?' + params); }
               catch (error) { if (!status(error, 404)) throw error; detail = null; }
               metadata.set(change.id, detail);
@@ -154,11 +174,19 @@ export function createGoogleChanges(options: {
             const key = hash([stream, change.id, group.version, kind]);
             // Reading, archiving or deleting a message is Dan's own action echoing back: keep it as evidence, never wake for it.
             const echo = kind !== 'message.new';
+            // Content and the direct-or-bulk signal only for a message that arrived; an unreadable one leaves both unknown.
+            const content = echo || !detail ? undefined : eventContent(
+              contentField('From', decodeHeaderWords(headers.from ?? ''), 100),
+              contentField('Subject', decodeHeaderWords(headers.subject ?? ''), 140),
+              contentField('Snippet', snippetText(detail.snippet), 160),
+            );
+            const ownerDirect = echo ? true : detail ? !isBulkMail(headers, labels(detail.labelIds)) : undefined;
             await sink.enqueue({ source: 'mail', kind, dedupeKey: 'gmail:' + key, material: key,
               summary: cleanSourceText(`Inbox ${kind.slice(8)}: ${title}${sender ? ' — ' + sender : ''}`, 360),
               detail: { messageId: change.id, ...(thread ? { threadId: thread } : {}), ref: 'gmail-message:' + change.id,
-                ...(read || unread ? { unread } : {}) }, occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
-              signals: { ownerDirect: true, ...(thread ? { group: groupKey(thread) } : {}) } });
+                ...(read || unread ? { unread } : {}), ...(content ? { [EVENT_CONTENT_KEY]: content } : {}) },
+              occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
+              signals: { ...(ownerDirect === undefined ? {} : { ownerDirect }), ...(thread ? { group: groupKey(thread) } : {}) } });
             const latest = { title, ...(thread ? { thread } : {}) };
             if (change.deleted || removedInbox) known.delete(change.id); else known.set(change.id, latest);
             updates.set(change.id, known.get(change.id) ?? null);
@@ -207,7 +235,14 @@ export function createGoogleChanges(options: {
           const kind = cancelled ? 'event.cancelled' : moved ? 'event.moved' : previous ? 'event.updated' : 'event.created';
           const version = event.etag ?? event.updated ?? position.token;
           const key = hash([stream, id, version]);
-          const detail = { eventId: id, ...shown,
+          const content = eventContent(
+            `Change: ${kind.slice(6)}`, contentField('Title', title, 140),
+            start ? `Starts: ${start}` : undefined, end ? `Ends: ${end}` : undefined,
+            moved && previous.start ? `Was: ${previous.start}` : undefined,
+            moved && previous.location !== location ? contentField('Place', location, 100) : undefined,
+          );
+          const contentPart = content ? { [EVENT_CONTENT_KEY]: content } : {};
+          const detail = { eventId: id, ...shown, ...contentPart,
             ...(moved ? { previousStart: previous.start ?? null, previousEnd: previous.end ?? null, previousLocation: previous.location ?? null } : {}) };
           // An update that leaves title, time, place, description, meeting links and the other attendees' answers as they were
           // (a reminder, a calendar refresh) is evidence only. A snapshot stored before the fingerprint existed counts as unchanged once.
@@ -215,7 +250,7 @@ export function createGoogleChanges(options: {
             (previous.fingerprint === undefined || previous.fingerprint === snapshot.fingerprint);
           await sink.enqueue({ source: 'calendar', kind, dedupeKey: 'calendar:' + key, material: key,
             summary: cleanSourceText(`Calendar ${kind.slice(6)}: ${title}${start ? ' · ' + start : ''}`, 360),
-            detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end },
+            detail: Buffer.byteLength(JSON.stringify(detail)) <= EVENT_DETAIL_MAX_BYTES ? detail : { eventId: id, start, end, ...contentPart },
             occurredAt: options.now(), ...(echo ? { baseline: true } : {}),
             signals: { ownerDirect: true, ...(start ? { subjectAt: new Date(start) } : {}),
               ...(typeof event.recurringEventId === 'string' && event.recurringEventId ? { group: groupKey(event.recurringEventId) } : {}) } });

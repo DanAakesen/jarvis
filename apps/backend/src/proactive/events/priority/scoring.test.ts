@@ -8,25 +8,26 @@ import type { ScoreInput, TrackRecord } from './types.js';
 
 const policy = defaultPriorityPolicySettings();
 const input = (partial: Partial<ScoreInput> = {}): ScoreInput => ({
-  ref: 0, signature: 'x:y', subjectInMinutes: null, ownerDirect: null, importance: null, history: null, ...partial,
+  ref: 0, signature: 'x:y', content: null, subjectInMinutes: null, ownerDirect: null, importance: null, history: null, ...partial,
 });
 const record = (partial: Partial<TrackRecord>): TrackRecord => ({ sent: 0, quiet: 0, useful: 0, wrong: 0, ...partial });
 
 describe('what the scorer sees', () => {
-  it('is metadata only, with no age because decay applies the wait once at claim time, and unknown facts stay unknown', () => {
+  it('is metadata and the stated content only, with no age because decay applies the wait once at claim time, and unknown facts stay unknown', () => {
     const event = queuedEvent({
-      receivedAt: minutesBefore(30), summary: 'SECRET-SUMMARY', detail: { body: 'SECRET-DETAIL' },
+      receivedAt: minutesBefore(30), summary: 'SECRET-SUMMARY', detail: { body: 'SECRET-DETAIL', content: 'Subject: invented topic' },
       signals: { ownerDirect: true, subjectAt: minutesBefore(45), importance: 'high', group: 'thread-1' },
     });
     const scored = buildScoreInput(event, 3, NOW, record({ sent: 2 }));
-    expect(Object.keys(scored).sort()).toEqual(['history', 'importance', 'ownerDirect', 'ref', 'signature', 'subjectInMinutes']);
+    expect(Object.keys(scored).sort()).toEqual(['content', 'history', 'importance', 'ownerDirect', 'ref', 'signature', 'subjectInMinutes']);
+    expect(scored.content).toBe('Subject: invented topic');
     expect(JSON.stringify(scored)).not.toMatch(/SECRET|thread-1/u);
     expect(JSON.stringify(scored)).not.toContain(event.id);
     expect(scored).toMatchObject({ ref: 3, signature: 'github:push.commits', subjectInMinutes: -45, ownerDirect: true, importance: 'high' });
 
     const waited = (minutes: number) => buildScoreInput(queuedEvent({ receivedAt: minutesBefore(minutes) }), 0, NOW, undefined);
     expect(waited(5)).toEqual(waited(5_000));
-    expect(waited(5)).toMatchObject({ ownerDirect: null, importance: null, subjectInMinutes: null, history: null });
+    expect(waited(5)).toMatchObject({ content: null, ownerDirect: null, importance: null, subjectInMinutes: null, history: null });
   });
 });
 

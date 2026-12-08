@@ -79,6 +79,35 @@ describe('Google proactive synchronization', () => {
     expect(f.events[2]?.detail).toMatchObject({ messageId: 'old', threadId: 'old-thread' });
     expect(JSON.stringify([...f.events, ...[...f.items.values()].map(m => [...m.values()])])).not.toContain('123456');
   });
+  it('summarises an arrived message from its own headers and snippet, and marks bulk mail by what the message declares, never by who sent it', async () => {
+    const mails: Record<string, { labels: string[]; headers: [string, string][]; snippet: string }> = {
+      person: { labels: ['INBOX'], headers: [['From', 'Ada Example <ada@example.test>'], ['Subject', 'Dinner on Friday?']], snippet: 'Are you free at 7 &amp; can you book?' },
+      list: { labels: ['INBOX'], headers: [['From', 'Shop <news@example.test>'], ['Subject', 'Sample sale'], ['List-Unsubscribe', '<https://example.test/u>']], snippet: 'Up to half off' },
+      auto: { labels: ['INBOX'], headers: [['From', 'Robot <robot@example.test>'], ['Subject', 'Build finished'], ['Auto-Submitted', 'auto-generated']], snippet: 'All green' },
+    };
+    let profileHistory = '1';
+    const f = fixture(path => {
+      if (path.pathname.endsWith('/profile')) return { emailAddress: 'a@example.test', historyId: profileHistory };
+      if (path.pathname.endsWith('/messages')) return { messages: [] };
+      if (path.pathname.endsWith('/history')) {
+        return { historyId: '9', history: Object.keys(mails).map((id, index) => ({ id: String(index + 2), messagesAdded: [{ message: { id, threadId: `t-${id}` } }] })) };
+      }
+      const mail = mails[path.pathname.split('/').pop()!]!;
+      expect(path.searchParams.getAll('metadataHeaders')).toEqual(expect.arrayContaining(['From', 'Subject', 'List-Unsubscribe', 'Auto-Submitted']));
+      return { labelIds: mail.labels, snippet: mail.snippet, payload: { headers: mail.headers.map(([name, value]) => ({ name, value })) } };
+    });
+    await f.poll('mail');
+    profileHistory = '9';
+    await f.poll('mail');
+
+    const [person, list, auto] = f.events;
+    expect(person?.signals?.ownerDirect).toBe(true);
+    expect(list?.signals?.ownerDirect).toBe(false);
+    expect(auto?.signals?.ownerDirect).toBe(false);
+    expect(person?.detail?.content).toBe('From: Ada Example <ada@example.test> | Subject: Dinner on Friday? | Snippet: Are you free at 7 & can you book?');
+    expect(Buffer.byteLength(String(list?.detail?.content))).toBeLessThanOrEqual(400);
+    expect(person?.signals).not.toHaveProperty('importance');
+  });
   it('preserves the history cursor on failure, resumes paginated history, and rebaselines an expired account cursor', async () => {
     let account = 'one@example.test';
     const requested: string[] = [];

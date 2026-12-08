@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { UsageStore } from '../../core/usage.js';
 import { copenhagenDateStart, dayKey, localTimeLabel, shiftDate } from '../time.js';
-import type { ProactiveSource, SourceId, SourceResult, SourceStatus } from '../types.js';
+import type { ProactiveSource, SourceFact, SourceId, SourceResult, SourceStatus } from '../types.js';
 import type { ProactiveSettings } from '../types.js';
 import type { EventQueueStore } from './event-queue.js';
+import { contentText, EVENT_CONTENT_KEY, eventContent } from './content.js';
 import { digestFact } from './digest.js';
 import { clashEvents, factEvent } from './producers.js';
 import { contextOnlyReason, type ProactiveEventSink } from './types.js';
@@ -18,6 +19,31 @@ const digestObservationSources = new Set<SourceId>(['todos', 'health', 'nutritio
 const observationEventSources = new Set<SourceId>([
   'news', 'travel', 'memory', 'location',
 ]);
+const CHANGED_FACTS_IN_CONTENT = 5;
+
+const factKey = (fact: SourceFact) => fact.identity ?? fact.ref;
+const factState = (fact: SourceFact) => createHash('sha256')
+  .update(JSON.stringify([fact.text, fact.startsAt ?? null, fact.endsAt ?? null, fact.dueAt ?? null])).digest('hex').slice(0, 16);
+function snapshotOf(facts: readonly SourceFact[]): Map<string, string> {
+  return new Map(facts.slice(0, 64).map(fact => [factKey(fact), factState(fact)]));
+}
+
+/**
+ * The facts that are new or different since the last poll in this process, or the current ones when there is no earlier poll
+ * to compare with. Location text is raw coordinates, so its label stands in for it.
+ */
+function changedFactsContent(
+  source: SourceId, facts: readonly SourceFact[], previous: ReadonlyMap<string, string> | undefined,
+): string | undefined {
+  const changed = previous ? facts.filter(fact => previous.get(factKey(fact)) !== factState(fact)) : facts;
+  const shown = (changed.length > 0 ? changed : facts).slice(0, CHANGED_FACTS_IN_CONTENT);
+  const rest = (changed.length > 0 ? changed : facts).length - shown.length;
+  return eventContent(
+    changed.length > 0 && previous ? 'Changed items' : 'Current items',
+    ...shown.map(fact => contentText(source === 'location' ? fact.label : fact.text, 100)),
+    rest > 0 ? `+${rest} more` : undefined,
+  );
+}
 
 export interface ProducerLogger {
   warn?: (data: Record<string, unknown>, message: string) => void;
@@ -120,6 +146,8 @@ export function createSourceChangePoller(options: {
   const baselined = new Set<string>();
   const digestBaselined = new Set<SourceId>();
   const digestSeen = new Map<string, unknown>();
+  // What each polled source showed last time in this process, so a change event can name what changed.
+  const factSnapshots = new Map<SourceId, Map<string, string>>();
   const disabled = new Set<string>();
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -200,6 +228,8 @@ export function createSourceChangePoller(options: {
     if (source.id !== 'mail' && source.id !== 'calendar') {
       const kind = result.state === 'ok' ? 'observation.changed' : 'observation.unavailable';
       if (contextOnlyReason({ source: source.id, kind, detail: { reason: result.reason } })) return;
+      const previousFacts = factSnapshots.get(source.id);
+      if (result.state === 'ok') factSnapshots.set(source.id, snapshotOf(result.facts));
       if (observation?.changed && !observation.baseline &&
           (result.state !== 'ok' || observationEventSources.has(source.id))) {
         const material = {
@@ -216,6 +246,7 @@ export function createSourceChangePoller(options: {
           ]),
         };
         const fingerprint = createHash('sha256').update(JSON.stringify(material)).digest('hex').slice(0, 40);
+        const content = result.state === 'ok' ? changedFactsContent(source.id, result.facts, previousFacts) : undefined;
         await options.sink.enqueue({
           source: source.id,
           kind,
@@ -225,7 +256,10 @@ export function createSourceChangePoller(options: {
           summary: result.state === 'ok'
             ? `${source.label} has a material change to review.`
             : `${source.label} could not be refreshed${result.reason ? `: ${result.reason}` : ''}.`,
-          detail: { sourceState: result.state, reason: result.reason, refCount: result.facts.length },
+          detail: {
+            sourceState: result.state, reason: result.reason, refCount: result.facts.length,
+            ...(content ? { [EVENT_CONTENT_KEY]: content } : {}),
+          },
           occurredAt: now,
         });
       }
