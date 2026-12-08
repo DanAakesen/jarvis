@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { FastifyRequest } from 'fastify';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { about, isRecord, receiptName } from '../core/tool-receipt.js';
 import type { ConversationMessage } from '../core/conversation-store.js';
 import { isPiWake, piWakeSource } from '../core/pi-authority.js';
 import { readAttachedOwnerMessage } from '../core/owner-message.js';
@@ -889,6 +890,10 @@ export function createGoogleModule(
       inputSchema: createEventSchema,
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
+      receipt: {
+        intent: (input) => `add ${about('event', input.subject)} to your calendar`,
+        changed: (result, input) => result.status === 'completed' ? `I added ${about('event', input.subject)} to your calendar.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const event = createEvent(raw, timeZone);
         const source = await currentDanMessage(request);
@@ -932,6 +937,10 @@ export function createGoogleModule(
       },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
+      receipt: {
+        intent: (input) => `add ${about('travel block', input.summary)} to your calendar`,
+        changed: (result, input) => result.status === 'completed' ? `I added ${about('travel block', input.summary)} to your calendar.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const summary = string(input?.summary, 'summary', 1, 200);
@@ -997,7 +1006,7 @@ export function createGoogleModule(
             if (!complete) throw new ToolRefusal('The requested calendar window is incomplete. Refresh it before writing.');
             if (conflicts.length > 0) return { status: 'conflict', conflicts };
             if (existing && sameTravelBody(existing, body)) {
-              return { status: 'completed', detail: 'The travel block already matches the primary calendar.', eventId: id,
+              return { status: 'completed', changed: false, detail: 'The travel block already matches the primary calendar.', eventId: id,
                 start: object(body.start)?.dateTime, end: object(body.end)?.dateTime };
             }
 
@@ -1045,6 +1054,16 @@ export function createGoogleModule(
         if (!Array.isArray(events)) return undefined;
         return events.map((event, index) => explainDateTimes(event, ['startDateTime', 'endDateTime'], `events.${index}.`))
           .find((explanation) => explanation !== undefined);
+      },
+      receipt: {
+        intent: (input) => `add ${Array.isArray(input.events) ? input.events.length : 'several'} events to your calendar`,
+        changed: (result) => {
+          const items = Array.isArray(result.items) ? result.items.filter(isRecord) : [];
+          const names = items.flatMap(item => receiptName(item.summary) ?? []).slice(0, 5);
+          return items.length > 0 && result.status === 'completed'
+            ? `I added ${items.length} events to your calendar${names.length ? `: ${names.map(name => `"${name}"`).join(', ')}${items.length > names.length ? ` and ${items.length - names.length} more` : ''}` : ''}.`
+            : undefined;
+        },
       },
       execute: async (raw, request, signal) => {
         const input = object(raw);
@@ -1130,6 +1149,10 @@ export function createGoogleModule(
           ? 'Give at least one field to change besides eventId: title, time, location, attendees, description or recurrence.'
           : explainDateTimes(input, ['startDateTime', 'endDateTime']);
       },
+      receipt: {
+        intent: () => 'change a calendar event',
+        changed: (result) => result.status === 'completed' ? `I updated ${about('event', result.event)} on your calendar.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const eventId = string(input?.eventId, 'eventId', 1, 512);
@@ -1204,7 +1227,7 @@ export function createGoogleModule(
               (title === undefined || event.summary === title) &&
               (location === undefined || event.location === location) &&
               (description === undefined || (typeof event.description === 'string' ? event.description : '') === description)) {
-            return { status: 'completed', detail: 'The current calendar event already has the verified details.', eventId: target.id };
+            return { status: 'completed', changed: false, detail: 'The current calendar event already has the verified details.', eventId: target.id };
           }
           const changes = [
             title === undefined ? undefined : `title to "${title}"`,
@@ -1251,7 +1274,7 @@ export function createGoogleModule(
                     (patch.attendees !== undefined || isDeepStrictEqual(readback.attendees, event.attendees));
                   if (!matches) throw new ToolFailure('The event update could not be verified and may be partial. Check the calendar before retrying.', { outcomeUnknown: true });
                 }
-                return { status: 'completed', detail: 'The event was updated in Google Calendar.' };
+                return { status: 'completed', detail: 'The event was updated in Google Calendar.', event: title ?? event.summary };
               } catch (error) { googleFailure(error, 'calendar event'); }
             },
           });
@@ -1274,6 +1297,10 @@ export function createGoogleModule(
       },
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
+      receipt: {
+        intent: () => 'move a calendar event',
+        changed: (result) => result.status === 'completed' ? `I moved ${about('event', result.event)} to a new time on your calendar.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const eventId = string(input?.eventId, 'eventId', 1, 512);
@@ -1307,7 +1334,7 @@ export function createGoogleModule(
                   body: { start: dateTimeBody(start, typeof zone === 'string' ? zone : timeZone), end: dateTimeBody(end, typeof zone === 'string' ? zone : timeZone) },
                   ifMatch: eventEtag(event),
                 });
-                return { status: 'completed', detail: 'The event was moved in Google Calendar.' };
+                return { status: 'completed', detail: 'The event was moved in Google Calendar.', event: preview.subject };
               } catch (error) { googleFailure(error, 'calendar event'); }
             },
           });
@@ -1324,6 +1351,10 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      receipt: {
+        intent: () => 'delete a calendar event',
+        changed: (result) => result.status === 'completed' ? `I deleted ${about('event', result.event)} from your calendar.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const eventId = string(object(raw)?.eventId, 'eventId', 1, 512);
         const scope = object(raw)?.scope;
@@ -1342,7 +1373,7 @@ export function createGoogleModule(
             execute: async (confirmSignal) => {
               try {
                 await google.request('calendar', path, { method: 'DELETE', ifMatch: eventEtag(event), signal: confirmSignal });
-                return { status: 'completed', detail: 'The event was deleted from Google Calendar.' };
+                return { status: 'completed', detail: 'The event was deleted from Google Calendar.', event: event.summary };
               } catch (error) { googleFailure(error, 'calendar event'); }
             },
           });
@@ -1504,6 +1535,10 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      receipt: {
+        intent: (input) => `update ${about('email draft', input.subject)}`,
+        changed: (result, input) => result.status === 'completed' ? `I updated ${about('email draft', input.subject)}.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const draftId = string(input?.draftId, 'draftId', 1, 512);
@@ -1564,6 +1599,10 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      receipt: {
+        intent: () => 'delete an email draft',
+        changed: (result) => result.status === 'completed' ? `I deleted ${about('email draft', result.subject)}.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const draftId = string(object(raw)?.draftId, 'draftId', 1, 512);
         const source = await currentDanMessage(request);
@@ -1582,7 +1621,7 @@ export function createGoogleModule(
             execute: async (confirmSignal) => {
               try {
                 await google.request('gmail', path, { method: 'DELETE', signal: confirmSignal });
-                return { status: 'completed', detail: 'The Gmail draft was deleted.' };
+                return { status: 'completed', detail: 'The Gmail draft was deleted.', subject };
               } catch (error) { googleFailure(error, 'Gmail draft'); }
             },
           });
@@ -1599,6 +1638,11 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      receipt: {
+        intent: () => 'archive an email',
+        changed: (result) => result.status === 'completed'
+          ? `I archived ${about('email', result.subject)}${receiptName(result.from, 60) ? ` from ${receiptName(result.from, 60)}` : ''}.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const messageId = string(object(raw)?.messageId, 'messageId', 1, 512);
         const source = await currentDanMessage(request);
@@ -1610,12 +1654,18 @@ export function createGoogleModule(
           summary: `Archive Gmail message ${messageId}.`,
           execute: async (signal) => {
             try {
+              // Archiving is idempotent at Gmail, so the message is read first: one that is not in the inbox changed nothing.
+              const current = await google.request('gmail', `/users/me/messages/${encodeURIComponent(messageId)}?format=metadata`, { signal });
+              if (Array.isArray(current.labelIds) && !current.labelIds.includes('INBOX')) {
+                return { status: 'completed', changed: false, detail: 'The Gmail message was already archived.' };
+              }
+              const headers = gmailHeaders(current);
               await google.request('gmail', `/users/me/messages/${encodeURIComponent(messageId)}/modify`, {
                 method: 'POST',
                 signal,
                 body: { removeLabelIds: ['INBOX'] },
               });
-              return { status: 'completed', detail: 'The Gmail message was archived.' };
+              return { status: 'completed', detail: 'The Gmail message was archived.', subject: (headers.subject ?? '').slice(0, 200), from: (headers.from ?? '').slice(0, 200) };
             } catch (error) { googleFailure(error, 'Gmail message'); }
           },
         });
@@ -1635,6 +1685,16 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      receipt: {
+        intent: () => 'change the labels on an email',
+        changed: (result, input) => {
+          if (result.status !== 'completed') return undefined;
+          const names = (value: unknown) => (Array.isArray(value) ? value.flatMap(label => receiptName(label, 40) ?? []).slice(0, 5) : [])
+            .map(label => `"${label}"`).join(', ');
+          const parts = [names(input.add) && `added ${names(input.add)}`, names(input.remove) && `removed ${names(input.remove)}`].filter(Boolean);
+          return `I updated the labels on an email${parts.length ? ` (${parts.join('; ')})` : ''}.`;
+        },
+      },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const messageId = string(input?.messageId, 'messageId', 1, 512);
@@ -1712,6 +1772,11 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      receipt: {
+        intent: () => 'save a reply draft to an email',
+        changed: (result) => result.status === 'completed'
+          ? `I saved a reply draft to ${about('email', result.subject)}${receiptName(result.from, 60) ? ` from ${receiptName(result.from, 60)}` : ''}. It is waiting in Gmail for you to send.` : undefined,
+      },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const messageId = string(input?.messageId, 'messageId', 1, 512);
@@ -1749,7 +1814,7 @@ export function createGoogleModule(
                   },
                 },
               });
-              return { status: 'completed', detail: 'The reply draft was saved in Gmail. Dan can send it from Gmail.' };
+              return { status: 'completed', detail: 'The reply draft was saved in Gmail. Dan can send it from Gmail.', subject: originalSubject, from: senderAddress };
             } catch (error) { googleFailure(error); }
           },
         });
@@ -1769,6 +1834,14 @@ export function createGoogleModule(
         additionalProperties: false,
       },
       sensitive: true,
+      receipt: {
+        intent: (input) => `send ${about('email', input.subject)}`,
+        changed: (result, input) => {
+          if (result.status !== 'completed') return undefined;
+          const to = Array.isArray(input.to) ? input.to.flatMap(address => receiptName(address, 80) ?? []).slice(0, 3) : [];
+          return `I sent ${about('email', input.subject)}${to.length ? ` to ${to.join(', ')}` : ''}.`;
+        },
+      },
       execute: async (raw, request, signal) => {
         const input = object(raw);
         const recipients = input?.to;

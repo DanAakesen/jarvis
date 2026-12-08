@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isBrainOnlyTool, isInteractiveOnlyTool } from '../pi/brain/policy.js';
 import { gmailAccessGuard } from './gmail-access-policy.js';
 import { writingTools } from './tool-effects.js';
+import type { ToolReceipt } from './tool-receipt.js';
 
 // Kept as HTTP compatibility endpoints for older clients, but no longer
 // advertised to the assistant as part of normal owner-request execution.
@@ -46,6 +47,8 @@ export interface JarvisTool {
   readonly explainInvalidInput?: (input: unknown, app: FastifyInstance) => string | undefined;
   /** Validates raw tool JSON before Fastify's AJV type coercion. */
   readonly validateInput?: (input: unknown) => boolean;
+  /** How a result of this tool becomes a receipt for an autonomous change. Without it the tool never produces an "I did X" claim. */
+  readonly receipt?: ToolReceipt;
   /** The core dispatcher supplies validated input, the request and a cancellation signal. */
   readonly execute: (input: unknown, request: FastifyRequest, signal: AbortSignal) => Promise<unknown>;
 }

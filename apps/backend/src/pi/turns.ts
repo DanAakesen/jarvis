@@ -3,6 +3,8 @@ import type { RemoteMcpStatus } from './remote-mcp.js';
 import type { PiActivationType } from './situation.js';
 import type { PiProactiveEvidence } from './store.js';
 import type { OutreachHoldReason, OutreachRefusalCode } from '../proactive/events/event-queue.js';
+import type { ToolExecutionMetadata } from '../core/tool-registry.js';
+import type { PiActionCertainty } from '../database/pi-action-receipts.js';
 
 /**
  * Per-turn authority for the PI agent.
@@ -22,7 +24,11 @@ export interface PiBrainRun {
     readonly text: string;
     readonly messageId: string;
     readonly eventRefs?: readonly string[];
+    /** Server-created durable-action receipts included in this message. */
+    readonly actionIds?: readonly string[];
   }[];
+  /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
+  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */
@@ -109,6 +115,8 @@ export interface PiTurnGrant {
   readonly actions: { count: number };
   /** The action calls of this turn that went to their tool, in order. mcp.ts tells a replayed request from a repeated action with them. */
   readonly actionRuns: PiActionRun[];
+  /** Execution semantics from the remote catalogue already loaded for this turn. */
+  readonly remoteTools: Map<string, ToolExecutionMetadata | undefined>;
   /**
    * What each door request of this turn asked for (SHA-256 of the tool name and canonical arguments), by the call id the harness
    * gave it. A call id that ever asks for something else does not identify requests: `reused` is set and from then on no request
@@ -122,7 +130,7 @@ export interface PiTurnGrant {
 }
 
 export interface PiTurnRegistry {
-  open(input: Omit<PiTurnGrant, 'turn' | 'discovered' | 'results' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
+  open(input: Omit<PiTurnGrant, 'turn' | 'discovered' | 'results' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
   resolve(turn: unknown): PiTurnGrant | undefined;
   resolveActivation(id: unknown): PiTurnGrant | undefined;
   /** The live grant of a brain wake, by run id. Brain-only tools prove they run inside a real wake with it. */
@@ -158,7 +166,7 @@ export function createPiTurnRegistry(): PiTurnRegistry {
       const grant: PiTurnGrant = {
         ...input, turn, discovered: new Set(), results: [], receipts: [], remote: { unverified: 0 },
         azure: { catalogue: 'not_searched', attempts: 0, undiscoveredRefusals: 0 },
-        actions: { count: 0 }, actionRuns: [], identities: { asked: new Map(), reused: false },
+        actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
         pushes: { count: 0 }, requests: { count: 0 },
       };
       grants.set(turn, grant);

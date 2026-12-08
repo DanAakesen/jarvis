@@ -39,6 +39,7 @@ export interface ClaimedReplyNotificationDelivery {
   readonly proactiveText: string | null;
   readonly subscriptionSummary: string | null;
   readonly notificationTitle?: string | null;
+  readonly notificationBody?: string | null;
   readonly proactiveRunId?: string | null;
   readonly proactiveCategory?: string | null;
   readonly morningCheckIn?: boolean;
@@ -106,6 +107,7 @@ interface ClaimedDeliveryRow {
   proactive_text: string | null;
   subscription_summary: string | null;
   notification_title: string | null;
+  notification_body: string | null;
   proactive_run_id: string | null;
   proactive_category: string | null;
   morning_check_in: boolean;
@@ -465,6 +467,8 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
             JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
               '$.notificationTitle') AS notification_title,
             JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
+              '$.notificationBody') AS notification_body,
+            JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
               '$.category') AS proactive_category,
             CAST(CASE WHEN scheduled.slot_key LIKE N'%T07:00' THEN 1 ELSE 0 END AS bit) AS morning_check_in,
             d.expires_at, d.attempt_count,
@@ -500,6 +504,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
         proactiveText: row.proactive_text,
         subscriptionSummary: row.subscription_summary,
         notificationTitle: row.notification_title,
+        notificationBody: row.notification_body,
         proactiveRunId: row.proactive_run_id,
         proactiveCategory: row.proactive_category,
         morningCheckIn: row.morning_check_in,

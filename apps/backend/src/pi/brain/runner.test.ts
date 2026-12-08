@@ -1,6 +1,16 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { readFileSync } from 'node:fs';
+import { Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../../app.js';
+import { createPiAuth } from '../../auth/pi-credential.js';
+import { loadConfig } from '../../config.js';
+import { coreModule } from '../../core/index.js';
+import { type JarvisTool } from '../../core/tool-registry.js';
+import { about } from '../../core/tool-receipt.js';
+import { createLogger } from '../../logging.js';
+import { createPiRoutes } from '../routes.js';
+import { createPiTurnRegistry } from '../turns.js';
 import { digestChange, nextDigestAt, vaultChangeEvent } from '../../proactive/events/digest.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
@@ -11,11 +21,12 @@ import { createPiArea } from '../area.js';
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { ESTIMATED_PROMPT_TOKENS } from '../pricing.js';
 import { createMemoryPiStore } from '../store.js';
-import { memoryConversations, memoryVault, scriptedGateway } from './brain.testkit.js';
+import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway, type MemoryActionReceipts } from './brain.testkit.js';
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
+import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
 const signal = () => new AbortController().signal;
@@ -38,6 +49,11 @@ function setup(options: {
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
+  pushEnabled?: boolean;
+  /** Durable action receipts. Pass the same store and `conversations` to a second `setup` to play a restart. */
+  receipts?: MemoryActionReceipts;
+  conversations?: ReturnType<typeof memoryConversations>;
+  failBeforeCommit?: () => boolean;
   extras?: BrainOptions['extras'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
@@ -46,14 +62,19 @@ function setup(options: {
   const piStore = createMemoryPiStore(now);
   const proactive = createMemoryProactiveStore(owner);
   const vault = memoryVault({ ...(options.failVault ? { failWrites: options.failVault } : {}) });
-  const conversations = memoryConversations();
+  const conversations = options.conversations ?? memoryConversations({
+    ...(options.receipts ? { receipts: options.receipts } : {}),
+    ...(options.failBeforeCommit ? { failBeforeCommit: options.failBeforeCommit } : {}),
+  });
   const pushes: Array<{ sessionId: string; messageId: string; text: string }> = [];
   const comms = createBrainComms({
-    conversations: conversations.store, ownerObjectId: owner, push: (message) => pushes.push(message), announce: () => {}, now,
+    conversations: conversations.store, ownerObjectId: owner, pushEnabled: options.pushEnabled,
+    push: (message) => pushes.push(message), announce: () => {}, now,
   });
   const gateway = scriptedGateway(options.decide ?? (async () => ({ text: 'Nothing needs Dan.' })));
   const brain = createBrain({
-    queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
+    queue, gateway, proactive, piStore, comms, actionReceipts: options.receipts,
+    decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
     ...(options.extras ? { extras: options.extras } : {}),
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
@@ -80,6 +101,376 @@ const failedReminder: ProactiveEventInput = {
 };
 const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00Z'): ProactiveEventInput => ({
   source, kind: 'event.created', dedupeKey: `k:${n}`, summary: `Meeting ${n} changed`, occurredAt: new Date(occurredAt),
+});
+
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const receiptFor = (n: number, runN: number, extra: Partial<PiActionReceipt> = {}): PiActionReceipt => ({
+  id: uuid(n), runId: uuid(runN), tool: 'calendar_add_travel_buffer', certainty: 'confirmed',
+  confirmation: `Added travel block ${n}.`, ...extra,
+});
+const sentToDan = (t: { conversations: ReturnType<typeof memoryConversations> }) => t.conversations.messages.filter(message => message.role === 'jarvis');
+
+/**
+ * The real MCP door with one invented durable tool. `externalWrite` runs only when something calls the tool through the door,
+ * so a test can tell a recovery that tells the owner from one that would do the work again.
+ */
+async function durableDoor(receipts: MemoryActionReceipts, externalWrite: () => void) {
+  const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net', ENTRA_OWNER_OBJECT_ID: owner });
+  const secret = 'A'.repeat(43);
+  const auth = createPiAuth(config.auth.tenantId, secret);
+  const registry = createPiTurnRegistry();
+  const rename: JarvisTool = {
+    name: 'calendar_update_event',
+    description: 'Rename an invented meeting. Keyword: meeting.',
+    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+    execution: { defaultEffect: 'action' },
+    receipt: {
+      intent: input => `rename ${about('meeting', input.text)}`,
+      changed: (result, input) => (result.saved === true ? `I renamed ${about('meeting', input.text)}.` : undefined),
+    },
+    execute: async () => { externalWrite(); return { saved: true }; },
+  };
+  const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
+  const app = buildApp(config, createLogger(config, undefined, sink), {
+    modules: [coreModule, { id: 'meetings', tools: [rename], registerRoutes: async () => {} },
+      { id: 'pi', tools: [], registerRoutes: createPiRoutes({
+        gateway: { stream: async function* () {}, status: async () => ({ enabled: true }) } as never,
+        registry, auth, monthlyCapDkk: 250, bridges: [], actionReceipts: receipts,
+      }) }],
+    auth: async () => { throw new Error('rejected'); },
+    toolCallStore: { record: async () => {} },
+    piAuth: auth,
+  });
+  let id = 0;
+  return {
+    close: () => app.close(),
+    /** One wake of the run `runId` renames the meeting through the door. */
+    async rename(runId: string, text: string): Promise<{ outcome?: string }> {
+      const grant = registry.open({ ownerObjectId: owner, sessionId: '', messageId: '', signal: signal(), brain: { runId, sent: [], wrote: [], looked: [], actions: [] } });
+      grant.discovered.add('calendar_update_event');
+      const response = await app.inject({
+        method: 'POST', url: '/pi/mcp', remoteAddress: '10.0.0.9',
+        headers: {
+          'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18',
+          authorization: `${['Bear', 'er'].join('')} jp.${secret}`,
+        },
+        payload: { jsonrpc: '2.0', id: id += 1, method: 'tools/call', params: { name: 'call_tool', arguments: { turn: grant.turn, name: 'calendar_update_event', arguments: { text } } } },
+      });
+      const line = response.body.includes('data:') ? response.body.split('\n').find(row => row.startsWith('data:'))!.slice(5) : response.body;
+      const body = (JSON.parse(line) as { result?: { content?: { text?: string }[] } }).result?.content?.[0]?.text;
+      return body?.startsWith('{') ? JSON.parse(body) as { outcome?: string } : {};
+    },
+  };
+}
+
+describe('autonomous durable action receipts', () => {
+  it('recovers a successful external write after a restart: nothing runs the action again and no model turn starts', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const externalWrite = vi.fn();
+    const door = await durableDoor(receipts, externalWrite);
+    try {
+      // The tool runs through the real door: a receipt row first, the external write, then the settled receipt. Then the service stops before anyone is told.
+      expect(await door.rename(uuid(21), 'Weekly sync')).toMatchObject({ outcome: 'ok' });
+      expect(externalWrite).toHaveBeenCalledTimes(1);
+      expect(receipts.pending()).toEqual([expect.objectContaining({ certainty: 'confirmed', confirmation: 'I renamed the meeting "Weekly sync".' })]);
+
+      // A model turn after the restart would call the same tool through the same door. It must not start.
+      const afterRestart = setup({ receipts, start: '2026-11-16T10:07:00Z', decide: async ({ run }) => {
+        await door.rename(run.runId, 'Weekly sync');
+        return { text: 'Done.' };
+      } });
+      await afterRestart.ready;
+      await afterRestart.brain.start();
+      expect(afterRestart.conversations.addMessageInputs).toHaveLength(1);
+      expect(afterRestart.conversations.addMessageInputs[0]?.text).toContain('I renamed the meeting "Weekly sync".');
+      expect(afterRestart.conversations.addMessageInputs[0]?.text).not.toContain('calendar_update_event');
+      expect(afterRestart.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Jarvis made a change');
+      expect(afterRestart.pushes).toHaveLength(1);
+      expect(receipts.pending()).toEqual([]);
+      expect(afterRestart.gateway.wakes).toHaveLength(0);
+      expect(externalWrite).toHaveBeenCalledTimes(1);
+
+      // A second restart finds nothing left to tell.
+      const again = setup({ receipts, conversations: afterRestart.conversations, start: '2026-11-16T10:30:00Z' });
+      await again.ready;
+      await again.brain.start();
+      expect(await again.tick()).toMatchObject({ outcome: 'idle' });
+      expect(again.pushes).toHaveLength(0);
+      expect(sentToDan(afterRestart)).toHaveLength(1);
+      expect(externalWrite).toHaveBeenCalledTimes(1);
+    } finally {
+      await door.close();
+    }
+  });
+
+  it('tells the owner honestly when the service stopped between the write-ahead row and the result', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    // The door recorded the intent, then the process died while the external write ran. The row is still "unconfirmed".
+    await receipts.record(receiptFor(24, 23, { certainty: 'unconfirmed', confirmation: 'I tried to rename the meeting "Weekly sync", but I could not confirm that it went through. It may have happened, so please check.' }));
+    const t = setup({ receipts, start: '2026-11-16T10:07:00Z' });
+    await t.ready;
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(sentToDan(t)[0]?.text).toContain('I could not confirm everything');
+    expect(sentToDan(t)[0]?.text).toContain('It may have happened, so please check.');
+    expect(sentToDan(t)[0]?.text).not.toContain('I made these changes');
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Check a Jarvis action');
+    expect(receipts.pending()).toEqual([]);
+  });
+
+  it.each([
+    ['switched off', { enabled: false }],
+    ['paused', { paused: true }],
+  ])('stores the chat message and sends no push for a recovered receipt while the brain is %s, and a restart does not tell the owner again', async (_label, state) => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    await receipts.record(receiptFor(26, 25, { confirmation: 'I renamed the meeting "Weekly sync".' }));
+    const quiet = setup({ receipts, ...state, start: '2026-11-16T10:07:00Z' });
+    await quiet.ready;
+    await quiet.brain.start();
+    expect(sentToDan(quiet)).toHaveLength(1);
+    expect(sentToDan(quiet)[0]?.text).toContain('I renamed the meeting "Weekly sync".');
+    expect(quiet.conversations.addMessageInputs).toHaveLength(0);
+    expect(quiet.pushes).toHaveLength(0);
+    // The message is the receipt: a restart does not tell the owner again, with the brain on or off.
+    expect(receipts.pending()).toEqual([]);
+    const on = setup({ receipts, conversations: quiet.conversations, start: '2026-11-16T10:30:00Z' });
+    await on.ready;
+    await on.brain.start();
+    expect(sentToDan(quiet)).toHaveLength(1);
+    expect(on.pushes).toHaveLength(0);
+  });
+
+  it('pushes a recovered receipt at once at night, and stores the chat message', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T22:00:00Z'));
+    await receipts.record(receiptFor(30, 29, { confirmation: 'I renamed the meeting "Weekly sync".' }));
+    // 00:30 in Copenhagen: inside the quiet hours of other proactive pushes, which do not apply to a receipt.
+    const t = setup({ receipts, start: '2026-11-16T23:30:00Z' });
+    await t.ready;
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(t.pushes).toHaveLength(1);
+    expect(t.conversations.addMessageInputs).toHaveLength(1);
+    expect(t.conversations.addMessageInputs[0]?.replyNotification).not.toHaveProperty('notBefore');
+    expect(receipts.pending()).toEqual([]);
+  });
+
+  it('does not take a receipt that a live wake may still finish, and delivers it once when the wake ends', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, decide: async ({ run }) => {
+      const action = receiptFor(32, 31, { runId: run.runId, confirmation: 'Updated the 10:00 meeting title.' });
+      await receipts.record(action);
+      run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      // A restart's recovery runs during the wake: this receipt is neither ready nor stale, so it must be left to the wake.
+      await t.brain.start();
+      expect(sentToDan(t)).toHaveLength(0);
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(906));
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(sentToDan(t)[0]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(t.pushes).toHaveLength(1);
+    expect(receipts.pending()).toEqual([]);
+
+    const afterRestart = setup({ receipts, conversations: t.conversations, enabled: false, start: '2026-11-16T10:30:00Z' });
+    await afterRestart.ready;
+    await afterRestart.brain.start();
+    expect(afterRestart.pushes).toHaveLength(0);
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('keeps every receipt when the chat write fails and sends one message and one push once the store recovers', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    let down = true;
+    const logs = captureLogs();
+    const t = setup({ receipts, failBeforeCommit: () => down, logger: logs.logger, decide: async ({ run }) => {
+      for (const [n, confirmation] of [[42, 'Updated the 10:00 meeting title.'], [43, 'Added a 20 minute travel buffer.']] as const) {
+        const action = receiptFor(n, 41, { runId: run.runId, confirmation, tool: n === 42 ? 'calendar_update_event' : 'calendar_add_travel_buffer' });
+        await receipts.record(action);
+        run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation, receiptPersisted: true });
+      }
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(907));
+    await t.tick();
+    // The message, its outbox row and the coverage are one write: nothing is half done.
+    expect(sentToDan(t)).toHaveLength(0);
+    expect(t.conversations.addMessageInputs).toHaveLength(0);
+    expect(t.pushes).toHaveLength(0);
+    expect(receipts.pending()).toHaveLength(2);
+    expect(logs.named('pi.brain').filter(line => line.data.reason === 'action_receipt_delivery_failed')).toHaveLength(1);
+
+    down = false;
+    // The failed run waits before it is tried again, so a recovery right away leaves it alone.
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(0);
+    t.advance(61_000);
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(sentToDan(t)[0]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(sentToDan(t)[0]?.text).toContain('Added a 20 minute travel buffer.');
+    expect(t.pushes).toHaveLength(1);
+    expect(receipts.pending()).toEqual([]);
+    await t.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(t.pushes).toHaveLength(1);
+  });
+
+  it('delivers only the receipts a paraphrased message did not already cover', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, decide: async ({ run }) => {
+      const first = receiptFor(52, 51, { runId: run.runId, confirmation: 'Added a 20 minute travel buffer.' });
+      const second = receiptFor(53, 51, { runId: run.runId, confirmation: 'Updated the 10:00 meeting title.', tool: 'calendar_update_event' });
+      for (const action of [first, second]) {
+        await receipts.record(action);
+        run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      }
+      // The model's own wording carries the first change; message_dan reports exactly that id as covered.
+      await t.comms.send({ text: 'I sorted out the trip before the meeting.\n\nVerified action: Added a 20 minute travel buffer.', actionIds: [first.id] }, run, signal());
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(908));
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(2);
+    expect(sentToDan(t)[0]?.text).toContain('I sorted out the trip before the meeting.');
+    expect(sentToDan(t)[1]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(sentToDan(t)[1]?.text).not.toContain('Added a 20 minute travel buffer.');
+    expect(t.pushes).toHaveLength(2);
+    expect(receipts.pending()).toEqual([]);
+  });
+
+  it('stores the chat receipt and covers it without a push when notifications are disabled, so a restart does not resend it', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const t = setup({ receipts, pushEnabled: false, decide: async ({ run }) => {
+      const action = receiptFor(62, 61, { runId: run.runId, tool: 'watch_create', confirmation: 'Started watching the requested outcome.' });
+      await receipts.record(action);
+      run.actions!.push({ id: action.id, tool: action.tool, certainty: 'confirmed', confirmation: action.confirmation, receiptPersisted: true });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(909));
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(1);
+    expect(t.conversations.addMessageInputs).toHaveLength(0);
+    expect(t.pushes).toHaveLength(0);
+    expect(receipts.pending()).toEqual([]);
+
+    const afterRestart = setup({ receipts, conversations: t.conversations, pushEnabled: false, enabled: false, start: '2026-11-16T10:30:00Z' });
+    await afterRestart.ready;
+    await afterRestart.brain.start();
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('names every result in an unbroken series of messages when they do not fit one', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    const confirmations = Array.from({ length: 24 }, (_, n) => `Updated calendar event number ${n} with a long enough title to need several messages ${'x'.repeat(100)}.`);
+    for (const [n, confirmation] of confirmations.entries()) await receipts.record(receiptFor(100 + n, 71, { confirmation, tool: 'calendar_update_event' }));
+    const t = setup({ receipts, start: '2026-11-16T10:07:00Z' });
+    await t.ready;
+    await t.brain.start();
+    const messages = sentToDan(t);
+    expect(messages.length).toBeGreaterThan(1);
+    for (const message of messages) expect(Array.from(message.text).length).toBeLessThanOrEqual(1_500);
+    for (const confirmation of confirmations) expect(messages.filter(message => message.text.includes(confirmation))).toHaveLength(1);
+    expect(messages.every(message => !/and \d+ more/u.test(message.text))).toBe(true);
+    expect(t.pushes).toHaveLength(messages.length);
+    expect(receipts.pending()).toEqual([]);
+  });
+
+  it('sends one grouped chat and push receipt for successful actions, even if the wake later fails', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push(
+        { id: 'action-1', tool: 'calendar_update_event', certainty: 'confirmed', confirmation: 'Updated the 10:00 meeting title.' },
+        { id: 'action-2', tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'Added a 20 minute travel buffer.' },
+      );
+      return { text: 'The wake was cut off.', fail: true };
+    } });
+    await t.enqueue(event(901));
+    const result = await t.tick();
+    expect(result.outcome).toBe('failed');
+    expect(t.conversations.addMessageInputs).toHaveLength(1);
+    expect(t.conversations.addMessageInputs[0]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(t.conversations.addMessageInputs[0]?.text).toContain('Added a 20 minute travel buffer.');
+    expect(t.conversations.addMessageInputs[0]?.replyNotification).toBeDefined();
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Jarvis made changes');
+    expect(t.pushes).toHaveLength(1);
+  });
+
+  it('withholds sensitive confirmation details from Chat and queued push content', async () => {
+    const secret = 'ghp_' + 'A'.repeat(36);
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push({ id: 'action-secret', tool: 'vault_task_edit', certainty: 'confirmed', confirmation: `Updated task with value ${secret}.` });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(905));
+    await t.tick();
+    expect(t.conversations.addMessageInputs[0]?.text).not.toContain(secret);
+    expect(t.conversations.addMessageInputs[0]?.text).toContain('sensitive details were withheld');
+    expect(t.pushes[0]?.text).not.toContain(secret);
+  });
+
+  it('does not let a run whose delivery fails hold back the runs behind it', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    await receipts.record(receiptFor(82, 81, { confirmation: 'I renamed the first meeting.' }));
+    await receipts.record(receiptFor(84, 83, { confirmation: 'I renamed the second meeting.' }));
+    const logs = captureLogs();
+    let sends = 0;
+    // Only the first write (the oldest run) fails.
+    const t = setup({ receipts, logger: logs.logger, start: '2026-11-16T10:07:00Z', failBeforeCommit: () => (sends += 1) === 1 });
+    await t.ready;
+    await t.brain.start();
+    expect(sentToDan(t).map(message => message.text)).toEqual([expect.stringContaining('I renamed the second meeting.')]);
+    expect(receipts.pending().map(action => action.confirmation)).toEqual(['I renamed the first meeting.']);
+    expect(logs.named('pi.brain').filter(line => line.data.reason === 'action_receipt_delivery_failed')).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({ actions: 1, attempt: 1, failure: 'delivery_error' }) }),
+    ]);
+
+    t.advance(61_000);
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(2);
+    expect(sentToDan(t)[1]?.text).toContain('I renamed the first meeting.');
+    expect(receipts.pending()).toEqual([]);
+  });
+
+  it('gives up on a run after a few attempts, says so once in the log, and stops trying', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    await receipts.record(receiptFor(86, 85, { confirmation: 'I renamed the meeting.' }));
+    const logs = captureLogs();
+    const t = setup({ receipts, logger: logs.logger, start: '2026-11-16T10:07:00Z', failBeforeCommit: () => true });
+    await t.ready;
+    await t.brain.start();
+    // Each wait is longer than the last: one minute, five minutes, a quarter of an hour.
+    for (const wait of [61_000, 301_000, 901_000]) {
+      expect(receipts.pending()).toHaveLength(1);
+      t.advance(wait);
+      await t.tick();
+    }
+    expect(receipts.pending()).toEqual([]);
+    expect(receipts.abandoned()).toEqual([expect.objectContaining({ id: uuid(86), confirmation: 'I renamed the meeting.' })]);
+    const failures = logs.named('pi.brain').filter(line => String(line.data.reason).startsWith('action_receipt_'));
+    expect(failures.map(line => [line.data.reason, line.data.attempt])).toEqual([
+      ['action_receipt_delivery_failed', 1], ['action_receipt_delivery_failed', 2], ['action_receipt_delivery_failed', 3], ['action_receipt_abandoned', 4],
+    ]);
+
+    // A given-up run is not claimed again and the log stays quiet.
+    for (let n = 0; n < 5; n += 1) { t.advance(60 * 60_000); await t.tick(); }
+    expect(logs.named('pi.brain').filter(line => String(line.data.reason).startsWith('action_receipt_'))).toHaveLength(4);
+    expect(sentToDan(t)).toHaveLength(0);
+  });
+
+  it('does not count receipt messages toward the daily limit of proactive messages', async () => {
+    const receipts = memoryActionReceipts(owner, () => new Date('2026-11-16T10:00:00Z'));
+    for (let n = 0; n < 3; n += 1) await receipts.record(receiptFor(90 + n, 95 + n, { confirmation: `I renamed meeting ${n}.` }));
+    const t = setup({ receipts, start: '2026-11-16T10:07:00Z', decide: async ({ run }) => {
+      // The limit is eight. Three receipts were stored first, and all eight of the model's own messages still go through.
+      for (let n = 0; n < 8; n += 1) await t.comms.send({ text: `Update ${n}.` }, run, signal());
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(910, 'calendar', '2026-11-16T10:05:00Z'));
+    await t.tick();
+    expect(sentToDan(t)).toHaveLength(11);
+    expect(sentToDan(t).slice(0, 3).every(message => message.text.includes('I renamed meeting'))).toBe(true);
+    expect(sentToDan(t).slice(3).map(message => message.text)).toEqual(Array.from({ length: 8 }, (_, n) => `Update ${n}.`));
+  });
 });
 
 describe('the brain loop: exact mechanics around the model\'s decision', () => {

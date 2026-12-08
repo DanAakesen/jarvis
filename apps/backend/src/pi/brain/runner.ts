@@ -25,7 +25,8 @@ import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
-import { BrainCommsRefusal, type BrainComms } from './comms.js';
+import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms, type BrainCommsSend } from './comms.js';
+import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
@@ -47,6 +48,45 @@ const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
 const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
+
+type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'certainty' | 'confirmation'>;
+
+const allConfirmed = (actions: readonly ActionReceiptDetails[]) => actions.every(action => action.certainty === 'confirmed');
+
+/** A push shows on a locked screen. Its title and body only say that something happened; the details stay in Chat. */
+function actionReceiptTitle(actions: readonly ActionReceiptDetails[]): string {
+  const many = actions.length > 1;
+  return allConfirmed(actions)
+    ? many ? 'Jarvis made changes' : 'Jarvis made a change'
+    : many ? 'Check Jarvis actions' : 'Check a Jarvis action';
+}
+const actionReceiptPushBody = 'Open Chat for details.';
+
+/** Delivery attempts per receipt group: after the nth failure the group waits this long, and after the last one it is given up. */
+const RECEIPT_RETRY_MS = [60_000, 5 * 60_000, 15 * 60_000] as const;
+const MAX_RECEIPT_ATTEMPTS = RECEIPT_RETRY_MS.length + 1;
+type ReceiptDelivery = NonNullable<BrainCommsSend['delivery']>;
+
+interface ActionReceiptMessage { readonly text: string; readonly title: string; readonly actions: readonly ActionReceiptDetails[] }
+
+/**
+ * One grouped message per run, in order. Every result is named: when they do not fit one message the rest go in the next one, never
+ * behind an "and N more", so a result can only be missing from Chat when its message has not been delivered yet.
+ */
+function actionReceiptMessages(actions: readonly ActionReceiptDetails[]): ActionReceiptMessage[] {
+  const messages: ActionReceiptMessage[] = [];
+  let rest = [...actions];
+  while (rest.length) {
+    const group: ActionReceiptDetails[] = [];
+    for (const action of rest) {
+      if (group.length && Array.from(actionReceiptText([...group, action])).length > MAX_BRAIN_MESSAGE_CHARACTERS) break;
+      group.push(action);
+    }
+    rest = rest.slice(group.length);
+    messages.push({ text: actionReceiptText(group), title: actionReceiptTitle(group), actions: group });
+  }
+  return messages;
+}
 
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -77,6 +117,7 @@ export interface BrainOptions {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
   readonly comms: BrainComms;
+  readonly actionReceipts?: PiActionReceiptStore | undefined;
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext,
     recordPriority?: (evidence: PiProactiveEvidence) => void) => Promise<string[]>;
@@ -299,6 +340,117 @@ export function createBrain(options: BrainOptions) {
     }
     if (rejected.length) await queue.settle(rejected, at);
     return survivors;
+  }
+
+  /** The one policy for the push of a receipt: it is sent at once, at any hour, unless the owner's brain is off or paused. The message itself is always stored. */
+  async function brainEnabled(signal: AbortSignal): Promise<boolean> {
+    const [state, settings] = await Promise.all([
+      options.piStore.readBrainSwitch(options.owner, signal),
+      options.proactive.settings.read(),
+    ]);
+    return state.enabled && !settings.paused;
+  }
+  async function receiptDelivery(): Promise<ReceiptDelivery | undefined> {
+    try {
+      return { push: await brainEnabled(AbortSignal.timeout(diagnosticReadMs)) };
+    } catch { return undefined; }
+  }
+  const receiptMessage = (group: ActionReceiptMessage, delivery: ReceiptDelivery): BrainCommsSend => ({
+    text: group.text, notificationTitle: group.title, notificationBody: actionReceiptPushBody,
+    actionReceipt: true, actionIds: group.actions.map(action => action.id), delivery,
+  });
+
+  // A failure that stays the same is logged once, not on every 30 s tick.
+  let receiptStoreDown = false;
+  let receiptPolicyDown = false;
+
+  async function flushReadyActionReceipts(): Promise<void> {
+    const store = options.actionReceipts;
+    if (!store) return;
+    for (let count = 0; count < 10; count += 1) {
+      const claimToken = randomUUID();
+      let claimed;
+      try {
+        const at = now();
+        claimed = await store.claimReady(options.owner, at, claimToken, new Date(at.getTime() + LEASE_MS));
+      } catch {
+        if (!receiptStoreDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: 0, failure: 'store_unavailable' });
+        receiptStoreDown = true;
+        return;
+      }
+      receiptStoreDown = false;
+      if (!claimed) return;
+      const delivery = await receiptDelivery();
+      if (!delivery) {
+        await store.release(options.owner, claimed.runId, claimToken).catch(() => undefined);
+        if (!receiptPolicyDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: claimed.actions.length, failure: 'policy_unavailable' });
+        receiptPolicyDown = true;
+        return;
+      }
+      receiptPolicyDown = false;
+      let delivered = 0;
+      try {
+        for (const group of actionReceiptMessages(claimed.actions)) {
+          // The message, the outbox row and the coverage of these receipts commit together, so a failure here leaves them all pending.
+          const receipt = await options.comms.send({ ...receiptMessage(group, delivery), actionClaimToken: claimToken },
+            { runId: claimed.runId, sent: [], actions: [...claimed.actions], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+          delivered += group.actions.length;
+          log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
+        }
+      } catch (error) {
+        // A failing run waits and then gives up, so it cannot block the runs behind it: the next claim skips it.
+        const attempt = claimed.attempts + 1;
+        const abandon = attempt >= MAX_RECEIPT_ATTEMPTS;
+        const retryAt = new Date(now().getTime() + RECEIPT_RETRY_MS[Math.min(claimed.attempts, RECEIPT_RETRY_MS.length - 1)]!);
+        try {
+          await store.release(options.owner, claimed.runId, claimToken, { retryAt, abandon });
+        } catch {
+          if (!receiptStoreDown) log('warn', { reason: 'action_receipt_delivery_failed', actions: claimed.actions.length - delivered, failure: 'store_unavailable' });
+          receiptStoreDown = true;
+          return;
+        }
+        log('warn', { reason: abandon ? 'action_receipt_abandoned' : 'action_receipt_delivery_failed',
+          actions: claimed.actions.length - delivered, attempt,
+          failure: error instanceof BrainCommsRefusal ? error.reason : 'delivery_error' });
+      }
+    }
+  }
+
+  async function notifyDurableActions(outcome: PiBrainRunResult): Promise<void> {
+    const covered = new Set((outcome.run.sent ?? []).flatMap(message => message.actionIds ?? []));
+    const actions = (outcome.run.actions ?? []).filter(action => !covered.has(action.id));
+    if (!actions.length) return;
+    if (options.actionReceipts && actions.every(action => action.receiptPersisted === true)) {
+      try {
+        await options.actionReceipts.ready(options.owner, outcome.run.runId);
+        await flushReadyActionReceipts();
+      } catch {
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: actions.length, failure: 'store_unavailable' });
+      }
+      return;
+    }
+    // Nothing is stored to recover from, so the message is stored now; a failed policy read must not drop it.
+    const delivery = await receiptDelivery() ?? { push: true };
+    for (const group of actionReceiptMessages(actions)) {
+      let lastError: unknown;
+      let stored = false;
+      for (let attempt = 0; attempt < 3 && !stored; attempt += 1) {
+        try {
+          // Do not pass an aborted wake signal: the durable chat/outbox write must survive a model timeout after a tool committed.
+          const receipt = await options.comms.send(receiptMessage(group, delivery), outcome.run, AbortSignal.timeout(15_000));
+          log('info', { reason: 'action_receipt_stored', actions: group.actions.length, notification: receipt.delivery });
+          stored = true;
+        } catch (error) {
+          lastError = error;
+          if (error instanceof BrainCommsRefusal && error.reason !== 'other') break;
+          if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+        }
+      }
+      if (!stored) {
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: group.actions.length,
+          failure: lastError instanceof BrainCommsRefusal ? lastError.reason : 'delivery_error' });
+      }
+    }
   }
 
   const policyNote = (settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>): string => {
@@ -595,6 +747,7 @@ export function createBrain(options: BrainOptions) {
         ...(digest ? { digestWindow: digest } : {}),
       }, settings),
     }, signal);
+    await notifyDurableActions(outcome);
     const at = now();
     // Reconcile the provisional worst case even when the provider returned zero tokens.
     await proactive.spend.record({
@@ -772,6 +925,7 @@ export function createBrain(options: BrainOptions) {
     } else if (morningCheckIn) {
       morningFailure = outcome.text.trim() ? 'morning_delivery_failed' : 'morning_message_missing';
     }
+    await notifyDurableActions(outcome);
     const succeeded = outcome.ok && morningFailure === undefined;
     const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     if (folded.length) {
@@ -845,24 +999,23 @@ export function createBrain(options: BrainOptions) {
       return currentSlots.lastAt !== null && at.getTime() - Date.parse(currentSlots.lastAt) < MIN_WAKE_GAP_MS;
     },
     async enabled(signal: AbortSignal): Promise<boolean> {
-      const [state, settings] = await Promise.all([
-        options.piStore.readBrainSwitch(options.owner, signal),
-        options.proactive.settings.read(),
-      ]);
-      return state.enabled && !settings.paused;
+      return brainEnabled(signal);
     },
     async status() { return slots.status(); },
     /** Reads the queue once at startup, so work left by a restart is picked up, and says whether the owner's switch is on. */
     async start(): Promise<void> {
       await logState();
+      await flushReadyActionReceipts();
       const due = await queue.nextDueAt();
       if (due) wake(due);
       const extraDue = options.extras ? await options.extras.nextDueAt(AbortSignal.timeout(15_000)).catch(() => 'retry' as const) : null;
       if (extraDue === 'retry') wake(new Date(now().getTime() + RETRY_MS));
       else if (extraDue) wake(extraDue);
     },
-    /** One pass. Idle without a database read when nothing is due. */
-    tick(signal: AbortSignal): Promise<BrainTick> {
+    /** One pass. It first delivers recovered action receipts (one store read, a policy read only when one is ready), then reads the queue only when something is due. */
+    async tick(signal: AbortSignal): Promise<BrainTick> {
+      // Recovered durable action receipts use only the ordinary chat/outbox path, never a new model turn.
+      await flushReadyActionReceipts();
       if (scheduledActive) return Promise.resolve({ outcome: 'active_activation', claimed: 0 });
       if (running) return running;
       const current = now();

@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import { createGitHubIssueClient } from '../github/issues.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
+import { receiptOutcome } from '../pi/action-outcome.js';
+import { factoryModule } from './index.js';
 import { factoryTools } from './tools.js';
 
 const issueComment = factoryTools.find(({ name }) => name === 'issue_comment')!;
@@ -56,6 +58,32 @@ function backend(github: ReturnType<typeof githubWith>, sessionId = 'session-1')
     never,
   );
 }
+
+describe('the receipt a GitHub write declares next to its definition', () => {
+  const declared = (name: string) => factoryModule.tools?.find(candidate => candidate.name === name)?.receipt;
+
+  it('claims a posted comment once, in plain words, and never when it was already on the issue', async () => {
+    const github = githubWith();
+    const comment = backend(github);
+    const input = { issueNumber: 12, text: 'The search is slow on mobile.' };
+    const posted = await comment('101', input.text);
+    expect(receiptOutcome(issueComment.receipt!, input, posted)).toEqual({ kind: 'changed', confirmation: 'I posted a comment on GitHub issue #12.' });
+    const again = await backend(github)('101', input.text);
+    expect(again).toMatchObject({ alreadyPosted: true });
+    expect(receiptOutcome(issueComment.receipt!, input, again)).toEqual({ kind: 'unchanged' });
+  });
+
+  it('claims a created issue by its title, and a repository only when it was newly added', () => {
+    const createIssue = declared('create_issue')!;
+    expect(receiptOutcome(createIssue, { title: 'Search is slow', body: 'Details.' }, { number: 31, url: 'https://github.com/o/r/issues/31' }))
+      .toEqual({ kind: 'changed', confirmation: 'I created the issue "Search is slow" on GitHub (#31).' });
+    const manage = declared('manage_repository')!;
+    expect(receiptOutcome(manage, { repository: 'owner/repo' }, { repo: 'owner/repo', id: 5 }))
+      .toEqual({ kind: 'changed', confirmation: 'I added the repository "owner/repo" as a project.' });
+    expect(receiptOutcome(manage, { repository: 'owner/repo' }, { alreadyAdded: true, project: { id: '5', name: 'Repo', repo: 'owner/repo' }, confirmation: 'Nothing was changed.' }))
+      .toEqual({ kind: 'unchanged' });
+  });
+});
 
 describe('issue_comment, asked twice by one instruction', () => {
   it('posts the comment once when the same call is repeated', async () => {
