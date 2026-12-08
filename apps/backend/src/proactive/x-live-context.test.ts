@@ -27,5 +27,9 @@ it('keeps semantic candidates transient and refuses a paid refetch when candidat
     const unavailable = context.take([candidate]).join(' ');
     expect(unavailable).toContain('source text is unavailable');
     expect(unavailable).toContain('Do not call search_x to fetch it');
+    const restarted = createLiveXContext();
+    try {
+      expect(restarted.take([candidate]).join(' ')).toContain('leave this candidate quiet');
+    } finally { restarted.clear(); }
   } finally { context.clear(); }
 });

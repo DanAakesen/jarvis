@@ -60,7 +60,8 @@ export function createXWatchDelivery(
     await review?.enqueue({
       source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:' + notice.id, material: notice.id,
       occurredAt: new Date(notice.createdAt), summary: notice.title,
-      detail: { postId: notice.id, url, watchIds: notice.watchIds ?? [], delivery, ...itemDetail },
+      detail: { postId: notice.id, url, watchIds: notice.watchIds ?? [], delivery, ...itemDetail,
+        ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) },
     });
   };
 }

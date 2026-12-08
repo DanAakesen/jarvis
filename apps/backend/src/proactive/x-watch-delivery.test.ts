@@ -100,3 +100,49 @@ it('resumes received posts after restart, only pushing after Inbox succeeds and 
     expect(conversations.messages.at(-1)?.text).not.toContain('An old quoted post');
   } finally { await third.stop(); }
 });
+
+it('retries a durable semantic candidate after restart using IDs only and keeps it quiet until PI review', async () => {
+  const post = { day: '2026-12-03', waitMs: 0, notice: {
+    id: '789', title: 'X post candidate', createdAt: '2026-12-03T07:00:00Z', push: true,
+    reset: false, watchIds: ['topic'], semanticReviewCandidate: true,
+  } };
+  let pending = true;
+  let failedQueueOnce = true;
+  const enqueue = vi.fn(async () => {
+    if (failedQueueOnce) { failedQueueOnce = false; throw new Error('Queue temporarily unavailable'); }
+  });
+  const store: XPostDeliveryStore = {
+    next: async () => pending ? post : null,
+    acknowledge: async () => { pending = false; },
+    defer: async () => { post.waitMs = 30_000; },
+  };
+  const inboxCreate = vi.fn();
+  const push = vi.fn();
+  const open = () => {
+    const deliver = createXWatchDelivery({ create: inboxCreate }, undefined, push, { enqueue });
+    const worker = createXDeliveryWorker(store, deliver, vi.fn());
+    post.waitMs = 0;
+    worker.start();
+    return worker;
+  };
+  const first = open();
+  try {
+    await vi.waitFor(() => expect(post.waitMs).toBe(30_000));
+    expect(pending).toBe(true);
+    expect(inboxCreate).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+  } finally { await first.stop(); }
+
+  const second = open();
+  try {
+    await vi.waitFor(() => expect(pending).toBe(false));
+    expect(inboxCreate).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenLastCalledWith(expect.objectContaining({ detail: {
+      postId: '789', url: 'https://x.com/i/web/status/789', watchIds: ['topic'], delivery: 'push',
+      semanticReviewCandidate: true,
+    } }));
+    expect(JSON.stringify(enqueue.mock.calls)).not.toContain('raw post');
+  } finally { await second.stop(); }
+});

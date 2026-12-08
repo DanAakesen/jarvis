@@ -292,7 +292,18 @@ describe('real SQL Server migration contract', () => {
     await events.recordResearchReads(['125'], at);
     expect(await events.next()).toBeNull();
     await events.receive('125', ['alpha'], at, { ...notice, id: '125', watchIds: ['alpha'] });
-    expect((await events.next())?.notice).toMatchObject({ id: '125', watchIds: ['alpha'] });
+    const researchedMatch = await events.next();
+    expect(researchedMatch?.notice).toMatchObject({ id: '125', watchIds: ['alpha'] });
+    await events.acknowledge(researchedMatch!);
+    const candidate = { ...notice, id: '126', title: 'X post candidate', push: true, reset: false,
+      watchIds: ['alpha'], semanticReviewCandidate: true, text: 'raw provider text must not persist' };
+    await events.receive('126', ['alpha'], at, candidate);
+    const afterRestart = await createXPostStore(pool).next();
+    expect(afterRestart).toMatchObject({ notice: {
+      id: '126', semanticReviewCandidate: true, watchIds: ['alpha'], push: true,
+    } });
+    expect(JSON.stringify(afterRestart)).not.toContain('raw provider text');
+    await events.acknowledge(afterRestart!);
     expect(await store.readXUsage!('2026-12')).toEqual([
       { id: 'alpha', postReads: 2, estimatedUsd: 0.0075 },
       { id: 'beta', postReads: 1, estimatedUsd: 0.0025 },
