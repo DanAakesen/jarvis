@@ -1255,7 +1255,7 @@ export function createPiSituationService(options: {
       const refs = [...requiredRefs];
       const projectSources = (candidate: readonly PiSituationState['refs'][number][]) =>
         previous.sources.map((entry) => {
-          const refIds = candidate.filter((ref) => ref.source === entry.id).map(({ id }) => id);
+          const refIds = candidate.filter((ref) => ref.source === entry.id).slice(0, 8).map(({ id }) => id);
           return entry.id === source ? { ...sourcePatch, refIds } : { ...entry, refIds };
         });
       const fitsContext = (candidate: readonly PiSituationState['refs'][number][]) => jsonBytes({

@@ -1083,7 +1083,7 @@ describe('real SQL Server migration contract', () => {
         expect(boundedBytes).toBeGreaterThan(7_700);
         const boundedBlank = await situations.initialize(boundedOwner, situation, at, signal);
         const boundedAuthority = boundedState!.refs.map((ref) => ({
-          ...ref, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
+          ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
         }));
         const boundedObservations = (['factory', 'nutrition', 'location'] as const).map((source) => ({
           source, state: 'ok' as const, reason: null, observedAt: boundedObservedAt, verifiedAt: boundedObservedAt,
@@ -1104,8 +1104,8 @@ describe('real SQL Server migration contract', () => {
         });
         const boundedQueue = createProactiveEventStore(pool, boundedOwner);
         boundedService.attachEvents(boundedQueue);
-        await boundedService.synchronizeFollowUps(signal());
-        await expect(boundedQueue.reconcileSituationOutbox(at, signal()))
+        await boundedService.synchronizeFollowUps(signal);
+        await expect(boundedQueue.reconcileSituationOutbox(at, signal))
           .resolves.toMatchObject({ pending: false });
         const boundedTodoResult = {
           source: 'todos' as const, state: 'ok' as const, reason: null, observedAt: boundedObservedAt,
@@ -1137,8 +1137,8 @@ describe('real SQL Server migration contract', () => {
             GROUP BY source_id;`);
         expect(durableAuthority.recordset.reduce((total, row) => total + row.refs, 0)).toBe(23);
         expect(durableAuthority.recordset.find(({ source_id }) => source_id === 'todos')?.refs).toBe(8);
-        await boundedService.synchronizeFollowUps(signal());
-        await expect(boundedQueue.reconcileSituationOutbox(at, signal()))
+        await boundedService.synchronizeFollowUps(signal);
+        await expect(boundedQueue.reconcileSituationOutbox(at, signal))
           .resolves.toMatchObject({ pending: false });
         expect((await pool.request()
           .input('owner', sql.UniqueIdentifier, boundedOwner)
