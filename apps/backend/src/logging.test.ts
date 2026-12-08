@@ -520,6 +520,7 @@ describe('structured log export', () => {
     ['pi.reflection', { outcome: 'held', reason: 'budget_exhausted' }],
     ['pi.reflection', { outcome: 'failed', reason: 'reflection_memories_invalid' }],
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
+    ['pi.brain', { reason: 'action_receipt_stored', actions: 2, notification: 'queued' }],
     ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
     ['pi.brain_run', {
       outcome: 'ok', firstTextMs: 900, totalMs: 4000, inputTokens: 12_000, cachedTokens: 9_000, outputTokens: 300, estimated: false, costDkk: 0.12,
@@ -597,6 +598,8 @@ describe('structured log export', () => {
     expect(safeHistoricalLogFields({
       msg: 'pi.brain', reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2, text: 'private',
     })).toEqual({ reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2 });
+    expect(safeHistoricalLogFields({ msg: 'pi.brain', reason: 'action_receipt_stored', actions: 2, notification: 'queued', text: 'private' }))
+      .toEqual({ reason: 'action_receipt_stored', actions: 2, notification: 'queued' });
     expect(safeHistoricalLogFields({
       msg: 'pi.brain_run', outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch', text: 'private',
     })).toEqual({ outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch' });

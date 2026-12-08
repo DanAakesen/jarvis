@@ -161,7 +161,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
-    'errorClass', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes',
+    'errorClass', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'notification',
   ]);
   return Object.fromEntries(Object.entries(safeFields(input)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
@@ -241,6 +241,7 @@ const piClientToolOutcomes = new Set(['answered_default', 'answered_task_client_
 /** The brain's own words for what a pass decided and why a sweep or wake ended: the only vocabularies `pi.brain_tick` and `pi.brain` may carry. */
 const piBrainTickOutcomes = new Set<string>(brainTickOutcomes);
 const piBrainReasons = new Set<string>(brainLogReasons);
+const piBrainNotificationStates = new Set(['queued', 'disabled', 'existing']);
 /** Where a proactive scheduler or manual check failed: the only vocabulary `proactive.failed` may carry as a stage. */
 const proactiveFailureStages = new Set([
   'startup', 'slot', 'run', 'run_finish', 'event_tick', 'manual_run', 'manual_run_finish',
@@ -694,6 +695,8 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (typeof input.reason === 'string' && piBrainReasons.has(input.reason)) fields.reason = input.reason;
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
       for (const key of ['events', 'sent', 'tools', 'pending']) if (count(input[key], 1_000_000)) fields[key] = input[key];
+      if (count(input.actions, 10_000)) fields.actions = input.actions;
+      if (typeof input.notification === 'string' && piBrainNotificationStates.has(input.notification)) fields.notification = input.notification;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
     } else {
       if (['ok', 'failed', 'cancelled', 'timeout'].includes(String(input.outcome))) fields.outcome = input.outcome;

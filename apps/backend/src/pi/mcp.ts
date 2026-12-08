@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer, type CallToolResult, type ServerContext } from '@modelcontextprotocol/server';
@@ -321,11 +321,28 @@ export function createPiMcpRoutes(options: {
       return say({ tool: name, outcome: 'refused', result: { refused: 'The smoke may only read one GitHub issue and list Azure resources. Nothing was done.' } });
     }
     grant.remote.unverified += 1;
+    const remoteExecution = grant.remoteTools.get(name);
+    const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
     const done = await bridge.call(name, args, signal);
     if (done.readOnly) grant.remote.unverified -= 1;
     grant.results.push({ tool: name, outcome: done.outcome });
+    let actionReceiptId: string | undefined;
+    let result = done.result;
+    if (grant.brain && done.outcome === 'ok' && remoteEffect === 'action') {
+      actionReceiptId = randomUUID();
+      result = typeof result === 'object' && result !== null && !Array.isArray(result)
+        ? { ...(result as Record<string, unknown>), actionReceiptId }
+        : { data: result, actionReceiptId };
+      grant.brain.actions ??= [];
+      grant.brain.actions.push({
+        id: actionReceiptId,
+        tool: name,
+        certainty: 'reported',
+        confirmation: `${bridge.label} reported success for ${name}; Jarvis has no independent confirmation of the resulting change.`,
+      });
+    }
     const shortened = done.outcome === 'ok' && done.readOnly ? shortenResult(done.result) : undefined;
-    return say({ tool: name, outcome: done.outcome, result: shortened ?? done.result }, done.outcome === 'error', { truncated: shortened !== undefined });
+    return say({ tool: name, outcome: done.outcome, result: shortened ?? result }, done.outcome === 'error', { truncated: shortened !== undefined });
   }
 
   function buildServer(app: FastifyInstance, signal: AbortSignal, log: FastifyBaseLogger): McpServer {
@@ -415,6 +432,7 @@ export function createPiMcpRoutes(options: {
         grant.azure.catalogue = 'not_configured';
       }
       const remoteTools = catalogues.flatMap(({ tools }) => tools);
+      for (const remoteTool of remoteTools) grant.remoteTools.set(remoteTool.name, remoteTool.execution);
       const catalogue: ToolRegistry = remoteTools.length === 0 ? app.jarvisTools : {
         list: () => [...app.jarvisTools.list(), ...remoteTools],
         get: (name) => app.jarvisTools.get(name) ?? remoteTools.find((tool) => tool.name === name),
@@ -515,6 +533,7 @@ export function createPiMcpRoutes(options: {
         };
       };
       const run = async (): Promise<PiToolAnswer> => {
+        let actionReceiptId: string | undefined;
         try {
           const response = await app.inject({
             method: 'POST',
@@ -541,6 +560,15 @@ export function createPiMcpRoutes(options: {
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
+          // A background wake must report durable user-facing writes even if the model later fails.
+          // PI note/trail writes and watch looks are operational bookkeeping, not owner actions.
+          if (grant.brain && outcome === 'ok' && effect === 'action' &&
+              !['message_dan', 'pi_note', 'inbox_trail', 'watch_look', 'proactive_item_feedback', 'situation_patch', 'situation_commit'].includes(tool.name) &&
+              typeof parsed.confirmation === 'string' && parsed.confirmation.trim()) {
+            grant.brain.actions ??= [];
+            actionReceiptId = randomUUID();
+            grant.brain.actions.push({ id: actionReceiptId, tool: tool.name, certainty: 'confirmed', confirmation: parsed.confirmation.trim() });
+          }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if (outcome === 'ok' && !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {
             grant.receipts.push({ confirmation: parsed.confirmation, action: effect === 'action' });
@@ -549,10 +577,11 @@ export function createPiMcpRoutes(options: {
           const result = grant.brain && outcome === 'ok' && readOnly
             ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
           const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(result) : undefined;
+          const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
+            : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result });
           return {
             outcome, isError: parsed.outcome === 'error', truncated: shortened !== undefined,
-            text: shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
-              : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result }),
+            text: actionReceiptId ? JSON.stringify({ ...JSON.parse(answerText), actionReceiptId }) : answerText,
             ...(outcomeUnknown ? { outcomeUnknown } : {}),
           };
         } catch {

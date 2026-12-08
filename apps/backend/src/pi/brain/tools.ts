@@ -4,7 +4,7 @@ import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import type { PiTurnGrant, PiTurnRegistry } from '../turns.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, type BrainComms } from './comms.js';
+import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, safeActionConfirmation, type BrainComms } from './comms.js';
 import {
   findingCategories,
   sourceIds,
@@ -147,7 +147,35 @@ export function createBrainTools(options: {
         brain.outreachHeld = reason;
         throw new ToolRefusal(message);
       };
-      const text = isRecord(input) && typeof input.text === 'string' ? input.text : '';
+      const requestedText = isRecord(input) && typeof input.text === 'string' ? input.text : '';
+      const coveredActionIds = new Set(brain.sent.flatMap(message => message.actionIds ?? []));
+      const pendingActions = (brain.actions ?? []).filter(action => !coveredActionIds.has(action.id));
+      const alreadyIncluded = pendingActions.filter(action => requestedText.includes(safeActionConfirmation(action)));
+      let actionReceipts = [...alreadyIncluded];
+      let actionText = requestedText;
+      const remainingActions = pendingActions.filter(action => !alreadyIncluded.includes(action));
+      if (remainingActions.length) {
+        const line = (action: NonNullable<typeof brain.actions>[number]) => action.certainty === 'reported'
+          ? `• Connected service report (not independently verified): ${safeActionConfirmation(action)}`
+          : `• ${safeActionConfirmation(action)}`;
+        const include = [...remainingActions];
+        let section = '';
+        const sectionFor = (items: typeof include) => `\n\nChanges made during this check:\n${items.map(line).join('\n')}`;
+        section = sectionFor(include);
+        while (include.length && Array.from(section).length > MAX_BRAIN_MESSAGE_CHARACTERS) {
+          include.pop();
+          section = include.length ? sectionFor(include) : '';
+        }
+        if (include.length) {
+          const base = requestedText.trim();
+          const available = Math.max(0, MAX_BRAIN_MESSAGE_CHARACTERS - Array.from(section).length - (base ? 2 : 0));
+          const points = Array.from(base);
+          const clippedBase = points.length <= available ? base : `${points.slice(0, Math.max(0, available - 1)).join('')}…`;
+          actionText = `${clippedBase}${clippedBase ? '\n\n' : ''}${section.trimStart()}`;
+          actionReceipts.push(...include);
+        }
+      }
+      const text = actionText;
       const notificationTitle = isRecord(input) && typeof input.title === 'string' ? input.title : undefined;
       const category = isRecord(input) && typeof input.category === 'string' ? input.category as FindingCategory : null;
       const suggestionScope = isRecord(input) && typeof input.suggestionScope === 'string'
@@ -323,6 +351,7 @@ export function createBrainTools(options: {
         }
         const sent = await comms.send({
           text: body,
+          ...(actionReceipts.length ? { actionIds: actionReceipts.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           evidence: canonicalEvidence,
           followUpIds,
@@ -331,6 +360,7 @@ export function createBrainTools(options: {
             suggestionScope,
             relatedCategories,
             evidenceSources,
+            ...(actionReceipts.length ? { actionReceiptIds: actionReceipts.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
         return { sent: true, messageId: sent.messageId };

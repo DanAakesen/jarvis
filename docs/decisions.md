@@ -17,6 +17,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Notify after autonomous durable changes
+
+When a background PI wake successfully changes owner data, save one contextual message to Chat and queue its ordinary push through the existing outbox. Track successful changes by server action receipt IDs so a paraphrase in the same wake covers only the changes it actually reports; a later action gets a follow-up. Local tool confirmations are confirmed evidence. Remote tool annotations classify likely writes, but their results are reported as unverified. Keep messages bounded, honor notification settings and distinguish queued rows from provider acceptance.
+
 ### 2026-12-07 · Local development workers, Orchestrator merge and approvals that stay
 
 Development workers run locally on GitHub Copilot with Claude Sonnet 5.5 at extra-high reasoning effort. Jarvis's in-product Factory workers keep their own default, GPT-6.2 Sol. Local Copilot Developers claim issues with the `CopilotLocal` label; `Copilot` stays reserved for the GitHub-hosted cloud agent. In an orchestrated flow the Orchestrator merges, after the [merge gate](agent-context.md#merge-and-release-procedure) is met on the exact head. Delegated Developer worktrees live under one dedicated root outside the root checkout, and the Orchestrator removes each worktree and its local branch after its PR merges to `main`.

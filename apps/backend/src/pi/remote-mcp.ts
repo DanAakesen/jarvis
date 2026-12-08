@@ -25,7 +25,7 @@ interface RemoteTool {
   readonly name: string;
   readonly description?: string;
   readonly inputSchema?: Record<string, unknown>;
-  readonly annotations?: { readonly readOnlyHint?: boolean };
+  readonly annotations?: { readonly readOnlyHint?: boolean; readonly destructiveHint?: boolean };
 }
 interface RpcResponse { readonly result?: Record<string, unknown>; readonly error?: { readonly message?: string } }
 
@@ -195,7 +195,9 @@ export function createRemoteMcpBridge(options: {
       name: `${options.prefix}${tool.name}`,
       description: `${options.label}: ${tool.description ?? tool.name}`,
       inputSchema: tool.inputSchema ?? { type: 'object' },
-      ...(tool.annotations?.readOnlyHint === true ? { execution: { defaultEffect: 'read' as const } } : {}),
+      ...(tool.annotations?.readOnlyHint === true ? { execution: { defaultEffect: 'read' as const } }
+        : tool.annotations?.readOnlyHint === false || tool.annotations?.destructiveHint === true
+          ? { execution: { defaultEffect: 'action' as const } } : {}),
       moduleId: 'github',
       execute: async () => { throw new Error('Remote tools run through the bridge'); },
     }));

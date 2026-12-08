@@ -33,6 +33,17 @@ export interface BrainCommsOptions {
 
 const hash = (text: string) => createHash('sha256').update(text.trim().replace(/\s+/gu, ' ').toLowerCase()).digest('hex');
 
+export function safeActionConfirmation(action: {
+  readonly tool: string;
+  readonly confirmation: string;
+  readonly certainty: 'confirmed' | 'reported';
+}): string {
+  if (!shouldRedact(action.confirmation)) return action.confirmation;
+  return action.certainty === 'reported'
+    ? `The connected ${action.tool} service reported success, but sensitive result details were withheld.`
+    : `${action.tool} completed successfully, but sensitive result details were withheld.`;
+}
+
 /**
  * The chat store's atomic write `THROW`s these SQL errors on purpose (database/conversation-store.ts): the situation evidence changed
  * before delivery (51002), or another message held the admission lock too long (51001). Nothing was stored, so the brain is told in
@@ -63,7 +74,12 @@ export function createBrainComms(options: BrainCommsOptions) {
     readonly evidence?: readonly PiProactiveEvidence[] | Readonly<Record<string, unknown>>;
     readonly followUpIds?: readonly string[];
     readonly notificationEvidence?: Readonly<Record<string, unknown>>;
-  }, run: PiBrainRun, signal: AbortSignal): Promise<{ messageId: string; sessionId: string }> {
+    readonly actionIds?: readonly string[];
+    /** A durable-action receipt is mandatory and idempotent per wake, so it is not blocked by the digest quota. */
+    readonly actionReceipt?: boolean;
+  }, run: PiBrainRun, signal: AbortSignal): Promise<{
+    messageId: string; sessionId: string; delivery: 'queued' | 'disabled' | 'existing';
+  }> {
     const at = options.now();
     const text = input.text.trim();
     if (!text) throw new BrainCommsRefusal('The message is empty. Nothing was sent.');
@@ -74,7 +90,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     // Owner subscriptions have stable event IDs. A replay or updated wording must reuse the receipt.
     const subscription = /^(?:azure-cost:\d{4}-\d{2}-\d{2}|tibo-reset:[1-9]\d{0,19})$/u.test(run.runId);
     const watchFinding = /^x-watch-finding:[0-9a-f]{32}$/u.test(run.runId);
-    const textHash = hash(subscription || watchFinding ? run.runId : text);
+    const textHash = hash(input.actionReceipt ? `autonomous-actions:${run.runId}` : subscription || watchFinding ? run.runId : text);
     const evidence = (Array.isArray(input.evidence) ? input.evidence : []).map((entry) => ({
       ...entry,
       origin: entry.origin ?? 'event',
@@ -92,6 +108,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     if (!session) throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
     let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
     let newlyStored: boolean;
+    let delivery: 'queued' | 'disabled' | 'existing' = options.pushEnabled === false ? 'disabled' : 'queued';
     const baseNotificationEvidence: Readonly<Record<string, unknown>> | undefined =
       input.notificationEvidence ??
       (input.evidence !== undefined && !Array.isArray(input.evidence)
@@ -122,7 +139,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         }),
         at,
         dayStart: copenhagenDayStart(at),
-        maxMessages: subscription ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
+        maxMessages: subscription || input.actionReceipt ? Number.MAX_SAFE_INTEGER : MAX_BRAIN_MESSAGES_PER_DAY,
       }).catch((error: unknown) => { throw storeRefusal(error) ?? error; });
       if (atomic.status === 'daily_limit') {
         throw new BrainCommsRefusal(`I have already messaged Dan ${MAX_BRAIN_MESSAGES_PER_DAY} times today, which is the limit. Nothing was sent; put it in a note for tomorrow.`, 'daily_limit');
@@ -135,18 +152,20 @@ export function createBrainComms(options: BrainCommsOptions) {
       }
       message = atomic.message;
       newlyStored = atomic.status === 'stored';
+      if (atomic.status === 'existing') delivery = 'existing';
     }
     if (!message) throw new BrainCommsRefusal('The chat could not store the message. Nothing was sent.');
     if (newlyStored) {
       const eventRefs = [...new Set(evidence.flatMap(entry =>
         entry.origin === 'event' && entry.ref ? [entry.ref] : []))];
-      run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id, ...(eventRefs.length ? { eventRefs } : {}) });
+      run.sent.push({ title: notificationTitle ?? null, text, messageId: message.id,
+        ...(eventRefs.length ? { eventRefs } : {}), ...(input.actionIds?.length ? { actionIds: [...input.actionIds] } : {}) });
       options.announce();
       if (options.pushEnabled !== false) {
         options.push({ sessionId: session.id, messageId: message.id, text });
       }
     }
-    return { messageId: message.id, sessionId: session.id };
+    return { messageId: message.id, sessionId: session.id, delivery };
   }
   return {
     send(input: {
@@ -155,7 +174,11 @@ export function createBrainComms(options: BrainCommsOptions) {
       readonly evidence?: readonly PiProactiveEvidence[] | Readonly<Record<string, unknown>>;
       readonly followUpIds?: readonly string[];
       readonly notificationEvidence?: Readonly<Record<string, unknown>>;
-    }, run: PiBrainRun, signal: AbortSignal): Promise<{ messageId: string; sessionId: string }> {
+      readonly actionIds?: readonly string[];
+      readonly actionReceipt?: boolean;
+    }, run: PiBrainRun, signal: AbortSignal): Promise<{
+      messageId: string; sessionId: string; delivery: 'queued' | 'disabled' | 'existing';
+    }> {
       const turn = admission.then(() => admit(input, run, signal), () => admit(input, run, signal));
       admission = turn.catch(() => undefined);
       return turn;

@@ -1487,6 +1487,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const run: PiBrainRun = {
       runId: input.runId,
       sent: [],
+      actions: [],
       wrote: [],
       looked: [],
       evidence: input.evidence ? [...input.evidence] : [],

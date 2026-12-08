@@ -37,6 +37,7 @@ function setup(options: {
   readOwnerContext?: BrainOptions['readOwnerContext'];
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
+  pushEnabled?: boolean;
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -47,7 +48,8 @@ function setup(options: {
   const conversations = memoryConversations();
   const pushes: Array<{ sessionId: string; messageId: string; text: string }> = [];
   const comms = createBrainComms({
-    conversations: conversations.store, ownerObjectId: owner, push: (message) => pushes.push(message), announce: () => {}, now,
+    conversations: conversations.store, ownerObjectId: owner, pushEnabled: options.pushEnabled,
+    push: (message) => pushes.push(message), announce: () => {}, now,
   });
   const gateway = scriptedGateway(options.decide ?? (async () => ({ text: 'Nothing needs Dan.' })));
   const brain = createBrain({
@@ -77,6 +79,81 @@ const failedReminder: ProactiveEventInput = {
 };
 const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00Z'): ProactiveEventInput => ({
   source, kind: 'event.changed', dedupeKey: `k:${n}`, summary: `Meeting ${n} changed`, occurredAt: new Date(occurredAt),
+});
+
+describe('autonomous durable action receipts', () => {
+  it('sends one grouped chat and push receipt for successful actions, even if the wake later fails', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push(
+        { id: 'action-1', tool: 'calendar_update_event', certainty: 'confirmed', confirmation: 'Updated the 10:00 meeting title.' },
+        { id: 'action-2', tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'Added a 20 minute travel buffer.' },
+      );
+      return { text: 'The wake was cut off.', fail: true };
+    } });
+    await t.enqueue(event(901));
+    const result = await t.tick();
+    expect(result.outcome).toBe('failed');
+    expect(t.conversations.addMessageInputs).toHaveLength(1);
+    expect(t.conversations.addMessageInputs[0]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(t.conversations.addMessageInputs[0]?.text).toContain('Added a 20 minute travel buffer.');
+    expect(t.conversations.addMessageInputs[0]?.replyNotification).toBeDefined();
+    expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toContain('Travel updated');
+    expect(t.pushes).toHaveLength(1);
+  });
+
+  it('stores the chat receipt without queuing push when notifications are disabled', async () => {
+    const t = setup({ pushEnabled: false, decide: async ({ run }) => {
+      run.actions!.push({ id: 'action-1', tool: 'watch_create', certainty: 'confirmed', confirmation: 'Started watching the requested outcome.' });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(902));
+    await t.tick();
+    expect(t.conversations.messages).toHaveLength(2);
+    expect(t.conversations.proactiveReceipts).toHaveProperty('size', 1);
+    expect(t.pushes).toHaveLength(0);
+  });
+
+  it('uses receipt coverage for a paraphrased message and preserves an action completed afterward', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push({ id: 'action-1', tool: 'calendar_add_travel_buffer', certainty: 'confirmed', confirmation: 'Added a 20 minute travel buffer.' });
+      await t.comms.send({ text: 'I arranged the trip before the meeting.\n\nVerified action: Added a 20 minute travel buffer.', actionIds: ['action-1'] }, run, signal());
+      run.actions!.push({ id: 'action-2', tool: 'calendar_update_event', certainty: 'confirmed', confirmation: 'Updated the 10:00 meeting title.' });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(903));
+    await t.tick();
+    expect(t.conversations.addMessageInputs).toHaveLength(2);
+    expect(t.conversations.addMessageInputs[0]?.text).toContain('I arranged the trip before the meeting.');
+    expect(t.conversations.addMessageInputs[1]?.text).toContain('Updated the 10:00 meeting title.');
+    expect(t.conversations.addMessageInputs[1]?.text).not.toContain('Added a 20 minute travel buffer.');
+    expect(t.pushes).toHaveLength(2);
+  });
+
+  it('uses the ordinary outbox for an action receipt even after the proactive message quota is reached', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      for (let n = 0; n < 8; n += 1) await t.comms.send({ text: `Earlier update ${n}.` }, run, signal());
+      run.actions!.push({ id: 'action-1', tool: 'calendar_update_event', certainty: 'confirmed', confirmation: 'Updated the meeting title.' });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(904));
+    await t.tick();
+    expect(t.conversations.addMessageInputs).toHaveLength(9);
+    expect(t.conversations.addMessageInputs.at(-1)?.replyNotification).toBeDefined();
+    expect(t.pushes).toHaveLength(9);
+  });
+
+  it('withholds sensitive confirmation details from Chat and queued push content', async () => {
+    const secret = 'ghp_' + 'A'.repeat(36);
+    const t = setup({ decide: async ({ run }) => {
+      run.actions!.push({ id: 'action-secret', tool: 'vault_task_edit', certainty: 'confirmed', confirmation: `Updated task with value ${secret}.` });
+      return { text: 'Done.' };
+    } });
+    await t.enqueue(event(905));
+    await t.tick();
+    expect(t.conversations.addMessageInputs[0]?.text).not.toContain(secret);
+    expect(t.conversations.addMessageInputs[0]?.text).toContain('sensitive result details were withheld');
+    expect(t.pushes[0]?.text).not.toContain(secret);
+  });
 });
 
 describe('the brain loop: exact mechanics around the model\'s decision', () => {

@@ -22,7 +22,7 @@ import type { PiBrainRun } from '../turns.js';
 import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
-import { BrainCommsRefusal, type BrainComms } from './comms.js';
+import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, safeActionConfirmation, type BrainComms } from './comms.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
@@ -254,6 +254,57 @@ export function createBrain(options: BrainOptions) {
     }
     if (rejected.length) await queue.settle(rejected, at);
     return survivors;
+  }
+
+  async function notifyDurableActions(outcome: PiBrainRunResult): Promise<void> {
+    const covered = new Set((outcome.run.sent ?? []).flatMap(message => message.actionIds ?? []));
+    const actions = (outcome.run.actions ?? []).filter(action => !covered.has(action.id));
+    if (!actions.length) return;
+    const confirmations = [...new Set(actions.map(safeActionConfirmation))];
+    const confirmed = actions.some(action => action.certainty === 'confirmed');
+    const reported = actions.some(action => action.certainty === 'reported');
+    const prefix = reported && confirmed
+      ? 'I made these changes on my own; a connected service also reported an unverified result:\n'
+      : reported ? 'A connected service reported this result; Jarvis has not independently verified it:\n'
+        : 'I made these changes on my own during a background check:\n';
+    const bounded: string[] = [];
+    const makeText = () => {
+      const omitted = confirmations.length - bounded.length;
+      const suffix = omitted > 0 ? `\n…and ${omitted} more result${omitted === 1 ? '' : 's'}.` : '';
+      return `${prefix}${bounded.map(line => `• ${line}`).join('\n')}${suffix}`;
+    };
+    for (const line of confirmations) {
+      bounded.push(line);
+      if (Array.from(makeText()).length > MAX_BRAIN_MESSAGE_CHARACTERS) bounded.pop();
+    }
+    const text = makeText();
+    const contextAction = actions.find(action => /travel/u.test(action.tool)) ?? actions.find(action => action.tool.startsWith('calendar_')) ?? actions[0]!;
+    const category = /travel/u.test(contextAction.tool) ? 'Travel updated'
+      : contextAction.tool.startsWith('calendar_') ? 'Calendar updated'
+        : contextAction.tool.startsWith('vault_task_') ? 'Task updated'
+          : contextAction.tool.startsWith('watch_') ? 'Follow-up watch updated'
+            : contextAction.tool.startsWith('mail_') ? 'Mail updated'
+              : contextAction.tool.startsWith('health_') ? 'Health record updated' : 'Jarvis action completed';
+    const detail = safeActionConfirmation(contextAction).replace(/[\r\n\t]+/gu, ' ').trim();
+    const titleCategory = contextAction.certainty === 'reported' ? category.replace(/ updated$/u, ' update reported') : category;
+    const title = `${titleCategory}: ${detail}`.slice(0, 120);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        // Do not pass an aborted wake signal: the durable chat/outbox write must survive a model timeout after a tool committed.
+        const receipt = await options.comms.send({
+          text, notificationTitle: title, actionReceipt: true, actionIds: actions.map(action => action.id),
+        }, outcome.run, AbortSignal.timeout(15_000));
+        log('info', { reason: 'action_receipt_stored', actions: actions.length, notification: receipt.delivery });
+        return;
+      } catch (error) {
+        lastError = error;
+        if (error instanceof BrainCommsRefusal && error.reason !== 'other') break;
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+    log('warn', { reason: 'action_receipt_delivery_failed', actions: actions.length,
+      failure: lastError instanceof BrainCommsRefusal ? lastError.reason : 'delivery_error' });
   }
 
   const policyNote = (settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>): string => {
@@ -532,6 +583,7 @@ export function createBrain(options: BrainOptions) {
         ...(digest ? { digestWindow: digest } : {}),
       }, settings),
     }, signal);
+    await notifyDurableActions(outcome);
     const at = now();
     // Reconcile the provisional worst case even when the provider returned zero tokens.
     await proactive.spend.record({
@@ -708,6 +760,7 @@ export function createBrain(options: BrainOptions) {
     } else if (morningCheckIn) {
       morningFailure = outcome.text.trim() ? 'morning_delivery_failed' : 'morning_message_missing';
     }
+    await notifyDurableActions(outcome);
     const succeeded = outcome.ok && morningFailure === undefined;
     const failedReason: BrainLogReason = morningFailure ?? outcome.error?.code ?? (outcome.outcome === 'ok' ? 'failed' : outcome.outcome);
     if (folded.length) {

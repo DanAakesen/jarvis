@@ -640,4 +640,28 @@ describe('07:00 morning delivery', () => {
     expect(pushes).toHaveLength(0);
     expect(grant.brain!.sent).toHaveLength(0);
   });
+
+});
+
+describe('background delivery after durable actions', () => {
+  it('attaches the exact action receipt to a paraphrased message and records coverage', async () => {
+    const { tool, wake, pushes, conversations } = setup();
+    const grant = wake();
+    grant.brain!.evidence = [{
+      source: 'factory', ref: 'event-action-1', identity: 'github:workflow_run:42', label: 'Deploy 42',
+      observedAt: '2026-11-16T09:58:00.000Z', verifiedAt: '2026-11-16T09:59:00.000Z', origin: 'event',
+    }];
+    grant.brain!.actions = [{ id: 'action-1', tool: 'watch_create', certainty: 'confirmed', confirmation: 'Started the follow-up watch.' }];
+    grant.discovered.add('message_dan');
+    const result = await tool('call_tool', {
+      turn: grant.turn, name: 'message_dan', arguments: {
+        text: 'I am keeping an eye on that now.', category: 'status', suggestionScope: 'unknown', evidenceSources: ['factory'], eventIds: ['event-action-1'],
+      },
+    });
+    expect(result.outcome).toBe('ok');
+    expect(conversations.messages.at(-1)?.text).toContain('I am keeping an eye on that now.');
+    expect(conversations.messages.at(-1)?.text).toContain('Started the follow-up watch.');
+    expect(grant.brain!.sent.at(-1)?.actionIds).toEqual(['action-1']);
+    expect(pushes).toHaveLength(1);
+  }, 15_000);
 });

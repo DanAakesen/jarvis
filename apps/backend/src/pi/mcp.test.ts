@@ -746,6 +746,49 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
   /** A request that carries the harness's own call id in its `_meta`, as a replay of that request would carry it again. */
   const as = (callId: string) => ({ meta: { tool_call_id: callId } });
 
+  it('records only a confirmed successful durable action on the background run', async () => {
+    const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({
+      confirmation: 'Updated the meeting title.',
+    }));
+    const { registry, tool } = setup([], { tools: [write.tool] });
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000044', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    grant.discovered.add('calendar_update_event');
+    const actionResult = await tool('call_tool', call(grant.turn, 'calendar_update_event', {}));
+    expect(grant.actions.count).toBe(1);
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'calendar_update_event',
+      certainty: 'confirmed', confirmation: 'Done: calendar_update_event succeeded.',
+    })]);
+    expect(actionResult.body?.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+  }, 15_000);
+
+  it('records an explicitly classified successful remote write without reloading the bridge', async () => {
+    const write = {
+      name: 'gh_issue_write', description: 'Update a GitHub issue.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'action' as const }, execute: async () => ({}),
+    };
+    const bridge: RemoteMcpBridge = {
+      prefix: 'gh_', label: 'GitHub', status: () => ({ state: 'ready' }), warm: () => {},
+      tools: vi.fn(async () => [write]), call: async () => ({ outcome: 'ok', result: { accepted: true } }),
+    };
+    const { registry, tool } = setup([bridge]);
+    const grant = open(registry, { sessionId: '', messageId: '', brain: {
+      runId: '00000000-0000-4000-8000-000000000045', sent: [], wrote: [], looked: [], actions: [],
+    } });
+    await tool('find_tools', { turn: grant.turn, query: 'GitHub issue write' });
+    const loadCalls = bridge.tools.mock.calls.length;
+    const result = await tool('call_tool', call(grant.turn, 'gh_issue_write', {}));
+    expect(bridge.tools).toHaveBeenCalledTimes(loadCalls);
+    expect(grant.brain?.actions).toEqual([expect.objectContaining({
+      id: expect.stringMatching(/^[0-9a-f-]{36}$/iu), tool: 'gh_issue_write', certainty: 'reported',
+      confirmation: 'GitHub reported success for gh_issue_write; Jarvis has no independent confirmation of the resulting change.',
+    })]);
+    expect(result.body?.result.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+  });
+
   it('runs identical actions under different call ids every time, and says on the ledger that they repeat', async () => {
     const write = counting('probe_write', { defaultEffect: 'action' });
     const { registry, tool, recorded, ledger } = setup([], { tools: [write.tool] });
