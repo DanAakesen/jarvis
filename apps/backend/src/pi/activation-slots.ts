@@ -1,9 +1,9 @@
 import { backgroundTurnAllowance } from '@jarvis/contracts';
 import type { EventQueueStore } from '../proactive/events/event-queue.js';
-import { effectiveProactiveBudget } from '../proactive/budget.js';
+import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import type { ProactiveStore } from '../proactive/store.js';
-import { backgroundPace, copenhagenDayStart, isQuietHour, nextSlotAfter } from '../proactive/time.js';
+import { copenhagenDayStart, isQuietHour, monthKey, nextSlotAfter } from '../proactive/time.js';
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
 
@@ -14,6 +14,7 @@ export function nextEventSatisfiedSlot(now: Date): string | null {
 }
 
 export interface PiBackgroundSlotStatus {
+  /** Full wakes today, against the daily turn fuse (`allowed`). The fuse only stops a runaway loop; money paces the wakes. */
   readonly used: number;
   readonly allowed: number;
   readonly remaining: number;
@@ -22,6 +23,8 @@ export interface PiBackgroundSlotStatus {
   readonly lastSatisfiedSlot: string | null;
   readonly nextAllowedAt: string | null;
   readonly quiet: boolean;
+  /** Today's wake and scoring spend against the allowance for background wakes (`dayBudget`). Null when spend cannot be read. */
+  readonly day: ReturnType<typeof dayBudget> | null;
   readonly queue: {
     readonly pending: number;
     readonly leased: number;
@@ -33,7 +36,8 @@ export type PiBackgroundReservation =
   | { readonly allowed: true; readonly status: PiBackgroundSlotStatus; readonly reservedAt: Date }
   | {
     readonly allowed: false;
-    readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted' | 'digest_reserved';
+    readonly reason: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
+      | 'digest_reserved';
     readonly status: PiBackgroundSlotStatus;
     readonly reservedAt?: Date;
   };
@@ -50,7 +54,7 @@ export interface PiBackgroundSlotService {
     readonly policyRevision?: string;
     readonly worstCaseDkk?: number;
     readonly digestWindow?: string;
-    /** Every event in this wake is background class: it may use only its paced share of the day's turns. */
+    /** Only background events woke PI: the wake also answers to today's allowance, not only the monthly cap. */
     readonly backgroundOnly?: boolean;
     /** Cumulative, already observed spend in this same wake before another provider response. */
     readonly continuationObservedDkk?: number;
@@ -66,10 +70,11 @@ export function createPiBackgroundSlotService(options: {
     const at = options.now();
     const settings = await options.proactive.settings.read();
     const day = copenhagenDayStart(at);
-    const [used, last, recovery] = await Promise.all([
+    const [used, last, recovery, spent] = await Promise.all([
       options.queue.modelBatchesSince(day),
       options.queue.lastBatch(),
       options.queue.recovery(at),
+      options.proactive.spend?.dayTotals(monthKey(at), day).catch(() => null) ?? null,
     ]);
     const quiet = isQuietHour(at);
     const lastAt = last?.at ?? null;
@@ -88,6 +93,7 @@ export function createPiBackgroundSlotService(options: {
         ? null
         : nextAllowed.toISOString(),
       quiet,
+      day: spent ? dayBudget(effectiveProactiveBudget(settings.monthlyBudgetDkk), spent, at) : null,
       queue: recovery,
     };
   }
@@ -122,7 +128,6 @@ export function createPiBackgroundSlotService(options: {
             satisfiedSlot: input.activationType === 'event'
               ? input.digestWindow || input.backgroundOnly ? null : nextEventSatisfiedSlot(sampledAt)
               : input.satisfiedSlot ?? null,
-            pace: backgroundPace(sampledAt),
           };
         },
         eventCount: input.eventCount,
@@ -133,13 +138,12 @@ export function createPiBackgroundSlotService(options: {
         fallbackAllowed: Math.min(backgroundTurnAllowance.maximum, settings.backgroundTurnsPerDay),
         expectedPolicyRevision: policyRevision,
         worstCaseDkk: input.worstCaseDkk ?? 0,
-        ...(continuation === undefined ? {} : {
-          continuationObservedDkk: roundUpDkk(continuation),
-          fallbackBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
-          ...(options.proactive.spend ? {
-            fallbackSpentDkkForMonth: (month: string) => options.proactive.spend!.monthTotal(month),
-          } : {}),
-        }),
+        fallbackBudgetDkk: effectiveProactiveBudget(settings.monthlyBudgetDkk),
+        ...(options.proactive.spend ? {
+          fallbackSpentDkkForMonth: (month: string) => options.proactive.spend!.monthTotal(month),
+          fallbackDayTotals: (month: string, dayStart: Date) => options.proactive.spend!.dayTotals(month, dayStart),
+        } : {}),
+        ...(continuation === undefined ? {} : { continuationObservedDkk: roundUpDkk(continuation) }),
         ...(input.digestWindow ? { digestWindow: input.digestWindow } : {}),
       });
       if (!reservation.allowed) {

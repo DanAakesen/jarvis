@@ -3,7 +3,8 @@ import {
   compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX, isOwnerEvent,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
-import { monthKey, pacedBackgroundTurns, type BackgroundPace } from '../time.js';
+import { dayBudget } from '../budget.js';
+import { monthKey } from '../time.js';
 import { withSafeContent } from './content.js';
 import { normalizeSignals } from './priority/signals.js';
 import { decayFactor } from './priority/scoring.js';
@@ -175,15 +176,12 @@ export interface EventBatchReserveInput {
     readonly dayStart: Date;
     readonly quiet: boolean;
     readonly satisfiedSlot: string | null;
-    /** Where `at` sits in its day, for pacing background-only wakes. Without it they use the full allowance. */
-    readonly pace?: BackgroundPace;
   };
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
   /**
-   * Every event in this wake is background class. Such a wake may use only the paced share of the day's turns
-   * (`pacedBackgroundTurns`), so owner events, the scheduled runs and the owner reserve keep their turns. Other reservations use
-   * the full allowance.
+   * Only background events woke PI. Such a wake is also refused once today's wake and scoring spend reaches the daily allowance
+   * (`dayBudget`). Owner-class wakes and scheduled looks answer only to the monthly cap and the daily turn fuse.
    */
   readonly backgroundOnly?: boolean;
   readonly allowQuiet: boolean;
@@ -199,11 +197,14 @@ export interface EventBatchReserveInput {
   readonly fallbackBudgetDkk?: number;
   readonly fallbackSpentDkk?: number;
   readonly fallbackSpentDkkForMonth?: (month: string) => Promise<number>;
+  /** Memory-store fallback for the daily allowance of a background-only wake; SQL reads the spend rows in its transaction. */
+  readonly fallbackDayTotals?: (month: string, dayStart: Date) => Promise<{ readonly beforeDay: number; readonly day: number }>;
 }
 
 export interface EventBatchReserveResult {
   readonly allowed: boolean;
-  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'policy_changed' | 'budget_exhausted' | 'digest_reserved';
+  readonly reason?: 'paused' | 'quiet_hours' | 'spaced' | 'daily_cap' | 'daily_budget' | 'policy_changed' | 'budget_exhausted'
+    | 'digest_reserved';
   readonly status: {
     readonly used: number;
     readonly allowed: number;
@@ -618,10 +619,11 @@ export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: s
       if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
-      if (input.backgroundOnly && sampled.pace && used >= pacedBackgroundTurns(input.fallbackAllowed, sampled.pace)) {
-        return denied('daily_cap');
-      }
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
+      if (input.backgroundOnly && input.fallbackBudgetDkk !== undefined && input.fallbackDayTotals &&
+          dayBudget(input.fallbackBudgetDkk, await input.fallbackDayTotals(monthKey(at), dayStart), at).spent) {
+        return denied('daily_budget');
+      }
       const reservation = {
         at: new Date(at),
         activationType: input.activationType,

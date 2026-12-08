@@ -18,7 +18,7 @@ Replays recorded PI events through screening, the plan, the claim and the gates 
   --wake       ask the running backend in this container to run the wake too, on the hosted agent, in rehearsal mode
   --limit      events to load, oldest first (default 50, at most ${SCREEN_WINDOW})
   --at         the time the rehearsal runs at (default: one second after the last loaded event arrived)
-  --free-turn  pretend a turn is free now (no spacing, daily cap or pacing)
+  --free-turn  pretend a turn is free now (no spacing, daily turn fuse or spend today)
   --show-wake  print the message the wake would have been given`;
 
 export function rehearsalArguments(args: readonly string[]): RehearsalRequest | undefined {

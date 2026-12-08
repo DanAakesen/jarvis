@@ -25,11 +25,11 @@ import {
   piSituationHash,
   type PiSituationFollowUpAction,
 } from '../pi/situation.js';
-import { proactiveSettingsFromRow, type ProactiveSettingsRow } from './proactive-store.js';
+import { proactiveSettingsFromRow, readDayTotals, type ProactiveSettingsRow } from './proactive-store.js';
 import { defaultProactiveSettings } from '../proactive/store.js';
-import { effectiveProactiveBudget } from '../proactive/budget.js';
+import { dayBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
-import { backgroundTurnBudget, monthKey } from '../proactive/time.js';
+import { monthKey } from '../proactive/time.js';
 import { LOCATION_FRESHNESS_MS } from '../proactive/sources/location.js';
 
 interface EventRow {
@@ -930,6 +930,10 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
         // The same allowance the statement below settles on: the owner's setting, or the fallback when it is below 1.
         const configuredTurns = Math.min(input.fallbackAllowed, settings.backgroundTurnsPerDay);
         const allowedTurns = configuredTurns < 1 ? input.fallbackAllowed : configuredTurns;
+        const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
+        // Read under the same lock and transaction; a background-only wake is refused once today's spend reaches the allowance.
+        const allowanceSpent = input.backgroundOnly === true && input.continuationObservedDkk === undefined && dayBudget(budgetLimit,
+          await readDayTotals(new sql.Request(transaction), owner, monthKey(sampled.at), sampled.dayStart), sampled.at).spent;
         const { recordset } = await new sql.Request(transaction)
           .input('owner', sql.UniqueIdentifier, owner)
           .input('id', sql.UniqueIdentifier, input.batchId)
@@ -943,15 +947,11 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
           .input('minimumGapMs', sql.Int, input.minimumGapMs)
           .input('fallbackAllowed', sql.Int, input.fallbackAllowed)
           .input('allowedTurns', sql.Int, allowedTurns)
-          .input('backgroundOnly', sql.Bit, input.backgroundOnly === true)
-          .input('backgroundBudget', sql.Int, sampled.pace
-            ? backgroundTurnBudget(allowedTurns, sampled.pace.scheduledSlotsAhead) : allowedTurns)
-          .input('dayElapsedMs', sql.Int, sampled.pace?.elapsedMs ?? 1)
-          .input('dayLengthMs', sql.Int, sampled.pace?.lengthMs ?? 1)
+          .input('allowanceSpent', sql.Bit, allowanceSpent)
           .input('paused', sql.Bit, settings.paused)
           .input('policyMatches', sql.Bit, policyMatches)
           .input('policyRevision', sql.Char(64), input.expectedPolicyRevision)
-          .input('budgetLimit', sql.Decimal(9, 4), effectiveProactiveBudget(settings.monthlyBudgetDkk))
+          .input('budgetLimit', sql.Decimal(9, 4), budgetLimit)
           .input('worstCase', sql.Decimal(9, 4), input.worstCaseDkk)
           .input('monthKey', sql.Char(7), monthKey(sampled.at))
           .input('digestWindow', sql.NVarChar(16), input.digestWindow ?? null)
@@ -1035,14 +1035,13 @@ export function createProactiveEventStore(pool: sql.ConnectionPool, ownerObjectI
               SET @reason = 'quiet_hours';
             ELSE IF @used >= @allowedTurns
               SET @reason = 'daily_cap';
-            ELSE IF @backgroundOnly = 1 AND @used >=
-                (CAST(@backgroundBudget AS bigint) * @dayElapsedMs) / @dayLengthMs
-              SET @reason = 'daily_cap';
             ELSE IF @lastAt IS NOT NULL
                 AND DATEDIFF_BIG(millisecond, @lastAt, @at) < @minimumGapMs
               SET @reason = 'spaced';
             ELSE IF @spent + @reserved + @worstCase > @budgetLimit
               SET @reason = 'budget_exhausted';
+            ELSE IF @allowanceSpent = 1
+              SET @reason = 'daily_budget';
             ELSE
             BEGIN
               INSERT dbo.proactive_event_batches (

@@ -129,6 +129,11 @@ export interface ProactiveSpendStore {
   monthTotal(month: string): Promise<number>;
   /** The part of the month's spend that one kind accounts for. */
   monthTotalOfKind(month: string, kind: ProactiveSpendKind): Promise<number>;
+  /**
+   * The figures the daily allowance needs: everything spent in the month before `dayStart`, and what wakes and scoring spent
+   * since then. Rehearsal spend counts toward the month but not toward the day.
+   */
+  dayTotals(month: string, dayStart: Date): Promise<{ readonly beforeDay: number; readonly day: number }>;
 }
 export interface ProactiveStore {
   settings: ProactiveSettingsStore;
@@ -173,7 +178,7 @@ export function createMemoryProactiveStore(
   const materials = new Map<string, string>();
   const runs: (RunSummary & { generation: number; leaseUntil: number })[] = [];
   const sources = new Map<SourceId, SourceStatus>();
-  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind }[] = [];
+  const spend: { month: string; estimatedDkk: number; runId: string; kind: ProactiveSpendKind; createdAt: Date }[] = [];
   // Mirrors the SQL row mapper: a stored allowance above the contract maximum is read as the maximum.
   const clamped = (): ProactiveSettings => ({
     ...settings, sources: { ...settings.sources }, categories: { ...settings.categories },
@@ -449,12 +454,23 @@ export function createMemoryProactiveStore(
     spend: {
       async record(input) {
         if (spend.some((entry) => entry.runId === input.runId)) return;
-        spend.push({ month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn' });
+        spend.push({
+          month: input.month, estimatedDkk: input.estimatedDkk, runId: input.runId, kind: input.kind ?? 'turn',
+          createdAt: new Date(input.createdAt),
+        });
       },
       async monthTotal(month) { return spend.filter((entry) => entry.month === month).reduce((total, entry) => total + entry.estimatedDkk, 0); },
       async monthTotalOfKind(month, kind) {
         return spend.filter((entry) => entry.month === month && entry.kind === kind)
           .reduce((total, entry) => total + entry.estimatedDkk, 0);
+      },
+      async dayTotals(month, dayStart) {
+        const inMonth = spend.filter((entry) => entry.month === month);
+        const sum = (entries: typeof spend) => entries.reduce((total, entry) => total + entry.estimatedDkk, 0);
+        return {
+          beforeDay: sum(inMonth.filter((entry) => entry.createdAt < dayStart)),
+          day: sum(inMonth.filter((entry) => entry.createdAt >= dayStart && entry.kind !== 'rehearsal')),
+        };
       },
     },
     priorities: createMemoryPriorityPolicyStore(),

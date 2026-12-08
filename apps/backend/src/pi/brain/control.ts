@@ -97,7 +97,7 @@ export function createBrainControl(options: {
     ]);
     const slots = currentSlots ?? {
       used: 0, allowed: settings.backgroundTurnsPerDay, remaining: settings.backgroundTurnsPerDay,
-      lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false,
+      lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false, day: null,
       queue: { pending: 0, leased: 0, retrying: 0 },
     };
     return {

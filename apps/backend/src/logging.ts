@@ -6,7 +6,7 @@ import { systemSmokeCheckIds } from '@jarvis/contracts';
 import { safeSmokeReason } from './system-status.js';
 import { sanitizeManagedProviderCause } from './managed-provider-cause.js';
 import { voiceStages, voiceTimeoutStages, voiceEventTypes } from './voice/diagnostics.js';
-import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons } from './pi/brain/outcomes.js';
+import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons, wakeRefusals } from './pi/brain/outcomes.js';
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
@@ -242,6 +242,7 @@ const piClientToolOutcomes = new Set(['answered_default', 'answered_task_client_
 /** The brain's own words for what a pass decided and why a sweep or wake ended: the only vocabularies `pi.brain_tick` and `pi.brain` may carry. */
 const piBrainTickOutcomes = new Set<string>(brainTickOutcomes);
 const piBrainReasons = new Set<string>(brainLogReasons);
+const piWakeRefusals = new Set<string>(Object.values(wakeRefusals));
 const piBrainNotificationStates = new Set(['queued', 'disabled', 'existing']);
 const piOutreachRefusalCodes = new Set<string>(outreachRefusalCodes);
 /** Where a proactive scheduler or manual check failed: the only vocabulary `proactive.failed` may carry as a stage. */
@@ -684,6 +685,8 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (count(input.wakesToday, 10_000)) fields.wakesToday = input.wakesToday;
       if (count(input.nextDueInSec, 7 * 86_400)) fields.nextDueInSec = input.nextDueInSec;
       if (amount(input.spendMonthDkk, 1_000_000)) fields.spendMonthDkk = input.spendMonthDkk;
+      for (const key of ['spendTodayDkk', 'allowanceTodayDkk']) if (amount(input[key], 1_000_000)) fields[key] = input[key];
+      if (typeof input.refusedBy === 'string' && piWakeRefusals.has(input.refusedBy)) fields.refusedBy = input.refusedBy;
     } else if (input.msg === 'pi.reflection') {
       if (['completed', 'held', 'failed'].includes(String(input.outcome))) fields.outcome = input.outcome;
       if (input.outcome === 'failed' && reflectionFailureReasons.has(String(input.reason))) fields.reason = input.reason;
