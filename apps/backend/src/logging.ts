@@ -143,7 +143,7 @@ const events = new Set([
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
   'proactive.events', 'proactive.events_disabled', 'proactive.event_model_failed', 'proactive.event_producer',
-  'proactive.event_source',
+  'proactive.event_source', 'proactive.repository_events_closed',
   'phone.call_callback_processed', 'phone.incoming_call_rejected', 'phone.session_started',
 ]);
 
