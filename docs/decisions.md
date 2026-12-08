@@ -18,6 +18,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Raise the daily PI turn ceiling to 40
+
+The owner wants PI's daily turn setting at 40 (#2247). The ceiling of the combined event and scheduled turns per Copenhagen day moves from 30 to 40 in the database constraint (migration 0132), `backgroundTurnAllowance.maximum` and the iPhone validator. The default stays 12, saved values are untouched, and the monthly cap of 100 DKK remains the cost guard. Pacing and the owner reserve (one sixth of the setting, at least 1) are computed from the setting and needed no change. An iPhone build from before this change treats a stored allowance above 30 as an invalid settings response and cannot open the Proactive settings; the Windows desktop app does not validate the number.
+
 ### 2026-12-08 · Stop running web tests and stop pinning visual numbers
 
 The web client was the first prototype, is not maintained and is likely to be deprecated, so its tests no longer run: the web CI job lints and builds `@jarvis/web` and tests only `@jarvis/contracts`, and the root `npm test` script covers contracts, backend and vault mirror. The web source, its test files and its build and lint checks stay as they were, and `npm test --workspace @jarvis/web` still works by hand. The CI aggregate does not depend on the web test step, so `CI result` is unchanged. On iPhone, tests whose only assertion is a layout or animation number (spacing, sizes, durations, easing, orb and network motion, link opacity and pill placement) were deleted from JarvisCore; Dan checks the look himself. Tests of behaviour, data, state, parsing, networking, persistence and safety stay, including reduce-motion and low-power handling. [#2242](https://github.com/DanAakesen/jarvis/issues/2242), from the test audit on [#2233](https://github.com/DanAakesen/jarvis/issues/2233).

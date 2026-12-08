@@ -332,7 +332,7 @@ public enum JarvisProactiveLimits {
     public static let preferenceLength = 300
     public static let feedCount = 10
     public static let feedLength = 300
-    public static let backgroundTurnsRange = 1...30
+    public static let backgroundTurnsRange = 1...40
 }
 
 /// Only the fields that changed. Fields left `nil` are not sent, so the backend keeps its values.

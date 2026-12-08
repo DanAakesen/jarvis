@@ -923,7 +923,7 @@ export interface BackgroundJobEvent {
   type: 'job';
   job: BackgroundJob;
 }
-export const backgroundTurnAllowance: Readonly<{ minimum: 1; maximum: 30; defaultValue: 12 }>;
+export const backgroundTurnAllowance: Readonly<{ minimum: 1; maximum: 40; defaultValue: 12 }>;
 export const backgroundJobKinds: readonly BackgroundJobKind[];
 export const backgroundJobStatuses: readonly BackgroundJobStatus[];
 export function isBackgroundJob(value: unknown): value is BackgroundJob;
