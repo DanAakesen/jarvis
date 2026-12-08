@@ -37,6 +37,21 @@ The command writes only aggregate counts and hashes to stdout in production. It 
 
 After activation, recover with a SQL-aware backend revision. An older version can write new records into the retired Vault folders, and the original files lack later SQL updates. If import verification detects a changed source, retain both copies and reconcile those records before cleanup.
 
+### PI rehearsal
+
+A rehearsal replays recorded proactive events through the real PI chain without sending anything. Run it inside the production backend container (`az containerapp exec`, from `/app`), never against a local copy of owner data:
+
+```sh
+node apps/backend/dist/pi/brain/rehearsal-cli.js --since 2026-12-08T06:00:00Z --until 2026-12-08T12:00:00Z
+node apps/backend/dist/pi/brain/rehearsal-cli.js --ids <event-id>,<event-id> --show-wake
+```
+
+- `--limit` (default 50, at most 500) caps the events loaded, oldest first. `--at` sets the time the rehearsal runs at; by default it is one second after the last loaded event arrived. For a past window add `--free-turn`: the day's turn count and spacing are read from production now, so without it a later real wake shows as `spaced` or `daily_cap`. `--show-wake` prints the full message the wake would have been given.
+- What runs for real: loading the events (processed or not, read-only), the priority screen with the real scoring model, the plan (closed below the floor, folded, ordered), the claim order and admission rules, and the gates of a wake (switch, pause, spacing, daily turns, pacing, monthly cap), all over in-memory copies. It prints per stage what happened, each event's production outcome next to its rehearsal outcome, any message the tick itself would have sent (Chat text and push title and body; today only the budget notice) and the cost.
+- What does not run: the PI wake, and with it the tools, the `message_dan` evidence check and the text of any outreach. The hosted agent reaches its tools only through the live backend's MCP door, which answers only turns the serving process opened, so a separate process cannot give it stubbed tools. Watches, the evening reflection and scheduled sweeps are not rehearsed either.
+- It changes nothing: no claim, settle, close, fold or rescore in the live queue, no turn reserved, no Chat message, push, receipt or situation row, and no log line. The only write is the scoring spend, stored as `proactive_spend.kind = 'rehearsal'`; it counts toward the monthly cap, and the command refuses to start when the worst case of its scoring would pass the cap. The cost is printed at the end.
+- The output holds event summaries and message text. Read it in the terminal; do not paste it into an issue, a pull request or a log.
+
 ### Offline checks
 
 Run from the repository root unless noted. These checks are declared in scripts or CI; no production authentication is needed.

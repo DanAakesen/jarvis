@@ -1,0 +1,266 @@
+import type { RecordedEvent } from '../../database/proactive-event-store.js';
+import { createMemoryEventQueueStore, type EventQueueStore } from '../../proactive/events/event-queue.js';
+import { createPriorityService, type ScreenResult } from '../../proactive/events/priority/service.js';
+import type { PriorityScorer } from '../../proactive/events/priority/types.js';
+import type { ProactiveStore } from '../../proactive/store.js';
+import { monthKey } from '../../proactive/time.js';
+import { safeProactiveNotificationBody, safeProactiveNotificationTitle } from '../../push/reply-notifications.js';
+import type { PiBackgroundSlotService } from '../activation-slots.js';
+import type { PiBrainRunResult, PiGateway } from '../gateway.js';
+import type { PiStore } from '../store.js';
+import type { BrainComms, BrainCommsSend } from './comms.js';
+import type { DecisionLog, DecisionRecord } from './decision-log.js';
+import { createBrain, type BrainTick } from './runner.js';
+
+/**
+ * A PI rehearsal: recorded events are copied into an in-memory queue and the real brain tick runs over the copies, with the real
+ * screening service and scoring model, the real planner, claim order and admission rules, and the real gates of a wake (switch,
+ * pause, spacing, daily turns, pacing, monthly cap). Production state is only read. Nothing is claimed, settled, closed, folded or
+ * rescored in the live queue, no turn is reserved, no message is stored or pushed, and nothing is logged with content.
+ *
+ * The wake itself is not run. The hosted PI agent reaches its tools through the live backend's MCP door, which only answers a turn
+ * that the serving process opened; a separate process cannot give the agent stubbed tools. A rehearsal therefore stops at the wake
+ * and reports exactly what the wake would have been given. Scoring calls are real and stored as spend of kind `rehearsal`.
+ */
+
+type LogFields = Record<string, string | number | boolean>;
+
+export interface RehearsalOptions {
+  readonly recorded: readonly RecordedEvent[];
+  /** The time the rehearsal runs at: queue order, decay, staleness and the day's turn count are judged against it. */
+  readonly at: Date;
+  readonly owner: string;
+  readonly timeZone: string;
+  /** Production stores, used for reads; the only write is spend of kind `rehearsal`. */
+  readonly proactive: Pick<ProactiveStore, 'settings' | 'items' | 'spend' | 'runs' | 'priorities'>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'>;
+  /** The production turn count, spacing and recovery figures (read-only). */
+  readonly slotStatus: PiBackgroundSlotService['status'];
+  /** How earlier events of each class ended in production (read-only). */
+  readonly outcomeStats: EventQueueStore['outcomeStats'];
+  readonly scorer: PriorityScorer;
+  /** Pretend a turn is free now (no spacing, daily cap or pacing), to see what the wake would get. */
+  readonly freeTurn?: boolean;
+  /** The wall clock the spend is dated by. */
+  readonly wallClock?: () => Date;
+}
+
+export interface RehearsedEvent {
+  readonly id: string;
+  readonly source: string;
+  readonly kind: string;
+  readonly summary: string;
+  readonly receivedAt: Date;
+  readonly production: string;
+  readonly score: string;
+  readonly rehearsal: string;
+}
+
+export interface WouldBeMessage {
+  readonly chat: string;
+  readonly pushTitle: string | null;
+  readonly pushBody: string | null;
+}
+
+export interface RehearsalReport {
+  readonly at: Date;
+  readonly loaded: number;
+  readonly processedInProduction: number;
+  readonly copied: number;
+  readonly screening: ScreenResult | undefined;
+  readonly tick: BrainTick['outcome'];
+  readonly claimed: number;
+  readonly wake: {
+    readonly activationType: string;
+    readonly activationSource: string;
+    readonly events: number;
+    readonly body: string;
+  } | undefined;
+  readonly events: readonly RehearsedEvent[];
+  readonly messages: readonly WouldBeMessage[];
+  /** Counts and codes the brain and the screening logged; never content. */
+  readonly notes: readonly string[];
+  readonly costDkk: number;
+}
+
+const notRun = (runId: string): PiBrainRunResult => ({
+  ok: true, text: '', usage: { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk: 0, estimated: false, outcome: 'ok',
+  firstTextMs: null, totalMs: 0, toolResults: [], run: { runId, sent: [], actions: [], wrote: [], looked: [] },
+});
+
+const describeNote = (message: string, data: LogFields) =>
+  `${message} ${Object.entries(data).map(([key, value]) => `${key}=${String(value)}`).join(' ')}`;
+
+export async function rehearse(options: RehearsalOptions): Promise<RehearsalReport> {
+  const now = () => options.at;
+  const wallClock = options.wallClock ?? (() => new Date());
+  const memory = createMemoryEventQueueStore();
+  // History comes from production so scoring sees the same track record; everything else stays in memory.
+  const queue: EventQueueStore = { ...memory, outcomeStats: options.outcomeStats };
+  const original = new Map<string, string>();
+  const repeats: RecordedEvent[] = [];
+  for (const entry of options.recorded) {
+    const { event } = entry;
+    const { id, inserted } = await memory.enqueue({
+      source: event.source, kind: event.kind, dedupeKey: event.dedupeKey, summary: event.summary, detail: event.detail,
+      occurredAt: event.occurredAt,
+      ...(event.identity ? { identity: event.identity } : {}),
+      ...(event.notBeforeAt ? { notBeforeAt: event.notBeforeAt } : {}),
+      ...(event.signals ? { signals: event.signals } : {}),
+    }, event.receivedAt);
+    if (inserted) original.set(id, event.id);
+    else repeats.push(entry);
+  }
+
+  const notes: string[] = [];
+  const note = (message: string) => (data: LogFields) => { notes.push(describeNote(message, data)); };
+  let costDkk = 0;
+  const spend: RehearsalOptions['proactive']['spend'] = {
+    monthTotal: (month) => options.proactive.spend.monthTotal(month),
+    monthTotalOfKind: (month, kind) => options.proactive.spend.monthTotalOfKind(month, kind),
+    async record(entry) {
+      // Only what reached a model is stored, always as rehearsal spend in the current month.
+      if (entry.estimatedDkk <= 0 && entry.inputTokens + entry.outputTokens === 0) return;
+      const at = wallClock();
+      await options.proactive.spend.record({ ...entry, kind: 'rehearsal', month: monthKey(at), createdAt: at });
+      costDkk += entry.estimatedDkk;
+    },
+  };
+  const proactive = { ...options.proactive, spend };
+
+  let screening: ScreenResult | undefined;
+  const service = createPriorityService({
+    queue, policies: options.proactive.priorities, scorer: options.scorer, spend,
+    log: (level, fields) => note(`pi.priority.${level}`)(fields),
+  });
+  const slotStatus: PiBackgroundSlotService['status'] = async () => {
+    const status = await options.slotStatus();
+    return options.freeTurn ? {
+      ...status, used: 0, remaining: status.allowed, lastAt: null, lastActivationType: null, lastSatisfiedSlot: null, nextAllowedAt: null,
+    } : status;
+  };
+  let wake: Omit<NonNullable<RehearsalReport['wake']>, 'events'> | undefined;
+  const gateway: Pick<PiGateway, 'runBrain'> = {
+    async runBrain(input) {
+      // The message names the copies; it is printed with the recorded ids, as production would have sent it.
+      const body = [...original].reduce((text, [copy, id]) => text.replaceAll(copy, id), input.body);
+      wake = { activationType: input.activationType ?? 'event', activationSource: input.activationSource ?? 'event', body };
+      return notRun(input.runId);
+    },
+  };
+  const messages: BrainCommsSend[] = [];
+  const comms = {
+    async send(message: BrainCommsSend) {
+      messages.push(message);
+      return { messageId: 'rehearsal', sessionId: 'rehearsal', delivery: 'disabled' as const };
+    },
+  } satisfies BrainComms;
+  const decisions: DecisionRecord[] = [];
+  const decisionLog: DecisionLog = { async write(record) { decisions.push(record); } };
+
+  const brain = createBrain({
+    queue, gateway, proactive, piStore: options.piStore, comms, decisionLog,
+    owner: options.owner, timeZone: options.timeZone, now,
+    slots: {
+      status: slotStatus,
+      async reconcile() { /* No turn was reserved. */ },
+      async reserve() { return { allowed: true, status: await slotStatus(), reservedAt: now() }; },
+    },
+    priority: { async screen(input) { screening = await service.screen(input); return screening; } },
+    logger: { info: (data, message) => note(message)(data), warn: (data, message) => note(message)(data) },
+  });
+  brain.wake();
+  const tick = await brain.tick(AbortSignal.timeout(5 * 60_000));
+
+  const woken = new Map((decisions[0]?.events ?? []).map(({ id }, index) => [id, index + 1]));
+  const recordedById = new Map(options.recorded.map((entry) => [entry.event.id, entry]));
+  const production = (entry: RecordedEvent | undefined) => entry?.processedAt ? entry.outcome ?? 'processed' : 'pending';
+  const copies = (await memory.explain({ limit: Number.MAX_SAFE_INTEGER })).reverse().map((row): RehearsedEvent => {
+    const id = original.get(row.id) ?? row.id;
+    const recorded = recordedById.get(id);
+    const position = woken.get(row.id);
+    const lead = row.collapsedInto ? original.get(row.collapsedInto) ?? row.collapsedInto : undefined;
+    return {
+      id, source: row.source, kind: row.kind, summary: recorded?.event.summary ?? '', receivedAt: row.receivedAt,
+      production: production(recorded),
+      score: row.priority ? `${row.priority.score} ${row.priority.method} ${row.priority.reasons.join(',')}` : 'unscored',
+      rehearsal: position !== undefined ? `in the wake (#${position})`
+        : lead ? `folded into ${lead}`
+          : row.processedAt ? row.outcome ?? 'settled'
+            : 'still waiting',
+    };
+  });
+  const events = [...copies, ...repeats.map(({ event }): RehearsedEvent => ({
+    id: event.id, source: event.source, kind: event.kind, summary: event.summary, receivedAt: event.receivedAt,
+    production: production(recordedById.get(event.id)), score: 'unscored',
+    rehearsal: 'not copied: the same identity and content as an earlier event in this rehearsal',
+  }))].sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime());
+  return {
+    at: options.at, loaded: options.recorded.length,
+    processedInProduction: options.recorded.filter(({ processedAt }) => processedAt !== null).length,
+    copied: original.size, screening, tick: tick.outcome, claimed: tick.claimed, events, notes,
+    wake: wake ? { ...wake, events: decisions[0]?.events.length ?? 0 } : undefined,
+    messages: messages.map((message) => ({
+      chat: message.text,
+      pushTitle: message.delivery?.push === false ? null : safeProactiveNotificationTitle(message.notificationTitle) ?? null,
+      pushBody: message.delivery?.push === false ? null : safeProactiveNotificationBody(message.notificationBody) ?? message.text,
+    })),
+    costDkk,
+  };
+}
+
+const oneLine = (text: string, max: number) => {
+  const flat = Array.from(text.replace(/\s+/gu, ' ').trim());
+  return flat.length > max ? `${flat.slice(0, max - 1).join('')}…` : flat.join('');
+};
+
+/** Plain text for stdout. Event summaries and the would-be messages are personal; they go nowhere else. */
+export function formatRehearsal(report: RehearsalReport, options: { readonly showWake?: boolean } = {}): string {
+  const lines: string[] = [];
+  const add = (line = '') => lines.push(line);
+  const screen = report.screening;
+  add(`PI rehearsal at ${report.at.toISOString()}. Nothing was sent and the live queue was not touched.`);
+  add(`Loaded ${report.loaded} recorded events (${report.processedInProduction} already processed in production); ${report.copied} copied into an in-memory queue.`);
+  add();
+  add('1. Screening and scoring');
+  add(screen
+    ? `   Policy version ${screen.policyVersion}: ${screen.scoredByModel} scored by the model, ${screen.scoredByFallback} by the fallback, ${screen.deferred} left for a later screening.`
+    : '   Not reached: the tick stopped before the queue was screened.');
+  add('2. Plan');
+  add(screen
+    ? `   ${screen.closed} closed below the floor, ${screen.collapsed} folded into a burst lead, ${screen.held} closures held back, ${screen.ordered.length} ordered for the wake.`
+    : '   Not reached.');
+  add('3. Claim, admission and the gates of a wake');
+  add(`   Tick outcome: ${report.tick}${report.tick === 'done' ? ' (the tick reached the wake)' : ''}; ${report.claimed} claimed.`);
+  add('4. PI wake');
+  if (report.wake) {
+    add(`   Not run. The hosted agent reaches its tools only through the live backend's MCP door, so a separate process cannot stub them.`);
+    add(`   It would have woken as ${report.wake.activationType}/${report.wake.activationSource} with ${report.wake.events} events and a ${report.wake.body.length}-character message${options.showWake ? ':' : ' (--show-wake prints it).'}`);
+    if (options.showWake) add(report.wake.body.split('\n').map((line) => `   | ${line}`).join('\n'));
+  } else {
+    add('   No wake: see the tick outcome.');
+  }
+  add('5. Outreach, evidence check and notification text');
+  add('   Not rehearsed: they happen inside the wake, through message_dan.');
+  add();
+  if (report.messages.length === 0) add('Would-be messages: none.');
+  for (const [index, message] of report.messages.entries()) {
+    add(`Would-be message ${index + 1}:`);
+    add(`   Chat: ${message.chat}`);
+    add(message.pushTitle === null && message.pushBody === null
+      ? '   Push: none'
+      : `   Push: ${message.pushTitle ?? '(default title)'} / ${message.pushBody ?? ''}`);
+  }
+  add(`Cost: ${report.costDkk.toFixed(4)} DKK, stored as spend of kind rehearsal.`);
+  add();
+  add('Events (oldest first): id | source:kind | production outcome | rehearsal score | rehearsal outcome | summary');
+  for (const event of report.events) {
+    add(`  ${event.id} | ${event.source}:${event.kind} | ${event.production} | ${event.score} | ${event.rehearsal} | ${oneLine(event.summary, 80)}`);
+  }
+  if (report.notes.length) {
+    add();
+    add('Brain and screening notes:');
+    for (const line of report.notes) add(`  ${line}`);
+  }
+  return `${lines.join('\n')}\n`;
+}

@@ -118,9 +118,9 @@ export interface ProactiveSourceStatusStore {
   list(): Promise<SourceStatus[]>;
   upsert(status: SourceStatus): Promise<void>;
 }
-export type ProactiveSpendKind = 'turn' | 'scoring';
+export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal';
 export interface ProactiveSpendStore {
-  /** A call without a kind is a model turn. Scoring spend is stored with its own kind but counts toward the same monthly cap. */
+  /** A call without a kind is a model turn. Scoring and rehearsal spend are stored with their own kind but count toward the same monthly cap. */
   record(input: {
     runId: string; month: string; inputTokens: number; outputTokens: number; estimatedDkk: number; createdAt: Date;
     kind?: ProactiveSpendKind;
