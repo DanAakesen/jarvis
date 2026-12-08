@@ -264,6 +264,81 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(await quiet.queue.lastOutreach()).toEqual({ at: quiet.now(), outcome: 'quiet' });
   });
 
+  it('stores which refusal held an outreach beside its reason, for events, digests and scheduled runs', async () => {
+    const refusedWith = (reason: 'missing_evidence' | 'source_policy', code: 'no_match' | 'policy_off'): Parameters<typeof scriptedGateway>[0] =>
+      async ({ run }) => {
+        run.outreachHeld = reason;
+        run.holdCode = code;
+        run.refusalCodes = [code];
+        return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+      };
+    const stored = (queue: ReturnType<typeof setup>['queue']) => vi.spyOn(queue, 'settle');
+    const outcomes = (spy: ReturnType<typeof stored>) => spy.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
+
+    const held = setup({ decide: refusedWith('missing_evidence', 'no_match') });
+    const heldSettles = stored(held.queue);
+    await held.enqueue(event(100));
+    expect((await held.tick()).outcome).toBe('done');
+    expect(outcomes(heldSettles)).toEqual(['background_outreach:held:missing_evidence:no_match']);
+    expect(held.log()).toContain('Delivery held: missing_evidence (no_match).');
+    expect(held.log()).toContain('Delivery refusals in order: no_match.');
+    // Readers that predate the code see the same decision.
+    expect(await held.queue.lastOutreach()).toEqual({
+      at: held.now(), outcome: 'held', reason: 'The source evidence could not be verified.',
+    });
+
+    const digest = setup({ start: '2026-11-16T08:30:00Z', decide: refusedWith('missing_evidence', 'no_match') });
+    const digestSettles = stored(digest.queue);
+    await digest.enqueue(digestChange(event(43, 'github', digest.now().toISOString()), digest.now()));
+    digest.clock.t = nextDigestAt(digest.now());
+    expect((await digest.tick()).outcome).toBe('done');
+    expect(outcomes(digestSettles)).toEqual(['digest outreach held:missing_evidence:no_match']);
+    expect(await digest.queue.lastDigest()).toEqual({
+      at: digest.now(), outcome: 'digest outreach held', reason: 'The source evidence could not be verified.',
+    });
+
+    const scheduled = setup({ start: '2026-11-16T17:00:00Z', decide: refusedWith('source_policy', 'policy_off') });
+    await scheduled.ready;
+    const evening = await scheduled.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: scheduled.now() });
+    await scheduled.brain.runScheduled(evening!, signal());
+    expect(await scheduled.proactive.runs.latest()).toMatchObject({ status: 'done', reason: 'background_outreach:held:source_policy:policy_off' });
+    expect(await scheduled.brain.lastOutreach()).toEqual({
+      at: scheduled.now(), outcome: 'held', reason: 'The source, category or scope is turned off.',
+    });
+  });
+
+  it('does not hold an outreach when the last message_dan call of the wake succeeded after a refusal', async () => {
+    const t = setup({ decide: async ({ run }) => {
+      run.outreachHeld = 'missing_evidence';
+      run.holdCode = 'no_match';
+      return { text: 'Retried.', tools: [{ tool: 'message_dan', outcome: 'refused' }, { tool: 'message_dan', outcome: 'ok' }] };
+    } });
+    await t.enqueue(event(104));
+    expect((await t.tick()).outcome).toBe('done');
+    expect(await t.queue.lastOutreach()).toEqual({ at: t.now(), outcome: 'quiet' });
+  });
+
+  it('records a refusal code for a held wake and not for a delivered one in the run log', async () => {
+    const logs = captureLogs();
+    const t = setup({ logger: logs.logger, decide: async ({ run }) => {
+      run.outreachHeld = 'missing_evidence';
+      run.holdCode = 'no_match';
+      return { text: 'Reviewed.', tools: [{ tool: 'message_dan', outcome: 'refused' }] };
+    } });
+    await t.enqueue(event(105));
+    await t.tick();
+    expect(logs.named('pi.brain').at(-1)!.data).toMatchObject({ reason: 'done', sent: 0, holdCode: 'no_match' });
+
+    const delivered = captureLogs();
+    const sent = setup({ logger: delivered.logger, decide: async ({ run }) => {
+      await sent.comms.send({ text: 'Dan, one thing needs a look.' }, run, signal());
+      return { text: 'Sent.', tools: [{ tool: 'message_dan', outcome: 'ok' }] };
+    } });
+    await sent.enqueue(event(106));
+    await sent.tick();
+    expect(delivered.named('pi.brain').at(-1)!.data).not.toHaveProperty('holdCode');
+  });
+
   it('records scheduled outreach outcomes without treating a delivered 07:00 final as held', async () => {
     const held = setup({ start: '2026-11-16T17:00:00Z', decide: async ({ run }) => {
       run.outreachHeld = 'source_policy';

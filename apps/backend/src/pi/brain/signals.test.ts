@@ -344,3 +344,108 @@ describe('a failed reminder follows the Todos switch', () => {
     expect(await t.queue.enqueue(failedReminder, NOW)).toMatchObject({ inserted: true });
   });
 });
+
+describe('a mail wake that cites its own mail, as the Gmail poll queues it', () => {
+  const messageId = 'm-9001';
+  // The shape `google-changes.ts` enqueues: no identity, and the record's own `ref` in the detail.
+  const mailEvent = (kind: 'message.new' | 'message.read'): ProactiveEventInput => ({
+    source: 'mail', kind, dedupeKey: `gmail:${kind}-${messageId}`, material: `${kind}-${messageId}`,
+    summary: `Inbox ${kind.slice(8)}: Booking confirmed — Front Desk <desk@example.test>`,
+    detail: { messageId, threadId: 'thread-9001', ref: `gmail-message:${messageId}`, ...(kind === 'message.read' ? { unread: false } : {}) },
+    occurredAt: NOW,
+  });
+  const message = {
+    text: 'Your booking was confirmed by the front desk.', category: 'status', suggestionScope: 'personal', evidenceSources: ['mail'],
+  };
+  type Tell = (arguments_: Record<string, unknown>) => Promise<{ outcome: string; result: Record<string, unknown> }>;
+
+  /** One batch with the new mail and its read event, as the incident had; `decide` is the model's turn. */
+  async function wakeAbout(decide: (wake: ScriptedWake, tell: Tell, mail: ReturnType<typeof printedEvent>) => Promise<void>) {
+    const answers: Array<{ outcome: string; result: Record<string, unknown> }> = [];
+    const runs: Array<{ held?: string; code?: string; codes?: string[] }> = [];
+    const t = setup(async (wake, tell) => {
+      const track: Tell = async arguments_ => {
+        const answer = await tell({ ...message, ...arguments_ });
+        answers.push(answer);
+        runs.push({ held: wake.run.outreachHeld, code: wake.run.holdCode, codes: [...(wake.run.refusalCodes ?? [])] });
+        return answer;
+      };
+      await decide(wake, track, printedEvent(wake.body, 'message.new'));
+    });
+    const settled = vi.spyOn(t.queue, 'settle');
+    await t.offer(mailEvent('message.new'));
+    await t.offer(mailEvent('message.read'));
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+    const stored = settled.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
+    return { t, answers, runs, stored };
+  }
+  const refusalText = (answer: { result: Record<string, unknown> } | undefined) => String(answer?.result.refused);
+
+  it('accepts a citation of the waking mail by the ref its wake line prints, and stores the batch as sent', async () => {
+    const { t, answers, runs, stored } = await wakeAbout(async (_wake, tell, mail) => {
+      await tell({ evidence: [{
+        source: 'mail', ref: `gmail-message:${messageId}`, identity: null, label: mail.summary,
+        observedAt: mail.observed, verifiedAt: mail.verified,
+      }] });
+    });
+    expect(answers, JSON.stringify(answers)).toMatchObject([{ outcome: 'ok' }]);
+    expect(runs[0]).toEqual({ held: undefined, code: undefined, codes: [] });
+    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:sent']);
+    expect(t.pushes).toHaveLength(1);
+    // The alias only found the event; what is stored is the server's own tuple.
+    const [receipt] = [...t.conversations.proactiveReceipts.values()];
+    expect(receipt?.evidence).toHaveLength(1);
+    expect(receipt?.evidence[0]).toMatchObject({ source: 'mail', origin: 'event' });
+    expect(receipt?.evidence[0]?.ref).not.toBe(`gmail-message:${messageId}`);
+    expect(JSON.stringify(receipt?.evidence)).not.toContain('names');
+  });
+
+  it('still refuses an invented ref for that mail, says what to change, and a retry in the same turn clears the hold', async () => {
+    const { t, answers, runs, stored } = await wakeAbout(async (_wake, tell, mail) => {
+      const tuple = { source: 'mail', identity: null, label: mail.summary, observedAt: mail.observed, verifiedAt: mail.verified };
+      await tell({ evidence: [{ ...tuple, ref: 'gmail-message:invented' }] });
+      await tell({ eventIds: [mail.id] });
+    });
+    expect(answers.map(answer => answer.outcome)).toEqual(['refused', 'ok']);
+    expect(refusalText(answers[0])).toContain('does not match');
+    expect(refusalText(answers[0])).toContain('ref or identity differ');
+    expect(runs).toEqual([
+      { held: 'missing_evidence', code: 'no_match', codes: ['no_match'] },
+      { held: undefined, code: undefined, codes: ['no_match'] },
+    ]);
+    expect(stored).toEqual(['background_outreach:sent', 'background_outreach:sent']);
+    expect(t.pushes).toHaveLength(1);
+  });
+
+  it('stores which refusal held the mail when the model does not retry', async () => {
+    const { t, answers, stored } = await wakeAbout(async (_wake, tell, mail) => {
+      // The ref is the record's own, but the instants are not the ones the wake printed.
+      await tell({ evidence: [{
+        source: 'mail', ref: `gmail-message:${messageId}`, identity: null, label: mail.summary,
+        observedAt: mail.observed, verifiedAt: new Date(Date.parse(mail.verified) + 60_000).toISOString(),
+      }] });
+    });
+    expect(answers.map(answer => answer.outcome)).toEqual(['refused']);
+    expect(refusalText(answers[0])).toContain('observedAt or verifiedAt differ');
+    expect(stored).toEqual(Array(2).fill('background_outreach:held:missing_evidence:no_match'));
+    expect(t.pushes).toHaveLength(0);
+  });
+
+  it.each([
+    ['an event ID outside the wake', () => ({ eventIds: ['00000000-0000-4000-8000-00000000dead'] }), 'missing_evidence', 'event_unknown', 'Offered event IDs'],
+    ['a declared source nothing cites', (mail: { id: string }) => ({ eventIds: [mail.id], evidenceSources: ['mail', 'calendar'] }), 'missing_evidence', 'sources_mismatch', 'calendar'],
+    ['no evidence at all', () => ({}), 'missing_evidence', 'no_evidence', 'eventIds'],
+    ['a message with a credential in its text', (mail: { id: string }) => ({ eventIds: [mail.id], text: 'The portal password is hunter2, please log in.' }), 'invalid_message', 'text_invalid', 'credentials'],
+  ] as const)('names the refusal for %s and lets the model correct it', async (_name, wrong, held, code, advice) => {
+    const { answers, runs, stored } = await wakeAbout(async (_wake, tell, mail) => {
+      await tell(wrong(mail));
+      await tell({ eventIds: [mail.id] });
+    });
+    expect(answers.map(answer => answer.outcome)).toEqual(['refused', 'ok']);
+    expect(refusalText(answers[0])).toContain(advice);
+    expect(refusalText(answers[0])).toContain('Nothing was sent');
+    expect(runs[0]).toMatchObject({ held, code });
+    expect(runs[1]).toMatchObject({ held: undefined, code: undefined });
+    expect(stored.every(outcome => outcome === 'background_outreach:sent')).toBe(true);
+  });
+});

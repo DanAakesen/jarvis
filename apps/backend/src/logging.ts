@@ -10,6 +10,7 @@ import { brainLogReasons, brainTickOutcomes, reflectionFailureReasons } from './
 import { safeRateLimitMessages } from './pi/rate-limit.js';
 import { allTurnKinds } from './pi/store.js';
 import { tiboStreamStates } from './proactive/tibo-reset-stream.js';
+import { outreachRefusalCodes } from './proactive/events/event-queue.js';
 
 // This is the external export boundary, replaced by an offline sink in tests.
 export interface TelemetrySink {
@@ -161,7 +162,7 @@ export function safeHistoricalLogFields(input: Record<string, unknown>): Record<
     'sessionStartType', 'part', 'provider', 'intent', 'confidence', 'command', 'action',
     'errorCode', 'errorType', 'param', 'state', 'rung', 'toolBudgetRung', 'probe', 'folder', 'fallbackReason',
     'event', 'code', 'server', 'tool', 'azureCatalogue', 'providerMessage',
-    'errorClass', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes',
+    'errorClass', 'trigger', 'activationType', 'activationSource', 'activationId', 'classes', 'holdCode', 'refusalCodes',
   ]);
   return Object.fromEntries(Object.entries(safeFields(input)).filter(([key, value]) =>
     typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) ||
@@ -241,6 +242,7 @@ const piClientToolOutcomes = new Set(['answered_default', 'answered_task_client_
 /** The brain's own words for what a pass decided and why a sweep or wake ended: the only vocabularies `pi.brain_tick` and `pi.brain` may carry. */
 const piBrainTickOutcomes = new Set<string>(brainTickOutcomes);
 const piBrainReasons = new Set<string>(brainLogReasons);
+const piOutreachRefusalCodes = new Set<string>(outreachRefusalCodes);
 /** Where a proactive scheduler or manual check failed: the only vocabulary `proactive.failed` may carry as a stage. */
 const proactiveFailureStages = new Set([
   'startup', 'slot', 'run', 'run_finish', 'event_tick', 'manual_run', 'manual_run_finish',
@@ -695,6 +697,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (input.trigger === 'scheduled' || input.trigger === 'catchup' || input.trigger === 'manual') fields.trigger = input.trigger;
       for (const key of ['events', 'sent', 'tools', 'pending']) if (count(input[key], 1_000_000)) fields[key] = input[key];
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
+      if (typeof input.holdCode === 'string' && piOutreachRefusalCodes.has(input.holdCode)) fields.holdCode = input.holdCode;
     } else {
       if (['ok', 'failed', 'cancelled', 'timeout'].includes(String(input.outcome))) fields.outcome = input.outcome;
       for (const key of ['firstTextMs', 'totalMs']) if (amount(input[key], 3_600_000)) fields[key] = input[key];
@@ -703,6 +706,12 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       if (count(input.stateRevision, Number.MAX_SAFE_INTEGER)) fields.stateRevision = input.stateRevision;
       if (typeof input.estimated === 'boolean') fields.estimated = input.estimated;
       if (amount(input.costDkk, 1_000)) fields.costDkk = input.costDkk;
+      if (typeof input.holdCode === 'string' && piOutreachRefusalCodes.has(input.holdCode)) fields.holdCode = input.holdCode;
+      // Every refusal of the wake in order: known codes only, so nothing a model wrote can pass.
+      if (typeof input.refusalCodes === 'string') {
+        const codes = input.refusalCodes.split(',');
+        if (codes.length <= 16 && codes.every(code => piOutreachRefusalCodes.has(code))) fields.refusalCodes = input.refusalCodes;
+      }
       if (typeof input.activationId === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu.test(input.activationId)) {
         fields.activationId = input.activationId;
       }

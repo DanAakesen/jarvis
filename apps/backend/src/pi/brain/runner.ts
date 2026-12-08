@@ -6,8 +6,8 @@ import {
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
 import { digestWindow, nextDigestAt } from '../../proactive/events/digest.js';
 import {
-  backgroundOutreachDecision, backgroundOutreachReceipt,
-  type BackgroundOutreachDecision, type EventQueueStore,
+  backgroundOutreachDecision, backgroundOutreachReceipt, digestHeldReceipt,
+  type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
 import {
@@ -224,18 +224,31 @@ export function createBrain(options: BrainOptions) {
     return [...looseEnds, ...recall, ...(watches ? ['Current interests and delivery choices for matched X watches: ' + JSON.stringify(watches)] : [])];
   }
 
+  /** The hold left by the wake's last `message_dan` call: none when it succeeded or was never called, a retry's success clears an earlier refusal. */
+  function heldOutreach(outcome: PiBrainRunResult): { reason: OutreachHoldReason; code?: OutreachRefusalCode } | undefined {
+    const last = outcome.toolResults.filter(tool => tool.tool === 'message_dan').at(-1);
+    const { outreachHeld, holdCode } = outcome.run;
+    if (last?.outcome === 'ok' || (!last && !outreachHeld)) return undefined;
+    return { reason: outreachHeld ?? 'delivery_error', ...(holdCode ? { code: holdCode } : {}) };
+  }
+
   function digestResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
     if (outcome.run.sent.length || finalMessageSent) return 'digest sent outreach';
-    const attempted = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
-    return attempted ? `digest outreach held:${outcome.run.outreachHeld ?? 'delivery_error'}` : 'digest chose silence';
+    const held = heldOutreach(outcome);
+    return held ? digestHeldReceipt(held.reason, held.code) : 'digest chose silence';
   }
 
   function outreachResult(outcome: PiBrainRunResult, finalMessageSent = false): string {
     if (outcome.run.sent.length > 0 || finalMessageSent) return backgroundOutreachReceipt('sent');
-    const failed = outcome.toolResults.some(tool => tool.tool === 'message_dan' && tool.outcome !== 'ok');
-    const holdReason = outcome.run.outreachHeld ?? (failed ? 'delivery_error' : undefined);
-    if (holdReason) return backgroundOutreachReceipt('held', holdReason);
+    const held = heldOutreach(outcome);
+    if (held) return backgroundOutreachReceipt('held', held.reason, held.code);
     return backgroundOutreachReceipt('quiet');
+  }
+
+  /** The refusal code of an outreach this wake held, for the run's log line. */
+  function holdLogFields(outcome: PiBrainRunResult, finalMessageSent = false): LogFields {
+    const held = outcome.run.sent.length > 0 || finalMessageSent ? undefined : heldOutreach(outcome);
+    return held?.code ? { holdCode: held.code } : {};
   }
 
   type ContinuationBudgetInput = Omit<Parameters<PiBackgroundSlotService['reserve']>[0],
@@ -607,6 +620,7 @@ export function createBrain(options: BrainOptions) {
     log(outcome.ok ? 'info' : 'warn', {
       reason: outcome.ok ? 'done' : failedReason, events: survivors.length, sent: outcome.run.sent.length,
       tools: outcome.toolResults.length, costDkk: Number(outcome.costDkk.toFixed(4)),
+      ...(outcome.ok ? holdLogFields(outcome) : {}),
     });
     return result(outcome.ok ? 'done' : 'failed', claimed.length, runId);
   }
@@ -802,6 +816,7 @@ export function createBrain(options: BrainOptions) {
       sent: outcome.run.sent.length,
       tools: outcome.toolResults.length,
       costDkk: Number(outcome.costDkk.toFixed(4)),
+      ...(succeeded ? holdLogFields(outcome, morningMessageSent) : {}),
     });
   }
 

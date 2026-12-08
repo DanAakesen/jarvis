@@ -5,18 +5,30 @@ import { eventSourceSwitches, isDigestChange, type QueuedEvent } from '../../pro
 
 export const MAX_WAKE_EVENTS = 30;
 
+/** Other names the wake prints for an event: the `ref` and `identity` of its detail (a mail event prints the record's own `ref`). */
+function otherNames(event: QueuedEvent, ...known: Array<string | null>): readonly string[] {
+  const names = [event.detail.ref, event.detail.identity].filter((value): value is string =>
+    typeof value === 'string' && value.length > 0 && value.length <= 240 && !known.includes(value));
+  return [...new Set(names)];
+}
+
 export function activationEvidence(events: readonly QueuedEvent[]): PiProactiveEvidence[] {
-  return events.flatMap(event => eventSourceSwitches(event).map(source => ({
-    source, ref: event.id, identity: event.identity ?? event.dedupeKey, label: event.summary,
-    observedAt: event.occurredAt.toISOString(), verifiedAt: event.receivedAt.toISOString(),
-    origin: 'event' as const, materialHash: event.materialHash ?? null,
-    ...(event.source === 'x' && event.kind === 'watch.matched' ? {
-      xDelivery: event.detail.delivery === 'push' || event.detail.delivery === 'inbox' || event.detail.delivery === 'already_notified'
-        ? event.detail.delivery : 'inbox_only' as const,
-      ...(typeof event.detail.postId === 'string' && /^[1-9]\d{0,19}$/u.test(event.detail.postId) ? { xPostId: event.detail.postId } : {}),
-      ...(Array.isArray(event.detail.watchIds) ? { xWatchIds: event.detail.watchIds.filter((id): id is string => typeof id === 'string') } : {}),
-    } : {}),
-  })));
+  return events.flatMap(event => {
+    const identity = event.identity ?? event.dedupeKey;
+    const names = otherNames(event, event.id, identity);
+    return eventSourceSwitches(event).map(source => ({
+      source, ref: event.id, identity, label: event.summary,
+      observedAt: event.occurredAt.toISOString(), verifiedAt: event.receivedAt.toISOString(),
+      origin: 'event' as const, materialHash: event.materialHash ?? null,
+      ...(names.length > 0 ? { names } : {}),
+      ...(event.source === 'x' && event.kind === 'watch.matched' ? {
+        xDelivery: event.detail.delivery === 'push' || event.detail.delivery === 'inbox' || event.detail.delivery === 'already_notified'
+          ? event.detail.delivery : 'inbox_only' as const,
+        ...(typeof event.detail.postId === 'string' && /^[1-9]\d{0,19}$/u.test(event.detail.postId) ? { xPostId: event.detail.postId } : {}),
+        ...(Array.isArray(event.detail.watchIds) ? { xWatchIds: event.detail.watchIds.filter((id): id is string => typeof id === 'string') } : {}),
+      } : {}),
+    }));
+  });
 }
 
 const morningCheckInInstructions = [
