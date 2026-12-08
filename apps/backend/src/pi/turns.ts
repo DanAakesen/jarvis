@@ -27,7 +27,7 @@ export interface PiBrainRun {
     readonly actionIds?: readonly string[];
   }[];
   /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
-  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: 'confirmed' | 'reported' }[];
+  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: 'confirmed' | 'reported'; readonly receiptPersisted?: boolean }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */

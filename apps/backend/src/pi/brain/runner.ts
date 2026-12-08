@@ -23,6 +23,7 @@ import { hasCredentialMarker } from '../../core/memory-policy.js';
 import type { PiBrainRunResult, PiGateway } from '../gateway.js';
 import type { PiProactiveEvidence, PiStore } from '../store.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, safeActionConfirmation, type BrainComms } from './comms.js';
+import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import type { BrainLogReason, BrainTickOutcome } from './outcomes.js';
 import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn } from './wake.js';
@@ -44,6 +45,38 @@ const maxPendingLogs = 24;
 /** A diagnostic read must never hold up a tick, a wake or startup. */
 const diagnosticReadMs = 5_000;
 const morningRitualInstruction = 'Morning ritual: send exactly one short, personal update during the 07:00 Copenhagen sweep each local day. Use the supplied calendar, tasks and About me to do useful preparation and share the outcome. Base every claim on the evidence available in this wake.';
+
+type ActionReceiptDetails = Pick<PiActionReceipt, 'id' | 'tool' | 'certainty' | 'confirmation'>;
+
+function actionReceiptMessage(actions: readonly ActionReceiptDetails[]): { text: string; title: string } {
+  const confirmations = actions.map(safeActionConfirmation);
+  const confirmed = actions.some(action => action.certainty === 'confirmed');
+  const reported = actions.some(action => action.certainty === 'reported');
+  const prefix = reported && confirmed
+    ? 'I made these changes on my own; a connected service also reported an unverified result:\n'
+    : reported ? 'A connected service reported this result; Jarvis has not independently verified it:\n'
+      : 'I made these changes on my own during a background check:\n';
+  const included: string[] = [];
+  const makeText = () => {
+    const omitted = confirmations.length - included.length;
+    const suffix = omitted > 0 ? `\n…and ${omitted} more result${omitted === 1 ? '' : 's'}.` : '';
+    return `${prefix}${included.map(line => `• ${line}`).join('\n')}${suffix}`;
+  };
+  for (const line of confirmations) {
+    included.push(line);
+    if (Array.from(makeText()).length > MAX_BRAIN_MESSAGE_CHARACTERS) included.pop();
+  }
+  const contextAction = actions.find(action => /travel/u.test(action.tool)) ?? actions.find(action => action.tool.startsWith('calendar_')) ?? actions[0]!;
+  const category = /travel/u.test(contextAction.tool) ? 'Travel updated'
+    : contextAction.tool.startsWith('calendar_') ? 'Calendar updated'
+      : contextAction.tool.startsWith('vault_task_') ? 'Task updated'
+        : contextAction.tool.startsWith('watch_') ? 'Follow-up watch updated'
+          : contextAction.tool.startsWith('mail_') ? 'Mail updated'
+            : contextAction.tool.startsWith('health_') ? 'Health record updated' : 'Jarvis action completed';
+  const detail = safeActionConfirmation(contextAction).replace(/[\r\n\t]+/gu, ' ').trim();
+  const titleCategory = contextAction.certainty === 'reported' ? category.replace(/ updated$/u, ' update reported') : category;
+  return { text: makeText(), title: `${titleCategory}: ${detail}`.slice(0, 120) };
+}
 
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -70,6 +103,7 @@ export interface BrainOptions {
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'>;
   readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns'>>;
   readonly comms: BrainComms;
+  readonly actionReceipts?: PiActionReceiptStore | undefined;
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext,
     recordPriority?: (evidence: PiProactiveEvidence) => void) => Promise<string[]>;
@@ -256,38 +290,50 @@ export function createBrain(options: BrainOptions) {
     return survivors;
   }
 
+  async function flushReadyActionReceipts(): Promise<void> {
+    const store = options.actionReceipts;
+    if (!store) return;
+    for (let count = 0; count < 10; count += 1) {
+      const claimToken = randomUUID();
+      let claimed;
+      try {
+        const at = now();
+        claimed = await store.claimReady(options.owner, at, claimToken, new Date(at.getTime() + LEASE_MS));
+      } catch {
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: 0, failure: 'store_unavailable' });
+        return;
+      }
+      if (!claimed) return;
+      try {
+        const { text, title } = actionReceiptMessage(claimed.actions);
+        const receipt = await options.comms.send({ text, notificationTitle: title, actionReceipt: true,
+          actionIds: claimed.actions.map(action => action.id) },
+        { runId: claimed.runId, sent: [], actions: [...claimed.actions], wrote: [], looked: [] }, AbortSignal.timeout(15_000));
+        await store.delivered(options.owner, claimed.runId, claimToken, receipt.messageId);
+        log('info', { reason: 'action_receipt_stored', actions: claimed.actions.length, notification: receipt.delivery });
+      } catch (error) {
+        await store.release(options.owner, claimed.runId, claimToken).catch(() => undefined);
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: claimed.actions.length,
+          failure: error instanceof BrainCommsRefusal ? error.reason : 'delivery_error' });
+        return;
+      }
+    }
+  }
+
   async function notifyDurableActions(outcome: PiBrainRunResult): Promise<void> {
     const covered = new Set((outcome.run.sent ?? []).flatMap(message => message.actionIds ?? []));
     const actions = (outcome.run.actions ?? []).filter(action => !covered.has(action.id));
     if (!actions.length) return;
-    const confirmations = [...new Set(actions.map(safeActionConfirmation))];
-    const confirmed = actions.some(action => action.certainty === 'confirmed');
-    const reported = actions.some(action => action.certainty === 'reported');
-    const prefix = reported && confirmed
-      ? 'I made these changes on my own; a connected service also reported an unverified result:\n'
-      : reported ? 'A connected service reported this result; Jarvis has not independently verified it:\n'
-        : 'I made these changes on my own during a background check:\n';
-    const bounded: string[] = [];
-    const makeText = () => {
-      const omitted = confirmations.length - bounded.length;
-      const suffix = omitted > 0 ? `\n…and ${omitted} more result${omitted === 1 ? '' : 's'}.` : '';
-      return `${prefix}${bounded.map(line => `• ${line}`).join('\n')}${suffix}`;
-    };
-    for (const line of confirmations) {
-      bounded.push(line);
-      if (Array.from(makeText()).length > MAX_BRAIN_MESSAGE_CHARACTERS) bounded.pop();
+    if (options.actionReceipts && actions.every(action => action.receiptPersisted === true)) {
+      try {
+        await options.actionReceipts.ready(options.owner, outcome.run.runId);
+        await flushReadyActionReceipts();
+      } catch {
+        log('warn', { reason: 'action_receipt_delivery_failed', actions: actions.length, failure: 'store_unavailable' });
+      }
+      return;
     }
-    const text = makeText();
-    const contextAction = actions.find(action => /travel/u.test(action.tool)) ?? actions.find(action => action.tool.startsWith('calendar_')) ?? actions[0]!;
-    const category = /travel/u.test(contextAction.tool) ? 'Travel updated'
-      : contextAction.tool.startsWith('calendar_') ? 'Calendar updated'
-        : contextAction.tool.startsWith('vault_task_') ? 'Task updated'
-          : contextAction.tool.startsWith('watch_') ? 'Follow-up watch updated'
-            : contextAction.tool.startsWith('mail_') ? 'Mail updated'
-              : contextAction.tool.startsWith('health_') ? 'Health record updated' : 'Jarvis action completed';
-    const detail = safeActionConfirmation(contextAction).replace(/[\r\n\t]+/gu, ' ').trim();
-    const titleCategory = contextAction.certainty === 'reported' ? category.replace(/ updated$/u, ' update reported') : category;
-    const title = `${titleCategory}: ${detail}`.slice(0, 120);
+    const { text, title } = actionReceiptMessage(actions);
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
@@ -295,6 +341,10 @@ export function createBrain(options: BrainOptions) {
         const receipt = await options.comms.send({
           text, notificationTitle: title, actionReceipt: true, actionIds: actions.map(action => action.id),
         }, outcome.run, AbortSignal.timeout(15_000));
+        if (options.actionReceipts) {
+          await options.actionReceipts.covered(options.owner, outcome.run.runId, actions.map(action => action.id), receipt.messageId)
+            .catch(() => undefined);
+        }
         log('info', { reason: 'action_receipt_stored', actions: actions.length, notification: receipt.delivery });
         return;
       } catch (error) {
@@ -840,6 +890,7 @@ export function createBrain(options: BrainOptions) {
     /** Reads the queue once at startup, so work left by a restart is picked up, and says whether the owner's switch is on. */
     async start(): Promise<void> {
       await logState();
+      await flushReadyActionReceipts();
       const due = await queue.nextDueAt();
       if (due) wake(due);
       const extraDue = options.extras ? await options.extras.nextDueAt(AbortSignal.timeout(15_000)).catch(() => 'retry' as const) : null;
@@ -847,7 +898,9 @@ export function createBrain(options: BrainOptions) {
       else if (extraDue) wake(extraDue);
     },
     /** One pass. Idle without a database read when nothing is due. */
-    tick(signal: AbortSignal): Promise<BrainTick> {
+    async tick(signal: AbortSignal): Promise<BrainTick> {
+      // Recovered durable action receipts use only the ordinary chat/outbox path, never a new model turn.
+      await flushReadyActionReceipts();
       if (scheduledActive) return Promise.resolve({ outcome: 'active_activation', claimed: 0 });
       if (running) return running;
       const current = now();

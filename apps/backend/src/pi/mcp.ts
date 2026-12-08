@@ -18,6 +18,8 @@ import {
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
+import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
+import { safeActionConfirmation } from './brain/comms.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -261,6 +263,7 @@ export function createPiMcpRoutes(options: {
   readonly auth: PiAuth;
   readonly situation?: PiSituationService | undefined;
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'touch'> | undefined;
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
@@ -330,16 +333,20 @@ export function createPiMcpRoutes(options: {
     let result = done.result;
     if (grant.brain && done.outcome === 'ok' && remoteEffect === 'action') {
       actionReceiptId = randomUUID();
+      const action = {
+        id: actionReceiptId, runId: grant.brain.runId, tool: name, certainty: 'reported' as const,
+        confirmation: `${bridge.label} reported success for ${name}; Jarvis has no independent confirmation of the resulting change.`,
+      };
+      let receiptPersisted = false;
+      if (options.actionReceipts) {
+        try { await options.actionReceipts.record({ ...action, confirmation: safeActionConfirmation(action) }); receiptPersisted = true; }
+        catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+      }
       result = typeof result === 'object' && result !== null && !Array.isArray(result)
         ? { ...(result as Record<string, unknown>), actionReceiptId }
         : { data: result, actionReceiptId };
       grant.brain.actions ??= [];
-      grant.brain.actions.push({
-        id: actionReceiptId,
-        tool: name,
-        certainty: 'reported',
-        confirmation: `${bridge.label} reported success for ${name}; Jarvis has no independent confirmation of the resulting change.`,
-      });
+      grant.brain.actions.push({ ...action, receiptPersisted });
     }
     const shortened = done.outcome === 'ok' && done.readOnly ? shortenResult(done.result) : undefined;
     return say({ tool: name, outcome: done.outcome, result: shortened ?? result }, done.outcome === 'error', { truncated: shortened !== undefined });
@@ -362,6 +369,9 @@ export function createPiMcpRoutes(options: {
       const started = performance.now();
       const { tool, question } = asks(input);
       const grant = registry.resolve(input.turn);
+      if (grant?.brain?.actions?.length) {
+        await options.actionReceipts?.touch(grant.ownerObjectId, grant.brain.runId).catch(() => undefined);
+      }
       const metaKeys = metaKeysOf(ctx.mcpReq._meta);
       let door: Door | undefined;
       let settled: Settled | undefined;
@@ -567,7 +577,14 @@ export function createPiMcpRoutes(options: {
               typeof parsed.confirmation === 'string' && parsed.confirmation.trim()) {
             grant.brain.actions ??= [];
             actionReceiptId = randomUUID();
-            grant.brain.actions.push({ id: actionReceiptId, tool: tool.name, certainty: 'confirmed', confirmation: parsed.confirmation.trim() });
+            const action = { id: actionReceiptId, runId: grant.brain.runId, tool: tool.name,
+              certainty: 'confirmed' as const, confirmation: parsed.confirmation.trim() };
+            let receiptPersisted = false;
+            if (options.actionReceipts) {
+              try { await options.actionReceipts.record({ ...action, confirmation: safeActionConfirmation(action) }); receiptPersisted = true; }
+              catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+            }
+            grant.brain.actions.push({ ...action, receiptPersisted });
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if (outcome === 'ok' && !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {

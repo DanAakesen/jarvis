@@ -15,6 +15,7 @@ import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
+import type { PiActionReceipt, PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
 const signal = () => new AbortController().signal;
@@ -38,6 +39,7 @@ function setup(options: {
   runReflection?: BrainOptions['runReflection'];
   afterScheduledWake?: BrainOptions['afterScheduledWake'];
   pushEnabled?: boolean;
+  actionReceipts?: PiActionReceiptStore;
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -53,7 +55,8 @@ function setup(options: {
   });
   const gateway = scriptedGateway(options.decide ?? (async () => ({ text: 'Nothing needs Dan.' })));
   const brain = createBrain({
-    queue, gateway, proactive, piStore, comms, decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
+    queue, gateway, proactive, piStore, comms, actionReceipts: options.actionReceipts,
+    decisionLog: createDecisionLog({ area: createPiArea({ vault }) }), owner, timeZone: 'Europe/Copenhagen', now,
     afterScheduledWake: options.afterScheduledWake,
     ...(options.readOwnerContext ? { readOwnerContext: options.readOwnerContext } : {}),
     ...(options.runReflection ? { runReflection: options.runReflection } : {}),
@@ -82,6 +85,36 @@ const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00
 });
 
 describe('autonomous durable action receipts', () => {
+  it('recovers a confirmed action after the originating brain service is reconstructed', async () => {
+    const action: PiActionReceipt = {
+      id: '00000000-0000-4000-8000-000000000022',
+      runId: '00000000-0000-4000-8000-000000000021',
+      tool: 'calendar_add_travel_buffer', certainty: 'confirmed',
+      confirmation: 'Added a 20 minute travel block before your meeting.',
+    };
+    let delivered = false;
+    const store: PiActionReceiptStore = {
+      record: async () => undefined,
+      ready: async () => undefined,
+      touch: async () => undefined,
+      covered: async () => undefined,
+      claimReady: async (_owner, _now, claimToken) => delivered ? null : ({ runId: action.runId, claimToken, actions: [action] }),
+      delivered: async () => { delivered = true; },
+      release: async () => undefined,
+    };
+    const beforeRestart = setup({ actionReceipts: store });
+    await store.record(action);
+    const afterRestart = setup({ actionReceipts: store, enabled: false });
+    await afterRestart.ready;
+    await afterRestart.brain.start();
+    expect(beforeRestart.brain.pendingLogs).toBe(0);
+    expect(afterRestart.conversations.addMessageInputs).toHaveLength(1);
+    expect(afterRestart.conversations.addMessageInputs[0]?.text).toContain(action.confirmation);
+    expect(afterRestart.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toContain('Travel updated');
+    expect(afterRestart.pushes).toHaveLength(1);
+    expect(delivered).toBe(true);
+  });
+
   it('sends one grouped chat and push receipt for successful actions, even if the wake later fails', async () => {
     const t = setup({ decide: async ({ run }) => {
       run.actions!.push(

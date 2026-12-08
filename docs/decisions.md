@@ -19,7 +19,7 @@ Add confirmed decisions here, newest first. When an entry is older than 14 days,
 
 ### 2026-12-08 · Notify after autonomous durable changes
 
-When a background PI wake successfully changes owner data, save one contextual message to Chat and queue its ordinary push through the existing outbox. Track successful changes by server action receipt IDs so a paraphrase in the same wake covers only the changes it actually reports; a later action gets a follow-up. Local tool confirmations are confirmed evidence. Remote tool annotations classify likely writes, but their results are reported as unverified. Keep messages bounded, honor notification settings and distinguish queued rows from provider acceptance.
+When a background PI wake successfully changes owner data, save one contextual message to Chat and queue its ordinary push through the existing outbox. Persist each successful change as a SQL action receipt at the tool dispatcher; the existing brain ticker recovers finished and inactive wake groups after process loss. Track successful changes by server action receipt IDs so a paraphrase in the same wake covers only the changes it actually reports; a later action gets a follow-up. Local tool confirmations are confirmed evidence. Remote tool annotations classify likely writes, but their results are reported as unverified. Keep messages bounded, honor notification settings and distinguish queued rows from provider acceptance.
 
 ### 2026-12-07 · Local development workers, Orchestrator merge and approvals that stay
 

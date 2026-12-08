@@ -11,6 +11,7 @@ import type { BrainControl } from './brain/control.js';
 import { PI_MODEL, PI_REASONING_EFFORT } from './definition.js';
 import type { PiSituationService } from './situation.js';
 import { piCapabilityNote } from './capabilities.js';
+import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 
 export interface PiModuleOptions {
   /** Absent until the Deploy workflow has provisioned the agent and given the backend its name and MCP secret. */
@@ -23,6 +24,7 @@ export interface PiModuleOptions {
   /** GitHub's and Azure's tools, reached through the Jarvis MCP door. Each is present only when it is configured. */
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
   readonly situation?: PiSituationService | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'touch'> | undefined;
 }
 
 const isOwner = (app: FastifyInstance, objectId: string | undefined) => objectId?.toLowerCase() === app.ownerObjectId.toLowerCase();
@@ -111,6 +113,7 @@ export function createPiRoutes(options: PiModuleOptions): FastifyPluginAsync {
       auth: options.auth,
       situation: options.situation,
       bridges: options.bridges,
+      actionReceipts: options.actionReceipts,
     }));
 
     app.post<{ Body: { part: PiSmokePart } }>('/pi/smoke', { config: { jarvisDeploySmoke: true }, schema: { body: { type: 'object', required: ['part'], additionalProperties: false, properties: { part: { enum: [...piSmokeParts] } } } } },

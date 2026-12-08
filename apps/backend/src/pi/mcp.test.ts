@@ -6,6 +6,7 @@ import { buildApp } from '../app.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import type { ConversationStore } from '../core/conversation-store.js';
+import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
@@ -45,7 +46,7 @@ const probe: JarvisTool = {
 
 function setup(
   bridges: RemoteMcpBridge[] = [],
-  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore; approvalInterpreter?: ReturnType<typeof createApprovalInterpreter> } = {},
+  options: { tools?: JarvisTool[]; situation?: PiSituationService; smokeBudgetExhausted?: boolean; rawLog?: boolean; auditDown?: boolean; conversationStore?: ConversationStore; approvalInterpreter?: ReturnType<typeof createApprovalInterpreter>; actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'touch'> } = {},
 ) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
@@ -67,6 +68,7 @@ function setup(
         monthlyCapDkk: 250,
         bridges,
         ...(options.situation ? { situation: options.situation } : {}),
+        ...(options.actionReceipts ? { actionReceipts: options.actionReceipts } : {}),
       }) }],
     auth: async (token) => {
       if (token === deployToken) return { kind: 'jarvis-deploy', objectId: config.auth.deployObjectId, tenantId: config.auth.tenantId };
@@ -750,7 +752,8 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     const write = counting('calendar_update_event', { defaultEffect: 'action' }, () => ({
       confirmation: 'Updated the meeting title.',
     }));
-    const { registry, tool } = setup([], { tools: [write.tool] });
+    const actionReceipts = { record: vi.fn(async () => undefined), touch: vi.fn(async () => undefined) };
+    const { registry, tool } = setup([], { tools: [write.tool], actionReceipts });
     const grant = open(registry, { sessionId: '', messageId: '', brain: {
       runId: '00000000-0000-4000-8000-000000000044', sent: [], wrote: [], looked: [], actions: [],
     } });
@@ -762,6 +765,10 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       certainty: 'confirmed', confirmation: 'Done: calendar_update_event succeeded.',
     })]);
     expect(actionResult.body?.actionReceiptId).toBe(grant.brain?.actions?.[0]?.id);
+    expect(actionReceipts.record).toHaveBeenCalledWith(expect.objectContaining({
+      id: grant.brain?.actions?.[0]?.id, runId: grant.brain?.runId, tool: 'calendar_update_event', certainty: 'confirmed',
+      confirmation: 'Done: calendar_update_event succeeded.',
+    }));
   }, 15_000);
 
   it('records an explicitly classified successful remote write without reloading the bridge', async () => {

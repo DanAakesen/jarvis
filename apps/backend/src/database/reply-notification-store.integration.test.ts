@@ -7,6 +7,7 @@ import { applyMigrations, readMigrations } from './migrations.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
+import { createPiActionReceiptStore } from './pi-action-receipts.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -34,6 +35,30 @@ afterAll(async () => {
 });
 
 describe('durable reply notification store', () => {
+  it('recovers a confirmed action receipt after service reconstruction and claims one stable run group', async () => {
+    const owner = randomUUID();
+    const runId = randomUUID();
+    const action = { id: randomUUID(), runId, tool: 'calendar_add_travel_buffer', certainty: 'confirmed' as const,
+      confirmation: 'Added a synthetic travel block.' };
+    const originalService = createPiActionReceiptStore(pool, owner);
+    await expect(originalService.claimReady(owner, new Date(), randomUUID(), new Date(Date.now() + 60_000))).resolves.toBeNull();
+    await originalService.record(action);
+
+    // Simulate process recreation between the successful tool result and final wake finalization.
+    const recoveredService = createPiActionReceiptStore(pool, owner);
+    await recoveredService.ready(owner, runId);
+    const claimToken = randomUUID();
+    const claimed = await recoveredService.claimReady(owner, new Date(), claimToken, new Date(Date.now() + 60_000));
+    expect(claimed).toMatchObject({ runId, claimToken, actions: [action] });
+
+    const conversations = createConversationStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const message = await conversations.addMessage({ sessionId: session.id, role: 'jarvis', text: 'Synthetic action notice', model: 'pi' });
+    expect(message).not.toBeNull();
+    await recoveredService.delivered(owner, runId, claimToken, message!.id);
+    await expect(recoveredService.claimReady(owner, new Date(), randomUUID(), new Date(Date.now() + 60_000))).resolves.toBeNull();
+  });
+
   it('writes exact-turn suppression and one per-device outbox atomically with the assistant message', async () => {
     const owner = randomUUID();
     const conversations = createConversationStore(pool);

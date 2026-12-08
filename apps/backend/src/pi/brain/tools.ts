@@ -23,6 +23,7 @@ import type { ProactiveStore } from '../../proactive/store.js';
 import type { OutreachHoldReason } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
+import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { shouldRedact } from '../../vault/index.js';
 import { MAX_WAKE_EVENTS } from './wake.js';
 import type { createXFindingDelivery } from '../../proactive/x-watch-delivery.js';
@@ -70,6 +71,7 @@ function translate(error: unknown): never {
 export function createBrainTools(options: {
   readonly registry: PiTurnRegistry;
   readonly comms: BrainComms;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'covered'> | undefined;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'sources'>;
   readonly weather?: ProactiveSource | undefined;
   readonly area?: PiAreaStore | undefined;
@@ -151,7 +153,7 @@ export function createBrainTools(options: {
       const coveredActionIds = new Set(brain.sent.flatMap(message => message.actionIds ?? []));
       const pendingActions = (brain.actions ?? []).filter(action => !coveredActionIds.has(action.id));
       const alreadyIncluded = pendingActions.filter(action => requestedText.includes(safeActionConfirmation(action)));
-      let actionReceipts = [...alreadyIncluded];
+      const actionReceipts = [...alreadyIncluded];
       let actionText = requestedText;
       const remainingActions = pendingActions.filter(action => !alreadyIncluded.includes(action));
       if (remainingActions.length) {
@@ -159,9 +161,8 @@ export function createBrainTools(options: {
           ? `• Connected service report (not independently verified): ${safeActionConfirmation(action)}`
           : `• ${safeActionConfirmation(action)}`;
         const include = [...remainingActions];
-        let section = '';
         const sectionFor = (items: typeof include) => `\n\nChanges made during this check:\n${items.map(line).join('\n')}`;
-        section = sectionFor(include);
+        let section = sectionFor(include);
         while (include.length && Array.from(section).length > MAX_BRAIN_MESSAGE_CHARACTERS) {
           include.pop();
           section = include.length ? sectionFor(include) : '';
@@ -363,6 +364,9 @@ export function createBrainTools(options: {
             ...(actionReceipts.length ? { actionReceiptIds: actionReceipts.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
+        if (actionReceipts.length && deliveryRun.runId === brain.runId) {
+          await options.actionReceipts?.covered(grant.ownerObjectId, brain.runId, actionReceipts.map(action => action.id), sent.messageId).catch(() => undefined);
+        }
         return { sent: true, messageId: sent.messageId };
       } catch (error) {
         if (error instanceof BrainCommsRefusal) {
