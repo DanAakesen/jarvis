@@ -1220,12 +1220,13 @@ describe('real SQL Server migration contract', () => {
           let itineraryFacts = Array.from({ length: firstCount }, (_, index) => itinerary(index));
           const queued: { source: string; kind: string }[] = [];
           const warnings: Record<string, unknown>[] = [];
+          const fullQueue = createProactiveEventStore(pool, fullOwner);
           const poller = createSourceChangePoller({
             sources: [{ id: 'travel', label: 'Travel', async read() {
               return { source: 'travel', state: 'ok', reason: null, observedAt: clock.toISOString(), facts: itineraryFacts };
             } }],
             sink: { enqueue: async (event) => { queued.push(event); } },
-            queue: createProactiveEventStore(pool, fullOwner),
+            queue: fullQueue,
             now: () => clock,
             settings: async () => defaultProactiveSettings(),
             observe: (source, result, abort) => fullService.observe(source, result, abort),
@@ -1266,6 +1267,9 @@ describe('real SQL Server migration contract', () => {
               WHERE owner_object_id=@owner AND source_id=N'travel' AND activated_at IS NOT NULL
                 AND invalidated_at IS NULL;`))
             .recordset[0]?.refs).toBe(firstCount > 0 ? firstCount : 1);
+          // The ledger-wide pending-outbox check further down expects every situation commit to be reconciled.
+          await expect(fullQueue.reconcileSituationOutbox(clock, signal))
+            .resolves.toMatchObject({ pending: false });
         }
 
         const legacyOwner = randomUUID();
