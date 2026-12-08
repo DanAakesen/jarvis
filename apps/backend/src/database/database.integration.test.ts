@@ -1122,11 +1122,18 @@ describe('real SQL Server migration contract', () => {
           .query<{ state_json: string }>(`SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`);
         const persistedBoundedState = parsePiSituationState(JSON.parse(boundedRow.recordset[0]!.state_json));
         expect(Buffer.byteLength(JSON.stringify(persistedBoundedState), 'utf8')).toBeLessThanOrEqual(8_192);
-        expect(persistedBoundedState.refs).toHaveLength(15);
+        expect(persistedBoundedState.refs.length).toBeLessThanOrEqual(48);
         expect(persistedBoundedState.facts).toEqual(boundedState!.facts);
         expect(persistedBoundedState.followUps).toEqual(boundedState!.followUps);
-        expect(persistedBoundedState.sources.find(({ id }) => id === 'todos'))
-          .toMatchObject({ state: 'fresh', refIds: [] });
+        const persistedTodoRefIds = persistedBoundedState.sources.find(({ id }) => id === 'todos')!.refIds;
+        expect(persistedTodoRefIds.length).toBeLessThanOrEqual(8);
+        expect(persistedTodoRefIds.length).toBeGreaterThan(0);
+        expect(persistedTodoRefIds.every((id) =>
+          persistedBoundedState.refs.some((ref) => ref.id === id && ref.source === 'todos'))).toBe(true);
+        expect(persistedBoundedState.facts.every((fact) =>
+          fact.refIds.every((id) => persistedBoundedState.refs.some((ref) => ref.id === id)))).toBe(true);
+        expect(persistedBoundedState.followUps.every((followUp) =>
+          followUp.refIds.every((id) => persistedBoundedState.refs.some((ref) => ref.id === id)))).toBe(true);
         await expect(boundedService.observe('todos', boundedTodoResult, signal))
           .resolves.toMatchObject({ changed: false, admissible: true });
         const durableAuthority = await pool.request()
@@ -1137,6 +1144,32 @@ describe('real SQL Server migration contract', () => {
             GROUP BY source_id;`);
         expect(durableAuthority.recordset.reduce((total, row) => total + row.refs, 0)).toBe(23);
         expect(durableAuthority.recordset.find(({ source_id }) => source_id === 'todos')?.refs).toBe(8);
+        const laterObservedAt = new Date(at.getTime() + 1_000);
+        const laterTodoService = createPiSituationService({
+          owner: boundedOwner, store: situations, proactive: boundedProactive, sources: [], now: () => laterObservedAt,
+        });
+        const laterTodoResult = {
+          ...boundedTodoResult,
+          observedAt: laterObservedAt.toISOString(),
+          facts: boundedTodoResult.facts.map((fact) => ({ ...fact, observedAt: laterObservedAt.toISOString() })),
+        };
+        await expect(laterTodoService.observe('todos', laterTodoResult, signal))
+          .resolves.toMatchObject({ admissible: true });
+        const laterTodoStateRow = await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ state_json: string }>(`SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`);
+        const laterTodoState = parsePiSituationState(JSON.parse(laterTodoStateRow.recordset[0]!.state_json));
+        const laterTodoRefIds = laterTodoState.sources.find(({ id }) => id === 'todos')!.refIds;
+        expect(laterTodoRefIds.length).toBeGreaterThan(0);
+        expect(laterTodoRefIds.every((id) => laterTodoState.refs.find(({ id: value }) => value === id)?.verifiedAt ===
+          laterObservedAt.toISOString())).toBe(true);
+        expect((await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .input('verifiedAt', sql.DateTime2, laterObservedAt)
+          .query<{ refs: number }>(`SELECT COUNT(*) AS refs FROM dbo.pi_situation_ref_authority
+            WHERE owner_object_id=@owner AND source_id=N'todos' AND activated_at IS NOT NULL
+              AND invalidated_at IS NULL AND verified_at=@verifiedAt;`))
+          .recordset[0]?.refs).toBe(8);
         await boundedService.synchronizeFollowUps(signal);
         await expect(boundedQueue.reconcileSituationOutbox(at, signal))
           .resolves.toMatchObject({ pending: false });

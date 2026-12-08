@@ -846,6 +846,40 @@ describe('PI situational state', () => {
     expect(await proactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'todos', state: 'ok' }));
   });
 
+  it('refreshes an already-projected source to the matching later authority generation', async () => {
+    let currentAt = new Date(at);
+    const store = createMemoryPiSituationStore();
+    const proactive = createMemoryProactiveStore(owner, () => currentAt);
+    const createService = () => createPiSituationService({
+      owner, store, proactive, sources: [], now: () => currentAt,
+    });
+    const firstObservedAt = currentAt.toISOString();
+    const firstResult = {
+      source: 'todos' as const, state: 'ok' as const, reason: null, observedAt: firstObservedAt,
+      facts: [{
+        ref: 'task:stable', identity: 'task:stable', kind: 'commitment' as const,
+        label: 'Synthetic task', text: 'Synthetic task content.', observedAt: firstObservedAt,
+      }],
+    };
+    await createService().observe('todos', firstResult, signal());
+    const initialRef = store.records.get(owner)!.state.refs.find(({ source }) => source === 'todos')!;
+    expect(initialRef.verifiedAt).toBe(firstObservedAt);
+
+    currentAt = new Date(at.getTime() + 1_000);
+    const refreshedObservedAt = currentAt.toISOString();
+    await createService().observe('todos', {
+      ...firstResult,
+      observedAt: refreshedObservedAt,
+      facts: firstResult.facts.map((fact) => ({ ...fact, observedAt: refreshedObservedAt })),
+    }, signal());
+    const refreshed = store.records.get(owner)!;
+    const refreshedRef = refreshed.state.refs.find(({ source }) => source === 'todos')!;
+    const authority = refreshed.authoritativeRefs.find(({ id }) => id === refreshedRef.id)!;
+    expect(refreshedRef.verifiedAt).toBe(refreshedObservedAt);
+    expect(authority.verifiedAt).toBe(refreshedObservedAt);
+    expect(authority.invalidatedAt).toBeNull();
+  });
+
   it('keeps authority when a bounded observation would exceed the context ref-count limit', async () => {
     const observedAt = at.toISOString();
     const counts = { factory: 8, nutrition: 8, location: 8, health: 8, travel: 8, weather: 1 } as const;

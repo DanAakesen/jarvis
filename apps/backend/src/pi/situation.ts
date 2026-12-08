@@ -1284,9 +1284,29 @@ export function createPiSituationService(options: {
         summary,
         summaryRefIds,
       }) : previous;
+      const fallbackRefs = previous.refs.map((ref) => {
+        const refreshed = observedAuthorityRefs.find((authority) =>
+          authority.source === ref.source && authority.id === ref.id &&
+          (authority.materialHash ?? null) === (ref.materialHash ?? null));
+        return refreshed ? stateRef(refreshed) : ref;
+      });
+      const fallbackCandidate = {
+        ...previous,
+        refs: fallbackRefs,
+      };
+      const fallbackFits = canProjectObservation || jsonBytes(fallbackCandidate) <= PI_SITUATION_MAX_BYTES;
+      const fallbackState = fallbackFits && !canProjectObservation
+        ? parsePiSituationState(fallbackCandidate)
+        : previous;
+      const projectedState = canProjectObservation ? next : fallbackFits ? fallbackState : previous;
+      const authorityRefsForCommit = fallbackFits
+        ? observedAuthorityRefs
+        : observedAuthorityRefs.filter((ref) => !previous.refs.some((existing) =>
+          existing.source === ref.source && existing.id === ref.id &&
+          (existing.materialHash ?? null) === (ref.materialHash ?? null)));
       const prepared = canProjectObservation
-        ? applyPolicy(next, { ...current, state: previous }, effectivePolicy, { preserveInvalidated: true })
-        : { state: previous };
+        ? applyPolicy(projectedState, { ...current, state: previous }, effectivePolicy, { preserveInvalidated: true })
+        : { state: projectedState };
       const canonicalState = canonicalizePiSituationState(prepared.state, knownAuthority, true);
       const stateChanged = piSituationHash(canonicalState) !== current.hash;
       const actions = followUpActions(previous, canonicalState, effectivePolicy, now());
@@ -1313,7 +1333,7 @@ export function createPiSituationService(options: {
           activation: null,
           policyRevision: policy.revision,
           followUpActions: actions,
-          authoritativeRefs: observedAuthorityRefs,
+          authoritativeRefs: authorityRefsForCommit,
           preserveInvalidated: true,
           observations,
         }, signal);
