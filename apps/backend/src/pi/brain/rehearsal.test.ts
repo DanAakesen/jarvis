@@ -93,7 +93,14 @@ describe('PI rehearsal', () => {
       source: 'calendar', kind: 'event.moved', dedupeKey: 'invented:1', summary: 'Invented calendar change', occurredAt: minutes(-5),
       detail: { content: 'Invented review moved to Friday' }, signals: { ownerDirect: true },
     }, minutes(-5));
-    const recorded = (await live.peekDue(at, 10)).map((event) => ({ event, processedAt: null, outcome: null }));
+    // Two background events the scorer puts at zero: production protects one (it waited before scoring began), not the other.
+    for (const key of ['protected', 'plain']) {
+      await live.enqueue({ source: 'news', kind: 'item.new', dedupeKey: `invented:${key}`, summary: `Invented ${key} item`, occurredAt: minutes(-4) }, minutes(-4));
+    }
+    const recorded = (await live.peekDue(at, 10)).map((event) => ({
+      event: event.dedupeKey === 'invented:protected' ? { ...event, priorityProtected: true } : event, processedAt: null, outcome: null,
+    }));
+    const idOf = (key: string) => recorded.find(({ event }) => event.dedupeKey === key)!.event.id;
     const before = await live.explain({ limit: 10 });
     const slots = createPiBackgroundSlotService({ queue: live, proactive, now: () => at });
 
@@ -101,7 +108,11 @@ describe('PI rehearsal', () => {
     // scripted "model" call the door.
     let grantRun: PiBrainRun | undefined;
     const report = await rehearse({
-      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore, scorer: createFakeScorer(),
+      recorded, at, owner, timeZone: 'Europe/Copenhagen', proactive, piStore,
+      scorer: createFakeScorer({ answer: ({ inputs }) => ({
+        scores: inputs.map(({ ref }) => ({ ref, score: 0, reasons: ['low_signal' as const] })),
+        usage: { model: 'gpt-6-luna', inputTokens: 900, outputTokens: 50 },
+      }) }),
       policies: createMemoryPriorityPolicyStore(), wallClock: () => at,
       slotStatus: () => slots.status(), outcomeStats: (since) => live.outcomeStats(since),
       async wake(input, signal): Promise<PiBrainRunResult> {
@@ -126,6 +137,11 @@ describe('PI rehearsal', () => {
         };
       },
     });
+
+    // The copy keeps production's protection: the protected event is not closed below the floor, the plain one is.
+    const outcomeOf = (key: string) => report.events.find(({ id }) => id === idOf(key))?.rehearsal;
+    expect(outcomeOf('invented:plain')).toBe('below priority floor');
+    expect(outcomeOf('invented:protected')).toMatch(/^in the wake/u);
 
     // The plain read ran; the write, the paid search and the PC read did not. The lookup read its record but stored no authority.
     expect(door.calls).toEqual(['list_projects']);

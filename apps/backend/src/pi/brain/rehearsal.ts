@@ -149,6 +149,8 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
       ...(event.notBeforeAt ? { notBeforeAt: event.notBeforeAt } : {}),
       ...(event.signals ? { signals: event.signals } : {}),
     }, event.receivedAt);
+    // A row production protects from the floor and folding stays protected in the copy.
+    if (inserted && event.priorityProtected) memory.protect(id);
     if (inserted) original.set(id, event.id);
     else repeats.push(entry);
   }
