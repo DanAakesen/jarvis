@@ -181,6 +181,8 @@ export interface EventQueueStore {
   enqueue(input: ProactiveEventInput, now: Date): Promise<{ id: string; inserted: boolean }>;
   /** Cancels one stable identity without deleting its evidence. */
   cancel(identity: string, now: Date, reason: string): Promise<boolean>;
+  /** Closes every unprocessed event of one source without reading it. Idempotent; a closed event is not reopened. */
+  closePending(source: string, now: Date, outcome: string): Promise<number>;
   hasWork(now: Date): Promise<boolean>;
   peekDue(now: Date, limit: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   /**
@@ -394,6 +396,18 @@ export function createMemoryEventQueueStore(): EventQueueStore {
         changed = true;
       }
       return changed;
+    },
+    async closePending(source, now, outcome) {
+      let closed = 0;
+      for (const row of rows.values()) {
+        if (row.source !== source || row.processedAt !== null) continue;
+        row.processedAt = now;
+        row.claimedUntil = null;
+        row.outcome = outcome.slice(0, 400);
+        row.reopenable = false;
+        closed += 1;
+      }
+      return closed;
     },
     async hasWork(now) { return [...rows.values()].some((row) => due(row, now)); },
     async nextDueAt(only, after) {
