@@ -16,6 +16,7 @@ import {
   replyNotificationRetryAt,
   safeReplyNotificationPreview,
   serializeReplyNotificationEvidence,
+  safeProactiveNotificationBody,
   safeProactiveNotificationTitle,
 } from './reply-notifications.js';
 
@@ -311,6 +312,30 @@ describe('reply notification contract', () => {
     expect(safeProactiveNotificationTitle('   ')).toBeUndefined();
     expect(safeProactiveNotificationTitle(`Token: ghp_${'x'.repeat(24)}`)).toBeUndefined();
     expect([...(safeProactiveNotificationTitle('Calendar update '.repeat(8)) ?? '')].length).toBeLessThanOrEqual(60);
+  });
+
+  it('shows a generic body instead of the message when the details belong in Chat only, and still deep-links to the message', () => {
+    const proactiveText = 'I archived the email "Quarterly numbers" from Maria Jensen.';
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), messageId: '9007199254740993', proactiveText,
+      notificationTitle: 'Jarvis made a change', notificationBody: 'Open Chat for details.',
+    }).toString('utf8'));
+    expect(payload).toMatchObject({
+      sessionID: '41', messageID: '9007199254740993',
+      aps: { alert: { title: 'Jarvis made a change', body: 'Open Chat for details.' } },
+    });
+    expect(JSON.stringify(payload)).not.toContain('Quarterly');
+  });
+
+  it('bounds an explicit lock-screen body and drops an empty or credential-like one', () => {
+    expect(safeProactiveNotificationBody('  ')).toBeUndefined();
+    expect(safeProactiveNotificationBody(`Token: ghp_${'x'.repeat(24)}`)).toBeUndefined();
+    expect(safeProactiveNotificationBody(null)).toBeUndefined();
+    expect([...(safeProactiveNotificationBody('Calendar update '.repeat(20)) ?? '')].length).toBeLessThanOrEqual(100);
+    const payload = JSON.parse(replyNotificationPayload({
+      ...delivery(), proactiveText: 'The full message.', notificationBody: `Token: ghp_${'x'.repeat(24)}`,
+    }).toString('utf8'));
+    expect(payload.aps.alert.body).toBe('The full message.');
   });
 
   it('uses bounded backoff and stops after the attempt limit', () => {
