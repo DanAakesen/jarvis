@@ -24,7 +24,8 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
       const ids = [...new Set(watchIds)];
       if (!ids.length) return;
       const payload = notice && { title: notice.title, author: notice.author, createdAt: notice.createdAt, push: notice.push,
-        watchIds: notice.watchIds, reset: notice.reset };
+        watchIds: notice.watchIds, reset: notice.reset,
+        ...(notice.semanticReviewCandidate ? { semanticReviewCandidate: true } : {}) };
       await pool.request().input('day', sql.Char(10), receivedAt.toISOString().slice(0, 10))
         .input('post', sql.VarChar(20), postId).input('watches', sql.NVarChar(sql.MAX), JSON.stringify(ids))
         .input('notice', sql.NVarChar(sql.MAX), payload && JSON.stringify(payload))
@@ -45,9 +46,10 @@ export function createXPostStore(pool: sql.ConnectionPool): XPostDeliveryStore &
          FROM dbo.x_watch_reads WHERE retry_at IS NOT NULL ORDER BY retry_at,utc_day,post_id;`);
       const row = result.recordset[0];
       if (!row) return null;
-      const { title, author, createdAt, push, watchIds, reset } = JSON.parse(row.payload);
+      const { title, author, createdAt, push, watchIds, reset, semanticReviewCandidate } = JSON.parse(row.payload);
       return { day: row.day, waitMs: row.waitMs, notice: { id: row.id, title, author, createdAt, push, watchIds,
-        reset: reset ?? /^Codex reset(?: update| ·)/u.test(title) } };
+        reset: reset ?? /^Codex reset(?: update| ·)/u.test(title),
+        ...(semanticReviewCandidate === true ? { semanticReviewCandidate: true } : {}) } };
     },
     async acknowledge(post) {
       await byPost(post).query(`UPDATE dbo.x_watch_reads SET pending_notice=NULL,retry_at=NULL
