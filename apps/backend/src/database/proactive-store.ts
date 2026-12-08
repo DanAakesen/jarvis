@@ -1,3 +1,4 @@
+import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
@@ -146,7 +147,8 @@ export function proactiveSettingsFromRow(
   return {
     paused: row.paused,
     monthlyBudgetDkk: row.monthly_budget_dkk,
-    backgroundTurnsPerDay: row.background_turns_per_day,
+    // The database allows more than the contract; every reader sees at most the contract maximum.
+    backgroundTurnsPerDay: Math.min(row.background_turns_per_day, backgroundTurnAllowance.maximum),
     sources: { ...defaults.sources, ...stored },
     ...(github === true ? { repositoryEvents: true } : {}),
     categories: parseCategories(row.categories_json, defaults.categories),
