@@ -183,6 +183,20 @@ export function replyNotificationPayload(
   return replyPayload({ sessionId: input.sessionId, messageId: input.messageId, alert });
 }
 
+/** The lock-screen alert a proactive message would get, built by the same payload code the worker uses. Only a rehearsal reads it. */
+export function proactiveNotificationAlert(input: {
+  readonly text: string;
+  readonly notificationTitle?: string | null;
+  readonly notificationBody?: string | null;
+  readonly proactiveRunId?: string | null;
+  readonly proactiveCategory?: string | null;
+}): { readonly title: string; readonly body: string } {
+  const payload = replyNotificationPayload({
+    ...input, sessionId: '1', messageId: '1', preview: safeReplyNotificationPreview(input.text), proactiveText: input.text,
+  });
+  return (JSON.parse(payload.toString('utf8')) as { aps: { alert: { title: string; body: string } } }).aps.alert;
+}
+
 function validId(value: string): boolean {
   return /^[1-9]\d{0,18}$/u.test(value) && BigInt(value) <= 9_223_372_036_854_775_807n;
 }

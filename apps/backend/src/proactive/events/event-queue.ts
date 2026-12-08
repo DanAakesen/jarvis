@@ -346,7 +346,7 @@ function materialDedupeKey(key: string, materialHash: string): string {
   return `${key.slice(0, 175)}:${materialHash.slice(0, 24)}`;
 }
 
-export function createMemoryEventQueueStore(): EventQueueStore {
+export function createMemoryEventQueueStore(): EventQueueStore & { protect(id: string): void } {
   const rows = new Map<string, MemoryRow>();
   const byKey = new Map<string, string>();
   const batches: EventBatchReservation[] = [];
@@ -370,6 +370,11 @@ export function createMemoryEventQueueStore(): EventQueueStore {
     (row.notBeforeAt == null || row.notBeforeAt <= (digestBefore ?? now)) &&
     (row.retryAt === null || row.retryAt <= now) && (row.claimedUntil === null || row.claimedUntil <= now);
   return {
+    /** Memory only: marks a row as protected, as SQL marks rows waiting before migration 0131. The PI rehearsal copies the flag. */
+    protect(id: string) {
+      const row = rows.get(id);
+      if (row) row.priorityProtected = true;
+    },
     supportsSituationOutbox: false,
     async reconcileSituationOutbox() { return { changed: false, pending: false }; },
     async enqueue(input, now) {

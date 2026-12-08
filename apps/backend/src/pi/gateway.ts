@@ -15,7 +15,7 @@ import { azureToolPrefix } from './remote-mcp.js';
 import {
   allTurnKinds, chatTurnKinds, type PiProactiveEvidence, type PiStore, type PiStoredTurn, type PiTurnKind, type PiTurnRecord,
 } from './store.js';
-import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from './turns.js';
+import type { PiBrainRun, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
 import type { PiActivationService } from './activation.js';
 import type { PiActivationType } from './situation.js';
 import type { PiCapabilityNote } from './capabilities.js';
@@ -146,6 +146,8 @@ export interface PiBrainRunResult {
   readonly totalMs: number;
   /** What each tool of the wake returned, as the MCP server recorded it. */
   readonly toolResults: PiTurnGrant['results'];
+  /** Model responses the wake took, when the provider said. */
+  readonly rounds?: number | undefined;
   readonly run: PiBrainRun;
   readonly error?: PiGatewayError | undefined;
 }
@@ -157,6 +159,17 @@ interface PiTurnInput extends ConversationAgentInput {
   readonly deadlineAt?: number;
 }
 
+export interface BrainWakeInput {
+  readonly runId: string;
+  readonly body: string;
+  readonly activationType?: PiActivationType;
+  readonly activationSource?: string | null;
+  readonly slotKey?: string | null;
+  readonly evidence?: readonly PiProactiveEvidence[] | undefined;
+  /** Background-only admission for another model response, based on completed response usage. */
+  readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
+}
+
 export interface PiGateway extends ConversationAgent {
   stream(input: PiTurnInput, authorization: string, signal: AbortSignal): AsyncIterable<ConversationAgentChunk>;
   /**
@@ -164,16 +177,14 @@ export interface PiGateway extends ConversationAgent {
    * (the same trusted context and tool overview) and spends against the brain's budget, not the chat cap; the caller has already
    * checked that budget. A failure is returned with what was billed.
    */
-  runBrain(input: {
-    readonly runId: string;
-    readonly body: string;
-    readonly activationType?: PiActivationType;
-    readonly activationSource?: string | null;
-    readonly slotKey?: string | null;
-    readonly evidence?: readonly PiProactiveEvidence[] | undefined;
-    /** Background-only admission for another model response, based on completed response usage. */
-    readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
-  }, signal: AbortSignal): Promise<PiBrainRunResult>;
+  runBrain(input: BrainWakeInput, signal: AbortSignal): Promise<PiBrainRunResult>;
+  /**
+   * The same wake, for a rehearsal: same scratch conversation, context, agent, model and MCP door, but the run carries a rehearsal
+   * log, so the door stubs every tool that is not positively read-only and `message_dan` delivers nothing. The activation is not
+   * recorded in the situation store and no turn is written to the ledger; the caller records the cost. The brain's own loop only
+   * sees `runBrain`, so a real wake cannot become a rehearsal.
+   */
+  rehearseBrain?(input: BrainWakeInput, signal: AbortSignal): Promise<PiBrainRunResult>;
   /** Never spends when over the cap or after failures: it then returns `skipped` instead of calling the model. */
   warm(signal: AbortSignal): Promise<PiWarmResult>;
   status(signal: AbortSignal): Promise<PiStatus>;
@@ -1471,16 +1482,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     }
   }
 
-  async function runBrain(input: {
-    readonly runId: string;
-    readonly body: string;
-    readonly activationType?: PiActivationType;
-    readonly activationSource?: string | null;
-    readonly slotKey?: string | null;
-    readonly evidence?: readonly PiProactiveEvidence[] | undefined;
-    /** Background-only admission for another model response, based on completed response usage. */
-    readonly authorizeContinuation?: (observed: PiUsage) => Promise<boolean>;
-  }, signal: AbortSignal): Promise<PiBrainRunResult> {
+  const runBrain = (input: BrainWakeInput, signal: AbortSignal) => brainWake(input, signal, undefined);
+  const rehearseBrain = (input: BrainWakeInput, signal: AbortSignal) =>
+    brainWake(input, signal, { calls: [], messages: [] });
+
+  async function brainWake(input: BrainWakeInput, signal: AbortSignal, rehearsal: PiRehearsalLog | undefined): Promise<PiBrainRunResult> {
     const started = performance.now();
     const timeoutMs = options.brainTimeoutMs ?? 240_000;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
@@ -1491,9 +1497,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       wrote: [],
       looked: [],
       evidence: input.evidence ? [...input.evidence] : [],
+      ...(rehearsal ? { rehearsal } : {}),
     };
     let grant: PiTurnGrant | undefined;
     let usage: PiUsage | undefined;
+    let rounds: number | undefined;
     let firstTextMs: number | null = null;
     let outcome: PiTurnRecord['outcome'];
     let conversationId: string | undefined;
@@ -1513,6 +1521,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         sessionId: '',
         messageId: '',
         brain: run,
+        ...(rehearsal ? { rehearsal: true as const } : {}),
         signal: deadline,
       });
       grant = activation.grant;
@@ -1527,7 +1536,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         if (event.kind === 'delta') {
           firstTextMs ??= Math.round(performance.now() - started);
           text += event.text;
-        } else if (event.kind === 'done') usage = event.usage;
+        } else if (event.kind === 'done') { usage = event.usage; rounds = event.rounds; }
       }
       outcome = 'ok';
     } catch (error) {
@@ -1541,14 +1550,14 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       if (conversationId) await cleanupScratchConversation(conversationId, 'brain');
     }
     const toolResults = grant ? [...grant.results] : [];
-    if (outcome !== 'ok' && grant) {
+    if (outcome !== 'ok' && grant && !rehearsal) {
       await options.activations.failed(grant, now(), AbortSignal.timeout(10_000))
         .catch(() => log('pi.situation_stale_failed', { activationId: grant?.activation?.id ?? '' }));
     }
     // As for chat: a wake that reached the model without a usage report is charged at an estimate, so the stop cannot be dodged.
     const billed = usage ?? spend.estimate();
     const costDkk = billed ? piCostDkk(billed) : 0;
-    await record({
+    if (!rehearsal) await record({
       kind: 'brain', messageId: null, model: PI_MODEL, inputTokens: billed?.inputTokens ?? 0, cachedTokens: billed?.cachedTokens ?? 0,
       outputTokens: billed?.outputTokens ?? 0, costDkk, firstTextMs, totalMs, outcome,
       ...(grant?.activation ? {
@@ -1578,11 +1587,13 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       pushCount: grant?.brain?.sent.length ?? grant?.pushes.count ?? 0,
       ...(grant?.brain?.holdCode ? { holdCode: grant.brain.holdCode } : {}),
       ...(grant?.brain?.refusalCodes?.length ? { refusalCodes: grant.brain.refusalCodes.join(',') } : {}),
+      ...(rehearsal ? { rehearsal: true } : {}),
     });
-    reportRuntime('chat', outcome, 'brain');
+    if (!rehearsal) reportRuntime('chat', outcome, 'brain');
     return {
       ok: outcome === 'ok', text: text.trim(), usage: billed ?? { inputTokens: 0, cachedTokens: 0, outputTokens: 0 }, costDkk,
-      estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, ...(failure ? { error: failure } : {}),
+      estimated: usage === undefined && billed !== undefined, outcome, firstTextMs, totalMs, toolResults, run, rounds,
+      ...(failure ? { error: failure } : {}),
     };
   }
 
@@ -1619,7 +1630,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
   }
 
   return {
-    stream, warm, status, runBrain,
+    stream, warm, status, runBrain, rehearseBrain,
     setCapabilityNote(read) { capabilityNote = read; },
     smokeKit: {
       async withConversation(signal, run) {
