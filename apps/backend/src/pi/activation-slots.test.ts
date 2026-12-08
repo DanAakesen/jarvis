@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
-import { ownerTurnReserve, scheduledTurnsAhead } from '../proactive/time.js';
+import {
+  backgroundPace, backgroundTurnBudget, ownerTurnReserve, pacedBackgroundTurns, scheduledTurnsAhead,
+} from '../proactive/time.js';
 import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from './activation-slots.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
@@ -206,14 +208,17 @@ describe('combined PI background slots', () => {
     const runId = () => `00000000-0000-4000-8000-${String(runs += 1).padStart(12, '0')}`;
     const at = (time: string) => new Date(`2026-11-19T${time}:00.000Z`);
 
-    async function sixTurnDay(start: Date) {
+    const sixTurnDay = (start: Date) => turnDay(start, 6);
+
+    async function turnDay(start: Date, turnsPerDay: number) {
       let now = start;
       const proactive = createMemoryProactiveStore(owner);
-      await proactive.settings.patch({ backgroundTurnsPerDay: 6 });
+      await proactive.settings.patch({ backgroundTurnsPerDay: turnsPerDay });
       const slots = createPiBackgroundSlotService({ queue: createMemoryEventQueueStore(), proactive, now: () => now });
       return {
         slots,
         goTo(time: Date) { now = time; },
+        now: () => now,
         background: () => slots.reserve({
           runId: runId(), eventCount: 1, activationType: 'event', allowQuiet: true, backgroundOnly: true,
         }),
@@ -267,6 +272,36 @@ describe('combined PI background slots', () => {
       await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 5 } });
       day.goTo(at('22:45'));
       await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used: 6 } });
+    });
+
+    it('applies the lower of the pacing share and the owner reserve, so the default twelve turns hold two back for owner mail', async () => {
+      const day = await turnDay(new Date(dayStart), 12);
+      const allowed = 12;
+      const granted: string[] = [];
+      for (let step = 0; step < 144; step += 1) {
+        const now = new Date(dayStart + step * 10 * 60_000);
+        day.goTo(now);
+        const { used } = await day.slots.status();
+        const pace = backgroundPace(now);
+        const share = pacedBackgroundTurns(allowed, pace);
+        const budget = backgroundTurnBudget(allowed, pace.scheduledSlotsAhead);
+        const outcome = await day.background();
+        expect(outcome.allowed).toBe(used < Math.min(share, budget));
+        if (outcome.allowed) granted.push(now.toISOString().slice(11, 16));
+      }
+      // The pace binds first: with seven turns in the early budget the first opens at 03:26 local, so 03:30 on the ten-minute
+      // sweep. The budget then steps up as 07:00, 18:00 and 21:00 pass, and the ninth turn is the last of the day (UTC times).
+      expect(granted).toEqual(['02:30', '06:00', '08:00', '11:00', '14:00', '17:00', '17:40', '20:00', '20:40']);
+      // At 21:50 local a pace that ignored the owner reserve would still open a tenth turn; the reserve is what refuses it.
+      const lateAt = new Date(dayStart + (21 * 60 + 50) * 60_000);
+      expect(Math.floor((allowed * (lateAt.getTime() - dayStart)) / (24 * 60 * 60_000))).toBe(10);
+      day.goTo(lateAt);
+      await expect(day.background()).resolves.toMatchObject({ allowed: false, reason: 'daily_cap', status: { used: 9, allowed } });
+      // The three turns left are the owner reserve of two plus the one the strict share keeps back; owner-class events take them.
+      for (const used of [10, 11, 12]) {
+        await expect(day.owner()).resolves.toMatchObject({ allowed: true, status: { used, allowed } });
+        day.goTo(new Date(day.now().getTime() + MIN_WAKE_GAP_MS));
+      }
     });
 
     it('still gives every scheduled run its turn at the end of a busy day', async () => {
