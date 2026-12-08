@@ -9,8 +9,8 @@ import {
   PI_SITUATION_SCHEMA_VERSION,
   canonicalizePiSituationState,
   freshnessFor,
-  parsePiSituationState,
   piSituationHash,
+  projectSourceObservations,
   sanitizeLegacyPiSituationState,
   sourceRefsFor,
   staleReasonsFor,
@@ -685,22 +685,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
               COALESCE(@observedAt, @verifiedAt), @verifiedAt
             );`);
         }
-        state = parsePiSituationState({
-          ...state,
-          sources: state.sources.map((source) => {
-            const observation = effectiveObservations.get(source.id);
-            if (!observation) return source;
-            return {
-              ...source,
-              state: observation.state === 'ok'
-                ? 'fresh' as const
-                : observation.state === 'unavailable' ? 'missing' as const : 'stale' as const,
-              observedAt: observation.observedAt ?? source.observedAt,
-              verifiedAt: observation.verifiedAt,
-              reason: observation.reason,
-            };
-          }),
-        });
+        state = projectSourceObservations(state, effectiveObservations.values());
         const revision = input.expectedRevision + 1;
         const stateJson = JSON.stringify(state);
         const hash = piSituationHash(state);

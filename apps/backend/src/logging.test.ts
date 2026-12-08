@@ -522,11 +522,13 @@ describe('structured log export', () => {
     ['pi.brain', { reason: 'scheduled_done', trigger: 'manual', events: 0, sent: 1, tools: 4, pending: 2, costDkk: 0.1234 }],
     ['pi.brain', { reason: 'action_receipt_stored', actions: 2, notification: 'queued' }],
     ['pi.brain', { reason: 'background_off', trigger: 'scheduled' }],
+    ['pi.brain', { reason: 'done', events: 1, sent: 0, tools: 2, holdCode: 'no_match' }],
     ['pi.brain_run', {
       outcome: 'ok', firstTextMs: 900, totalMs: 4000, inputTokens: 12_000, cachedTokens: 9_000, outputTokens: 300, estimated: false, costDkk: 0.12,
       tools: 3, activationId: '11111111-1111-4111-8111-111111111111', activationType: 'event', activationSource: 'watch', stateRevision: 7,
       staleSourceCount: 0, actionCount: 1, pushCount: 1,
     }],
+    ['pi.brain_run', { outcome: 'ok', tools: 2, holdCode: 'no_match', refusalCodes: 'no_match,text_invalid' }],
   ])('exports only the fixed words and numbers of %s and strips everything else', (event, fields) => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
@@ -542,6 +544,7 @@ describe('structured log export', () => {
       nextDueInSec: Infinity, spendMonthDkk: Number.NaN, events: -1, sent: 1.5, tools: 'many', pending: -2, costDkk: Infinity,
       firstTextMs: -1, totalMs: Number.NaN, inputTokens: 1.5, cachedTokens: -1, outputTokens: 'x', estimated: 'no', activationId: 'private id',
       activationType: 'private', activationSource: 'Private Source!', stateRevision: -1, staleSourceCount: 1e9, actionCount: 1.5, pushCount: -1,
+      holdCode: 'private code', refusalCodes: 'no_match,private',
     }, event);
     expect(JSON.parse(records[1]!)).toEqual({ level: 30, time: expect.any(Number), service: 'jarvis-backend', msg: event });
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
@@ -600,6 +603,15 @@ describe('structured log export', () => {
     })).toEqual({ reason: 'scheduled_done', trigger: 'manual', events: 2, costDkk: 0.2 });
     expect(safeHistoricalLogFields({ msg: 'pi.brain', reason: 'action_receipt_stored', actions: 2, notification: 'queued', text: 'private' }))
       .toEqual({ reason: 'action_receipt_stored', actions: 2, notification: 'queued' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain', reason: 'done', holdCode: 'no_match', text: 'private',
+    })).toEqual({ reason: 'done', holdCode: 'no_match' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain_run', outcome: 'ok', holdCode: 'text_invalid', refusalCodes: 'no_match,text_invalid',
+    })).toEqual({ outcome: 'ok', holdCode: 'text_invalid', refusalCodes: 'no_match,text_invalid' });
+    expect(safeHistoricalLogFields({
+      msg: 'pi.brain_run', outcome: 'ok', holdCode: 'Dan was told about the mail', refusalCodes: 'no_match,anything else',
+    })).toEqual({ outcome: 'ok' });
     expect(safeHistoricalLogFields({
       msg: 'pi.brain_run', outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch', text: 'private',
     })).toEqual({ outcome: 'ok', totalMs: 900, activationId, activationType: 'event', activationSource: 'watch' });

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { RemoteMcpStatus } from './remote-mcp.js';
 import type { PiActivationType } from './situation.js';
 import type { PiProactiveEvidence } from './store.js';
-import type { OutreachHoldReason } from '../proactive/events/event-queue.js';
+import type { OutreachHoldReason, OutreachRefusalCode } from '../proactive/events/event-queue.js';
 import type { ToolExecutionMetadata } from '../core/tool-registry.js';
 import type { PiActionCertainty } from '../database/pi-action-receipts.js';
 
@@ -35,7 +35,11 @@ export interface PiBrainRun {
   readonly looked: string[];
   /** Server-derived wake and fresh-state evidence the background tools may cite. */
   evidence?: PiProactiveEvidence[];
+  /** Why the latest `message_dan` call was refused, as its hold reason and the refusal code; both are cleared when a later call succeeds. */
   outreachHeld?: OutreachHoldReason;
+  holdCode?: OutreachRefusalCode;
+  /** Every refusal code of this wake in order, kept for the run log after a retry has cleared the hold. */
+  refusalCodes?: OutreachRefusalCode[];
 }
 
 /** What one call of a tool gave the model: how it ended, the exact text, and whether that text was cut short. */

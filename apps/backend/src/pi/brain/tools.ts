@@ -3,7 +3,7 @@ import { ToolFailure, ToolRefusal, type JarvisTool } from '../../core/tool-regis
 import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
-import type { PiTurnGrant, PiTurnRegistry } from '../turns.js';
+import type { PiBrainRun, PiTurnGrant, PiTurnRegistry } from '../turns.js';
 import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms } from './comms.js';
 import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
@@ -21,7 +21,7 @@ import {
 } from '../../proactive/policy.js';
 import { supportsWeatherMessage } from '../../proactive/sources/daily-weather.js';
 import type { ProactiveStore } from '../../proactive/store.js';
-import type { OutreachHoldReason } from '../../proactive/events/event-queue.js';
+import { outreachRefusalReason, type OutreachRefusalCode } from '../../proactive/events/event-queue.js';
 import { PiSituationError, type PiSituationService } from '../situation.js';
 import type { PiProactiveEvidence } from '../store.js';
 import { shouldRedact } from '../../vault/index.js';
@@ -32,6 +32,56 @@ const noteName = /^[^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf}.][^/\\:*?"<>|#%^[\]\p{Cc}\p{Cf
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const sameInstant = (a: string | null, b: string | null) => a !== null && b !== null && Date.parse(a) === Date.parse(b);
+
+/** A cited ref or identity is the entry's own, or another name the wake printed for that event. */
+function namesMatch(candidate: PiProactiveEvidence, claimed: PiProactiveEvidence): boolean {
+  const named = (name: string | null) => name === null || candidate.names?.includes(name) === true;
+  return (claimed.ref === null || candidate.ref === claimed.ref || named(claimed.ref)) &&
+    (claimed.identity === null || candidate.identity === claimed.identity || named(claimed.identity));
+}
+
+/** The wake's event IDs a model can cite, as `id (source)`. Server-held identifiers only, never message text. */
+function offeredEvents(brain: PiBrainRun, source?: string): string {
+  const ids = new Map<string, string>();
+  for (const entry of brain.evidence ?? []) {
+    if (entry.origin === 'event' && entry.ref !== null && (source === undefined || entry.source === source)) ids.set(entry.ref, entry.source);
+  }
+  const listed = [...ids].slice(0, 8).map(([id, from]) => `${id} (${from})`);
+  return listed.length > 0 ? listed.join(', ') + (ids.size > listed.length ? ', …' : '') : 'none';
+}
+
+/** What to change for a claimed tuple that matches nothing the server offered. Names fields and server-held IDs only. */
+function noMatchAdvice(offered: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence, brain: PiBrainRun): string {
+  const lead = `The ${claimed.source} evidence does not match this wake or the current situation.`;
+  const sameSource = offered.filter(entry => entry.source === claimed.source);
+  if (sameSource.some(entry => namesMatch(entry, claimed))) {
+    return `${lead} Its ref and identity are known but observedAt or verifiedAt differ: copy both exactly from the printed wake line or the read result, or cite the event in eventIds. Nothing was sent.`;
+  }
+  if (sameSource.some(entry => sameInstant(entry.observedAt, claimed.observedAt) && sameInstant(entry.verifiedAt, claimed.verifiedAt))) {
+    return `${lead} Its times are known but the ref or identity differ: use the event ID at the start of the wake line as ref, or cite the event in eventIds. Nothing was sent.`;
+  }
+  const events = offeredEvents(brain, claimed.source);
+  return events === 'none'
+    ? `${lead} This wake offered no ${claimed.source} event; offered events: ${offeredEvents(brain)}. Cite one of them in eventIds, or read the ${claimed.source} record and copy the evidence tuple it returns. Nothing was sent.`
+    : `${lead} Offered ${claimed.source} events: ${events}. Cite one in eventIds, or read the record again and copy the evidence tuple it returns. Nothing was sent.`;
+}
+
+/** The evidence fields that fail validation, so a refusal can name what to correct. */
+function invalidEvidenceFields(value: unknown): string {
+  if (!isRecord(value)) return 'evidence entry';
+  const instant = (field: unknown) => typeof field === 'string' && Number.isFinite(Date.parse(field));
+  const bad = [
+    ['source', typeof value.source === 'string' && (sourceIds as readonly string[]).includes(value.source)],
+    ['ref', value.ref === null || typeof value.ref === 'string'],
+    ['identity', value.identity === null || typeof value.identity === 'string'],
+    ['label', typeof value.label === 'string' && value.label.trim().length > 0],
+    ['observedAt', value.observedAt === null || instant(value.observedAt)],
+    ['verifiedAt', instant(value.verifiedAt)],
+  ].filter(([, ok]) => !ok).map(([field]) => field);
+  return bad.join(', ');
 }
 
 /** The wake this call belongs to, proven by the live grant of a brain run. Anything else is refused. */
@@ -144,8 +194,17 @@ export function createBrainTools(options: {
         throw new ToolRefusal('The 07:00 morning check-in is delivered from your final answer; do not call message_dan for this slot.');
       }
       const brain = grant.brain!;
-      const refuse = (reason: OutreachHoldReason, message: string): never => {
-        brain.outreachHeld = reason;
+      // The hold describes the latest call: a retry that succeeds must leave nothing held.
+      delete brain.outreachHeld;
+      delete brain.holdCode;
+      const hold = (code: OutreachRefusalCode) => {
+        brain.outreachHeld = outreachRefusalReason(code);
+        brain.holdCode = code;
+        const seen = (brain.refusalCodes ??= []);
+        if (seen.length < 16) seen.push(code);
+      };
+      const refuse = (code: OutreachRefusalCode, message: string): never => {
+        hold(code);
         throw new ToolRefusal(message);
       };
       const text = isRecord(input) && typeof input.text === 'string' ? input.text : '';
@@ -169,12 +228,14 @@ export function createBrainTools(options: {
         : [];
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? input.eventIds : [];
       if (eventIds.length > MAX_WAKE_EVENTS || new Set(eventIds).size !== eventIds.length) {
-        return refuse('invalid_message', 'Use each offered event ID at most once.');
+        return refuse('event_repeat', `Use each offered event ID at most once, and at most ${MAX_WAKE_EVENTS} in total. Nothing was sent.`);
       }
       const citedEvents: PiProactiveEvidence[] = [];
       for (const eventId of eventIds) {
         const refs = brain.evidence?.filter(entry => entry.origin === 'event' && entry.ref === eventId);
-        if (!refs?.length) return refuse('missing_evidence', 'That event ID is not in this wake.');
+        if (!refs?.length) {
+          return refuse('event_unknown', `That event ID is not in this wake. Offered event IDs: ${offeredEvents(brain)}. Copy one exactly from the start of a wake line, before its first "|". Nothing was sent.`);
+        }
         citedEvents.push(...refs);
       }
       const evidence: PiProactiveEvidence[] = [];
@@ -188,19 +249,20 @@ export function createBrainTools(options: {
               !Number.isFinite(Date.parse(value.observedAt)))) ||
             typeof value.verifiedAt !== 'string' ||
             !Number.isFinite(Date.parse(value.verifiedAt))) {
-          return refuse('missing_evidence', 'The source evidence is invalid. Nothing was sent.');
+          return refuse('evidence_invalid', `The evidence field(s) ${invalidEvidenceFields(value)} are invalid. Copy each tuple exactly as printed or returned (source, ref, identity, label, observedAt, verifiedAt; ref, identity and observedAt may be null), or cite the waking events in eventIds. Nothing was sent.`);
         }
-        if (shouldRedact(JSON.stringify(value))) {
-          return refuse('missing_evidence', 'Source evidence cannot contain secrets or credentials. Nothing was sent.');
+        // The aliases of a cited event are server-held and never stored; only what is displayed and stored is checked.
+        if (shouldRedact(JSON.stringify({ ...value, names: undefined }))) {
+          return refuse('secret_marker', `The ${value.source} evidence text looks like a credential or one-time code, so it cannot be cited. Cite other evidence, or do not message about this item. Nothing was sent.`);
         }
         if (Date.parse(value.verifiedAt) > options.now().getTime() + 5 * 60_000) {
-          return refuse('missing_evidence', 'The source evidence claims a future observation. Nothing was sent.');
+          return refuse('future_time', `The ${value.source} evidence claims a verifiedAt in the future. Copy verifiedAt exactly from the wake line or the read result. Nothing was sent.`);
         }
         const maxAge = value.source === 'location'
           ? 6 * 60 * 60_000
           : 24 * 60 * 60_000;
         if (options.now().getTime() - Date.parse(value.verifiedAt) > maxAge) {
-          return refuse('missing_evidence', 'The source evidence is too old to use proactively. Nothing was sent.');
+          return refuse('too_old', `The ${value.source} evidence was verified more than ${maxAge / 3_600_000} hours ago and is too old to use proactively. Read the source again and cite the new tuple, or leave this evidence out. Nothing was sent.`);
         }
         evidence.push({
           source: value.source,
@@ -218,7 +280,18 @@ export function createBrainTools(options: {
           !['personal', 'work', 'unknown'].includes(suggestionScope) ||
           evidenceSources.length === 0 || relatedCategories.length > 4 ||
           submittedEvidence.length > 8 || followUpIds.length > 8) {
-        return refuse('invalid_message', 'The delivery policy metadata is invalid. Nothing was sent.');
+        const bad = [
+          !category || !findingCategories.includes(category) ? 'category' : '',
+          !suggestionScope || !['personal', 'work', 'unknown'].includes(suggestionScope) ? 'suggestionScope' : '',
+          evidenceSources.length === 0 ? 'evidenceSources (list at least one valid source)' : '',
+          relatedCategories.length > 4 ? 'relatedCategories (at most 4)' : '',
+          submittedEvidence.length > 8 ? 'evidence (at most 8)' : '',
+          followUpIds.length > 8 ? 'followUpIds (at most 8)' : '',
+        ].filter(Boolean);
+        return refuse('metadata_invalid', `The delivery policy metadata is invalid: ${bad.join(', ')}. Correct ${bad.length > 1 ? 'them' : 'it'} and send again. Nothing was sent.`);
+      }
+      if (!text.trim() || Array.from(text).length > MAX_BRAIN_MESSAGE_CHARACTERS || shouldRedact(text)) {
+        return refuse('text_invalid', `The message text must be 1 to ${MAX_BRAIN_MESSAGE_CHARACTERS} characters of your own words and must not contain credentials, passwords or one-time codes. Shorten it or remove such text and send again. Nothing was sent.`);
       }
       if (hasTravelEvidence(text, []) && !relatedCategories.includes('travel')) relatedCategories.push('travel');
       try {
@@ -226,31 +299,37 @@ export function createBrainTools(options: {
           options.proactive.settings.read(),
           options.proactive.sources.list(),
         ]);
-        if (!proactiveEvidenceSourcesAllowed(settings, evidenceSources) ||
-            !findingAllowed(settings, category, suggestionScope, relatedCategories)) {
-          return refuse('source_policy', 'The current Proactive source, category or scope policy does not allow this message. Nothing was sent.');
+        const sourcesAllowed = proactiveEvidenceSourcesAllowed(settings, evidenceSources);
+        if (!sourcesAllowed || !findingAllowed(settings, category, suggestionScope, relatedCategories)) {
+          return refuse('policy_off', sourcesAllowed
+            ? 'The current Proactive settings turn off this category or suggestion scope (including a related Travel or Weather category). Nothing was sent; choose a category and scope the settings allow, or do not send.'
+            : 'The current Proactive settings turn off one of the sources in evidenceSources. Nothing was sent; do not send a message that relies on a switched-off source.');
         }
         if (evidence.length > 0) {
           const represented = new Set(evidence.map(({ source }) => source));
-          if (evidenceSources.some((source) => !represented.has(source)) ||
-              [...represented].some((source) => !evidenceSources.includes(source as SourceId))) {
-            return refuse('missing_evidence', 'The exact evidence and declared evidence sources do not match. Nothing was sent.');
+          const uncovered = evidenceSources.filter((source) => !represented.has(source));
+          const undeclared = [...represented].filter((source) => !evidenceSources.includes(source as SourceId));
+          if (uncovered.length > 0 || undeclared.length > 0) {
+            return refuse('sources_mismatch', [
+              'The exact evidence and declared evidence sources do not match.',
+              uncovered.length > 0 ? `evidenceSources lists ${uncovered.join(', ')} but no evidence is cited from it: cite evidence from that source, or remove it from evidenceSources.` : '',
+              undeclared.length > 0 ? `Evidence is cited from ${undeclared.join(', ')} but evidenceSources does not list it: add it to evidenceSources.` : '',
+              'Nothing was sent.',
+            ].filter(Boolean).join(' '));
           }
           if (evidence.some((entry) =>
             (entry.ref === null && entry.identity === null) || entry.observedAt === null)) {
-            return refuse('missing_evidence', 'Exact source evidence needs an identity and observation time. Nothing was sent.');
+            return refuse('no_identity_time', 'Each evidence tuple needs a ref or identity and an observedAt. Copy them from the printed wake line or the read result, or cite the waking events in eventIds. Nothing was sent.');
           }
         } else {
-          return refuse('missing_evidence', 'Exact source evidence is required for a proactive message. Nothing was sent.');
+          return refuse('no_evidence', 'Exact source evidence is required for a proactive message: pass the IDs of the waking events in eventIds, or an evidence tuple copied from a read result. Nothing was sent.');
         }
         const findEvidence = (pool: readonly PiProactiveEvidence[], claimed: PiProactiveEvidence) =>
           pool.find((candidate) =>
             candidate.source === claimed.source &&
-            (candidate.observedAt !== null && claimed.observedAt !== null &&
-              Date.parse(candidate.observedAt) === Date.parse(claimed.observedAt)) &&
+            sameInstant(candidate.observedAt, claimed.observedAt) &&
             Date.parse(candidate.verifiedAt) === Date.parse(claimed.verifiedAt) &&
-            (claimed.ref === null || candidate.ref === claimed.ref) &&
-            (claimed.identity === null || candidate.identity === claimed.identity));
+            namesMatch(candidate, claimed));
         const wakeEvidence = brain.evidence ?? [];
         const needsSituation = followUpIds.length > 0 || evidence.some(claimed => !findEvidence(wakeEvidence, claimed));
         const view = needsSituation
@@ -259,7 +338,7 @@ export function createBrainTools(options: {
             : undefined
           : undefined;
         if (followUpIds.length > 0 && !view) {
-          return refuse('missing_evidence', 'The pending follow-ups could not be verified. Nothing was sent.');
+          return refuse('followup_unverified', 'The pending follow-ups could not be verified right now. Send again without followUpIds, or later. Nothing was sent.');
         }
         const statusBySource = new Map(sourceStatuses.map((status) => [status.id, status]));
         const offeredEvidence: PiProactiveEvidence[] = [
@@ -284,28 +363,32 @@ export function createBrainTools(options: {
           const known = findEvidence(authoritativeEvidence, claimed);
           if (!known) {
             // Evidence the server did offer, but verified before its source was switched off, is not a made-up tuple.
-            return refuse('missing_evidence', findEvidence(offeredEvidence, claimed)
-              ? `The ${claimed.source} evidence was verified before that source was last switched off in Proactive settings, so it can no longer be cited; only a newer observation can. Nothing was sent.`
-              : 'The evidence source, identity or observation does not match this wake or the current situation. Nothing was sent.');
+            return findEvidence(offeredEvidence, claimed)
+              ? refuse('source_off_since', `The ${claimed.source} evidence was verified before that source was last switched off in Proactive settings, so it can no longer be cited; only a newer observation can. Read the record again and cite the new tuple, or leave this evidence out. Nothing was sent.`)
+              : refuse('no_match', noMatchAdvice(offeredEvidence, claimed, brain));
           }
-          return { ...known };
+          // The aliases only helped to find the entry; stored evidence is the server's own tuple.
+          const { names, ...canonical } = known;
+          void names;
+          return canonical;
         });
         if (canonicalEvidence.some(entry => entry.xDelivery === 'inbox_only')) {
-          return refuse('source_policy', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
+          return refuse('x_inbox_only', 'The owner selected Inbox for this watched X post. Add the finding to its Inbox item.');
         }
         if (canonicalEvidence.every(entry => entry.xDelivery === 'already_notified')) {
-          return refuse('repeat', 'This X alert has already been delivered. Add context to its Inbox item, or cite additional evidence for a new finding.');
+          return refuse('x_notified', 'This X alert has already been delivered. Add context to its Inbox item, or cite additional evidence for a new finding.');
         }
         if (category === 'weather' || relatedCategories.includes('weather') || evidenceSources.includes('weather')) {
           const forecast = await options.weather?.read({ now: options.now(), settings, signal });
           if (!forecast || !supportsWeatherMessage(forecast.facts, canonicalEvidence)) {
-            return refuse('missing_evidence', 'Weather outreach needs the upcoming calendar activity and its stored adverse forecast. Nothing was sent.');
+            return refuse('weather_unsupported', 'Weather outreach needs evidence from both the upcoming calendar event (source calendar) and its stored adverse forecast (source weather). Cite both and list both in evidenceSources, or send without weather. Nothing was sent.');
           }
         }
         if (followUpIds.length > 0 && view) {
           const available = new Set(view.state?.followUps.map(({ id }) => id) ?? []);
-          if (followUpIds.some((id) => !available.has(id))) {
-            return refuse('missing_evidence', 'A pending follow-up is stale, disabled or no longer current. Nothing was sent.');
+          const stale = followUpIds.filter((id) => !available.has(id));
+          if (stale.length > 0) {
+            return refuse('followup_stale', `Pending follow-up ${stale.slice(0, 4).join(', ')} is stale, disabled or no longer current. Remove ${stale.length > 1 ? 'them' : 'it'} from followUpIds and send again. Nothing was sent.`);
           }
         }
         const watches = canonicalEvidence.filter(entry => entry.xDelivery === 'inbox' || entry.xDelivery === 'push');
@@ -318,9 +401,6 @@ export function createBrainTools(options: {
         if (watches.length) {
           // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
-          if (!text.trim() || Array.from(text).length > MAX_BRAIN_MESSAGE_CHARACTERS || shouldRedact(text)) {
-            throw new ToolRefusal('Give a brief finding in your own words without sensitive data.');
-          }
           const item = await options.deliverXFinding(watches, notificationTitle?.trim() || 'X watch update', text.trim(), signal);
           if (!brain.wrote.includes(item.path)) brain.wrote.push(item.path);
           if (item.inboxOnly) return { delivery: 'inbox', path: item.path, pushed: false };
@@ -363,10 +443,9 @@ export function createBrainTools(options: {
         };
       } catch (error) {
         if (error instanceof BrainCommsRefusal) {
-          brain.outreachHeld = error.reason === 'daily_limit' ? 'message_limit'
-            : error.reason === 'duplicate' ? 'repeat' : 'delivery_error';
-        } else {
-          brain.outreachHeld ??= 'delivery_error';
+          hold(error.reason === 'daily_limit' ? 'daily_limit' : error.reason === 'duplicate' ? 'duplicate_text' : 'delivery_refused');
+        } else if (!brain.holdCode) {
+          hold('delivery_failed');
         }
         return translate(error);
       }

@@ -230,6 +230,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
     });
     expect(refused).toMatchObject({ outcome: 'refused' });
     expect(grant.brain?.outreachHeld).toBe('source_policy');
+    expect(grant.brain?.holdCode).toBe('policy_off');
     expect(pushes).toEqual([]);
   });
 
@@ -259,6 +260,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       outcome: 'refused',
       result: { refused: expect.stringContaining('does not match') },
     });
+    expect(grant.brain).toMatchObject({ outreachHeld: 'missing_evidence', holdCode: 'no_match' });
     expect(pushes).toEqual([]);
   });
 
@@ -325,6 +327,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       outcome: 'refused',
       result: { refused: expect.stringContaining('The factory evidence was verified before that source was last switched off') },
     });
+    expect(grant.brain?.holdCode).toBe('source_off_since');
     expect(pushes).toEqual([]);
     // Only evidence the server really offered gets that explanation; a made-up tuple is still told it does not match.
     const invented = await tool('call_tool', {
@@ -413,6 +416,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       outcome: 'refused',
       result: { refused: expect.stringContaining('generation changed') },
     });
+    expect(grant.brain).toMatchObject({ outreachHeld: 'delivery_error', holdCode: 'delivery_refused' });
     expect(pushes).toEqual([]);
     expect(conversations.proactiveReceipts.size).toBe(0);
   });

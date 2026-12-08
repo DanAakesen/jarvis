@@ -253,6 +253,16 @@ describe('reply notification contract', () => {
       .toBe('The accounting model is ready for review.');
   });
 
+  it('shows a Markdown link in a reply preview as its label and cuts at a word boundary', () => {
+    const url = 'https://example.test/files/Quarterly%20Plan_(draft)%20v2.md?token=a%2Fb';
+    expect(safeReplyNotificationPreview(`**Done:** see [the _final_ plan](${url}) today`))
+      .toBe('Done: see the final plan today');
+    const preview = safeReplyNotificationPreview(`Read [the plan](${url}) ${'words '.repeat(60)}`);
+    expect([...preview].length).toBeLessThanOrEqual(160);
+    expect(preview.startsWith('Read the plan words words')).toBe(true);
+    expect(preview).toMatch(/ words…$/u);
+  });
+
   it('carries the exact session and message identity', () => {
     const payload = JSON.parse(replyNotificationPayload({
       ...delivery(), notificationTitle: 'A proactive subject',
@@ -281,6 +291,29 @@ describe('reply notification contract', () => {
         alert: { title: 'Morning check-in', body: proactiveText },
       },
     });
+  });
+
+  it('sends a proactive message as plain text while the stored Chat text keeps its Markdown', () => {
+    const url = 'https://example.test/files/Quarterly%20Plan_(draft)%20v2.md?token=a%2Fb&x=%28y%29';
+    const proactiveText = `## Plan\n\n- Review [the **final** plan](${url}) before 10:00\n- Call _Anna_ about \`room 4\``;
+    const input = { ...delivery(), proactiveText, notificationTitle: 'Review [the plan](https://example.test/x)' };
+    const alert = JSON.parse(replyNotificationPayload(input).toString('utf8')).aps.alert;
+    expect(alert).toEqual({
+      title: 'Review the plan',
+      body: 'Plan\n\nReview the final plan before 10:00\nCall Anna about room 4',
+    });
+    expect(JSON.stringify(alert)).not.toMatch(/https?:|\]\(|\*\*/u);
+    expect(input.proactiveText).toBe(proactiveText);
+  });
+
+  it('cuts a long proactive message at a word boundary within the APNs payload limit', () => {
+    const text = `Read [the plan](https://example.test/plan_(v2)%20x) now. ${'alpha beta gamma '.repeat(400)}`;
+    const payload = JSON.parse(replyNotificationPayload({ ...delivery(), proactiveText: text }).toString('utf8'));
+    const body: string = payload.aps.alert.body;
+    expect(Buffer.byteLength(JSON.stringify(payload))).toBeLessThanOrEqual(4096);
+    expect(body.startsWith('Read the plan now. alpha beta gamma')).toBe(true);
+    expect(body).toMatch(/(?:alpha|beta|gamma)…$/u);
+    expect(body).not.toContain('example.test');
   });
 
   it('preserves proactive text up to the APNs payload limit without splitting a grapheme', () => {

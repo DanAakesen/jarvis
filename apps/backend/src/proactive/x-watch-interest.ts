@@ -88,12 +88,18 @@ export function compileXInterest(interest: string) {
     const excluded = group[0]!.map(word => ' -"' + word + '"').join('');
     if (Buffer.byteLength(query + excluded) <= 440) query += excluded;
   }
+  const excluded = (text: string) => {
+    const body = ' ' + words(text).join(' ') + ' ';
+    const present = (term: Term) => term.some(word => body.includes(' ' + word + ' '));
+    return negative.some(group => group.every(present));
+  };
   return {
     query,
+    excluded,
     matches(text: string) {
       const body = ' ' + words(text).join(' ') + ' ';
       const present = (term: Term) => term.some(word => body.includes(' ' + word + ' '));
-      return !negative.some(group => group.every(present)) && alternatives.some(group => group.every(present));
+      return !excluded(text) && alternatives.some(group => group.every(present));
     },
   };
 }

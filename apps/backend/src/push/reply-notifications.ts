@@ -6,10 +6,10 @@ import type {
   ReplyNotificationStore,
 } from '../database/reply-notification-store.js';
 import type { ApprovalNotificationSender } from './approval-notifications.js';
+import { markdownToPlainText, shortenAtWord } from './notification-text.js';
 
 const replyCategory = 'jarvis.reply';
 const redactedReply = 'New reply from Jarvis';
-const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
 const previewTail = /[ \u200d]+$/u;
 const retryBackoffMs = [1_000, 5_000, 20_000, 60_000] as const;
 const maxApnsPayloadBytes = 4_096;
@@ -37,7 +37,7 @@ export interface ReplyNotificationWorkerOptions {
 }
 
 function previewLine(text: string): string {
-  return Array.from(text, (character) => {
+  return Array.from(markdownToPlainText(text), (character) => {
     const codePoint = character.codePointAt(0);
     return codePoint !== undefined &&
       (codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f))
@@ -48,12 +48,7 @@ function previewLine(text: string): string {
 
 function clipPreview(line: string, limit: number): string {
   const cleaned = line.replace(previewTail, '');
-  const characters = Array.from(cleaned);
-  if (characters.length <= limit) return cleaned || redactedReply;
-  // Keep the code-point cap; Segmenter rounds the UTF-16 offset down to a whole grapheme.
-  const cut = characters.slice(0, limit - 3).join('').length;
-  const end = graphemes.segment(cleaned).containing(cut)!.index;
-  return `${cleaned.slice(0, end).replace(previewTail, '')}...`;
+  return shortenAtWord(cleaned, (candidate) => Array.from(candidate).length <= limit) || redactedReply;
 }
 
 export function safeReplyNotificationPreview(text: string): string {
@@ -104,8 +99,7 @@ function fallbackProactiveTitle(input: {
 }
 
 function proactiveAlert(text: string, context: Parameters<typeof fallbackProactiveTitle>[0]): { title: string; body: string } {
-  const body = text
-    .replace(/\r\n?/gu, '\n')
+  const body = markdownToPlainText(text)
     // Keep line breaks for APNs while removing non-display control characters.
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, ' ')
@@ -139,22 +133,9 @@ function boundedProactivePayload(input: {
   const fullPayload = replyPayload(input);
   if (fullPayload.length <= maxApnsPayloadBytes) return fullPayload;
 
-  const bodyParts = Array.from(graphemes.segment(input.alert.body), ({ segment }) => segment);
-  let low = 0;
-  let high = bodyParts.length;
-  let best = replyPayload({ ...input, alert: { ...input.alert, body: '…' } });
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const body = `${bodyParts.slice(0, middle).join('').replace(previewTail, '')}…`;
-    const candidate = replyPayload({ ...input, alert: { ...input.alert, body } });
-    if (candidate.length <= maxApnsPayloadBytes) {
-      best = candidate;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return best;
+  const body = shortenAtWord(input.alert.body, (candidate) =>
+    replyPayload({ ...input, alert: { ...input.alert, body: candidate } }).length <= maxApnsPayloadBytes);
+  return replyPayload({ ...input, alert: { ...input.alert, body } });
 }
 
 export function serializeReplyNotificationEvidence(

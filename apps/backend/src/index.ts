@@ -1302,6 +1302,7 @@ try {
       brain: () => brainHandle,
     })
     : undefined;
+  const liveXContext = createLiveXContext();
   const piModule = {
     id: 'pi',
     tools: [
@@ -1323,7 +1324,7 @@ try {
         proactive: proactiveStore,
         area: piArea,
         inbox: inboxStore,
-        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist) } : {}),
+        ...(inboxStore ? { deliverXFinding: createXFindingDelivery(inboxStore, inboxIndex, readXWatchlist, liveXContext.textUnavailable) } : {}),
         ...(piSituationService ? { situation: piSituationService } : {}),
         now: () => new Date(),
       }) : []),
@@ -1971,7 +1972,6 @@ try {
       ].filter(Boolean).join('\n');
     }
     : undefined;
-  const liveXContext = createLiveXContext();
   let xStatus: ReturnType<typeof createTiboResetStream>['status'] | undefined;
   if (config.proactiveEnabled && inboxStore && readXWatchlist && chatDelivery && xPosts) {
     const posts = xPosts;
@@ -1985,6 +1985,14 @@ try {
     const stream = createTiboResetStream({
       getWatchlist: readXWatchlist,
       receive: async (postId, watchIds, receivedAt, notice, _signal, liveText) => {
+        if (notice?.semanticReviewCandidate) {
+          liveXContext.offer(postId, liveText);
+          // Persist only the candidate flag and IDs so the standard retry worker can
+          // enqueue after a restart or transient event-store failure. Post text remains ephemeral.
+          await posts.receive(postId, watchIds, receivedAt, notice);
+          delivery.wake();
+          return;
+        }
         if (notice) liveXContext.offer(postId, liveText);
         await posts.receive(postId, watchIds, receivedAt, notice);
         if (notice) delivery.wake();

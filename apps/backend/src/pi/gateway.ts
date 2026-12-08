@@ -1576,6 +1576,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       staleSourceCount: grant?.activation?.staleSources ?? 0,
       actionCount: grant?.actions.count ?? 0,
       pushCount: grant?.brain?.sent.length ?? grant?.pushes.count ?? 0,
+      ...(grant?.brain?.holdCode ? { holdCode: grant.brain.holdCode } : {}),
+      ...(grant?.brain?.refusalCodes?.length ? { refusalCodes: grant.brain.refusalCodes.join(',') } : {}),
     });
     reportRuntime('chat', outcome, 'brain');
     return {
