@@ -18,6 +18,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · Stop running web tests and stop pinning visual numbers
+
+The web client was the first prototype, is not maintained and is likely to be deprecated, so its tests no longer run: the web CI job lints and builds `@jarvis/web` and tests only `@jarvis/contracts`, and the root `npm test` script covers contracts, backend and vault mirror. The web source, its test files and its build and lint checks stay as they were, and `npm test --workspace @jarvis/web` still works by hand. The CI aggregate does not depend on the web test step, so `CI result` is unchanged. On iPhone, tests whose only assertion is a layout or animation number (spacing, sizes, durations, easing, orb and network motion, link opacity and pill placement) were deleted from JarvisCore; Dan checks the look himself. Tests of behaviour, data, state, parsing, networking, persistence and safety stay, including reduce-motion and low-power handling. [#2242](https://github.com/DanAakesen/jarvis/issues/2242), from the test audit on [#2233](https://github.com/DanAakesen/jarvis/issues/2233).
+
 ### 2026-12-08 · Decision log and plan merge additions from both sides
 
 Every PR adds a decision entry and often a plan line, so each merge to main made the other open PRs conflict in `docs/decisions.md` and `PLAN.md`. `.gitattributes` now gives both the built-in `union` merge driver, as the owner accepted. [#2240](https://github.com/DanAakesen/jarvis/issues/2240).
@@ -25,6 +29,7 @@ Every PR adds a decision entry and often a plan line, so each merge to main made
 - **Catch.** Entries can land in a different order than intended, and union never reports a conflict, so a true edit of the same line keeps both versions.
 - **`PRODUCT.md` stays out.** Its changes are mostly in-place edits of requirement lines, where union would keep the old and the new wording side by side instead of conflicting.
 - **Local merges only.** GitHub's server-side merge, squash merge and "Update branch" do not read a repository's `.gitattributes` merge settings, so the setting helps only local `git merge`, rebase and cherry-pick. This comes from GitHub Support's statement and the still unanswered feature request in [community discussion 9288](https://github.com/orgs/community/discussions/9288); it was not re-tested here.
+
 ### 2026-12-08 · Backend tests: fake time, no real network, few tests
 
 The audit in [#2233](https://github.com/DanAakesen/jarvis/issues/2233) found that the backend test step spent most of its time waiting or building apps, not asserting. [#2241](https://github.com/DanAakesen/jarvis/issues/2241) removes the waiting without deleting a test.

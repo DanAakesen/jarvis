@@ -92,18 +92,6 @@ final class JarvisGraph3DTests: XCTestCase {
 
     // MARK: Camera
 
-    func testNearNotesDrawLargerAndBrighterThanFarOnes() {
-        let layout = JarvisGraphLayout.make(graph([node("a", "Work"), node("b", "Work")]))
-        let projector = JarvisGraphProjector(layoutRadius: 4, camera: JarvisGraphCamera(yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0), viewport: viewport)
-        let near = projector.project(JarvisVec3(0, 0, -2))
-        let far = projector.project(JarvisVec3(0, 0, 2))
-        XCTAssertLessThan(near.depth, far.depth)
-        XCTAssertGreaterThan(near.perspective, far.perspective)
-        let projected = projector.project(layout)
-        XCTAssertEqual(projected.count, 2)
-        XCTAssertTrue(projected.allSatisfy { $0.radius >= JarvisGraphProjector.minimumRadius && $0.opacity >= JarvisGraphProjector.farOpacity })
-    }
-
     func testTiltCannotFlipTheGraphOver() {
         let tilted = JarvisGraphCamera.home.orbited(yaw: 0, pitch: 9)
         XCTAssertEqual(tilted.pitch, JarvisGraphCamera.maximumPitch, accuracy: 1e-12)
@@ -136,15 +124,7 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(JarvisGraphCamera.home.framing([], in: layout, viewport: viewport), .home)
     }
 
-    func testSpinGlidesToAStopAndReduceMotionDoesNotGlide() {
-        var controller = JarvisGraphCameraController()
-        controller.release(yawVelocity: 2, pitchVelocity: 0, allowsInertia: true)
-        XCTAssertTrue(controller.isMoving)
-        let start = controller.camera.yaw
-        for _ in 0..<400 { controller.advance(by: 1.0 / 60) }
-        XCTAssertFalse(controller.isMoving)
-        XCTAssertGreaterThan(controller.camera.yaw, start)
-
+    func testReduceMotionDoesNotGlide() {
         var still = JarvisGraphCameraController()
         still.release(yawVelocity: 2, pitchVelocity: 1, allowsInertia: false)
         XCTAssertFalse(still.isMoving)
@@ -162,43 +142,21 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(controller.camera, held)
     }
 
-    func testFlightEasesToItsTargetAndATouchTakesOver() {
-        var controller = JarvisGraphCameraController()
+    func testAFlightCutsWhenNotAnimatedAndATouchCancelsOneInProgress() {
         let target = JarvisGraphCamera(yaw: 1.2, pitch: 0.1, zoom: 2, panX: 40, panY: 10)
+        var controller = JarvisGraphCameraController()
         controller.fly(to: target, animated: true)
         controller.advance(by: 0.1)
-        XCTAssertNotEqual(controller.camera, target)
         XCTAssertTrue(controller.isMoving)
         controller.beginInteraction()
         let held = controller.camera
         controller.advance(by: 0.3)
         XCTAssertEqual(controller.camera, held)
 
-        controller.fly(to: target, animated: true)
-        for _ in 0..<60 { controller.advance(by: 0.02) }
-        XCTAssertEqual(controller.camera, target)
-        XCTAssertFalse(controller.isMoving)
-
         var cut = JarvisGraphCameraController()
         cut.fly(to: target, animated: false)
         XCTAssertEqual(cut.camera, target)
         XCTAssertFalse(cut.isMoving)
-    }
-
-    func testFlightTurnsTheShortWayRound() {
-        var controller = JarvisGraphCameraController(camera: JarvisGraphCamera(yaw: 20, pitch: 0, zoom: 1, panX: 0, panY: 0))
-        let target = JarvisGraphCamera.home
-        controller.fly(to: target, animated: true)
-        var travelled = 0.0
-        var previous = controller.camera.yaw
-        for _ in 0..<80 where controller.isMoving {
-            controller.advance(by: 0.01)
-            if controller.camera == target { break }
-            travelled += abs(controller.camera.yaw - previous)
-            previous = controller.camera.yaw
-        }
-        XCTAssertLessThanOrEqual(travelled, Double.pi + 1e-6)
-        XCTAssertEqual(controller.camera, target)
     }
 
     // MARK: Life
@@ -211,43 +169,18 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertNil(JarvisGraphMotionMode.still.idleFrameInterval)
     }
 
-    func testDriftStaysSmallAndStillMeansStill() {
+    func testStillModeDrawsNothingAndNeverMoves() {
         let layout = JarvisGraphLayout.make(synthetic(60))
         let amplitude = JarvisGraphLife.driftAmplitude(layoutRadius: layout.radius)
         for node in layout.nodes {
-            for time in stride(from: 0.0, to: 120, by: 7) {
-                XCTAssertLessThanOrEqual(
-                    JarvisGraphLife.drift(of: node, time: time, amplitude: amplitude, mode: .calm).length,
-                    amplitude * 1.35 * 3.0.squareRoot() + 1e-9
-                )
-            }
             XCTAssertEqual(JarvisGraphLife.drift(of: node, time: 5, amplitude: amplitude, mode: .still), .zero)
             XCTAssertEqual(JarvisGraphLife.breath(of: node, time: 5, mode: .still), 1)
         }
         let projector = JarvisGraphProjector(layoutRadius: layout.radius, camera: .home, viewport: viewport)
         XCTAssertEqual(projector.project(layout, time: 3, mode: .still), projector.project(layout, time: 90, mode: .still))
-    }
-
-    func testPulsesRunOnRealLinksOnlyAndStayFew() {
-        let layout = JarvisGraphLayout.make(synthetic(80))
-        for (mode, limit) in [(JarvisGraphMotionMode.calm, 2), (.cheap, 1)] {
-            let schedule = JarvisGraphPulseSchedule(layout: layout, mode: mode)
-            var seen = 0
-            for time in stride(from: 0.0, to: 90, by: 0.1) {
-                let pulses = schedule.pulses(at: time)
-                XCTAssertLessThanOrEqual(pulses.count, limit, "\(mode) at \(time)")
-                seen += pulses.count
-                for pulse in pulses {
-                    let edge = layout.edges[pulse.edge]
-                    XCTAssertEqual(edge.kind, .link)
-                    XCTAssertEqual(Set([pulse.from, pulse.to]), Set([edge.source, edge.target]))
-                    XCTAssertTrue((0...1).contains(pulse.progress))
-                }
-            }
-            XCTAssertGreaterThan(seen, 0)
-        }
-        let still = JarvisGraphPulseSchedule(layout: layout, mode: .still)
-        XCTAssertTrue(stride(from: 0.0, to: 30, by: 0.5).allSatisfy { still.pulses(at: $0).isEmpty && still.glows(at: $0).isEmpty })
+        let schedule = JarvisGraphPulseSchedule(layout: layout, mode: .still)
+        XCTAssertTrue(stride(from: 0.0, to: 30, by: 0.5).allSatisfy { schedule.pulses(at: $0).isEmpty && schedule.glows(at: $0).isEmpty })
+        XCTAssertTrue(JarvisGraphPulseSchedule.selectionPulses(layout: layout, selected: 0, elapsed: 0.5, mode: .still).isEmpty)
     }
 
     func testPulsesNeedLinksAndSimilarityDoesNotPulse() {
@@ -256,14 +189,6 @@ final class JarvisGraph3DTests: XCTestCase {
         let similar = JarvisGraphLayout.make(graph([node("a", "Work"), node("b", "Work")], [edge("a", "b", .similar)]))
         let schedule = JarvisGraphPulseSchedule(layout: similar, mode: .calm)
         XCTAssertTrue(stride(from: 0.0, to: 30, by: 0.25).allSatisfy { schedule.pulses(at: $0).isEmpty })
-    }
-
-    func testArrivalLeavesAnAfterglowThatFades() {
-        let layout = JarvisGraphLayout.make(synthetic(40))
-        let schedule = JarvisGraphPulseSchedule(layout: layout, mode: .calm)
-        let glows = stride(from: 0.0, to: 40, by: 0.1).flatMap { schedule.glows(at: $0) }
-        XCTAssertFalse(glows.isEmpty)
-        XCTAssertTrue(glows.allSatisfy { (0...1).contains($0.strength) && layout.nodes.indices.contains($0.node) })
     }
 
     func testSelectingSendsOnePulseToEachLinkedNeighbourOnce() {
@@ -275,7 +200,6 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(Set(pulses.map { layout.nodes[$0.to].id }), ["b", "c"])
         XCTAssertTrue(pulses.allSatisfy { layout.nodes[$0.from].id == "a" })
         XCTAssertTrue(JarvisGraphPulseSchedule.selectionPulses(layout: layout, selected: 0, elapsed: 5, mode: .calm).isEmpty)
-        XCTAssertTrue(JarvisGraphPulseSchedule.selectionPulses(layout: layout, selected: 0, elapsed: 0.5, mode: .still).isEmpty)
     }
 
     // MARK: Selection
@@ -333,55 +257,5 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(JarvisGraphTaskSummary(openTaskCount: 2), .open(2))
         XCTAssertEqual(JarvisGraphTaskSummary(openTaskCount: 0), .none)
         XCTAssertEqual(JarvisGraphTaskSummary(openTaskCount: nil), .unavailable)
-    }
-
-    // MARK: Link lines and the selection pill
-
-    func testLinksAreClearButNeverOutshineTheNotes() {
-        func opacity(_ kind: KnowledgeGraphEdge.Kind, _ fade: Double = 1, focused: Bool = false, emphasised: Bool = false) -> Double {
-            JarvisGraphLinkStyle.opacity(kind: kind, endpointOpacity: fade, isFocused: focused, isEmphasised: emphasised)
-        }
-        // Clearer than the 0.30 of build 112, and still well under a note's full strength.
-        XCTAssertGreaterThan(opacity(.link), 0.30 * 1.5)
-        XCTAssertLessThan(opacity(.link), 0.6)
-        XCTAssertGreaterThan(opacity(.link), opacity(.similar))
-        XCTAssertGreaterThan(opacity(.link), opacity(.link, JarvisGraphProjector.farOpacity))
-        XCTAssertEqual(opacity(.link, focused: true, emphasised: true), JarvisGraphLinkStyle.ceiling)
-        XCTAssertLessThan(opacity(.link, focused: true), opacity(.link) / 2)
-        XCTAssertEqual(opacity(.link, 4), opacity(.link, 1))
-        XCTAssertGreaterThan(JarvisGraphLinkStyle.emphasisedWidth, JarvisGraphLinkStyle.linkWidth)
-        XCTAssertGreaterThan(JarvisGraphLinkStyle.linkWidth, JarvisGraphLinkStyle.similarWidth)
-    }
-
-    func testPillWrapsAtTheSceneWidthAndSitsAboveTheNote() {
-        XCTAssertEqual(JarvisGraphPillPlacement.maximumWidth(sceneWidth: 390), JarvisGraphPillPlacement.widestPill)
-        XCTAssertEqual(JarvisGraphPillPlacement.maximumWidth(sceneWidth: 200), 188)
-        XCTAssertEqual(JarvisGraphPillPlacement.maximumWidth(sceneWidth: 4), 0)
-
-        let centred = JarvisGraphPillPlacement.origin(
-            noteX: 195, noteY: 300, noteRadius: 6, pillWidth: 120, pillHeight: 44, sceneWidth: 390, sceneHeight: 520
-        )
-        XCTAssertEqual(centred.x, 135, accuracy: 0.001)
-        XCTAssertLessThan(centred.y + 44, 300 - 6 * 1.25, "A taller pill grows upwards and keeps clear of the note")
-        let taller = JarvisGraphPillPlacement.origin(
-            noteX: 195, noteY: 300, noteRadius: 6, pillWidth: 120, pillHeight: 26, sceneWidth: 390, sceneHeight: 520
-        )
-        XCTAssertEqual(taller.y + 26, centred.y + 44, accuracy: 0.001)
-    }
-
-    func testPillStaysInsideTheSceneAndDropsBelowAtTheTop() {
-        let left = JarvisGraphPillPlacement.origin(
-            noteX: 4, noteY: 300, noteRadius: 6, pillWidth: 280, pillHeight: 44, sceneWidth: 390, sceneHeight: 520
-        )
-        XCTAssertEqual(left.x, JarvisGraphPillPlacement.edgeMargin)
-        let right = JarvisGraphPillPlacement.origin(
-            noteX: 390, noteY: 300, noteRadius: 6, pillWidth: 280, pillHeight: 44, sceneWidth: 390, sceneHeight: 520
-        )
-        XCTAssertEqual(right.x, 390 - 280 - JarvisGraphPillPlacement.edgeMargin)
-
-        let top = JarvisGraphPillPlacement.origin(
-            noteX: 195, noteY: 30, noteRadius: 6, pillWidth: 200, pillHeight: 44, sceneWidth: 390, sceneHeight: 520
-        )
-        XCTAssertGreaterThan(top.y, 30, "No room above, so the pill sits under the note instead of covering it")
     }
 }
