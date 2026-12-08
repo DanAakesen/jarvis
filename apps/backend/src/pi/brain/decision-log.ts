@@ -51,7 +51,9 @@ export function renderDecision(record: DecisionRecord): string {
     ...result.run.sent.flatMap(message => message.eventRefs?.length
       ? [`Chat message ${message.messageId} cites: ${message.eventRefs.join(', ')}.`]
       : []),
-    ...(result.run.sent.length === 0 && result.run.outreachHeld ? [`Delivery held: ${result.run.outreachHeld}.`] : []),
+    ...(result.run.sent.length === 0 && result.run.outreachHeld
+      ? [`Delivery held: ${result.run.outreachHeld}${result.run.holdCode ? ` (${result.run.holdCode})` : ''}.`] : []),
+    ...(result.run.refusalCodes?.length ? [`Delivery refusals in order: ${result.run.refusalCodes.join(', ')}.`] : []),
     result.run.wrote.length > 0 ? `Wrote: ${result.run.wrote.join(', ')}.` : 'Wrote: nothing.',
     ...(result.run.looked.length > 0 ? [`Looked at watches: ${result.run.looked.join(', ')}.`] : []),
     `Cost: ${result.usage.inputTokens} in (${result.usage.cachedTokens} cached), ${result.usage.outputTokens} out, ${result.costDkk.toFixed(4)} DKK${result.estimated ? ' (estimated)' : ''}.`,
