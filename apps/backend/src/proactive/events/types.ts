@@ -30,6 +30,80 @@ export function contextOnlyReason(event: Pick<ProactiveEventInput, 'source' | 'k
   return event.source === 'weather' ? 'weather_context_only' : undefined;
 }
 
+export type EventClass = 'owner' | 'background';
+
+interface OwnerEventRule {
+  readonly source: string;
+  /** Exact kinds. Every kind of the source when omitted. */
+  readonly kinds?: readonly string[];
+  readonly kindPrefix?: string;
+  /** A `detail` flag that must be true for the rule to match. */
+  readonly detailFlag?: string;
+}
+
+/**
+ * The one list of what Dan has to act on. A matching event is owner class: the queue claims it before everything else and
+ * its wake may use the full daily allowance. Everything that matches no rule is background class: GitHub activity,
+ * observations, timer reviews, worker and cost signals. Background-only wakes are paced through the day and can never take
+ * the turns kept for the scheduled runs and the owner reserve (`backgroundTurnBudget`), so an owner event usually still has
+ * a turn; they otherwise ride along in the next owner wake or scheduled run. The daily allowance itself still caps every wake.
+ * The in-memory queue and the SQL store both read this list, so they cannot drift. Change the owner class here. It is a
+ * stopgap until #2229 replaces it with a scored priority against an editable policy.
+ */
+export const OWNER_EVENT_RULES: readonly OwnerEventRule[] = [
+  { source: 'mail', kinds: ['message.new'] },
+  { source: 'calendar', kinds: ['event.created', 'event.moved', 'event.cancelled', 'event.updated', 'event.new_or_changed', 'calendar.clash'] },
+  // A non-baseline notes event is an edit Dan made. Jarvis-made and first-poll changes are stored as baseline.
+  { source: 'notes', kindPrefix: 'vault.' },
+  { source: 'followup' },
+  { source: 'reminder' },
+  { source: 'alert' },
+  // Urgent GitHub: a failed Deploy run, and a failed CI check on the default branch (its producer only reports those).
+  { source: 'github', kinds: ['workflow_run.failure'], detailFlag: 'deployment' },
+  { source: 'github', kinds: ['check_run.failure'] },
+];
+
+function matchesOwnerRule(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>, rule: OwnerEventRule): boolean {
+  return event.source === rule.source &&
+    (!rule.kinds || rule.kinds.includes(event.kind)) &&
+    (!rule.kindPrefix || event.kind.startsWith(rule.kindPrefix)) &&
+    (!rule.detailFlag || event.detail?.[rule.detailFlag] === true);
+}
+
+export function eventClass(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): EventClass {
+  return OWNER_EVENT_RULES.some(rule => matchesOwnerRule(event, rule)) ? 'owner' : 'background';
+}
+
+export function isOwnerEvent(event: Pick<ProactiveEventInput, 'source' | 'kind' | 'detail'>): boolean {
+  return eventClass(event) === 'owner';
+}
+
+/** Claim order: owner class first, then the order events arrived. Background starvation is bounded by that arrival order. */
+export function compareEventsForClaim(
+  left: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
+  right: Pick<QueuedEvent, 'source' | 'kind' | 'detail' | 'receivedAt'>,
+): number {
+  return Number(!isOwnerEvent(left)) - Number(!isOwnerEvent(right)) ||
+    left.receivedAt.getTime() - right.receivedAt.getTime();
+}
+
+const sqlLiteral = (value: string) => `N'${value.replaceAll("'", "''")}'`;
+const sqlLikePattern = (prefix: string) => sqlLiteral(prefix.replace(/[%_[]/gu, '[$&]') + '%');
+
+/** The same rules as SQL over `source`, `kind` and `detail_json`, for ordering rows in the database. */
+export const OWNER_EVENT_SQL_PREDICATE = '(' + OWNER_EVENT_RULES.map(rule => {
+  const parts = [`source = ${sqlLiteral(rule.source)}`];
+  if (rule.kinds) parts.push(`kind IN (${rule.kinds.map(sqlLiteral).join(', ')})`);
+  if (rule.kindPrefix) parts.push(`kind LIKE ${sqlLikePattern(rule.kindPrefix)}`);
+  if (rule.detailFlag) {
+    parts.push(`JSON_VALUE(CASE WHEN ISJSON(detail_json) = 1 THEN detail_json ELSE N'{}' END, ${sqlLiteral('$.' + rule.detailFlag)}) = N'true'`);
+  }
+  return `(${parts.join(' AND ')})`;
+}).join(' OR ') + ')';
+
+/** Owner class sorts first. */
+export const EVENT_CLAIM_ORDER_SQL = `CASE WHEN ${OWNER_EVENT_SQL_PREDICATE} THEN 0 ELSE 1 END, received_at, id`;
+
 /** The Proactive source switch that governs a bare event source, if there is one: GitHub and Worker results belong to Factory. */
 export function eventSourceSwitch(source: string): SourceId | undefined {
   if ((sourceIds as readonly string[]).includes(source)) return source as SourceId;

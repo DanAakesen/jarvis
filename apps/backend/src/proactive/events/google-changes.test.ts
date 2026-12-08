@@ -72,6 +72,8 @@ describe('Google proactive synchronization', () => {
     await f.poll('mail');
     await f.poll('mail');
     expect(f.events.map(e => e.kind)).toEqual(['message.new', 'message.read', 'message.archived']);
+    // Only the arrival may wake PI; reading and archiving are Dan's own actions coming back as evidence.
+    expect(f.events.map(e => e.baseline === true)).toEqual([false, true, true]);
     expect(f.events[0]?.detail).toMatchObject({ messageId: 'm', threadId: 't' });
     expect(f.events[2]?.detail).toMatchObject({ messageId: 'old', threadId: 'old-thread' });
     expect(JSON.stringify([...f.events, ...[...f.items.values()].map(m => [...m.values()])])).not.toContain('123456');
@@ -155,6 +157,48 @@ describe('Google proactive synchronization', () => {
     expect(f.events.map(e => e.kind)).toEqual(['event.moved', 'event.cancelled']);
     expect(f.events[0]?.detail).toMatchObject({ eventId: 'event-1', previousStart: '2027-07-14', start: '2027-09-10' });
     expect(f.events[1]?.detail).toMatchObject({ title: 'Offsite', start: '2027-09-10' });
+  });
+
+  it.each([
+    ['title', { summary: 'Planning review' }],
+    ['description', { description: 'Agenda: budget' }],
+    ['meeting link', { hangoutLink: 'https://meet.example.test/new' }],
+    ['conference entry point', { conferenceData: { entryPoints: [{ uri: 'https://zoom.example.test/j/1' }] } }],
+    ['attendee response', { attendees: [{ email: 'Lea@Example.test', responseStatus: 'declined' }, { email: 'me@example.test', responseStatus: 'accepted', self: true }] }],
+  ])('wakes for a changed %s and keeps a refresh with none of them changed as evidence', async (_label, change) => {
+    const original = { id: 'event-1', summary: 'Planning', location: 'Room', description: 'Agenda', hangoutLink: 'https://meet.example.test/old',
+      attendees: [{ email: 'lea@example.test', responseStatus: 'needsAction' }, { email: 'me@example.test', responseStatus: 'needsAction', self: true }],
+      start: { dateTime: '2027-07-14T09:00:00Z' }, end: { dateTime: '2027-07-14T10:00:00Z' } };
+    const f = fixture(path => {
+      expect(path.searchParams.get('fields')).toMatch(/description.*hangoutLink.*conferenceData\(entryPoints\(uri\)\).*attendees\(email,responseStatus,self\)/u);
+      const sync = path.searchParams.get('syncToken');
+      if (!sync) return { items: [original], nextSyncToken: 'baseline' };
+      // Dan's own answer and the order of the attendees are not changes.
+      if (sync === 'baseline') return { nextSyncToken: 'refresh', items: [{ ...original, etag: 'refresh', attendees: [
+        { email: 'me@example.test', responseStatus: 'accepted', self: true }, { email: 'LEA@example.test', responseStatus: 'needsAction' }] }] };
+      return { nextSyncToken: 'changed', items: [{ ...original, ...change, etag: 'changed' }] };
+    });
+    for (let poll = 0; poll < 3; poll += 1) await f.poll('calendar');
+    expect(f.events.map(e => [e.kind, e.baseline === true])).toEqual([['event.updated', true], ['event.updated', false]]);
+    expect(JSON.stringify(f.events)).not.toMatch(/Agenda|fingerprint|meet\.example/u);
+  });
+
+  it('treats a snapshot stored before the fingerprint existed as unchanged and records the fingerprint', async () => {
+    const original = { id: 'event-1', summary: 'Planning', start: { dateTime: '2027-07-14T09:00:00Z' }, end: { dateTime: '2027-07-14T10:00:00Z' } };
+    const f = fixture(path => {
+      const sync = path.searchParams.get('syncToken');
+      if (!sync) return { items: [original], nextSyncToken: 'baseline' };
+      if (sync === 'baseline') return { nextSyncToken: 'first', items: [{ ...original, etag: 'first', description: 'Agenda' }] };
+      return { nextSyncToken: 'second', items: [{ ...original, etag: 'second', description: 'New agenda' }] };
+    });
+    await f.poll('calendar');
+    const [snapshots] = [...f.items.values()];
+    const { fingerprint, ...legacy } = snapshots!.get('event-1')!;
+    expect(fingerprint).toMatch(/^[a-f0-9]{32}$/u);
+    snapshots!.set('event-1', legacy);
+    await f.poll('calendar');
+    await f.poll('calendar');
+    expect(f.events.map(e => [e.kind, e.baseline === true])).toEqual([['event.updated', true], ['event.updated', false]]);
   });
 
   it('resumes a primary calendar page after a temporary outage and emits the change once', async () => {

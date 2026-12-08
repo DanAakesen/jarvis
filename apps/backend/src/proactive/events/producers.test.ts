@@ -4,7 +4,7 @@ import type { ProactiveSource, SourceFact } from '../types.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
 import { alertEvent, clashEvents, factEvent, githubEvent, workerEvent } from './producers.js';
 import { createSourceChangePoller, createTimerProducer, detectCostSpike } from './scheduled-producers.js';
-import { EVENT_DETAIL_MAX_BYTES, type ProactiveEventInput } from './types.js';
+import { EVENT_DETAIL_MAX_BYTES, eventClass, type ProactiveEventInput } from './types.js';
 import { defaultProactiveSettings } from '../store.js';
 import { formatWake } from '../../pi/brain/wake.js';
 import { renderDecision } from '../../pi/brain/decision-log.js';
@@ -52,6 +52,29 @@ describe('GitHub and alert producers', () => {
     expect(event.summary).toContain('Deploy');
     expect(event.occurredAt.toISOString()).toBe('2026-11-15T09:59:00.000Z');
     expect(githubEvent({ ...workflow, status: 'in_progress', conclusion: null }, NOW)).toBeUndefined();
+  });
+
+  it('sorts events into owner and background class: a failed Deploy and a failed default-branch check are urgent, other GitHub is not', () => {
+    const check = {
+      kind: 'check_run', repository: 'DanAakesen/jarvis', headSha: 'a'.repeat(40), pullRequestNumbers: [], status: 'completed',
+      conclusion: 'failure', id: 5, name: 'CI', branch: 'main', defaultBranch: 'main', completedAt: '2026-11-15T09:59:00.000Z',
+    } as const satisfies GithubWebhookMapping;
+    expect(eventClass(githubEvent(workflow, NOW)!)).toBe('owner');
+    expect(eventClass(githubEvent(check, NOW)!)).toBe('owner');
+    expect(eventClass(githubEvent({ ...workflow, name: 'CI', deploymentWorkflow: false }, NOW)!)).toBe('background');
+    expect(eventClass(githubEvent({ ...workflow, conclusion: 'success' }, NOW)!)).toBe('background');
+    expect(eventClass(githubEvent({ kind: 'deployment_status', repository: 'DanAakesen/jarvis', id: 9, sha: 'b'.repeat(40), environment: 'production', status: 'failure', at: NOW.toISOString() }, NOW)!))
+      .toBe('background');
+    const input = (source: string, kind: string, detail?: Record<string, unknown>) => ({ source, kind, ...(detail ? { detail } : {}) });
+    for (const owned of [
+      input('mail', 'message.new'), input('calendar', 'event.created'), input('calendar', 'event.moved'),
+      input('calendar', 'event.cancelled'), input('notes', 'vault.changed'), input('notes', 'vault.priority_changed'),
+      input('followup', 'commitment.due'), input('reminder', 'reminder.delivery_failed'), input('alert', 'deploy_failed'),
+    ]) expect(eventClass(owned), `${owned.source}:${owned.kind}`).toBe('owner');
+    for (const background of [
+      input('mail', 'message.read'), input('mail', 'message.archived'), input('github', 'push'), input('github', 'release.published'),
+      input('weather', 'observation.changed'), input('timer', 'review'), input('worker', 'task.done'), input('cost', 'spike.daily'),
+    ]) expect(eventClass(background), `${background.source}:${background.kind}`).toBe('background');
   });
 
   it('maps deployment results and ignores pushes, issue labels and a pull request Jarvis recorded itself', () => {

@@ -10,10 +10,13 @@ import {
   type BackgroundOutreachDecision, type EventQueueStore, type OutreachHoldReason, type OutreachRefusalCode,
 } from '../../proactive/events/event-queue.js';
 import { MAX_EVENT_ATTEMPTS } from '../../proactive/events/rules.js';
-import { eventSourceSwitches, contextOnlyReason, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
+import {
+  eventSourceSwitches, contextOnlyReason, isDigestChange, isOwnerEvent, type QueuedEvent,
+} from '../../proactive/events/types.js';
 import type { ProactiveStore } from '../../proactive/store.js';
 import {
-  isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart, nextSlotAfter,
+  backgroundPace, isQuietHour, latestSlotAtOrBefore, localSlotInstant, localTimeLabel, monthKey, nextCopenhagenDayStart,
+  nextPacedTurnAt, nextSlotAfter, pacedBackgroundTurns,
 } from '../../proactive/time.js';
 import { sourceIds, type FindingsStoredContext } from '../../proactive/types.js';
 import { proactiveSettingsRevision } from '../../proactive/preferences.js';
@@ -96,6 +99,10 @@ async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
 }
 
 type LogFields = Record<string, string | number | boolean>;
+
+/** An event that waits for its paced turn: not owner class, not a digest change and not a timer review. */
+const isPacedBackground = (event: QueuedEvent) =>
+  !isOwnerEvent(event) && !isDigestChange(event) && event.source !== 'timer';
 
 interface WatchContext {
   sections: readonly string[];
@@ -191,6 +198,24 @@ export function createBrain(options: BrainOptions) {
   const notified = new Set<string>();
 
   const wake = (at: Date) => { if (nextWorkAt === null || at < nextWorkAt) nextWorkAt = at; };
+  /**
+   * A tick that refuses a background-only wake does not read the queue again, so it sets every deadline itself, or a later one
+   * (a due watch, a held digest change, a retry, an owner mail) would be dropped for good: the next paced turn, the due watch,
+   * the next owner-class event and the next event due strictly later. Events already due are the ones being paced and are left
+   * out, or the brain would wake again at once and spin.
+   */
+  async function waitForPacedTurn(current: Date, allowed: number, used: number, extraDue: Date | null): Promise<void> {
+    const notSooner = (at: Date) => new Date(Math.max(at.getTime(), lastWakeAt + MIN_WAKE_GAP_MS));
+    wake(nextPacedTurnAt(current, allowed, used));
+    if (extraDue) wake(notSooner(extraDue));
+    try {
+      const [ownerDue, laterDue] = await Promise.all([queue.nextDueAt('owner'), queue.nextDueAt(undefined, current)]);
+      if (ownerDue) wake(notSooner(ownerDue));
+      if (laterDue) wake(notSooner(laterDue));
+    } catch {
+      wake(new Date(current.getTime() + RETRY_MS));
+    }
+  }
   type Settings = Awaited<ReturnType<ProactiveStore['settings']['read']>>;
   async function prepareContext(settings: Settings, current: Date, events: readonly QueuedEvent[], signal: AbortSignal) {
     const enabled = events.filter(event => !contextOnlyReason(event) &&
@@ -295,14 +320,21 @@ export function createBrain(options: BrainOptions) {
     at: Date,
     settings: Awaited<ReturnType<ProactiveStore['settings']['read']>>,
   ): Promise<QueuedEvent[]> {
-    const entries = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    const digest = await queue.claim(at, MAX_WAKE_EVENTS, LEASE_MS, nextDigestAt(at));
+    // A scheduled run also takes what waits otherwise, owner events first, so background events never go unseen.
+    const waiting = digest.length < MAX_WAKE_EVENTS
+      ? await queue.claim(at, MAX_WAKE_EVENTS - digest.length, LEASE_MS)
+      : [];
     const survivors: QueuedEvent[] = [];
     const rejected: { id: string; outcome: string; reopenable?: boolean }[] = [];
-    for (const entry of entries) {
-      if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
+    for (const entry of [...digest, ...waiting]) {
+      const contextOnly = waiting.includes(entry) ? contextOnlyReason(entry) : undefined;
+      if (contextOnly) rejected.push({ id: entry.id, outcome: contextOnly });
+      else if (entry.attempts > MAX_EVENT_ATTEMPTS) rejected.push({ id: entry.id, outcome: 'gave up after retries' });
       else if (eventSourceSwitches(entry).some(source => !settings.sources[source])) {
         rejected.push({ id: entry.id, outcome: 'source disabled', reopenable: true });
-      } else if (entry.receivedAt.getTime() - entry.occurredAt.getTime() > defaultMaxAgeMs) {
+      } else if ((entry.source === 'timer' ? at : entry.receivedAt).getTime() - entry.occurredAt.getTime() >
+          (entry.source === 'timer' ? timerMaxAgeMs : defaultMaxAgeMs)) {
         rejected.push({ id: entry.id, outcome: 'stale', reopenable: true });
       } else survivors.push(entry);
     }
@@ -563,6 +595,13 @@ export function createBrain(options: BrainOptions) {
       wake(nextCopenhagenDayStart(current));
       return result('daily_cap');
     }
+    // Only background events are waiting: they may use their paced share of the day's turns and no more. Until a turn is
+    // paced in nothing is claimed or reserved; the events wait for the next owner event or scheduled run to take them along.
+    if (queueDue && !extraNow && pending.every(isPacedBackground) &&
+        slotStatus.used >= pacedBackgroundTurns(slotStatus.allowed, backgroundPace(current))) {
+      await waitForPacedTurn(current, slotStatus.allowed, slotStatus.used, extraDue);
+      return result('paced');
+    }
     const month = monthKey(current);
     const spent = await proactive.spend.monthTotal(month);
     const budgetLimit = effectiveProactiveBudget(settings.monthlyBudgetDkk);
@@ -640,11 +679,14 @@ export function createBrain(options: BrainOptions) {
     const activationType = sourceNames.length > 0 && sourceNames.every((source) => source === 'timer')
       ? 'scheduled' as const
       : 'event' as const;
+    // Only background events woke PI: pacing keeps such a wake from using the turns owner events and the scheduled runs need.
+    // The same events the pre-claim check paces: a due timer review in the batch is not background, so it is never held back.
+    const backgroundOnly = !extraNow && survivors.length > 0 && survivors.every(isPacedBackground);
     const activationSource = digest ? 'digest' : sourceNames.length === 1
       ? sourceNames[0]!
       // Woken by nothing but a due watch: the ledger says so, since a watch look is not a ledger kind of its own.
       : sourceNames.length === 0 && extra.due.length > 0 ? 'watch' : 'mixed';
-    const slotKey = activationType === 'event' && !digest ? nextEventSatisfiedSlot(current) : null;
+    const slotKey = activationType === 'event' && !digest && !backgroundOnly ? nextEventSatisfiedSlot(current) : null;
     // Counted before the call, so a failing or crashing wake still uses up the combined daily allowance.
     const reservation = await slots.reserve({
       runId,
@@ -652,6 +694,7 @@ export function createBrain(options: BrainOptions) {
       activationType,
       satisfiedSlot: slotKey,
       allowQuiet: activationType === 'event' && !digestOnly,
+      ...(backgroundOnly ? { backgroundOnly } : {}),
       ...(digest ? { digestWindow: digest } : {}),
       policyRevision: proactiveSettingsRevision(settings),
       worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
@@ -664,6 +707,13 @@ export function createBrain(options: BrainOptions) {
         await queue.retryLater(immediate, current, 'deferred');
         wake(immediate.length > 0 || extraNow ? current : nextDigest);
         return result('digest_reserved', claimed.length);
+      }
+      // The same pacing refused it after the claim (the count moved since the check): give the events back for the next owner
+      // event or scheduled run and look again when the next turn is paced in.
+      if (backgroundOnly && reservation.reason === 'daily_cap' && reservation.status.used < reservation.status.allowed) {
+        await queue.retryLater(survivors.map(({ id }) => id), current, 'deferred');
+        await waitForPacedTurn(current, reservation.status.allowed, reservation.status.used, extraDue);
+        return result('paced', claimed.length);
       }
       const retryAt = reservation.status.nextAllowedAt
         ? new Date(reservation.status.nextAllowedAt)
@@ -881,7 +931,10 @@ export function createBrain(options: BrainOptions) {
     if (folded.length) {
       if (outcome.ok) {
         const decision = digestResult(outcome, morningMessageSent);
-        await queue.settle(folded.map(({ id }) => ({ id, outcome: decision, batchId: claim.run.id })), at);
+        const outreach = outreachResult(outcome, morningMessageSent);
+        await queue.settle(folded.map((event) => ({
+          id: event.id, outcome: isDigestChange(event) ? decision : outreach, batchId: claim.run.id,
+        })), at);
       } else {
         const retryAt = new Date(at.getTime() + MIN_WAKE_GAP_MS);
         await queue.retryLater(folded.map(({ id }) => id), retryAt);
@@ -911,7 +964,7 @@ export function createBrain(options: BrainOptions) {
       });
     }
     await flushLogs(signal);
-    const storedOutreach = succeeded && folded.length === 0 ? outreachResult(outcome, morningMessageSent) : null;
+    const storedOutreach = succeeded && !folded.some(isDigestChange) ? outreachResult(outcome, morningMessageSent) : null;
     const finished = await proactive.runs.finish(claim.run.id, claim.generation, succeeded ? 'done' : 'failed',
       succeeded ? storedOutreach : failedReason, 0, now());
     if (finished && succeeded) await reviewInbox(claim, signal);
@@ -972,7 +1025,7 @@ export function createBrain(options: BrainOptions) {
       if (nextWorkAt !== null && nextWorkAt <= current) nextWorkAt = null;
       running = runTick(signal).then(async (tick): Promise<BrainTick> => {
         // Another wake may have replaced a later deadline; read the queue again so no event is lost. Blocked outcomes keep their own deadline.
-        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced'].includes(tick.outcome)) {
+        if (!['off', 'paused', 'budget_exhausted', 'daily_cap', 'spaced', 'paced'].includes(tick.outcome)) {
           const due = await queue.nextDueAt().catch(() => null);
           if (due) wake(new Date(Math.max(due.getTime(), lastWakeAt + MIN_WAKE_GAP_MS)));
           const extraDue = options.extras ? await options.extras.nextDueAt(signal).catch(() => 'retry' as const) : null;
