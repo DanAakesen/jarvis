@@ -353,6 +353,37 @@ export function canonicalizePiSituationState(
   return parsePiSituationState({ ...state, refs });
 }
 
+/**
+ * Mirrors committed source observations into the compact state, one source at a time, and only while the state still
+ * fits its byte cap. A source whose metadata does not fit keeps its current entry; `proactive_source_status` holds the
+ * observation durably and the view reads freshness from there. Sources already projected go first so their generation
+ * stays in step with the status.
+ */
+export function projectSourceObservations(
+  state: PiSituationState,
+  observations: Iterable<PiSituationSourceObservation>,
+): PiSituationState {
+  const projected = new Set(state.sources.filter((entry) => entry.verifiedAt !== undefined).map(({ id: value }) => value));
+  let candidate = state;
+  for (const observation of [...observations].sort((left, right) =>
+    Number(projected.has(right.source)) - Number(projected.has(left.source)))) {
+    const next = {
+      ...candidate,
+      sources: candidate.sources.map((entry) => entry.id !== observation.source ? entry : {
+        ...entry,
+        state: observation.state === 'ok'
+          ? 'fresh' as const
+          : observation.state === 'unavailable' ? 'missing' as const : 'stale' as const,
+        observedAt: observation.observedAt ?? entry.observedAt,
+        verifiedAt: observation.verifiedAt,
+        reason: observation.reason,
+      }),
+    };
+    if (jsonBytes(next) <= PI_SITUATION_MAX_BYTES) candidate = next;
+  }
+  return parsePiSituationState(candidate);
+}
+
 export function retainAuthoritativePiSituationState(
   state: PiSituationState,
   authoritativeRefs: readonly PiSituationAuthorityRef[] = [],
@@ -1133,31 +1164,36 @@ export function createPiSituationService(options: {
         true,
       );
       const oldRefs = previous.refs.filter((ref) => ref.source === source);
-      const baseline = oldRefs.length === 0 && !previous.sources.some((entry) =>
-        entry.id === source && entry.observedAt !== null);
+      // The compact projection can be too full to hold this source, so first-observation status rests on durable evidence
+      // of an earlier successful observation (activated authority receipts or an "ok" source status), not on what fitted.
+      const observedBefore = oldRefs.length > 0 ||
+        previous.sources.some((entry) => entry.id === source && entry.observedAt !== null) ||
+        current.authoritativeRefs.some((ref) => ref.source === source && ref.activatedAt !== null) ||
+        status?.state === 'ok';
+      const baseline = !observedBefore;
       const observedAuthorityRefs = result.state === 'ok' && !observationInvalidated
         ? result.facts.slice(0, 8).map((fact) => sourceRef(source, fact, verifiedAt))
           .filter((entry, index, values) => values.findIndex(({ id }) => id === entry.id) === index)
         : [];
-      const freshRefs = result.state === 'ok' && !observationInvalidated
+      const observedRefs = result.state === 'ok' && !observationInvalidated
         ? observedAuthorityRefs.map(stateRef)
         : oldRefs;
       const knownAuthority = [
         ...current.authoritativeRefs,
         ...observedAuthorityRefs,
       ];
-      const nextMaterial = new Map(freshRefs.map((entry) => [entry.id, entry.materialHash]));
+      const nextMaterial = new Map(observedRefs.map((entry) => [entry.id, entry.materialHash]));
       const oldById = new Map(oldRefs.map((entry) => [entry.id, entry]));
       const affectedRefs = new Set(oldRefs.flatMap((entry) => {
         const material = nextMaterial.get(entry.id);
         return result.state !== 'ok' || !nextMaterial.has(entry.id) || material !== entry.materialHash
           ? [entry.id] : [];
       }));
-      for (const fresh of freshRefs) {
+      for (const fresh of observedRefs) {
         if (!oldById.has(fresh.id)) affectedRefs.add(fresh.id);
       }
       const remappedRefs = new Set(oldRefs.filter((entry) => {
-        const fresh = freshRefs.find(({ id: value }) => value === entry.id);
+        const fresh = observedRefs.find(({ id: value }) => value === entry.id);
         return fresh !== undefined && fresh.materialHash === entry.materialHash;
       }).map(({ id: value }) => value));
       const retainedRefs = oldRefs.filter((entry) => !nextMaterial.has(entry.id) &&
@@ -1167,18 +1203,12 @@ export function createPiSituationService(options: {
           ...entry,
           expiresAt: observedAt,
         }));
-      const refs = [
-        ...freshRefs,
+      const candidateRefs = [
+        ...observedRefs,
         ...previous.refs.filter((entry) => entry.source !== source),
         ...retainedRefs,
       ];
-      if (refs.length > 48) {
-        throw new PiSituationError(
-          'invalid',
-          'Refreshing the source would exceed the 48-ref limit. Remove obsolete refs explicitly before retrying.',
-        );
-      }
-      const validRefIds = new Set(refs.map(({ id }) => id));
+      const validRefIds = new Set(candidateRefs.map(({ id }) => id));
       const facts = previous.facts.map((fact) => {
         if (fact.source === source &&
             fact.refIds.some((id) => affectedRefs.has(id))) {
@@ -1224,7 +1254,7 @@ export function createPiSituationService(options: {
         reason: observationInvalidated
           ? 'observation_not_newer_than_source_invalidation'
           : result.reason,
-        refIds: freshRefs.map(({ id }) => id),
+        refIds: [],
       };
       const effectiveStatus: SourceStatus = {
         id: source,
@@ -1249,25 +1279,97 @@ export function createPiSituationService(options: {
           effectiveStatus,
         ],
       };
-      const next = parsePiSituationState({
+      const summary = summaryAffected ? '' : previous.summary;
+      const summaryRefIds = summaryAffected ? [] : previous.summaryRefIds;
+      const requiredRefIds = new Set([
+        ...facts.flatMap((fact) => fact.refIds),
+        ...followUps.flatMap((entry) => entry.refIds),
+        ...summaryRefIds,
+      ]);
+      const requiredRefs = candidateRefs.filter((entry) => requiredRefIds.has(entry.id));
+      const optionalRefs = candidateRefs.filter((entry) => !requiredRefIds.has(entry.id));
+      const refs = [...requiredRefs];
+      const projectSources = (candidate: readonly PiSituationState['refs'][number][]) =>
+        previous.sources.map((entry) => {
+          const refIds = candidate.filter((ref) => ref.source === entry.id).slice(0, 8).map(({ id }) => id);
+          return entry.id === source ? { ...sourcePatch, refIds } : { ...entry, refIds };
+        });
+      const fitsContext = (candidate: readonly PiSituationState['refs'][number][]) => jsonBytes({
+          ...previous,
+          asOf: now().toISOString(),
+          sources: projectSources(candidate),
+          refs: candidate,
+          facts,
+          followUps,
+          summary,
+          summaryRefIds,
+        }) <= PI_SITUATION_MAX_BYTES && candidate.length <= 48;
+      const canProjectObservation = fitsContext(refs);
+      for (const ref of optionalRefs) {
+        if (!canProjectObservation || refs.length >= 48) break;
+        const nextRefs = [...refs, ref];
+        if (fitsContext(nextRefs)) refs.push(ref);
+      }
+      const next = canProjectObservation ? parsePiSituationState({
         ...previous,
         asOf: now().toISOString(),
-        sources: previous.sources.map((entry) => entry.id === source ? sourcePatch : entry),
+        sources: projectSources(refs),
         refs,
         facts,
         followUps,
-        summary: summaryAffected ? '' : previous.summary,
-        summaryRefIds: summaryAffected ? [] : previous.summaryRefIds,
+        summary,
+        summaryRefIds,
+      }) : previous;
+      const applyPolicyWithinContext = (candidate: PiSituationState) => {
+        try {
+          const prepared = applyPolicy(
+            candidate,
+            { ...current, state: previous },
+            effectivePolicy,
+            { preserveInvalidated: true },
+          );
+          return jsonBytes(prepared.state) <= PI_SITUATION_MAX_BYTES && prepared.state.refs.length <= 48
+            ? prepared : null;
+        } catch (error) {
+          if (error instanceof PiSituationError && error.code === 'invalid' &&
+              (error.message.startsWith('Preserving stale reconciliation') ||
+                error.message === 'The situational state did not match the bounded schema.')) {
+            return null;
+          }
+          throw error;
+        }
+      };
+      const policyPrepared = canProjectObservation ? applyPolicyWithinContext(next) : null;
+      const fallbackRefs = previous.refs.map((ref) => {
+        const refreshed = observedAuthorityRefs.find((authority) =>
+          authority.source === ref.source && authority.id === ref.id &&
+          (authority.materialHash ?? null) === (ref.materialHash ?? null));
+        return refreshed ? stateRef(refreshed) : ref;
       });
-      const prepared = applyPolicy(
-        next,
-        { ...current, state: previous },
-        effectivePolicy,
-        { preserveInvalidated: true },
-      );
-      const canonicalState = canonicalizePiSituationState(prepared.state, knownAuthority, true);
+      const fallbackCandidate = {
+        ...previous,
+        refs: fallbackRefs,
+      };
+      const fallbackFits = jsonBytes(fallbackCandidate) <= PI_SITUATION_MAX_BYTES &&
+        fallbackRefs.length <= 48;
+      const fallbackState = fallbackFits
+        ? parsePiSituationState(fallbackCandidate)
+        : previous;
+      const fallbackPolicyPrepared = applyPolicyWithinContext(fallbackState);
+      const projectedState = policyPrepared?.state ?? fallbackPolicyPrepared?.state ?? fallbackState;
+      const authorityRefsForCommit = policyPrepared || fallbackFits
+        ? observedAuthorityRefs
+        : observedAuthorityRefs.filter((ref) => !previous.refs.some((existing) =>
+          existing.source === ref.source && existing.id === ref.id &&
+          (existing.materialHash ?? null) === (ref.materialHash ?? null)));
+      const canonicalState = canonicalizePiSituationState(projectedState, knownAuthority, true);
       const stateChanged = piSituationHash(canonicalState) !== current.hash;
       const actions = followUpActions(previous, canonicalState, effectivePolicy, now());
+      const authorityChanged = result.state === 'ok' && observedAuthorityRefs.some((fresh) => {
+        const old = current!.authoritativeRefs.find((entry) =>
+          entry.source === fresh.source && entry.id === fresh.id && entry.invalidatedAt === null);
+        return !old || old.materialHash !== fresh.materialHash;
+      });
       const observations: PiSituationSourceObservation[] = [{
         source,
         state: observationInvalidated ? 'stale' : result.state,
@@ -1286,14 +1388,14 @@ export function createPiSituationService(options: {
           activation: null,
           policyRevision: policy.revision,
           followUpActions: actions,
-          authoritativeRefs: observedAuthorityRefs,
+          authoritativeRefs: authorityRefsForCommit,
           preserveInvalidated: true,
           observations,
         }, signal);
         await updateMemoryObservations(observations);
         wakeEvents?.();
         return {
-          changed: stateChanged && (affectedRefs.size > 0 || freshnessChanged),
+          changed: authorityChanged || stateChanged && (affectedRefs.size > 0 || freshnessChanged),
           baseline,
           admissible: !observationInvalidated,
         };

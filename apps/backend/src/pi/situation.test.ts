@@ -1,17 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { createMemoryProactiveStore } from '../proactive/store.js';
+import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
 import { createMemoryEventQueueStore } from '../proactive/events/event-queue.js';
 import { sourceIds, type ProactiveSource } from '../proactive/types.js';
+import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { hasCredentialMarkerDeep } from '../core/memory-policy.js';
 import {
   createMemoryPiSituationStore,
   createPiSituationService,
   parsePiSituationState,
   piSituationHash,
+  projectSourceObservations,
   sanitizeLegacyPiSituationState,
   PiSituationError,
   type PiSituationState,
 } from './situation.js';
+import { buildFullSituationState } from './situation.testkit.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
 const signal = () => new AbortController().signal;
@@ -74,6 +77,30 @@ function setup(sources: readonly ProactiveSource[] = []) {
     now: () => at,
   });
   return { store, proactive, service };
+}
+
+/** A store whose 8 KiB context is full of owner-linked facts, so no further source metadata can be projected into it. */
+async function setupFullContext(now: () => Date) {
+  const observedAt = at.toISOString();
+  const { state: full } = buildFullSituationState(observedAt);
+  const seededAuthority = full.refs.map((ref) => ({
+    ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
+  }));
+  const store = createMemoryPiSituationStore(seededAuthority);
+  const proactive = createMemoryProactiveStore(owner, now);
+  const service = createPiSituationService({ owner, store, proactive, sources: [], now });
+  await service.read(signal());
+  for (const id of ['factory', 'nutrition', 'location'] as const) {
+    await proactive.sources.upsert({
+      id, label: id, enabled: true, state: 'ok', reason: null, observedAt,
+    });
+  }
+  const record = store.records.get(owner)!;
+  store.records.set(owner, {
+    ...record, state: full, hash: piSituationHash(full), authoritativeRefs: seededAuthority,
+  });
+  store.authorities.set(owner, seededAuthority);
+  return { full, store, proactive, service, observedAt };
 }
 
 describe('PI situational state', () => {
@@ -326,17 +353,18 @@ describe('PI situational state', () => {
     expect(store.records.get(owner)).toEqual(before);
   });
 
-  it('fails a source refresh before truncating a 49-ref reconciliation graph', async () => {
+  it('bounds a full context while retaining authority when a refresh would add a 49th ref', async () => {
     const compactAt = '2026-11-19T05:00:00Z';
-    const refs = Array.from({ length: 48 }, (_, index) => ({
-      id: String(index),
-      source: 'x' as const,
+    const refSources = ['factory', 'nutrition', 'health', 'travel', 'location', 'weather'] as const;
+    let refNumber = 0;
+    const refs = refSources.flatMap((source) => Array.from({ length: 8 }, () => ({
+      id: String(refNumber++),
+      source,
       identity: 'x',
       label: 'x',
       observedAt: compactAt,
       expiresAt: null,
-      verifiedAt: compactAt,
-    }));
+    })));
     const authority = refs.map((ref) => ({
       ...ref,
       activatedAt: ref.verifiedAt,
@@ -345,28 +373,38 @@ describe('PI situational state', () => {
     }));
     const store = createMemoryPiSituationStore(authority);
     const proactive = createMemoryProactiveStore(owner, () => at);
-    const raw = {
+    await proactive.settings.patch({ sources: { weather: false } });
+    for (const id of refSources) {
+      await proactive.sources.upsert({
+        id, label: id, enabled: id !== 'weather', state: 'ok', reason: null, observedAt: compactAt,
+      });
+    }
+    const raw = parsePiSituationState({
       version: 1,
       asOf: compactAt,
       summary: '',
       summaryRefIds: [],
-      sources: sourceIds.map((id) => ({
-        id,
-        state: 'fresh',
-        observedAt: null,
-        expiresAt: null,
-        reason: null,
-        refIds: [],
-      })),
+      sources: sourceIds.map((id) => {
+        const sourceRefs = refs.filter((ref) => ref.source === id);
+        return {
+          id,
+          state: sourceRefs.length ? 'fresh' as const : 'missing' as const,
+          observedAt: sourceRefs.length ? compactAt : null,
+          ...(sourceRefs.length ? { verifiedAt: compactAt } : {}),
+          expiresAt: null,
+          reason: sourceRefs.length ? null : 'not_observed',
+          refIds: sourceRefs.map(({ id: value }) => value),
+        };
+      }),
       refs,
       facts: [],
       followUps: [],
-    } as PiSituationState;
+    });
     store.records.set(owner, {
       owner,
       revision: 1,
       state: raw,
-      hash: 'a'.repeat(64),
+      hash: piSituationHash(raw),
       asOf: at,
       updatedAt: at,
       authoritativeRefs: authority,
@@ -398,9 +436,17 @@ describe('PI situational state', () => {
       }],
       now: () => at,
     });
-    const before = structuredClone(store.records.get(owner)!);
-    await expect(service.refresh('mail', signal())).rejects.toThrow(/48-ref limit/u);
-    expect(store.records.get(owner)).toEqual(before);
+    await expect(service.refresh('mail', signal())).resolves.toMatchObject({ changed: true, admissible: true });
+    const committed = store.records.get(owner)!;
+    expect(committed.state.refs).toHaveLength(48);
+    expect(committed.authoritativeRefs).toHaveLength(49);
+    expect(committed.authoritativeRefs.filter(({ source }) => source === 'mail')).toHaveLength(1);
+    expect(committed.state.refs).toHaveLength(48);
+    expect(committed.state.refs.filter(({ source }) => source === 'weather')).toHaveLength(8);
+    expect(committed.state.sources.find(({ id }) => id === 'weather')?.refIds).toEqual([]);
+    for (const source of committed.state.sources) {
+      expect(source.refIds.every((refId) => committed.state.refs.some(({ id }) => id === refId))).toBe(true);
+    }
   });
 
   it('honors explicit fact and ref removals inside disabled-source retention', async () => {
@@ -607,6 +653,389 @@ describe('PI situational state', () => {
       staleReason: 'source_material_changed',
     });
     expect(facts.find(({ source }) => source === 'location')).toMatchObject({ stale: false });
+  });
+
+  it('keeps durable observation receipts and digest events when model context is near its byte limit', async () => {
+    const makeNearLimitState = (identityPadding: number) => {
+      const observedAt = at.toISOString();
+      const sources: PiSituationState['sources'] = sourceIds.map((id) => {
+        const refs = id === 'factory' ? 8 : id === 'nutrition' ? 6 : id === 'location' ? 1 : 0;
+        const refIds = Array.from({ length: refs }, (_, index) => `${id}:fixture-${index}`);
+        return {
+          id,
+          state: refs > 0 ? 'fresh' as const : 'missing' as const,
+          observedAt: refs > 0 ? observedAt : null,
+          ...(refs > 0 ? { verifiedAt: observedAt } : {}),
+          expiresAt: null,
+          reason: refs > 0 ? null : 'not_observed',
+          refIds,
+        };
+      });
+      const refs = (['factory', 'nutrition', 'location'] as const).flatMap((source) => {
+        const count = source === 'factory' ? 8 : source === 'nutrition' ? 6 : 1;
+        return Array.from({ length: count }, (_, index) => {
+          const value = `${source}:fixture-${index}`;
+          return {
+            id: value,
+            source,
+            identity: `fixture-identity-${value}-${'x'.repeat(identityPadding)}`,
+            label: `Synthetic ${source} context`,
+            observedAt,
+            expiresAt: null,
+            materialHash: 'a'.repeat(64),
+            verifiedAt: observedAt,
+          };
+        });
+      });
+      return parsePiSituationState({
+        ...state(),
+        summary: '', summaryRefIds: [], sources, refs,
+        facts: [{
+          id: 'fact:fixture', source: 'factory', refIds: ['factory:fixture-0'],
+          text: 'Synthetic owner fact retained during observation.', observedAt, expiresAt: null, stale: false,
+        }],
+        followUps: [{
+          id: 'follow:fixture', text: 'Synthetic owner follow-up retained.', dueAt: null,
+          refIds: ['factory:fixture-0'],
+        }],
+      });
+    };
+    let initial: PiSituationState | undefined;
+    let initialBytes = 0;
+    for (let padding = 0; padding <= 240; padding += 1) {
+      try {
+        const candidate = makeNearLimitState(padding);
+        const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+        if (bytes <= 7_990 && bytes > initialBytes) {
+          initial = candidate;
+          initialBytes = bytes;
+        }
+      } catch { /* The search only uses the bounded schema and never retains oversized fixtures. */ }
+    }
+    expect(initial).toBeDefined();
+    expect(initialBytes).toBeGreaterThan(7_700);
+    const observedTodoRefs = Array.from({ length: 8 }, (_, index) => ({
+      id: `todos:${String(index).padStart(48, '0')}`,
+      source: 'todos' as const,
+      identity: `vault-task:synthetic-${index}`,
+      label: 'Todo list',
+      observedAt: at.toISOString(),
+      expiresAt: null,
+      materialHash: 'b'.repeat(64),
+      verifiedAt: at.toISOString(),
+    }));
+    const fullContext = {
+      ...initial!,
+      sources: initial!.sources.map((entry) => entry.id === 'todos'
+        ? { ...entry, state: 'fresh' as const, observedAt: at.toISOString(), verifiedAt: at.toISOString(),
+          reason: null, refIds: observedTodoRefs.map(({ id }) => id) }
+        : entry),
+      refs: [...initial!.refs, ...observedTodoRefs],
+    };
+    expect(Buffer.byteLength(JSON.stringify(fullContext), 'utf8')).toBeGreaterThan(8_192);
+
+    const seededAuthority = initial!.refs.map((ref) => ({
+      ...ref,
+      activatedAt: ref.verifiedAt!,
+      invalidatedAt: null,
+      staleReason: null,
+    }));
+    const store = createMemoryPiSituationStore(seededAuthority);
+    const proactive = createMemoryProactiveStore(owner, () => at);
+    const service = createPiSituationService({ owner, store, proactive, sources: [], now: () => at });
+    await service.read(signal());
+    for (const id of ['factory', 'nutrition', 'location'] as const) {
+      await proactive.sources.upsert({
+        id, label: id, enabled: true, state: 'ok', reason: null,
+        observedAt: at.toISOString(),
+      });
+    }
+    const record = store.records.get(owner)!;
+    const hash = piSituationHash(initial!);
+    store.records.set(owner, { ...record, state: initial!, hash, authoritativeRefs: seededAuthority });
+    store.authorities.set(owner, seededAuthority);
+
+    let facts = Array.from({ length: 35 }, (_, index) => ({
+      ref: `vault-task:synthetic-${index}`,
+      identity: `vault-task:synthetic-${index}`,
+      kind: 'commitment' as const,
+      label: 'Synthetic task',
+      text: `Synthetic task ${index}`,
+      observedAt: at.toISOString(),
+    }));
+    const queue = createMemoryEventQueueStore();
+    const queued: unknown[] = [];
+    const sink = { enqueue: async (event: unknown) => { queued.push(event); } };
+    const poller = createSourceChangePoller({
+      sources: [{ id: 'todos', label: 'Todo list', async read() {
+        return { source: 'todos', state: 'ok', reason: null, observedAt: at.toISOString(), facts };
+      } }],
+      sink,
+      queue,
+      now: () => at,
+      settings: async () => defaultProactiveSettings(),
+      observe: (source, result, abort) => service.observe(source, result, abort),
+    });
+
+    await expect(poller.poll()).resolves.toBeUndefined();
+    expect(queued).toHaveLength(35);
+    facts = facts.map((fact, index) => index === 34
+      ? { ...fact, text: 'Synthetic task 34 changed once' }
+      : fact);
+    await expect(poller.poll()).resolves.toBeUndefined();
+    expect(queued).toHaveLength(36);
+    expect(queued[35]).toMatchObject({ source: 'todos', baseline: false, kind: 'observation.changed' });
+    await expect(poller.poll()).resolves.toBeUndefined();
+    expect(queued).toHaveLength(36);
+    const updated = store.records.get(owner)!;
+    expect(Buffer.byteLength(JSON.stringify(updated.state), 'utf8')).toBeLessThanOrEqual(8_192);
+    expect(updated.state.sources.find(({ id }) => id === 'todos')).toMatchObject({ state: 'fresh' });
+    expect(updated.state.facts).toEqual(initial!.facts);
+    expect(updated.state.followUps).toEqual(initial!.followUps);
+    expect(updated.authoritativeRefs.filter(({ source }) => source === 'todos')).toHaveLength(8);
+    expect(updated.authoritativeRefs.filter(({ source }) => ['factory', 'nutrition', 'location'].includes(source))).toHaveLength(15);
+  });
+
+  it('commits durable source status when an owner-linked projection cannot fit', async () => {
+    const { full, store, proactive, service, observedAt } = await setupFullContext(() => at);
+
+    await expect(service.observe('todos', {
+      source: 'todos', state: 'ok', reason: null, observedAt, facts: [],
+    }, signal())).resolves.toMatchObject({ admissible: true });
+    const persisted = store.records.get(owner)!;
+    expect(persisted.state.refs).toEqual(full.refs);
+    expect(persisted.state.facts).toEqual(full.facts);
+    expect(persisted.state.followUps).toEqual(full.followUps);
+    expect(Buffer.byteLength(JSON.stringify(persisted.state), 'utf8')).toBeLessThanOrEqual(8_192);
+    expect(await proactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'todos', state: 'ok' }));
+  });
+
+  it.each([
+    ['facts', 2],
+    ['no facts', 0],
+  ])('treats a later change as non-baseline after a first observation with %s that could not be projected', async (_label, firstCount) => {
+    let clock = new Date(at);
+    const { full, store, proactive, service } = await setupFullContext(() => clock);
+    const fact = (index: number, text = `Synthetic item ${index}`) => ({
+      ref: `travel:synthetic-${index}`, identity: `travel:synthetic-${index}`, kind: 'travel' as const,
+      label: 'Synthetic itinerary', text, observedAt: clock.toISOString(),
+    });
+    let facts = Array.from({ length: firstCount }, (_, index) => fact(index));
+    const queued: { source: string; kind: string }[] = [];
+    const poller = createSourceChangePoller({
+      sources: [{ id: 'travel', label: 'Travel', async read() {
+        return { source: 'travel', state: 'ok', reason: null, observedAt: clock.toISOString(), facts };
+      } }],
+      sink: { enqueue: async (event) => { queued.push(event); } },
+      queue: createMemoryEventQueueStore(),
+      now: () => clock,
+      settings: async () => defaultProactiveSettings(),
+      observe: (source, result, abort) => service.observe(source, result, abort),
+    });
+    const advance = () => { clock = new Date(clock.getTime() + 60_000); };
+
+    await poller.poll();
+    const afterFirst = store.records.get(owner)!;
+    expect(afterFirst.state.refs).toEqual(full.refs);
+    expect(afterFirst.state.facts).toEqual(full.facts);
+    expect(afterFirst.state.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
+    expect(afterFirst.authoritativeRefs.filter(({ source }) => source === 'travel')).toHaveLength(firstCount);
+    expect(queued).toHaveLength(0);
+
+    advance();
+    facts = firstCount > 0
+      ? facts.map((entry, index) => index === 0 ? fact(0, 'Synthetic item 0 changed') : entry)
+      : [fact(0)];
+    await poller.poll();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({ source: 'travel', kind: 'observation.changed' });
+
+    advance();
+    await poller.poll();
+    expect(queued).toHaveLength(1);
+    const finalState = store.records.get(owner)!.state;
+    expect(finalState.refs).toEqual(full.refs);
+    expect(finalState.facts).toEqual(full.facts);
+    expect(Buffer.byteLength(JSON.stringify(finalState), 'utf8')).toBeLessThanOrEqual(8_192);
+    expect(await proactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'travel', state: 'ok' }));
+  });
+
+  it('mirrors source metadata into the compact state only while it fits the cap', async () => {
+    const { full, observedAt } = await setupFullContext(() => at);
+    const later = new Date(at.getTime() + 60_000).toISOString();
+    const travel = { source: 'travel' as const, state: 'ok' as const, reason: null, observedAt, verifiedAt: later };
+    const factory = { source: 'factory' as const, state: 'ok' as const, reason: null, observedAt: null, verifiedAt: later };
+
+    expect(projectSourceObservations(full, [travel])).toEqual(full);
+    const projected = projectSourceObservations(full, [travel, factory]);
+    expect(projected.sources.find(({ id }) => id === 'travel')).toEqual(full.sources.find(({ id }) => id === 'travel'));
+    expect(projected.sources.find(({ id }) => id === 'factory')).toMatchObject({ state: 'fresh', verifiedAt: later });
+    expect(Buffer.byteLength(JSON.stringify(projected), 'utf8')).toBeLessThanOrEqual(8_192);
+
+    expect(projectSourceObservations(state(), [travel]).sources.find(({ id }) => id === 'travel'))
+      .toMatchObject({ state: 'fresh', observedAt, verifiedAt: later, reason: null });
+  });
+
+  it('gives the room to a source that is already projected before one that is not', async () => {
+    const { full, observedAt } = await setupFullContext(() => at);
+    const size = (value: PiSituationState) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const roomy = { ...full, refs: full.refs.map((ref) => ({ ...ref, identity: ref.identity.slice(0, -4) })) };
+    const later = new Date(at.getTime() + 60_000).toISOString();
+    const travel = { source: 'travel' as const, state: 'ok' as const, reason: null, observedAt, verifiedAt: later };
+    const slack = 8_192 - size(roomy);
+    const travelCost = size(projectSourceObservations(roomy, [travel])) - size(roomy);
+    expect(travelCost).toBeGreaterThan(0);
+    expect(slack).toBeGreaterThanOrEqual(travelCost);
+    expect(roomy.sources.find(({ id }) => id === 'travel')!.verifiedAt).toBeUndefined();
+    expect(roomy.sources.find(({ id }) => id === 'factory')!.verifiedAt).toBeDefined();
+    // The factory rewrite costs one byte more than what is left after Travel, so only one of the two can fit.
+    const factory = {
+      source: 'factory' as const, state: 'ok' as const, reason: 'r'.repeat(slack - travelCost + 3),
+      observedAt, verifiedAt: later,
+    };
+
+    const projected = projectSourceObservations(roomy, [travel, factory]);
+    expect(projected.sources.find(({ id }) => id === 'factory')).toMatchObject({ state: 'fresh', verifiedAt: later, reason: factory.reason });
+    expect(projected.sources.find(({ id }) => id === 'travel')).toEqual(roomy.sources.find(({ id }) => id === 'travel'));
+    expect(size(projected)).toBeLessThanOrEqual(8_192);
+  });
+
+  it('keeps one source within its eight-reference limit when retained references remain', async () => {
+    const { store, service } = setup();
+    const first = await service.read(signal());
+    await service.commit({
+      expectedRevision: first.revision,
+      expectedHash: first.hash,
+      policyRevision: first.policyRevision,
+      state: state(),
+      activation: { id: '00000000-0000-4000-8000-000000000008', type: 'chat', source: 'chat', at },
+    }, signal());
+    const facts = Array.from({ length: 8 }, (_, index) => ({
+      ref: `mail:fresh-${index}`, identity: `mail:fresh-${index}`, kind: 'mail' as const,
+      label: 'Synthetic message', text: `Synthetic message ${index}`, observedAt: at.toISOString(),
+    }));
+
+    await service.observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt: at.toISOString(), facts }, signal());
+    const persisted = store.records.get(owner)!.state;
+    const mailRefs = persisted.refs.filter(({ source }) => source === 'mail');
+    expect(mailRefs).toHaveLength(9);
+    expect(mailRefs.some(({ id }) => id === 'mail:42')).toBe(true);
+    expect(persisted.sources.find(({ id }) => id === 'mail')!.refIds).toHaveLength(8);
+    expect(persisted.facts.find(({ id }) => id === 'fact:mail')).toMatchObject({ stale: true });
+    expect(() => parsePiSituationState(persisted)).not.toThrow();
+  });
+
+  it('refreshes an already-projected source to the matching later authority generation', async () => {
+    let currentAt = new Date(at);
+    const store = createMemoryPiSituationStore();
+    const proactive = createMemoryProactiveStore(owner, () => currentAt);
+    const createService = () => createPiSituationService({
+      owner, store, proactive, sources: [], now: () => currentAt,
+    });
+    const firstObservedAt = currentAt.toISOString();
+    const firstResult = {
+      source: 'todos' as const, state: 'ok' as const, reason: null, observedAt: firstObservedAt,
+      facts: [{
+        ref: 'task:stable', identity: 'task:stable', kind: 'commitment' as const,
+        label: 'Synthetic task', text: 'Synthetic task content.', observedAt: firstObservedAt,
+      }],
+    };
+    await createService().observe('todos', firstResult, signal());
+    const initialRef = store.records.get(owner)!.state.refs.find(({ source }) => source === 'todos')!;
+    expect(initialRef.verifiedAt).toBe(firstObservedAt);
+
+    currentAt = new Date(at.getTime() + 1_000);
+    const refreshedObservedAt = currentAt.toISOString();
+    await createService().observe('todos', {
+      ...firstResult,
+      observedAt: refreshedObservedAt,
+      facts: firstResult.facts.map((fact) => ({ ...fact, observedAt: refreshedObservedAt })),
+    }, signal());
+    const refreshed = store.records.get(owner)!;
+    const refreshedRef = refreshed.state.refs.find(({ source }) => source === 'todos')!;
+    const authority = refreshed.authoritativeRefs.find(({ id }) => id === refreshedRef.id)!;
+    expect(refreshedRef.verifiedAt).toBe(refreshedObservedAt);
+    expect(authority.verifiedAt).toBe(refreshedObservedAt);
+    expect(authority.invalidatedAt).toBeNull();
+  });
+
+  it('keeps authority when a bounded observation would exceed the context ref-count limit', async () => {
+    const observedAt = at.toISOString();
+    const counts = { factory: 8, nutrition: 8, location: 8, health: 8, travel: 8, weather: 1 } as const;
+    let refNumber = 0;
+    const refs = Object.entries(counts).flatMap(([source, count]) => Array.from({ length: count }, () => {
+      const id = String(refNumber++);
+      return {
+        id,
+        source: source as PiSituationState['refs'][number]['source'],
+        identity: 'i',
+        label: 'x',
+        observedAt,
+        expiresAt: null,
+      };
+    }));
+    const snapshot = parsePiSituationState({
+      ...state(),
+      summary: '', summaryRefIds: [],
+      sources: sourceIds.map((id) => {
+        const sourceRefs = refs.filter((ref) => ref.source === id);
+        return {
+          id,
+          state: sourceRefs.length ? 'fresh' as const : 'missing' as const,
+          observedAt: sourceRefs.length ? observedAt : null,
+          ...(sourceRefs.length ? { verifiedAt: observedAt } : {}),
+          expiresAt: null,
+          reason: sourceRefs.length ? null : 'not_observed',
+          refIds: sourceRefs.map(({ id: value }) => value),
+        };
+      }),
+      refs,
+      facts: [], followUps: [],
+    });
+    expect(snapshot.refs).toHaveLength(41);
+    const seededAuthority = snapshot.refs.map((ref) => ({
+      ...ref,
+      activatedAt: ref.verifiedAt!,
+      invalidatedAt: null,
+      staleReason: null,
+    }));
+    const store = createMemoryPiSituationStore(seededAuthority);
+    const proactive = createMemoryProactiveStore(owner, () => at);
+    const service = createPiSituationService({ owner, store, proactive, sources: [], now: () => at });
+    await service.read(signal());
+    for (const id of Object.keys(counts) as (keyof typeof counts)[]) {
+      await proactive.sources.upsert({
+        id, label: id, enabled: true, state: 'ok', reason: null, observedAt,
+      });
+    }
+    const existing = store.records.get(owner)!;
+    store.records.set(owner, {
+      ...existing, state: snapshot, hash: piSituationHash(snapshot), authoritativeRefs: seededAuthority,
+    });
+    store.authorities.set(owner, seededAuthority);
+
+    const result = {
+      source: 'todos' as const,
+      state: 'ok' as const,
+      reason: null,
+      observedAt,
+      facts: Array.from({ length: 35 }, (_, index) => ({
+        ref: `vault-task:count-${index}`,
+        identity: `vault-task:count-${index}`,
+        kind: 'commitment' as const,
+        label: 'Synthetic task',
+        text: `Synthetic task ${index}`,
+        observedAt,
+      })),
+    };
+    const first = await service.observe('todos', result, signal());
+    const committed = store.records.get(owner)!;
+    expect(first).toMatchObject({ changed: true, admissible: true });
+    expect(committed.state.refs.length).toBeLessThanOrEqual(48);
+    expect(committed.authoritativeRefs.filter(({ source }) => source === 'todos')).toHaveLength(8);
+    expect(committed.authoritativeRefs.filter(({ source }) => source !== 'todos')).toHaveLength(41);
+    await expect(service.observe('todos', result, signal()))
+      .resolves.toMatchObject({ changed: false, admissible: true });
   });
 
   it('keeps a verified mail summary when a calendar refresh fails', async () => {
