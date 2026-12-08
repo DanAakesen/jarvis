@@ -9,6 +9,7 @@ import {
   createPiSituationService,
   parsePiSituationState,
   piSituationHash,
+  projectSourceObservations,
   sanitizeLegacyPiSituationState,
   PiSituationError,
   type PiSituationState,
@@ -127,7 +128,7 @@ async function setupFullContext(now: () => Date) {
       }
     } catch { /* Keep only valid bounded synthetic snapshots. */ }
   }
-  if (!full || fullBytes <= 8_000) throw new Error('The full-context fixture could not be built.');
+  if (!full || fullBytes <= 8_150) throw new Error('The full-context fixture could not be built.');
 
   const seededAuthority = full.refs.map((ref) => ({
     ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
@@ -883,7 +884,7 @@ describe('PI situational state', () => {
     await poller.poll();
     const afterFirst = store.records.get(owner)!;
     expect(afterFirst.state.refs).toEqual(full.refs);
-    expect(afterFirst.state.sources.find(({ id }) => id === 'travel')).toMatchObject({ observedAt: null });
+    expect(afterFirst.state.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
     expect(afterFirst.authoritativeRefs.filter(({ source }) => source === 'travel')).toHaveLength(firstCount);
     expect(queued).toHaveLength(0);
 
@@ -903,6 +904,47 @@ describe('PI situational state', () => {
     expect(finalState.facts).toEqual(full.facts);
     expect(Buffer.byteLength(JSON.stringify(finalState), 'utf8')).toBeLessThanOrEqual(8_192);
     expect(await proactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'travel', state: 'ok' }));
+  });
+
+  it('mirrors source metadata into the compact state only while it fits the cap', async () => {
+    const { full, observedAt } = await setupFullContext(() => at);
+    const later = new Date(at.getTime() + 60_000).toISOString();
+    const travel = { source: 'travel' as const, state: 'ok' as const, reason: null, observedAt, verifiedAt: later };
+    const factory = { source: 'factory' as const, state: 'ok' as const, reason: null, observedAt: null, verifiedAt: later };
+
+    expect(projectSourceObservations(full, [travel])).toEqual(full);
+    const projected = projectSourceObservations(full, [travel, factory]);
+    expect(projected.sources.find(({ id }) => id === 'travel')).toEqual(full.sources.find(({ id }) => id === 'travel'));
+    expect(projected.sources.find(({ id }) => id === 'factory')).toMatchObject({ state: 'fresh', verifiedAt: later });
+    expect(Buffer.byteLength(JSON.stringify(projected), 'utf8')).toBeLessThanOrEqual(8_192);
+
+    expect(projectSourceObservations(state(), [travel]).sources.find(({ id }) => id === 'travel'))
+      .toMatchObject({ state: 'fresh', observedAt, verifiedAt: later, reason: null });
+  });
+
+  it('keeps one source within its eight-reference limit when retained references remain', async () => {
+    const { store, service } = setup();
+    const first = await service.read(signal());
+    await service.commit({
+      expectedRevision: first.revision,
+      expectedHash: first.hash,
+      policyRevision: first.policyRevision,
+      state: state(),
+      activation: { id: '00000000-0000-4000-8000-000000000008', type: 'chat', source: 'chat', at },
+    }, signal());
+    const facts = Array.from({ length: 8 }, (_, index) => ({
+      ref: `mail:fresh-${index}`, identity: `mail:fresh-${index}`, kind: 'mail' as const,
+      label: 'Synthetic message', text: `Synthetic message ${index}`, observedAt: at.toISOString(),
+    }));
+
+    await service.observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt: at.toISOString(), facts }, signal());
+    const persisted = store.records.get(owner)!.state;
+    const mailRefs = persisted.refs.filter(({ source }) => source === 'mail');
+    expect(mailRefs).toHaveLength(9);
+    expect(mailRefs.some(({ id }) => id === 'mail:42')).toBe(true);
+    expect(persisted.sources.find(({ id }) => id === 'mail')!.refIds).toHaveLength(8);
+    expect(persisted.facts.find(({ id }) => id === 'fact:mail')).toMatchObject({ stale: true });
+    expect(() => parsePiSituationState(persisted)).not.toThrow();
   });
 
   it('refreshes an already-projected source to the matching later authority generation', async () => {

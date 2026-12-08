@@ -353,6 +353,37 @@ export function canonicalizePiSituationState(
   return parsePiSituationState({ ...state, refs });
 }
 
+/**
+ * Mirrors committed source observations into the compact state, one source at a time, and only while the state still
+ * fits its byte cap. A source whose metadata does not fit keeps its current entry; `proactive_source_status` holds the
+ * observation durably and the view reads freshness from there. Sources already projected go first so their generation
+ * stays in step with the status.
+ */
+export function projectSourceObservations(
+  state: PiSituationState,
+  observations: Iterable<PiSituationSourceObservation>,
+): PiSituationState {
+  const projected = new Set(state.sources.filter((entry) => entry.verifiedAt !== undefined).map(({ id: value }) => value));
+  let candidate = state;
+  for (const observation of [...observations].sort((left, right) =>
+    Number(projected.has(right.source)) - Number(projected.has(left.source)))) {
+    const next = {
+      ...candidate,
+      sources: candidate.sources.map((entry) => entry.id !== observation.source ? entry : {
+        ...entry,
+        state: observation.state === 'ok'
+          ? 'fresh' as const
+          : observation.state === 'unavailable' ? 'missing' as const : 'stale' as const,
+        observedAt: observation.observedAt ?? entry.observedAt,
+        verifiedAt: observation.verifiedAt,
+        reason: observation.reason,
+      }),
+    };
+    if (jsonBytes(next) <= PI_SITUATION_MAX_BYTES) candidate = next;
+  }
+  return parsePiSituationState(candidate);
+}
+
 export function retainAuthoritativePiSituationState(
   state: PiSituationState,
   authoritativeRefs: readonly PiSituationAuthorityRef[] = [],

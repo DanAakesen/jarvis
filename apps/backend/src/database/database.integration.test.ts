@@ -22,7 +22,8 @@ import { parsePiSituationState } from '../pi/situation.js';
 import { sourceIds } from '../proactive/types.js';
 import { createInboxCaptureCredentialStore, InboxCaptureCredentialLimit, InboxCaptureCredentials } from '../auth/inbox-capture-credential.js';
 import { createMemoryStore, createVaultIndexStore } from './memory-store.js';
-import { createMemoryProactiveStore } from '../proactive/store.js';
+import { createMemoryProactiveStore, defaultProactiveSettings } from '../proactive/store.js';
+import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { createPiActivationService } from '../pi/activation.js';
 import { createPiSituationService, piSituationHash } from '../pi/situation.js';
 import { createPiTurnRegistry } from '../pi/turns.js';
@@ -1178,6 +1179,104 @@ describe('real SQL Server migration contract', () => {
           .query<{ pending: number }>(`SELECT COUNT(*) AS pending FROM dbo.pi_situation_outbox
             WHERE owner_object_id = @owner AND applied_at IS NULL;`))
           .recordset[0]?.pending).toBe(0);
+
+        let fullState: ReturnType<typeof parsePiSituationState> | undefined;
+        let fullBytes = 0;
+        for (let padding = 0; padding <= 240; padding += 1) {
+          try {
+            const candidate = makeBoundedState(padding);
+            const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+            if (bytes > fullBytes) {
+              fullState = candidate;
+              fullBytes = bytes;
+            }
+          } catch { /* Keep only snapshots that fit the 8 KiB cap. */ }
+        }
+        expect(fullBytes).toBeGreaterThan(8_150);
+        expect(fullBytes).toBeLessThanOrEqual(8_192);
+        const fullAuthority = fullState!.refs.map((ref) => ({
+          ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
+        }));
+        const readFullState = async (stateOwner: string) => parsePiSituationState(JSON.parse((await pool.request()
+          .input('owner', sql.UniqueIdentifier, stateOwner)
+          .query<{ state_json: string }>(`SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`))
+          .recordset[0]!.state_json));
+        for (const firstCount of [2, 0]) {
+          // The compact context is so full that no source metadata fits, yet source changes must still reach the queue.
+          const fullOwner = randomUUID();
+          const fullProactive = createProactiveStore(pool, fullOwner);
+          const fullBlank = await situations.initialize(fullOwner, situation, at, signal);
+          await situations.commit({
+            owner: fullOwner,
+            expectedRevision: fullBlank.revision,
+            expectedHash: fullBlank.hash,
+            state: fullState!,
+            activation: { id: randomUUID(), type: 'event', source: 'timer', at },
+            policyRevision: proactiveSettingsRevision(await fullProactive.settings.read()),
+            followUpActions: [],
+            authoritativeRefs: fullAuthority,
+            observations: (['factory', 'nutrition', 'location'] as const).map((source) => ({
+              source, state: 'ok' as const, reason: null, observedAt: boundedObservedAt, verifiedAt: boundedObservedAt,
+            })),
+          }, signal);
+          let clock = new Date(at.getTime() + 60_000);
+          const fullService = createPiSituationService({
+            owner: fullOwner, store: situations, proactive: fullProactive, sources: [], now: () => clock,
+          });
+          const itinerary = (index: number, text = `Synthetic item ${index}`) => ({
+            ref: `travel:synthetic-${index}`, identity: `travel:synthetic-${index}`, kind: 'travel' as const,
+            label: 'Synthetic itinerary', text, observedAt: clock.toISOString(),
+          });
+          let itineraryFacts = Array.from({ length: firstCount }, (_, index) => itinerary(index));
+          const queued: { source: string; kind: string }[] = [];
+          const warnings: Record<string, unknown>[] = [];
+          const poller = createSourceChangePoller({
+            sources: [{ id: 'travel', label: 'Travel', async read() {
+              return { source: 'travel', state: 'ok', reason: null, observedAt: clock.toISOString(), facts: itineraryFacts };
+            } }],
+            sink: { enqueue: async (event) => { queued.push(event); } },
+            queue: createProactiveEventStore(pool, fullOwner),
+            now: () => clock,
+            settings: async () => defaultProactiveSettings(),
+            observe: (source, result, abort) => fullService.observe(source, result, abort),
+            logger: { warn: (data) => { warnings.push(data); } },
+          });
+          const advance = () => { clock = new Date(clock.getTime() + 60_000); };
+
+          await poller.poll();
+          expect(warnings).toEqual([]);
+          const afterFirst = await readFullState(fullOwner);
+          expect(Buffer.byteLength(JSON.stringify(afterFirst), 'utf8')).toBeLessThanOrEqual(8_192);
+          expect(afterFirst.refs.map(({ id }) => id)).toEqual(fullState!.refs.map(({ id }) => id));
+          expect(afterFirst.facts).toEqual(fullState!.facts);
+          expect(afterFirst.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
+          expect(await fullProactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'travel', state: 'ok' }));
+          expect(queued).toHaveLength(0);
+
+          advance();
+          itineraryFacts = firstCount > 0
+            ? itineraryFacts.map((entry, index) => index === 0 ? itinerary(0, 'Synthetic item 0 changed') : entry)
+            : [itinerary(0)];
+          await poller.poll();
+          expect(warnings).toEqual([]);
+          expect(queued).toHaveLength(1);
+          expect(queued[0]).toMatchObject({ source: 'travel', kind: 'observation.changed' });
+
+          advance();
+          await poller.poll();
+          expect(warnings).toEqual([]);
+          expect(queued).toHaveLength(1);
+          const afterThird = await readFullState(fullOwner);
+          expect(Buffer.byteLength(JSON.stringify(afterThird), 'utf8')).toBeLessThanOrEqual(8_192);
+          expect(afterThird.refs.map(({ id }) => id)).toEqual(fullState!.refs.map(({ id }) => id));
+          expect(afterThird.facts).toEqual(fullState!.facts);
+          expect((await pool.request()
+            .input('owner', sql.UniqueIdentifier, fullOwner)
+            .query<{ refs: number }>(`SELECT COUNT(*) AS refs FROM dbo.pi_situation_ref_authority
+              WHERE owner_object_id=@owner AND source_id=N'travel' AND activated_at IS NOT NULL
+                AND invalidated_at IS NULL;`))
+            .recordset[0]?.refs).toBe(firstCount > 0 ? firstCount : 1);
+        }
 
         const legacyOwner = randomUUID();
         await situations.initialize(legacyOwner, situation, at, signal);
