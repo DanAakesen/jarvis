@@ -7,6 +7,7 @@ import { createInboxIndex, type InboxIndexRow, type InboxIndexStore } from './it
 import { createInboxModule } from './module.js';
 import { blobSha, noteId } from './note.js';
 import { createInboxStore, type InboxVault } from './store.js';
+import { receiptOutcome } from '../pi/action-outcome.js';
 
 const signal = new AbortController().signal;
 const owner = '00000000-0000-4000-8000-000000000001';
@@ -126,6 +127,19 @@ describe('inbox tools', () => {
     const other = await tool('inbox_capture').execute({ title: 'Tax thing', note: 'x' }, request(), signal) as { id: string };
     expect(other.id).not.toBe(first.id);
     expect(files.size).toBe(2);
+  });
+
+  it('declares a receipt only for a capture that made a new note, and never for one that was already there', async () => {
+    const { tool, request } = fixture();
+    const capture = tool('inbox_capture');
+    const input = { title: 'Padel night', note: 'one' };
+    const created = await capture.execute(input, request(), signal);
+    expect(receiptOutcome(capture.receipt!, input, created)).toEqual({
+      kind: 'changed', confirmation: 'I saved the item "Padel night" to your Jarvis Inbox.',
+    });
+    const again = await capture.execute(input, request(), signal);
+    expect(again).toMatchObject({ created: false });
+    expect(receiptOutcome(capture.receipt!, input, again)).toEqual({ kind: 'unchanged' });
   });
 
   it('resolves the capture id in the vault when there is no index: another title spelling or the next day makes no second note', async () => {

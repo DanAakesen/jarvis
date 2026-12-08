@@ -891,8 +891,8 @@ export function createGoogleModule(
       sensitive: true,
       explainInvalidInput: (input) => explainDateTimes(input, ['startDateTime', 'endDateTime']),
       receipt: {
-        intent: (input) => `add ${about('event', input.summary)} to your calendar`,
-        changed: (result, input) => result.status === 'completed' ? `I added ${about('event', input.summary)} to your calendar.` : undefined,
+        intent: (input) => `add ${about('event', input.subject)} to your calendar`,
+        changed: (result, input) => result.status === 'completed' ? `I added ${about('event', input.subject)} to your calendar.` : undefined,
       },
       execute: async (raw, request, signal) => {
         const event = createEvent(raw, timeZone);
