@@ -1243,63 +1243,50 @@ export function createPiSituationService(options: {
           effectiveStatus,
         ],
       };
-      const factsForContext = facts.filter((fact) => fact.refIds.every((id) => validRefIds.has(id)));
-      const followUpsForContext = followUps.filter((entry) =>
-        entry.refIds.every((id) => validRefIds.has(id)) &&
-        !entry.refIds.some((id) => affectedRefs.has(id)));
       const summary = summaryAffected ? '' : previous.summary;
       const summaryRefIds = summaryAffected ? [] : previous.summaryRefIds;
-      const otherRefs = candidateRefs.filter((entry) => entry.source !== source);
       const requiredRefIds = new Set([
-        ...factsForContext.flatMap((fact) => fact.refIds),
-        ...followUpsForContext.flatMap((entry) => entry.refIds),
+        ...facts.flatMap((fact) => fact.refIds),
+        ...followUps.flatMap((entry) => entry.refIds),
         ...summaryRefIds,
       ]);
-      const requiredRefs = candidateRefs.filter((entry) =>
-        entry.source === source && requiredRefIds.has(entry.id));
-      const optionalRefs = observedRefs.filter((entry) =>
-        !requiredRefIds.has(entry.id));
-      const refs = [...otherRefs, ...requiredRefs];
-      const fitsContext = (candidate: readonly PiSituationState['refs'][number][]) => {
-        const sourceRefs = candidate.filter((entry) => entry.source === source);
-        return jsonBytes({
+      const requiredRefs = candidateRefs.filter((entry) => requiredRefIds.has(entry.id));
+      const optionalRefs = candidateRefs.filter((entry) => !requiredRefIds.has(entry.id));
+      const refs = [...requiredRefs];
+      const projectSources = (candidate: readonly PiSituationState['refs'][number][]) =>
+        previous.sources.map((entry) => {
+          const refIds = candidate.filter((ref) => ref.source === entry.id).map(({ id }) => id);
+          return entry.id === source ? { ...sourcePatch, refIds } : { ...entry, refIds };
+        });
+      const fitsContext = (candidate: readonly PiSituationState['refs'][number][]) => jsonBytes({
           ...previous,
           asOf: now().toISOString(),
-          sources: previous.sources.map((entry) => entry.id === source
-            ? { ...sourcePatch, refIds: sourceRefs.map(({ id: value }) => value) }
-            : entry),
+          sources: projectSources(candidate),
           refs: candidate,
-          facts: factsForContext,
-          followUps: followUpsForContext,
+          facts,
+          followUps,
           summary,
           summaryRefIds,
-        }) <= PI_SITUATION_MAX_BYTES;
-      };
-      if (!fitsContext(refs)) {
-        throw new PiSituationError('invalid', 'Existing situational context no longer fits its configured size bound.');
-      }
+        }) <= PI_SITUATION_MAX_BYTES && candidate.length <= 48;
+      const canProjectObservation = fitsContext(refs);
       for (const ref of optionalRefs) {
-        if (refs.length >= 48) break;
+        if (!canProjectObservation || refs.length >= 48) break;
         const nextRefs = [...refs, ref];
         if (fitsContext(nextRefs)) refs.push(ref);
       }
-      sourcePatch.refIds = refs.filter((entry) => entry.source === source).map(({ id: value }) => value);
-      const next = parsePiSituationState({
+      const next = canProjectObservation ? parsePiSituationState({
         ...previous,
         asOf: now().toISOString(),
-        sources: previous.sources.map((entry) => entry.id === source ? sourcePatch : entry),
+        sources: projectSources(refs),
         refs,
-        facts: factsForContext,
-        followUps: followUpsForContext,
+        facts,
+        followUps,
         summary,
         summaryRefIds,
-      });
-      const prepared = applyPolicy(
-        next,
-        { ...current, state: previous },
-        effectivePolicy,
-        { preserveInvalidated: true },
-      );
+      }) : previous;
+      const prepared = canProjectObservation
+        ? applyPolicy(next, { ...current, state: previous }, effectivePolicy, { preserveInvalidated: true })
+        : { state: previous };
       const canonicalState = canonicalizePiSituationState(prepared.state, knownAuthority, true);
       const stateChanged = piSituationHash(canonicalState) !== current.hash;
       const actions = followUpActions(previous, canonicalState, effectivePolicy, now());

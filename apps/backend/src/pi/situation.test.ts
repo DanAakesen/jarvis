@@ -414,7 +414,10 @@ describe('PI situational state', () => {
     expect(committed.state.refs).toHaveLength(48);
     expect(committed.authoritativeRefs).toHaveLength(49);
     expect(committed.authoritativeRefs.filter(({ source }) => source === 'mail')).toHaveLength(1);
-    expect(committed.state.sources.find(({ id }) => id === 'mail')).toMatchObject({ state: 'fresh', refIds: [] });
+    expect(committed.state.refs).toHaveLength(48);
+    for (const source of committed.state.sources) {
+      expect(source.refIds.every((refId) => committed.state.refs.some(({ id }) => id === refId))).toBe(true);
+    }
   });
 
   it('honors explicit fact and ref removals inside disabled-source retention', async () => {
@@ -762,6 +765,85 @@ describe('PI situational state', () => {
     expect(updated.state.followUps).toEqual(initial!.followUps);
     expect(updated.authoritativeRefs.filter(({ source }) => source === 'todos')).toHaveLength(8);
     expect(updated.authoritativeRefs.filter(({ source }) => ['factory', 'nutrition', 'location'].includes(source))).toHaveLength(15);
+  });
+
+  it('commits durable source status when an owner-linked projection cannot fit', async () => {
+    const observedAt = at.toISOString();
+    const makeFullState = (padding: number) => {
+      const refs = (['factory', 'nutrition', 'location'] as const).flatMap((source) => {
+        const count = source === 'factory' ? 8 : source === 'nutrition' ? 6 : 1;
+        return Array.from({ length: count }, (_, index) => {
+          const id = `${source}:protected-${index}`;
+          return {
+            id, source, identity: `${id}-${'x'.repeat(padding)}`, label: 'Synthetic linked context',
+            observedAt, expiresAt: null, materialHash: 'c'.repeat(64), verifiedAt: observedAt,
+          };
+        });
+      });
+      return parsePiSituationState({
+        ...state(), summary: '', summaryRefIds: [],
+        sources: sourceIds.map((id) => {
+          const sourceRefs = refs.filter((ref) => ref.source === id);
+          return {
+            id, state: sourceRefs.length ? 'fresh' as const : 'missing' as const,
+            observedAt: sourceRefs.length ? observedAt : null,
+            ...(sourceRefs.length ? { verifiedAt: observedAt } : {}),
+            expiresAt: null, reason: sourceRefs.length ? null : 'not_observed',
+            refIds: sourceRefs.map(({ id: value }) => value),
+          };
+        }),
+        refs,
+        facts: (['factory', 'nutrition', 'location'] as const).flatMap((source) => {
+          const sourceRefs = refs.filter((ref) => ref.source === source);
+          return Array.from({ length: Math.ceil(sourceRefs.length / 4) }, (_, index) => ({
+            id: `fact:protected-${source}-${index}`, source,
+            refIds: sourceRefs.slice(index * 4, index * 4 + 4).map(({ id }) => id),
+            text: 'Synthetic owner-linked fact.', observedAt, expiresAt: null, stale: false,
+          }));
+        }),
+        followUps: [],
+      });
+    };
+    let full: PiSituationState | undefined;
+    let fullBytes = 0;
+    for (let padding = 0; padding <= 400; padding += 1) {
+      try {
+        const candidate = makeFullState(padding);
+        const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+        if (bytes <= 8_192 && bytes > fullBytes) {
+          full = candidate;
+          fullBytes = bytes;
+        }
+      } catch { /* Keep only valid bounded synthetic snapshots. */ }
+    }
+    expect(full).toBeDefined();
+    expect(fullBytes).toBeGreaterThan(8_000);
+
+    const seededAuthority = full!.refs.map((ref) => ({
+      ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
+    }));
+    const store = createMemoryPiSituationStore(seededAuthority);
+    const proactive = createMemoryProactiveStore(owner, () => at);
+    const service = createPiSituationService({ owner, store, proactive, sources: [], now: () => at });
+    await service.read(signal());
+    for (const id of ['factory', 'nutrition', 'location'] as const) {
+      await proactive.sources.upsert({
+        id, label: id, enabled: true, state: 'ok', reason: null, observedAt,
+      });
+    }
+    const record = store.records.get(owner)!;
+    store.records.set(owner, {
+      ...record, state: full!, hash: piSituationHash(full!), authoritativeRefs: seededAuthority,
+    });
+    store.authorities.set(owner, seededAuthority);
+
+    await expect(service.observe('todos', {
+      source: 'todos', state: 'ok', reason: null, observedAt, facts: [],
+    }, signal())).resolves.toMatchObject({ admissible: true });
+    const persisted = store.records.get(owner)!;
+    expect(persisted.state).toEqual(full);
+    expect(Buffer.byteLength(JSON.stringify(persisted.state), 'utf8')).toBeLessThanOrEqual(8_192);
+    expect(await proactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'todos', state: 'ok' }));
   });
 
   it('keeps authority when a bounded observation would exceed the context ref-count limit', async () => {

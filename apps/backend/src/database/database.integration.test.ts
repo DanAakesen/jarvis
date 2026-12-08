@@ -1102,6 +1102,11 @@ describe('real SQL Server migration contract', () => {
         const boundedService = createPiSituationService({
           owner: boundedOwner, store: situations, proactive: boundedProactive, sources: [], now: () => at,
         });
+        const boundedQueue = createProactiveEventStore(pool, boundedOwner);
+        boundedService.attachEvents(boundedQueue);
+        await boundedService.synchronizeFollowUps(signal());
+        await expect(boundedQueue.reconcileSituationOutbox(at, signal()))
+          .resolves.toMatchObject({ pending: false });
         const boundedTodoResult = {
           source: 'todos' as const, state: 'ok' as const, reason: null, observedAt: boundedObservedAt,
           facts: Array.from({ length: 35 }, (_, index) => ({
@@ -1132,6 +1137,14 @@ describe('real SQL Server migration contract', () => {
             GROUP BY source_id;`);
         expect(durableAuthority.recordset.reduce((total, row) => total + row.refs, 0)).toBe(23);
         expect(durableAuthority.recordset.find(({ source_id }) => source_id === 'todos')?.refs).toBe(8);
+        await boundedService.synchronizeFollowUps(signal());
+        await expect(boundedQueue.reconcileSituationOutbox(at, signal()))
+          .resolves.toMatchObject({ pending: false });
+        expect((await pool.request()
+          .input('owner', sql.UniqueIdentifier, boundedOwner)
+          .query<{ pending: number }>(`SELECT COUNT(*) AS pending FROM dbo.pi_situation_outbox
+            WHERE owner_object_id = @owner AND applied_at IS NULL;`))
+          .recordset[0]?.pending).toBe(0);
 
         const legacyOwner = randomUUID();
         await situations.initialize(legacyOwner, situation, at, signal);
