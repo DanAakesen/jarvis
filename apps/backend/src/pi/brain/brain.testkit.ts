@@ -40,13 +40,16 @@ export function memoryVault(options: { failWrites?: () => boolean } = {}): PiVau
 export interface MemoryActionReceipts extends PiActionReceiptStore {
   /** The coverage half of `ConversationStore.addProactiveMessage`. Strict with a claim token, like SQL: a mismatch throws number 51003. */
   cover(owner: string, runId: string, actionIds: readonly string[], messageId: string, claimToken?: string): void;
-  /** Receipts that are in no stored message yet. */
+  /** Receipts that are in no stored message yet and not given up. */
   pending(): readonly PiActionReceipt[];
+  /** Receipts whose delivery failed until the retry limit, so they are given up (`abandoned_at` in SQL). */
+  abandoned(): readonly PiActionReceipt[];
 }
 
 export function memoryActionReceipts(owner: string, clock: () => Date = () => new Date()): MemoryActionReceipts {
   interface Row extends PiActionReceipt {
     ready: Date | null; created: number; updated: Date; messageId: string | null; leaseOwner: string | null; leaseUntil: Date | null;
+    attempts: number; retryAfter: Date | null; abandoned: boolean;
   }
   const rows = new Map<string, Row>();
   let sequence = 0;
@@ -55,14 +58,24 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
   const own = (value: string) => {
     if (lower(value) !== ownerId) throw new TypeError('Invalid PI action receipt owner');
   };
-  const pendingRows = () => [...rows.values()].filter(row => row.messageId === null);
+  const pendingRows = () => [...rows.values()].filter(row => row.messageId === null && !row.abandoned);
   const plain = ({ id, runId, tool, certainty, confirmation }: Row): PiActionReceipt => ({ id, runId, tool, certainty, confirmation });
   return {
     async record(action) {
       const id = lower(action.id);
       if (rows.has(id)) return;
       rows.set(id, { ...action, id, runId: lower(action.runId), ready: null, created: sequence += 1, updated: clock(),
-        messageId: null, leaseOwner: null, leaseUntil: null });
+        messageId: null, leaseOwner: null, leaseUntil: null, attempts: 0, retryAfter: null, abandoned: false });
+    },
+    async settle(ownerInput, id, outcome) {
+      own(ownerInput);
+      const row = rows.get(lower(id));
+      if (row && row.messageId === null) Object.assign(row, { certainty: outcome.certainty, confirmation: outcome.confirmation, updated: clock() });
+    },
+    async discard(ownerInput, id) {
+      own(ownerInput);
+      const row = rows.get(lower(id));
+      if (row && row.messageId === null && row.leaseOwner === null) rows.delete(row.id);
     },
     async ready(ownerInput, runId) {
       own(ownerInput);
@@ -77,17 +90,23 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
       const free = (row: Row) => !row.leaseUntil || row.leaseUntil <= now;
       const stale = now.getTime() - 6 * 60_000;
       const first = pendingRows()
-        .filter(row => (row.ready || row.updated.getTime() <= stale) && free(row))
+        .filter(row => (row.ready || row.updated.getTime() <= stale) && free(row) && (!row.retryAfter || row.retryAfter <= now))
         .sort((a, b) => (a.ready ?? a.updated).getTime() - (b.ready ?? b.updated).getTime() || a.created - b.created)[0];
       if (!first) return null;
       const group = pendingRows().filter(row => row.runId === first.runId && free(row)).sort((a, b) => a.created - b.created);
       for (const row of group) { row.leaseOwner = lower(claimToken); row.leaseUntil = leaseUntil; }
-      return { runId: first.runId, claimToken, actions: group.map(plain) };
+      return { runId: first.runId, claimToken, attempts: Math.max(...group.map(row => row.attempts)), actions: group.map(plain) };
     },
-    async release(ownerInput, runId, claimToken) {
+    async release(ownerInput, runId, claimToken, failure) {
       own(ownerInput);
       for (const row of pendingRows()) {
-        if (row.runId === lower(runId) && row.leaseOwner === lower(claimToken)) { row.leaseOwner = null; row.leaseUntil = null; row.updated = clock(); }
+        if (row.runId !== lower(runId) || row.leaseOwner !== lower(claimToken)) continue;
+        row.leaseOwner = null; row.leaseUntil = null; row.updated = clock();
+        if (failure) {
+          row.attempts += 1;
+          row.retryAfter = failure.retryAt;
+          if (failure.abandon) row.abandoned = true;
+        }
       }
     },
     cover(ownerInput, runId, actionIds, messageId, claimToken) {
@@ -103,6 +122,7 @@ export function memoryActionReceipts(owner: string, clock: () => Date = () => ne
       for (const row of matched) { row.messageId = messageId; row.leaseOwner = null; row.leaseUntil = null; }
     },
     pending: () => pendingRows().map(plain),
+    abandoned: () => [...rows.values()].filter(row => row.messageId === null && row.abandoned).map(plain),
   };
 }
 
@@ -123,6 +143,7 @@ export function memoryConversations(options: { empty?: boolean; receipts?: Memor
     text: string;
     evidence: readonly ProactiveConversationEvidence[];
     followUpIds: readonly string[];
+    actionReceipt: boolean;
     at: Date;
   }>();
   const sessions: ConversationSession[] = options.empty ? [] : [{ id: '7', channel: 'chat', language: 'en', startedAt: new Date('2026-11-01T00:00:00Z'), endedAt: new Date('2026-11-02T00:00:00Z') }];
@@ -169,7 +190,7 @@ export function memoryConversations(options: { empty?: boolean; receipts?: Memor
     if (today.some((receipt) => receipt.textHash === input.textHash)) {
       return { status: 'duplicate' as const, message: null };
     }
-    if (today.filter(receipt => !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
+    if (today.filter(receipt => !receipt.actionReceipt && !receipt.runId.startsWith('azure-cost:') && !receipt.runId.startsWith('tibo-reset:')).length >= input.maxMessages) return { status: 'daily_limit' as const, message: null };
     const session = sessions.find((candidate) => candidate.id === input.sessionId);
     if (!session) return { status: 'session_missing' as const, message: null };
     const inputsBefore = addMessageInputs.length;
@@ -204,6 +225,7 @@ export function memoryConversations(options: { empty?: boolean; receipts?: Memor
         text: input.text,
         evidence: input.evidence,
         followUpIds: input.followUpIds,
+        actionReceipt: input.actionReceipt === true,
         at: input.at,
       });
       if (options.failBeforeCommit?.()) throw new Error('chat store unavailable');

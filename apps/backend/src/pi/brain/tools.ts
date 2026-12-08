@@ -4,7 +4,8 @@ import { InboxError, appendTrail, noteId } from '../../inbox/note.js';
 import type { InboxStore } from '../../inbox/store.js';
 import { PiAreaError, type PiAreaStore } from '../area.js';
 import type { PiTurnGrant, PiTurnRegistry } from '../turns.js';
-import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, safeActionConfirmation, type BrainComms } from './comms.js';
+import { BrainCommsRefusal, MAX_BRAIN_MESSAGE_CHARACTERS, actionReceiptText, type BrainComms } from './comms.js';
+import { safeProactiveNotificationBody } from '../../push/reply-notifications.js';
 import {
   findingCategories,
   sourceIds,
@@ -147,33 +148,9 @@ export function createBrainTools(options: {
         brain.outreachHeld = reason;
         throw new ToolRefusal(message);
       };
-      const requestedText = isRecord(input) && typeof input.text === 'string' ? input.text : '';
+      const text = isRecord(input) && typeof input.text === 'string' ? input.text : '';
       const coveredActionIds = new Set(brain.sent.flatMap(message => message.actionIds ?? []));
       const pendingActions = (brain.actions ?? []).filter(action => !coveredActionIds.has(action.id));
-      let actionText = requestedText;
-      const remainingActions = pendingActions.filter(action => !requestedText.includes(safeActionConfirmation(action)));
-      if (remainingActions.length) {
-        const line = (action: NonNullable<typeof brain.actions>[number]) => action.certainty === 'reported'
-          ? `• Connected service report (not independently verified): ${safeActionConfirmation(action)}`
-          : `• ${safeActionConfirmation(action)}`;
-        const include = [...remainingActions];
-        const sectionFor = (items: typeof include) => `\n\nChanges made during this check:\n${items.map(line).join('\n')}`;
-        let section = sectionFor(include);
-        while (include.length && Array.from(section).length > MAX_BRAIN_MESSAGE_CHARACTERS) {
-          include.pop();
-          section = include.length ? sectionFor(include) : '';
-        }
-        if (include.length) {
-          const base = requestedText.trim();
-          const available = Math.max(0, MAX_BRAIN_MESSAGE_CHARACTERS - Array.from(section).length - (base ? 2 : 0));
-          const points = Array.from(base);
-          const clippedBase = available === 0 ? '' : points.length <= available ? base : `${points.slice(0, available - 1).join('')}…`;
-          actionText = `${clippedBase}${clippedBase ? '\n\n' : ''}${section.trimStart()}`;
-        }
-      }
-      const text = actionText;
-      // Only a confirmation that is in the text Dan receives counts as told. Clipping the base can cut one out, and it stays pending.
-      const confirmedActions = pendingActions.filter(action => text.includes(safeActionConfirmation(action)));
       const notificationTitle = isRecord(input) && typeof input.title === 'string' ? input.title : undefined;
       const category = isRecord(input) && typeof input.category === 'string' ? input.category as FindingCategory : null;
       const suggestionScope = isRecord(input) && typeof input.suggestionScope === 'string'
@@ -335,9 +312,11 @@ export function createBrainTools(options: {
         let deliveryRun = brain;
         let body = text;
         let deliveryTitle = notificationTitle;
-        // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
-        let coveredActions = confirmedActions;
+        let notificationBody: string | undefined;
+        // Receipts are matched by their own identity: every action not yet told is a candidate, whatever the model wrote.
+        let coveredActions: typeof pendingActions = [];
         if (watches.length) {
+          // A watch finding is delivered as the watch item's own text, which does not carry the action confirmations.
           if (!options.deliverXFinding) throw new ToolFailure('The watch finding could not be delivered to the Inbox.');
           if (!text.trim() || Array.from(text).length > MAX_BRAIN_MESSAGE_CHARACTERS || shouldRedact(text)) {
             throw new ToolRefusal('Give a brief finding in your own words without sensitive data.');
@@ -348,7 +327,16 @@ export function createBrainTools(options: {
           deliveryRun = { ...brain, runId: 'x-watch-finding:' + item.id };
           body = item.text;
           deliveryTitle = item.title;
-          coveredActions = [];
+        } else if (pendingActions.length && text.trim()) {
+          // Added last, after every category, policy and evidence check, so a receipt can neither change them nor cause a refusal.
+          // The model's text is never clipped to make room: when the changes do not fit, the end-of-wake receipt message tells Dan instead.
+          const combined = `${text.trim()}\n\n${actionReceiptText(pendingActions)}`;
+          if (Array.from(combined).length <= MAX_BRAIN_MESSAGE_CHARACTERS && !shouldRedact(combined)) {
+            body = combined;
+            coveredActions = pendingActions;
+            // The lock screen keeps the model's own message; what was changed stays in Chat.
+            notificationBody = safeProactiveNotificationBody(text) ?? 'Open Chat for details.';
+          }
         }
         // The chat message and the coverage of the receipts it tells Dan about commit together, so a failure between them cannot
         // leave a delivered message with receipts still pending (a second, duplicate notice at the end of the wake).
@@ -356,6 +344,7 @@ export function createBrainTools(options: {
           text: body,
           ...(coveredActions.length ? { actionIds: coveredActions.map(action => action.id) } : {}),
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
+          ...(notificationBody === undefined ? {} : { notificationBody }),
           evidence: canonicalEvidence,
           followUpIds,
           notificationEvidence: {
@@ -366,7 +355,12 @@ export function createBrainTools(options: {
             ...(coveredActions.length ? { actionReceiptIds: coveredActions.map(action => action.id) } : {}),
           },
         }, deliveryRun, signal);
-        return { sent: true, messageId: sent.messageId };
+        return {
+          sent: true,
+          messageId: sent.messageId,
+          ...(pendingActions.length && !watches.length
+            ? { changesListed: coveredActions.length, changesSentSeparately: pendingActions.length - coveredActions.length } : {}),
+        };
       } catch (error) {
         if (error instanceof BrainCommsRefusal) {
           brain.outreachHeld = error.reason === 'daily_limit' ? 'message_limit'

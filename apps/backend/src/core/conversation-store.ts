@@ -137,7 +137,7 @@ export interface ConversationStore {
       readonly ownerObjectId: string;
       readonly turnMessageId?: string;
       readonly notificationTitle?: string;
-      /** Bounded source/policy evidence for proactive continuity; never enters the APNs payload. */
+      /** Bounded source/policy evidence for proactive continuity; only a `notificationBody` in it reaches the APNs payload. */
       readonly evidence?: Readonly<Record<string, unknown>>;
     };
   }): Promise<ConversationMessage | null>;
@@ -158,6 +158,8 @@ export interface ConversationStore {
       readonly turnMessageId?: string;
       readonly notificationTitle?: string;
       readonly evidence?: Readonly<Record<string, unknown>>;
+      /** Hold the push until this time (quiet hours); the Chat message is visible immediately. */
+      readonly notBefore?: Date;
     };
     /**
      * PI action receipts this message tells the owner about, for the run in `runId`. Coverage commits in the same transaction as the
@@ -170,6 +172,8 @@ export interface ConversationStore {
       readonly actionIds: readonly string[];
       readonly claimToken?: string;
     };
+    /** The message is a receipt for an autonomous action: it does not count toward the daily proactive message limit. */
+    readonly actionReceipt?: boolean;
     readonly at: Date;
     readonly dayStart: Date;
     readonly maxMessages: number;

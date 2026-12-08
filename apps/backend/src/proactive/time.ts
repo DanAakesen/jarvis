@@ -89,6 +89,13 @@ export function isQuietHour(date: Date): boolean {
   return time >= '22:00' || time < '07:00';
 }
 
+/** The first instant at or after `date` that is outside quiet hours: `date` itself, or the next 07:00 in Copenhagen. */
+export function quietHoursEnd(date: Date): Date {
+  if (!isQuietHour(date)) return date;
+  const today = localDate(date);
+  return localSlotInstant(`${localTimeLabel(date) < '07:00' ? today : shiftDate(today, 1)}T07:00`);
+}
+
 export function slotKey(date: Date, time: SlotTime): string {
   if (time !== '07:00' && time !== '18:00') throw new RangeError('Invalid proactive slot');
   return `${localDate(date)}T${time}`;

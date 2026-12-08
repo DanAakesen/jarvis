@@ -18,9 +18,10 @@ import {
 import type { PiSituationService } from './situation.js';
 import { withWakeReadEvidence } from './brain/read-evidence.js';
 import type { SourceId } from '../proactive/types.js';
-import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
+import type { PiActionCertainty, PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { safeActionConfirmation } from './brain/comms.js';
-import { boundedConfirmation, durableChange } from './action-outcome.js';
+import { boundedConfirmation, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import type { ToolReceipt } from '../core/tool-receipt.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -264,10 +265,55 @@ export function createPiMcpRoutes(options: {
   readonly auth: PiAuth;
   readonly situation?: PiSituationService | undefined;
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
-  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'touch'> | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
 }): FastifyPluginAsync {
   const { registry, auth } = options;
   const bridges = options.bridges ?? [];
+
+  /**
+   * A receipt is written before the tool runs (certainty `unconfirmed`, a sentence that says the change may have happened) and then
+   * settled to what the result showed, or discarded when nothing changed. A crash or a lost answer in between leaves the honest
+   * "may have happened, please check" receipt, never a lost change and never an invented "done".
+   */
+  async function writeAhead(
+    brain: NonNullable<PiTurnGrant['brain']>, owner: string, tool: string, receipt: ToolReceipt, args: Record<string, unknown>,
+  ) {
+    const id = randomUUID();
+    const store = options.actionReceipts;
+    const line = (certainty: PiActionCertainty, confirmation: string) =>
+      boundedConfirmation(safeActionConfirmation({ certainty, confirmation }));
+    const action = {
+      id, runId: brain.runId, tool, certainty: 'unconfirmed' as const,
+      confirmation: line('unconfirmed', unconfirmedOutcome(receipt, args).confirmation),
+    };
+    let persisted = false;
+    if (store) {
+      try { await store.record(action); persisted = true; }
+      catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
+    }
+    brain.actions ??= [];
+    brain.actions.push({ ...action, receiptPersisted: persisted });
+    const replace = (next: { certainty: PiActionCertainty; confirmation: string } | undefined) => {
+      const at = brain.actions?.findIndex(entry => entry.id === id) ?? -1;
+      if (at < 0) return;
+      if (next) brain.actions![at] = { ...brain.actions![at]!, ...next };
+      else brain.actions!.splice(at, 1);
+    };
+    return {
+      id,
+      /** The result showed the outcome. A store failure leaves the stored `unconfirmed` text, which is honest. */
+      async settle(certainty: PiActionCertainty, confirmation: string): Promise<void> {
+        const settled = { certainty, confirmation: line(certainty, confirmation) };
+        replace(settled);
+        if (persisted) await store!.settle(owner, id, settled).catch(() => undefined);
+      },
+      /** The tool did not change anything, so there is nothing to tell the owner. */
+      async discard(): Promise<void> {
+        replace(undefined);
+        if (persisted) await store!.discard(owner, id).catch(() => undefined);
+      },
+    };
+  }
 
   /** The Deploy smoke may read one GitHub issue and list Azure resources, as the old smoke role did, and nothing else. */
   function smokeMayCall(name: string, args: Record<string, unknown>): boolean {
@@ -334,9 +380,10 @@ export function createPiMcpRoutes(options: {
     let result = done.result;
     if (grant.brain && done.outcome === 'ok' && remoteEffect === 'action') {
       actionReceiptId = randomUUID();
+      // A remote tool has no declaration Jarvis can read, so this is never an "I did X" claim: only that a service reported success.
       const action = {
         id: actionReceiptId, runId: grant.brain.runId, tool: name, certainty: 'reported' as const,
-        confirmation: `${bridge.label} reported success for ${name}; Jarvis has no independent confirmation of the resulting change.`,
+        confirmation: `${bridge.label} reported success for a change I asked for, but I could not verify it. Please check.`,
       };
       let receiptPersisted = false;
       if (options.actionReceipts) {
@@ -543,8 +590,13 @@ export function createPiMcpRoutes(options: {
           }),
         };
       };
+      const declared = grant.brain && effect === 'action' ? tool.receipt : undefined;
       const run = async (): Promise<PiToolAnswer> => {
         let actionReceiptId: string | undefined;
+        // Recorded before the write, so a crash or a lost answer cannot lose a change that did happen.
+        const ahead = declared && grant.brain
+          ? await writeAhead(grant.brain, grant.ownerObjectId, tool.name, declared, input.arguments)
+          : undefined;
         try {
           const response = await app.inject({
             method: 'POST',
@@ -563,7 +615,11 @@ export function createPiMcpRoutes(options: {
             signal: abort,
           });
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
-          if (response.statusCode !== 200) return failed(response.statusCode >= 500 && response.statusCode !== 503);
+          if (response.statusCode !== 200) {
+            const mayHaveRun = response.statusCode >= 500 && response.statusCode !== 503;
+            if (!mayHaveRun) await ahead?.discard();
+            return failed(mayHaveRun);
+          }
           const serialized = response.body;
           const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string };
           const outcome = parsed.outcome === 'ok' || parsed.outcome === 'refused' ? parsed.outcome : 'error';
@@ -571,24 +627,19 @@ export function createPiMcpRoutes(options: {
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
           if (outcome === 'ok' && effect === 'action') grant.actions.count += 1;
-          // A background wake must report durable user-facing writes even if the model later fails.
-          // PI note/trail writes and watch looks are operational bookkeeping, not owner actions.
-          // A conflict, a pending approval, a replay or an idempotent no-op returns normally but changed nothing: no receipt.
-          const change = grant.brain && outcome === 'ok' && effect === 'action' &&
-              !['message_dan', 'pi_note', 'inbox_trail', 'watch_look', 'proactive_item_feedback', 'situation_patch', 'situation_commit'].includes(tool.name) &&
-              typeof parsed.confirmation === 'string' && parsed.confirmation.trim()
-            ? durableChange(parsed.result, parsed.confirmation.trim()) : undefined;
-          if (grant.brain && change?.changed) {
-            grant.brain.actions ??= [];
-            actionReceiptId = randomUUID();
-            const action = { id: actionReceiptId, runId: grant.brain.runId, tool: tool.name, certainty: 'confirmed' as const };
-            const confirmation = boundedConfirmation(safeActionConfirmation({ ...action, confirmation: change.confirmation }));
-            let receiptPersisted = false;
-            if (options.actionReceipts) {
-              try { await options.actionReceipts.record({ ...action, confirmation }); receiptPersisted = true; }
-              catch { /* The same process can still deliver its in-memory receipt at wake finalization. */ }
-            }
-            grant.brain.actions.push({ ...action, confirmation, receiptPersisted });
+          // A background wake reports a durable change even if the model later fails, but only on the tool's own positive signal:
+          // a refusal, a conflict, a pending approval, a replay or an idempotent no-op changed nothing and leaves no receipt, and an
+          // outcome that is unknown or only partly confirmed is reported as something that may have happened, never as done.
+          if (ahead && declared) {
+            if (outcome === 'ok') {
+              const settled = receiptOutcome(declared, input.arguments, parsed.result);
+              if (settled.kind === 'unchanged') await ahead.discard();
+              else {
+                await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation);
+                actionReceiptId = ahead.id;
+              }
+            } else if (outcomeUnknown) actionReceiptId = ahead.id;
+            else await ahead.discard();
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
           if (outcome === 'ok' && !grant.brain && !grant.smoke && typeof parsed.confirmation === 'string') {

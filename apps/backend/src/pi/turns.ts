@@ -4,6 +4,7 @@ import type { PiActivationType } from './situation.js';
 import type { PiProactiveEvidence } from './store.js';
 import type { OutreachHoldReason } from '../proactive/events/event-queue.js';
 import type { ToolExecutionMetadata } from '../core/tool-registry.js';
+import type { PiActionCertainty } from '../database/pi-action-receipts.js';
 
 /**
  * Per-turn authority for the PI agent.
@@ -27,7 +28,7 @@ export interface PiBrainRun {
     readonly actionIds?: readonly string[];
   }[];
   /** Durable actions made by this wake; confirmations come from tool handlers, never model text. */
-  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: 'confirmed' | 'reported'; readonly receiptPersisted?: boolean }[];
+  actions?: { readonly id: string; readonly tool: string; readonly confirmation: string; readonly certainty: PiActionCertainty; readonly receiptPersisted?: boolean }[];
   /** Notes written to the vault area in this run: path only, never content. */
   readonly wrote: string[];
   /** Standing watches this run recorded a look at. */

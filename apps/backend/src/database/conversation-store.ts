@@ -1,4 +1,4 @@
-import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
+import { insertDeferredReplyNotificationDeliveries, insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
 import sql from 'mssql';
@@ -510,6 +510,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             delivery.ownerObjectId.toLowerCase() !== input.ownerObjectId.toLowerCase() ||
             delivery.notificationTitle !== undefined &&
               (typeof delivery.notificationTitle !== 'string' || delivery.notificationTitle.length > 240) ||
+            delivery.notBefore !== undefined &&
+              (!(delivery.notBefore instanceof Date) || Number.isNaN(delivery.notBefore.getTime())) ||
             delivery.turnMessageId !== undefined &&
               (!/^[1-9]\d{0,18}$/u.test(delivery.turnMessageId) ||
                 BigInt(delivery.turnMessageId) > 9_223_372_036_854_775_807n))) {
@@ -574,7 +576,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           WHERE receipt.owner_object_id = @owner
             AND receipt.run_id = @run AND receipt.text_hash = @hash;
 
-          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%' THEN 1 END) AS sent_today,
+          SELECT COUNT(CASE WHEN run_id NOT LIKE N'azure-cost:%' AND run_id NOT LIKE N'tibo-reset:%' AND action_receipt = 0 THEN 1 END) AS sent_today,
             MAX(CASE WHEN text_hash = @hash THEN 1 ELSE 0 END) AS duplicate_today
           FROM dbo.pi_message
           WHERE owner_object_id = @owner AND at >= @dayStart;
@@ -706,13 +708,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('hash', sql.Char(64), input.textHash)
           .input('text', sql.NVarChar(1500), input.text)
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence))
-          .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds));
+          .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds))
+          .input('actionReceipt', sql.Bit, input.actionReceipt === true);
         await activeRequest.query(`INSERT dbo.pi_message (
             at, run_id, session_id, message_id, text_hash,
-            owner_object_id, message_text, evidence_json, follow_up_ids_json
+            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt
           ) VALUES (
             @at, @run, @session, @message, @hash,
-            @owner, @text, @evidence, @followUps
+            @owner, @text, @evidence, @followUps, @actionReceipt
           );`);
         if (delivery) {
           if (delivery.turnMessageId !== undefined) {
@@ -740,7 +743,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             .input('preview', sql.NVarChar(160), safeReplyNotificationPreview(input.text))
             .input('evidence', sql.NVarChar(sql.MAX),
               replyNotificationEvidence(delivery.evidence, delivery.notificationTitle));
-          await activeRequest.query(insertReplyNotificationDeliveries);
+          if (delivery.notBefore) activeRequest.input('notBefore', sql.DateTime2, delivery.notBefore);
+          await activeRequest.query(delivery.notBefore ? insertDeferredReplyNotificationDeliveries : insertReplyNotificationDeliveries);
         }
         await coverActionReceipts(message.id);
         input.signal?.throwIfAborted();

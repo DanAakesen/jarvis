@@ -6,6 +6,7 @@ import {
 } from '../auth/inbox-capture-credential.js';
 import type { MemoryStore } from '../database/memory-store.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
+import { about } from '../core/tool-receipt.js';
 import type { BackendModule } from '../modules.js';
 import type { InboxIndex } from './item-index.js';
 import { MAX_NUDGE_STYLE_CHARACTERS, NUDGE_STYLE_KEY, type InboxOpsStore } from './ops.js';
@@ -197,6 +198,10 @@ export function createInboxModule(options: {
       sensitive: true,
       denyOnPhone: true,
       validateInput: validCapture,
+      receipt: {
+        intent: () => 'save an item to your Jarvis Inbox',
+        changed: (result) => result.created === true ? `I saved ${about('item', result.title)} to your Jarvis Inbox.` : undefined,
+      },
       explainInvalidInput: () => `Required: title (1-${MAX_INBOX_TITLE_LENGTH} characters). Optional note and quote are non-empty text; scope is work or personal only when explicit.`,
       execute: async (value, request, signal) => {
         if (!validCapture(value)) throw new ToolRefusal('The inbox capture is invalid. Nothing was saved.');
@@ -288,6 +293,10 @@ export function createInboxModule(options: {
       sensitive: true,
       denyOnPhone: true,
       validateInput: validClose,
+      receipt: {
+        intent: () => 'close an item in your Jarvis Inbox',
+        changed: (result) => typeof result.id === 'string' ? `I closed ${about('item', result.title)} in your Jarvis Inbox.` : undefined,
+      },
       explainInvalidInput: () => `Required: reason (at most ${maxReasonLength} characters) and exactly one of id or path from inbox_items.`,
       execute: async (value, request, signal) => {
         if (!validClose(value)) throw new ToolRefusal('The inbox close request is invalid. Nothing was changed.');

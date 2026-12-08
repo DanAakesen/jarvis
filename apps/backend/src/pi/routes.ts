@@ -24,7 +24,7 @@ export interface PiModuleOptions {
   /** GitHub's and Azure's tools, reached through the Jarvis MCP door. Each is present only when it is configured. */
   readonly bridges?: readonly RemoteMcpBridge[] | undefined;
   readonly situation?: PiSituationService | undefined;
-  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'touch'> | undefined;
+  readonly actionReceipts?: Pick<PiActionReceiptStore, 'record' | 'settle' | 'discard' | 'touch'> | undefined;
 }
 
 const isOwner = (app: FastifyInstance, objectId: string | undefined) => objectId?.toLowerCase() === app.ownerObjectId.toLowerCase();
