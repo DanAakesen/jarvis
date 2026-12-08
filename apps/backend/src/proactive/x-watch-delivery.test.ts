@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { createXDeliveryWorker, createXFindingDelivery, createXWatchDelivery, type XPostDeliveryStore } from './x-watch-delivery.js';
 import { createInboxStore } from '../inbox/store.js';
 import { memoryConversations, memoryVault } from '../pi/brain/brain.testkit.js';
-import { createBrainComms } from '../pi/brain/comms.js';
+import { BrainCommsRefusal, createBrainComms } from '../pi/brain/comms.js';
 import type { InboxVault } from '../inbox/store.js';
 import { type VaultFile } from '../vault/github-client.js';
 import { blobSha } from '../inbox/note.js';
@@ -22,6 +22,21 @@ it('honours the current watch on delayed delivery and preserves the original fin
   });
   watch.enabled = false;
   await expect(deliver(evidence, 'Title', 'Finding', signal)).rejects.toThrow('active watch');
+  expect(vault.files.size).toBe(1);
+});
+
+it('refuses a finding that cites a candidate whose text is gone before any Inbox write', async () => {
+  const vault = memoryVault();
+  const deliver = createXFindingDelivery(createInboxStore({ vault }), undefined, undefined, id => id === '321');
+  const at = '2026-12-03T07:00:00Z';
+  const evidence = (xPostId: string) => [{ source: 'x', ref: 'event-' + xPostId, identity: 'topic', label: 'Watch',
+    observedAt: at, verifiedAt: at, xWatchIds: ['topic'], xDelivery: 'inbox' as const, xPostId }];
+  const signal = new AbortController().signal;
+  await expect(deliver(evidence('321'), 'Candidate', 'An unsupported finding.', signal)).rejects.toBeInstanceOf(BrainCommsRefusal);
+  await expect(deliver([...evidence('322'), ...evidence('321')], 'Candidate', 'An unsupported finding.', signal))
+    .rejects.toBeInstanceOf(BrainCommsRefusal);
+  expect(vault.files.size).toBe(0);
+  expect(await deliver(evidence('322'), 'Reviewed', 'A supported finding.', signal)).toMatchObject({ inboxOnly: true });
   expect(vault.files.size).toBe(1);
 });
 
@@ -99,4 +114,50 @@ it('resumes received posts after restart, only pushing after Inbox succeeds and 
     expect([...vaultFiles.values()][0]!.content).not.toContain('An old quoted post');
     expect(conversations.messages.at(-1)?.text).not.toContain('An old quoted post');
   } finally { await third.stop(); }
+});
+
+it('retries a durable semantic candidate after restart using IDs only and keeps it quiet until PI review', async () => {
+  const post = { day: '2026-12-03', waitMs: 0, notice: {
+    id: '789', title: 'X post candidate', createdAt: '2026-12-03T07:00:00Z', push: true,
+    reset: false, watchIds: ['topic'], semanticReviewCandidate: true,
+  } };
+  let pending = true;
+  let failedQueueOnce = true;
+  const enqueue = vi.fn(async () => {
+    if (failedQueueOnce) { failedQueueOnce = false; throw new Error('Queue temporarily unavailable'); }
+  });
+  const store: XPostDeliveryStore = {
+    next: async () => pending ? post : null,
+    acknowledge: async () => { pending = false; },
+    defer: async () => { post.waitMs = 30_000; },
+  };
+  const inboxCreate = vi.fn();
+  const push = vi.fn();
+  const open = () => {
+    const deliver = createXWatchDelivery({ create: inboxCreate }, undefined, push, { enqueue });
+    const worker = createXDeliveryWorker(store, deliver, vi.fn());
+    post.waitMs = 0;
+    worker.start();
+    return worker;
+  };
+  const first = open();
+  try {
+    await vi.waitFor(() => expect(post.waitMs).toBe(30_000));
+    expect(pending).toBe(true);
+    expect(inboxCreate).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+  } finally { await first.stop(); }
+
+  const second = open();
+  try {
+    await vi.waitFor(() => expect(pending).toBe(false));
+    expect(inboxCreate).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenLastCalledWith(expect.objectContaining({ detail: {
+      postId: '789', url: 'https://x.com/i/web/status/789', watchIds: ['topic'], delivery: 'push',
+      semanticReviewCandidate: true,
+    } }));
+    expect(JSON.stringify(enqueue.mock.calls)).not.toContain('raw post');
+  } finally { await second.stop(); }
 });

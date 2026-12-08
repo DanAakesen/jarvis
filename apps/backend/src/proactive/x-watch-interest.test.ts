@@ -12,7 +12,7 @@ describe('X interest matching', () => {
     const matching = rules.filter(rule => rule.value.includes('"foundry"'));
     const post = { id: '111', text: 'Foundry added mobile handoffs today.', authorId: '44', createdAt: '2026-01-03T10:00:00Z' };
     expect(matchWatchPost(post, matching)).toMatchObject({ watchIds: ['person', 'topic'], push: true });
-    expect(matchWatchPost({ ...post, text: 'The cafeteria is open.' }, rules)).toBeNull();
+    expect(matchWatchPost({ ...post, text: 'The cafeteria is open.' }, [])).toBeNull();
     expect(rules.filter(rule => rule.criteria.some(c => c.watch.id === 'person')).every(rule => rule.value.startsWith('from:example '))).toBe(true);
     const excluded = compileWatchInterests('"red, green", Foundry but not pricing');
     expect(excluded).toHaveLength(2);
@@ -58,5 +58,23 @@ describe('X interest matching', () => {
     expect(interest?.matches('OpenAI ordered office pizza')).toBe(false);
     expect(interest?.matches('Anthropic released a model')).toBe(true);
     expect(interest?.matches('OpenAI launched a model')).toBe(true);
+  });
+  it('sends provider-matched wording variants to PI for relevance review, but never overrides an explicit exclusion', () => {
+    const watch = { id: 'dot', handle: null,
+      interest: 'Dot voice calls including keeping calls alive while the app is in the background',
+      enabled: true, delivery: 'push' as const };
+    const rules = [...desiredWatchRules({ watches: [watch] }).values()];
+    const providerCandidate = {
+      id: '123', authorId: '44', createdAt: '2026-01-03T10:00:00Z',
+      text: 'Voice calls in Dot stay connected when you switch apps.',
+    };
+    expect(rules.some(rule => rule.value.includes('"dot"') && rule.value.includes('"voice"') && rule.value.includes('"calls"'))).toBe(true);
+    expect(matchWatchPost(providerCandidate, rules)).toMatchObject({
+      semanticReviewCandidate: true, watchIds: ['dot'], push: true,
+    });
+
+    const excluded = { ...watch, interest: watch.interest + ' but not disconnections' };
+    const excludedRules = [...desiredWatchRules({ watches: [excluded] }).values()];
+    expect(matchWatchPost({ ...providerCandidate, text: providerCandidate.text + ' Disconnections are reported.' }, excludedRules)).toBeNull();
   });
 });

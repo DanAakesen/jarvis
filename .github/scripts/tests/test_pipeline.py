@@ -63,6 +63,13 @@ class QualificationTests(unittest.TestCase):
         selected = selection(["idea.proactive.html"])
         self.assertEqual({check for check, needed in selected.items() if needed}, {"python"})
 
+    def test_pi_skill_copied_into_the_backend_image_selects_backend_deploy(self):
+        skill = "agents/pi/skills/jarvis-brain/SKILL.md"
+        self.assertEqual(deploy_parts(skill), {"backend"})
+        self.assertTrue(selection([skill])["backend"])
+        for other in ("agents/pi/skills/jarvis-workers/SKILL.md", "agents/pi/instructions.md"):
+            self.assertEqual(deploy_parts(other), set())
+
     def test_missing_recipe_fails_closed(self):
         for source in ("nothing", "jobs:\n  smoke:\n    run: true"):
             with self.assertRaises(ValueError):
