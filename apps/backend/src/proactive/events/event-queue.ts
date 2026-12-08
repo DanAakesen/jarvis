@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX,
+  compareEventsForClaim, EVENT_DETAIL_MAX_BYTES, EVENT_KIND_PATTERN, EVENT_SOURCE_PATTERN, EVENT_SUMMARY_MAX, isOwnerEvent,
   type ProactiveEventInput, type QueuedEvent,
 } from './types.js';
-import { monthKey } from '../time.js';
+import { monthKey, pacedBackgroundTurns, type BackgroundPace } from '../time.js';
 
 export const digestOutcomes = ['digest sent outreach', 'digest chose silence', 'digest outreach held'] as const;
 export type DigestOutcome = (typeof digestOutcomes)[number];
@@ -135,9 +135,17 @@ export interface EventBatchReserveInput {
     readonly dayStart: Date;
     readonly quiet: boolean;
     readonly satisfiedSlot: string | null;
+    /** Where `at` sits in its day, for pacing background-only wakes. Without it they use the full allowance. */
+    readonly pace?: BackgroundPace;
   };
   readonly eventCount: number;
   readonly activationType: 'event' | 'scheduled';
+  /**
+   * Every event in this wake is background class. Such a wake may use only the paced share of the day's turns
+   * (`pacedBackgroundTurns`), so owner events, the scheduled runs and the owner reserve keep their turns. Other reservations use
+   * the full allowance.
+   */
+  readonly backgroundOnly?: boolean;
   readonly allowQuiet: boolean;
   readonly minimumGapMs: number;
   readonly expectedPolicyRevision: string;
@@ -175,8 +183,11 @@ export interface EventQueueStore {
   cancel(identity: string, now: Date, reason: string): Promise<boolean>;
   hasWork(now: Date): Promise<boolean>;
   peekDue(now: Date, limit: number, digestBefore?: Date): Promise<QueuedEvent[]>;
-  /** When the earliest unprocessed event becomes due, or null when none is waiting. */
-  nextDueAt(): Promise<Date | null>;
+  /**
+   * When the earliest unprocessed event becomes due, or null when none is waiting. `'owner'` looks at owner-class events only,
+   * and `after` leaves out events due at or before that time, so what is waiting right now cannot hide what is due later.
+   */
+  nextDueAt(only?: 'owner', after?: Date): Promise<Date | null>;
   /** A scheduled wake can also claim only digest changes due by its next collection window. */
   claim(now: Date, limit: number, leaseMs: number, digestBefore?: Date): Promise<QueuedEvent[]>;
   settle(settlements: readonly EventSettlement[], now: Date): Promise<void>;
@@ -385,23 +396,23 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       return changed;
     },
     async hasWork(now) { return [...rows.values()].some((row) => due(row, now)); },
-    async nextDueAt() {
-      const times = [...rows.values()].filter((row) => row.processedAt === null)
+    async nextDueAt(only, after) {
+      const times = [...rows.values()].filter((row) => row.processedAt === null && (only !== 'owner' || isOwnerEvent(row)))
         .map((row) => Math.max(
           row.retryAt?.getTime() ?? 0,
           row.claimedUntil?.getTime() ?? 0,
           row.notBeforeAt?.getTime() ?? 0,
           row.receivedAt.getTime(),
-        ));
+        )).filter((at) => after === undefined || at > after.getTime());
       return times.length ? new Date(Math.min(...times)) : null;
     },
     async peekDue(now, limit, digestBefore) {
       return [...rows.values()].filter(row => due(row, now, digestBefore))
-        .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit).map(view);
+        .sort(compareEventsForClaim).slice(0, limit).map(view);
     },
     async claim(now, limit, leaseMs, digestBefore) {
       const claimed = [...rows.values()].filter((row) => due(row, now, digestBefore))
-        .sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime()).slice(0, limit);
+        .sort(compareEventsForClaim).slice(0, limit);
       for (const row of claimed) {
         row.claimedUntil = new Date(now.getTime() + leaseMs);
         row.attempts += 1;
@@ -484,6 +495,9 @@ export function createMemoryEventQueueStore(): EventQueueStore {
       if (input.digestWindow && digestWindows.has(input.digestWindow)) return denied('digest_reserved');
       if (quiet && !input.allowQuiet) return denied('quiet_hours');
       if (used >= input.fallbackAllowed) return denied('daily_cap');
+      if (input.backgroundOnly && sampled.pace && used >= pacedBackgroundTurns(input.fallbackAllowed, sampled.pace)) {
+        return denied('daily_cap');
+      }
       if (last && at.getTime() - last.at.getTime() < input.minimumGapMs) return denied('spaced');
       const reservation = {
         at: new Date(at),
