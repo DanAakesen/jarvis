@@ -46,6 +46,7 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 - **A new markdown file** is added to this map and to `docs/README.md` in the same change. Otherwise its content goes into an existing doc or the pull request body.
 - **Do not commit working material.** Evidence, screenshots, captures, per-build notes, design handoffs, review write-ups and prototype snapshots belong in the pull request body or CI artifacts. A design reference stays in `docs/ui/` only until it is built; then its lasting rules move to the style guide or `DESIGN.md` and the files are deleted. Git history keeps what was removed.
 - **Never commit** secrets, real personal data, live logs or large binaries (over 1 MB needs a reason in the PR).
+- **Merging `docs/decisions.md` and `PLAN.md`.** `.gitattributes` sets `merge=union` on both, so a local `git merge`, rebase or cherry-pick keeps lines added by both sides without a conflict. Catch: entries can land in a different order than intended, and a true edit of the same line keeps both versions with no conflict marker, so re-read both files after such a merge. GitHub's own merge, squash merge and "Update branch" ignore the setting and still report a conflict; resolve those locally.
 
 ## Work and communication
 
