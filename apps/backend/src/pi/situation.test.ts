@@ -14,6 +14,7 @@ import {
   PiSituationError,
   type PiSituationState,
 } from './situation.js';
+import { buildFullSituationState } from './situation.testkit.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
 const signal = () => new AbortController().signal;
@@ -81,55 +82,7 @@ function setup(sources: readonly ProactiveSource[] = []) {
 /** A store whose 8 KiB context is full of owner-linked facts, so no further source metadata can be projected into it. */
 async function setupFullContext(now: () => Date) {
   const observedAt = at.toISOString();
-  const makeFullState = (padding: number) => {
-    const refs = (['factory', 'nutrition', 'location'] as const).flatMap((source) => {
-      const count = source === 'factory' ? 8 : source === 'nutrition' ? 6 : 1;
-      return Array.from({ length: count }, (_, index) => {
-        const id = `${source}:protected-${index}`;
-        return {
-          id, source, identity: `${id}-${'x'.repeat(padding)}`, label: 'Synthetic linked context',
-          observedAt, expiresAt: null, materialHash: 'c'.repeat(64), verifiedAt: observedAt,
-        };
-      });
-    });
-    return parsePiSituationState({
-      ...state(), summary: '', summaryRefIds: [],
-      sources: sourceIds.map((id) => {
-        const sourceRefs = refs.filter((ref) => ref.source === id);
-        return {
-          id, state: sourceRefs.length ? 'fresh' as const : 'missing' as const,
-          observedAt: sourceRefs.length ? observedAt : null,
-          ...(sourceRefs.length ? { verifiedAt: observedAt } : {}),
-          expiresAt: null, reason: sourceRefs.length ? null : 'not_observed',
-          refIds: sourceRefs.map(({ id: value }) => value),
-        };
-      }),
-      refs,
-      facts: (['factory', 'nutrition', 'location'] as const).flatMap((source) => {
-        const sourceRefs = refs.filter((ref) => ref.source === source);
-        return Array.from({ length: Math.ceil(sourceRefs.length / 4) }, (_, index) => ({
-          id: `fact:protected-${source}-${index}`, source,
-          refIds: sourceRefs.slice(index * 4, index * 4 + 4).map(({ id }) => id),
-          text: 'Synthetic owner-linked fact.', observedAt, expiresAt: null, stale: false,
-        }));
-      }),
-      followUps: [],
-    });
-  };
-  let full: PiSituationState | undefined;
-  let fullBytes = 0;
-  for (let padding = 0; padding <= 400; padding += 1) {
-    try {
-      const candidate = makeFullState(padding);
-      const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
-      if (bytes <= 8_192 && bytes > fullBytes) {
-        full = candidate;
-        fullBytes = bytes;
-      }
-    } catch { /* Keep only valid bounded synthetic snapshots. */ }
-  }
-  if (!full || fullBytes <= 8_150) throw new Error('The full-context fixture could not be built.');
-
+  const { state: full } = buildFullSituationState(observedAt);
   const seededAuthority = full.refs.map((ref) => ({
     ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
   }));
@@ -884,6 +837,7 @@ describe('PI situational state', () => {
     await poller.poll();
     const afterFirst = store.records.get(owner)!;
     expect(afterFirst.state.refs).toEqual(full.refs);
+    expect(afterFirst.state.facts).toEqual(full.facts);
     expect(afterFirst.state.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
     expect(afterFirst.authoritativeRefs.filter(({ source }) => source === 'travel')).toHaveLength(firstCount);
     expect(queued).toHaveLength(0);
@@ -920,6 +874,30 @@ describe('PI situational state', () => {
 
     expect(projectSourceObservations(state(), [travel]).sources.find(({ id }) => id === 'travel'))
       .toMatchObject({ state: 'fresh', observedAt, verifiedAt: later, reason: null });
+  });
+
+  it('gives the room to a source that is already projected before one that is not', async () => {
+    const { full, observedAt } = await setupFullContext(() => at);
+    const size = (value: PiSituationState) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const roomy = { ...full, refs: full.refs.map((ref) => ({ ...ref, identity: ref.identity.slice(0, -4) })) };
+    const later = new Date(at.getTime() + 60_000).toISOString();
+    const travel = { source: 'travel' as const, state: 'ok' as const, reason: null, observedAt, verifiedAt: later };
+    const slack = 8_192 - size(roomy);
+    const travelCost = size(projectSourceObservations(roomy, [travel])) - size(roomy);
+    expect(travelCost).toBeGreaterThan(0);
+    expect(slack).toBeGreaterThanOrEqual(travelCost);
+    expect(roomy.sources.find(({ id }) => id === 'travel')!.verifiedAt).toBeUndefined();
+    expect(roomy.sources.find(({ id }) => id === 'factory')!.verifiedAt).toBeDefined();
+    // The factory rewrite costs one byte more than what is left after Travel, so only one of the two can fit.
+    const factory = {
+      source: 'factory' as const, state: 'ok' as const, reason: 'r'.repeat(slack - travelCost + 3),
+      observedAt, verifiedAt: later,
+    };
+
+    const projected = projectSourceObservations(roomy, [travel, factory]);
+    expect(projected.sources.find(({ id }) => id === 'factory')).toMatchObject({ state: 'fresh', verifiedAt: later, reason: factory.reason });
+    expect(projected.sources.find(({ id }) => id === 'travel')).toEqual(roomy.sources.find(({ id }) => id === 'travel'));
+    expect(size(projected)).toBeLessThanOrEqual(8_192);
   });
 
   it('keeps one source within its eight-reference limit when retained references remain', async () => {

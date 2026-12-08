@@ -26,6 +26,7 @@ import { createMemoryProactiveStore, defaultProactiveSettings } from '../proacti
 import { createSourceChangePoller } from '../proactive/events/scheduled-producers.js';
 import { createPiActivationService } from '../pi/activation.js';
 import { createPiSituationService, piSituationHash } from '../pi/situation.js';
+import { buildFullSituationState } from '../pi/situation.testkit.js';
 import { createPiTurnRegistry } from '../pi/turns.js';
 import { createProactiveEventStore } from './proactive-event-store.js';
 import { createProactiveStore } from './proactive-store.js';
@@ -1180,21 +1181,10 @@ describe('real SQL Server migration contract', () => {
             WHERE owner_object_id = @owner AND applied_at IS NULL;`))
           .recordset[0]?.pending).toBe(0);
 
-        let fullState: ReturnType<typeof parsePiSituationState> | undefined;
-        let fullBytes = 0;
-        for (let padding = 0; padding <= 240; padding += 1) {
-          try {
-            const candidate = makeBoundedState(padding);
-            const bytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
-            if (bytes > fullBytes) {
-              fullState = candidate;
-              fullBytes = bytes;
-            }
-          } catch { /* Keep only snapshots that fit the 8 KiB cap. */ }
-        }
+        const { state: fullState, bytes: fullBytes } = buildFullSituationState(boundedObservedAt);
         expect(fullBytes).toBeGreaterThan(8_150);
         expect(fullBytes).toBeLessThanOrEqual(8_192);
-        const fullAuthority = fullState!.refs.map((ref) => ({
+        const fullAuthority = fullState.refs.map((ref) => ({
           ...ref, verifiedAt: ref.verifiedAt!, activatedAt: ref.verifiedAt!, invalidatedAt: null, staleReason: null,
         }));
         const readFullState = async (stateOwner: string) => parsePiSituationState(JSON.parse((await pool.request()
@@ -1210,7 +1200,7 @@ describe('real SQL Server migration contract', () => {
             owner: fullOwner,
             expectedRevision: fullBlank.revision,
             expectedHash: fullBlank.hash,
-            state: fullState!,
+            state: fullState,
             activation: { id: randomUUID(), type: 'event', source: 'timer', at },
             policyRevision: proactiveSettingsRevision(await fullProactive.settings.read()),
             followUpActions: [],
@@ -1247,8 +1237,8 @@ describe('real SQL Server migration contract', () => {
           expect(warnings).toEqual([]);
           const afterFirst = await readFullState(fullOwner);
           expect(Buffer.byteLength(JSON.stringify(afterFirst), 'utf8')).toBeLessThanOrEqual(8_192);
-          expect(afterFirst.refs.map(({ id }) => id)).toEqual(fullState!.refs.map(({ id }) => id));
-          expect(afterFirst.facts).toEqual(fullState!.facts);
+          expect(afterFirst.refs.map(({ id }) => id)).toEqual(fullState.refs.map(({ id }) => id));
+          expect(afterFirst.facts).toEqual(fullState.facts);
           expect(afterFirst.sources.find(({ id }) => id === 'travel')).toMatchObject({ state: 'missing', observedAt: null });
           expect(await fullProactive.sources.list()).toContainEqual(expect.objectContaining({ id: 'travel', state: 'ok' }));
           expect(queued).toHaveLength(0);
@@ -1268,8 +1258,8 @@ describe('real SQL Server migration contract', () => {
           expect(queued).toHaveLength(1);
           const afterThird = await readFullState(fullOwner);
           expect(Buffer.byteLength(JSON.stringify(afterThird), 'utf8')).toBeLessThanOrEqual(8_192);
-          expect(afterThird.refs.map(({ id }) => id)).toEqual(fullState!.refs.map(({ id }) => id));
-          expect(afterThird.facts).toEqual(fullState!.facts);
+          expect(afterThird.refs.map(({ id }) => id)).toEqual(fullState.refs.map(({ id }) => id));
+          expect(afterThird.facts).toEqual(fullState.facts);
           expect((await pool.request()
             .input('owner', sql.UniqueIdentifier, fullOwner)
             .query<{ refs: number }>(`SELECT COUNT(*) AS refs FROM dbo.pi_situation_ref_authority
