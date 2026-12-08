@@ -1,6 +1,6 @@
 import { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket, { WebSocketServer } from 'ws';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
@@ -10,19 +10,45 @@ import type { ConversationMessage, ConversationStore } from '../core/conversatio
 import { createLogger } from '../logging.js';
 import type { PiVoiceAgent } from './pi-voice.js';
 import { createVoiceRelayModule, VOICE_SUBPROTOCOL } from './relay.js';
+import { createVirtualClock, settle } from './virtual-clock.testkit.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
 const cleanups: Array<() => Promise<void>> = [];
-const sleep = (milliseconds: number) => new Promise(resolve => setTimeout(resolve, milliseconds));
+// The relay's quiet windows run on this virtual clock; the tests move it instead of waiting.
+let clock = createVirtualClock();
+let liveSockets: WebSocket[] = [];
+
+beforeEach(() => {
+  clock = createVirtualClock();
+  liveSockets = [];
+});
 
 afterEach(async () => {
   await Promise.all(cleanups.splice(0).map(cleanup => cleanup()));
 });
 
+/** Lets `milliseconds` of relay time pass, firing each timer that falls due after the traffic before it has landed. */
+async function sleep(milliseconds: number) {
+  const target = clock.now() + milliseconds;
+  await settle(liveSockets);
+  for (let next = clock.nextDeadline(); next !== undefined && next <= target; next = clock.nextDeadline()) {
+    clock.runTo(next);
+    await settle(liveSockets);
+  }
+  clock.runTo(target);
+  await settle(liveSockets);
+}
+
+/** A latency inside a fake store or agent: it ends when the test's clock reaches it. */
+const later = (milliseconds: number) => new Promise<void>(resolve => { clock.setTimeout(resolve, milliseconds); });
+
 async function until(check: () => boolean, label: string, attempts = 800) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (check()) return;
-    await sleep(5);
+    await settle(liveSockets);
+    if (check()) return;
+    const next = clock.nextDeadline();
+    if (next !== undefined) clock.runTo(next);
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
@@ -33,6 +59,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
   const upstreamEvents: Record<string, unknown>[] = [];
   upstream.on('connection', (socket) => {
     upstreamSockets.push(socket);
+    liveSockets.push(socket);
     socket.on('message', (data) => {
       upstreamEvents.push(JSON.parse(data.toString()) as Record<string, unknown>);
     });
@@ -61,6 +88,9 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
       modules: [createVoiceRelayModule({
         getToken: async () => 'token',
         connect: () => new WebSocket(upstreamUrl),
+        // The fake upstream never confirms a close; the relay's real drain timer is the only wait left.
+        drainTimeoutMs: 50,
+        clock,
       })],
     },
   );
@@ -71,6 +101,7 @@ async function startRelay(store: ConversationStore, piAgent: PiVoiceAgent, logs?
     [VOICE_SUBPROTOCOL, 'jarvis.auth.aaa.bbb.ccc'],
   );
   const received: Record<string, unknown>[] = [];
+  liveSockets.push(browser);
   browser.on('message', (data) => {
     received.push(JSON.parse(data.toString()) as Record<string, unknown>);
   });
@@ -108,7 +139,7 @@ describe('GPT-Live authoritative client events', () => {
         model: string | null;
         sourceItemId?: string;
       }) => {
-        if (input.role === 'jarvis') await sleep(850);
+        if (input.role === 'jarvis') await later(850);
         writes.push({
           role: input.role,
           text: input.text,
