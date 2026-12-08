@@ -124,6 +124,12 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(JarvisGraphCamera.home.framing([], in: layout, viewport: viewport), .home)
     }
 
+    func testReduceMotionDoesNotGlide() {
+        var still = JarvisGraphCameraController()
+        still.release(yawVelocity: 2, pitchVelocity: 1, allowsInertia: false)
+        XCTAssertFalse(still.isMoving)
+    }
+
     func testATouchDownStopsAGlideWhereItIs() {
         var controller = JarvisGraphCameraController()
         controller.release(yawVelocity: 3, pitchVelocity: 1, allowsInertia: true)
@@ -136,6 +142,23 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(controller.camera, held)
     }
 
+    func testAFlightCutsWhenNotAnimatedAndATouchCancelsOneInProgress() {
+        let target = JarvisGraphCamera(yaw: 1.2, pitch: 0.1, zoom: 2, panX: 40, panY: 10)
+        var controller = JarvisGraphCameraController()
+        controller.fly(to: target, animated: true)
+        controller.advance(by: 0.1)
+        XCTAssertTrue(controller.isMoving)
+        controller.beginInteraction()
+        let held = controller.camera
+        controller.advance(by: 0.3)
+        XCTAssertEqual(controller.camera, held)
+
+        var cut = JarvisGraphCameraController()
+        cut.fly(to: target, animated: false)
+        XCTAssertEqual(cut.camera, target)
+        XCTAssertFalse(cut.isMoving)
+    }
+
     // MARK: Life
 
     func testMotionModeFollowsReduceMotionSettingAndLowPower() {
@@ -144,6 +167,39 @@ final class JarvisGraph3DTests: XCTestCase {
         XCTAssertEqual(JarvisGraphMotionMode(reduceMotion: true, motionEnabled: true, lowPower: false), .still)
         XCTAssertEqual(JarvisGraphMotionMode(reduceMotion: false, motionEnabled: false, lowPower: true), .still)
         XCTAssertNil(JarvisGraphMotionMode.still.idleFrameInterval)
+    }
+
+    func testStillModeDrawsNothingAndNeverMoves() {
+        let layout = JarvisGraphLayout.make(synthetic(60))
+        let amplitude = JarvisGraphLife.driftAmplitude(layoutRadius: layout.radius)
+        for node in layout.nodes {
+            XCTAssertEqual(JarvisGraphLife.drift(of: node, time: 5, amplitude: amplitude, mode: .still), .zero)
+            XCTAssertEqual(JarvisGraphLife.breath(of: node, time: 5, mode: .still), 1)
+        }
+        let projector = JarvisGraphProjector(layoutRadius: layout.radius, camera: .home, viewport: viewport)
+        XCTAssertEqual(projector.project(layout, time: 3, mode: .still), projector.project(layout, time: 90, mode: .still))
+        let schedule = JarvisGraphPulseSchedule(layout: layout, mode: .still)
+        XCTAssertTrue(stride(from: 0.0, to: 30, by: 0.5).allSatisfy { schedule.pulses(at: $0).isEmpty && schedule.glows(at: $0).isEmpty })
+        XCTAssertTrue(JarvisGraphPulseSchedule.selectionPulses(layout: layout, selected: 0, elapsed: 0.5, mode: .still).isEmpty)
+    }
+
+    func testPulsesNeedLinksAndSimilarityDoesNotPulse() {
+        let lonely = JarvisGraphLayout.make(graph([node("a", "Work"), node("b", "Work")]))
+        XCTAssertTrue(JarvisGraphPulseSchedule(layout: lonely, mode: .calm).pulses(at: 10).isEmpty)
+        let similar = JarvisGraphLayout.make(graph([node("a", "Work"), node("b", "Work")], [edge("a", "b", .similar)]))
+        let schedule = JarvisGraphPulseSchedule(layout: similar, mode: .calm)
+        XCTAssertTrue(stride(from: 0.0, to: 30, by: 0.25).allSatisfy { schedule.pulses(at: $0).isEmpty })
+    }
+
+    func testSelectingSendsOnePulseToEachLinkedNeighbourOnce() {
+        let layout = JarvisGraphLayout.make(graph(
+            [node("a", "Work"), node("b", "Work"), node("c", "Work"), node("d", "Work")],
+            [edge("a", "b"), edge("c", "a"), edge("b", "d"), edge("a", "d", .similar)]
+        ))
+        let pulses = JarvisGraphPulseSchedule.selectionPulses(layout: layout, selected: layout.indexByID["a"]!, elapsed: 0.5, mode: .calm)
+        XCTAssertEqual(Set(pulses.map { layout.nodes[$0.to].id }), ["b", "c"])
+        XCTAssertTrue(pulses.allSatisfy { layout.nodes[$0.from].id == "a" })
+        XCTAssertTrue(JarvisGraphPulseSchedule.selectionPulses(layout: layout, selected: 0, elapsed: 5, mode: .calm).isEmpty)
     }
 
     // MARK: Selection
