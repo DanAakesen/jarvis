@@ -168,10 +168,10 @@ describe('the first look', () => {
     expect(planQueue([waiting], policy, new Date('2026-06-11T07:01:00Z')).closed).toHaveLength(1);
   });
 
-  it('wakes PI for a waiting event that concerns the owner once it has waited the target, or soon minutes before its subject', () => {
+  it('wakes PI for a waiting event that concerns the owner 30 minutes before the target, so PI has acted by then, or soon minutes before its subject', () => {
     const mail = scored(35, { receivedAt: NOW, source: 'mail', kind: 'message.new' });
-    expect(planQueue([mail], policy, minutesAfter(119)).decisions.get(mail.id)).toEqual({ decision: 'wait', forcedAt: minutesAfter(120) });
-    expect(decisionOf(planQueue([mail], policy, minutesAfter(120)), mail.id)).toBe('wake');
+    expect(planQueue([mail], policy, minutesAfter(89)).decisions.get(mail.id)).toEqual({ decision: 'wait', forcedAt: minutesAfter(90) });
+    expect(decisionOf(planQueue([mail], policy, minutesAfter(90)), mail.id)).toBe('wake');
 
     const meeting = scored(35, { receivedAt: NOW, signals: { ownerDirect: true, subjectAt: minutesAfter(150) } });
     expect(planQueue([meeting], policy, NOW).decisions.get(meeting.id)).toEqual({ decision: 'wait', forcedAt: minutesAfter(30) });

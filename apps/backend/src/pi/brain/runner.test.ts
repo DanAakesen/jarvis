@@ -1418,13 +1418,14 @@ describe('priority screening before a wake', () => {
 
       await t.enqueue(ownerMail(2, t.now()));
       expect((await t.tick()).outcome).toBe('waiting');
-      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T12:00:00Z'));
+      // 30 minutes before the 2-hour target, so PI has acted, not only started, by then.
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T11:30:00Z'));
       t.advance(60 * 60_000);
       expect((await t.tick()).outcome).toBe('idle');
       expect(t.gateway.wakes).toHaveLength(0);
       expect(await t.proactive.spend.monthTotalOfKind('2026-11', 'turn')).toBe(0);
 
-      t.advance(60 * 60_000);
+      t.advance(30 * 60_000);
       expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
       expect(t.gateway.wakes[0]!.body).toContain('News 1 arrived');
       expect(t.gateway.wakes[0]!.body).toContain('Mail 2 arrived');
@@ -1438,6 +1439,29 @@ describe('priority screening before a wake', () => {
       const down = setup({ scorer: createFakeScorer({ answer: () => ({ scores: [], failure: 'unavailable' }) }) });
       await down.enqueue(news(1, down.now()));
       expect((await down.tick()).outcome).toBe('done');
+
+      // Right after the reset no background turn is paced in: a waiting owner mail beside it does not lift the pacing.
+      const night = setup({ start: '2026-11-16T23:00:00Z', scorer: byClass({ news: 60, mail: 35 }) });
+      await night.enqueue(ownerMail(1, night.now()));
+      await night.enqueue(news(2, night.now()));
+      expect(await night.tick()).toMatchObject({ outcome: 'paced', claimed: 0 });
+    });
+
+    it('screens again soon while events are left unscored, and lets a wake for a due watch take the waiting events along', async () => {
+      const t = setup({ scorer: byClass({ news: 30 }) });
+      for (let n = 0; n < 170; n += 1) await t.enqueue(news(n, t.now()));
+      expect((await t.tick()).outcome).toBe('waiting');
+      expect(t.brain.nextDueAt).toEqual(new Date(t.now().getTime() + 60_000));
+      t.advance(60_000);
+      expect((await t.tick()).outcome).toBe('waiting');
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T17:00:00Z'));
+
+      const watched = setup({
+        scorer: byClass({ news: 30 }),
+        extras: { nextDueAt: async () => new Date(0), sections: async () => ({ sections: [], lines: [], due: [] }), afterRun: async () => {} },
+      });
+      await watched.enqueue(news(1, watched.now()));
+      expect(await watched.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
     });
 
     it('lets a scheduled look take the waiting events through screening, which closes what is below the floor', async () => {

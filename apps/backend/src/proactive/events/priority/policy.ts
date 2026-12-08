@@ -23,7 +23,7 @@ export const priorityNumericFields = {
   floorScore: { column: 'floor_score', min: 0, max: 90, default: 10 },
   /**
    * Events scored by the model from the floor up to this wait to go along with the next full wake or scheduled look; at or
-   * above it they wake PI now. 0 makes every event wake PI, as before the first look existed.
+   * above it they wake PI now. 0 makes every event wake PI; the decay guard and screened scheduled looks stay.
    */
   wakeScore: { column: 'wake_score', min: 0, max: 100, default: 50 },
   /** Minutes an event may wait before it starts to lose score, and the line after which a claim counts as late. */

@@ -7,6 +7,11 @@ import { collapsedOutcome, PRIORITY_FLOOR_OUTCOME } from './types.js';
 export type PlanPolicy = Omit<PriorityPolicySettings, 'text' | 'historyDays'>;
 
 const MINUTE_MS = 60_000;
+/**
+ * How long before the target a waiting event that concerns the owner forces a wake, so PI has acted, not just started, within
+ * the target: the margin covers the spacing between wakes and the model run. Not a policy number; the target itself still sets decay.
+ */
+export const FORCED_WAKE_MARGIN_MINUTES = 30;
 
 export interface QueueClosure {
   readonly id: string;
@@ -112,8 +117,8 @@ export function closeBlock(
 /**
  * The first look. An event the model scored at or above `wakeScore` wakes PI now. One scored from the floor up to it waits and
  * goes along with the next full wake or scheduled look; if it concerns the owner, belongs to the owner class or its source
- * marked it critical or high, it wakes PI by itself once it has waited `targetMinutes`, or `soonMinutes` before its subject
- * happens when that is sooner. The stored score decides, not the decayed one, so waiting never turns a wake into a wait. A
+ * marked it critical or high, it wakes PI by itself once it has waited `targetMinutes` less `FORCED_WAKE_MARGIN_MINUTES`, or
+ * `soonMinutes` before its subject happens when that is sooner. The stored score decides, not the decayed one, so waiting never turns a wake into a wait. A
  * score that is missing, came from the fallback, is not stored or belongs to a row that waited before scoring began never
  * makes an event wait: it wakes PI as before. Waiting never closes an event.
  */
@@ -125,7 +130,7 @@ export function wakeDecision(
 ): WakeDecision {
   if (!restsOnStoredModelScore(event, unsaved) || event.priority!.score >= policy.wakeScore) return { decision: 'wake' };
   if (!concernsOwner(event)) return { decision: 'wait' };
-  let forcedAt = event.receivedAt.getTime() + policy.targetMinutes * MINUTE_MS;
+  let forcedAt = event.receivedAt.getTime() + Math.max(0, policy.targetMinutes - FORCED_WAKE_MARGIN_MINUTES) * MINUTE_MS;
   const subjectAt = event.signals?.subjectAt?.getTime();
   if (subjectAt !== undefined && subjectAt > event.receivedAt.getTime()) {
     forcedAt = Math.min(forcedAt, subjectAt - policy.soonMinutes * MINUTE_MS);
