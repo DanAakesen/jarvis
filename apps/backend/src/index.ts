@@ -74,7 +74,7 @@ import { FOUNDRY_SCOPE, FoundryClient } from './foundry/client.js';
 import { createApprovalInterpreter } from './core/approval-interpreter.js';
 import { chooseApprovalModel, createFoundryApprovalModel, createFoundryJsonCompletion } from './core/approval-interpreter-foundry.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
-import { createJevPcActPlanner } from './pc-bridge/pc-act.js';
+import { createJevPcActPlanner } from './pc/pc-act.js';
 import { createJevRecipePlanner } from './core/task-recipes.js';
 import { createRecipeModule } from './core/recipe-management.js';
 import { createRecipeStore } from './database/recipe-store.js';
@@ -102,9 +102,10 @@ import { createGitHubIssueClient } from './github/issues.js';
 import { createProjectPolicyStore } from './database/project-policy-store.js';
 import { createProjectPolicyEvaluator } from './github/project-policy.js';
 import { createGitHubDeliveryHandler } from './github/delivery.js';
-import { createPcBridgeModule } from './pc-bridge/bridge.js';
+import { createPcModule } from './pc/pc-tools.js';
+import { PcBridgeConnection } from './pc-bridge/bridge.js';
 import { createStatusEvidenceStore } from './database/status-evidence-store.js';
-import { createPcBridgeStatusStore } from './database/pc-bridge-status-store.js';
+import { createPcStatusStore } from './database/pc-status-store.js';
 import { createAlertNotifier, notifyAlert } from './alerts.js';
 import type { NowFeedUpdate } from './core/now.js';
 import { createAlertActivityStore } from './database/alert-store.js';
@@ -1010,8 +1011,8 @@ try {
       onError: (error) => logger.warn(safeErrorFields(error), 'project_policy.recheck_failed'),
     })
     : undefined;
-  const pcBridgeStatusStore = database
-    ? createPcBridgeStatusStore(database.pool, () => nowEventHub.publish({ type: 'refresh' }))
+  const pcStatusStore = database
+    ? createPcStatusStore(database.pool, () => nowEventHub.publish({ type: 'refresh' }))
     : undefined;
   const dispatcher = database && taskStore && settingsStore && sandboxHeartbeat && config.foundryEndpoints
     ? new TaskDispatcher(
@@ -1119,21 +1120,22 @@ try {
       }),
     })
     : undefined;
-  const pcBridgeModule = createPcBridgeModule({
+  const pcModule = createPcModule({
+    legacyBridge: (onChange) => new PcBridgeConnection({ onChange }),
     ...(screenVisionModel ? { pcActVisionModel: screenVisionModel } : {}),
     ...(pcActPlanner ? {
       pcActPlanner,
       ...(recipes ? { recipes } : {}),
       onPcActStep: (activity) => logger.info(activity, 'pc_act.step'),
     } : {}),
-    ...(pcBridgeStatusStore ? {
-      onStatusChange: (online, controlPaused) => pcBridgeStatusStore.setStatus(online, controlPaused),
+    ...(pcStatusStore ? {
+      onStatusChange: (online, controlPaused) => pcStatusStore.setStatus(online, controlPaused),
     } : {}),
     ...(ownerInteractions ? {
       runRequested: (summary, action, signal) =>
         ownerInteractions.runRequested('computer_use', summary, action, signal),
     } : {}),
-    onStatusError: (error) => logger.warn(safeErrorFields(error), 'pc_bridge.status_update_failed'),
+    onStatusError: (error) => logger.warn(safeErrorFields(error), 'pc.status_update_failed'),
   });
   const frameStore = new FrameStore();
   let vaultWatchRefreshHandler = () => {};
@@ -1381,7 +1383,7 @@ try {
     htmlResearch: htmlResearchModule,
     google: googleModule,
     githubWebhook: githubWebhookModule,
-    pcBridge: pcBridgeModule,
+    pc: pcModule,
     phoneCall: undefined,
     phoneStatus: phoneStatusModule,
     browserAgent: browserAgentModule,
@@ -1597,15 +1599,17 @@ try {
       return { status: 'ok', details: { configured: true, check: 'calendar_read' } };
     },
     pc_bridge: async () => {
-      const bridge = pcBridgeModule.connection.readStatus();
+      const pc = pcModule.pc.readStatus();
       return {
-        status: bridge.connected ? 'ok' : 'down',
+        status: pc.connected ? 'ok' : 'down',
         details: {
-          connected: bridge.connected,
-          controlPaused: bridge.controlPaused,
-          bridgeVersion: bridge.bridgeVersion,
-          chromeExtensionVersion: bridge.chromeExtensionVersion,
-          wakeWordEnabled: bridge.wakeWordEnabled,
+          connected: pc.connected,
+          host: pc.host,
+          controlPaused: pc.controlPaused,
+          appVersion: pc.appVersion,
+          chromeExtensionVersion: pc.chromeExtensionVersion,
+          wakeWordEnabled: pc.wakeWordEnabled,
+          capabilities: pc.capabilities.join(','),
         },
       };
     },

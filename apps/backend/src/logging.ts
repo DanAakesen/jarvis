@@ -37,7 +37,7 @@ const failureEvents = new Set([
   'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing', 'factory_worker.mailbox_failed',
   'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
   'project_policy.recheck_failed',
-  'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc_bridge.status_update_failed',
+  'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
   'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
   'google.calendar_batch_item_failed',
   'daily.health_processing_retry',
@@ -129,7 +129,7 @@ const events = new Set([
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.smoke_failed', 'pi.watches', 'pi.rehearsal', 'pi.rehearsal_failed', 'pi.rehearsal_listener_unavailable',
   'weather.phase',
-  'pc_bridge.command_timing', 'pc_bridge.wake_word',
+  'pc.command_timing', 'pc.wake_word',
   'voice.session_stage', 'voice.stage_timeout', 'voice.session_summary', 'voice.late_session_ended',
   'voice.late_session_cleanup_failed', 'watch_transcription.stage',
   'voice.tool_budget_attempt', 'voice.tool_budget_selected', 'voice.tool_budget_exhausted',
@@ -1070,7 +1070,7 @@ function safeFields(input: Record<string, unknown>): Record<string, unknown> {
       });
     }
   }
-  if (input.msg === 'pc_bridge.command_timing') {
+  if (input.msg === 'pc.command_timing') {
     if (typeof input.command === 'string' && /^[a-z][a-z0-9_]{0,63}$/u.test(input.command)) {
       fields.command = input.command;
     }

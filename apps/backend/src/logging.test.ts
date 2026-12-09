@@ -1071,7 +1071,7 @@ describe('structured log export', () => {
   it.each([
     'sandbox_heartbeat.poll_failed', 'sandbox_heartbeat.configuration_missing',
     'budget_alert.check_failed', 'task_event_archive.failed', 'project_policy.confirmation_failed',
-    'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc_bridge.status_update_failed',
+    'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
     'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
     'google.calendar_batch_item_failed',
     'telemetry.close_failed',
@@ -1634,7 +1634,7 @@ describe('structured log export', () => {
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('secret');
   });
-  it('exports only allowlisted voice-turn and PC-bridge timing metadata', () => {
+  it('exports only allowlisted voice-turn and PC command timing metadata', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const sink = { ...sdk, trackTrace: vi.fn() };
@@ -1651,7 +1651,7 @@ describe('structured log export', () => {
     logger.info({
       command: 'browser_act', outcome: 'refused', roundTripMs: 42,
       arguments: 'arguments-secret', url: 'url-secret',
-    }, 'pc_bridge.command_timing');
+    }, 'pc.command_timing');
 
     expect(JSON.parse(records[0]!)).toMatchObject({
       ...turn,
@@ -1662,10 +1662,10 @@ describe('structured log export', () => {
       { name: 'pc_open', startedMs: 36, finishedMs: 52, outcome: 'ok' },
     ]);
     expect(JSON.parse(records[1]!)).toMatchObject({
-      command: 'browser_act', outcome: 'refused', roundTripMs: 42, msg: 'pc_bridge.command_timing',
+      command: 'browser_act', outcome: 'refused', roundTripMs: 42, msg: 'pc.command_timing',
     });
     expect(sink.trackTrace.mock.calls.map(([trace]) => trace.message))
-      .toEqual(['voice.turn_timing', 'pc_bridge.command_timing']);
+      .toEqual(['voice.turn_timing', 'pc.command_timing']);
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });

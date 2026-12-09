@@ -256,6 +256,9 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'pc', en: 'start the program', da: 'start programmet', tools: ['pc_open'] },
   { intent: 'pc', en: 'press a button in the program', da: 'tryk på en knap i programmet', tools: ['pc_act'] },
   { intent: 'pc', en: 'do something in Chrome', da: 'gør noget i Chrome', tools: ['browser_do'] },
+  // Said in the desktop app's Chat: the browser is Dan's Chrome, not the app's panel, and the follow-up acts on the page just opened.
+  { intent: 'pc', en: 'open the browser and go to google', da: 'åbn browseren og gå til google', tools: ['pc_open', 'browser_do'] },
+  { intent: 'pc', en: 'click the first result on that page', da: 'klik på det første resultat på den side', tools: ['browser_do', 'pc_browser_act'] },
   { intent: 'watch', en: 'what are you keeping an eye on', da: 'hvad overvåger du', tools: ['watch_list'] },
   { intent: 'watch', en: 'check the price less often', da: 'tjek prisen sjældnere', tools: ['watch_update'] },
   { intent: 'watch', en: 'stop the watch on the price', da: 'afslut overvågningen af prisen', tools: ['watch_stop'] },

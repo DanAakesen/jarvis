@@ -18,6 +18,17 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · The desktop app takes over the PC bridge
+
+The owner decided that the Windows desktop app (`apps/windows`) is the only Jarvis program on the PC: it takes over everything the `pc-bridge` tray app did, nothing is dropped, and `pc-bridge/` leaves the repository.
+
+- **Which browser.** His real Chrome, with his sign-ins, is where "open", "go to" and "do this on a site" happen, from every device: `pc_open` with a URL, `pc_browser_*` and `browser_do` always act there. The app's own panel only shows things: generated views, and a page opened for him to read with `browser_do` `surface: "panel"`, or a panel tab he shared with the turn. A turn from the desktop app no longer chooses the panel by itself (Google refuses sign-in in embedded browsers).
+- **Same tools, new transport.** The model-facing tools and the low-level commands, results, error codes and safety rules are unchanged. The app takes the PC host role on its `/now/events` stream (`x-jarvis-pc-host: 1`), receives `pc-command` frames and answers each with one receipt ([contract](ios/integration-contract.md#windows-desktop-as-the-pc)). The app posts which command groups it serves (`apps`, `media`, `clipboard`, `windows`, `chrome`).
+- **The switch.** A command goes to the app when its group is advertised, and to the tray app otherwise while that is still connected. This is a deliberate temporary fallback, against the standing no-fallback rule, because the bridge may only be switched off after the app serves its tools. When the app advertises all five groups the tray app receives nothing; the owner then uninstalls it and the removal commit (`pc-bridge/`, the WebSocket route, the `jarvis.pc.v1` subprotocol, the bridge sign-in identity, CI, infra parameter and docs) merges.
+- **Not open.** With nothing connected every PC tool answers "Jarvis is not open on the PC." The Now-feed alert and the system status say the same.
+- **Wake word.** The app reports "Wake up Jarvis" with `POST /now/windows/pc/wake`; clients keep receiving the existing `voice-wake` event, and the app is told to pause listening during voice sessions with `pc-voice-state`.
+- **Chrome extension.** It keeps its id and moves to `apps/windows/chrome-extension`, hosted by the app under the native-messaging name `com.jarvis.desktop`. The desktop builder moves it.
+
 ### 2026-12-09 · Routes and place searches work without the iPhone, from Apple Maps on the server
 
 [#2277](https://github.com/DanAakesen/jarvis/issues/2277): with no iPhone open, `apple_maps` refused every lookup, so a Windows request for a drive between two named places added nothing, and wakes could only estimate travel. The owner chose one service for iPhone and desktop, Apple Maps preferred, nothing paid.

@@ -14,7 +14,7 @@ export interface ProductionModules {
   readonly htmlResearch: BackendModule | undefined;
   readonly google: BackendModule | undefined;
   readonly githubWebhook: BackendModule;
-  readonly pcBridge: BackendModule;
+  readonly pc: BackendModule;
   readonly phoneCall: BackendModule | undefined;
   readonly phoneStatus: BackendModule;
   readonly browserAgent: BackendModule | undefined;
@@ -48,7 +48,7 @@ export function createProductionModules(modules: ProductionModules): BackendModu
     ...(modules.htmlResearch ? [modules.htmlResearch] : []),
     ...(modules.google ? [modules.google] : []),
     modules.githubWebhook,
-    modules.pcBridge,
+    modules.pc,
     ...(modules.phoneCall ? [modules.phoneCall] : []),
     modules.phoneStatus,
     ...(modules.browserAgent ? [modules.browserAgent] : []),
