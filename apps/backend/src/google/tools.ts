@@ -9,7 +9,8 @@ import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { gmailMessageContent } from './message-content.js';
-import { registerCalendarEdits } from './calendar-edit-routes.js';
+import { registerCalendarEdits, eventExtras } from './calendar-edit-routes.js';
+import { calendarIdPattern, eventsPath } from './calendar-series.js';
 import { PendingGoogleActions, type GoogleActionScope } from './pending-actions.js';
 import { classifyApprovalReply } from '../core/approval.js';
 import { approvalDeciderFor } from '../core/approval-interpreter.js';
@@ -694,6 +695,8 @@ export function calendarViewPath(
   maxResults = 50,
   searchQuery?: string,
   pageToken?: string,
+  /** Reads another calendar than `primary`; the response then also names the owner's access role on it. */
+  calendarId?: string,
 ): string {
   const params = new URLSearchParams({
     timeMin: start.toISOString(),
@@ -701,11 +704,11 @@ export function calendarViewPath(
     maxResults: String(maxResults),
     singleEvents: 'true',
     orderBy: 'startTime',
-    fields: 'items(id,etag,summary,start,end,location,recurringEventId,originalStartTime,transparency,status,attendees(responseStatus,self)),nextPageToken',
+    fields: `items(id,etag,summary,start,end,location,recurringEventId,originalStartTime,transparency,status,attendees(responseStatus,self)),nextPageToken${calendarId ? ',accessRole' : ''}`,
   });
   if (searchQuery) params.set('q', searchQuery);
   if (pageToken) params.set('pageToken', pageToken);
-  return `/calendars/primary/events?${params}`;
+  return `/calendars/${encodeURIComponent(calendarId ?? 'primary')}/events?${params}`;
 }
 
 function validateWindow(start: Date, end: Date, maximumDays: number): void {
@@ -765,17 +768,21 @@ async function pagedCalendarEvents(
   maxResults: number,
   signal: AbortSignal,
   query?: string,
-): Promise<{ events: Record<string, unknown>[]; truncated: boolean }> {
+  calendarId?: string,
+): Promise<{ events: Record<string, unknown>[]; truncated: boolean; accessRole?: string }> {
   const events: Record<string, unknown>[] = [];
   const seenTokens = new Set<string>();
   const pageSize = Math.min(50, maxResults);
   let pageToken: string | undefined;
+  let accessRole: string | undefined;
+  const result = (truncated: boolean) => ({ events, truncated, ...(accessRole ? { accessRole } : {}) });
   for (let page = 0; page < 100; page += 1) {
     const payload = await google.request(
       'calendar',
-      calendarViewPath(start, end, pageSize, query, pageToken),
+      calendarViewPath(start, end, pageSize, query, pageToken, calendarId),
       { signal },
     );
+    if (typeof payload.accessRole === 'string') accessRole = payload.accessRole;
     const rawItems = Array.isArray(payload.items) ? payload.items : undefined;
     if (!rawItems) throw new ToolFailure('Google Calendar returned an invalid response.');
     const pageEvents = calendarEvents(payload, Math.min(pageSize, maxResults - events.length));
@@ -784,14 +791,12 @@ async function pagedCalendarEvents(
       ? payload.nextPageToken
       : undefined;
     const hasUnreturnedItems = rawItems.length > pageEvents.length;
-    if (!next) return { events, truncated: hasUnreturnedItems };
-    if (events.length >= maxResults || hasUnreturnedItems || seenTokens.has(next)) {
-      return { events, truncated: true };
-    }
+    if (!next) return result(hasUnreturnedItems);
+    if (events.length >= maxResults || hasUnreturnedItems || seenTokens.has(next)) return result(true);
     seenTokens.add(next);
     pageToken = next;
   }
-  return { events, truncated: true };
+  return result(true);
 }
 
 function declinedByDan(event: Record<string, unknown>): boolean {
@@ -2077,12 +2082,52 @@ export function createGoogleModule(
     },
     registerRoutes: async (app) => {
       registerCalendarEdits(app, google, timeZone);
-      // The phone reads Dan's primary calendar here (the same read the agenda tool uses). Dan-only by default.
-      app.get<{ Querystring: { from?: string; to?: string } }>('/calendar/events', {
+      // The calendars the owner's Google account lists. A token granted before the calendar-list scope was added gets a 403 here.
+      app.get('/calendar/calendars', async (request, reply) => {
+        try {
+          const params = new URLSearchParams({
+            minAccessRole: 'freeBusyReader', maxResults: '250',
+            fields: 'items(id,summary,summaryOverride,backgroundColor,accessRole,primary,selected)',
+          });
+          const payload = await google.request('calendar', `/users/me/calendarList?${params}`, { signal: AbortSignal.timeout(20_000) });
+          if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an invalid response.');
+          const calendars = payload.items.flatMap((raw) => {
+            const item = object(raw);
+            if (typeof item?.id !== 'string' || !item.id) return [];
+            const name = [item.summaryOverride, item.summary].find((value): value is string => typeof value === 'string' && value !== '');
+            return [{
+              id: item.id,
+              name: name ?? item.id,
+              ...(typeof item.backgroundColor === 'string' ? { colour: item.backgroundColor } : {}),
+              accessRole: typeof item.accessRole === 'string' ? item.accessRole : 'reader',
+              primary: item.primary === true,
+              selected: item.selected === true,
+            }];
+          });
+          reply.header('Cache-Control', 'private, no-store');
+          return { status: 'ok', calendars };
+        } catch (error) {
+          if (error instanceof GoogleApiError) {
+            request.log.warn({ kind: error.kind }, 'calendar.list_failed');
+            if (error.kind === 'forbidden') {
+              reply.header('Cache-Control', 'private, no-store');
+              return { status: 'needs_consent', calendars: [] };
+            }
+            return reply.code(error.kind === 'throttled' ? 429 : 502).send({ error: googleFailureReason(error, 'calendar list') });
+          }
+          if (error instanceof ToolFailure) return reply.code(502).send({ error: error.message });
+          throw error;
+        }
+      });
+      // The phone reads Dan's calendars here (the same read the agenda tool uses): `primary` unless `calendarIds` names others. Dan-only by default.
+      app.get<{ Querystring: { from?: string; to?: string; q?: string; calendarIds?: string } }>('/calendar/events', {
         schema: {
           querystring: {
             type: 'object',
-            properties: { from: { type: 'string', maxLength: 40 }, to: { type: 'string', maxLength: 40 } },
+            properties: {
+              from: { type: 'string', maxLength: 40 }, to: { type: 'string', maxLength: 40 },
+              q: { type: 'string', minLength: 1, maxLength: 200 }, calendarIds: { type: 'string', maxLength: 5000 },
+            },
             additionalProperties: false,
           },
         },
@@ -2091,14 +2136,44 @@ export function createGoogleModule(
         const dayStart = zonedMidnightUtc(today.year, today.month, today.day, timeZone);
         const controller = new AbortController();
         reply.raw.once('close', () => { if (!reply.raw.writableFinished) controller.abort(); });
+        const requested = request.query.calendarIds === undefined ? undefined
+          : [...new Set(request.query.calendarIds.split(',').map((id) => id.trim()).filter(Boolean))];
+        const idPattern = new RegExp(calendarIdPattern, 'u');
+        if (requested && (requested.length < 1 || requested.length > 20 || requested.some((id) => !idPattern.test(id)))) {
+          return reply.code(400).send({ error: 'calendarIds must list between 1 and 20 calendar ids separated by commas.' });
+        }
         try {
           const from = request.query.from ? dateTime(request.query.from, 'from') : dayStart;
           const to = request.query.to ? dateTime(request.query.to, 'to') : new Date(from.getTime() + 24 * 60 * 60_000);
-          validateWindow(from, to, 42 + 1);
-          const page = await pagedCalendarEvents(google, from, to, 200, controller.signal);
-          const events = page.events.map(event => ({ ...eventSummary(event, timeZone), etag: event.etag }));
+          validateWindow(from, to, request.query.q ? 366 : 42 + 1);
+          const ids: (string | undefined)[] = requested ?? [undefined];
+          const results = await Promise.allSettled(ids.map((id) => pagedCalendarEvents(google, from, to, 200, controller.signal, request.query.q, id)));
+          if (results.every((result) => result.status === 'rejected')) throw results[0]!.reason;
+          const events: Record<string, unknown>[] = [];
+          const failedCalendarIds: string[] = [];
+          let truncated = false;
+          results.forEach((result, index) => {
+            const calendarId = ids[index] ?? 'primary';
+            if (result.status === 'rejected') {
+              request.log.warn({ kind: result.reason instanceof GoogleApiError ? result.reason.kind : 'error' }, 'calendar.events_partial_failure');
+              failedCalendarIds.push(calendarId);
+              return;
+            }
+            truncated ||= result.value.truncated;
+            const readOnly = result.value.accessRole === 'reader' || result.value.accessRole === 'freeBusyReader';
+            for (const event of result.value.events) {
+              events.push({
+                ...eventSummary(event, timeZone), etag: event.etag, calendarId, readOnly,
+                transparency: event.transparency === 'transparent' ? 'free' : 'busy',
+              });
+            }
+          });
+          if (ids.length > 1) {
+            const startOf = (event: Record<string, unknown>) => Date.parse(String(event.start));
+            events.sort((left, right) => startOf(left) - startOf(right));
+          }
           reply.header('Cache-Control', 'private, no-store');
-          return { timeZone, events, truncated: page.truncated };
+          return { timeZone, events, truncated, ...(failedCalendarIds.length ? { failedCalendarIds } : {}) };
         } catch (error) {
           if (error instanceof ToolRefusal) return reply.code(400).send({ error: error.message });
           if (error instanceof GoogleApiError) {
@@ -2109,15 +2184,21 @@ export function createGoogleModule(
           throw error;
         }
       });
-      app.get<{ Params: { id: string } }>('/calendar/events/:id', {
-        schema: { params: {
-          type: 'object', required: ['id'],
-          properties: { id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,1024}$' } },
-        } },
+      app.get<{ Params: { id: string }; Querystring: { calendarId?: string } }>('/calendar/events/:id', {
+        schema: {
+          params: {
+            type: 'object', required: ['id'],
+            properties: { id: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,1024}$' } },
+          },
+          querystring: {
+            type: 'object', additionalProperties: false,
+            properties: { calendarId: { type: 'string', pattern: calendarIdPattern } },
+          },
+        },
       }, async (request, reply) => {
         try {
           const event = requiredEvent(await google.request(
-            'calendar', `/calendars/primary/events/${encodeURIComponent(request.params.id)}`, { signal: AbortSignal.timeout(20_000) },
+            'calendar', `${eventsPath(request.query.calendarId)}/${encodeURIComponent(request.params.id)}`, { signal: AbortSignal.timeout(20_000) },
           ));
           reply.header('Cache-Control', 'private, no-store');
           const eventTimeZone = object(event.start)?.timeZone;
@@ -2125,6 +2206,8 @@ export function createGoogleModule(
           return {
             event: {
               ...summary,
+              calendarId: request.query.calendarId ?? 'primary',
+              ...eventExtras(event),
               ...(typeof event.etag === 'string' ? { etag: event.etag } : {}),
               ...(typeof event.description === 'string' ? { description: event.description } : {}),
               ...(Array.isArray(event.recurrence) ? { recurrence: event.recurrence } : {}),

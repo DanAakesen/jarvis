@@ -1164,3 +1164,29 @@ The Windows app is built and Dan is happy with it. He and the desktop builder ch
 - To fix in the app, not in the design: the Graph still uses the dark folder colours on the light theme; orb states connecting, reconnecting, error and off are never set.
 
 - Dan, later on 2026-12-09: Windows is not part of the orchestrator's job ("I finishing that here in the builder"). `ORCHESTRATOR-PROMPT.md` now covers iPhone and Watch only. Stylesheet additions for these redraws sit just before the marker `/* Phone app shell */` in `source/parts/01-css.txt`, because the phone generators cut the file from their own markers.
+
+
+## Rounds 17 and 18 (2026-12-09): camera and live video on iPhone, approved
+
+Dan: "Two things are missing from the iPhone design and need drawing": the camera for taking a picture, and live video. Two new cards, `ScreenPhoneCamera` and `ScreenPhoneLiveVideo`. Dan: "Perfect approved".
+
+Build sessions were already working from this skill, so these cards changed nothing else: no existing card, no token, not bundle.css, not motion.md. Each card carries its own styles in its preview, its own Motion section, a "Differs from" section (the newer card wins) and a "Needs from the shared layer" section that a builder must read.
+
+Camera (`ScreenPhoneCamera`):
+- "Whole screen": the picture fills the screen. "Buttons overlay the picture."
+- "Photo should be added to the caht. so i can write first before sending. for voice is just sendt": from Chat or Home the photo waits in the composer; from voice it is sent at once.
+- Lens choice and flash: "Keep both".
+
+Live video (`ScreenPhoneLiveVideo`):
+- "The video should be small/mdeium preview in the top right that can be expanded, to this size, and there should be a switch camea button."
+- "Make the small preview a bit bigger": 132 by 176 points.
+- "I also need the switch camera from front to back on on both video and camera": it is on the camera, on the small preview, on the expanded video and in the plus sheet.
+- "All buttons should've lay the preview in both small and big": no row of buttons under the video.
+- No title on the video, only a Live mark: "Video alone".
+- Voice minimised while the camera is on: "Keep it on, bar says Camera on".
+- Enable video from Chat's plus: "Start voice with camera on".
+- The orb does not change for the camera; the line under it adds "Camera on".
+
+This replaces what `ScreenVoicePhone` says about video ("a window like any other; in view, Close reads Stop camera"): video is a floating preview, not one of the windows. The preview sits in the top right against the rule "nothing to press at the top", on Dan's instruction.
+
+Approved as drawn without a separate answer: the Light button, and that the small preview can be dragged aside when it covers a corner of a window. Other guesses are listed at the end of each card's README.
