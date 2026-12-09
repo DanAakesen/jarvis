@@ -48,12 +48,17 @@ export function safeActionConfirmation(action: {
 
 type ActionReceiptLine = { readonly confirmation: string; readonly certainty: PiActionCertainty };
 
-/** The chat text of a group of receipts. Only a confirmed result is "done"; anything else is shown as a thing to check, in its own line and in the lead sentence. */
+/**
+ * The chat text of a group of receipts. One change is its line alone, since the line already says whether it is done or to be checked.
+ * Several are a short lead and one bullet each. Only a confirmed result is "done"; anything else says so in its own line.
+ */
 export function actionReceiptText(actions: readonly ActionReceiptLine[]): string {
+  const lines = actions.map(action => boundedConfirmation(safeActionConfirmation(action)));
+  if (lines.length === 1) return lines[0]!;
   const prefix = actions.every(action => action.certainty === 'confirmed')
-    ? 'I made these changes on my own during a background check:\n'
-    : 'Here is what I did on my own during a background check. I could not confirm everything, so please check the lines that say so:\n';
-  return `${prefix}${actions.map(action => `• ${boundedConfirmation(safeActionConfirmation(action))}`).join('\n')}`;
+    ? 'What I changed on my own:'
+    : 'What I did on my own. Please check the lines that say I could not confirm them:';
+  return `${prefix}\n${lines.map(line => `• ${line}`).join('\n')}`;
 }
 
 /**
