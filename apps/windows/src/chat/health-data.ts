@@ -36,7 +36,10 @@ export const since=(days:number)=>{const d=new Date();d.setDate(d.getDate()-days
 const today=new Date();
 const fixtureMeals:Meal[]=[{id:"sample-meal",name:"Lunch",occurredAt:since(0),kcal:520,protein:29}];
 const fixtureWorkouts:Workout[]=[{id:"sample-workout",sessionType:"legs_core",startedAt:since(1),durationMinutes:50,vault:"synced"}];
-const fixtureLifts:Lift[]=[{id:"sample-lift",exerciseName:"Front squat",performedAt:since(1),weightKg:50,reps:8,sets:3}];
+const fixtureLifts:Lift[]=[{id:"sample-lift",exerciseName:"Front squat",performedAt:since(1),weightKg:50,reps:8,sets:3},
+  {id:"sample-lift-2",exerciseName:"Bench press",performedAt:since(12),weightKg:42.5,reps:6,sets:3},{id:"sample-lift-3",exerciseName:"Deadlift",performedAt:since(30),weightKg:80,reps:5,sets:3},
+  {id:"sample-lift-4",exerciseName:"Front squat",performedAt:since(64),weightKg:47.5,reps:8,sets:3},{id:"sample-lift-5",exerciseName:"Bench press",performedAt:since(110),weightKg:40,reps:6,sets:3},
+  {id:"sample-lift-6",exerciseName:"Front squat",performedAt:since(170),weightKg:45,reps:8,sets:3},{id:"sample-lift-7",exerciseName:"Deadlift",performedAt:since(215),weightKg:72.5,reps:5,sets:3}];
 export const sampleMeals=():MealPage=>({items:[...fixtureMeals],next:null});
 export const sampleWorkouts=()=>({items:[...fixtureWorkouts]});
 export const sampleLifts=():QueryPage<Lift>=>({items:[...fixtureLifts],coverage:{hasMore:false},status:"ok"});

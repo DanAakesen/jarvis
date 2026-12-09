@@ -1,0 +1,163 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { CaretRight, GitMerge, Robot, Stack, Timer, Wallet, Warning } from "@phosphor-icons/react";
+import { FactoryDetail, stateName } from "../chat/FactoryTask";
+import { FactoryState, useFactoryRefresh } from "../chat/FactoryReadStatus";
+import { tone } from "../chat/FactoryDelivery";
+import { sampleJobs, sampleReleases, titleCase, validReleases, type Job, type Project } from "../chat/factory-data";
+import { useWorkspaceRead } from "../ui/useWorkspaceRead";
+import { fallbackStages, floorRows, onTheLine, previewDelivery, stageIds, stageNames, validStatus, type Delivery, type FloorRow } from "./delivery";
+
+// Every state a task on the line can be in. A finished worker stays on the line until its pull request is merged or closed.
+const lineStates = ["Running", "NeedsAttention", "Paused", "PauseRequested", "Ready", "Done"];
+// Each delivery report is a live GitHub read on the server, so only this many rows ask for one, and an unchanged task asks again only after this long.
+const reportRows = 24, reportAge = 120000;
+const signature = (task: Job) => [task.state, task.checks, task.checkConclusion, task.pullRequest?.number, task.pullRequest?.state, task.attemptCount, task.latestSessionEndReason].join("|");
+type Known = Record<string, { at: number; signature: string; value: Delivery | null }>;
+type Floor = { key: string; tasks?: Job[]; statuses: Record<string, Delivery | null>; capped: boolean; loading: boolean; error?: string; at?: number };
+
+/** The tasks on the line of one project with the delivery report of each. */
+function useFloor(account: string | null, projectId: string) {
+  const key = JSON.stringify([account, projectId]);
+  const [version, setVersion] = useState(0);
+  const [floor, setFloor] = useState<Floor>({ key, statuses: {}, capped: false, loading: true });
+  const known = useRef<{ key: string; reports: Known }>({ key, reports: {} }), force = useRef(false);
+  useEffect(() => {
+    let current = true;
+    const api = window.jarvisWindow, all = force.current;
+    force.current = false;
+    if (known.current.key !== key) known.current = { key, reports: {} };
+    const reports = known.current.reports;
+    setFloor(previous => previous.key === key ? { ...previous, loading: true } : { key, statuses: {}, capped: false, loading: true });
+    async function read() {
+      if (api && !account) throw new Error("Sign in to load your workspace.");
+      const lists = await Promise.all(lineStates.map(state => api ? api.workspace<{ tasks: Job[] }>("factoryTasks", { projectId, state, offset: "0", limit: "50" })
+        : { tasks: sampleJobs().tasks.filter(task => task.projectId === projectId && task.state === state) }));
+      if (!lists.every(list => Array.isArray(list?.tasks) && list.tasks.every(task => task.id && task.title))) throw new Error("Jarvis returned an incomplete report. Refresh to try again.");
+      const tasks = lists.flatMap(list => list.tasks).filter(onTheLine), capped = lists.some(list => list.tasks.length === 50);
+      const snapshot = () => Object.fromEntries(tasks.map(task => [task.id, reports[task.id]?.value ?? null]));
+      const now = Date.now();
+      const wanted = tasks.slice(0, reportRows).filter(task => all || !reports[task.id] || reports[task.id].signature !== signature(task) || now - reports[task.id].at > reportAge);
+      if (current) setFloor({ key, tasks, statuses: snapshot(), capped, loading: wanted.length > 0, at: now });
+      if (!wanted.length) return;
+      await Promise.all(wanted.map(async task => {
+        let value: Delivery | null = null;
+        try {
+          const report = api ? await api.workspace<Delivery>("factoryTaskStatus", { id: task.id }) : previewDelivery(task.id);
+          if (validStatus(report) && report.taskId === task.id) value = report;
+        } catch { /* The row falls back to what the task record says. */ }
+        reports[task.id] = { at: now, signature: signature(task), value };
+      }));
+      if (current) setFloor({ key, tasks, statuses: snapshot(), capped, loading: false, at: now });
+    }
+    void read().catch(e => { if (current) setFloor(previous => ({ ...previous, loading: false, error: e instanceof Error ? e.message : "Could not read the workspace." })); });
+    return () => { current = false; };
+  }, [key, version, account, projectId]);
+  const result = floor.key === key ? floor : { key, statuses: {}, capped: false, loading: true } as Floor;
+  return { ...result, data: result.tasks, refresh: () => setVersion(n => n + 1), reload: () => { force.current = true; setVersion(n => n + 1); } };
+}
+
+const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+const ballNames = { run: "Agent working", wait: "Waiting", you: "Needs you", bad: "Blocked", ok: "Merged" };
+
+function Track({ row, index }: { row: FloorRow; index: number }) {
+  const stages = row.status?.flowStages?.length ? row.status.flowStages : fallbackStages(row.step);
+  const at = stageIds.indexOf(row.step);
+  return <span className="jv-track" aria-hidden="true">
+    {stageIds.map((id, i) => {
+      const stage = stages.find(item => item.id === id);
+      return <i key={id} className={[i < at ? "is-done" : i === at ? "is-now is-" + row.ball : "is-next", stage || i === at ? "" : "is-skip"].join(" ")} />;
+    })}
+    {at > 0 && <b style={{ "--p": ((at + .5) / stageIds.length * 100).toFixed(2) + "%", "--d": (index * .47 % 3.2).toFixed(2) + "s" } as React.CSSProperties} />}
+  </span>;
+}
+
+/** The Floor: every task on the line as one row through the real steps, the selected task beside what was shipped. */
+export function FloorView({ account, project, query, tick, onOpen, onReleases }: { account: string | null; project: Project; query: string; tick: number; onOpen: (id: string) => void; onReleases: () => void }) {
+  const floor = useFloor(account, project.id);
+  const shipped = useWorkspaceRead(account, "factoryReleases", { projectId: project.id }, sampleReleases, validReleases);
+  useFactoryRefresh(floor.refresh);
+  useFactoryRefresh(shipped.refresh);
+  useEffect(() => { if (tick) { floor.reload(); shipped.refresh(); } }, [tick]);
+  useEffect(() => {
+    const changed = () => floor.reload();
+    window.addEventListener("jarvis-factory-changed", changed);
+    return () => window.removeEventListener("jarvis-factory-changed", changed);
+  }, []);
+  const rows = useMemo(() => floorRows(floor.tasks ?? [], floor.statuses), [floor.tasks, floor.statuses]);
+  const search = query.trim().toLowerCase();
+  const shown = rows.filter(({ task }) => !search || task.title.toLowerCase().includes(search) || String(task.issueNumber ?? "") === search.replace(/^#/, ""));
+  const [chosen, setChosen] = useState("");
+  const selected = shown.find(row => row.task.id === chosen) ?? shown.find(row => row.ball !== "wait" && row.ball !== "ok") ?? shown[0];
+  useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [selected?.task.id]);
+
+  const count = (test: (row: FloorRow) => boolean) => rows.filter(test).length;
+  const working = rows.filter(row => row.ball === "run");
+  const agents = [...new Set(working.map(row => row.task.agent))].map(agent => working.filter(row => row.task.agent === agent).length + " " + agent).join(" · ");
+  const you = count(row => row.ball === "you"), blocked = count(row => row.ball === "bad");
+  const costs = rows.map(row => row.task.usageSummary?.costDkk).filter((cost): cost is number => typeof cost === "number");
+  const more = floor.capped ? "+" : "";
+  const merged = shipped.data?.pullRequests.filter(pull => pull.state === "merged").slice(0, 30) ?? [];
+
+  return <div className="jv-floorview">
+    <section className="jv-panel" aria-label="The line now"><div className="jv-kpis">
+      <div className="jv-kpi"><div className="jv-kpi__label"><Stack aria-hidden="true" />On the line<span className="jv-grow" />{floor.at && <span className={"jv-fresh" + (floor.error ? " is-stale" : "")} title={floor.error}>{window.jarvisWindow ? "GitHub " + clock(floor.at) : "Sample data"}</span>}</div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? rows.length + more : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__foot"><span>{count(row => row.step === "working")} coding · {count(row => row.step === "queued")} queued</span></div></div>
+      <div className="jv-kpi"><div className="jv-kpi__label"><Robot aria-hidden="true" />Agents working</div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? working.length : "–"}</span><span className="jv-unit">running</span></div>
+        <div className="jv-kpi__foot"><span>{agents || "No agent is running"}</span></div></div>
+      <div className="jv-kpi"><div className="jv-kpi__label"><Warning aria-hidden="true" />Needs you</div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? you + blocked : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__foot"><span>{you} to merge or resume · {blocked} blocked</span></div></div>
+      <div className="jv-kpi"><div className="jv-kpi__label"><Timer aria-hidden="true" />Waiting on GitHub</div>
+        <div className="jv-kpi__value"><span className="num-lg">{floor.tasks ? count(row => row.ball === "wait" && row.step !== "queued") : "–"}</span><span className="jv-unit">tasks</span></div>
+        <div className="jv-kpi__foot"><span>Checks, review or merge queue</span></div></div>
+      {costs.length > 0 && <div className="jv-kpi"><div className="jv-kpi__label"><Wallet aria-hidden="true" />Cost on the line</div>
+        <div className="jv-kpi__value"><span className="num-lg">{costs.reduce((sum, cost) => sum + cost, 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span><span className="jv-unit">kr</span></div>
+        <div className="jv-kpi__foot"><span>The tasks shown here, all attempts</span></div></div>}
+    </div></section>
+
+    <section className="jv-panel jv-floorpanel" aria-label="Active tasks">
+      <header className="jv-panel__head"><h3>Active tasks</h3><span className="jv-sub">from start to merged · furthest along first</span><span className="jv-grow" />
+        <span className="jv-legend">{(["run", "wait", "you", "bad"] as const).map(ball => <span key={ball}><i className={"jv-key is-" + ball} />{ball === "wait" ? "Waiting on GitHub" : ballNames[ball]}</span>)}</span></header>
+      {!floor.tasks ? <FactoryState read={floor} what="the tasks on the line" /> : <div className="jv-floor">
+        {floor.error && <FactoryState read={floor} what="the tasks on the line" />}
+        <div className="jv-floor__head"><span className="jv-sub">Task</span>
+          <div className="jv-floor__st">{stageIds.map(id => { const n = count(row => row.step === id); return <span key={id}>{stageNames[id]}<em className={n ? undefined : "is-zero"}>{n}</em></span>; })}</div>
+          <span className="jv-sub">Now</span></div>
+        <div className="jv-floor__rows jv-scroll">
+          {shown.map((row, index) => {
+            const { task, status } = row;
+            const headline = status?.headline ?? stateName(task.state), detail = status ? status.explanation ?? task.activity : task.activity ?? "Delivery status unavailable";
+            return <button type="button" key={task.id} className={"jv-floor__row is-" + row.ball + (selected?.task.id === task.id ? " is-selected" : "")} aria-pressed={selected?.task.id === task.id}
+              aria-label={(task.issueNumber ? "#" + task.issueNumber + " " : "") + task.title + ", " + stageNames[row.step] + ", " + ballNames[row.ball]} onClick={() => setChosen(task.id)} onDoubleClick={() => onOpen(task.id)}>
+              <span className="jv-floor__t"><b>{task.issueNumber ? <em>#{task.issueNumber} </em> : null}{task.title}</b><small>{titleCase(task.agent)} · {task.attemptCount ? "attempt " + task.attemptCount : "not started"}</small></span>
+              <Track row={row} index={index} />
+              <span className="jv-floor__s"><b title={headline}>{headline}</b><small title={detail ?? undefined}>{row.ball === "run" && detail ? <span className="jv-wait">{detail}</span> : detail}</small></span>
+            </button>;
+          })}
+          {!shown.length && <div className="jv-empty"><Stack aria-hidden="true" /><strong>{search ? "No task on the line matches" : "Nothing on the line"}</strong><span>{search ? "Clear the search to see every active task." : "New tasks show here from the moment they are queued until their pull request is merged."}</span></div>}
+        </div>
+        {(floor.capped || rows.length > reportRows) && <footer className="jv-panel__foot"><span>{floor.capped ? "Showing the newest 50 tasks of each state. " : ""}{rows.length > reportRows ? "Rows after the first " + reportRows + " show the task record only." : ""}</span></footer>}
+      </div>}
+    </section>
+
+    <div className="jv-floor__lower">
+      {selected ? <FactoryDetail key={selected.task.id} account={account} id={selected.task.id} onOpen={() => onOpen(selected.task.id)} />
+        : <section className="jv-panel jv-ftask" aria-label="Selected task"><div className="jv-empty"><CaretRight aria-hidden="true" /><strong>No task selected</strong><span>Select a task on the line to steer it and follow its events.</span></div></section>}
+      <section className="jv-panel jv-shipped" aria-label="Shipped">
+        <header className="jv-panel__head"><h3>Shipped</h3><span className="jv-sub">merged pull requests</span><span className="jv-grow" /><button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={onReleases}>Releases</button></header>
+        {!shipped.data ? <FactoryState read={shipped} what="the merged pull requests" /> : <div className="jv-scroll">
+          {merged.map(pull => {
+            const release = shipped.data!.releases.find(item => item.sha === pull.headSha);
+            const line = <><span className="jv-sub jv-num">#{pull.number}</span><span className="jv-mono jv-trunc jv-grow">{pull.branch}</span>
+              <span className={"jv-status jv-status--" + (release ? tone(release.status) : "positive")}><i className="jv-led" />{release ? release.version + " " + release.status : "merged"}</span></>;
+            return pull.taskId ? <button type="button" key={pull.id} className="jv-shiprow" aria-label={"Open the task of pull request " + pull.number} onClick={() => onOpen(pull.taskId!)}>{line}</button> : <div key={pull.id} className="jv-shiprow">{line}</div>;
+          })}
+          {!merged.length && <div className="jv-empty"><GitMerge aria-hidden="true" /><strong>Nothing merged yet</strong></div>}
+        </div>}
+        <footer className="jv-panel__foot"><span>The release is the one built from the same commit.</span></footer>
+      </section>
+    </div>
+  </div>;
+}

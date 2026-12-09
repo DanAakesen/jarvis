@@ -155,7 +155,7 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-scroll { overflow: auto; min-height: 0; flex: 1; }
 
 .jv-day { position: relative; height: calc(var(--lanes, 1) * 26px + 4px); background: linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / calc(100% / var(--hours, 12)) 100%; border-bottom: 1px solid var(--line-strong); }
-.jv-day__event { position: absolute; top: calc(var(--lane, 0) * 26px + 3px); height: 22px; left: calc(var(--from) * 1%); width: calc(var(--len) * 1% - 2px); min-width: 4px; display: flex; align-items: center; padding: 0 6px; border-radius: var(--jv-r-tiny); background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); color: var(--ink); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: visible; }
+.jv-day__event { position: absolute; top: calc(var(--lane, 0) * 26px + 3px); height: 22px; left: calc(var(--from) * 1%); width: calc(var(--len) * 1% - 2px); min-width: 4px; display: flex; align-items: center; padding: 0 6px; border-radius: var(--jv-r-tiny); background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); color: var(--ink); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; } .jv-day__event span { min-width: 0; overflow: hidden; text-overflow: ellipsis; } /* A name stays inside its block: with events back to back, names that spill run into each other. The agenda below has every name. */
 .jv-day__event.is-task { background: var(--fill-selected); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink-muted) 45%, transparent); } .jv-day__event.is-past { opacity: .5; }
 .jv-day__now { position: absolute; top: -3px; bottom: -3px; left: calc(var(--at) * 1%); width: 1.5px; background: var(--critical); } .jv-day__now::before { content: ""; position: absolute; top: -2px; left: -2.5px; width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--critical); }
 .jv-day__hours { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
@@ -230,3 +230,71 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 
 .jv-widgets { transition: opacity var(--jv-base, .22s), transform var(--jv-base, .22s); transform-origin: 50% 0; }
 .is-leaving .jv-widgets { opacity: .22; transform: translateY(18px) scale(.985); } .is-leaving .jv-pagehead > * { opacity: .35; }
+
+/* Shared page parts: the slim page header, small controls, the composer dock row and the motion and transparency settings. */
+.jv-pagehead { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-height: 32px; }
+.jv-pagehead h1 { margin: 0; font-size: 20px; line-height: 26px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
+.jv-menu--placed { position: absolute; z-index: 20; }
+.jv-menu-row:disabled { opacity: .45; cursor: not-allowed; }
+.jv-dot { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--positive); vertical-align: 1px; }
+.jv-link { padding: 0; border: 0; background: none; color: inherit; text-align: left; } .jv-link:hover { color: var(--accent-ink); }
+.jv-select { height: var(--size-control-sm); max-width: 220px; padding: 0 var(--space-2); border: 1px solid var(--line); border-radius: var(--jv-r-control); background: var(--fill-field); font-size: 12px; }
+.jv-loading { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--jv-pad); }
+.jv-empty { flex: 1; justify-content: center; padding: var(--space-5); font-size: 13px; } .jv-empty strong { color: var(--ink); font-weight: 600; }
+.jv-empty > svg.is-critical { color: var(--critical); }
+/* The composer dock */
+.jv-dock__row { align-items: flex-end; }
+.jv-dock__row textarea { flex: 1; min-width: 0; min-height: 36px; max-height: 132px; padding: 8px var(--space-1); border: 0; outline: 0; resize: none; background: transparent; font-size: 15px; line-height: 20px; color: var(--ink); scrollbar-width: thin; }
+/* The dock's own edge and light show focus, so the field draws no ring of its own. */
+.jv-dock__row textarea:focus-visible { outline: 0; }
+.jv-dock__row textarea::placeholder { color: var(--ink-faint); }
+.jv-dock__row .jv-icon-btn { width: 36px; height: 36px; border-radius: calc(var(--jv-r-surface) - 6px); }
+.jv-dock__row .jv-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
+.jv-dock__plus svg { transition: transform var(--jv-fast); } .jv-dock.is-open .jv-dock__plus svg { transform: rotate(45deg); }
+.jv-dock__menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 6; border: 1px solid var(--line); }
+.jv-dock__extras { display: flex; flex-direction: column; gap: 4px; padding: 0 var(--space-1); font-size: 12px; color: var(--ink-muted); }
+.jv-dock__extras:empty { display: none; }
+html[data-motion=reduced] .jv-dock, html[data-motion=reduced] .jv-wait, html[data-motion=reduced] .jv-skel, html[data-motion=reduced] .jv-status--live svg { animation: none; }
+html[data-motion=reduced] .jv-widgets, html[data-motion=reduced] .jv-dock.is-focus { transition: none; }
+@media (prefers-reduced-motion: reduce) { .jv-dock, .jv-wait, .jv-skel, .jv-status--live svg { animation: none; } .jv-widgets { transition: none; } }
+html[data-motion=reduced] .jv-wait { color: var(--ink-muted); background: none; }
+html[data-transparency=solid] .jv-float, html[data-transparency=solid] .jv-table th { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
+html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); }
+
+/* The frame of a rebuilt page: header, then content that fills the rest. The header leaves room for the shell's actions at its right end. */
+.jv-page { position: relative; isolation: isolate; flex: 1; min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4) var(--space-5); overflow: hidden; container-type: inline-size; }
+.jv-page > .jv-pagehead { flex: none; padding-right: 44px; }
+.full-chat-main[data-own=true]:has(> .full-heading-actions .sync-state) .jv-page > .jv-pagehead { padding-right: 190px; }
+.jv-page__body { flex: 1; min-width: 0; min-height: 0; overflow: auto; scrollbar-width: thin; }
+
+/* Every dropdown of the design system draws its own list, so the choices look like the app and not like Windows.
+   `.ui-select` (the older control) has its own list in ui/controls.css and is left out. */
+.jv select:not(.ui-select) { appearance: base-select; display: inline-flex; align-items: center; gap: var(--space-2); min-width: 0; color: var(--ink); cursor: pointer; white-space: nowrap; }
+.jv select:not(.ui-select)::picker-icon { content: ""; flex: none; width: 6px; height: 6px; margin: -3px 2px 0 auto; border: solid var(--ink-muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.jv select:not(.ui-select):disabled { cursor: default; opacity: .5; }
+/* Keep this on the picker rule itself: the CSS optimizer can drop the pseudo-element from a grouped appearance declaration. */
+.jv select:not(.ui-select)::picker(select) { appearance: base-select; box-sizing: border-box; min-inline-size: anchor-size(width); max-block-size: min(320px, 60vh); margin: 4px 0; padding: 4px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; border: 0; border-radius: var(--jv-r-control); background: var(--surface-raised); color: var(--ink); box-shadow: var(--shadow-float); font: 13px/18px var(--font-sans); }
+.jv select:not(.ui-select) option { display: flex; align-items: center; gap: var(--space-3); min-height: 28px; padding: 4px var(--space-2); border-radius: calc(var(--jv-r-control) - 3px); background: transparent; color: var(--ink); font: inherit; white-space: nowrap; cursor: pointer; }
+.jv select:not(.ui-select) option:is(:hover, :focus-visible) { background: var(--fill-selected); outline: 0; }
+.jv select:not(.ui-select) option:checked { font-weight: 600; }
+.jv select:not(.ui-select) option::checkmark { order: 1; margin-inline-start: auto; color: var(--accent-ink); font-size: 11px; }
+.jv select:not(.ui-select) option:disabled { color: var(--ink-faint); cursor: default; }
+.jv select:not(.ui-select) optgroup { padding-top: 4px; color: var(--ink-faint); font-size: 11px; font-weight: 500; }
+@media (forced-colors: active) { .jv select:not(.ui-select)::picker(select) { border: 1px solid CanvasText; } }
+
+/* Dates and times: the built-in Windows pickers are not used. A date opens the app's own month (DateInput); a time is typed. */
+.jv input:is([type=date], [type=time], [type=datetime-local])::-webkit-calendar-picker-indicator { display: none; }
+.jv-datebtn { flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; margin-left: -4px; padding: 0; border: 0; border-radius: var(--jv-r-tiny); background: transparent; color: var(--ink-muted); cursor: pointer; }
+.jv-datebtn:hover:not(:disabled), .jv-datebtn:focus-visible { background: var(--fill-control); color: var(--ink); }
+.jv-datepop { position: fixed; inset: auto; background: var(--surface-raised); position-area: bottom span-right; position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; width: 252px; margin: 6px 0; padding: var(--space-2); border: 0; color: var(--ink); box-shadow: var(--shadow-float); font: 12px/16px var(--font-sans); }
+.jv-datepop:not(:popover-open) { display: none; }
+.jv-datepop > header { display: flex; align-items: center; gap: 2px; padding: 2px 2px 6px 6px; } .jv-datepop > header b { font-size: 13px; font-weight: 600; }
+.jv-datepop__grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; font-variant-numeric: tabular-nums; }
+.jv-datepop__grid b { padding: 2px 0 4px; text-align: center; font-size: 11px; font-weight: 500; color: var(--ink-faint); }
+.jv-datepop__grid button { height: 30px; padding: 0; border: 0; border-radius: var(--jv-r-tiny); background: transparent; color: var(--ink); font-size: 12px; cursor: pointer; }
+.jv-datepop__grid button:hover:not(:disabled) { background: var(--fill-control); }
+.jv-datepop__grid button.is-out { color: var(--ink-faint); } .jv-datepop__grid button:disabled { color: var(--ink-faint); opacity: .45; cursor: default; }
+.jv-datepop__grid button.is-today { color: var(--accent-ink); font-weight: 700; box-shadow: inset 0 0 0 1px var(--line-strong); }
+.jv-datepop__grid button[aria-pressed="true"] { background: var(--accent-soft); color: var(--ink); font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.jv-datepop > footer { display: flex; align-items: center; padding-top: 6px; }
+@media (forced-colors: active) { .jv-datepop { border: 1px solid CanvasText; } }

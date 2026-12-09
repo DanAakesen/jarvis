@@ -203,7 +203,7 @@ export function useLibrary(account: string | null) {
   const remote=Boolean(api);
   const localNotes = useCollection<Note>(remote ? [] : sampleNotes,remote);
   const localTasks = useCollection<Task>(remote ? [] : sampleTasks,remote);
-  const {error:recoveryError,ready:restored,persistNow}=useRecovery(account,localNotes,localTasks);
+  const {error:recoveryError,ready:restored,persistNow,kept:editsKept}=useRecovery(account,localNotes,localTasks);
   const [saving,setSaving]=useState(false);
   const connected=useOnline();
   useEffect(()=>api?.onOfflineError?.(()=>setError("Windows could not store an offline copy.")),[api]);
@@ -574,7 +574,7 @@ export function useLibrary(account: string | null) {
     );
   }
   return {
-    account,remote,connected,queued,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,refresh:()=>{setError("");refresh();},directories,orders,createFolder,orderFolders,deleteRecord,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,

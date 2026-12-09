@@ -1,12 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, ArrowElbowDownLeft, Globe, MagnifyingGlass, Palette, Plus } from "@phosphor-icons/react";
-import { Button, IconButton } from "../ui/Controls";
-import type { Library } from "../library/useLibrary";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
+import { ArrowLeft, ArrowRight, SidebarSimple, CheckCircle, Globe, MagnifyingGlass, NotePencil, Palette, Plus } from "@phosphor-icons/react";
+import { IconButton } from "../ui/Controls";
+import { formatDate, type Library } from "../library/useLibrary";
 import { destinations, type Destination } from "./DesktopNavigation";
-import "./desktop-commands.css";
 
-export function DesktopCommands({page,go,library,browse}:{
-  page:Destination;go:(id:Destination)=>void;library:Library;browse:()=>void;
+type Row = { id: string; group: "Go to" | "Tasks" | "Notes" | "Actions"; label: string; Icon: ComponentType<{ size?: number }>; hint?: string; key?: string; run: () => void };
+
+/** Back and forward, and the command palette of the Jarvis design system (Ctrl+K): go to a page, open a task or note, or start something. */
+export function DesktopCommands({page,go,library,browse,wide,setWide}:{
+  page:Destination;go:(id:Destination)=>void;library:Library;browse:()=>void;wide:boolean;setWide:(wide:boolean)=>void;
 }){
   const [trail,setTrail]=useState({pages:[page],position:0});
   const [query,setQuery]=useState("");
@@ -36,17 +38,31 @@ export function DesktopCommands({page,go,library,browse}:{
       else library.newTask();
     }
   }
-  const actions=[
-    {label:draft("notes")?"Resume note":"New note",Icon:Plus,key:"Ctrl N",run:()=>create("notes")},
-    {label:draft("tasks")?"Resume task":"New task",Icon:Plus,key:"Ctrl ⇧ N",run:()=>create("tasks")},
-    {label:"New browser tab",Icon:Globe,key:"Ctrl T",run:browse},
-    ...destinations.map(d=>({...d,key:d.id==="search"?"Ctrl K":"",run:()=>go(d.id)})),
-    {label:"Appearance",Icon:Palette,key:"",run:()=>go("appearance")}
+  const text=query.trim().toLowerCase();
+  const has=(value:string)=>value.toLowerCase().includes(text);
+  // Tasks and notes appear only for a search, a few of each, so the list stays a jump surface and not a second Search page.
+  const tasks:Row[]=text?library.tasks.items.filter(task=>!task.done&&has(task.title)).slice(0,5).map(task=>({
+    id:"task:"+task.id,group:"Tasks",label:task.title,Icon:CheckCircle,
+    hint:[library.taskScope(task),task.due?formatDate(task.due):""].filter(Boolean).join(" · "),
+    run:()=>{library.setScope("All");library.tasks.setQuery("");library.tasks.open(task.id);go("tasks");},
+  })):[];
+  const notes:Row[]=text?library.notes.items.filter(note=>has(note.title)).slice(0,5).map(note=>({
+    id:"note:"+note.id,group:"Notes",label:note.title,Icon:NotePencil,hint:note.folder.replaceAll("/"," / ")||"Vault",
+    run:()=>{library.setFolder(note.folder);library.notes.setQuery("");void library.notes.open(note.id);go("notes");},
+  })):[];
+  const rows:Row[]=[
+    ...([...destinations.map(d=>({id:"go:"+d.id,group:"Go to" as const,label:d.label,Icon:d.Icon,run:()=>go(d.id)})),
+      {id:"go:appearance",group:"Go to" as const,label:"Appearance",Icon:Palette,run:()=>go("appearance")}] satisfies Row[]).filter(row=>has(row.label)),
+    ...tasks,...notes,
+    ...([
+      {id:"new-note",group:"Actions",label:draft("notes")?"Resume note":"New note",Icon:Plus,key:"Ctrl N",run:()=>create("notes")},
+      {id:"new-task",group:"Actions",label:draft("tasks")?"Resume task":"New task",Icon:Plus,key:"Ctrl ⇧ N",run:()=>create("tasks")},
+      {id:"new-tab",group:"Actions",label:"New browser tab",Icon:Globe,key:"Ctrl T",run:browse},
+    ] satisfies Row[]).filter(row=>has(row.label)),
   ];
-  const matches=actions.filter(a=>a.label.toLowerCase().includes(query.trim().toLowerCase()));
   function invoke(i:number){
-    const action=matches[i];
-    if(action){dialog.current?.close();action.run();}
+    const row=rows[i];
+    if(row){dialog.current?.close();row.run();}
   }
   function show(){
     setQuery("");setIndex(0);
@@ -65,7 +81,7 @@ export function DesktopCommands({page,go,library,browse}:{
       if(event.altKey&&!event.ctrlKey&&["arrowleft","arrowright"].includes(key)){
         event.preventDefault();step(key==="arrowleft"?-1:1);
       }else if(event.ctrlKey&&!event.altKey){
-        if(key==="p"&&event.shiftKey){event.preventDefault();show();}
+        if(key==="k"&&!event.shiftKey||key==="p"&&event.shiftKey){event.preventDefault();show();}
         if(key==="n"){event.preventDefault();create(event.shiftKey?"tasks":"notes");}
         if(key==="t"&&!event.shiftKey){event.preventDefault();browse();}
       }
@@ -75,30 +91,35 @@ export function DesktopCommands({page,go,library,browse}:{
   });
   useLayoutEffect(()=>{dialog.current?.querySelector('[aria-selected=true]')?.scrollIntoView({block:"nearest"});},[query,index]);
   return <div className="desktop-commands">
+    <IconButton label={wide?"Collapse navigation":"Expand navigation"} aria-pressed={wide} onClick={()=>setWide(!wide)}><SidebarSimple size={16}/></IconButton>
     <IconButton label="Back" disabled={trail.position===0} onClick={()=>step(-1)}><ArrowLeft size={16}/></IconButton>
     <IconButton label="Forward" disabled={trail.position===trail.pages.length-1} onClick={()=>step(1)}><ArrowRight size={16}/></IconButton>
-    <IconButton label="Quick actions" aria-keyshortcuts="Control+Shift+P" onClick={show}><MagnifyingGlass size={16}/></IconButton>
-    <dialog ref={dialog} className="command-palette" aria-label="Quick actions"
+    <IconButton label="Command palette" title="Command palette (Ctrl+K)" aria-keyshortcuts="Control+K" onClick={show}><MagnifyingGlass size={16}/></IconButton>
+    <dialog ref={dialog} className="jv-float jv-palette" aria-label="Command palette"
       onKeyDown={e=>{
         e.stopPropagation();
         if(e.key==="Enter"){e.preventDefault();invoke(index);}
-        if(matches.length&&(e.key==="ArrowUp"||e.key==="ArrowDown")){
-          e.preventDefault();setIndex(i=>(i+(e.key==="ArrowUp"?-1:1)+matches.length)%matches.length);
+        if(rows.length&&(e.key==="ArrowUp"||e.key==="ArrowDown")){
+          e.preventDefault();setIndex(i=>(i+(e.key==="ArrowUp"?-1:1)+rows.length)%rows.length);
         }
       }}
       onClick={e=>{if(e.target===dialog.current)dialog.current?.close();}}>
-      <label><MagnifyingGlass size={19}/>
-        <input role="combobox" aria-label="Find an action" aria-controls="quick-actions" aria-expanded="true"
-          aria-activedescendant={matches[index]?"quick-"+index:undefined} placeholder="Open a page or start something…"
+      <label className="jv-field jv-palette__field"><MagnifyingGlass size={16} aria-hidden="true"/>
+        <input role="combobox" aria-label="Search commands" aria-controls="command-rows" aria-expanded="true"
+          aria-activedescendant={rows[index]?"command-"+index:undefined} placeholder="Go to a page, find a task or note, or start something"
           value={query} onChange={e=>{setQuery(e.target.value);setIndex(0);}}/>
-        <Button variant="quiet" onClick={()=>dialog.current?.close()}>Esc</Button>
+        <button type="button" className="jv-kbd" aria-label="Close command palette" onClick={()=>dialog.current?.close()}>Esc</button>
       </label>
-      <div id="quick-actions" role="listbox" aria-label="Actions">
-        {matches.map(({label,Icon,key},i)=><Button key={label} variant="quiet" role="option" id={"quick-"+i} tabIndex={-1}
-          aria-selected={index===i} onPointerMove={()=>setIndex(i)} onClick={()=>invoke(i)}>
-          <Icon size={19}/>{label}<small>{key}</small>{index===i&&<ArrowElbowDownLeft size={15}/>}
-        </Button>)}
-        {!matches.length&&<p>No matching actions</p>}
+      <div id="command-rows" className="jv-palette__rows" role="listbox" aria-label="Commands">
+        {rows.map(({id,group,label,Icon,hint,key},i)=><div key={id} role="presentation">
+          {rows[i-1]?.group!==group&&<div className="jv-menu-head" role="presentation">{group}</div>}
+          <button type="button" role="option" id={"command-"+i} tabIndex={-1} className={"jv-menu-row"+(index===i?" is-active":"")}
+            aria-selected={index===i} onPointerMove={()=>setIndex(i)} onClick={()=>invoke(i)}>
+            <Icon size={16}/><span className="jv-grow jv-trunc">{label}</span>
+            {hint&&<span className="jv-faint jv-trunc">{hint}</span>}{key&&<span className="jv-faint">{key}</span>}{index===i&&<span className="jv-kbd" aria-hidden="true">↵</span>}
+          </button>
+        </div>)}
+        {!rows.length&&<p className="jv-palette__none">Nothing matches “{query.trim()}”.</p>}
       </div>
     </dialog>
   </div>;

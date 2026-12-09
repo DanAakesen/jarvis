@@ -1,101 +1,142 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, SelectField } from "../ui/Controls";
+import { ChatCircle } from "@phosphor-icons/react";
 import { useWorkspaceRead } from "../ui/useWorkspaceRead";
 import { FactoryDelivery } from "./FactoryDelivery";
-import { FactoryReadStatus, useFactoryRefresh } from "./FactoryReadStatus";
+import { FactoryState, useFactoryRefresh } from "./FactoryReadStatus";
 import { sampleControl, sampleCreate, sampleDetail, samplePolicy, titleCase } from "./factory-data";
 import type { Job, JobDetail, Project } from "./factory-data";
 
-type Models={deployments:{name:string;reasoningEfforts:string[]}[]};
-const sampleModels=():Models=>({deployments:[]});
-const validModels=(v:Models)=>Array.isArray(v?.deployments)&&v.deployments.every(d=>typeof d.name==="string"&&Array.isArray(d.reasoningEfforts));
-const errorText=(e:unknown)=>e instanceof Error?e.message:"The request could not be verified.";
+type Models = { deployments: { name: string; reasoningEfforts: string[] }[] };
+const sampleModels = (): Models => ({ deployments: [] });
+const validModels = (v: Models) => Array.isArray(v?.deployments) && v.deployments.every(d => typeof d.name === "string" && Array.isArray(d.reasoningEfforts));
+const errorText = (e: unknown) => e instanceof Error ? e.message : "The request could not be verified.";
 
-export function FactoryCreate({project,account,onCreated,onPolicySaved}:{project:Project;account:string|null;onCreated:(id:string)=>void;onPolicySaved:()=>void}) {
-  const [title,setTitle]=useState(""),[request,setRequest]=useState(""),[agent,setAgent]=useState(project.default_agent);
-  const [model,setModel]=useState(""),[reason,setReason]=useState(""),[error,setError]=useState(""),[busy,setBusy]=useState(false);
-  const last=useRef({key:"",id:""}), pending=useRef(false);
-  const models=useWorkspaceRead(account,"models",{},sampleModels,validModels);
-  const deployments=models.data?.deployments??[];
-  const efforts=[...new Set(deployments.filter(d=>!model||d.name===model).flatMap(d=>d.reasoningEfforts))];
-  async function submit(){
-    if(pending.current||!title.trim()||!request.trim())return;
-    pending.current=true;setBusy(true);setError("");
+export function FactoryCreate({ project, account, onCreated, onPolicySaved }: { project: Project; account: string | null; onCreated: (id: string) => void; onPolicySaved: () => void }) {
+  const [title, setTitle] = useState(""), [request, setRequest] = useState(""), [agent, setAgent] = useState(project.default_agent);
+  const [model, setModel] = useState(""), [reason, setReason] = useState(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  const last = useRef({ key: "", id: "" }), pending = useRef(false);
+  const models = useWorkspaceRead(account, "models", {}, sampleModels, validModels);
+  const deployments = models.data?.deployments ?? [];
+  const efforts = [...new Set(deployments.filter(d => !model || d.name === model).flatMap(d => d.reasoningEfforts))];
+  async function submit() {
+    if (pending.current || !title.trim() || !request.trim()) return;
+    pending.current = true; setBusy(true); setError("");
     try {
-      const fields={projectId:project.id,title:title.trim(),request:request.trim(),agent,...(model.trim()?{modelOverride:model.trim()}:{}),...(reason.trim()?{reasoningOverride:reason.trim()}:{})};
-      const key=JSON.stringify(fields);
-      if(last.current.key!==key)last.current={key,id:crypto.randomUUID()};
-      const body={...fields,submissionId:last.current.id};
-      const job=window.jarvisWindow?await window.jarvisWindow.workspace<Job>("createFactoryTask",body):sampleCreate(body);
-      if(!job?.id||job.projectId!==project.id)throw Error("The new task could not be verified.");
+      const fields = { projectId: project.id, title: title.trim(), request: request.trim(), agent, ...(model.trim() ? { modelOverride: model.trim() } : {}), ...(reason.trim() ? { reasoningOverride: reason.trim() } : {}) };
+      const key = JSON.stringify(fields);
+      if (last.current.key !== key) last.current = { key, id: crypto.randomUUID() };
+      const body = { ...fields, submissionId: last.current.id };
+      const job = window.jarvisWindow ? await window.jarvisWindow.workspace<Job>("createFactoryTask", body) : sampleCreate(body);
+      if (!job?.id || job.projectId !== project.id) throw Error("The new task could not be verified.");
       onCreated(job.id);
-    }catch(e){setError(errorText(e));}finally{pending.current=false;setBusy(false);}
+    } catch (e) { setError(errorText(e)); } finally { pending.current = false; setBusy(false); }
   }
-  async function savePolicy(policy:string){
-    if(pending.current||policy===project.policy)return;
-    pending.current=true;setBusy(true);setError("");
+  async function savePolicy(policy: string) {
+    if (pending.current || policy === project.policy) return;
+    pending.current = true; setBusy(true); setError("");
     try {
-      const receipt=window.jarvisWindow?await window.jarvisWindow.workspace<Project>("factoryPolicy",{id:project.id,policy}):samplePolicy(project.id,policy);
-      if(receipt?.id!==project.id||receipt.policy!==policy)throw Error("The project policy could not be verified.");
+      const receipt = window.jarvisWindow ? await window.jarvisWindow.workspace<Project>("factoryPolicy", { id: project.id, policy }) : samplePolicy(project.id, policy);
+      if (receipt?.id !== project.id || receipt.policy !== policy) throw Error("The project policy could not be verified.");
       onPolicySaved();
-    }catch(e){setError(errorText(e));}finally{pending.current=false;setBusy(false);}
+    } catch (e) { setError(errorText(e)); } finally { pending.current = false; setBusy(false); }
   }
-  return <form className="factory-form factory-material" onSubmit={e=>{e.preventDefault();void submit();}}><h2>New task</h2><fieldset disabled={busy}>
-    <label>Title<input autoFocus className="ui-field" value={title} required maxLength={200} onChange={e=>setTitle(e.target.value)}/></label>
-    <label>Request<textarea className="ui-field" rows={4} value={request} required maxLength={50000} onChange={e=>setRequest(e.target.value)}/></label>
-    <SelectField label="Agent" value={agent} onChange={setAgent}><option value="codex">Codex</option><option value="copilot">Copilot</option></SelectField>
-    <details><summary>Model and project settings</summary><div className="factory-fields">
-      {deployments.length?<><SelectField label="Model" value={model} onChange={v=>{setModel(v);setReason("");}}><option value="">Project default</option>{deployments.map(d=><option key={d.name}>{d.name}</option>)}</SelectField>
-      <SelectField label="Reasoning" value={reason} onChange={setReason}><option value="">Project default</option>{efforts.map(v=><option key={v}>{v}</option>)}</SelectField></>:<>
-      <label>Model override<input className="ui-field" maxLength={100} value={model} onChange={e=>setModel(e.target.value)}/></label>
-      <label>Reasoning override<input className="ui-field" maxLength={32} value={reason} onChange={e=>setReason(e.target.value)}/></label></>}
-      <SelectField label="Project completion policy" value={project.policy} onChange={v=>void savePolicy(v)}><option value="deliver_pr">Deliver pull request</option><option value="complete_without_deployment">Complete without deployment</option></SelectField>
-    </div></details><Button type="submit" disabled={!title.trim()||!request.trim()} variant="primary">Create task</Button></fieldset>{error&&<p role="alert">{error}</p>}</form>;
+  return <form className="jv-panel jv-fac-form" onSubmit={e => { e.preventDefault(); void submit(); }}>
+    <header className="jv-panel__head"><h2>New task</h2><span className="jv-sub">{project.repo}</span></header>
+    <fieldset className="jv-panel__body jv-scroll" disabled={busy}>
+      <label className="jv-label">Title<span className="jv-field"><input autoFocus value={title} required maxLength={200} onChange={e => setTitle(e.target.value)} /></span></label>
+      <label className="jv-label">Request<textarea className="jv-fac-area" rows={6} value={request} required maxLength={50000} onChange={e => setRequest(e.target.value)} /></label>
+      <label className="jv-label">Agent<select className="jv-select" value={agent} onChange={e => setAgent(e.target.value)}><option value="codex">Codex</option><option value="copilot">Copilot</option></select></label>
+      <details className="jv-more"><summary>Model and project settings</summary><div className="jv-fac-fields">
+        {deployments.length ? <><label className="jv-label">Model<select className="jv-select" value={model} onChange={e => { setModel(e.target.value); setReason(""); }}><option value="">Project default</option>{deployments.map(d => <option key={d.name}>{d.name}</option>)}</select></label>
+          <label className="jv-label">Reasoning<select className="jv-select" value={reason} onChange={e => setReason(e.target.value)}><option value="">Project default</option>{efforts.map(v => <option key={v}>{v}</option>)}</select></label></> : <>
+          <label className="jv-label">Model override<span className="jv-field"><input maxLength={100} value={model} onChange={e => setModel(e.target.value)} /></span></label>
+          <label className="jv-label">Reasoning override<span className="jv-field"><input maxLength={32} value={reason} onChange={e => setReason(e.target.value)} /></span></label></>}
+        <label className="jv-label">Project completion policy<select className="jv-select" value={project.policy} onChange={e => void savePolicy(e.target.value)}><option value="deliver_pr">Deliver pull request</option><option value="complete_without_deployment">Complete without deployment</option></select></label>
+      </div></details>
+      {error && <p className="jv-fac-note is-bad" role="alert">{error}</p>}
+    </fieldset>
+    <footer className="jv-panel__foot"><span className="jv-grow" /><button type="submit" className={"jv-btn jv-btn--sm jv-btn--primary" + (busy ? " is-busy" : "")} disabled={busy || !title.trim() || !request.trim()}>Create task</button></footer>
+  </form>;
 }
 
-type Conflict={conflict:{error:string;reason?:string;confirmationRequired?:boolean}};
-function controls(task:Job) {
-  const expired=task.latestSessionEndReason==="idle_expired";
-  switch(task.state){
-    case "Ready":return ["cancel"];
-    case "Running":return ["steer","pause",...(expired?["recover"]:[]),"cancel"];
-    case "Paused":return ["resume","cancel"];
-    case "NeedsAttention":return [...(expired||task.latestSessionEndReason==="crashed"?["recover"]:!task.latestSessionEndReason&&task.attemptCount>0?["retry"]:[]),"cancel"];
-    default:return [];
+type Conflict = { conflict: { error: string; reason?: string; confirmationRequired?: boolean } };
+function controls(task: Job) {
+  const expired = task.latestSessionEndReason === "idle_expired";
+  switch (task.state) {
+    case "Ready": return ["cancel"];
+    case "Running": return ["steer", "pause", ...(expired ? ["recover"] : []), "cancel"];
+    case "Paused": return ["resume", "cancel"];
+    case "NeedsAttention": return [...(expired || task.latestSessionEndReason === "crashed" ? ["recover"] : !task.latestSessionEndReason && task.attemptCount > 0 ? ["retry"] : []), "cancel"];
+    default: return [];
   }
 }
-export function FactoryDetail({account,id}:{account:string|null;id:string}) {
-  const [offset,setOffset]=useState(0),[message,setMessage]=useState(""),[error,setError]=useState("");
-  const [choice,setChoice]=useState<{action:string;message:string;explanation:string}|null>(null),[busy,setBusy]=useState(false);
-  const hold=useRef(false);
-  const preview=useCallback(()=>{const t=sampleDetail(id);return {...t,events:t.events.slice(offset,offset+100)};},[id,offset]);
-  const valid=useCallback((t:JobDetail)=>t?.id===id&&Array.isArray(t.events)&&Array.isArray(t.usage),[id]);
-  const read=useWorkspaceRead(account,"factoryTask",{id,eventLimit:"100",eventOffset:String(offset)},preview,valid);
+/** The time fact of a task: how long it has run while an agent works, how long it ran once finished, otherwise when it started. */
+function timing(task: Job): [string, string] {
+  const from = task.startedAt ? Date.parse(task.startedAt) : NaN, to = task.finishedAt ? Date.parse(task.finishedAt) : NaN;
+  if (Number.isNaN(from)) return ["Running", ""];
+  if (Number.isNaN(to) && task.state !== "Running" && task.state !== "PauseRequested") return ["Started", stamp(task.startedAt!)];
+  const minutes = Math.max(0, Math.round(((Number.isNaN(to) ? Date.now() : to) - from) / 60000));
+  return [Number.isNaN(to) ? "Running" : "Ran", minutes < 60 ? minutes + " min" : Math.floor(minutes / 60) + " h " + minutes % 60 + " min"];
+}
+/** A task state as words: "Needs attention". */
+export const stateName = (state: string) => titleCase(state).replace(/ [A-Z]/g, letter => letter.toLowerCase());
+const compact = (n: number) => n >= 1000 ? Math.round(n / 1000).toLocaleString() + "k" : String(n);
+const stamp = (iso: string) => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+export const stateTone = (state: string) => state === "Running" ? "accent" : state === "Done" ? "positive" : state === "NeedsAttention" ? "critical" : state === "Paused" || state === "PauseRequested" ? "caution" : "idle";
+
+/** One task: its facts, the delivery rail, the request, the event stream and every control the task's state allows.
+ *  With onOpen it is the Floor's side panel and offers to open the task in full. */
+export function FactoryDetail({ account, id, onOpen }: { account: string | null; id: string; onOpen?: () => void }) {
+  const [offset, setOffset] = useState(0), [message, setMessage] = useState(""), [error, setError] = useState("");
+  const [choice, setChoice] = useState<{ action: string; message: string; explanation: string } | null>(null), [busy, setBusy] = useState(false);
+  const hold = useRef(false);
+  const preview = useCallback(() => { const t = sampleDetail(id); return { ...t, events: t.events.slice(offset, offset + 100) }; }, [id, offset]);
+  const valid = useCallback((t: JobDetail) => t?.id === id && Array.isArray(t.events) && Array.isArray(t.usage), [id]);
+  const read = useWorkspaceRead(account, "factoryTask", { id, eventLimit: "100", eventOffset: String(offset) }, preview, valid);
   useFactoryRefresh(read.refresh);
-  async function run(action:string,text:string,confirm=false) {
-    if(hold.current)return;
-    hold.current=true;setBusy(true);setError("");setChoice(null);
+  async function run(action: string, text: string, confirm = false) {
+    if (hold.current) return;
+    hold.current = true; setBusy(true); setError(""); setChoice(null);
     try {
-      const data=window.jarvisWindow?await window.jarvisWindow.workspace<Job|Conflict>(action==="retry"?"factoryRetry":"factoryControl",action==="retry"?{id}:{id,action,message:text,confirm}):sampleControl(id,action,text);
-      if("conflict" in data){
-        if(data.conflict.confirmationRequired){setChoice({action,message:text,explanation:data.conflict.error});return;}
+      const data = window.jarvisWindow ? await window.jarvisWindow.workspace<Job | Conflict>(action === "retry" ? "factoryRetry" : "factoryControl", action === "retry" ? { id } : { id, action, message: text, confirm }) : sampleControl(id, action, text);
+      if ("conflict" in data) {
+        if (data.conflict.confirmationRequired) { setChoice({ action, message: text, explanation: data.conflict.error }); return; }
         throw Error(data.conflict.error);
       }
-      if(data.id!==id)throw Error("The updated task could not be verified.");
-      if(action==="steer")setMessage("");
+      if (data.id !== id) throw Error("The updated task could not be verified.");
+      if (action === "steer") setMessage("");
       setOffset(0);
-    }catch(e){setError(errorText(e));}finally{read.refresh();hold.current=false;setBusy(false);}
+    } catch (e) { setError(errorText(e)); } finally { read.refresh(); window.dispatchEvent(new Event("jarvis-factory-changed")); hold.current = false; setBusy(false); }
   }
-  const task=read.data, actions=task?controls(task):[];
-  useEffect(()=>{window.dispatchEvent(new Event("jarvis-factory-visible"));},[task?.id,task?.issueNumber]);
-  return <><FactoryReadStatus read={read}/>{task&&<article className="factory-detail factory-material" data-factory-task={task.id} data-focused-issue={task.issueNumber}>
-    <small>{titleCase(task.state)} · {titleCase(task.agent)}{task.issueNumber?" · #"+task.issueNumber:""}</small><h2>{task.title}</h2><FactoryDelivery key={task.id} account={account} id={task.id}/><p className="factory-request">{task.request}</p>
-    {task.activity&&<p>{task.activity}</p>}<dl>{[["Branch",task.branch],["Pull request",task.pullRequest?"#"+task.pullRequest.number:undefined],["Attempts",String(task.attemptCount)]].filter(([,v])=>v).map(([k,v])=><div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
-    {actions.includes("steer")&&<label>Steer task<textarea className="ui-field" value={message} maxLength={65536} onChange={e=>setMessage(e.target.value)} rows={2}/></label>}
-    <div className="factory-tools">{actions.map(action=><Button key={action} variant="quiet" disabled={busy||!!choice||action==="steer"&&!message.trim()} onClick={()=>void run(action,message.trim())}>{titleCase(action)}</Button>)}</div>
-    {choice&&<div role="group" aria-label="Confirm action"><p>{choice.explanation}</p><Button onClick={()=>void run(choice.action,choice.message,true)}>Confirm {choice.action}</Button><Button variant="quiet" onClick={()=>setChoice(null)}>Go back</Button></div>}
-    {error&&<p role="alert">{error}</p>}<h3>Activity</h3>{task.events.length?<ol>{task.events.map(e=><li key={e.id}><span>{e.summary||titleCase(e.type)}</span><small>{titleCase(e.source)} · {new Date(e.at).toLocaleString()}</small></li>)}</ol>:<p>No events in this page.</p>}
-    {(offset>0||task.events.length===100)&&<div className="factory-tools"><Button disabled={!offset} onClick={()=>setOffset(offset-100)}>Previous events</Button><Button disabled={task.events.length!==100||offset>=10000} onClick={()=>setOffset(offset+100)}>Next events</Button></div>}
-    {!!task.usage.length&&<details><summary>Usage</summary>{task.usage.map((u,i)=><p key={u.id??i}>{titleCase(u.source)} · {u.quantity.toLocaleString()} {titleCase(u.metric).toLowerCase()}{u.costDkk!=null?" · "+(u.estimated?"≈ ":"")+u.costDkk.toLocaleString(undefined,{style:"currency",currency:"DKK"}):""}</p>)}</details>}
-  </article>}</>;
+  const task = read.data, actions = task ? controls(task) : [];
+  useEffect(() => { window.dispatchEvent(new Event("jarvis-factory-visible")); }, [task?.id, task?.issueNumber]);
+  if (!task) return <section className="jv-panel jv-ftask" aria-label="Task"><FactoryState read={read} what="the task" /></section>;
+  const usage = task.usageSummary, tokens = usage ? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) : 0;
+  const facts = [["Agent", titleCase(task.agent)], timing(task), ["Branch", task.branch], ["Pull request", task.pullRequest ? "#" + task.pullRequest.number : ""], ["Attempts", String(task.attemptCount)],
+    ["Tokens", tokens ? compact(tokens) : ""], ["Cost", usage?.costDkk != null ? usage.costDkk.toLocaleString(undefined, { style: "currency", currency: "DKK" }) : ""]].filter(([, value]) => value);
+  const steer = actions.includes("steer");
+  return <article className="jv-panel jv-ftask" aria-label={"Task " + task.title} data-factory-task={task.id} data-focused-issue={task.issueNumber}>
+    <header className="jv-panel__head">{task.issueNumber ? <span className="jv-sub jv-num">#{task.issueNumber}</span> : null}<h2 className="jv-trunc" title={task.title}>{task.title}</h2><span className="jv-grow" />
+      <span className={"jv-status jv-status--" + stateTone(task.state) + (task.state === "Running" ? " jv-status--live" : "")}><i className="jv-led" />{stateName(task.state)}</span>
+      {onOpen && <button type="button" className="jv-btn jv-btn--sm" aria-label="Open the task in full" onClick={onOpen}>Open</button>}</header>
+    <div className="jv-fac-facts">{facts.map(([name, value]) => <div key={name}><span>{name}</span><b className={name === "Branch" ? "jv-mono" : undefined}>{value}</b></div>)}</div>
+    <div className="jv-ftask__body jv-scroll">
+      {read.error && <FactoryState read={read} what="the task" />}
+      <FactoryDelivery key={task.id} account={account} id={task.id} />
+      <section className="jv-ftask__part"><h3>Request</h3><p className="jv-request">{task.request}</p>{task.activity && <p className={task.state === "Running" ? "jv-wait" : "jv-muted"}>{task.activity}</p>}</section>
+      <section className="jv-ftask__part"><h3>Activity</h3>
+        {task.events.length ? <div className="jv-log">{task.events.map(e => [<time key={e.id + "t"} dateTime={e.at} title={new Date(e.at).toLocaleString()}>{stamp(e.at)}</time>, <em key={e.id + "s"}>{titleCase(e.source).toLowerCase()}</em>, <span key={e.id} title={e.summary || titleCase(e.type)}>{e.summary || titleCase(e.type)}</span>])}</div> : <p className="jv-faint">No events in this page.</p>}
+        {(offset > 0 || task.events.length === 100) && <div className="jv-row"><button type="button" className="jv-btn jv-btn--sm" disabled={!offset} onClick={() => setOffset(offset - 100)}>Previous events</button><button type="button" className="jv-btn jv-btn--sm" disabled={task.events.length !== 100 || offset >= 10000} onClick={() => setOffset(offset + 100)}>Next events</button></div>}
+      </section>
+      {!!task.usage.length && <details className="jv-more jv-ftask__part"><summary>Usage</summary><table className="jv-table"><tbody>{task.usage.map((u, i) => <tr key={u.id ?? i}><td>{titleCase(u.source)}</td><td className="is-num">{u.quantity.toLocaleString()} {titleCase(u.metric).toLowerCase()}</td>
+        <td className="is-num">{u.costDkk != null ? (u.estimated ? "≈ " : "") + u.costDkk.toLocaleString(undefined, { style: "currency", currency: "DKK" }) : "–"}</td></tr>)}</tbody></table></details>}
+    </div>
+    {choice && <div className="jv-confirm" role="group" aria-label="Confirm action"><p>{choice.explanation}</p><button type="button" className="jv-btn jv-btn--sm jv-btn--primary" onClick={() => void run(choice.action, choice.message, true)}>Confirm {choice.action}</button><button type="button" className="jv-btn jv-btn--sm" onClick={() => setChoice(null)}>Go back</button></div>}
+    {error && <p className="jv-fac-note is-bad" role="alert">{error}</p>}
+    {actions.length > 0 && <footer className="jv-panel__foot jv-ftask__foot">
+      {steer ? <label className="jv-field jv-grow"><ChatCircle size={14} aria-hidden="true" /><textarea rows={1} aria-label="Steer task" placeholder="Steer this task" value={message} maxLength={65536} disabled={busy || !!choice} onChange={e => setMessage(e.target.value)}
+        onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (message.trim()) void run("steer", message.trim()); } }} /></label> : <span className="jv-grow" />}
+      {actions.map(action => <button type="button" key={action} className={"jv-btn jv-btn--sm" + (action === "cancel" ? " jv-btn--danger" : "")} disabled={busy || !!choice || action === "steer" && !message.trim()} onClick={() => void run(action, message.trim())}>{titleCase(action)}</button>)}
+    </footer>}
+  </article>;
 }

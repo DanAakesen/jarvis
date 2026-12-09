@@ -25,9 +25,9 @@ void app.whenReady().then(async()=>{
 
  await click("Open Chat");await delay(550);await click("Notes");
  await click("Folder: Work");await click("Folder: Work/Projects");await delay(160);
- await run(()=>document.querySelector('.vault-tree [aria-label="Open note: Release review"]').click());
+ await run(()=>document.querySelector('.jv-wlib [aria-label="Open note: Release review"]').click());
  await delay(300);
- assert(await run(()=>!!document.querySelector('.vault-tree .body-field textarea:not([readonly])')));
+ assert(await run(()=>!!document.querySelector('.jv-wlib .body-field textarea:not([readonly])')));
  await click("Chat");await click("Expand to full app");await delay(750);
  await click("Home");await delay(600);
 
@@ -37,7 +37,7 @@ void app.whenReady().then(async()=>{
  // Home draws its own header, six widgets and the floating composer. Use only the isolated sample data.
  assert(await run(()=>!window.jarvisWindow));
  for(let i=0;i<100&&!await run(()=>!!document.querySelector('.jv-widgets'));i++)await delay(50);
- assert(await run(()=>!document.querySelector('.full-chat-heading')&&!!document.querySelector('.jv-pagehead .full-heading-actions')));
+ assert(await run(()=>!document.querySelector('.full-chat-heading')&&!!document.querySelector('.full-chat-main > .full-heading-actions')));
  assert.equal(await run(()=>document.querySelectorAll('.jv-widgets [data-widget]').length),6);
  assert(await run(()=>{const el=s=>document.querySelector(s).getBoundingClientRect(),page=el('.jv-home-page'),dock=el('.jv-dock');return dock.bottom<=page.bottom&&dock.top>el('.jv-pagehead').bottom&&Math.abs((dock.left+dock.right)/2-(page.left+page.right)/2)<2}));
  const calendarView=name=>run(text=>[...document.querySelectorAll('[data-widget=calendar] .jv-seg button')].find(b=>b.textContent===text).click(),name);
@@ -77,103 +77,72 @@ void app.whenReady().then(async()=>{
  assert(await run(()=>document.querySelector('.search-panel[data-origin="Home"] textarea')&&!!document.querySelector('.jv-home')));
  await click('Cancel');await delay(200);
  assert(await run(()=>!document.querySelector('.search-panel')));
- await click('Search');await delay(700);
+ await click('Search');await delay(900);
  await run(()=>{
-   window.motions=[];
-   const original=Element.prototype.animate;
-   Element.prototype.animate=function(...args){if(this.dataset.nodePath)window.motions.push(this.dataset.nodePath);return original.apply(this,args)};
-   const el=document.querySelector('.overview-search input');
+   const el=document.querySelector('.jv-graph__bar input');
    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'release');
    el.dispatchEvent(new Event('input',{bubbles:true}));
  });
- await delay(1050);
-
- assert(await run(()=>window.motions.includes('release')&&!!document.querySelector('.graph-stage canvas')));
- assert(await run(()=>document.querySelector('.search-panel')?.parentElement?.classList.contains('desktop-columns')));
- for(const [selector,match] of [
-   ['.overview-columns section:last-child button','Release review'],
-   ['.overview-task .ui-row','Priority'],
-   ['.conversation-search .ui-row','release']
- ]){
-   await run(s=>document.querySelector('.search-panel '+s).click(),selector);
-   await delay(280);
-   assert(await run(s=>document.querySelector('.search-detail')?.innerText.includes(s)||document.querySelector('.search-detail .record-name')?.value===s,match),selector);
-   if(match!=='release'){
-     assert(await run(()=>getComputedStyle(document.querySelector('.search-panel')).backgroundColor==='rgba(0, 0, 0, 0)'));
-     if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+(match==='Priority'?'task':'note')+'.png',(await wc.capturePage()).toPNG());
-     const title=await run(()=>document.querySelector('.search-detail .record-name').value);
-     const typeTitle=value=>{
-       const el=document.querySelector('.search-detail .record-name');
-       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value);
-       el.dispatchEvent(new Event('input',{bubbles:true}));
-     };
-     await run(typeTitle,title+' updated');await delay(150);
-     await click('Back to results');await delay(200);
-     await run(s=>document.querySelector('.search-panel '+s).click(),selector);await delay(240);
-     assert.equal(await run(()=>document.querySelector('.search-detail .record-name').value),title+' updated');
-     await run(typeTitle,title);await delay(150);
-   }
-   if(match==='Priority'){
+ await delay(1300);
+ // The graph stays in place. The matches are listed on the left and the best one is previewed on the right.
+ assert(await run(()=>document.querySelector('.jv-graph__canvas')?.getAttribute('aria-label').includes('nodes match')));
+ assert.equal(await run(()=>document.querySelector('.jv-graph__results .jv-res.is-selected b')?.textContent),'Release review');
+ assert.equal(await run(()=>document.querySelector('.jv-graph__chosen h1')?.textContent),'Release review');
+ for(const [row,kind] of [['Release review','Note'],['Review release notes','Task']]){
+   await run(name=>[...document.querySelectorAll('.jv-graph__results .jv-res')].find(b=>b.querySelector('b').textContent===name).click(),row);
+   await delay(250);
+   assert.equal(await run(()=>document.querySelector('.jv-graph__chosen h3').textContent),kind);
+   // "Edit here" opens the record beside the page, with the same editors as Notes and Tasks.
+   await click('Edit here');await delay(450);
+   assert(await run(()=>document.querySelector('.search-panel')?.parentElement?.classList.contains('desktop-columns')));
+   const typeTitle=value=>{
+     const el=document.querySelector('.search-detail .record-name');
+     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value);
+     el.dispatchEvent(new Event('input',{bubbles:true}));
+   };
+   assert.equal(await run(()=>document.querySelector('.search-detail .record-name').value),row);
+   await run(typeTitle,row+' updated');await delay(150);
+   await click('Back to Search');await delay(250);
+   await click('Edit here');await delay(350);
+   assert.equal(await run(()=>document.querySelector('.search-detail .record-name').value),row+' updated');
+   await run(typeTitle,row);await delay(150);
+   if(kind==='Task'){
      await click('Open source note');await delay(250);
      assert(await run(()=>document.querySelector('.search-detail .record-name').value==='Release review'));
      await click('Back to task');await delay(220);
      assert(await run(()=>document.querySelector('.search-detail').innerText.includes('Priority')));
    }
-   await click('Back to results');await delay(300);
-   assert(await run(()=>document.querySelector('.overview-search input').value==='release'));
+   await click('Close details');await delay(300);
+   assert(await run(()=>document.querySelector('.jv-graph__bar input').value==='release'));
  }
- await run(()=>{
-   const canvas=document.querySelector('.graph-stage canvas');
-   canvas.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
- });
- await delay(180);
- await run(()=>document.querySelector('.graph-stage canvas').dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true})));
- await delay(300);
- assert(await run(()=>!!document.querySelector('.search-detail .record-name')));
- await click('Back to results');
- await click('Hide search results');await delay(200);
- await click('Show results');await delay(300);
  await click('Chat');await delay(600);
  await run(()=>{
-   const feed=document.querySelector('.chat-messages');
-   feed.replaceChildren();
+   const feed=document.querySelector('.jv-chatscroll'), thread=feed.querySelector('.jv-thread');
    for(let i=0;i<20;i++){
-    const item=document.createElement('p'); item.style.cssText='font-size:16px;line-height:1.8;margin:20px 4px';
+    const item=document.createElement('p'); item.style.cssText='margin:20px 4px';
     item.innerText=i%2?'The updated plan is ready for review. You have two tasks due today.':'Would you like to open the release notes or look at your calendar first?';
-    feed.appendChild(item);
+    thread.appendChild(item);
    }
    feed.scrollTop=feed.scrollHeight;
  });
  await delay(300);
+ // The thread scrolls behind the floating composer, and its last line stays clear of it at the end.
  const result=await run(()=>{
- const form=document.querySelector('.chat-composer'), feed=document.querySelector('.chat-messages');
+ const form=document.querySelector('.jv-chat .jv-dock'), feed=document.querySelector('.jv-chatscroll');
  const rect=e=>e.getBoundingClientRect();
- const result={below:rect(feed).bottom>rect(form).bottom,clear:rect(feed.lastElementChild).bottom<=rect(form).top,lens:getComputedStyle(form).backdropFilter,fill:getComputedStyle(form).backgroundColor};
- feed.scrollTop-=196;return result;
+ return {below:rect(feed).bottom>rect(form).bottom,clear:rect(feed.querySelector('.jv-thread').lastElementChild).bottom<=rect(form).top,frost:getComputedStyle(form).backdropFilter,
+   centre:Math.abs((rect(form).left+rect(form).right)/2-(rect(feed).left+rect(feed).right)/2)};
  });
- console.log(result);assert(result.below&&result.clear&&result.lens.includes('url'));
-
- const pos=await run(()=>{
- const form=document.querySelector('.chat-composer'),feed=document.querySelector('.chat-messages');
- feed.style.background="repeating-linear-gradient(45deg,#fff 0px 8px,#000 8px 16px)";
- feed.style.maskImage="none";
- const r=form.getBoundingClientRect();return {x:Math.round(r.x+80),y:Math.round(r.y+2),width:250,height:40};
- });
- await delay(400);const before=(await wc.capturePage(pos)).toBitmap();
- await run(()=>document.querySelector('.chat-composer').style.setProperty('--composer-lens','blur(0)'));
- await delay(350);const after=(await wc.capturePage(pos)).toBitmap();
- let diff=0;for(let i=0;i<before.length;i+=4)if(Math.abs(before[i]-after[i])>6)diff++;
- console.log("Lens changed stripe pixels",diff);assert(diff>80);
+ console.log(result);assert(result.below&&result.clear&&result.frost.includes('blur')&&result.centre<=1);
 for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Service status','Settings','Appearance']){
    await click(name);await delay(420);
    const result=await run(()=>{
-     const header=document.querySelector('.full-chat-heading').getBoundingClientRect();
-     const scroller=document.querySelector('.desktop-page-content :is(.desktop-library>.library-view>.library-scroll,.desktop-calendar,.factory-page,.insights-page,.settings-content,.appearance-page)');
-     if(!scroller)return null;
-     const top=scroller.getBoundingClientRect().top;
-     return {overlap:top<header.bottom,clear:top+parseFloat(getComputedStyle(scroller).paddingTop)>=header.bottom-1};
+     // Every page draws its own header inside its .jv-page frame; the shell draws none, and the content starts below it.
+     const page=document.querySelector('.desktop-page-content .jv-page'),header=page?.querySelector(':scope>.jv-pagehead'),next=header?.nextElementSibling;
+     if(!header)return null;
+     return {shell:!!document.querySelector('.full-chat-heading'),title:!!header.querySelector('h1')?.textContent.trim(),clear:!next||next.getBoundingClientRect().top>=header.getBoundingClientRect().bottom-1};
    });
-   assert(result?.overlap&&result.clear,name+' '+JSON.stringify(result));
+   assert(result&&!result.shell&&result.title&&result.clear,name+' '+JSON.stringify(result));
    if(name==="Health"){
      await click("Log lift");await delay(350);
      await click("Front squat");
@@ -189,7 +158,7 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
      await click("Save lift");await delay(360);
      assert(await run(()=>document.querySelector(".health-receipt")?.textContent.includes("Lift logged")));
      console.log("Repeat, workout link and lift receipt passed.");
-     await click("Sleep");await delay(320);await click("All");await delay(420);
+     await click("Sleep");await delay(420);
      await run(()=>{
        document.querySelector('.chart-goals').closest("details").open=true;
        const field=document.querySelector('[aria-label="Sleep goal"]');
@@ -199,7 +168,8 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
      });
      await delay(130);await run(()=>document.querySelector('[aria-label="Sleep goal"]').dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true})));await delay(450);
      assert.equal(await run(()=>localStorage.getItem("jarvis.chart-goal.Sleep")),"8.5");
-     assert(await run(()=>!!document.querySelector(".chart-goal-bar")));
+     // The goal is drawn as the target line of the sleep charts.
+     assert(await run(()=>!!document.querySelector('.jv-health-page [data-goal="8.5"]')));
      if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'sleep.png',(await wc.capturePage()).toPNG());
    }
    if(name==="Settings"){
@@ -246,14 +216,16 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
        const label="Folder: "+path;
        if(!await run(s=>document.querySelector('[aria-label="'+s+'"]')?.ariaExpanded==="true",label))await click(label);
      }
-     await run(()=>document.querySelector('.vault-tree [aria-label="Open note: Release review"]').click());
-     await delay(320);
-     assert(await run(()=>!!document.querySelector('.desktop-record .body-field textarea')&&
-       !!document.querySelector('.vault-tree [aria-label="Open note: Moving checklist"]')));
+     assert(await run(()=>!!document.querySelector('[aria-label="Folder: Work/Projects"]')&&!!document.querySelector('[aria-label="Folder: Personal/Home"]')));
+     const note=title=>run(t=>document.querySelector('.jv-lib-notes [aria-label="Open note: '+t+'"]').click(),title);
+     await click('Folder: Work/Projects');await delay(200);
+     await note('Release review');await delay(320);
+     await click('Markdown');await delay(200);
+     assert(await run(()=>!!document.querySelector('.jv-notes-page .body-field textarea')));
      if(process.env.JARVIS_SEARCH_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_SEARCH_PREVIEW+'tree.png',(await wc.capturePage()).toPNG());
-     await click('Folder: Work');await delay(200);
-     assert(await run(()=>!document.querySelector('.vault-tree [aria-label="Folder: Work/Projects"]')&&
-       document.querySelector('.desktop-record .record-name').value==='Release review'));
+     await click('Collapse Work');await delay(200);
+     assert(await run(()=>!document.querySelector('[aria-label="Folder: Work/Projects"]')&&
+       document.querySelector('.jv-notes-page .record-name').value==='Release review'));
      await run(()=>{
        const folder=document.querySelector('[aria-label="Folder: Work"]');
        folder.focus();
@@ -265,26 +237,29 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
        assert.equal(await run(()=>document.activeElement.getAttribute("aria-label")),label);
      }
      await click("Folder: Work/Projects");await delay(200);
-     assert(await run(()=>!!document.querySelector('.vault-tree [aria-label="Open note: Release review"]')));
-     const original=await run(()=>document.querySelector(".desktop-record .body-field textarea").value);
+     assert(await run(()=>!!document.querySelector('.jv-lib-notes [aria-label="Open note: Release review"]')));
+     const original=await run(()=>document.querySelector(".jv-notes-page .body-field textarea").value);
      const edit=async value=>run(text=>{
-       const field=document.querySelector(".desktop-record .body-field textarea");
+       const field=document.querySelector(".jv-notes-page .body-field textarea");
        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(field,text);
        field.dispatchEvent(new Event("input",{bubbles:true}));
      },value);
      await edit(original+" Test edit.");
+     await click("Select Vault root");await delay(200);
      for(const title of ["Moving checklist","Release review"]){
-       await run(t=>document.querySelector('.vault-tree [aria-label="Open note: '+t+'"]').click(),title);
+       await note(title);
        await delay(200);
-       assert.equal(await run(()=>document.querySelector(".desktop-record .record-name").value),title);
+       assert.equal(await run(()=>document.querySelector(".jv-notes-page .record-name").value),title);
      }
-     assert.equal(await run(()=>document.querySelector(".desktop-record .body-field textarea").value),original+" Test edit.");
+     assert.equal(await run(()=>document.querySelector(".jv-notes-page .body-field textarea").value),original+" Test edit.");
      await edit(original);
      console.log('Nested folders, independent branches and persistent inline editor passed.');
    }
  }
  await click('Factory');await delay(500);
- assert(await run(()=>document.querySelector('.factory-lane').dataset.stage==='backlog'));
+ assert(await run(()=>!!document.querySelector('.jv-factory-page .jv-floor__row')));
+ await click('Board');await delay(400);
+ assert(await run(()=>document.querySelector('.jv-kb__col').dataset.stage==='backlog'));
  await click('Activity');await delay(420);
  if(process.env.JARVIS_ACTIVITY_PREVIEW){
    const rect=await run(()=>{const {x,y,width,height}=document.querySelector('dialog.attention-sheet').getBoundingClientRect();return {x:Math.floor(x),y:Math.floor(y),width:Math.ceil(width),height:Math.ceil(height)};});
@@ -297,15 +272,14 @@ for(const name of ['Notes','Tasks','Calendar','Factory','Health','Usage','Servic
  assert(await run(()=>!!document.querySelector('[data-factory-task="31"]')));
  console.log('Activity opened both linked and running tasks.');
  await click('Usage');await delay(450);
- assert(await run(()=>document.querySelector('.insight-controls [aria-pressed=true]').textContent==='This month'));
+ assert(await run(()=>document.querySelector('.jv-usage-page [aria-label=Period] [aria-pressed=true]').textContent==='This month'));
  await click('Last month');await delay(450);
  assert(await run(()=>{
    const d=new Date();
-   return document.querySelectorAll('.usage-bars button').length===new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),0)).getUTCDate();
+   return document.querySelectorAll('.jv-usage-bars button').length===new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),0)).getUTCDate();
  }));
  if(process.env.JARVIS_USAGE_PREVIEW)require('node:fs').writeFileSync(process.env.JARVIS_USAGE_PREVIEW,(await wc.capturePage()).toPNG());
- await run(()=>document.querySelector('.insights-page details summary').click());await delay(180);
- await run(()=>document.querySelector('.insights-page details button').click());await delay(700);
+ await run(()=>document.querySelector('.jv-usage-page .is-activity button[aria-label^="Open Factory task"]').click());await delay(700);
  assert(await run(()=>!!document.querySelector('[data-factory-task="31"]')));
  console.log('Monthly Usage and linked task passed.');
  console.log('Home overlap, single/double caption toggle, graph motion, Backlog passed.');

@@ -31,7 +31,8 @@ function GoalField({goal}:{goal:Goal}){
       window.dispatchEvent(new Event("chart-goal"));setError("");
     }catch{setError("Could not save this goal on this PC.");}
   }
-  return <label>{goal} ({spec[goal].unit})
+  // The unit is also on the label as data, so Settings can show it outside the field.
+  return <label className="chart-goal" data-unit={spec[goal].unit}><span>{goal} <span className="chart-goal__unit">({spec[goal].unit})</span></span>
     <input aria-label={goal+" goal"} className="ui-field" inputMode="decimal" value={text}
       aria-invalid={!!error} onChange={e=>{setText(e.target.value);setError("");}} onBlur={save}
       onKeyDown={e=>{

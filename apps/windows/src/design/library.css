@@ -1,0 +1,126 @@
+/* Notes and Tasks of the Jarvis design system, in the full window: lists on the left, the open record beside them.
+   Everything is under .jv-lib-page, so the widget's compact lists (library.css) are not touched. */
+.jv-lib-page .jv-pagehead { flex-wrap: nowrap; }
+.jv-lib-page .jv-pagehead > :is(.jv-fresh, .jv-sub, .jv-wait) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.jv-lib-search { flex: 0 1 240px; min-width: 120px; } .jv-tasks-page .jv-lib-search { flex-basis: 200px; }
+.jv-lib-page input[type=search]::-webkit-search-cancel-button { display: none; }
+.jv-lib-page .jv-field input:focus-visible, .jv-lib-page .jv-titlein:focus-visible, .jv-lib-page .jv-area:focus-visible { outline: 0; }
+.jv-lib-page .jv-field:has(input:disabled) { opacity: .5; }
+.jv-lib-cols { flex: 1; min-height: 0; display: flex; align-items: stretch; gap: var(--jv-gap); }
+.jv-lib-page .jv-scroll { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.jv-lib-page .jv-empty > span { max-width: 36ch; }
+.jv-lib-note { margin: 0; padding: var(--space-3) var(--jv-pad); color: var(--ink-muted); font-size: 12px; }
+.jv-lib-note[role=alert] { color: var(--critical); }
+.jv-lib-more { margin: var(--space-2) var(--jv-pad); align-self: flex-start; }
+.jv-lib-move { display: inline-flex; flex: none; gap: 1px; }
+.jv-lib-page .jv-icon-btn:disabled { opacity: .35; cursor: not-allowed; }
+.jv-lib-page .jv-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: transparent; }
+
+.jv-lib-page .jv-ghead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: var(--space-2); height: 30px; padding: 0 var(--space-2) 0 var(--jv-pad); background: var(--surface-raised); border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 600; color: var(--ink-muted); }
+.jv-lib-page .jv-ghead .jv-btn--sm { height: 22px; }
+.jv-lib-page :is(.jv-task, .jv-note).is-selected { background: var(--accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+
+/* Tasks: the week strip, the grouped list and the task beside it. */
+.jv-lib-strip { flex: none; }
+.jv-lib-strip .jv-kpis { overflow-x: auto; scrollbar-width: none; grid-auto-columns: minmax(104px, 1fr); }
+.jv-wday { border: 0; border-radius: 0; background: transparent; text-align: left; transition: background var(--jv-fast); }
+.jv-wday:hover { background: var(--fill-control); } .jv-wday.is-now { background: var(--accent-soft); }
+.jv-wday[aria-pressed="true"] { box-shadow: inset 0 0 0 1.5px var(--accent); background: var(--accent-soft); }
+.jv-wday:focus-visible { outline-offset: -2px; }
+.jv-wday.is-bad .num-lg { color: var(--critical); }
+.jv-wday .jv-kpi__foot { justify-content: flex-start; }
+.jv-tasks-page .jv-lib-list { flex: 7; min-width: 0; } .jv-tasks-page .jv-lib-detail { flex: 5; min-width: 0; }
+.jv-lib-page .jv-task { padding-right: var(--space-2); }
+.jv-lib-page .jv-task:last-child { border-bottom: 1px solid var(--line); }
+.jv-task__open { flex: 1; min-width: 0; align-self: stretch; display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-2) 0 0; border: 0; background: transparent; text-align: left; }
+.jv-task__open:focus-visible { outline-offset: -2px; }
+.jv-lib-page .jv-task__title { flex: 0 1 auto; max-width: 58%; }
+.jv-task__pin { flex: none; width: 12px; height: 12px; color: var(--accent-ink); }
+.jv-task__src { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-faint); } .jv-task__src svg, .jv-lib-page .jv-task__meta svg { flex: none; width: 12px; height: 12px; }
+.jv-lib-page .jv-check:disabled { opacity: .45; cursor: not-allowed; }
+.jv-lib-add { min-height: 52px; gap: var(--space-2); }
+
+/* The open record: a title, a label and value grid, and the actions in the foot. */
+.jv-lib-detail > .jv-panel__head { flex-wrap: wrap; row-gap: 4px; padding-block: 6px; min-height: 40px; }
+.jv-lib-detail > .jv-panel__head .jv-sub { flex: 0 1 auto; }
+.jv-lib-detail > .jv-panel__body { gap: var(--space-4); }
+.jv-lib-detail > .jv-panel__foot { min-height: 48px; gap: var(--space-2); padding-right: var(--space-3); }
+.jv-lib-confirm { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; color: var(--ink-muted); } .jv-lib-confirm > span { max-width: 180px; }
+.jv-titlein { flex: none; width: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: 600 20px/26px var(--font-sans); letter-spacing: -.01em; }
+.jv-titlein::placeholder { color: var(--ink-faint); }
+.jv-form { display: grid; grid-template-columns: 104px minmax(0, 1fr); align-items: center; gap: var(--space-3); font-size: 13px; }
+.jv-form__label { font-size: 12px; color: var(--ink-muted); } .jv-form__top { align-self: start; padding-top: 8px; }
+.jv-form > .jv-seg, .jv-form > .jv-select { justify-self: start; }
+.jv-form__wide { grid-column: 2; margin-top: -6px; color: var(--ink-faint); font-size: 12px; }
+.jv-lib-page .jv-row { flex-wrap: wrap; min-width: 0; }
+.jv-lib-page .jv-chip svg { width: 12px; height: 12px; flex: none; } .jv-lib-page .jv-chip { max-width: 100%; }
+.jv-lib-date { width: 168px; } .jv-lib-time { width: 118px; } .jv-lib-stamp { width: 220px; }
+.jv-lib-page .jv-select { height: var(--size-control); max-width: 100%; color: var(--ink); }
+.jv-area { width: 100%; min-height: 96px; padding: var(--space-2) var(--space-3); border-radius: var(--jv-r-control); border: 1px solid var(--line); background: var(--fill-field); color: var(--ink); font: 13px/20px var(--font-sans); resize: none; outline: 0; field-sizing: content; }
+.jv-area:focus { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.jv-lib-conflict { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); padding: var(--space-3); border-radius: var(--jv-r-control); background: color-mix(in srgb, var(--caution) 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--caution) 45%, transparent); font-size: 13px; }
+.jv-lib-conflict summary { cursor: pointer; color: var(--ink-muted); font-size: 12px; } .jv-lib-conflict pre { margin: var(--space-2) 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; font: 12px/18px var(--font-mono); }
+
+/* Notes: folders, the notes of the chosen folder, the open note. */
+.jv-lib-folders { flex: none; width: 228px; } .jv-lib-notes { flex: none; width: 320px; } .jv-notes-page .jv-lib-detail { flex: 1; min-width: 0; }
+.jv-lib-quick, .jv-lib-tree { display: flex; flex-direction: column; gap: 1px; padding: 0 6px; } .jv-lib-tree { padding-bottom: var(--space-2); }
+.jv-lib-page .jv-menu-head { padding-left: var(--space-3); }
+.jv-lib-page .jv-menu-row { height: 30px; } .jv-lib-page .jv-menu-row > svg { flex: none; }
+.jv-lib-page .jv-menu-row .jv-faint { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+.jv-lib-page .jv-menu-row:focus-visible { outline-offset: -2px; }
+.jv-lib-folder { display: flex; align-items: center; min-width: 0; } .jv-lib-folder > .jv-menu-row { flex: 1; min-width: 0; padding-left: 4px; }
+.jv-lib-twist { flex: none; display: grid; place-items: center; width: 18px; height: 30px; padding: 0; border: 0; background: transparent; color: var(--ink-faint); }
+button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition: rotate var(--jv-fast); } .jv-lib-twist[data-open=true] svg { rotate: 90deg; }
+.jv-lib-newfolder { flex: none; display: flex; gap: 6px; padding: var(--space-2); border-top: 1px solid var(--line); }
+.jv-lib-folders > .jv-panel__foot { min-height: 40px; padding: 0 var(--space-2); }
+.jv-lib-notes > .jv-panel__head h3 { flex: 0 1 auto; min-width: 0; }
+.jv-lib-noterow { display: flex; align-items: center; border-bottom: 1px solid var(--line); min-width: 0; } .jv-lib-noterow > .jv-lib-move { padding-right: var(--space-2); }
+.jv-lib-page button.jv-note { flex: 1; width: 100%; border: 0; background: transparent; text-align: left; }
+.jv-lib-page button.jv-note:hover { background: var(--fill-control); } .jv-lib-page button.jv-note.is-selected { background: var(--accent-soft); }
+.jv-lib-page button.jv-note:focus-visible { outline-offset: -2px; }
+.jv-lib-page .jv-note__top b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-lib-page .jv-note__meta svg { flex: none; }
+.jv-lib-tools { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 1px; padding: 4px var(--space-3); border-bottom: 1px solid var(--line); }
+.jv-lib-tools .jv-icon-btn:hover { background: var(--fill-control); color: var(--ink); }
+.jv-lib-tools__gap { flex: none; width: 1px; height: 16px; margin: 0 5px; background: var(--line); }
+.jv-lib-sheet { padding: var(--space-5) clamp(var(--space-4), 5cqw, 48px); }
+.jv-lib-title { margin: 0; max-width: 660px; font-size: 24px; line-height: 30px; font-weight: 600; letter-spacing: -.015em; overflow-wrap: anywhere; }
+.jv-lib-sheet .jv-titlein { font-size: 24px; line-height: 30px; letter-spacing: -.015em; }
+.jv-lib-sheet .body-field { flex: 1; display: flex; flex-direction: column; min-height: 160px; }
+.jv-lib-sheet .body-field .jv-area { flex: 1; min-height: 160px; padding: var(--space-3) var(--space-4); font: 13px/21px var(--font-mono); field-sizing: fixed; }
+.jv-lib-page .jv-doc { max-width: 660px; font-size: 14px; line-height: 23px; color: var(--ink); overflow-wrap: anywhere; }
+.jv-lib-page .jv-doc .jarvis-markdown { font-size: 14px; line-height: 23px; }
+.jv-lib-page .jv-doc .jarvis-markdown :is(h1, h2, h3) { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; color: var(--ink); }
+.jv-lib-page .jv-doc .jarvis-markdown h1 { font-size: 18px; line-height: 24px; }
+.jv-lib-page .jv-doc .jarvis-markdown > :first-child { margin-top: 0; }
+.jv-lib-page .jv-doc :is(a, .note-link) { padding: 0; border: 0; background: none; font: inherit; color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
+.jv-lib-page .jv-doc code { padding: 1px 5px; border-radius: 4px; background: var(--fill-control); font: 12px var(--font-mono); }
+.jv-lib-page .jv-doc pre code { padding: 0; background: none; }
+.jv-lib-page .jv-doc section > h3 { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; }
+.jv-lib-page .jv-doc__task { display: flex; align-items: center; gap: var(--space-2); min-height: 30px; padding: 0 var(--space-2); margin: 0 calc(var(--space-2) * -1); border-radius: var(--jv-r-control); }
+.jv-lib-page .jv-doc__task:hover { background: var(--fill-control); } .jv-lib-page .jv-doc__task > span:nth-child(2) { flex: 1; min-width: 0; }
+.jv-lib-page .jv-doc__task[data-done=true] > span:nth-child(2) { color: var(--ink-faint); text-decoration: line-through; }
+.jv-lib-inline { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 3px; }
+.jv-lib-movefield { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--ink-muted); }
+.jv-lib-movefield .jv-select { height: var(--size-control-sm); max-width: 150px; }
+.jv-lib-gym { display: flex; flex-direction: column; gap: var(--space-3); max-width: 660px; padding: var(--space-3); border-radius: var(--jv-r-control); background: var(--fill-control); box-shadow: inset 0 0 0 1px var(--line); }
+.jv-lib-lift { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: var(--space-2); }
+.jv-lib-lift label { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; color: var(--ink-muted); } .jv-lib-lift input { font-variant-numeric: tabular-nums; }
+.jv-lib-gym small { color: var(--critical); font-size: 12px; }
+.jv-lib-props { flex: none; margin: 0; max-width: 660px; max-height: 200px; overflow: auto; padding: var(--space-3); border-radius: var(--jv-r-control); background: var(--fill-field); border: 1px solid var(--line); color: var(--ink-muted); font: 12px/18px var(--font-mono); white-space: pre-wrap; }
+
+/* Narrow windows: the columns give way first, then the open record takes the place of the lists. */
+@container (max-width: 1120px) { .jv-lib-folders { width: 190px; } .jv-lib-notes { width: 250px; } .jv-lib-page .jv-pagehead > .jv-sub { display: none; } }
+@container (max-width: 900px) {
+  .jv-notes-page .jv-lib-cols.has-detail > :not(.jv-lib-detail), .jv-notes-page .jv-lib-cols:not(.has-detail) > .jv-lib-detail { display: none; }
+  .jv-lib-notes { flex: 1; width: auto; }
+  .jv-lib-page .jv-pagehead { flex-wrap: wrap; }
+}
+@container (max-width: 780px) {
+  .jv-tasks-page .jv-lib-cols.has-detail > :not(.jv-lib-detail), .jv-tasks-page .jv-lib-cols:not(.has-detail) > .jv-lib-detail { display: none; }
+}
+/* A short window gives the week strip one line less, so the list keeps its rows. */
+@media (max-height: 720px) { .jv-wday .jv-kpi__foot { display: none; } .jv-wday { padding-block: var(--space-2); } }
+@container (max-width: 620px) { .jv-lib-page .jv-pagehead > :is(.jv-fresh, .jv-wait) { display: none; } .jv-form { grid-template-columns: 84px minmax(0, 1fr); } }
+html[data-motion=reduced] .jv-lib-twist svg { transition: none; }
+@media (prefers-reduced-motion: reduce) { .jv-lib-twist svg, .jv-wday { transition: none; } }

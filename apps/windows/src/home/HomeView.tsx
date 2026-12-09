@@ -23,7 +23,7 @@ import { FactoryWidget, UsageWidget } from "./WorkWidgets";
 type Layout = ReturnType<typeof defaultLayout>;
 type Item = Layout["items"][number];
 type Props = {
-  account: string | null; library: Library; chat: PreviewChat; reduced: boolean; actions: ReactNode;
+  account: string | null; library: Library; chat: PreviewChat; reduced: boolean;
   records: { inspectNote: (id: string) => void; inspectTask: (id: string) => void; createRecord: (kind: "notes" | "tasks") => void };
   navigate: (section: "chat" | "tasks" | "notes" | "usage" | "settings" | "calendar") => void;
   openHealth: (route: HealthRoute) => void; openFactory: (location?: FactoryLocation) => void;
@@ -40,7 +40,7 @@ function stored(): Layout {
 }
 let scrollMemory = 0;
 
-export function HomeView({ account, library, chat, reduced, actions, records, navigate, openHealth, openFactory }: Props) {
+export function HomeView({ account, library, chat, reduced, records, navigate, openHealth, openFactory }: Props) {
   const [saved, setSaved] = useState(stored), [draft, setDraft] = useState<Layout | null>(null);
   const [adding, setAdding] = useState(false), [leaving, setLeaving] = useState(false), [dragging, setDragging] = useState("");
   const [tick, setTick] = useState(0), [read, setRead] = useState(() => new Date());
@@ -152,7 +152,6 @@ export function HomeView({ account, library, chat, reduced, actions, records, na
           <button type="button" className="jv-btn" onClick={() => setDraft(null)}>Cancel</button>
           <button type="button" className="jv-btn jv-btn--primary" onClick={() => { persist(draft!); setDraft(null); }}><Check size={15} weight="bold" aria-hidden="true" />Save layout</button>
         </> : <button type="button" className="jv-btn" onClick={() => update(l => l, true)}><PencilSimple size={15} aria-hidden="true" />Edit Home</button>}
-        {actions}
       </header>
       {saveError && <p className="jv-sub" role="alert">{saveError}</p>}
       {adding && add.current && <Menu anchor={add.current} label="Add a widget" width={230} onClose={() => setAdding(false)}>
@@ -169,7 +168,7 @@ export function HomeView({ account, library, chat, reduced, actions, records, na
         </div> : <Empty icon={<SquaresFour size={24} aria-hidden="true" />} title="Home has no widgets"
           action={<button type="button" className="jv-btn jv-btn--sm" onClick={() => update(l => l, true)}><Plus size={14} aria-hidden="true" />Add widget</button>}>Add the ones you want to see when Jarvis opens.</Empty>}
       </div>
-      <ChatComposer dock chat={chat} full reduced={reduced} composer={input}
+      <ChatComposer chat={chat} full reduced={reduced} composer={input}
         onSend={() => { if (reduced) { navigate("chat"); return; } setLeaving(true); window.setTimeout(() => navigate("chat"), 220); }}
         onVoice={() => { navigate("chat"); chat.dispatch({ type: "voice", active: true }); if (!chat.busy) chat.dispatch({ type: "capture", input: "voice" }); }} />
     </div>

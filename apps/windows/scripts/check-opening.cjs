@@ -37,8 +37,7 @@ app.whenReady().then(async()=>{
    const button=document.querySelector('[aria-label="'+label+'"]');
    if(!button)throw Error(label);
    const frames=[];let first=0,move=0,content=0;
-   const orb=document.querySelector(".orb-canvas .orb-poster");
-   const orbPainted=!!(orb?.complete&&orb.naturalWidth);
+   const orbPainted=document.querySelector(".orb-canvas")?.dataset.painted==="true";
    const widget=document.querySelector(".widget");
    const start=performance.now();let last=start;
    performance.mark(label+" begin");button.click();performance.mark(label+" click returned");
@@ -46,12 +45,12 @@ app.whenReady().then(async()=>{
     await new Promise(requestAnimationFrame);
     const now=performance.now();frames.push(Math.round(now-last));last=now;
     if(!move&&label==="Open Chat"&&parseFloat(widget.style.width)>66)move=Math.round(now-start);
-    if(!content&&document.querySelector(selector+" .chat-turn")?.checkVisibility())content=Math.round(now-start);
+    if(!content&&document.querySelector(selector+" [data-message]")?.checkVisibility())content=Math.round(now-start);
     if(!first&&document.querySelector(selector)?.checkVisibility())first=Math.round(now-start);
    }
    let field;
    for(let i=0;i<100;i++){
-     field=Array.from(document.querySelectorAll(selector+" .chat-composer textarea")).find(node=>node.checkVisibility());
+     field=Array.from(document.querySelectorAll(selector+" .jv-dock textarea")).find(node=>node.checkVisibility());
      if(field)break;
      await delay(50);
    }
@@ -63,15 +62,17 @@ app.whenReady().then(async()=>{
    };
    const tall=await edit("Sample line\n".repeat(7));
    const small=await edit("");
-   if(tall!==100||small!==40)throw Error("Composer height "+[tall,small]);
-   runs.push({label,first,move,content,orbPainted,max:Math.max(...frames),over50:frames.filter(t=>t>50).length,rows:document.querySelectorAll(selector+' .chat-turn').length});
+   // The widget and the full app share the floating dock, which is one line high and grows to 132px.
+   const [most,least]=[132,36];
+   if(tall!==most||small!==least)throw Error("Composer height "+[tall,small]);
+   runs.push({label,first,move,content,orbPainted,max:Math.max(...frames),over50:frames.filter(t=>t>50).length,rows:document.querySelectorAll(selector+' [data-message]').length});
   }
   if(runs.at(-1).rows<100){
-    const el=document.querySelector(".full-chat-app .chat-messages");
-    for(let i=0;i<12&&el.querySelectorAll(".chat-turn").length<100;i++){
+    const el=document.querySelector(".full-chat-app .jv-chatscroll");
+    for(let i=0;i<12&&el.querySelectorAll("[data-message]").length<100;i++){
       el.scrollTop=0;await delay(160);
     }
-    if(el.querySelectorAll(".chat-turn").length!==100)throw Error("Scroll lost older messages");
+    if(el.querySelectorAll("[data-message]").length!==100)throw Error("Scroll lost older messages");
   }
   return runs;
  };

@@ -18,36 +18,43 @@ import {
   useTransform,
 } from "motion/react";
 import {
-  NotePencil,
+  NoteBlank,
   CheckCircle,
   ChatCircle,
   X,
   CaretLeft,
   CaretRight,
+  CaretUp,
+  CaretDown,
   ArrowUp,
   ArrowDown,
   Circle,
   Rectangle,
   Check,
   ArrowCounterClockwise,
+  ArrowSquareOut,
   Cursor,
-  Minus,
-  ArrowsOutSimple,
+  DotsThree,
+  GearSix,
 } from "@phosphor-icons/react";
-import { JarvisOrb } from "./orb/JarvisOrb";
-import { DockAttachment } from "./DockAttachment";
-import { WidgetActionIcon } from "./WidgetActionIcon";
+import { WidgetMark } from "./WidgetMark";
 import { WidgetResizeHandles } from "./WidgetResizeHandles";
 import { validWidgetSize } from "../shared/resize.mjs";
 import { useDevicePreferences } from "./ui/device-preferences";
 import { AccountAccess } from "./ui/AccountAccess";
 import { Activity, useActivity } from "./ui/Activity";
 import { ChatView } from "./chat/ChatView";
+import { ChatComposer } from "./chat/ChatComposer";
 import FullChatApp from "./chat/FullChatApp";
-import { Button, IconButton } from "./ui/Controls";
+import { Button } from "./ui/Controls";
 import { NotesView, TasksView } from "./library/LibraryView";
 import { useExitGuard } from "./ui/useExitGuard";
-import { useLibrary } from "./library/useLibrary";
+import { rememberWindow, windowMemory } from "./ui/window-memory";
+import { localDate, useLibrary } from "./library/useLibrary";
+import { useDesignTheme } from "./design/useDesignTheme";
+import "./design/tokens.css";
+import "./design/components.css";
+import "./design/widget.css";
 import { visibleReplyRows } from "../shared/chat.mjs";
 import { OrbReply } from "./chat/OrbReply";
 import { usePreviewChat } from "./chat/usePreviewChat";
@@ -58,9 +65,6 @@ import {
   widgetLayout,
   EDGES,
   clamp,
-  REST_RETRACTION,
-  dockTranslation,
-  headerOffsets,
   CHAT_PANEL_HEIGHT,
   CHAT_ROW_WIDTH,
   replyLayout,
@@ -77,12 +81,17 @@ const displayModes = [
   { id: "orb" as const, label: "Orb only", Icon: Circle },
   { id: "mini" as const, label: "Mini bar", Icon: Rectangle },
 ];
-const MotionButton = motion.create(Button);
 const sections = [
-  { id: "notes" as const, label: "Notes", Icon: NotePencil },
-  { id: "tasks" as const, label: "Tasks", Icon: CheckCircle },
   { id: "chat" as const, label: "Chat", Icon: ChatCircle },
+  { id: "notes" as const, label: "Notes", Icon: NoteBlank },
+  { id: "tasks" as const, label: "Tasks", Icon: CheckCircle },
 ];
+// The top bar of the open widget and the mini bar are this high. The widget's box keeps the 64 px slot the window
+// geometry reserves for it, so the mini bar sits 8 px inside that slot.
+const BAR = 48;
+const SLOT = 64;
+const foldIcons = { left: CaretLeft, right: CaretRight, top: CaretUp, bottom: CaretDown };
+const dockOrder: Edge[] = ["left", "top", "right", "bottom"];
 const edgeIcons = {
   left: CaretLeft,
   right: CaretRight,
@@ -119,10 +128,16 @@ export function App() {
   const native = Boolean(window.jarvisWindow);
   const appearance = useAppearance();
   useTheme(appearance.profile);
+  useDesignTheme();
   const library = useLibrary(appearance.account?.name ?? null);
   const chat = usePreviewChat(library.tasks.items,appearance.account?.name ?? null);
-  useExitGuard(() => library.saving || library.notes.edits.size > 0 ||
-    library.tasks.edits.size > 0 || chat.attachments.items.length > 0);
+  useExitGuard(() => {
+    const count = (n: number, one: string) => n + " " + one + (n === 1 ? "" : "s");
+    // Unsaved note and task edits are kept on this PC and come back under Unsaved changes, so they only count while that copy is not written yet.
+    const kept = library.editsKept(), notes = kept ? 0 : library.notes.edits.size, tasks = kept ? 0 : library.tasks.edits.size, files = chat.attachments.items.length;
+    return [library.saving && "A change that is still being saved", notes > 0 && count(notes, "note") + " with changes not kept yet",
+      tasks > 0 && count(tasks, "task") + " with changes not kept yet", files > 0 && count(files, "attachment") + " in Chat that " + (files === 1 ? "is" : "are") + " not sent"].filter(Boolean).join("\n");
+  });
   const [fullApp, setFullApp] = useState(false);
   const [windowError, setWindowError] = useState("");
   const changingWindow = useRef(false);
@@ -132,6 +147,7 @@ export function App() {
     try {
       if (window.jarvisWindow) await window.jarvisWindow.setFullApp(value);
       setFullApp(value);
+      if (window.jarvisWindow) rememberWindow(value ? { full: true } : { full: false, maximized: false });
       setWindowError("");
     } catch {
       setWindowError("Couldn’t change the window. Please try again.");
@@ -139,6 +155,8 @@ export function App() {
       changingWindow.current = false;
     }
   }, []);
+  // Jarvis opens the way it was closed: straight into the full app when that is where it was left.
+  useEffect(() => { if (window.jarvisWindow && windowMemory().full) void changeWindowMode(true); }, [changeWindowMode]);
   const [state, dispatch] = useReducer(transition, null, () => {
     try {
       return createInitialState(localStorage.getItem(displayModeKey));
@@ -178,13 +196,13 @@ export function App() {
   const rawWidth = useMotionValue(64);
   const surfaceHeight = useMotionValue(64);
   const surfaceY = useMotionValue(0);
-  const retraction = useMotionValue(REST_RETRACTION);
   const [dragging, setDragging] = useState(false);
   const stage = useRef<HTMLDivElement>(null);
   const widget = useRef<HTMLDivElement>(null);
   const orb = useRef<HTMLButtonElement>(null);
   const nav = useRef<HTMLDivElement>(null);
   const settingsMenu = useRef<HTMLDivElement>(null);
+  const barField = useRef<HTMLTextAreaElement>(null);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const suppressClick = useRef(false);
   const orbPressOpen = useRef<boolean | null>(null);
@@ -282,9 +300,12 @@ export function App() {
       }
     };
     const outside = (event: PointerEvent) => {
-      if (widget.current && !widget.current.contains(event.target as Node)) {
+      const target = event.target as Element;
+      if (widget.current && !widget.current.contains(target)) {
         orb.current?.blur();
       }
+      if (stateRef.current.more && !settingsMenu.current?.contains(target) && !target.closest?.(".jv-wg__more"))
+        dispatch({ type: "more" });
     };
     window.addEventListener("keydown", keyboard);
     window.addEventListener("pointerdown", outside);
@@ -357,16 +378,12 @@ export function App() {
   const surfaceWidth = useTransform(rawWidth, (value) =>
     clamp(value, 64, widthLimit),
   );
-  const surfaceX = useTransform(
-    () => dockTranslation(actualEdge, retraction.get()).x,
-  );
-  const translatedY = useTransform(
-    () =>
-      (verticalDock
-        ? actualEdge === "top"
-          ? anchor.y - 32
-          : anchor.y + 32 - surfaceHeight.get()
-        : surfaceY.get()) + dockTranslation(actualEdge, retraction.get()).y,
+  const translatedY = useTransform(() =>
+    verticalDock
+      ? actualEdge === "top"
+        ? anchor.y - 32
+        : anchor.y + 32 - surfaceHeight.get()
+      : surfaceY.get(),
   );
   const widgetLeft = useTransform(() =>
     verticalDock
@@ -375,26 +392,21 @@ export function App() {
         ? anchor.x - 32
         : anchor.x + 32 - surfaceWidth.get(),
   );
-  const orbSize = 56;
-  const orbLeft = useTransform(surfaceWidth,width=>(width-orbSize)/2);
-  const orbTop = useTransform(surfaceHeight,height=>headerOffsets(height,actualEdge).orbTop+4);
-  const rowTop = useTransform(
-    surfaceHeight,
-    (height) => headerOffsets(height, actualEdge).rowTop,
+  // The mark sits at the start of the bar: large at rest, smaller in the mini bar and in the open widget's top bar.
+  const orbSize = mode === "rest" ? 56 : mode === "open" ? 36 : 40;
+  const orbLeft = mode === "open" ? 6 : 4;
+  const slotTop = (height: number) => (actualEdge === "bottom" ? height - SLOT : 0);
+  const barTop = useTransform(surfaceHeight, (height) =>
+    mode === "open"
+      ? actualEdge === "bottom" ? height - BAR : 0
+      : slotTop(height) + (SLOT - BAR) / 2,
   );
-  const optionsTop = useTransform(rowTop, (top) => top + 10);
-  const bodyTop = useTransform(
-    surfaceHeight,
-    (height) => headerOffsets(height, actualEdge).bodyTop,
+  const orbTop = useTransform(surfaceHeight, (height) =>
+    mode === "open"
+      ? (actualEdge === "bottom" ? height - BAR : 0) + (BAR - orbSize) / 2
+      : slotTop(height) + (SLOT - orbSize) / 2,
   );
-  const bodyHeight = useTransform(
-    surfaceHeight,
-    (height) => headerOffsets(height, actualEdge).bodyHeight,
-  );
-  const edgeReach = useTransform(
-    () => (verticalDock ? 40 : surfaceWidth.get() / 2 + 8) - retraction.get(),
-  );
-  const optionWidth = useTransform(surfaceWidth, (width) => width - 16);
+  const bodyHeight = useTransform(surfaceHeight, (height) => Math.max(0, height - BAR));
   const previousMode=useRef(mode);
   useLayoutEffect(()=>{
     const wasOpen=previousMode.current==="open";
@@ -404,32 +416,24 @@ export function App() {
     // Commit the final layout once. Chromium can reveal it on the compositor while
     // React activates the conversation, without resizing text and glass every frame.
     const oldWidth=surfaceWidth.get(),oldHeight=surfaceHeight.get();
-    const oldCenterX=widgetLeft.get()+surfaceX.get()+oldWidth/2;
-    const oldCenterY=translatedY.get()+headerOffsets(oldHeight,actualEdge).rowTop+32;
+    const oldCenterX=widgetLeft.get()+oldWidth/2;
+    const oldCenterY=translatedY.get()+slotTop(oldHeight)+32;
     const w=layout.width,h=layout.height, bottom=actualEdge==="bottom";
     const finalX=verticalDock?anchor.x:side==="left"?anchor.x-32+w/2:anchor.x+32-w/2;
     const finalY=verticalDock?anchor.y:layout.y+32;
     const insetX=Math.max(0,(w-oldWidth)/2),insetY=Math.max(0,h-oldHeight);
     const start={translate:(oldCenterX-finalX)+"px "+(oldCenterY-finalY)+"px",
-      clipPath:`inset(${bottom?insetY:0}px ${insetX}px ${bottom?0:insetY}px ${insetX}px round 32px)`};
-    const reveal=element.animate([start,{translate:"0px 0px",clipPath:"inset(0px 0px 0px 0px round 20px)"}],
+      clipPath:`inset(${bottom?insetY:0}px ${insetX}px ${bottom?0:insetY}px ${insetX}px round 24px)`};
+    const reveal=element.animate([start,{translate:"0px 0px",clipPath:"inset(0px 0px 0px 0px round 18px)"}],
       {duration:360,easing:"cubic-bezier(.18,.84,.24,1)"});
     return ()=>reveal.cancel();
   },[mode,panelOpen,reduced,resizing,dragging,actualEdge,verticalDock,side,anchor.x,anchor.y,layout.width,layout.height,layout.y,
-    surfaceWidth,surfaceHeight,widgetLeft,surfaceX,translatedY]);
+    surfaceWidth,surfaceHeight,widgetLeft,translatedY]);
   useLayoutEffect(() => {
     const transition = reduced || resizing || panelOpen ? { duration: 0 } : spring;
     const position = animateValue(surfaceY, layout.y, transition);
-    const tuck = animateValue(
-      retraction,
-      mode === "rest" && !dragging ? REST_RETRACTION : 0,
-      transition,
-    );
-    return () => {
-      position.stop();
-      tuck.stop();
-    };
-  }, [layout.y, mode, dragging, reduced, resizing, surfaceY, retraction]);
+    return () => position.stop();
+  }, [layout.y, panelOpen, reduced, resizing, surfaceY]);
   useLayoutEffect(() => {
     const controls = animateValue(
       rawWidth,
@@ -455,16 +459,16 @@ export function App() {
         ? CHAT_ROW_WIDTH
         : undefined,
   ).width;
-  const menuWidth = Math.min(214, viewport.width - 16);
-  const menuHeight = modeSaveError ? 174 : 134;
+  const menuWidth = Math.min(236, viewport.width - 16);
+  const menuHeight = modeSaveError ? 296 : 260;
   const menuX = clamp(
     layout.width - menuWidth - 8,
     8 - layout.x,
     viewport.width - menuWidth - 8 - layout.x,
   );
   const menuTop = useTransform(() => {
-    const headerY = translatedY.get() + rowTop.get();
-    const below = headerY + 70;
+    const headerY = translatedY.get() + barTop.get();
+    const below = headerY + BAR + 6;
     const desired =
       actualEdge === "bottom" || below + menuHeight > viewport.height - 8
         ? headerY - menuHeight - 6
@@ -485,6 +489,21 @@ export function App() {
   const openChat = () => {
     dispatch({ type: "orb-toggle", open: true });
   };
+  // Voice has no room in the mini bar: the widget opens and its body becomes the voice stage.
+  const voiceFromBar = () => {
+    openChat();
+    chat.dispatch({ type: "voice", active: true });
+    if (!chat.busy) chat.dispatch({ type: "capture", input: "voice" });
+  };
+  const dockTo = (value: Edge) => {
+    if (window.jarvisWindow) window.jarvisWindow.dockTo?.(value);
+    else {
+      setEdge(value);
+      setRatio(0.5);
+    }
+  };
+  const today = localDate();
+  const dueToday = library.tasks.items.filter((task) => !task.done && task.due === today).length;
   const reply = replyLayout(
     viewport,
     anchor,
@@ -497,7 +516,7 @@ export function App() {
     chat.state.dismissed !== chat.state.request;
   const replyRows = canPreview ? visibleReplyRows(chat.state, native ? widgetReplyIds : undefined) : [];
   const showReply = canPreview && (chat.busy || chat.state.phase === "stopped" || replyRows.length > 0);
-  const dragStart = (event: React.PointerEvent<HTMLButtonElement>) => {
+  const dragStart = (event: React.PointerEvent<HTMLElement>) => {
     if (event.button !== 0) return;
     orbPressOpen.current = stateRef.current.mode !== "open";
     drag.current = { x: event.clientX, y: event.clientY, moved: false };
@@ -505,7 +524,7 @@ export function App() {
     event.currentTarget.setPointerCapture(event.pointerId);
     window.jarvisWindow?.beginDrag();
   };
-  const dragMove = (event: React.PointerEvent<HTMLButtonElement>) => {
+  const dragMove = (event: React.PointerEvent<HTMLElement>) => {
     const current = drag.current;
     if (!current) return;
     if (
@@ -525,13 +544,19 @@ export function App() {
       setRatio(dock.ratio);
     }
   };
-  const dragEnd = (event: React.PointerEvent<HTMLButtonElement>) => {
+  const dragEnd = (event: React.PointerEvent<HTMLElement>) => {
     suppressClick.current = drag.current?.moved ?? false;
     drag.current = null;
     setDragging(false);
     window.jarvisWindow?.endDrag();
     if (event.currentTarget.hasPointerCapture(event.pointerId))
       event.currentTarget.releasePointerCapture(event.pointerId);
+  };
+  // The empty part of the open widget's top bar moves the widget as the orb does. It has no click of its own to guard.
+  const barDragEnd = (event: React.PointerEvent<HTMLElement>) => {
+    dragEnd(event);
+    suppressClick.current = false;
+    orbPressOpen.current = null;
   };
   const resizeWidget = (size: WidgetSize, active: boolean) => {
     if (!native && active && !resizing && !verticalDock)
@@ -564,44 +589,7 @@ export function App() {
     };
   };
   const animate = reduced || resizing ? { duration: 0 } : spring;
-  const optionMotion = (index: number) => {
-    // Overlap the tails so the controls still arrive in sequence.
-    const order = [2, 0, 1, 3][index];
-    const delay =
-      reduced || mode === "rest"
-        ? 0
-        : (verticalDock ? 0.115 : 0.045) + order * 0.055;
-    return {
-      initial: false as const,
-      whileFocus: {
-        opacity: 1,
-        x: 0,
-        scale: 1,
-        transition: { duration: 0, delay: 0 },
-      },
-      animate: {
-        opacity: mode === "rest" ? 0 : 1,
-        x: mode === "rest" ? (index < 2 ? 16 : -16) : 0,
-        scale: mode === "rest" ? 0.86 : 1,
-      },
-      transition: reduced
-        ? { duration: 0 }
-        : {
-            default: {
-              type: "spring" as const,
-              stiffness: 650,
-              damping: 31,
-              mass: 0.65,
-              delay,
-            },
-            opacity: {
-              duration: mode === "rest" ? 0.09 : 0.11,
-              ease: "easeOut" as const,
-              delay,
-            },
-          },
-    };
-  };
+  const FoldIcon = foldIcons[actualEdge];
   const section = state.section as Section;
   const [desktopPage, setDesktopPage] = useState<DesktopPage | null>(null);
   function openDestination(id: Destination) {
@@ -687,9 +675,10 @@ export function App() {
           }}
         />
       );
-    return <ChatView replyTarget={replyTarget} clearTarget={setReplyTarget} account={account} openResult={workspace.openView}
+    return <ChatView replyTarget={replyTarget} clearTarget={setReplyTarget} jump={setReplyTarget} account={account} openResult={workspace.openView}
       openReminder={id=>attention.setTarget("reminder:"+id)}
       onNote={(path,directory)=>{library.setFolder(directory);void library.notes.open(path);select("notes");}}
+      onExpand={full?undefined:()=>void changeWindowMode(true)}
       chat={chat} reduced={reduced} backgroundMotion={appearance.profile?.effective["background-motion"] !== false} full={full} />;
   }
   return (
@@ -727,15 +716,17 @@ export function App() {
             )}
             <motion.div
               ref={widget}
-              className={"widget " + (dragging ? "is-dragging" : "")}
+              className={"widget jv jv-wg" + (dragging ? " is-dragging" : "")}
               data-mode={mode}
               data-display-mode={state.displayMode}
               data-edge={actualEdge}
               data-side={side}
               data-vertical={verticalDock}
-              data-compact={rowWidth < (panelOpen ? 462 : 380)}
+              data-compact={rowWidth < (panelOpen ? 400 : 340)}
               data-panel-open={panelOpen}
               data-resizing={resizing}
+              data-more={state.more && mode !== "rest"}
+              data-warm={chat.busy || attention.pending.length > 0}
               initial={false}
               animate={{
                 height: layout.height,
@@ -747,22 +738,11 @@ export function App() {
                 top: 0,
                 width: surfaceWidth,
                 height: surfaceHeight,
-                x: surfaceX,
                 y: translatedY,
               }}
               onPointerEnter={() => window.jarvisWindow?.setInteractive(true)}
               onFocusCapture={() => window.jarvisWindow?.setInteractive(true)}
             >
-              <DockAttachment
-                edge={actualEdge}
-                width={surfaceWidth}
-                height={surfaceHeight}
-                reach={edgeReach}
-                active={mode === "open" || state.displayMode === "mini"}
-                detached={mode !== "rest"}
-                reduced={reduced}
-                borderTrigger={`${mode}:${state.section}:${chat.state.voice ? "voice" : "typing"}`}
-              />
               {mode === "open" && (
                 <WidgetResizeHandles
                   edge={actualEdge}
@@ -774,9 +754,9 @@ export function App() {
                 ref={orb}
                 type="button"
                 className="orb-button"
-                data-attention={attention.pending.length>0}
                 data-interactive
                 aria-label={mode === "open" ? "Close Jarvis" : "Open Chat"}
+                aria-description={attention.pending.length > 0 ? attention.pending.length + (attention.pending.length === 1 ? " request needs you" : " requests need you") : undefined}
                 aria-expanded={panelOpen}
                 onKeyDown={(event) => {
                   if (
@@ -820,142 +800,101 @@ export function App() {
                   if (!open && event.detail > 0) orb.current?.blur();
                 }}
               >
-                <JarvisOrb
-                  awake={mode !== "rest" || chat.busy}
-                  reduced={reduced || (appearance.profile?.effective["background-motion"] === false && chat.orbState === "idle")}
+                <WidgetMark
+                  still={reduced || (appearance.profile?.effective["background-motion"] === false && chat.orbState === "idle")}
                   activity={chat.orbState}
                 />
+                {attention.pending.length > 0 && mode !== "open" && <span className="jv-wg__n" aria-hidden="true">{attention.pending.length}</span>}
               </motion.button>
-              <motion.div
-                className="glass-surface"
-                initial={false}
-                animate={{
-                  borderBottomLeftRadius: mode === "open" ? 24 : 32,
-                  borderBottomRightRadius: mode === "open" ? 24 : 32,
-                }}
-                transition={animate}
-              >
-                <motion.div
-                  className="header-hit"
-                  data-interactive
-                  style={{ height: 64, top: rowTop }}
-                />
+              <div className="jv-wg__surface">
                 <motion.div
                   ref={nav}
-                  className="option-row"
+                  className={panelOpen ? "jv-wg__head" : "jv-wbar"}
                   data-interactive
                   role="toolbar"
                   aria-label="Widget controls"
                   aria-hidden={mode === "rest"}
                   inert={mode === "rest"}
-                  style={{
-                    width: optionWidth,
-                    top: optionsTop,
-                    left: 8,
-                  }}
-                  animate={{
-                    opacity: mode === "rest" ? 0 : 1,
-                  }}
-                  transition={{
-                    duration: reduced ? 0 : 0.1,
-                    ease: "easeOut",
-                  }}
+                  style={{ top: barTop }}
                   onKeyDown={(event) => {
-                    const items = Array.from(
-                      nav.current?.querySelectorAll<HTMLButtonElement>(
-                        "button",
-                      ) ?? [],
-                    );
-                    const index = items.indexOf(
-                      document.activeElement as HTMLButtonElement,
-                    );
-                    if (
-                      ["ArrowLeft", "ArrowRight", "Home", "End"].includes(
-                        event.key,
-                      )
-                    ) {
-                      event.preventDefault();
-                      const next =
-                        event.key === "Home"
-                          ? 0
-                          : event.key === "End"
-                            ? items.length - 1
-                            : (index +
-                                (event.key === "ArrowRight" ? 1 : -1) +
-                                items.length) %
-                              items.length;
-                      items[next]?.focus();
-                    }
+                    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                    const items = Array.from(nav.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+                    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+                    // The arrow keys belong to the ask field while the caret is in it.
+                    if (index < 0) return;
+                    event.preventDefault();
+                    const next =
+                      event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? items.length - 1
+                          : (index + (event.key === "ArrowRight" ? 1 : -1) + items.length) % items.length;
+                    items[next]?.focus();
                   }}
                 >
-                  {panelOpen && (
-                    <IconButton
-                      className="header-minimize"
-                      label="Return to orb or mini bar"
-                      onClick={minimizeChat}
-                    >
-                      <Minus size={18} />
-                    </IconButton>
+                  <span className="jv-wg__orbroom" aria-hidden="true" />
+                  {panelOpen ? <>
+                    <div className="jv-wg__tabs" role="tablist" aria-label="Jarvis views">
+                      {sections.map(({ id, label, Icon }) => (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          id={"tab-" + id}
+                          aria-label={label}
+                          title={id === "tasks" && dueToday ? dueToday + " due today" : label}
+                          aria-controls={"panel-" + id}
+                          aria-selected={state.section === id}
+                          className="jv-wg__tab"
+                          onClick={() => select(id)}
+                        >
+                          <Icon size={16} aria-hidden="true" />
+                          <span className="jv-wg__tabname">{label}</span>
+                          {id === "tasks" && dueToday > 0 && <em>{dueToday}</em>}
+                        </button>
+                      ))}
+                    </div>
+                    <span
+                      className="jv-wg__grab"
+                      onPointerDown={dragStart}
+                      onPointerMove={dragMove}
+                      onPointerUp={barDragEnd}
+                      onPointerCancel={barDragEnd}
+                    />
+                  </> : native && !appearance.account ? (
+                    <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost jv-grow" onClick={openChat}>Sign in to ask Jarvis</button>
+                  ) : (
+                    <ChatComposer bar chat={chat} reduced={reduced} full={false} composer={barField} onVoice={voiceFromBar} />
                   )}
-                  <div
-                    className="nav-tabs"
-                    role="tablist"
-                    aria-label="Jarvis views"
-                  >
-                    {sections.map(({ id, label }, index) => (
-                      <MotionButton
-                        variant="quiet"
-                        {...optionMotion(index)}
-                        key={id}
-                        type="button"
-                        role="tab"
-                        id={"tab-" + id}
-                        aria-label={label}
-                        title={rowWidth < 380 ? label : undefined}
-                        aria-controls={"panel-" + id}
-                        aria-selected={mode === "open" && state.section === id}
-                        className={
-                          "nav-action " +
-                          (mode === "open" && state.section === id
-                            ? "is-selected"
-                            : "")
-                        }
-                        onClick={() => select(id)}
-                      >
-                        <WidgetActionIcon action={id} />
-                        <span className="nav-label">{label}</span>
-                      </MotionButton>
-                    ))}
-                  </div>
-                  <MotionButton
-                    variant="quiet"
-                    {...optionMotion(3)}
+                  {!panelOpen && <>
+                    <u aria-hidden="true" />
+                    <button type="button" className="jv-icon-btn" aria-label="Notes" title="Notes" onClick={() => select("notes")}><NoteBlank size={17} aria-hidden="true" /></button>
+                    <button type="button" className={"jv-icon-btn" + (dueToday ? " is-n" : "")} aria-label="Tasks" title={dueToday ? "Tasks · " + dueToday + " due today" : "Tasks"} onClick={() => select("tasks")}><CheckCircle size={17} aria-hidden="true" /></button>
+                  </>}
+                  <button
                     type="button"
-                    className={
-                      "nav-action more-action " +
-                      (state.more ? "is-selected" : "")
-                    }
+                    className={"jv-icon-btn jv-wg__more" + (state.more ? " is-on" : "")}
                     aria-label="More options"
+                    title="More"
                     aria-expanded={state.more}
                     aria-haspopup="menu"
                     onClick={() => dispatch({ type: "more" })}
                   >
-                    <WidgetActionIcon action="more" />
-                  </MotionButton>
-                  {panelOpen && (
-                    <IconButton
-                      className="header-expand"
-                      label="Expand to full app"
-                      onClick={() => void changeWindowMode(true)}
-                    >
-                      <ArrowsOutSimple size={18} />
-                    </IconButton>
-                  )}
+                    <DotsThree size={18} weight="bold" aria-hidden="true" />
+                  </button>
+                  {panelOpen && <>
+                    <button type="button" className="jv-icon-btn" aria-label="Expand to full app" title="Open in Jarvis" onClick={() => void changeWindowMode(true)}>
+                      <ArrowSquareOut size={16} aria-hidden="true" />
+                    </button>
+                    <button type="button" className="jv-icon-btn" aria-label="Return to orb or mini bar" title="Fold to the edge" onClick={minimizeChat}>
+                      <FoldIcon size={16} aria-hidden="true" />
+                    </button>
+                  </>}
                 </motion.div>
                 <motion.div
-                  className="body-clip"
+                  className="jv-wg__body"
                   data-interactive
-                  style={{ top: bodyTop, height: bodyHeight, bottom: "auto" }}
+                  style={{ top: actualEdge === "bottom" ? 0 : BAR, height: bodyHeight }}
                   aria-hidden={mode !== "open"}
                   inert={mode !== "open"}
                 >
@@ -967,8 +906,8 @@ export function App() {
                         role="tabpanel"
                         aria-labelledby={"tab-" + state.section}
                         tabIndex={0}
-                        className="panel-shell chat-shell"
-                        style={{width:layout.width,height:Math.max(0,layout.height-64),
+                        className="panel-shell jv-wg__panel"
+                        style={{width:layout.width,height:Math.max(0,layout.height-BAR),
                           left:"50%",marginLeft:-layout.width/2,
                           top:actualEdge==="bottom"?"auto":0,
                           bottom:actualEdge==="bottom"?0:"auto"}}
@@ -999,14 +938,14 @@ export function App() {
                     </AnimatePresence>
                   </ActivityBoundary>
                 </motion.div>
-              </motion.div>
+              </div>
               <AnimatePresence>
                 {state.more && mode !== "rest" && (
                   <motion.div
                     ref={settingsMenu}
-                    className="more-menu"
+                    className="jv-float jv-menu jv-wmenu"
                     role="menu"
-                    aria-label="Widget mode"
+                    aria-label="Widget options"
                     data-interactive
                     initial={{
                       opacity: 0,
@@ -1018,58 +957,63 @@ export function App() {
                     transition={{ duration: reduced ? 0 : 0.16 }}
                     style={{ left: menuX, top: menuTop, width: menuWidth }}
                     onKeyDown={(event) => {
-                      if (
-                        !["ArrowDown", "ArrowUp", "Home", "End"].includes(
-                          event.key,
-                        )
-                      )
-                        return;
+                      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
                       event.preventDefault();
-                      const items = Array.from(
-                        settingsMenu.current?.querySelectorAll<HTMLButtonElement>(
-                          '[role="menuitemradio"]',
-                        ) ?? [],
-                      );
-                      const current = items.indexOf(
-                        document.activeElement as HTMLButtonElement,
-                      );
+                      const items = Array.from(settingsMenu.current?.querySelectorAll<HTMLButtonElement>("button") ?? []);
+                      const current = items.indexOf(document.activeElement as HTMLButtonElement);
                       const next =
                         event.key === "Home"
                           ? 0
                           : event.key === "End"
                             ? items.length - 1
-                            : (current +
-                                (event.key === "ArrowDown" ? 1 : -1) +
-                                items.length) %
-                              items.length;
+                            : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
                       items[next]?.focus();
                     }}
                   >
-                    <p className="menu-title">Widget mode</p>
+                    <div className="jv-menu-head">When folded</div>
                     {displayModes.map(({ id, label, Icon }) => (
-                      <Button
-                        variant="quiet"
+                      <button
+                        type="button"
+                        className="jv-menu-row"
                         role="menuitemradio"
                         aria-checked={state.displayMode === id}
                         onClick={() => setDisplayMode(id)}
                         key={id}
                       >
-                        <Icon size={20} />
-                        <span>{label}</span>
-                        {state.displayMode === id && (
-                          <Check
-                            className="mode-check"
-                            size={17}
-                            aria-hidden="true"
-                          />
-                        )}
-                      </Button>
+                        <Icon size={16} aria-hidden="true" />
+                        <span className="jv-grow">{label}</span>
+                        {state.displayMode === id && <Check size={14} weight="bold" aria-hidden="true" />}
+                      </button>
                     ))}
                     {modeSaveError && (
-                      <p className="mode-save-error" role="status">
+                      <p className="jv-wmenu__note" role="status">
                         Mode applies until the app closes.
                       </p>
                     )}
+                    <hr />
+                    <div className="jv-menu-head" id="widget-dock-to">Dock to</div>
+                    <div className="jv-wdock" role="group" aria-labelledby="widget-dock-to">
+                      {dockOrder.map((value) => (
+                        <button
+                          type="button"
+                          key={value}
+                          data-to={value}
+                          aria-label={"Dock to the " + value + " edge"}
+                          title={value[0].toUpperCase() + value.slice(1)}
+                          aria-pressed={actualEdge === value}
+                          onClick={() => dockTo(value)}
+                        >
+                          <i />
+                        </button>
+                      ))}
+                    </div>
+                    <hr />
+                    <button type="button" className="jv-menu-row" role="menuitem" onClick={() => { dispatch({ type: "more" }); void changeWindowMode(true); }}>
+                      <ArrowSquareOut size={16} aria-hidden="true" />Open in Jarvis
+                    </button>
+                    <button type="button" className="jv-menu-row" role="menuitem" onClick={() => { dispatch({ type: "more" }); openDestination("settings"); }}>
+                      <GearSix size={16} aria-hidden="true" />Settings
+                    </button>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -1082,6 +1026,7 @@ export function App() {
                   chat={chat}
                   reduced={reduced}
                   layout={reply}
+                  bar={mode === "hover"}
                   onOpen={id=>{setReplyTarget(id??null);openChat();}}
                 />
               )}

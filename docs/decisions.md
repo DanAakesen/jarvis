@@ -17,6 +17,30 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-08 · The Jarvis logo is the orb, arriving
+
+The logo is the orb at rest with a reflection beneath and a wake of particles fading to the top left; Dan left the pick among four versions to the design session. The Windows app uses it for every still image: the window, taskbar and notification icon is the orb on its own dark tile, the tray shows the transparent mark in the ink that reads on the current Windows theme, and the title bar and sign-in screen show the drawing made for their size. Each size has its own drawing and is never scaled, recoloured or ringed, so the Appearance orb presets no longer tint the title bar. The live orb stays the animated one, without trail or reflection. The files and rules are in [the app's public folder](../apps/windows/public/README.md).
+
+### 2026-12-08 · Windows draws the design system's orb
+
+The Windows widget and voice stage now draw the particle orb of the Jarvis design system in place of the shared lattice orb, in the theme's colours. A small orb carries fewer, larger particles in its own spread, because a scaled-down full orb turns into stripes. The copies of the web orb modules, their sync check and the neural lines behind the Windows voice view are gone. The web and iPhone apps keep the lattice orb for now.
+
+### 2026-12-08 · The Windows widget is rebuilt on the Jarvis design system
+
+The always-on-top widget was replaced in place by the one in the Jarvis design system: a resting mark, a Mini bar that asks without opening the widget, and an open widget with Chat, Notes and Tasks under one top bar. Notes and tasks are edited inside the widget, so the separate edit views are gone. The glass row, its attachment to the screen edge, the border trace and the animated option icons are gone. The mark is drawn by one component (`WidgetMark`), which still shows the orb, so a logo can replace it later in one place. The window geometry, docking, resizing and saved placement are unchanged; the More menu gained a **Dock to** choice. Parts of the drawing the app has no function for are left out, not faked; the [parity table](../apps/windows/desktop-parity.md) lists them.
+
+### 2026-12-08 · Every Windows desktop page is rebuilt on the Jarvis design system
+
+Notes, Tasks, Calendar, Factory, Health, Usage, Service status, Settings and Appearance were replaced in place by the pages of the Jarvis design system, so the whole desktop window now uses one set of tokens and components. Each page draws its own header inside a shared page frame; the shell draws none. Every function a page had stays. A part of a drawing that the app has no data or function for is left out, not faked: the Azure bill and GitHub usage on Usage, calendars, invitations and reminders in Calendar, local agents in Factory, hourly and sleep-stage detail in Health, and the new settings the handoff proposes. Active marks are filled, never an underline or a coloured edge. Two existing choices conflict with the banned colours and are left for the owner to decide: the Violet orb preset and the cyan secondary default. Calendar now sends the place and a simple repeat rule on save.
+
+### 2026-12-08 · Windows Chat and Search are rebuilt on the Jarvis design system
+
+The desktop Chat and Search pages were replaced in place by the ones in the Jarvis design system. Chat is a centred thread with day and session dividers, a Tool activity line per reply and the floating composer of Home; the small orb beside the typing view is gone, and conversation search moved from the Search page to the Chat header. Search shows the vault as one graph of notes and open tasks grouped by top folder; a query lights the matches and moves the view, with results at the left and a preview at the right. Positions are computed once per vault snapshot (a spiral per folder and a short relaxation), not by a running force simulation, so the picture is stable and the same on every visit. Parts of the drawings without real data are left out: the model and token line, Save as note, the "edited this week" ring, and tasks that belong to no note.
+
+### 2026-12-08 · Windows desktop shell follows the Jarvis design system
+
+The Windows title bar, navigation and quick actions were replaced in place by the window frame of the Jarvis design system: an icon-only rail, a slim page header and a command palette on Ctrl+K. The rail marks the current page with the selected fill only; the 2px side mark in the drawing is left out, because a coloured border on one side is banned. The wide sidebar with labels and the narrow-window drawer are gone; the rail fits every window width. Pages that are not rebuilt yet keep their own styles inside the new frame. Ctrl+K no longer jumps to the Search page; Search stays in the rail and in the palette.
+
 ### 2026-12-08 · Windows Home is rebuilt on the Jarvis design system
 
 The Windows Home page was replaced in place by the Home of the Jarvis design system: six widgets the user can rename, move, resize, remove and add, and a floating composer. The design tokens and components live in `apps/windows/src/design`, scoped to the `.jv` class, so the other Windows pages keep their current look until each is rebuilt. Widgets show only data the app already reads; a figure the app cannot read is left out, not invented. The layout is stored per PC for now; syncing it between devices is undecided. Quick capture (new task, log workout, log lift) and the inline event editor left Home; they remain in Tasks, Health and Calendar.

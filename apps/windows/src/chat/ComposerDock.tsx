@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ComponentType, type ReactNode, type R
 import { Microphone, PaperPlaneTilt, Plus, Stop, StopCircle, Waveform, X } from "@phosphor-icons/react";
 
 type Props = {
+  id: string;
   field: RefObject<HTMLTextAreaElement | null>; bind: (element: HTMLTextAreaElement | null) => void;
   text: string; busy: boolean; live: boolean; dictating: boolean; slot: "stop" | "send" | "voice"; sendLabel: string;
   more: boolean; setMore: (open: boolean) => void; plus: RefObject<HTMLButtonElement | null>; menu: RefObject<HTMLDivElement | null>;
@@ -46,8 +47,8 @@ export function ComposerDock(p: Props) {
     <div className="jv-dock__row">
       <button ref={p.plus} type="button" className="jv-icon-btn jv-dock__plus" aria-label="Add to conversation" aria-haspopup="menu" aria-expanded={p.more}
         disabled={p.busy || p.dictating} onClick={() => p.setMore(!p.more)}><Plus size={18} aria-hidden="true" /></button>
-      <label className="jv-sr" htmlFor="home-message">Ask Jarvis</label>
-      <textarea id="home-message" ref={p.bind} rows={1} value={p.text} maxLength={p.live ? 20000 : 4000} readOnly={p.dictating}
+      <label className="jv-sr" htmlFor={p.id}>Ask Jarvis</label>
+      <textarea id={p.id} ref={p.bind} rows={1} value={p.text} maxLength={p.live ? 20000 : 4000} readOnly={p.dictating}
         placeholder={p.dictating ? "Listening…" : p.busy && p.live ? "Steer this reply" : "Ask Jarvis"}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); p.paste(files); } }}
         onChange={event => p.draft(event.target.value)}

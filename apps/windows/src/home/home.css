@@ -2,15 +2,12 @@
 .full-chat-main[data-home=true] { padding: 0; }
 .full-chat-main[data-home=true] .desktop-page-content { height: 100%; }
 
-.jv-home-page { position: relative; isolation: isolate; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-4) var(--space-5); overflow: hidden; background: var(--page); container-type: inline-size; }
-/* The slow dot grid behind the page. Background motion in Appearance turns it off. */
-.jv-home-page::before { content: ""; position: absolute; inset: -24px; z-index: 0; pointer-events: none; opacity: calc(.11 * var(--jv-bgmotion)); background: radial-gradient(circle, var(--ink) .8px, transparent 1.3px) 0 0 / 24px 24px; animation: jv-drift calc(60s / max(var(--jv-motion), .01)) linear infinite; }
-@keyframes jv-drift { to { transform: translate(24px, 24px); } }
+.jv-home-page { position: relative; isolation: isolate; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-4) var(--space-5); overflow: hidden; container-type: inline-size; }
 .jv-home-page > .jv-pagehead, .jv-home-page > .jv-home, .jv-home-page > p { position: relative; z-index: 1; }
 
-.jv-pagehead { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-height: 32px; }
-.jv-pagehead h1 { margin: 0; font-size: 20px; line-height: 26px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
-.jv-pagehead .full-heading-actions { gap: var(--space-2); color: var(--ink-muted); font-size: 12px; }
+/* Room for the shell's actions (sync state, Activity), which lie over the right end of the header. */
+.jv-home-page > .jv-pagehead { padding-right: 44px; }
+.full-chat-main[data-home=true]:has(> .full-heading-actions .sync-state) .jv-home-page > .jv-pagehead { padding-right: 190px; }
 
 /* A real grid of 12 columns and fixed rows, so a saved layout looks the same every time and edit mode can draw the cells.
    Activity cannot scroll, so it takes more rows when its tiles wrap in a narrow window (see the container rules below). */
@@ -38,15 +35,7 @@
 .jv-note-line { padding: var(--space-3) var(--jv-pad); color: var(--ink-faint); font-size: 12px; }
 @container (max-width: 1340px) { .jv-hint { display: none; } }
 
-.jv-menu--placed { position: absolute; z-index: 20; }
-.jv-menu-row:disabled { opacity: .45; cursor: not-allowed; }
-.jv-dot { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--positive); vertical-align: 1px; }
-.jv-link { padding: 0; border: 0; background: none; color: inherit; text-align: left; } .jv-link:hover { color: var(--accent-ink); }
 .jv-panel__foot .jv-link { color: var(--ink-muted); }
-.jv-select { height: var(--size-control-sm); max-width: 220px; padding: 0 var(--space-2); border: 1px solid var(--line); border-radius: var(--jv-r-control); background: var(--fill-field); font-size: 12px; }
-.jv-loading { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--jv-pad); }
-.jv-empty { flex: 1; justify-content: center; padding: var(--space-5); font-size: 13px; } .jv-empty strong { color: var(--ink); font-weight: 600; }
-.jv-empty > svg.is-critical { color: var(--critical); }
 .jv-home > .jv-empty { min-height: 280px; }
 
 /* Activity */
@@ -70,40 +59,22 @@ button.jv-note { width: 100%; border-width: 0 0 1px; border-style: solid; border
 .jv-table--bleed { margin: 0 calc(var(--jv-pad) * -1); width: calc(100% + var(--jv-pad) * 2); }
 .jv-wrap-text { white-space: normal; }
 
-/* The composer dock */
-.jv-dock__row { align-items: flex-end; }
-.jv-dock__row textarea { flex: 1; min-width: 0; min-height: 36px; max-height: 132px; padding: 8px var(--space-1); border: 0; outline: 0; resize: none; background: transparent; font-size: 15px; line-height: 20px; color: var(--ink); scrollbar-width: thin; }
-/* The dock's own edge and light show focus, so the field draws no ring of its own. */
-.jv-dock__row textarea:focus-visible { outline: 0; }
-.jv-dock__row textarea::placeholder { color: var(--ink-faint); }
-.jv-dock__row .jv-icon-btn { width: 36px; height: 36px; border-radius: calc(var(--jv-r-surface) - 6px); }
-.jv-dock__row .jv-icon-btn:disabled { opacity: .4; cursor: not-allowed; }
-.jv-dock__plus svg { transition: transform var(--jv-fast); } .jv-dock.is-open .jv-dock__plus svg { transform: rotate(45deg); }
-.jv-dock__menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 6; border: 1px solid var(--line); }
-.jv-dock__extras { display: flex; flex-direction: column; gap: 4px; padding: 0 var(--space-1); font-size: 12px; color: var(--ink-muted); }
-.jv-dock__extras:empty { display: none; }
 
 /* Narrow windows: widgets take half the grid, then all of it. */
 @container (max-width: 1080px) {
-  .jv-widget { grid-column: span max(var(--w, 4), 6); }
-  .jv-widget--auto { grid-row: span max(var(--rows), 4); }
-  .jv-kpis { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .jv-kpis > :nth-child(4n + 1) { border-left: 0; } .jv-kpis > :nth-child(n + 5) { border-top: 1px solid var(--line); }
+  .jv-home .jv-widget { grid-column: span max(var(--w, 4), 6); }
+  .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 4); }
+  .jv-home .jv-kpis { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .jv-home .jv-kpis > :nth-child(4n + 1) { border-left: 0; } .jv-home .jv-kpis > :nth-child(n + 5) { border-top: 1px solid var(--line); }
   .jv-hint { display: none; }
 }
 @container (max-width: 700px) {
-  .jv-widget { grid-column: 1 / -1; }
-  .jv-widget--auto { grid-row: span max(var(--rows), 7); }
-  .jv-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .jv-kpis > :nth-child(odd) { border-left: 0; } .jv-kpis > :nth-child(n + 3) { border-top: 1px solid var(--line); }
+  .jv-home .jv-widget { grid-column: 1 / -1; }
+  .jv-home .jv-widget--auto { grid-row: span max(var(--rows), 7); }
+  .jv-home .jv-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jv-home .jv-kpis > :nth-child(odd) { border-left: 0; } .jv-home .jv-kpis > :nth-child(n + 3) { border-top: 1px solid var(--line); }
 }
 
-html[data-motion=reduced] .jv-home-page::before, html[data-motion=reduced] .jv-dock, html[data-motion=reduced] .jv-wait, html[data-motion=reduced] .jv-skel, html[data-motion=reduced] .jv-status--live svg { animation: none; }
-html[data-motion=reduced] .jv-widgets, html[data-motion=reduced] .jv-dock.is-focus { transition: none; }
-@media (prefers-reduced-motion: reduce) { .jv-home-page::before, .jv-dock, .jv-wait, .jv-skel, .jv-status--live svg { animation: none; } .jv-widgets { transition: none; } }
-html[data-motion=reduced] .jv-wait { color: var(--ink-muted); background: none; }
-html[data-transparency=solid] .jv-float, html[data-transparency=solid] .jv-table th { background: var(--surface-raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
-html[data-transparency=solid] .jv-table th { background: var(--surface-sunken); }
 
 /* Camera capture takes the dock's place while it is open. */
-.jv-home-page > .composer-camera { position: absolute; left: 50%; bottom: 16px; z-index: 6; transform: translateX(-50%); max-height: 70%; margin: 0; }
+.jv-home-page > .composer-camera, .jv-chat > .composer-camera { position: absolute; left: 50%; bottom: 16px; z-index: 6; transform: translateX(-50%); max-height: 70%; margin: 0; }

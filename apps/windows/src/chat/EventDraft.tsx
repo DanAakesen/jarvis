@@ -4,7 +4,12 @@ import {online,useOnline} from "../ui/connectivity";
 import {useExitGuard} from "../ui/useExitGuard";
 import type {CalendarEntry} from "./calendar-data";
 
-type Draft = CalendarEntry & {fresh:boolean; original?:CalendarEntry};
+export type Draft = CalendarEntry & {fresh:boolean; original?:CalendarEntry};
+/** What a save sends: the times and title, the place only when it changed, and a repeat rule only when one is set. */
+export function eventPayload(draft:Draft) {
+  const location=(draft.location??"").trim(), before=draft.fresh?"":draft.original?.location??"";
+  return {...eventFields(draft),...(location!==before?{location}:{}),...(draft.recurrence?.length?{recurrence:draft.recurrence}:{})};
+}
 type Pending = {draft:Draft; review?:string};
 type Local = {draft:Draft|null; initial:Draft|null; pending:Pending[]; queued?:boolean};
 
@@ -92,7 +97,7 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
         change({draft,review:"Sync was interrupted. Check the event before retrying."});
         await store.persist();
         if(!active||!online()){change(next);return;}
-        await api!.workspace(draft.fresh?"createEvent":"saveEvent",{...eventFields(draft),id:draft.id,...(draft.fresh?{}:{etag:draft.etag})});
+        await api!.workspace(draft.fresh?"createEvent":"saveEvent",{...eventPayload(draft),id:draft.id,...(draft.fresh?{}:{etag:draft.etag})});
         retryDelay=30000;change();
       }catch(e){
         const message=e instanceof Error?e.message:"The event needs review.";
@@ -112,7 +117,7 @@ export function EventDraft({owner,children}:{owner:string|null;children:ReactNod
   },[connected,owner,store]);
   useExitGuard(()=>{
     const {busy,draft,initial}=store.snapshot();
-    return busy||!!draft&&JSON.stringify(draft)!==JSON.stringify(initial);
+    return busy?"A calendar change that is still being saved":!!draft&&JSON.stringify(draft)!==JSON.stringify(initial)&&"A calendar event you are editing";
   });
   return <Context.Provider value={store}>{children}</Context.Provider>;
 }

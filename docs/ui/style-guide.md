@@ -80,9 +80,9 @@ Use the JarvisCore stack and padding components for shared spacing on iPhone, Wa
   `--glass-hover` 9% and `--glass-pressed` 14% of `--text`, `--glass-rim-light` `rgb(255 255 255 / 34%)` dark.
 - **Rule:** text sits on `--surface-translucent`, never on raw blur, so contrast stays stable over the moving background.
 - **Token (Windows):** glass is a `backdrop-filter: blur()` plus a fill; the blur scales with `--finish-frost` from
-  Appearance (`apps/windows/src/chat/desktop-navigation.css`, `composer-glass.css`). The app does not use Mica or
+  Appearance (`apps/windows/src/design/shell.css`, `composer-glass.css`). The app does not use Mica or
   Acrylic. The device preference "Reduce transparency" (`html[data-transparency="solid"]`) replaces the glass with
-  solid fills; the composer and navigation also follow `prefers-reduced-transparency`.
+  solid fills; the composer also follows `prefers-reduced-transparency`. The navigation rail is a solid surface.
 - Borders are structure only (`--rule`, `--control-rule`). Selection is a whole lit surface, never an edge.
 
 ## 4. Typography and spacing
@@ -199,10 +199,8 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
   62% in light, with lines at `intensity` 0.7 so text stays legible. Voice and the opening use intensity 1.
 - **Still pose (Token):** `stillTime = stillFlow = 2.6` (`jarvis-orb-motion.ts`). Reduce Motion and a Settings
   switch ("Background motion") both draw it. A Live Activity or widget draws the still orb for its state.
-- **Token (Windows):** only the Chat view draws the field (`ChatOrbStage`, `apps/windows/src/orb/NeuralField.tsx`); the
-  widget and the other pages do not. It runs the shared orb animator with `awake` 0.35 at rest and 0.65 while a turn is
-  thinking or using a tool, or while Voice is live. With Reduce Motion, or with Background motion off in Appearance,
-  it draws once and shows no signals.
+- **Token (Windows):** Windows draws no field. Its orb is the particle orb of the Jarvis design system
+  (`apps/windows/src/orb/`); with Reduce Motion, or with Background motion off in Appearance, it is a still picture.
 
 ### 5.4 The orb itself (web Canvas 2D, `jarvis-lattice-painter.ts`)
 
@@ -298,7 +296,8 @@ node positions, not a screenshot.
 | iOS tokens, glass fill, neural page colour | `apps/ios/Jarvis/JarvisDesignSystem.swift` |
 | Shared controls and `jarvisGlassSurface` | `apps/ios/Jarvis/JarvisControls.swift`, `JarvisPageHeader.swift` |
 | Orb colours, motion model, lattice | `apps/web/src/jarvis-orb-appearance.ts`, `jarvis-orb-motion.ts`, `jarvis-lattice.ts`, `jarvis-lattice-painter.ts` |
-| Neural background | `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/`, `apps/windows/src/orb/NeuralField.tsx` (Windows port), `DESIGN.md` |
+| Neural background | `apps/ios/Packages/JarvisCore/Sources/JarvisCore/Neural/`, `DESIGN.md` |
+| Windows orb | `apps/windows/src/orb/particle-orb.ts`, [README](../../apps/windows/src/orb/README.md) |
 | Opening layout | `apps/ios/Jarvis/JarvisOpeningView.swift` and `JarvisCore/Opening/JarvisOpening.swift` |
 | Current screen behaviour and composition | [DESIGN.md](../../DESIGN.md) |
 | Dated design decisions | [Decision log](../decisions.md) |
@@ -310,12 +309,9 @@ node positions, not a screenshot.
 - **iOS is the reference for behaviour:** states, the neural background, glass buttons, opening and recovery flows.
   The [plan](../../PLAN.md) tracks device acceptance.
 - **The web has the tokens.** `styles.css` is the one canonical value source and the web orb paints on Canvas 2D. The
-  Windows app reuses the web orb code, not the web stylesheet: four modules in `apps/windows/src/orb/shared/` are
-  byte-identical copies of `apps/web/src` files (`npm run check:orb` compares them), and `apps/windows/src/styles.css`
-  defines its own variables.
-- **The web has no neural background.** The Windows Chat view paints it on Canvas 2D in
-  `apps/windows/src/orb/NeuralField.tsx`. It ports the `JarvisNeuralNetwork` anchors, links and routes (14 anchors,
-  18 links, 14 routes, at most 9 signals in flight) and takes its timing from the shared orb animator.
+  Windows app shares neither: it draws the particle orb of the Jarvis design system (`apps/windows/src/orb/`), and
+  `apps/windows/src/styles.css` defines its own variables.
+- **The web and Windows have no neural background.**
 - Where the web and iOS disagree, the newer decision wins. The web's `.primary-button` uses the `--primary-action` fill
   (`apps/web/src/styles.css`); the newer Notes direction (15 Nov) says neutral smoked glass with amber text. Follow the
   newer one.

@@ -4,9 +4,10 @@ import { readEvents } from "./chat-transport.mjs";
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const validId=id=>typeof id==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(id);
 
-export function workspaceFeed(request,emit,runBrowser,sharedTab) {
+/** `pc` is the PC host (`pc-host.mjs`): with it, this connection also announces the app as the host for PC commands. */
+export function workspaceFeed(request,emit,runBrowser,sharedTab,pc) {
   let connection;
-  const invalidate=c=>{c.session=null;c.registered=false;c.pending.clear();for(const op of c.browserCalls.values())op.abort();c.browserCalls.clear();c.seenBrowser.clear();};
+  const invalidate=c=>{if(c.pc){c.pc=false;pc?.detach();}c.session=null;c.registered=false;c.pending.clear();for(const op of c.browserCalls.values())op.abort();c.browserCalls.clear();c.seenBrowser.clear();};
   function stop(lease){
     if(!connection||lease!==undefined&&connection.lease!==lease)return;
     const c=connection;connection=undefined;clearTimeout(c.timer);c.abort.abort();invalidate(c);
@@ -38,17 +39,25 @@ export function workspaceFeed(request,emit,runBrowser,sharedTab) {
   async function listen(c){
     let ready=false;
     try{
-      const response=await request("GET","/now/events",undefined,{Accept:"text/event-stream","x-jarvis-windows-client":c.lease,...(runBrowser?{"x-jarvis-panel-browser":"1"}:{})},[],true,c.abort.signal);
+      const response=await request("GET","/now/events",undefined,{Accept:"text/event-stream","x-jarvis-windows-client":c.lease,...(runBrowser?{"x-jarvis-panel-browser":"1"}:{}),...(pc?{"x-jarvis-pc-host":"1"}:{})},[],true,c.abort.signal);
       for await(const {name,data} of readEvents(response.body,320*1024)){
         if(connection!==c)break;
         if(name==="workspace-ready"){
           if(!uuid.test(data?.sessionId))throw Error("Invalid workspace connection.");
           invalidate(c);c.voiceTab=data.windowsVoiceTab===true;c.session=data.sessionId;c.aware=data.windowsTurnOrigin===true;c.host=typeof data.trustedBlobHost==="string"&&/^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/.test(data.trustedBlobHost)?data.trustedBlobHost:undefined;
+          // An older backend does not say pcHost: then the app sends nothing as a PC host.
+          if(pc&&data.pcHost===true){c.pc=true;pc.attach(c.session,(path,body)=>request("POST",path,body,{},[409],false,c.abort.signal));}
           c.backoff=1000;ready=true;emit({type:"ready",trustedBlobHost:c.host,windowsTurnOrigin:c.aware,windowsVoiceTab:c.voiceTab});
         }else if(name==="windows-map"&&c.session&&uuid.test(data?.lookupId)){
           emit({type:"map",id:data.lookupId});
         }else if(name==="windows-browser"&&c.session&&c.aware){
           void browserOperation(c,data).catch(()=>{});
+        }else if(name==="pc-command"&&c.pc){
+          pc.command(data);
+        }else if(name==="pc-cancel"&&c.pc){
+          pc.cancel(data?.id);
+        }else if(name==="pc-voice-state"&&c.pc){
+          pc.voiceState(data?.active===true);
         }else if(name==="windows-browser-cancel"){
           c.browserCalls.get(data?.id)?.abort();
         }else if(name==="workspace-command"&&c.session){
