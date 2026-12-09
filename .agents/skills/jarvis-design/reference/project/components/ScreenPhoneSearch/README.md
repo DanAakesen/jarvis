@@ -1,0 +1,21 @@
+# iPhone: Search
+
+One search across notes, tasks, events, chat and health. It is not a page and it is not in More. Dan, 2026-12-09: "I dont want a search page, we can have a search icon in the header or somthing as i will not use it very often. that search could open something like this. It should not navigate away from where im am."
+
+**Where it is:** the Search button at the end of the floating bar on every page that has the bar (Notes, Tasks, Calendar, Health, Factory and the rest reached from More). It opens the search over the page you are on.
+
+**The transition** (Dan, 2026-12-09: "when i press the search button in the bar. it expands in a nice transition in to that same bar so i write there"): the bar does not go away and nothing new slides in. In about 250 ms the tabs fade and slide out to the left, the magnifier travels to the left end, and the bar, keeping its height and round ends, becomes the field with the caret in it and Close at its right end. The keyboard comes up and the bar rides on top of it. The kind filter and the results then grow upward out of the bar. Close runs it backwards: the results fold into the bar, the keyboard goes down and the tabs come back. With Reduce Motion it is a plain cross-fade.
+
+**Home and Chat have no floating bar,** so there Search stays a magnifier in the header (Dan, 2026-12-09: "Keep the magnifier in the header"). It is the one accepted exception to the rule that nothing to press sits at the top. It opens the same overlay, with the field at the bottom; the field fades in above the navigation since there is no bar to grow from. The page stays where it was, dimmed, behind and around the search. **Nothing navigates:** Close, a tap on the dimmed page or a swipe down takes the search away and you are on the same page, at the same place in it. The navigation keeps showing the page you came from (Home here).
+
+**The field is at the bottom,** just above the keyboard, or above the navigation when the keyboard is down, with the kind filter right over it. Dan cannot comfortably reach the top of the phone, so everything he touches first is by the thumb. Results grow upward from the field: the best match is the lowest row, and the overlay is only as tall as what it holds. It stops under the page header and scrolls inside itself from there.
+
+- **Just opened:** the caret is in the field and the keyboard is up. Above the field: the kind filter and your recent searches with the number of results, the latest nearest the field (the cross removes one, Clear removes all).
+- **While typing:** results come in above the field, grouped by kind, each group with its count and a way to see the whole group ("All 3"). The chips carry the counts and narrow the search to one kind. The matched letters are marked. The row over the chips hands the words to Jarvis as a question; that answer comes in Chat, so it is the one row here, with "Open in", that leaves the page, and it says so.
+- **A result opened:** a tap opens the result where it is, in the overlay; the keyboard goes down. A note shows the lines that matched, the tasks in it (which can be ticked here), its links, and "Open in Notes", which closes the search and goes to the note. The arrow on the result closes it again. A task opens as in Tasks with "Open in Tasks", an event as in Calendar, a chat result with "Open in Chat", a health result with "Open in Health".
+
+The desktop Search is a graph of the whole vault that flies to the matches. On iPhone the graph stays in Notes (the Graph view); search here is the plain list. Chat results are in the list, as Dan decided they should not be in the graph.
+
+Guesses, not from Dan: the 250 ms and the order of the transition; the field and filter at the bottom and results growing upward (from his remark that he cannot reach the top of the phone); the reversed order, best match lowest; which pages count as top-level, and that pages opened with a back arrow have no magnifier; closing by a tap on the dimmed page or a swipe down; searching events, chat and health at all (the desktop searches the vault and conversation only); recent searches; opening a result in place; the "Ask Jarvis" row. Dropped from the earlier drawing to keep the overlay short: "Opened lately", the vault line, and the Dictate button (the keyboard has its own).
+
+All content is made up.
