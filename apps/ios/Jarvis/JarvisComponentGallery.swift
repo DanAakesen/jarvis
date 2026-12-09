@@ -572,9 +572,7 @@ struct JarvisDesignGallery: View {
             }
         }
         JarvisPanel(title: "Workouts", subtitle: "Last 8 weeks") {
-            JarvisBarChart(points: [3, 4, 2, nil, 5, 3, 4, 5].enumerated().map {
-                JarvisChartPoint(id: $0.offset, label: "W\($0.offset + 1)", value: $0.element.map { Double($0) })
-            }, goal: 4)
+            JarvisBarChart(points: Self.workoutWeeks, goal: 4)
         }
         JarvisPanel(title: "Weight", subtitle: "kg") {
             JarvisTimeSeries(points: sampleSeries(base: 82, drift: -0.08),
@@ -584,7 +582,7 @@ struct JarvisDesignGallery: View {
             JarvisBulletMeter(name: "Protein", value: 128, goal: 150, valueText: "128", goalText: "150 g")
             JarvisBulletMeter(name: "Water", value: 2.6, goal: 2.5, valueText: "2.6", goalText: "2.5 l",
                               color: design.palette.data2)
-            JarvisSplitBar(parts: [(52, design.palette.data1), (31, design.palette.data2), (17, design.palette.data3)])
+            JarvisSplitBar(parts: splitParts)
             JarvisLegend(items: [
                 JarvisLegendItem(id: "carbs", title: "Carbs", value: "52%", color: design.palette.data1),
                 JarvisLegendItem(id: "fat", title: "Fat", value: "31%", color: design.palette.data2),
@@ -592,18 +590,53 @@ struct JarvisDesignGallery: View {
             ])
         }
         JarvisPanel(title: "Sleep by hour") {
-            JarvisHeatmap(rows: (0..<4).map { row in (0..<12).map { column in
-                (row + column) % 7 == 3 ? nil : Double((row * 5 + column * 3) % 10) / 10
-            } }, rowLabels: ["Mon", "Tue", "Wed", "Thu"], columnLabels: ["22", "", "", "01", "", "", "04", "", "", "07", "", ""])
+            JarvisHeatmap(rows: Self.sleepGrid, rowLabels: ["Mon", "Tue", "Wed", "Thu"],
+                          columnLabels: ["22", "", "", "01", "", "", "04", "", "", "07", "", ""])
         }
+    }
+
+    private static let workoutWeeks: [JarvisChartPoint] = {
+        let counts: [Int?] = [3, 4, 2, nil, 5, 3, 4, 5]
+        var points: [JarvisChartPoint] = []
+        for (index, count) in counts.enumerated() {
+            let value: Double? = count.map { Double($0) }
+            points.append(JarvisChartPoint(id: index, label: "W\(index + 1)", value: value))
+        }
+        return points
+    }()
+
+    private static let sleepGrid: [[Double?]] = {
+        var rows: [[Double?]] = []
+        for row in 0..<4 {
+            var cells: [Double?] = []
+            for column in 0..<12 {
+                if (row + column) % 7 == 3 {
+                    cells.append(nil)
+                } else {
+                    let level = Double((row * 5 + column * 3) % 10)
+                    cells.append(level / 10)
+                }
+            }
+            rows.append(cells)
+        }
+        return rows
+    }()
+
+    private var splitParts: [(value: Double, color: Color)] {
+        let palette = design.palette
+        return [(value: 52, color: palette.data1), (value: 31, color: palette.data2), (value: 17, color: palette.data3)]
     }
 
     private func sampleSeries(base: Double, drift: Double) -> [JarvisChartPoint] {
         let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
-        return (0..<30).map { day in
-            JarvisChartPoint(id: day, date: start.addingTimeInterval(Double(day) * 86_400),
-                             value: day == 12 ? nil : base + drift * Double(day) + sin(Double(day) / 2) * 0.3)
+        var points: [JarvisChartPoint] = []
+        for day in 0..<30 {
+            let offset = Double(day)
+            let wave: Double = sin(offset / 2) * 0.3
+            let value: Double? = day == 12 ? nil : base + drift * offset + wave
+            points.append(JarvisChartPoint(id: day, date: start.addingTimeInterval(offset * 86_400), value: value))
         }
+        return points
     }
 
     // MARK: Messages

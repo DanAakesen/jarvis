@@ -94,10 +94,10 @@ struct JarvisBarChart: View {
                 if let value = point.value {
                     BarMark(x: .value("Period", point.label), y: .value("Value", value), width: .ratio(0.62))
                         .foregroundStyle(palette.data1.opacity(!highlightsLast || point.id == lastID ? 1 : 0.55))
-                        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 2, topTrailingRadius: 2))
+                        .cornerRadius(2)
                 } else {
                     BarMark(x: .value("Period", point.label), y: .value("Value", 0))
-                        .foregroundStyle(.clear)
+                        .foregroundStyle(Color.clear)
                 }
             }
             if let goal {
