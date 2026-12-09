@@ -33,6 +33,66 @@ final class JarvisOrbTests: XCTestCase {
         XCTAssertEqual(sceneA.heart.x, sceneB.heart.x)
     }
 
+    // MARK: Filament orb
+
+    /// Runs `seconds` of 60 fps frames and returns the last one.
+    private func run(_ animator: inout JarvisFilamentOrbAnimator, _ input: JarvisFilamentOrbInput,
+                     seconds: Double) -> JarvisFilamentOrbFrame {
+        var frame = animator.advance(by: 1.0 / 60, input)
+        for _ in 0..<Int(seconds * 60) { frame = animator.advance(by: 1.0 / 60, input) }
+        return frame
+    }
+
+    func testFilamentOrbBlendsBetweenStatesWithoutACut() {
+        var animator = JarvisFilamentOrbAnimator()
+        let listening = run(&animator, .init(state: .listening), seconds: 2)
+        XCTAssertEqual(listening.weights.listen, 1, accuracy: 0.01)
+        let speaking = JarvisFilamentOrbInput(state: .speaking)
+        let next = animator.advance(by: 1.0 / 60, speaking)
+        // One frame later both effects show: the change has started and nothing has cut.
+        XCTAssertGreaterThan(next.weights.speak, 0)
+        XCTAssertGreaterThan(next.weights.listen, 0.9)
+        XCTAssertGreaterThan(next.shape.order, listening.shape.order)
+        XCTAssertLessThan(next.shape.order, JarvisFilamentOrbShape.target(for: .speaking).order)
+        // About a third of a second carries it most of the way; the clock never jumps back.
+        let third = run(&animator, speaking, seconds: 1.0 / 3)
+        let progress = (third.shape.order - listening.shape.order)
+            / (JarvisFilamentOrbShape.target(for: .speaking).order - listening.shape.order)
+        XCTAssertGreaterThan(progress, 0.5)
+        XCTAssertLessThan(progress, 0.8)
+        XCTAssertGreaterThan(third.time, next.time)
+    }
+
+    func testFilamentOrbMotionScaleStretchesDurationsAndReduceMotionWins() {
+        func blendProgress(motionScale: Double) -> Double {
+            var animator = JarvisFilamentOrbAnimator()
+            _ = run(&animator, .init(state: .idle, motionScale: motionScale), seconds: 2)
+            let frame = run(&animator, .init(state: .thinking, motionScale: motionScale), seconds: 0.2)
+            return frame.weights.think
+        }
+        XCTAssertLessThan(blendProgress(motionScale: 2), blendProgress(motionScale: 1))
+        XCTAssertGreaterThan(blendProgress(motionScale: 0.5), blendProgress(motionScale: 1))
+
+        // Reduce Motion beats any motion setting, and motion 0 is the same still picture: the state at once.
+        var animator = JarvisFilamentOrbAnimator()
+        _ = run(&animator, .init(state: .idle), seconds: 1)
+        let reduced = animator.advance(by: 1.0 / 60, .init(state: .error, motionScale: 2, reduceMotion: true))
+        let stillAgain = animator.advance(by: 5, .init(state: .error, motionScale: 0))
+        XCTAssertTrue(reduced.isStill)
+        XCTAssertEqual(reduced, stillAgain)
+        XCTAssertEqual(reduced.weights, .target(for: .error))
+        XCTAssertEqual(reduced.time, JarvisFilamentOrbAnimator.stillTime)
+    }
+
+    func testFilamentOrbMuteOnlyStopsFollowingTheMicrophone() {
+        var animator = JarvisFilamentOrbAnimator()
+        let muted = run(&animator, .init(state: .listening, audioLevel: 1, isMicMuted: true), seconds: 1)
+        XCTAssertEqual(muted.level, 0)
+        XCTAssertEqual(muted.weights, .target(for: .listening))
+        let speaking = run(&animator, .init(state: .speaking, audioLevel: 1, isMicMuted: true), seconds: 1)
+        XCTAssertGreaterThan(speaking.level, 0.9)
+    }
+
     func testLiveActivityAndWatchStatusMapToOrbActivities() {
         XCTAssertEqual(JarvisOrbActivity(livePhase: .muted), .muted)
         XCTAssertEqual(JarvisOrbActivity(livePhase: .connecting), .calm)

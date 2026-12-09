@@ -119,6 +119,23 @@ jobs:
           run --screenshot-chat-fixture --screenshot-voice-fixture --screenshot-voice-state=thinking
           xcrun simctl io "$PHONE_ID" recordVideo --codec=h264 "$OUT/voice-thinking.mp4" & RECORDING=$!
           sleep 8; kill -INT "$RECORDING" 2>/dev/null; wait "$RECORDING" 2>/dev/null || true
+          # --- Filament orb preview (#2288): every state, dark and light, then speaking and the blends on video. ---
+          for appearance in dark light; do
+            xcrun simctl ui "$PHONE_ID" appearance "$appearance"
+            for state in off idle connecting listening thinking acting speaking reconnecting error; do
+              run --orb-preview --orb-state="$state"
+              sleep 3; shot "orb-$state-$appearance"
+            done
+          done
+          xcrun simctl ui "$PHONE_ID" appearance dark
+          for clip in speaking cycle; do
+            if [[ "$clip" == cycle ]]; then run --orb-preview --orb-state=idle --orb-cycle; else run --orb-preview --orb-state=speaking; fi
+            sleep 2
+            xcrun simctl io "$PHONE_ID" recordVideo --codec=h264 "$OUT/orb-$clip.mp4" & RECORDING=$!
+            if [[ "$clip" == cycle ]]; then sleep 28; else sleep 6; fi
+            kill -INT "$RECORDING" 2>/dev/null; wait "$RECORDING" 2>/dev/null || true
+          done
+          # --- End of the filament orb preview. ---
           xcrun simctl terminate "$PHONE_ID" "$APP" || true
           ls -l "$OUT"
       - name: Upload captures

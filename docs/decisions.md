@@ -18,6 +18,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · The native orb is drawn with SwiftUI Canvas
+
+The iPhone's filament orb ([#2288](https://github.com/DanAakesen/jarvis/issues/2288)) is a SwiftUI `Canvas` redrawn by a `TimelineView`, ported line for line from the design system's `orb2.js`, not a Metal view. `orb2.js` is a 2D canvas of round-capped strokes, a radial core light and additive blending, which `GraphicsContext` provides directly (`plusLighter` for `lighter`), and the Watch, which will reuse it, has no Metal. To hold the frame rate, the painter gathers the 3,000 to 5,000 small strokes of a frame into one path per colour, opacity step and width step, so a frame is a few hundred draw calls. Strokes in the same path do not add light where they cross, which `orb2.js` does; the steps are fine enough that this was judged invisible next to the reference. `motionScale` multiplies every duration of the orb: the state blend takes `motionScale` times as long and the ambient motion runs at 1 / `motionScale`, never faster than the 1.6 times `orb2.js` allows. Reduce Motion, or `motionScale` 0, shows a still picture of the state.
+
 ### 2026-12-09 · The desktop app takes over the PC bridge
 
 The owner decided that the Windows desktop app (`apps/windows`) is the only Jarvis program on the PC: it takes over everything the `pc-bridge` tray app did, nothing is dropped, and `pc-bridge/` leaves the repository.

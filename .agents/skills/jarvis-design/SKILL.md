@@ -70,7 +70,7 @@ The previews are HTML and CSS. They are the specification, not the code to ship.
 
 ## Known gaps
 
-- No native orb or Graph yet for iOS, watchOS or Windows.
+- No native Graph yet for iOS, watchOS or Windows. The orb is native on Windows (`apps/windows/src/orb/filament-orb.ts`) and on iPhone as a component (`JarvisFilamentOrb` in `JarvisCore/Orb`) that no screen uses yet; the Watch does not draw it yet.
 - The logo exists as PNG only (no SVG, no `.ico`).
 - Haptics and sound are not designed; use the platform defaults.
 - iPhone landscape is not designed.
