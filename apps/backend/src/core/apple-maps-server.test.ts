@@ -71,6 +71,27 @@ describe('Apple Maps Server API client', () => {
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/token'))).toHaveLength(1);
   });
 
+  it('does not start the shared exchange for a caller that was already cancelled, and never leaves a failed one unhandled', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      let refuse!: (response: Response) => void;
+      const fetcher = vi.fn<typeof fetch>(async () => new Promise<Response>((resolve) => { refuse = resolve; }));
+      const maps = await createAppleMapsServer(config, fetcher);
+      await expect(maps.search('Invented Museum', AbortSignal.abort())).rejects.toThrow('The Apple Maps lookup was cancelled.');
+      expect(fetcher).not.toHaveBeenCalled();
+      const stopped = new AbortController();
+      const waiting = maps.search('Invented Museum', stopped.signal);
+      await vi.waitFor(() => expect(refuse).toBeDefined());
+      stopped.abort();
+      await expect(waiting).rejects.toThrow('cancelled');
+      refuse(json(429, { message: 'Too many requests' }));
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally { process.off('unhandledRejection', unhandled); }
+  });
+
   it('turns the daily limit and a slow answer into a clear failure', async () => {
     const limited = await createAppleMapsServer(config, async () => json(429, { message: 'Too many requests' }));
     await expect(limited.search('Invented Museum', AbortSignal.timeout(1000))).rejects.toThrow(new ToolFailure('Apple Maps has reached its daily limit for Jarvis. Try again tomorrow.'));

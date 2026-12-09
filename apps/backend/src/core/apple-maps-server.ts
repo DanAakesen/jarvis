@@ -112,9 +112,13 @@ export async function createAppleMapsServer(config: AppleMapsServerConfig, fetch
 
   async function accessToken(signal: AbortSignal): Promise<string> {
     if (token && now() < token.expiresAt) return token.value;
-    minting ??= mint().finally(() => { minting = undefined; });
-    const shared = minting;
     if (signal.aborted) throw new ToolFailure('The Apple Maps lookup was cancelled.');
+    if (!minting) {
+      minting = mint().finally(() => { minting = undefined; });
+      // Every waiter may stop waiting; this handler keeps a later failure from ever being an unhandled rejection.
+      minting.catch(() => {});
+    }
+    const shared = minting;
     // A cancelled caller stops waiting; the exchange carries on for the others.
     let stop!: () => void;
     const cancelled = new Promise<never>((_, reject) => {
