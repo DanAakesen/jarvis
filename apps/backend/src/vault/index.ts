@@ -2272,6 +2272,7 @@ export function createVaultModule(options: {
         if (!request.principal && !request.agentPrincipal) {
           throw new ToolRefusal('Vault access is not authorized.');
         }
+        if (isPiWake(request)) throw new ToolRefusal('A background check never deletes notes from Dan’s Vault. Nothing was deleted.');
         if (!isRecord(value) || Object.keys(value).some((key) => key !== 'path')) {
           throw new ToolRefusal('The vault deletion request is invalid.');
         }

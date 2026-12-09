@@ -515,6 +515,8 @@ describe('vault_search straight after vault_write', () => {
     await expect(callTool(module, 'vault_write', {
       path: 'General/Memory.md', append: 'Wake capture.', reason: 'background summary', automaticCapture: false,
     }, wakeRequest)).rejects.toThrow('Background wakes cannot export notes to the Vault');
+    await expect(callTool(module, 'vault_delete', { path: 'General/Memory.md' }, wakeRequest))
+      .rejects.toThrow('A background check never deletes notes from Dan’s Vault. Nothing was deleted.');
     await expect(call('vault_read', { path: 'PI/Log/old.md' })).rejects.toThrow('dedicated route');
     await expect(call('vault_read', { path: 'PI/Notes/Personal/owner.md' })).resolves.toMatchObject({
       content: '# Owner authored\n\nThis nested owner note is not a managed PI document.',
