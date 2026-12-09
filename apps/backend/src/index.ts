@@ -1901,7 +1901,7 @@ try {
             const selected = chooseApprovalModel(await modelCatalogue.read(), routineModel);
             if (!selected) throw new Error('The reflection model is unavailable');
             const reservation = await slots.reserve({
-              runId, eventCount: 0, activationType: 'scheduled', satisfiedSlot: null,
+              runId, eventCount: 0, activationType: 'scheduled',
               // The same SQL-backed activation-window dedupe keeps this job once daily across restarts.
               digestWindow: dayKey(at) + 'T21:00',
               policyRevision: proactiveSettingsRevision(settings), worstCaseDkk: PI_WAKE_PREFLIGHT_DKK,
@@ -2035,7 +2035,8 @@ try {
     takeLiveSourceContext: liveXContext.take,
     ...(readXWatchlist ? { readXWatchlist } : {}),
     ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
-    ...(vaultPiContext ? { readIndexedContext: vaultPiContext.read } : {}),
+    // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
+    ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false }) } : {}),
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
       const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
       const result = await readFusedRecallContext(memoryStore, '', text, signal);

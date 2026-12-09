@@ -7,12 +7,6 @@ import { copenhagenDayStart, isQuietHour, monthKey, nextSlotAfter } from '../pro
 
 export const MIN_WAKE_GAP_MS = 10 * 60_000;
 
-export function nextEventSatisfiedSlot(now: Date): string | null {
-  const next = nextSlotAfter(now).key;
-  // The morning check-in is due even when a different event was handled overnight.
-  return next.endsWith('T07:00') ? null : next;
-}
-
 export interface PiBackgroundSlotStatus {
   /** Full wakes today, against the daily turn fuse (`allowed`). The fuse only stops a runaway loop; money paces the wakes. */
   readonly used: number;
@@ -20,7 +14,6 @@ export interface PiBackgroundSlotStatus {
   readonly remaining: number;
   readonly lastAt: string | null;
   readonly lastActivationType: 'event' | 'scheduled' | null;
-  readonly lastSatisfiedSlot: string | null;
   readonly nextAllowedAt: string | null;
   readonly quiet: boolean;
   /** Today's wake and scoring spend against the allowance for background wakes (`dayBudget`). Null when spend cannot be read. */
@@ -49,7 +42,6 @@ export interface PiBackgroundSlotService {
     readonly runId: string;
     readonly eventCount: number;
     readonly activationType: 'event' | 'scheduled';
-    readonly satisfiedSlot?: string | null;
     readonly allowQuiet?: boolean;
     readonly policyRevision?: string;
     readonly worstCaseDkk?: number;
@@ -88,7 +80,6 @@ export function createPiBackgroundSlotService(options: {
       remaining: Math.max(0, allowed - used),
       lastAt: lastAt?.toISOString() ?? null,
       lastActivationType: last?.activationType ?? null,
-      lastSatisfiedSlot: last?.satisfiedSlot ?? null,
       nextAllowedAt: used >= allowed || !settings.paused && nextAllowed.getTime() <= at.getTime()
         ? null
         : nextAllowed.toISOString(),
@@ -125,9 +116,6 @@ export function createPiBackgroundSlotService(options: {
             at: sampledAt,
             dayStart: copenhagenDayStart(sampledAt),
             quiet: isQuietHour(sampledAt),
-            satisfiedSlot: input.activationType === 'event'
-              ? input.digestWindow || input.backgroundOnly ? null : nextEventSatisfiedSlot(sampledAt)
-              : input.satisfiedSlot ?? null,
           };
         },
         eventCount: input.eventCount,

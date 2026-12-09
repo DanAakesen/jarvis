@@ -28,7 +28,7 @@ import { memoryActionReceipts, memoryConversations, memoryVault, scriptedGateway
 import { createBrainComms } from './comms.js';
 import { createDecisionLog } from './decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain, type BrainOptions } from './runner.js';
-import { MAX_WAKE_EVENTS } from './wake.js';
+import { MAX_WAKE_EVENTS, eventWakeScope } from './wake.js';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
@@ -938,7 +938,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect((await t.proactive.runs.latest())?.status).toBe('done');
   });
 
-  it('lets an event satisfy the next PI turn and still reviews the evening Inbox slot once', async () => {
+  it('still runs the evening look after an event wake the same afternoon, and reviews its Inbox slot once', async () => {
     const review = vi.fn(async () => {});
     const t = setup({ afterScheduledWake: review });
     await t.enqueue(event(1));
@@ -948,9 +948,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now(),
     });
     await t.brain.runScheduled(evening!, signal());
-    expect(t.gateway.wakes).toHaveLength(1);
-    expect((await t.proactive.runs.latest())?.reason).toBe('satisfied_by_event');
-    await t.brain.runScheduled(evening!, signal());
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(t.gateway.wakes[1]!.body).toContain('type=scheduled');
+    expect((await t.proactive.runs.latest())?.status).toBe('done');
     expect(review).toHaveBeenCalledTimes(1);
     expect(review).toHaveBeenCalledWith(expect.objectContaining({ runId: evening!.run.id, trigger: 'scheduled' }));
   });
@@ -1107,20 +1107,6 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       expect(await t.tick()).toMatchObject({ outcome: 'daily_budget', claimed: 0 });
       // The refused tick does not read the queue again, so it must set this deadline itself.
       expect(t.brain.nextDueAt).toEqual(due);
-    });
-
-    it('does not hold a timer review on the daily allowance because a repository event arrived beside it', async () => {
-      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1, spentTodayDkk: 0.1 });
-      await t.ready;
-      await t.enqueue(noise(1, t.now()));
-      await t.enqueue({
-        source: 'timer', kind: 'review', dedupeKey: 'timer:review:1', summary: 'Periodic review', occurredAt: t.now(),
-      });
-      expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
-      expect(t.gateway.wakes).toHaveLength(1);
-      expect(t.gateway.wakes[0]!.body).toContain('timer:review');
-      expect(t.gateway.wakes[0]!.body).toContain('github:push');
-      expect(await t.queue.hasWork(t.now())).toBe(false);
     });
 
     it('folds background events that wait into a scheduled run, owner events first', async () => {
@@ -1288,13 +1274,14 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.log()).toContain('Meeting 2 changed');
   });
 
-  it('drops events that went stale and skips a lone timer review at night', async () => {
-    const t = setup({ start: '2026-11-16T01:00:00Z' });
-    await t.enqueue({ ...event(1), occurredAt: new Date('2026-11-14T01:00:00Z') });
+  it('drops events that went stale and closes a retired timer review still in the queue without a wake', async () => {
+    const t = setup({ start: '2026-11-16T10:00:00Z' });
+    await t.enqueue({ ...event(1), occurredAt: new Date('2026-11-14T10:00:00Z') });
     expect((await t.tick()).outcome).toBe('filtered');
     await t.enqueue({ source: 'timer', kind: 'review', dedupeKey: 'timer:1', summary: 'Periodic review', occurredAt: t.now() });
     expect((await t.tick()).outcome).toBe('filtered');
     expect(t.gateway.wakes).toEqual([]);
+    expect(await t.queue.hasWork(t.now())).toBe(false);
   });
 
   it('defers a due follow-up through quiet hours and then wakes once', async () => {
@@ -1628,6 +1615,21 @@ describe('seeing the brain: what it logs and reports about itself', () => {
     await t.enqueue({ source, kind, dedupeKey: `${source}:1`, summary: `A ${kind} signal`, detail, occurredAt: t.now() });
     expect((await t.tick()).outcome).toBe('done');
     expect(t.gateway.wakes[0]!.body).toContain(`Activation: type=event source=${source}.`);
+  });
+
+  it('scopes an event wake to its events and leaves a scheduled look its general review', async () => {
+    const t = setup();
+    await t.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:1', summary: 'A clash', occurredAt: t.now() });
+    expect((await t.tick()).outcome).toBe('done');
+    expect(t.gateway.wakes[0]!.body).toContain(defaultBrainInstructions);
+    expect(t.gateway.wakes[0]!.body).toContain(eventWakeScope);
+    const look = setup();
+    await look.ready;
+    await look.enqueue({ source: 'calendar', kind: 'calendar.clash', dedupeKey: 'calendar:2', summary: 'Another clash', occurredAt: look.now() });
+    await look.brain.runScheduled((await look.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: look.now() }))!, signal());
+    expect(look.gateway.wakes[0]!.body).toContain('type=scheduled');
+    expect(look.gateway.wakes[0]!.body).toContain('Another clash');
+    expect(look.gateway.wakes[0]!.body).not.toContain(eventWakeScope);
   });
 
   it('settles an expired coarse location without a paid turn or push', async () => {

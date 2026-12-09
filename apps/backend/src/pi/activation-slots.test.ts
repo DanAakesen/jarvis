@@ -30,37 +30,37 @@ describe('combined PI background slots', () => {
     const first = createPiBackgroundSlotService({ queue, proactive, now: () => now });
     expect(await first.reserve({
       runId: '00000000-0000-4000-8000-000000000001', eventCount: 3,
-      activationType: 'event', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).toMatchObject({ allowed: true });
     expect(await first.reserve({
       runId: '00000000-0000-4000-8000-000000000002', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00',
+      activationType: 'scheduled',
     })).toMatchObject({ allowed: false, reason: 'spaced' });
 
     const restarted = createPiBackgroundSlotService({ queue, proactive, now: () => now });
     expect((await restarted.status()).used).toBe(1);
     expect(await restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000003', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00',
+      activationType: 'scheduled',
     })).toMatchObject({ allowed: false, reason: 'spaced' });
 
     now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
     await expect(restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000004', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T18:00',
+      activationType: 'scheduled',
     })).resolves.toMatchObject({ allowed: true });
     await expect(restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000005', eventCount: 1,
-      activationType: 'event', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
     now = new Date(now.getTime() + MIN_WAKE_GAP_MS);
     await expect(restarted.reserve({
       runId: '00000000-0000-4000-8000-000000000006', eventCount: 1,
-      activationType: 'event', satisfiedSlot: '2026-11-19T18:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).resolves.toMatchObject({ allowed: false, reason: 'daily_cap' });
   });
 
-  it('allows overnight events without marking the morning check-in as fulfilled', async () => {
+  it('allows an overnight event wake while a scheduled run is held by quiet hours', async () => {
     const now = new Date('2026-11-19T00:30:00.000Z');
     const queue = createMemoryEventQueueStore();
     const proactive = createMemoryProactiveStore(owner);
@@ -68,13 +68,13 @@ describe('combined PI background slots', () => {
     const slots = createPiBackgroundSlotService({ queue, proactive, now: () => now });
     await expect(slots.reserve({
       runId: '00000000-0000-4000-8000-000000000007', eventCount: 0,
-      activationType: 'scheduled', satisfiedSlot: '2026-11-19T07:00',
+      activationType: 'scheduled',
     })).resolves.toMatchObject({ allowed: false, reason: 'quiet_hours' });
     await expect(slots.reserve({
       runId: '00000000-0000-4000-8000-000000000008', eventCount: 1,
-      activationType: 'event', satisfiedSlot: '2026-11-19T07:00', allowQuiet: true,
+      activationType: 'event', allowQuiet: true,
     })).resolves.toMatchObject({ allowed: true });
-    await expect(slots.status()).resolves.toMatchObject({ used: 1, allowed: 1, remaining: 0, lastSatisfiedSlot: null });
+    await expect(slots.status()).resolves.toMatchObject({ used: 1, allowed: 1, remaining: 0 });
   });
 
   it('keeps persisted spacing across Copenhagen midnight after restart', async () => {
@@ -86,7 +86,6 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000009',
       eventCount: 1,
       activationType: 'event',
-      satisfiedSlot: '2026-11-20T07:00',
       allowQuiet: true,
     });
     now = new Date('2026-11-19T23:01:00.000Z');
@@ -95,7 +94,6 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000010',
       eventCount: 1,
       activationType: 'event',
-      satisfiedSlot: '2026-11-20T07:00',
       allowQuiet: true,
     })).resolves.toMatchObject({ allowed: false, reason: 'spaced' });
   });
@@ -135,7 +133,6 @@ describe('combined PI background slots', () => {
       runId: '00000000-0000-4000-8000-000000000013',
       eventCount: 0,
       activationType: 'scheduled',
-      satisfiedSlot: '2026-11-19T07:00',
     })).resolves.toMatchObject({ allowed: false, reason: 'quiet_hours' });
   });
 

@@ -43,7 +43,7 @@ function setup(options: { wired?: boolean; lastTick?: { at: Date; outcome: Brain
       async status() {
         return {
           used: 0, allowed: 12, remaining: 12, lastAt: null, lastActivationType: null,
-          lastSatisfiedSlot: null, nextAllowedAt: null, quiet: false,
+          nextAllowedAt: null, quiet: false,
           queue: { pending: 0, leased: 0, retrying: 0 },
         };
       },

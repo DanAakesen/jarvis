@@ -41,7 +41,7 @@ export function renderDecision(record: DecisionRecord): string {
   return [
     header,
     '',
-    events.length === 0 && !record.extra?.length ? 'Woken by: the timer.' : 'Woken by:',
+    events.length === 0 && !record.extra?.length ? 'Woken by: a scheduled look or Check now.' : 'Woken by:',
     ...events.map((event) => `- ${event.source}:${event.kind}: ${oneLine(event.summary, 200)} (${event.id})`),
     ...(record.extra ?? []).map((line) => `- ${oneLine(line, 240)}`),
     '',

@@ -16,7 +16,6 @@ export interface RuleVerdict {
 export const MAX_EVENT_ATTEMPTS = 4;
 const HOUR_MS = 60 * 60_000;
 const DEFAULT_MAX_AGE_MS = 24 * HOUR_MS;
-const maxAgeMs: Record<string, number> = { timer: HOUR_MS };
 const hourlyCap: Record<string, number> = { mail: 12 };
 const DEFAULT_HOURLY_CAP = 10;
 const CALENDAR_HORIZON_MS = 14 * 24 * HOUR_MS;
@@ -32,7 +31,7 @@ export function applyRules(event: QueuedEvent, input: RuleInput): RuleVerdict {
   const now = input.now.getTime();
   if (event.attempts > MAX_EVENT_ATTEMPTS) return { keep: false, reason: 'gave_up_after_retries' };
   if (!input.sourceEnabled) return { keep: false, reason: 'source_disabled' };
-  if (now - event.occurredAt.getTime() > (maxAgeMs[event.source] ?? DEFAULT_MAX_AGE_MS)) {
+  if (now - event.occurredAt.getTime() > DEFAULT_MAX_AGE_MS) {
     return { keep: false, reason: 'stale' };
   }
   if (event.source === 'calendar') {

@@ -6,6 +6,7 @@ import { createPiArea } from '../area.js';
 import { createBrainComms } from '../brain/comms.js';
 import { createDecisionLog } from '../brain/decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain } from '../brain/runner.js';
+import { eventWakeScope } from '../brain/wake.js';
 import { memoryConversations, memoryVault, scriptedGateway, type ScriptedWake } from '../brain/brain.testkit.js';
 import { createMemoryPiStore } from '../store.js';
 import { createWatches } from './store.js';
@@ -55,7 +56,8 @@ describe('standing watches inside the brain loop', () => {
     await simulate(t, new Date('2026-11-16T09:30:00Z'));
     expect(t.gateway.wakes).toHaveLength(1);
     const body = t.gateway.wakes[0]!.body;
-    expect(body).toContain('Why: the periodic timer or a watch coming due.');
+    expect(body).toContain('Why: a watch came due. No new events.');
+    expect(body).not.toContain(eventWakeScope);
     // The ledger has no turn kind for a watch, so a wake that only a watch caused says so in its activation source.
     expect(body).toContain('Activation: type=event source=watch.');
     expect(body).toContain('Open watches (1');
