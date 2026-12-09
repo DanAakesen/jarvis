@@ -208,8 +208,9 @@ async function refuseThreadDuplicate(google: GoogleApiClient, threadId: string, 
   });
   const payload = await google.request('calendar', `/calendars/primary/events?${params}`, { signal });
   if (!Array.isArray(payload.items)) throw new ToolFailure('Google Calendar returned an invalid response.');
-  if (payload.items.some((item) => object(object(object(item)?.extendedProperties)?.private)?.[mailThreadProperty] === threadId)) {
-    throw new ToolRefusal('Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created.');
+  // Google filtered on the thread key already, and a deleted event can come back without its properties: any item is a match.
+  if (payload.items.length) {
+    throw new ToolRefusal('Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created. If this mail is a new booking in the same thread, tell Dan in one line.');
   }
 }
 

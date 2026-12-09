@@ -227,9 +227,11 @@ describe('repeating a write', () => {
     const stay = { subject: 'Invented stay', startDate: '2026-12-20', endDate: '2026-12-22', mailThreadId: 'thread1a' };
     expect(await call('calendar_create_event', stay, null, '00000000-0000-4000-8000-000000000707')).toMatchObject({ outcome: 'ok' });
     expect(writes(calls)[0]?.body).toMatchObject({ extendedProperties: { private: { jarvisMailThread: 'thread1a' } } });
+    // Google returns a deleted event for the thread key, but without its properties.
     events[0]!.status = 'cancelled';
+    delete events[0]!.extendedProperties;
     expect(await call('calendar_create_event', { ...stay, subject: 'Reworded stay', startDate: '2026-12-21' }, null, '00000000-0000-4000-8000-000000000708'))
-      .toEqual({ outcome: 'refused', result: { refused: 'Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created.' } });
+      .toEqual({ outcome: 'refused', result: { refused: 'Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created. If this mail is a new booking in the same thread, tell Dan in one line.' } });
     expect(writes(calls)).toHaveLength(1);
   });
 
