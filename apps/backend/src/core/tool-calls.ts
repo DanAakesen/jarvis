@@ -41,8 +41,28 @@ export function appleMapsMatchSummary(receipt: AppleMapsReceipt): string {
   return `Apple Maps found ${count}${radius ? ` within ${radius / 1000} km` : ''}.`;
 }
 
+function duration(seconds: number): string {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ''}`;
+}
+
+/** A server result carries the route or places itself; the link opens them in Apple Maps. */
+function confirmServerMaps(result: { matches?: unknown; mapsUrl?: unknown; route?: { mode?: unknown; durationSeconds?: unknown; distanceMeters?: unknown } }): string {
+  const link = typeof result.mapsUrl === 'string' && result.mapsUrl.startsWith('https://maps.apple.com/') ? ` Open it in Apple Maps: ${result.mapsUrl}` : '';
+  const route = result.route;
+  if (route && typeof route.durationSeconds === 'number' && typeof route.distanceMeters === 'number') {
+    const km = route.distanceMeters < 1000 ? `${Math.round(route.distanceMeters / 10) * 10} m` : `${(route.distanceMeters / 1000).toFixed(1)} km`;
+    return `Apple Maps found a route: ${duration(route.durationSeconds)} ${route.mode === 'walking' ? 'on foot' : 'by car'}, ${km}.${link}`;
+  }
+  if (typeof result.matches === 'number' && result.matches >= 1) {
+    return `Apple Maps found ${result.matches === 1 ? 'one match' : `${result.matches} matches`}.${link}`;
+  }
+  return 'Apple Maps found no matches.';
+}
+
 function confirmAppleMaps(result: unknown): string {
-  const receipt = result as (AppleMapsReceipt & { presentation?: string; cardDisplay?: string }) | null;
+  const receipt = result as (AppleMapsReceipt & { presentation?: string; cardDisplay?: string; source?: string }) | null;
+  if (receipt?.source === 'server') return confirmServerMaps(receipt);
   if (receipt?.matches === 0) {
     if (receipt.reason === 'needs_origin') return 'Apple Maps needs a starting address.';
     if (receipt.reason === 'expired_lookup' || receipt.reason === 'invalid_choice') return 'That map selection is no longer available.';

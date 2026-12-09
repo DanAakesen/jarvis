@@ -196,6 +196,7 @@ For `jarvis-pi`, check the model, harness, tool setup and both `KEEP THIS BLOCK`
 | PI backend environment | `FOUNDRY_PROJECT_ENDPOINT`, `JARVIS_PI_AGENT_NAME`, `JARVIS_PI_MCP_SECRET`, `JARVIS_PI_GITHUB_TOKEN` |
 | Deploy secret for PI GitHub access | `PI_GITHUB_TOKEN` in GitHub Actions, mapped into the backend as `JARVIS_PI_GITHUB_TOKEN`. |
 | APNs (Key Vault-backed backend secrets) | `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_SIGNING_KEY` |
+| Apple Maps Server API (Key Vault-backed backend secrets) | `APPLE_MAPS_TEAM_ID`, `APPLE_MAPS_KEY_ID`, `APPLE_MAPS_PRIVATE_KEY` from the secrets `apple-maps-team-id`, `apple-maps-key-id`, `apple-maps-private-key`; switched on by the GitHub Actions variable `JARVIS_APPLE_MAPS_SERVER_ENABLED` |
 | TestFlight environment | `APP_STORE_CONNECT_KEY_P8`, `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`; `APPLE_TEAM_ID` is a variable. App configuration secret names are listed in the workflow. |
 
 Do not use a production setting as a local default. See [`config.ts`](../apps/backend/src/config.ts), [Bicep](../infra/main.bicep) and the workflows for current names.

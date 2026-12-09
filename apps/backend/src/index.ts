@@ -215,6 +215,7 @@ import { createBackendLogsModule } from './operations/backend-logs.js';
 import { createPushStore } from './database/push-store.js';
 import { createActivityRegistrationStore } from './database/activitykit-store.js';
 import { createActivityPushSender, loadActivityKitConfig } from './push/activitykit.js';
+import { createAppleMapsServer, loadAppleMapsServerConfig } from './core/apple-maps-server.js';
 import { createApprovalNotificationStore } from './database/approval-notification-store.js';
 import { createReplyNotificationStore } from './database/reply-notification-store.js';
 import {
@@ -269,6 +270,8 @@ try {
   const activityKit = activityKitConfig && database
     ? { store: createActivityRegistrationStore(database.pool), sender: await createActivityPushSender(activityKitConfig) }
     : undefined;
+  const appleMapsServerConfig = loadAppleMapsServerConfig();
+  const appleMapsServer = appleMapsServerConfig ? await createAppleMapsServer(appleMapsServerConfig) : undefined;
   const approvalNotificationConfig = loadApprovalNotificationConfig();
   if (approvalNotificationConfig && !database) {
     throw new ConfigurationError('JARVIS_APPROVAL_NOTIFICATIONS_ENABLED requires the existing SQL pool');
@@ -1634,6 +1637,7 @@ try {
   watchSpeechToken?.warm();
   const app = buildApp(config, logger, {
     piAuth,
+    ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
     ...(database ? { watchCredentials: new WatchCredentials(createWatchCredentialStore(database.pool), config.auth.ownerObjectId) } : {}),
     ...(inboxModule ? { inboxCapture: { ...(inboxCredentials ? { credentials: inboxCredentials } : {}) } } : {}),

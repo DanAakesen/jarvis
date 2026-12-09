@@ -236,6 +236,17 @@ removes the temporary Key Vault Secrets Officer assignment. It sets
 `JARVIS_GOOGLE_TIME_ZONE` as a nonsecret GitHub Actions variable; deploy `main`
 afterwards to enable the tools. The setup script lists the required consent scopes.
 
+## Apple Maps server setup
+
+The `apple_maps` tool answers a route between two given places and a named place search on the backend when it has an Apple Maps key, so they work with no iPhone open. It uses the Apple Maps Server API, included in the Apple Developer Program membership (25,000 calls a day per team, shared with MapKit JS; no paid tier). Dan does this once:
+
+1. In the Apple Developer account, under Certificates, Identifiers & Profiles → Identifiers, create a **Maps ID** (for example `maps.<reverse-domain>.jarvis`).
+2. Under Keys, create a key with **MapKit JS** enabled and configured for that Maps ID. Download the `.p8` file (it can be downloaded only once) and note its 10-character Key ID. The Team ID is shown under Membership.
+3. Store three Key Vault secrets in the deployed vault, each from a protected file with `az keyvault secret set --vault-name <vault> --name <name> --file <file> --output none`: `apple-maps-team-id` (Team ID), `apple-maps-key-id` (Key ID) and `apple-maps-private-key` (the whole `.p8` PEM). Delete the local files afterwards.
+4. Set the GitHub Actions variable `JARVIS_APPLE_MAPS_SERVER_ENABLED` to `true` and deploy `main`. The deploy adds the three Key Vault references to the backend as `APPLE_MAPS_TEAM_ID`, `APPLE_MAPS_KEY_ID` and `APPLE_MAPS_PRIVATE_KEY`.
+
+Leaving the variable unset or `false` removes the references and keeps Maps iPhone-only, as before. A malformed key stops backend startup with a configuration error that names the setting, not its value. To rotate, write the new key to `apple-maps-private-key` (and `apple-maps-key-id`), then restart the backend revision; revoke the old key in the Apple Developer account afterwards.
+
 ## Azure access through PI
 
 The Azure MCP app keeps its system-assigned identity and Contributor at the

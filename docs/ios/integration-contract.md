@@ -71,6 +71,90 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 
 The conversation retains the map lookup ID. After a successful MapKit acknowledgement, its originating iPhone can PUT a MapKit JPEG and up to three ranked places to `/now/workspace/maps/{lookupId}` with its live workspace session ID and the phone cache expiry in Unix milliseconds. The owner can GET the card there. A 204 means the temporary result is unavailable. The server keeps at most eight cards in memory for up to five minutes. Clients evict expired cards and keep them out of offline history. Older iPhone builds continue to send the original acknowledgement.
 
+### Apple Maps from the server
+
+The `apple_maps` tool can answer some lookups on the backend with the Apple Maps Server API, so they work with no iPhone open: in Chat from any client, in a Windows turn and in a background wake ([#2277](https://github.com/DanAakesen/jarvis/issues/2277)). Tool name, input schema and the iPhone flow are unchanged.
+
+**Which path answers.** Only when the backend has the Apple Maps key (`APPLE_MAPS_*`, see [infra setup](../../infra/README.md#apple-maps-server-setup)). Without the key, every lookup takes the iPhone path with today's refusals.
+
+| Request | Path |
+| --- | --- |
+| Route with `origin` (no `searchOnly`, `nearby` or `nearest`), or `searchOnly` with no `origin`, while an Apple Maps iPhone is connected | iPhone, as before, in a Voice turn (map on the phone, spoken result) and in a Chat turn without a Windows origin (the iPhone's map card). Server in a Chat turn with a Windows origin and in a background wake. |
+| The same requests with no Apple Maps iPhone connected | Server, in every turn kind. |
+| Route with no `origin` (current location), `nearby`, `nearest`, `searchOnly` with `origin`, or a `{lookupId, ordinal}` choice | iPhone. With the key and no Apple Maps iPhone connected, refused with the device-only text below. |
+
+Known limit: a Chat turn carries no client marker; only the Windows app sends a `windowsOrigin`. So a Chat turn from another client (the web client, or a Windows turn sent without an origin) while the iPhone app is connected also takes the iPhone path. The exact fix needs an iPhone app change: the iPhone sends its workspace `sessionId` (or a client marker) with its Chat turn, the backend keeps it per message as it does `windowsOrigin`, and the iPhone path is kept only when that same connected iPhone sent the turn.
+
+**Result object.** This is what PI receives from `call_tool`, together with `outcome` and the confirmation line below. It is not stored as such: `apple_maps` is a sensitive tool, so a Chat or Voice turn's tool-call record keeps `{redacted: true}` for its arguments and result, and a background wake writes no tool-call record. What stays is PI's reply text in the conversation history, with whatever distance, duration, address and link PI writes there; and when PI writes no reply after a successful lookup, the confirmation line can be saved as the turn's failure message. Clients never receive the object: there is no new SSE event or field, no generated view and no map card. The desktop sees PI's reply text, which carries `mapsUrl` as an ordinary Markdown link, plus the existing `jarvis-activity` events `tool-call-started` and `tool-call-finished` (`toolName: "apple_maps"`, `outcome` `ok`, `refused` or `error`).
+
+| Field | Type | Present | Meaning |
+| --- | --- | --- | --- |
+| `source` | `"server"` or `"iphone"` | Always | Which path answered. iPhone results keep their existing receipt fields (`matches`, `spoken`, `nearbyRadiusMeters`, `nearest`, `originSource`, `reason`, `lookupId`, `presentation`, `cardDisplay`). |
+| `matches` | integer 0–3 | Always | 1 for a route; 1–3 places; 0 with `reason`. |
+| `reason` | `"no_matches"` | Server, only when `matches` is 0 | Apple returned no route or place. The server path never returns `partial`; `partial` comes only from the iPhone. |
+| `presentation` | string | Always | Server: `Open the route in Apple Maps with mapsUrl.`, `Open the place in Apple Maps with mapsUrl.`, `No route to show.` or `No places to show.` |
+| `mapsUrl` | string, `https://maps.apple.com/...` | Server, when `matches` ≥ 1 | Opens the route or place in Apple Maps: the app on iPhone, the web map in a desktop browser. Route: `/directions?source=…&destination=…&mode=driving` or `walking`; `source` and `destination` are the address Apple returned, else its coordinates, else the text as sent. One place: that place's link. Several places: `/search?query=…`. |
+| `route.from`, `route.to` | `{name: string, address?: string, latitude?: number, longitude?: number}` | Server route | `name` is Apple's place name, else its address. `from.name` (or `to.name`) is the origin (or destination) text as sent only when Apple returns no such place or one with neither name nor address lines. `address` is Apple's formatted address lines joined with `, `. Coordinates are in degrees (WGS 84), present only when Apple gives them. |
+| `route.mode` | `"driving"` or `"walking"` | Server route | Input `mode`; `driving` when absent. |
+| `route.distanceMeters` | integer, metres | Server route | First route Apple returns. |
+| `route.durationSeconds` | integer, seconds | Server route | Apple's `durationSeconds` for the first route. With `arriveBy`, the request sends it to Apple as `arrivalDate`. |
+| `route.hasTolls` | boolean | Server route, when Apple says | |
+| `route.arriveBy` | ISO 8601 UTC string (`…Z`, whole seconds) | When the input had `arriveBy` | The arrival time sent to Apple. |
+| `route.bufferMinutes` | integer, minutes | When the input had `bufferMinutes` | Echoed. |
+| `route.leaveBy` | ISO 8601 UTC string | When the input had `arriveBy` | `arriveBy − durationSeconds − bufferMinutes`. |
+| `places[]` | `{name: string, address?: string, latitude: number, longitude: number, mapsUrl: string}`, 1–3 items | Server `searchOnly` | Place link: `/place?coordinate=lat,lng&name=…`. |
+
+No route geometry is returned: no polyline, steps or turn instructions, only distance, duration and the two ends. The map itself is the Apple Maps page behind `mapsUrl`.
+
+Route example (invented places):
+
+```json
+{
+  "source": "server", "matches": 1,
+  "route": {
+    "from": { "name": "Invented Hotel" },
+    "to": { "name": "Invented Office", "address": "1 Sample Street, Exampletown", "latitude": 55.1, "longitude": 12.2 },
+    "mode": "driving", "distanceMeters": 18400, "durationSeconds": 1440, "hasTolls": false,
+    "arriveBy": "2027-03-01T08:00:00Z", "bufferMinutes": 10, "leaveBy": "2027-03-01T07:26:00Z"
+  },
+  "mapsUrl": "https://maps.apple.com/directions?source=Invented+Hotel&destination=1+Sample+Street%2C+Exampletown&mode=driving",
+  "presentation": "Open the route in Apple Maps with mapsUrl."
+}
+```
+
+Place example (invented place):
+
+```json
+{
+  "source": "server", "matches": 1,
+  "places": [{ "name": "Invented Museum", "address": "2 Example Square, Sampleville", "latitude": 55.3, "longitude": 12.4,
+    "mapsUrl": "https://maps.apple.com/place?coordinate=55.3%2C12.4&name=Invented+Museum" }],
+  "mapsUrl": "https://maps.apple.com/place?coordinate=55.3%2C12.4&name=Invented+Museum",
+  "presentation": "Open the place in Apple Maps with mapsUrl."
+}
+```
+
+**Receipt line.** The confirmation returned with a server result is `Apple Maps found a route: 24 min by car, 18.4 km. Open it in Apple Maps: <mapsUrl>` (`on foot` for walking; `1 h 5 min` from an hour; metres below 1 km), `Apple Maps found one match.` or `Apple Maps found 3 matches.` with the same link sentence, or `Apple Maps found no matches.`
+
+**Refusals** (`outcome: "refused"`, PI can correct the request):
+
+- `This lookup needs the iPhone (its current location or nearby ranking), and no iPhone with Jarvis open is connected. Give a starting address for a route, or search for a named place with searchOnly.`
+- `Apple Maps could not use these places or times. Give a fuller start and destination, or a future arrival time.` (Apple answered 400.)
+- The existing iPhone refusals are unchanged, for example `No phone workspace is connected. Connected devices: none.` and `Open Jarvis on an iPhone with Apple Maps support, then ask again.`
+
+**Failures** (`outcome: "error"`, nothing was looked up):
+
+- `Apple Maps on the server did not answer in time. Try again shortly.` (no answer or body within 10 seconds, or a network error)
+- `Apple Maps has reached its daily limit for Jarvis. Try again tomorrow.` (429)
+- `Apple Maps on the server refused the Jarvis key. The owner must check the Apple Maps key settings.` (token exchange failed)
+- `Apple Maps on the server could not answer. Try again shortly.` (any other status, or a 200 whose body is not a JSON object)
+
+**Cancellation.** When the turn is stopped during a lookup, the dispatcher replaces the tool's own text: PI receives `outcome: "error"` with `It was stopped before it finished.`, and clients get `tool-call-finished` with `outcome: "error"`. A stopped lookup does not cancel the shared token exchange that other lookups wait for.
+
+**Limits.** One route per call: no way points and no alternatives. Travel modes: driving and walking (Apple's Server API also has cycling, and transit only for ETAs; the input schema offers neither). At most three places. No result caching: every call asks Apple, and only the access token is kept in memory until a minute before it expires. Apple allows 25,000 calls a day per developer team, shared with MapKit JS; above that Apple answers 429 until the next day. Each HTTP call has a 10-second timeout.
+
+**Desktop.** Nothing new to send, read or render. `POST /now/workspace/state`, the workspace commands and their acknowledgements, `/now/workspace/maps/*` and every workspace read endpoint are unchanged. A server result attaches no map card, so the Windows map card code is not involved; the link in the reply opens Apple Maps on the web.
+
 ### Windows turns and embedded tabs
 
 On a voice socket advertising `windowsVision` in `jarvis.session.ready`, Windows opts in with `jarvis.voice.visual.source` (screen, camera or null). For each delegated Windows utterance, the relay may request one fresh caption via `jarvis.voice.visual.request`. Reply on the same socket with `jarvis.voice.visual.result`, matching `id`, `description` and ISO `capturedAt`. Changing the source invalidates the request. Frames use the existing authenticated frame budget.
