@@ -641,11 +641,12 @@ struct JarvisFloatingBarTabs<Tag: Hashable>: View {
 
 // MARK: - Search
 
-/// The search bar the floating bar turns into (ScreenPhoneSearch): the same 46 pt round-ended bar with the
-/// magnifier at the left, the field with the caret in it, and Close at the right.
+/// The search bar the floating bar turns into (ScreenPhoneSearch): the field in its own round-ended box (fill-field,
+/// the accent ring while focused) with the magnifier, the caret and a clear button once there is text, and Close as
+/// accent text beside it.
 struct JarvisSearchBar: View {
     @Binding var text: String
-    var placeholder = "Search"
+    var placeholder = "Search everything"
     var focusesOnAppear = true
     let onClose: () -> Void
     @FocusState private var isFocused: Bool
@@ -653,24 +654,59 @@ struct JarvisSearchBar: View {
 
     var body: some View {
         let palette = design.palette
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(palette.inkMuted)
-                .padding(.leading, 11)
-                .accessibilityHidden(true)
-            TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(palette.inkFaint))
-                .font(JarvisFont.font(size: 15))
-                .foregroundStyle(palette.ink)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .focused($isFocused)
-                .accessibilityIdentifier("search.field")
-            JarvisFloatingBarButton(title: "Close", systemImage: nil, identifier: "search.close", action: onClose)
+        HStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(palette.inkMuted)
+                    .accessibilityHidden(true)
+                TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(palette.inkFaint))
+                    .font(JarvisFont.font(size: 15))
+                    .foregroundStyle(palette.ink)
+                    .tint(palette.accent)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($isFocused)
+                    .accessibilityIdentifier("search.field")
+                if !text.isEmpty {
+                    Button { text = "" } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(palette.inkMuted)
+                            .frame(width: 18, height: 18)
+                            .background(palette.fillSelected, in: Circle())
+                            .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear")
+                    .accessibilityIdentifier("search.clear")
+                }
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, text.isEmpty ? 14 : 0)
+            .frame(height: 40)
+            .background {
+                Capsule().fill(palette.fillField)
+                    .overlay {
+                        Capsule().strokeBorder(isFocused ? palette.accent : palette.line, lineWidth: isFocused ? 1.5 : 1)
+                    }
+            }
+            Button(action: onClose) {
+                Text("Close")
+                    .font(JarvisFont.font(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.accentInk)
+                    .padding(.horizontal, 8)
+                    .frame(minWidth: JarvisShellMetrics.touch, minHeight: JarvisShellMetrics.touch)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("search.close")
         }
-        .padding(.horizontal, 5)
-        .frame(height: JarvisShellMetrics.floatingBarHeight)
+        .padding(.leading, 4)
+        .padding(.trailing, 2)
+        .frame(height: JarvisShellMetrics.floatingBarHeight + 6)
         .background { JarvisFloatingBarChrome() }
         .onAppear { if focusesOnAppear { isFocused = true } }
     }
@@ -706,12 +742,23 @@ struct JarvisSearchOverlay: View {
 struct JarvisHeaderSearchButton: View {
     @Environment(\.jarvisShell) private var shell
 
+    @Environment(\.jarvisDesign) private var design
+
     var body: some View {
         if let shell {
-            JarvisIconButton(title: "Search", systemImage: "magnifyingglass", identifier: "search.open",
-                             showsBackground: false) {
-                shell.presentSearch()
+            let palette = design.palette
+            Button { shell.presentSearch() } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.accentInk)
+                    .frame(width: 28, height: 28)
+                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Search")
+            .accessibilityIdentifier("search.open")
         }
     }
 }

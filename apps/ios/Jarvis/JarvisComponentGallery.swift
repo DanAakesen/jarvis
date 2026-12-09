@@ -419,7 +419,7 @@ struct JarvisDesignGallery: View {
     @State private var barTab = "Tasks"
     @State private var filter = "All"
     @State private var composer = ""
-    @State private var search = ""
+    @State private var search = "leg"
     @State private var theme = JarvisThemeID.orange
 
     var body: some View {
