@@ -22,7 +22,7 @@ Sheets with default sizing share the background through `jarvisSheetChrome()`. P
 
 ## One living neural background
 
-Use the shared orb and network. Chat, Voice and startup can be more active; other pages stay calm. Skip orbs in forms and sheets. Startup is not listening. Pushed iPhone pages keep left-edge Back and an accessible Back control. The right edge opens the drawer outside Voice results. Keep focus, the last row and the bottom safe area clear.
+Use the shared orb and network. Chat, Voice and startup can be more active; other pages stay calm. Skip orbs in forms and sheets. Startup is not listening. On iPhone the page shows a dot grid instead of the network; it drifts slowly and holds still with Reduce Motion. Pushed iPhone pages keep left-edge Back and an accessible Back control. The bottom navigation and the More wheel replace the drawer; nothing to press sits at the top of an iPhone page. Keep focus, the last row and the bottom safe area clear.
 
 ## Chat
 

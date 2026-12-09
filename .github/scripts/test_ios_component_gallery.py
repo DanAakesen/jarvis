@@ -18,6 +18,15 @@ VISIBLE_COMPONENTS = (
     "JarvisSheetConfirmButton", "JarvisSheetCloseButton", "JarvisOrb", "JarvisOrbButton",
     "JarvisComposerIconButton", "JarvisComposerMenuButton", "JarvisWaveform",
     "JarvisList", "JarvisForm", "JarvisScrollPageScaffold", "JarvisStateView",
+    # The approved design's components (JarvisDesignComponents, JarvisCharts, JarvisAppShell).
+    "JarvisChip", "JarvisCount", "JarvisStatusMark", "JarvisDelta", "JarvisFreshness", "JarvisNotSentMark",
+    "JarvisField", "JarvisToggleStyle", "JarvisCheckMark", "JarvisSlider", "JarvisUnderlineTabs",
+    "JarvisDesignButtonStyle", "JarvisPanel", "JarvisGroupHeading", "JarvisKpiTile", "JarvisSparkline",
+    "JarvisBarChart", "JarvisTimeSeries", "JarvisLegend", "JarvisBulletMeter", "JarvisSplitBar", "JarvisHeatmap",
+    "JarvisToast", "JarvisEmptyState", "JarvisFailureNotice", "JarvisStatusBanner", "JarvisSkeletonLine",
+    "JarvisTaskRow", "JarvisMessageBubble", "JarvisReply", "JarvisComposer", "JarvisThemePicker",
+    "JarvisAppearanceRow", "JarvisFloatingBar", "JarvisFloatingBarTabs", "JarvisSearchBar",
+    "JarvisBottomNavigation",
 )
 
 

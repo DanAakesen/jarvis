@@ -57,7 +57,26 @@ struct JarvisComponentGallery: View {
         ProcessInfo.processInfo.arguments.contains("--gallery-accessibility-size") ? .accessibility2 : nil
     }
 
+    /// `--gallery-page=controls|data|states-empty|states-offline|states-failed|messages` shows one page of the
+    /// approved design's components instead of the legacy kit, for the screenshot comparison with the cards.
+    private static var launchDesignPage: JarvisDesignGallery.Page? {
+        ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--gallery-page=") })
+            .flatMap { JarvisDesignGallery.Page(rawValue: String($0.dropFirst("--gallery-page=".count))) }
+    }
+
     var body: some View {
+        if let page = Self.launchDesignPage {
+            JarvisDesignGallery(page: page)
+                .environment(\.colorScheme, previewColorScheme ?? systemColorScheme)
+                .environment(\.dynamicTypeSize, previewDynamicTypeSize ?? systemDynamicTypeSize)
+                .environment(\.jarvisThemeProfile, themeProfile)
+                .preferredColorScheme(previewColorScheme)
+        } else {
+            legacyGallery
+        }
+    }
+
+    private var legacyGallery: some View {
         NavigationStack {
             JarvisPageScaffold(
                 title: "Components",
@@ -372,6 +391,291 @@ struct JarvisComponentGallery: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The approved design's components, one page per capture (`--gallery-page=`). Content is sample text for the
+/// comparison with the design cards; no screen ships it.
+struct JarvisDesignGallery: View {
+    enum Page: String {
+        case controls, data, messages
+        case statesEmpty = "states-empty"
+        case statesOffline = "states-offline"
+        case statesFailed = "states-failed"
+    }
+
+    /// The phone page's side margin (`.jv-ppage`, 12 pt).
+    private static let pagePad = CGFloat(JarvisDesignTokens.Space.s3)
+    let page: Page
+    @Environment(\.jarvisDesign) private var design
+    @State private var text = ""
+    @State private var errorText = "tomorrow 25:00"
+    @State private var isOn = true
+    @State private var isOff = false
+    @State private var slider = 0.48
+    @State private var segment = "Week"
+    @State private var tab = "Notes"
+    @State private var barTab = "Tasks"
+    @State private var filter = "All"
+    @State private var composer = ""
+    @State private var search = ""
+    @State private var theme = JarvisThemeID.orange
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch page {
+                    case .controls: controls
+                    case .data: data
+                    case .messages: messages
+                    case .statesEmpty: statesEmpty
+                    case .statesOffline: statesOffline
+                    case .statesFailed: statesFailed
+                    }
+                }
+                .padding(.horizontal, Self.pagePad)
+                .padding(.bottom, Self.pagePad * 2)
+            }
+            .jarvisPageHeader { JarvisPageHeader(title: title, language: .en) }
+            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+            .jarvisPageBackground()
+            .toolbar(.hidden, for: .navigationBar)
+        }
+        .environment(\.jarvisShell, JarvisShellModel())
+        .environment(\.jarvisSearchPlacement, .bar)
+        .overlay(alignment: .topLeading) {
+            Color.clear
+                .frame(width: 1, height: 1) // design-guard: allow numericFrame — invisible gallery accessibility marker
+                .accessibilityElement()
+                .accessibilityIdentifier("screen.designGallery.\(page.rawValue)")
+        }
+    }
+
+    private var title: String {
+        switch page {
+        case .controls: "Controls"
+        case .data: "Data"
+        case .messages: "Messages"
+        case .statesEmpty, .statesOffline, .statesFailed: "Notes"
+        }
+    }
+
+    @ViewBuilder private var bottomBar: some View {
+        switch page {
+        case .statesEmpty, .statesFailed, .statesOffline:
+            VStack(spacing: 8) {
+                JarvisFloatingBar {
+                    JarvisFloatingBarTabs(title: "Notes", items: ["Tasks", "Notes", "Graph"].map { JarvisTabItem(tag: $0, title: $0) },
+                                          selection: $barTab)
+                }
+                JarvisBottomNavigation(current: .notes, isMoreOpen: false, language: .en,
+                                       onNavigate: { _ in }, onMore: {})
+            }
+        case .messages:
+            VStack(spacing: 8) {
+                JarvisComposer(placeholder: "Ask Jarvis", text: $composer, isAnimated: false, onSend: {}, onVoice: {}) {
+                    Button("Attach file") {}
+                }
+                .padding(.horizontal, Self.pagePad)
+                JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, onNavigate: { _ in }, onMore: {})
+            }
+        case .controls, .data:
+            VStack(spacing: 8) {
+                JarvisSearchBar(text: $search, focusesOnAppear: false, onClose: {})
+                    .padding(.horizontal, Self.pagePad)
+                JarvisFloatingBar(isHug: true) {
+                    JarvisFloatingBarTabs(title: "Range", items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) },
+                                          selection: $segment, isHug: true)
+                }
+            }
+            .padding(.bottom, Self.pagePad)
+        }
+    }
+
+    // MARK: Controls
+
+    @ViewBuilder private var controls: some View {
+        JarvisPanel(title: "Buttons") {
+            HStack(spacing: 8) {
+                JarvisLabelledButton(title: "Save", role: .primary) {}
+                JarvisLabelledButton(title: "Cancel") {}
+                JarvisLabelledButton(title: "Later", role: .ghost) {}
+                JarvisLabelledButton(title: "Delete", isDestructive: true) {}
+            }
+            HStack(spacing: 8) {
+                Button("Small") {}.buttonStyle(JarvisDesignButtonStyle(.standard, isSmall: true))
+                Button("Primary") {}.buttonStyle(JarvisDesignButtonStyle(.primary, isSmall: true))
+                JarvisIconButton(title: "Add", systemImage: "plus", identifier: "design.icon.plain", showsBackground: false) {}
+                JarvisIconButton(title: "Filter", systemImage: "line.3.horizontal.decrease", identifier: "design.icon.fill") {}
+                JarvisIconButton(title: "Pinned", systemImage: "pin", identifier: "design.icon.on", isSelected: true) {}
+                JarvisIconButton(title: "Send", systemImage: "arrow.up", identifier: "design.icon.primary", isPrimary: true) {}
+            }
+        }
+        JarvisPanel(title: "Chips and status") {
+            HStack(spacing: 6) {
+                ForEach(["All", "Work", "Personal"], id: \.self) { name in
+                    JarvisChip(title: name, isOn: filter == name) { filter = name }
+                }
+                JarvisCount(12)
+            }
+            HStack(spacing: 14) {
+                JarvisStatusMark(kind: .positive, title: "Synced")
+                JarvisStatusMark(kind: .caution, title: "Partial")
+                JarvisStatusMark(kind: .critical, title: "Failed")
+            }
+            HStack(spacing: 14) {
+                JarvisDelta(text: "4.2%", isUp: true, isGood: true)
+                JarvisDelta(text: "1.1 kg", isUp: false, isGood: false)
+                JarvisFreshness(state: .live, text: "Live")
+                JarvisFreshness(state: .stale, text: "As of 07:40")
+                JarvisNotSentMark()
+            }
+        }
+        JarvisPanel(title: "Fields") {
+            JarvisField(label: "Title", text: $text, placeholder: "Renew passport")
+            JarvisField(label: "Due", text: $errorText, error: "Pick a time that exists")
+            Toggle("Background motion", isOn: $isOn).toggleStyle(JarvisToggleStyle())
+            Toggle("Haptics", isOn: $isOff).toggleStyle(JarvisToggleStyle())
+            HStack(spacing: 10) {
+                JarvisCheckMark(isChecked: true)
+                JarvisCheckMark(isChecked: false)
+                JarvisSlider(title: "Glass", value: $slider)
+            }
+        }
+        JarvisPanel(title: "Selection") {
+            JarvisSegmentedBar(title: "Range", identifierPrefix: "design.segment",
+                               items: ["Day", "Week", "Month"].map { JarvisTabItem(tag: $0, title: $0) }, selection: $segment)
+            JarvisUnderlineTabs(title: "Sections", items: ["Notes", "Tasks", "Graph"].map { JarvisTabItem(tag: $0, title: $0) },
+                                selection: $tab)
+        }
+        JarvisPanel(title: "Theme") {
+            JarvisThemePicker(selection: theme, onSelect: { theme = $0 }, onCustom: { theme = .custom })
+            JarvisAppearanceRow(title: "Glass", note: "How much the page shows through floating surfaces") {
+                JarvisSlider(title: "Glass", value: $slider)
+            }
+        }
+    }
+
+    // MARK: Data
+
+    @ViewBuilder private var data: some View {
+        JarvisPanel(title: "Today", accessory: { JarvisFreshness(state: .live, text: "Live") }) {
+            HStack(alignment: .top, spacing: 12) {
+                JarvisKpiTile(label: "Steps", systemImage: "figure.walk", value: "8,412", progress: 0.84) {
+                    JarvisDelta(text: "12%", isUp: true, isGood: true)
+                }
+                JarvisKpiTile(label: "Sleep", systemImage: "moon", value: "7.2", unit: "h") {
+                    JarvisSparkline(values: [6.1, 7.4, nil, 6.8, 7.9, 7.0, 7.2], height: 18)
+                }
+            }
+        }
+        JarvisPanel(title: "Workouts", subtitle: "Last 8 weeks") {
+            JarvisBarChart(points: [3, 4, 2, nil, 5, 3, 4, 5].enumerated().map {
+                JarvisChartPoint(id: $0.offset, label: "W\($0.offset + 1)", value: $0.element.map { Double($0) })
+            }, goal: 4)
+        }
+        JarvisPanel(title: "Weight", subtitle: "kg") {
+            JarvisTimeSeries(points: sampleSeries(base: 82, drift: -0.08),
+                             comparison: sampleSeries(base: 83, drift: -0.02), goal: 80, unit: "kg")
+        }
+        JarvisPanel(title: "Goals") {
+            JarvisBulletMeter(name: "Protein", value: 128, goal: 150, valueText: "128", goalText: "150 g")
+            JarvisBulletMeter(name: "Water", value: 2.6, goal: 2.5, valueText: "2.6", goalText: "2.5 l",
+                              color: design.palette.data2)
+            JarvisSplitBar(parts: [(52, design.palette.data1), (31, design.palette.data2), (17, design.palette.data3)])
+            JarvisLegend(items: [
+                JarvisLegendItem(id: "carbs", title: "Carbs", value: "52%", color: design.palette.data1),
+                JarvisLegendItem(id: "fat", title: "Fat", value: "31%", color: design.palette.data2),
+                JarvisLegendItem(id: "protein", title: "Protein", value: "17%", color: design.palette.data3),
+            ])
+        }
+        JarvisPanel(title: "Sleep by hour") {
+            JarvisHeatmap(rows: (0..<4).map { row in (0..<12).map { column in
+                (row + column) % 7 == 3 ? nil : Double((row * 5 + column * 3) % 10) / 10
+            } }, rowLabels: ["Mon", "Tue", "Wed", "Thu"], columnLabels: ["22", "", "", "01", "", "", "04", "", "", "07", "", ""])
+        }
+    }
+
+    private func sampleSeries(base: Double, drift: Double) -> [JarvisChartPoint] {
+        let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        return (0..<30).map { day in
+            JarvisChartPoint(id: day, date: start.addingTimeInterval(Double(day) * 86_400),
+                             value: day == 12 ? nil : base + drift * Double(day) + sin(Double(day) / 2) * 0.3)
+        }
+    }
+
+    // MARK: Messages
+
+    @ViewBuilder private var messages: some View {
+        JarvisMessageBubble(text: "Move the dentist to Thursday and remind me the day before.", meta: "09:41")
+        JarvisReply(text: "Done. The dentist is now Thursday at 14:00, and you will get a reminder on Wednesday at 18:00.",
+                    meta: "Jarvis · 09:41")
+        JarvisPanel(isFlush: true) {
+            JarvisTaskRow(title: "Renew passport", detail: "Personal", meta: "Thu", priority: .high) {}
+            JarvisDivider()
+            JarvisTaskRow(title: "Draft Q1 budget", detail: "Work", meta: "Yesterday", priority: .medium, isLate: true) {}
+            JarvisDivider()
+            JarvisTaskRow(title: "Book flights", meta: "Mon", isDone: true) {}
+        }
+        JarvisToast(text: "Task completed", systemImage: "checkmark", actionTitle: "Undo") {}
+        JarvisSkeletonLine(width: 220)
+        JarvisSkeletonLine(width: 140)
+    }
+
+    // MARK: States (ScreenPhoneStates)
+
+    private var chips: some View {
+        HStack(spacing: 6) {
+            ForEach(["All", "Work", "Personal"], id: \.self) { name in
+                JarvisChip(title: name, isOn: filter == name) { filter = name }
+            }
+        }
+    }
+
+    @ViewBuilder private var statesEmpty: some View {
+        chips
+        JarvisGroupHeading(title: "Today", count: 0)
+        JarvisPanel {
+            JarvisEmptyState(title: "Nothing due today", message: "The next one is “Renew passport” on Thursday.",
+                             actionTitle: "New task", actionImage: "plus") {}
+        }
+        .environment(\.jarvisThemeProfile, JarvisThemeProfile())
+        JarvisGroupHeading(title: "Upcoming", count: 3)
+        JarvisPanel(isFlush: true) {
+            JarvisTaskRow(title: "Renew passport", detail: "Personal", meta: "Thu") {}
+            JarvisDivider()
+            JarvisTaskRow(title: "Draft Q1 budget", detail: "Work", meta: "Fri") {}
+            JarvisDivider()
+            JarvisTaskRow(title: "Book flights", detail: "Personal", meta: "Mon") {}
+        }
+    }
+
+    @ViewBuilder private var statesOffline: some View {
+        JarvisStatusBanner(systemImage: "wifi.slash", title: "Offline since 09:12.",
+                           message: "Changes are kept on the phone and sent when you are back.")
+        JarvisGroupHeading(title: "Today", count: 2)
+        JarvisPanel(isFlush: true) {
+            JarvisTaskRow(title: "Call the bank", detail: "Personal", meta: "10:00", isNotSent: true) {}
+            JarvisDivider()
+            JarvisTaskRow(title: "Send the slides", detail: "Work", meta: "14:00") {}
+        }
+        JarvisToast(text: "Saved on the phone. It is sent when you are online.", systemImage: "arrow.up.circle")
+    }
+
+    @ViewBuilder private var statesFailed: some View {
+        JarvisStatusBanner(systemImage: "exclamationmark.triangle", title: "Calendar did not sync.",
+                           message: "Since 08:30.", isBad: true, actionTitle: "Retry") {}
+        JarvisPanel(title: "Health", accessory: { JarvisFreshness(state: .failed, text: "As of Saturday") }) {
+            JarvisFailureNotice(title: "Apple Health has not synced since Saturday",
+                                message: "Open Health on the phone once to let it send again. The numbers below are from Saturday.",
+                                actionTitle: "Try again") {}
+            JarvisKpiTile(label: "Steps", systemImage: "figure.walk", value: "6,204").jarvisStale(true)
+        }
+        JarvisGroupHeading(title: "Upcoming", count: 1)
+        JarvisPanel(isFlush: true) {
+            JarvisTaskRow(title: "Renew passport", detail: "Personal", meta: "Thu") {}
         }
     }
 }

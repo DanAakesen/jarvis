@@ -10,6 +10,8 @@ struct JarvisApp: App {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--component-gallery") {
                 JarvisComponentGallery()
+                    .jarvisDesignRoot()
+                    .environment(\.jarvisThemeProfile, JarvisNativeAppearance.shared.themeProfile)
             } else {
                 #if targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--widget-layout-gallery") {
@@ -40,7 +42,7 @@ struct JarvisApp: App {
             JarvisGateRootView()
             #endif
         }
-        .tint(JarvisPalette.shared.primaryColor)
+        .jarvisDesignRoot()
         #if DEBUG && targetEnvironment(simulator)
         if let appearance = JarvisAppearanceAudit.launchArgument {
             root

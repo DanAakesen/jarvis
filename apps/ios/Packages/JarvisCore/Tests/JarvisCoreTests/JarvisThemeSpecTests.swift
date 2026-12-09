@@ -37,4 +37,61 @@ final class JarvisThemeSpecTests: XCTestCase {
         XCTAssertEqual(decoded.radius, 24)
         XCTAssertEqual(decoded.motionScale, 2)
     }
+
+    func testStoredAccentsSelectTheThemeAndDropTheOldCyanSecondary() {
+        let legacy = JarvisThemeSelection(storedPrimary: "#FFB45C", storedSecondary: "#52DCFA")
+        XCTAssertEqual(legacy.id, .orange)
+        XCTAssertEqual(legacy.colors(.dark).accent2.hex, "#5F9FF9")
+        XCTAssertEqual(JarvisThemeSelection(storedPrimary: "#ff0000", storedSecondary: nil).id, .red)
+        XCTAssertEqual(JarvisThemeSelection(storedPrimary: "#069B7D", storedSecondary: nil).colors(.light).accent.hex, "#069B7D")
+        XCTAssertEqual(JarvisThemeSelection(storedPrimary: "not a colour", storedSecondary: nil), .standard)
+        let custom = JarvisThemeSelection(storedPrimary: "#E0B341", storedSecondary: "#4C8DF6")
+        XCTAssertEqual(custom.id, .custom)
+        XCTAssertEqual(custom.secondaryHex, "#4C8DF6")
+    }
+
+    func testCustomThemeKeepsTheHueAndReachesReadableContrast() {
+        for mode in JarvisThemeMode.allCases {
+            let base = JarvisDesignTokens.colors(theme: .orange, mode: mode)
+            let ground = mode == .dark ? base.surfaceRaised : base.surfaceSunken
+            // A near-white and a near-black pick: both too weak to read as they are.
+            for picked in ["#FFF4D6", "#1A1408"] {
+                let colors = JarvisThemeSelection(customPrimary: picked, secondary: "#4C8DF6").colors(mode)
+                XCTAssertGreaterThanOrEqual(JarvisThemeDerivation.contrast(colors.accent, ground), 3, "\(picked) \(mode)")
+                XCTAssertGreaterThanOrEqual(JarvisThemeDerivation.contrast(colors.accentInk, ground), 4.5, "\(picked) \(mode)")
+                XCTAssertEqual(OKLCH(colors.accent).h, OKLCH(JarvisRGBA(hex: picked)!).h, accuracy: 0.05, "\(picked) \(mode)")
+                XCTAssertEqual(colors.page, base.page)
+                XCTAssertEqual(colors.positive, base.positive)
+            }
+        }
+    }
+
+    func testBuiltInThemesHaveNoPurpleOrCyan() {
+        for theme in JarvisThemeID.allCases where theme != .custom {
+            for mode in JarvisThemeMode.allCases {
+                let colors = JarvisDesignTokens.colors(theme: theme, mode: mode)
+                for color in [colors.accent, colors.accent2, colors.data1, colors.data2, colors.data3, colors.data5] {
+                    let degrees = hue(color)
+                    XCTAssertFalse((175...200).contains(degrees), "cyan \(color.hex) in \(theme) \(mode)")
+                    XCTAssertFalse((255...335).contains(degrees), "purple \(color.hex) in \(theme) \(mode)")
+                }
+            }
+        }
+    }
+
+    private func hue(_ color: JarvisRGBA) -> Double {
+        let high = max(color.red, color.green, color.blue), low = min(color.red, color.green, color.blue)
+        guard high > low else { return 0 }
+        let delta = high - low
+        let sector: Double
+        if high == color.red {
+            sector = (color.green - color.blue) / delta
+        } else if high == color.green {
+            sector = (color.blue - color.red) / delta + 2
+        } else {
+            sector = (color.red - color.green) / delta + 4
+        }
+        let degrees = sector * 60
+        return degrees < 0 ? degrees + 360 : degrees
+    }
 }

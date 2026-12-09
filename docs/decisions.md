@@ -18,6 +18,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-09 · The iPhone app moves to the approved design
+
+The iPhone shared layer follows the `jarvis-design` skill ([#2287](https://github.com/DanAakesen/jarvis/issues/2287), part of [#2286](https://github.com/DanAakesen/jarvis/issues/2286)).
+
+- **Tokens.** Five themes (Orange by default, Red, Teal, Blue, Custom), each in dark and light, live in `JarvisCore/Theme/JarvisDesignTokens.swift`. The stored Appearance accent picks the theme: a built-in primary maps to its theme and drops the old cyan secondary; any other primary is Custom. Geist and Geist Mono are bundled under the SIL Open Font License.
+- **Navigation.** The drawer is gone. A bottom bar holds Home, Chat, up to two pins and More; More is a wheel of the other pages with Settings behind its gear. Page actions move from the header into a floating bar at the bottom, so nothing to press sits at the top.
+- **The old look is removed from the shared layer.** Glass, the neural network background, navy and amber no longer render on iPhone; the old API names stay so existing screens compile, and screens are redesigned in later sessions.
+
 ### 2026-12-09 · The desktop app takes over the PC bridge
 
 The owner decided that the Windows desktop app (`apps/windows`) is the only Jarvis program on the PC: it takes over everything the `pc-bridge` tray app did, nothing is dropped, and `pc-bridge/` leaves the repository.

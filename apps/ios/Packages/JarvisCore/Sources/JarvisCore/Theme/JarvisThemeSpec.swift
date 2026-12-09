@@ -131,25 +131,27 @@ public struct JarvisThemeSpec: Sendable, Equatable {
     public let material: Material
     public let colors: Colors
 
-    /// Values match the current Jarvis iPhone type ramp, common geometry and web/iPhone colour decisions.
+    /// The approved design's values (`JarvisDesignTokens`, from `.agents/skills/jarvis-design`): the 4-point
+    /// spacing scale, radii 3, 6, 10 and 12, 16-point icons, the 120, 200 and 420 ms durations and the Orange page,
+    /// ink and accents. The type sizes are the design's ramp from micro (11) to the headline figure (32).
     public static let baseline = JarvisThemeSpec(
         spacing: Spacing(xSmall: 4, xxSmall: 2, compact: 6, small: 8, medium: 12, large: 16, xLarge: 24, xxLarge: 32, xxxLarge: 48, listRowVertical: 10),
-        radius: Radius(tiny: 4, control: 10, card: 16, surface: 24, pill: 999),
-        size: Size(touchTarget: 44, icon: 20, statMinimumWidth: 72, skeletonLineHeight: 18, skeletonHeroHeight: 156, compactChartHeight: 96),
-        typography: Typography(caption: 13, small: 14, body: 16, subsection: 17, lead: 18, subheading: 22, title: 32),
-        motion: Motion(short: 0.18, standard: 0.3, long: 0.55),
+        radius: Radius(tiny: 3, control: 6, card: 10, surface: 12, pill: 999),
+        size: Size(touchTarget: 44, icon: 16, statMinimumWidth: 72, skeletonLineHeight: 16, skeletonHeroHeight: 156, compactChartHeight: 96),
+        typography: Typography(caption: 12, small: 13, body: 14, subsection: 15, lead: 18, subheading: 24, title: 32),
+        motion: Motion(short: 0.12, standard: 0.2, long: 0.42),
         material: Material(
             darkFillOpacity: 0.36, lightFillOpacity: 0.44,
-            darkSolidFallback: RGB(red: 22.0 / 255, green: 28.0 / 255, blue: 36.0 / 255),
-            lightSolidFallback: RGB(red: 239.0 / 255, green: 232.0 / 255, blue: 220.0 / 255)
+            darkSolidFallback: RGB(red: 0x1D / 255.0, green: 0x1B / 255.0, blue: 0x19 / 255.0),
+            lightSolidFallback: RGB(red: 1, green: 1, blue: 1)
         ),
         colors: Colors(
-            pageDark: RGB(red: 7.0 / 255, green: 9.0 / 255, blue: 15.0 / 255),
-            pageLight: RGB(red: 246.0 / 255, green: 240.0 / 255, blue: 230.0 / 255),
-            primaryAccentDark: RGB(red: 1, green: 180.0 / 255, blue: 92.0 / 255),
-            secondaryAccentDark: RGB(red: 82.0 / 255, green: 220.0 / 255, blue: 250.0 / 255),
-            textDark: RGB(red: 243.0 / 255, green: 1, blue: 249.0 / 255),
-            textLight: RGB(red: 23.0 / 255, green: 32.0 / 255, blue: 42.0 / 255)
+            pageDark: RGB(red: 0x14 / 255.0, green: 0x12 / 255.0, blue: 0x11 / 255.0),
+            pageLight: RGB(red: 0xF7 / 255.0, green: 0xF5 / 255.0, blue: 0xF4 / 255.0),
+            primaryAccentDark: RGB(red: 1, green: 0xB4 / 255.0, blue: 0x5C / 255.0),
+            secondaryAccentDark: RGB(red: 0x5F / 255.0, green: 0x9F / 255.0, blue: 0xF9 / 255.0),
+            textDark: RGB(red: 0xF4 / 255.0, green: 0xF1 / 255.0, blue: 0xEF / 255.0),
+            textLight: RGB(red: 0x1D / 255.0, green: 0x1A / 255.0, blue: 0x17 / 255.0)
         )
     )
 
@@ -164,21 +166,25 @@ public struct JarvisThemeSpec: Sendable, Equatable {
     }
 }
 
+/// Row height and padding. Cosy (0.9) is the design's default step between compact and standard.
 public enum JarvisThemeDensity: String, Codable, Sendable, Equatable {
     case compact
+    case cosy
     case standard
     case spacious
 
-    fileprivate var scale: Double {
+    public var scale: Double {
         switch self {
         case .compact: 0.8
+        case .cosy: 0.9
         case .standard: 1
         case .spacious: 1.15
         }
     }
 }
 
-/// User-selected global layout profile. Radius is a 0...24 point override; nil preserves the spec.
+/// User-selected global layout profile. Radius is the Corners setting, 0...24: 24 keeps every radius as drawn and
+/// smaller values scale them all down; nil preserves the spec.
 public struct JarvisThemeProfile: Codable, Sendable, Equatable {
     public let density: JarvisThemeDensity
     public let radius: Double?
@@ -254,11 +260,11 @@ public struct JarvisResolvedTheme: Sendable, Equatable {
             watchCardInset: spec.spacing.watchCardInset * density
         )
         if let radius = profile.radius {
-            let radiusScale = spec.radius.surface > 0 ? radius / spec.radius.surface : 0
+            let radiusScale = radius / 24
             self.radius = .init(tiny: spec.radius.tiny * radiusScale,
                                 control: spec.radius.control * radiusScale,
                                 card: spec.radius.card * radiusScale,
-                                surface: radius, pill: spec.radius.pill)
+                                surface: spec.radius.surface * radiusScale, pill: spec.radius.pill)
         } else {
             self.radius = spec.radius
         }

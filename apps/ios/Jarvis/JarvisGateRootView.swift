@@ -535,7 +535,7 @@ struct JarvisGateRootView: View {
     )
 
     var body: some View {
-        JarvisSidebarReveal(isEnabled: !model.shouldCoverContent) {
+        ZStack {
             Group {
                 if ProcessInfo.processInfo.arguments.contains("--screenshot-lockscreen-task-fixture") {
                     JarvisLockScreenTasksPreview(
@@ -552,7 +552,6 @@ struct JarvisGateRootView: View {
             .id(model.signOutGeneration)
             // Backgrounds under the gate hold still: nobody can see them.
             .environment(\.jarvisBackgroundPaused, model.shouldCoverContent)
-            // Gating applies to the page only; the root drawer and edge strip stay outside it.
             .blur(radius: model.shouldCoverContent ? JarvisGateRootMetrics.gateBackgroundBlurRadius : 0)
             .allowsHitTesting(!model.shouldCoverContent)
             .accessibilityElement(children: .contain)
@@ -561,7 +560,7 @@ struct JarvisGateRootView: View {
         .environmentObject(navigation)
         // The first frames after the static launch screen show the opening's own colour, never a flash of Home.
         .overlay { openingColourCover }
-        // The drawer sits outside ContentView, so the stored theme must be applied at the root as well.
+        // The stored theme is applied at the root as well, so the opening cover follows it.
         .preferredColorScheme(storedTheme == "light" ? .light : storedTheme == "dark" ? .dark : nil)
         .task {
             model.refreshOverlay()

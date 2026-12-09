@@ -6,9 +6,11 @@ public enum JarvisMaterialControl: String, CaseIterable, Sendable {
 
     public var defaultPercent: Int {
         switch self {
-        case .gradient: 50
-        case .frost: 20
-        case .glass: 65
+        // The approved design's appearance defaults (gradient 85 %, frost 60 %, glass 48 %). The server's
+        // `appearanceDefaults` still win when it sends them.
+        case .gradient: 85
+        case .frost: 60
+        case .glass: 48
         }
     }
 }
